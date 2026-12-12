@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -65,6 +66,70 @@ fn dependencies(root: &Path, names: &[String], out: &mut impl Write) -> io::Resu
     Ok(breaks.len())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reading the base revision's baseline is git's; this tool has no powers layer"
+)]
+fn base_baseline(root: &Path) -> Option<(String, String)> {
+    let base_ref = env::var("FILE_SIZE_BASE")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            env::var("GITHUB_BASE_REF")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(|branch| format!("origin/{branch}"))
+        })?;
+    let spec = format!("{base_ref}:{}", telar_source_check::FILE_SIZE_BASELINE);
+    let ran = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["show", &spec])
+        .output()
+        .ok()?;
+    ran.status
+        .success()
+        .then(|| (base_ref, String::from_utf8_lossy(&ran.stdout).into_owned()))
+}
+
+fn file_sizes(root: &Path, names: &[String], out: &mut impl Write) -> io::Result<usize> {
+    let mut counts = BTreeMap::new();
+    for name in names {
+        if !telar_source_check::is_checked_source(name) {
+            continue;
+        }
+        let source = fs::read_to_string(root.join(name))?;
+        counts.insert(name.clone(), telar_source_check::count_lines(&source));
+    }
+    let baseline_path = root.join(telar_source_check::FILE_SIZE_BASELINE);
+    let baseline = if baseline_path.exists() {
+        let raw = fs::read_to_string(&baseline_path)?;
+        telar_source_check::parse_file_size_baseline(&raw).map_err(io::Error::other)?
+    } else {
+        BTreeMap::new()
+    };
+    let mut breaks = telar_source_check::file_size_breaks(&counts, &baseline);
+    if let Some((label, raw_before)) = base_baseline(root) {
+        let before =
+            telar_source_check::parse_file_size_baseline(&raw_before).map_err(io::Error::other)?;
+        breaks.extend(telar_source_check::file_size_ratchet_breaks(
+            &before, &baseline, &label,
+        ));
+    }
+    for line in &breaks {
+        writeln!(out, "{line}")?;
+    }
+    writeln!(
+        out,
+        "file-size: {} files checked (limit {} lines, {} grandfathered, breaks: {})",
+        counts.len(),
+        telar_source_check::FILE_SIZE_LIMIT,
+        baseline.len(),
+        breaks.len()
+    )?;
+    Ok(breaks.len())
+}
+
 fn binaries(root: &Path, names: &[String], out: &mut impl Write) -> io::Result<usize> {
     let strays = telar_source_check::stray_test_binaries(names, |name| {
         fs::read_to_string(root.join(name)).unwrap_or_default()
@@ -118,7 +183,8 @@ fn check(root: &Path, out: &mut impl Write) -> io::Result<usize> {
     Ok(total
         .saturating_add(strays)
         .saturating_add(binaries(root, &names, out)?)
-        .saturating_add(dependencies(root, &names, out)?))
+        .saturating_add(dependencies(root, &names, out)?)
+        .saturating_add(file_sizes(root, &names, out)?))
 }
 
 fn main() -> ExitCode {
