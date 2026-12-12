@@ -2,10 +2,10 @@
   "crates/telar-cli/src/cli/lib/case_view.rs": 1168,
   "crates/telar-cli/src/cli/lib/case_view_test.rs": 1170,
   "crates/telar-cli/src/cli/lib/home.rs": 1979,
-  "crates/telar-cli/src/cli/lib/host.rs": 1097,
-  "crates/telar-cli/src/cli/lib/host_runner.rs": 3840,
+  "crates/telar-cli/src/cli/lib/host.rs": 1076,
+  "crates/telar-cli/src/cli/lib/host_runner.rs": 3728,
   "crates/telar-cli/src/cli/lib/query.rs": 1179,
-  "crates/telar-cli/src/cli/lib/runner_impl.rs": 1318,
+  "crates/telar-cli/src/cli/lib/runner_impl.rs": 1294,
   "crates/telar-cli/src/cli/lib/show.rs": 1144,
   "crates/telar-cli/src/cli/lib/status_view.rs": 1360,
   "crates/telar-cli/tests/suite/acp_runtime.rs": 3716,
@@ -44,5 +44,5 @@
   "packages/telar/tests/git-workspace.test.ts": 1014,
   "packages/telar/tests/guild-conversation.test.ts": 1031,
   "packages/telar/tests/observe-http.test.ts": 2261,
-  "packages/telar/tests/runtime.test.ts": 1071
+  "packages/telar/tests/runtime.test.ts": 1004
 }

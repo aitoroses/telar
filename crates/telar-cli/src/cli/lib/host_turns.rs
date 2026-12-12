@@ -1,8 +1,40 @@
+use super::super::exe_watch::ExeWatch;
 use super::super::turn_pool::{CancelReason, NewTurns};
 use super::{
-    Clock, ClockPower, Duration, HostMode, HostSession, PassStats, Write, io, run_seat_turn_pass,
+    CliEnv, Clock, ClockPower, Duration, ExitCode, HostMode, HostSession, PassStats, Streams,
+    Write, io, mint_clock_power, run_seat_turn_pass,
 };
-use telar_powers::process::CallDeadline;
+use telar_powers::process::{CallDeadline, StopRequest};
+
+const STOP_POLL: Duration = Duration::from_millis(200);
+
+pub(super) fn run_loop<O: Write, E: Write>(
+    mut session: HostSession,
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let (clock, stop) = match mint_clock_power().and_then(|c| {
+        let stop = StopRequest::on_signals().map_err(|e| format!("HOST_ERROR: {e}"))?;
+        Ok((c, stop))
+    }) {
+        Ok(ready) => ready,
+        Err(msg) => return streams.failed(&msg),
+    };
+    let mut watch = ExeWatch::start(&cli_env.argv);
+    while !stop.requested() {
+        if let Some(watch) = watch.as_mut() {
+            let held = watch.reexec_if_replaced(streams.err, || session.park_for_exec())?;
+            session.hold_turns(held);
+        }
+        if let Err(msg) = session.run_pass_with_clock(&clock, streams.err) {
+            session.stop(&clock, streams.err)?;
+            return streams.failed(&msg);
+        }
+        session.wait_next_pass(&clock, &stop);
+    }
+    session.stop(&clock, streams.err)?;
+    Ok(ExitCode::SUCCESS)
+}
 #[cfg(test)]
 #[path = "host_turns_test.rs"]
 mod tests;
@@ -38,16 +70,20 @@ impl HostSession {
         self.turns.enforce();
     }
 
-    pub(super) fn wait_next_pass(&mut self, clock: &ClockPower) {
+    fn wait_next_pass(&mut self, clock: &ClockPower, stop: &StopRequest) {
         let pass = CallDeadline::start(Duration::from_millis(self.poll_interval_ms()));
         loop {
-            let rest = pass.remaining();
+            let rest = pass.remaining().min(STOP_POLL);
             clock.wait_interval(self.turns_due().map_or(rest, |due| due.min(rest)));
             self.turns.enforce();
-            if pass.is_expired() {
+            if pass.is_expired() || stop.requested() {
                 return;
             }
         }
+    }
+
+    fn park_for_exec(&mut self) -> bool {
+        self.has_turns() || self.turns.park_where(|_| true).is_err()
     }
 
     pub(in super::super) const fn hold_turns(&mut self, new_turns: NewTurns) {
@@ -58,13 +94,14 @@ impl HostSession {
         let _policy = (self.turns.set_mode(mode), self.turns.hold(held));
     }
 
-    pub(super) fn fail_pass(&mut self, clock: &dyn Clock, err: &mut impl Write) -> io::Result<()> {
-        for (seat, _) in self.turns.running() {
-            self.turns.cancel(&seat, CancelReason::FatalDrain);
-        }
+    pub fn stop(&mut self, clock: &dyn Clock, err: &mut impl Write) -> io::Result<()> {
+        self.turns.cancel_all(CancelReason::FatalDrain);
         let lost = self.collect_turns(clock, err, HostMode::Once).err();
         self.turns.join_all();
-        lost.map_or(Ok(()), |lost| writeln!(err, "{lost}"))?;
+        let parked = self.turns.park_where(|_| true).err();
+        for failure in lost.into_iter().chain(parked) {
+            writeln!(err, "{failure}")?;
+        }
         self.close(err)
     }
 

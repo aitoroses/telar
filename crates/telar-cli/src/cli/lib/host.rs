@@ -7,7 +7,6 @@ use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, live_clock, lock_for_write, open_trail_with,
     send_gate_for_spec,
 };
-use super::exe_watch::ExeWatch;
 use super::home::{
     CHECK_ERRORS, CHECK_UNOBSERVABLE, CHECK_WAITING, CliEnv, ErrorRecord, GateFaultMap, HOST_LOCK,
     InstallationHome, SEAT_KEY_ERRORS, Unobservable, WaitingCheck, awaited_check_key,
@@ -157,6 +156,7 @@ impl fmt::Debug for HostSession {
 
 impl Drop for HostSession {
     fn drop(&mut self) {
+        drop(self.turns.park_where(|_| true));
         if let Some(opened) = self.opened.take() {
             drop(opened.plugins.borrow_mut().shutdown());
         }
@@ -349,7 +349,7 @@ pub(super) fn cmd_host<O: Write, E: Write>(
     let session = HostSession::from_loaded(dir.to_path_buf(), loaded, home, Some(held));
     match mode {
         HostMode::Once => run_once(session.join_turns(), streams),
-        HostMode::Loop => run_loop(session, cli_env, streams),
+        HostMode::Loop => turns::run_loop(session, cli_env, streams),
     }
 }
 
@@ -388,28 +388,6 @@ pub(super) fn reload_if_changed(
     home.record_disk_budget(next.config.disk_budget_bytes)?;
     *loaded = next;
     Ok(true)
-}
-
-fn run_loop<O: Write, E: Write>(
-    mut session: HostSession,
-    cli_env: &CliEnv,
-    streams: &mut Streams<'_, O, E>,
-) -> io::Result<ExitCode> {
-    let clock = match mint_clock_power() {
-        Ok(c) => c,
-        Err(msg) => return streams.failed(&msg),
-    };
-    let mut watch = ExeWatch::start(&cli_env.argv);
-    loop {
-        if let Some(watch) = watch.as_mut() {
-            session.hold_turns(watch.reexec_if_replaced(streams.err, || session.has_turns())?);
-        }
-        if let Err(msg) = session.run_pass_with_clock(&clock, streams.err) {
-            session.fail_pass(&clock, streams.err)?;
-            return streams.failed(&msg);
-        }
-        session.wait_next_pass(&clock);
-    }
 }
 
 pub(super) fn mint_clock_power() -> Result<ClockPower, String> {
@@ -504,6 +482,7 @@ fn execute_opened_pass(
     let current: &dyn Fn() -> bool = &|| loaded.fingerprint_matches();
     let pass_turns = (seats.as_slice(), &mut *turns, current);
     let turn_spawns = run_seat_turn_pass(config, home, clock, (opened, &mut *err), pass_turns)?;
+    turns.park_unbound(&opened.engine, &config.seating)?;
     let ended_spawns = close_ended_seats(
         opened,
         (config, home, clock),

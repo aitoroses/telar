@@ -156,7 +156,7 @@ pub(super) mod crash_seam {
     )]
     pub(in super::super) fn drive_with_crash_plan(
         call: (&Value, &StdioRequest),
-        prompt: (Option<&str>, &str),
+        prompt: (Option<&str>, Option<&str>),
         real: &mut dyn AcpTurnHooks,
     ) -> Result<AcpRunOut, String> {
         let gate = GATE.lock().unwrap_or_else(PoisonError::into_inner).take();

@@ -98,6 +98,14 @@ fn live_seat_hold(
     Ok(None)
 }
 
+pub(super) fn is_seat_held(
+    t: &mut OpenedTrail,
+    (cs, h, seat): (&CasesSpec, &InstallationHome, &str),
+) -> Result<bool, String> {
+    let sid = SeatId::new(seat).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    with_trail(t, cs, |tr| live_seat_hold(tr, h, &sid)).map(|held| held.is_some())
+}
+
 pub(super) fn mark_working_unless_held(
     t: &mut OpenedTrail,
     (cs, h, seat): (&CasesSpec, &InstallationHome, &str),
@@ -153,7 +161,7 @@ pub(super) fn release_seat_hold(
 pub(super) fn sweep_seat_holds(
     t: &mut OpenedTrail,
     (cs, h, settled): (&CasesSpec, &InstallationHome, bool),
-    turns: &TurnPool,
+    turns: &mut TurnPool,
 ) -> Result<(), String> {
     t.sync_from_store(slice::from_ref(cs))?;
     let seats = t.engine.seats().iter();
@@ -162,7 +170,11 @@ pub(super) fn sweep_seat_holds(
         .collect();
     for sid in held {
         let (seat, busy) = (sid.as_str(), turns.contains(sid.as_str()));
-        match h.read_seat_hold(seat)?.filter(SeatHoldFile::holder_alive) {
+        let holder = h.read_seat_hold(seat)?.filter(SeatHoldFile::holder_alive);
+        if holder.is_some() && !busy {
+            turns.park(seat)?;
+        }
+        match holder {
             Some(f) if busy && f.force => drop(turns.cancel(seat, CancelReason::Attach)),
             Some(f) if busy || !settled || h.read_hold_ready(seat)? == Some(f.pid) => {}
             _ => with_trail(t, cs, |tr| match live_seat_hold(tr, h, &sid)? {

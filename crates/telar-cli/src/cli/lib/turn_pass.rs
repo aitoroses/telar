@@ -23,7 +23,7 @@ pub(super) struct PassEnv<'a> {
 }
 
 type FreshTurn = Option<Result<PreparedTurn, String>>;
-type SeatJob = (ActiveSeatInfo, Option<(TurnMeta, TurnEnd)>);
+type SeatJob = (ActiveSeatInfo, Option<TurnEnd>);
 type SeatTurns<'a> = (&'a [ActiveSeatInfo], &'a mut TurnPool, &'a dyn Fn() -> bool);
 
 pub(super) fn run_one_seat(
@@ -36,7 +36,8 @@ pub(super) fn run_one_seat(
     let config = env.config;
     let started = collected
         .as_ref()
-        .map(|(meta, _)| meta.profile.runtime.clone());
+        .and_then(TurnEnd::runtime)
+        .map(str::to_owned);
     let declared = seat_runner_id(config, &seat.role);
     let Some(runner_id) = declared.or(started.as_deref()) else {
         let field = format!("seating.roles.{}.runner", seat.role);
@@ -62,8 +63,9 @@ pub(super) fn run_one_seat(
         pending_notices: Vec::new(),
     };
     let passed = match collected {
-        Some((meta, TurnEnd::Done(done))) => collect_runtime_turn(&mut ctx, meta, *done),
-        Some((_, TurnEnd::Detached(pgid))) => mark_detached(&mut ctx, pgid),
+        Some(TurnEnd::Done(turn)) => collect_runtime_turn(&mut ctx, turn.0, turn.1),
+        Some(TurnEnd::Detached(pgid, _)) => mark_detached(&mut ctx, pgid),
+        Some(TurnEnd::OpenFailed(e)) => Err(SeatPassError::Runner(e)),
         None => pass_seat(&mut ctx),
     };
     finish_seat_pass(err, &id, &mut ctx, passed, pending_notices)
@@ -76,9 +78,9 @@ pub(super) fn collect_turns(
     pending_notices: &mut Vec<PendingStuckNotice>,
 ) -> Result<Option<String>, String> {
     let mut pass_err = None;
-    for (meta, done) in turns.take_finished() {
-        collected.insert(meta.seat.id.clone());
-        let job = (meta.seat.clone(), Some((meta, done)));
+    for (seat, end) in turns.take_finished() {
+        collected.insert(seat.id.clone());
+        let job = (seat, Some(end));
         let failed = run_one_seat(env, (&mut *trail, &mut *err), turns, job, pending_notices)?;
         pass_err = pass_err.or(failed);
     }

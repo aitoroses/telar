@@ -1,8 +1,10 @@
 mod group;
 mod run;
+mod stop;
 
 pub use self::group::{GroupExit, LiveGroup};
 pub use self::run::{CommandOutput, CommandRequest};
+pub use self::stop::StopRequest;
 
 use core::fmt;
 use core::time::Duration;

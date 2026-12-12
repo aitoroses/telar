@@ -1,13 +1,13 @@
 #[cfg(not(test))]
 use super::acp_client::run_acp_turn as drive_runtime_turn;
-use super::acp_client::{AcpRunOut, AcpTurnHooks};
-use super::config::ProfileConfig;
+use super::acp_client::{AcpRunOut, AcpTurnHooks, OpenAdapter};
+use super::config::{ProfileConfig, SeatingConfig};
 #[cfg(test)]
 use super::crash_seam_test::crash_seam::drive_with_crash_plan as drive_runtime_turn;
 use super::home::InstallationHome;
 use super::host::HostMode;
 use super::host_runner::ActiveSeatInfo;
-use super::seat_state::write_seat_state_while;
+use super::seat_state::{write_seat_state, write_seat_state_while};
 #[cfg(test)]
 use super::turn_pool_test::write_gate::stall_write;
 use core::mem;
@@ -19,11 +19,23 @@ use std::panic;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
+use telar_core::case::Engine;
 use telar_core::protocol::CaseId;
-use telar_powers::process::{CallDeadline, LiveGroup, Monotonic, StdioRequest, Stopwatch};
+use telar_core::seat::SeatId;
+use telar_core::world::ManualClock;
+use telar_powers::process::{
+    CallDeadline, GroupExit, LiveGroup, Monotonic, StdioRequest, Stopwatch,
+};
 use telar_std::host::{ActiveLease, SeatRunnerState, TurnRecord};
+use telar_store::sqlite::SqliteTrailStore;
 
-pub(super) type TurnLaunch = (Value, StdioRequest, Duration, Option<String>, String);
+pub(super) type TurnLaunch = (
+    Value,
+    StdioRequest,
+    Duration,
+    Option<String>,
+    Option<String>,
+);
 
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 pub(super) const DETACH_WAIT: Duration = Duration::from_secs(1);
@@ -34,7 +46,7 @@ pub(super) struct WorkerTurn {
     pub seat: String,
     pub profile_key: String,
     pub state: SeatRunnerState,
-    pub rec: TurnRecord,
+    pub live: bool,
 }
 
 pub(super) struct TurnMeta {
@@ -48,13 +60,15 @@ pub(super) struct TurnMeta {
     pub start_seq: u64,
     pub woken: Vec<CaseId>,
     pub lease: Option<ActiveLease>,
+    pub rec: TurnRecord,
 }
 
 pub(super) struct WorkerDone {
     pub state: SeatRunnerState,
-    pub rec: TurnRecord,
+    pub created: Option<String>,
     pub out: Result<AcpRunOut, String>,
     pub cancelled: Option<CancelReason>,
+    pub adapter: Option<IdleAdapter>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,12 +83,66 @@ pub(super) enum CancelReason {
 type Cancel = Arc<OnceLock<(CancelReason, CallDeadline)>>;
 
 pub(super) enum TurnEnd {
-    Done(Box<WorkerDone>),
-    Detached(Option<u32>),
+    Done(Box<(TurnMeta, WorkerDone)>),
+    Detached(Option<u32>, Option<String>),
+    OpenFailed(String),
+}
+
+impl TurnEnd {
+    pub(super) fn runtime(&self) -> Option<&str> {
+        match self {
+            Self::Done(turn) => Some(&turn.0.profile.runtime),
+            Self::Detached(_, runtime) => runtime.as_deref(),
+            Self::OpenFailed(_) => None,
+        }
+    }
+}
+
+enum Job {
+    Turn(Box<TurnMeta>),
+    Open(Box<ActiveSeatInfo>),
+}
+
+impl Job {
+    const fn seat(&self) -> &ActiveSeatInfo {
+        match self {
+            Self::Turn(meta) => &meta.seat,
+            Self::Open(seat) => seat,
+        }
+    }
+
+    fn runtime(&self) -> Option<String> {
+        match self {
+            Self::Turn(meta) => Some(meta.profile.runtime.clone()),
+            Self::Open(_) => None,
+        }
+    }
+}
+
+pub(super) struct IdleAdapter {
+    open: OpenAdapter,
+    home: InstallationHome,
+    seat: String,
+    profile_key: String,
+}
+
+impl IdleAdapter {
+    fn park(self) -> Result<(), String> {
+        let pgid = self.open.group().pgid();
+        if self.open.close() != Some(GroupExit::Gone) {
+            return Ok(());
+        }
+        let mut state = self.home.read_seat_state(&self.seat)?;
+        if state.active_pgid != Some(pgid) {
+            return Ok(());
+        }
+        state.active_pgid = None;
+        write_seat_state(&self.home, &self.seat, &state)
+    }
 }
 
 struct InFlight {
-    meta: TurnMeta,
+    job: Job,
     cancel: Cancel,
     group: Arc<OnceLock<LiveGroup>>,
     abandoned: Arc<AtomicBool>,
@@ -127,6 +195,8 @@ pub(super) enum NewTurns {
 
 pub(super) struct TurnPool {
     turns: BTreeMap<String, InFlight>,
+    idle: BTreeMap<String, IdleAdapter>,
+    open_failed: BTreeSet<String>,
     detached: BTreeSet<String>,
     done_tx: Sender<()>,
     done_rx: Receiver<()>,
@@ -140,6 +210,8 @@ impl Default for TurnPool {
         let (done_tx, done_rx) = mpsc::channel();
         Self {
             turns: BTreeMap::new(),
+            idle: BTreeMap::new(),
+            open_failed: BTreeSet::new(),
             detached: BTreeSet::new(),
             done_tx,
             done_rx,
@@ -155,8 +227,27 @@ impl TurnPool {
         &mut self,
         meta: TurnMeta,
         turn: WorkerTurn,
+        launch: TurnLaunch,
+    ) -> Result<(), String> {
+        self.launch(Job::Turn(Box::new(meta)), turn, launch)
+    }
+
+    pub(super) fn start_open(
+        &mut self,
+        seat: ActiveSeatInfo,
+        turn: WorkerTurn,
+        launch: TurnLaunch,
+    ) -> Result<(), String> {
+        self.launch(Job::Open(Box::new(seat)), turn, launch)
+    }
+
+    fn launch(
+        &mut self,
+        job: Job,
+        turn: WorkerTurn,
         (pv, req, deadline, sref, prompt): TurnLaunch,
     ) -> Result<(), String> {
+        let open = self.take_idle(&turn.seat, &turn.profile_key)?;
         let (cancel, group) = (Arc::new(OnceLock::new()), Arc::new(OnceLock::new()));
         let abandoned = Arc::new(AtomicBool::new(false));
         let (seat, done) = (turn.seat.clone(), self.done_tx.clone());
@@ -166,24 +257,21 @@ impl TurnPool {
             group: Arc::clone(&group),
             abandoned: Arc::clone(&abandoned),
             sent: None,
+            created: None,
+            open,
+            kept: None,
         };
         let handle = thread::Builder::new()
             .name(format!("telar-turn-{seat}"))
             .spawn(move || {
-                let call = ((&pv, &req), (sref.as_deref(), prompt.as_str()));
+                let call = ((&pv, &req), (sref.as_deref(), prompt.as_deref()));
                 let out = drive_runtime_turn(call.0, call.1, &mut hooks);
                 done.send(()).unwrap_or_default();
-                let (WorkerTurn { state, rec, .. }, cancelled) = (hooks.turn, hooks.sent);
-                WorkerDone {
-                    state,
-                    rec,
-                    out,
-                    cancelled,
-                }
+                hooks.finish(out)
             })
             .map_err(|e| format!("HOST_ERROR: cannot start the turn of {seat}: {e}"))?;
         let entry = InFlight {
-            meta,
+            job,
             cancel,
             group,
             abandoned,
@@ -194,6 +282,56 @@ impl TurnPool {
         };
         self.turns.insert(seat, entry);
         Ok(())
+    }
+
+    fn take_idle(&mut self, seat: &str, profile_key: &str) -> Result<Option<OpenAdapter>, String> {
+        match self.idle.remove(seat) {
+            Some(idle) if idle.profile_key == profile_key => Ok(Some(idle.open)),
+            Some(idle) => idle.park().map(|()| None),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn idle_pgid(&self, seat: &str) -> Option<u32> {
+        self.idle.get(seat).map(|idle| idle.open.group().pgid())
+    }
+
+    pub(super) fn wants_open(&self, seat: &str) -> bool {
+        !self.idle.contains_key(seat) && !self.contains(seat) && !self.open_failed.contains(seat)
+    }
+
+    pub(super) fn park(&mut self, seat: &str) -> Result<(), String> {
+        self.idle.remove(seat).map_or(Ok(()), IdleAdapter::park)
+    }
+
+    pub(super) fn park_unbound(
+        &mut self,
+        engine: &Engine<SqliteTrailStore, ManualClock>,
+        seating: &SeatingConfig,
+    ) -> Result<(), String> {
+        self.park_where(|seat| {
+            let rec = SeatId::new(seat)
+                .ok()
+                .and_then(|sid| engine.seats().get(&sid));
+            !rec.is_some_and(|r| r.as_active().is_some() && seating.is_live(r.role().as_str()))
+        })
+    }
+
+    pub(super) fn cancel_all(&self, reason: CancelReason) {
+        for seat in self.turns.keys() {
+            let _cancelled = self.cancel(seat, reason);
+        }
+    }
+
+    pub(super) fn park_where(&mut self, unbound: impl Fn(&str) -> bool) -> Result<(), String> {
+        let seats: Vec<String> = self.idle.keys().filter(|s| unbound(s)).cloned().collect();
+        let mut first_err = None;
+        for seat in seats {
+            if let Err(e) = self.park(&seat) {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
     pub(super) fn contains(&self, seat: &str) -> bool {
@@ -275,17 +413,23 @@ impl TurnPool {
     pub(super) fn running(&self) -> Vec<(String, u64)> {
         self.turns
             .iter()
-            .map(|(seat, turn)| (seat.clone(), turn.meta.start_seq))
+            .filter_map(|(seat, turn)| match &turn.job {
+                Job::Turn(meta) => Some((seat.clone(), meta.start_seq)),
+                Job::Open(_) => None,
+            })
             .collect()
     }
 
     pub(super) fn leases_mut(&mut self) -> impl Iterator<Item = (&str, &mut ActiveLease)> {
         self.turns
             .iter_mut()
-            .filter_map(|(seat, turn)| Some((seat.as_str(), turn.meta.lease.as_mut()?)))
+            .filter_map(|(seat, turn)| match &mut turn.job {
+                Job::Turn(meta) => Some((seat.as_str(), meta.lease.as_mut()?)),
+                Job::Open(_) => None,
+            })
     }
 
-    pub(super) fn take_finished(&mut self) -> Vec<(TurnMeta, TurnEnd)> {
+    pub(super) fn take_finished(&mut self) -> Vec<(ActiveSeatInfo, TurnEnd)> {
         self.enforce();
         let now = self.time.elapsed();
         let ended: Vec<(String, bool)> = self
@@ -304,14 +448,33 @@ impl TurnPool {
             if detach {
                 let pgid = turn.abandon();
                 self.detached.insert(seat);
-                out.push((turn.meta, TurnEnd::Detached(pgid)));
+                out.push((
+                    turn.job.seat().clone(),
+                    TurnEnd::Detached(pgid, turn.job.runtime()),
+                ));
                 continue;
             }
-            let done = match turn.handle.join() {
+            let mut done = match turn.handle.join() {
                 Ok(done) => done,
                 Err(payload) => panic::resume_unwind(payload),
             };
-            out.push((turn.meta, TurnEnd::Done(Box::new(done))));
+            let opened = done
+                .adapter
+                .take()
+                .map(|idle| self.idle.insert(seat.clone(), idle));
+            if opened.is_some() {
+                self.open_failed.remove(&seat);
+            }
+            out.extend(match turn.job {
+                Job::Turn(meta) => {
+                    Some((meta.seat.clone(), TurnEnd::Done(Box::new((*meta, done)))))
+                }
+                Job::Open(_) if opened.is_some() => None,
+                Job::Open(info) => {
+                    self.open_failed.insert(seat);
+                    Some((*info, TurnEnd::OpenFailed(open_failure(&done))))
+                }
+            });
         }
         out
     }
@@ -321,15 +484,50 @@ impl TurnPool {
     }
 }
 
+fn open_failure(done: &WorkerDone) -> String {
+    let error = done.out.as_ref().map_or_else(
+        |e| Some(e.as_str()),
+        |(_, _, payload)| payload.get("error").and_then(Value::as_str),
+    );
+    let reason = error.unwrap_or("the live adapter closed while it reopened");
+    format!("LIVE_REOPEN_FAILED: {reason}")
+}
+
 struct WorkerHooks {
     turn: WorkerTurn,
     cancel: Cancel,
     group: Arc<OnceLock<LiveGroup>>,
     abandoned: Arc<AtomicBool>,
     sent: Option<CancelReason>,
+    created: Option<String>,
+    open: Option<OpenAdapter>,
+    kept: Option<OpenAdapter>,
 }
 
 impl WorkerHooks {
+    fn finish(self, out: Result<AcpRunOut, String>) -> WorkerDone {
+        let WorkerTurn {
+            home,
+            seat,
+            profile_key,
+            state,
+            ..
+        } = self.turn;
+        let adapter = self.kept.map(|open| IdleAdapter {
+            open,
+            home,
+            seat,
+            profile_key,
+        });
+        WorkerDone {
+            state,
+            created: self.created,
+            out,
+            cancelled: self.sent,
+            adapter,
+        }
+    }
+
     fn save(&mut self, change: impl FnOnce(&mut SeatRunnerState)) -> Result<(), String> {
         let prev = self.turn.state.clone();
         change(&mut self.turn.state);
@@ -374,7 +572,7 @@ impl AcpTurnHooks for WorkerHooks {
     fn on_session(&mut self, sid: &str) -> Result<(), String> {
         let key = self.turn.profile_key.clone();
         self.save(|s| drop(s.profile_sessions.insert(key, sid.to_owned())))?;
-        sid.clone_into(&mut self.turn.rec.thread);
+        self.created = Some(sid.to_owned());
         Ok(())
     }
 
@@ -384,5 +582,19 @@ impl AcpTurnHooks for WorkerHooks {
 
     fn on_cancel_sent(&mut self) {
         self.sent = self.cancel.get().map(|(reason, _)| *reason);
+    }
+
+    fn take_open(&mut self) -> Option<OpenAdapter> {
+        let open = self.open.take()?;
+        drop(self.group.set(open.group().clone()));
+        Some(open)
+    }
+
+    fn keep_open(&mut self, open: OpenAdapter) -> Option<OpenAdapter> {
+        if !self.turn.live || self.abandoned.load(Ordering::SeqCst) {
+            return Some(open);
+        }
+        self.kept = Some(open);
+        None
     }
 }
