@@ -1,4 +1,5 @@
 use super::grant_for_path;
+use super::home::read_env;
 use core::time::Duration;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -6,11 +7,13 @@ use telar_core::protocol::sha256_hex;
 use telar_core::world::{AllowedOrigin, GrantIssuer, HttpMethod, NetworkScheme, PowerKind};
 use telar_powers::files::{FilesError, FilesPower};
 use telar_powers::network::{HttpRequest, HttpResponse, NetworkPower};
+use telar_std::host::TELAR_SEAT_ENV;
 
 const MODULE: &str = "installation.mjs";
 const TYPES: &str = "installation.d.mts";
 const TEXT_BODY_BYTES: usize = 4 * 1024 * 1024;
 const TEXT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const RELEASE_CACHE_ENV: &str = "TELAR_RELEASE_CACHE";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CachePolicy {
@@ -71,16 +74,24 @@ impl<'a> GitHubRelease<'a> {
     }
 
     fn asset(&self, asset: &str, policy: CachePolicy) -> Result<(String, PathBuf), String> {
-        let (files, relative) = self.cache_path(asset)?;
+        let seat = read_env(TELAR_SEAT_ENV).is_some();
+        let host = read_env(RELEASE_CACHE_ENV).filter(|root| seat && Path::new(root).is_absolute());
+        let (files, relative) = self.cache_path(asset, host.as_deref())?;
         let path = files.root().join(&relative);
         match files.read_to_string(&relative) {
             Ok(contents) => return Ok((contents, path)),
             Err(FilesError::NotFound { .. }) => {}
             Err(error) => return Err(error.to_string()),
         }
+        if seat {
+            return Err(format!(
+                "INSTALLATION_RELEASE_UNCACHED: {} ({asset}) is not in the host's release cache",
+                self.source
+            ));
+        }
         if policy == CachePolicy::ReadOnly {
             return Err(format!(
-                "INSTALLATION_RELEASE_UNCACHED: {} ({asset}) is not in the local cache; run telar check or telar update directly first",
+                "INSTALLATION_RELEASE_UNCACHED: {} ({asset}) is not in the local cache",
                 self.source
             ));
         }
@@ -102,9 +113,21 @@ impl<'a> GitHubRelease<'a> {
         Ok((contents, path))
     }
 
-    fn cache_path(&self, asset: &str) -> Result<(FilesPower, String), String> {
-        telar_cache(&["releases", &sha256_hex(self.source), asset])
+    fn cache_path(&self, asset: &str, host: Option<&str>) -> Result<(FilesPower, String), String> {
+        let entry = [sha256_hex(self.source), asset.to_owned()];
+        match host {
+            Some(root) => {
+                let (files, root) = grant_for_path(root)?;
+                cache_entry(files, PathBuf::from(root), &entry)
+            }
+            None => telar_cache(&["releases", &entry[0], &entry[1]]),
+        }
     }
+}
+
+pub(super) fn release_cache_dir() -> Result<PathBuf, String> {
+    let (files, relative) = telar_cache(&["releases"])?;
+    Ok(files.root().join(relative))
 }
 
 fn download_https_text(url: &str) -> Result<String, String> {
@@ -189,9 +212,17 @@ pub(super) fn telar_cache(parts: &[&str]) -> Result<(FilesPower, String), String
         .to_str()
         .ok_or_else(|| String::from("non-UTF-8 cache path"))?;
     let (files, root) = grant_for_path(cache)?;
+    cache_entry(files, Path::new(&root).join("telar"), parts)
+}
+
+fn cache_entry(
+    files: FilesPower,
+    base: PathBuf,
+    parts: &[impl AsRef<Path>],
+) -> Result<(FilesPower, String), String> {
     let relative = parts
         .iter()
-        .fold(Path::new(&root).join("telar"), |path, part| path.join(part))
+        .fold(base, |path, part| path.join(part))
         .to_str()
         .ok_or_else(|| String::from("non-UTF-8 cache path"))?
         .to_owned();

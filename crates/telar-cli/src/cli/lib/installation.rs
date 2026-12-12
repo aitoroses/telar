@@ -241,6 +241,13 @@ fn enqueue_runtime_imports(
 }
 
 fn installation_error(message: String) -> Refusal {
+    if let Some(uncached) = message.strip_prefix("INSTALLATION_RELEASE_UNCACHED: ") {
+        return cli_refusal(
+            "INSTALLATION_RELEASE_UNCACHED",
+            uncached,
+            "Run telar check as the host, without TELAR_SEAT, to fetch the release; a seat never fetches one.",
+        );
+    }
     cli_refusal(
         "INSTALLATION_ERROR",
         message,

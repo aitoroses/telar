@@ -1428,7 +1428,7 @@ for raw in sys.stdin:
         assert!(status_json(&w)["instances"][0].get("inbox").is_none());
     }
 
-    fn send_owner_note(w: &World, text: &str) {
+    pub(crate) fn send_owner_note(w: &World, text: &str) {
         let msg_file = w.dir.join("msg.json");
         fs::write(
             &msg_file,
@@ -3091,7 +3091,7 @@ for raw in sys.stdin:
         w.telar().arg("replay").assert().code(0);
     }
 
-    fn read_case_state(w: &World, case_id: &str) -> Value {
+    pub(crate) fn read_case_state(w: &World, case_id: &str) -> Value {
         let out = w
             .telar()
             .args(["case", case_id, "--json"])
