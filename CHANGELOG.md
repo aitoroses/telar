@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.25.0](https://github.com/aitoroses/telar/compare/v6.24.0...v6.25.0) (2026-12-12)
+
+
+### Features
+
+* **acp:** live-handle process-group lifetime, runtime:end, and promptPrefix ([#593](https://github.com/aitoroses/telar/issues/593)) ([bf29ce9](https://github.com/aitoroses/telar/commit/bf29ce92be5a7a2e7df4d129492a438086b608b8)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.24.0](https://github.com/aitoroses/telar/compare/v6.23.0...v6.24.0) (2026-12-12)
 
 
