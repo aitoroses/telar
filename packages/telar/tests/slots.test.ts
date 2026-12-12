@@ -24,7 +24,7 @@ function buildInstallation(opts?: {
     Record<string, readonly ["queued" | "building" | "done", ...("queued" | "building" | "done")[]]>
   >;
   readonly needSlot?: string;
-  readonly rosterSlots?: Readonly<Record<string, number>>;
+  readonly rosterSlots?: Readonly<Record<string, number | { limit: number; reserved: number }>>;
 }) {
   const work = protocol("work", {
     states: ["queued", "building", "done"],
@@ -68,6 +68,16 @@ describe("named slots", () => {
       { kind: "slot", slot: "build", guide: "wait for build slot" },
     ]);
     expect(wire.roster.slots).toEqual({ build: 2 });
+  });
+
+  it("keeps reservations inside the adopted capacity", () => {
+    const build = { limit: 3, reserved: 1 };
+    expect(compile(buildInstallation({ rosterSlots: { build } })).roster.slots).toEqual({ build });
+    for (const reserved of [-1, 0.5, 4]) {
+      expect(() =>
+        compile(buildInstallation({ rosterSlots: { build: { limit: 3, reserved } } })),
+      ).toThrow(SpecCompileError);
+    }
   });
 
   it("omits roster.slots when unset", () => {

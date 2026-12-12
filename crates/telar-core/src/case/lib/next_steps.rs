@@ -163,7 +163,14 @@ pub(super) fn format_slot_detail(
         || format!("{slot} (unlimited)"),
         |limit| {
             let used = slot_occupancy(artifacts, table, slot);
-            format!("{slot} ({used}/{})", limit.get())
+            if limit.reserved() == 0 {
+                format!("{slot} ({used}/{limit})")
+            } else {
+                format!(
+                    "{slot} ({used}/{limit}, {} reserved for ranked cases)",
+                    limit.reserved()
+                )
+            }
         },
     )
 }

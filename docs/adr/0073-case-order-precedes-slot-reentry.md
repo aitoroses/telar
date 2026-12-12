@@ -12,6 +12,8 @@ A protocol may declare a string or enum field as its order key. A step may decla
 
 The order is installation-wide. A case position takes precedence over its group's position. A group can be ranked before its first case opens. Clearing a case position restores group inheritance. Unranked cases follow ranked cases. Within a position, the existing prior visit, state entry and case id rules apply. Availability, wait checks and capacity still gate admission.
 
+The roster may reserve openings within a slot limit. Total occupancy stays bounded by the limit and unranked occupancy by the difference. A ranked occupant can fill an otherwise idle ordinary opening. Changes to order or adopted limits drain existing excess without evicting an occupant. The adoption fact carries the effective limit and reserve. Numeric limits keep their historical encoding and imply a zero reserve.
+
 ## Consequences
 
 The core has no issue tracker or role vocabulary. A protocol chooses its stable grouping field and who can order work. An installation with no ordering steps keeps its existing behavior. The order lives in the case table and changes through the same reducer as other state transitions.

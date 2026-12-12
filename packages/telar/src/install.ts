@@ -76,7 +76,7 @@ export interface InstallationConfigBase<
   readonly name: string;
   readonly seating?: Seating<Runners> | undefined;
   readonly sources?: SourcesConfig<Sources> | undefined;
-  readonly slots?: Readonly<Record<string, number>> | undefined;
+  readonly slots?: TelarSpecV1["roster"]["slots"];
   readonly diskBudgetBytes?: number | undefined;
   readonly sharedCaches?: Readonly<Record<string, { readonly maxBytes: number }>> | undefined;
 }
@@ -224,7 +224,7 @@ interface RuntimeConfigBase {
   readonly name: string;
   readonly seating?: Seating<readonly AnyRunner[]> | undefined;
   readonly sources?: SourcesConfig<readonly AnySource[]> | undefined;
-  readonly slots?: Readonly<Record<string, number>> | undefined;
+  readonly slots?: TelarSpecV1["roster"]["slots"];
   readonly diskBudgetBytes?: number | undefined;
   readonly sharedCaches?: Readonly<Record<string, { readonly maxBytes: number }>> | undefined;
 }
@@ -828,7 +828,9 @@ export function defineInstallation(
 
   const mergeConfigSlots = (compiled: TelarSpecV1, cfg: RuntimeConfigBase): TelarSpecV1 => {
     if (cfg.slots === undefined) return compiled;
-    const merged: Record<string, number> = { ...compiled.roster.slots };
+    const merged: Record<string, NonNullable<TelarSpecV1["roster"]["slots"]>[string]> = {
+      ...compiled.roster.slots,
+    };
     for (const [k, v] of Object.entries(cfg.slots)) {
       if (v !== undefined) merged[k] = v;
     }

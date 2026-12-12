@@ -54,7 +54,7 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 
 | Kind | `case_id` column | Payload fields |
 | --- | --- | --- |
-| `spec-adopted` | `NULL` | `previous`, `roster`. Optional: `slots` (map of slot name to adopted positive integer capacity; omitted when empty) |
+| `spec-adopted` | `NULL` | `previous`, `roster`. Optional: `slots` (map of slot name to adopted positive integer or `{ limit, reserved }` capacity; omitted when empty) |
 | `rules-adopted` | `NULL` | `rules` (a `rules_artifacts.rules_hash`) |
 | `case-moved` | moved case | `case_id`, `from` (the version the case ran), `to` (the adopted version, also the fact's `spec_version`). See [Case moves](#case-moves) |
 | `case-opened` | opened case | `case_id`, `protocol`, `origin` (`external`, `source`, `child-effect`, or `ack-missed`; a `source` origin's `(instance, key)` appears at most once on a trail), `data`. Optional: `parent`, `for_role`, `scope`, `links_bounds`, `tracks_delivery`, `send_origin`, `blind_case_bound` |

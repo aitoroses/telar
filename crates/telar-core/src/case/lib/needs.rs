@@ -912,6 +912,15 @@ pub(super) fn case_slot_sort_key<'a>(
     }
 }
 
+fn ordinary_occupancy(world @ (artifacts, table): NeedWorld<'_>, slot: &SlotName) -> u64 {
+    slot_candidates(table, slot)
+        .filter(|rec| {
+            case_occupies_slot(artifacts, rec, slot)
+                && super::ordering::rank(world, rec) == usize::MAX
+        })
+        .fold(0_u64, |acc, _| acc.saturating_add(1))
+}
+
 pub(super) fn slot_met(
     world @ (artifacts, table): NeedWorld<'_>,
     rec: &CaseRecord,
@@ -929,13 +938,23 @@ pub(super) fn slot_met(
         return false;
     }
     let my_key = slot_priority_key(world, rec, slot);
+    let ordinary_limit = limit.get().saturating_sub(limit.reserved());
+    let restricted = my_key.0 == usize::MAX && limit.reserved() > 0;
+    let mut ordinary = if restricted {
+        ordinary_occupancy(world, slot)
+    } else {
+        0
+    };
     let mut peers = 0_u64;
     for peer in slot_candidates(table, slot) {
         if is_higher_priority_ready_peer(world, (rec, peer), (slot, my_key), eval) {
             peers = peers.saturating_add(1);
+            if restricted && super::ordering::rank(world, peer) == usize::MAX {
+                ordinary = ordinary.saturating_add(1);
+            }
         }
     }
-    used.saturating_add(peers) < limit.get()
+    used.saturating_add(peers) < limit.get() && (!restricted || ordinary < ordinary_limit)
 }
 
 fn is_higher_priority_ready_peer(
@@ -1006,10 +1025,13 @@ fn peer_need_met(
         NeedSpec::Slot { slot } => {
             slot == target_slot
                 || case_occupies_slot(artifacts, peer, slot)
-                || table
-                    .slot_limits
-                    .get(slot)
-                    .is_none_or(|lim| slot_occupancy(artifacts, table, slot) < lim.get())
+                || table.slot_limits.get(slot).is_none_or(|lim| {
+                    slot_occupancy(artifacts, table, slot) < lim.get()
+                        && (lim.reserved() == 0
+                            || super::ordering::rank(world, peer) != usize::MAX
+                            || ordinary_occupancy(world, slot)
+                                < lim.get().saturating_sub(lim.reserved()))
+                })
         }
         NeedSpec::Check {
             check,

@@ -245,6 +245,37 @@ mod tests {
     }
 
     #[test]
+    fn reserved_opening_admits_only_ranked_work_and_replays() {
+        let mut spec = ordered_spec();
+        spec["roster"]["slots"]["build"] = json!({"limit":2,"reserved":1});
+        let mut eng = new_engine(admit(&spec));
+        let worker = bind_worker(&mut eng);
+        let holder = open_work(&mut eng, "a");
+        let waiting = open_work(&mut eng, "b");
+        let promoted = open_work(&mut eng, "c");
+        assert_eq!(eng.snapshot(&waiting).unwrap().state().as_str(), "queued");
+        let payload = data(&[
+            ("_tag", json!("Order")),
+            ("target", json!("group:c")),
+            ("position", json!("first")),
+            ("reason", json!("deadline")),
+        ]);
+        let admitted = eng
+            .admit_answer(&holder, &worker, DebtSubject::State, &payload)
+            .unwrap();
+        eng.submit_answer(&worker, admitted).unwrap();
+        assert_eq!(
+            eng.snapshot(&promoted).unwrap().state().as_str(),
+            "building"
+        );
+        submit_tag(&mut eng, &holder, &worker, "Done");
+        assert_eq!(eng.snapshot(&waiting).unwrap().state().as_str(), "building");
+        assert_replays(&eng);
+        spec["roster"]["slots"]["build"]["reserved"] = json!(3);
+        assert!(admit_err(&spec).iter().any(|e| e.contains("reserved")));
+    }
+
+    #[test]
     fn order_requires_a_declared_group_field_and_an_answer() {
         let mut spec = ordered_spec();
         spec["protocols"]["work"]["orderBy"] = json!("absent");

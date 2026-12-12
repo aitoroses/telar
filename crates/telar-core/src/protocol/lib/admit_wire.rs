@@ -638,7 +638,7 @@ fn convert_roster_slots(exact_roster: Option<&ExactJson>) -> Result<SlotLimits, 
         let limit = SlotLimit::from_exact(val).ok_or_else(|| {
             vec![wire_err(
                 &spath,
-                "slot capacity must be a positive safe integer",
+                "slot capacity must be a positive safe integer or {limit, reserved} with 0 <= reserved <= limit",
             )]
         })?;
         out.insert(name, limit);

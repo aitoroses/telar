@@ -115,7 +115,16 @@
           "type": "object",
           "description": "Effective per-slot capacities adopted with this spec. Omitted when empty (all slots unlimited).",
           "propertyNames": {"$ref": "#/$defs/name"},
-          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+          "additionalProperties": {
+            "oneOf": [
+              {"type":"integer","minimum":1,"maximum":9007199254740991},
+              {
+                "type":"object", "additionalProperties":false,
+                "required":["limit","reserved"],
+                "properties":{"limit":{"type":"integer","minimum":1,"maximum":9007199254740991},"reserved":{"type":"integer","minimum":0,"maximum":9007199254740991}}
+              }
+            ]
+          }
         }
       }
     },
