@@ -683,6 +683,15 @@ for seq, end, dur, _, spawns, head in c.execute('select * from host_passes where
 
 Pass 6350 launched the stub turn at its end, at 19:43:44.862. The turn ran off the pass and ended at 19:43:44.969, after pass 6350 had finished at 19:43:44.864 with the trail head at 16660. The next pass, 6351, ran from 19:43:47.894 to 19:43:50.569. It moved the head from 16660 to 16664, so it wrote the `limited` row 16664. The `claude-primary` turn (row 16676) started at 19:43:48, inside that same pass, which spawned two processes. The pass that collected the limited turn launched the next profile.
 
+**Sessions.** The conductor session read the `session` field of both rows read-only on the host and exported them to `~/.local/state/telar/telar/acp-cutover/part3-sessions.txt`:
+
+```text
+16664 limited sol session=stub-429 work=stub-429:turn-1
+16676 done claude-primary session=eb7650df-5ad0-46da-b102-3f0dd9fcf6cd work=eb7650df-5ad0-46da-b102-3f0dd9fcf6cd:turn-2
+```
+
+Each turn carries its own profile's session: `stub-429` is the session the stub opens on `session/new`, and the `claude-primary` turn opened a fresh session rather than loading the stub's ([Runners](../reference/runners.md#runtime-plugins): a profile never loads another profile's session).
+
 **usd on the limited row.** The invariant asks every recorded ACP turn for a usd reading. `acpRuntime` prices a turn from the usage the adapter reports, and it keeps that reading on a `limited` turn whenever the JSON-RPC error carries usage in its `data` ([Runners](../reference/runners.md#runtime-plugins), Pricing). The stub's 429 carries only `retryAfter`, so row 16664 has no usage and no usd. That is absent, not zero, and it comes from the stub: no model ran in that turn. A real provider limit that reports usage keeps its usd.
 
 A limited turn on the runtime fails over to the next profile in the same host pass and on the same seat, so Part 3 holds. The limit came from the labelled stub, not from a real provider.
