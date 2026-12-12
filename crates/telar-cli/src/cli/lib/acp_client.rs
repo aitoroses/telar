@@ -431,7 +431,7 @@ fn resolve_acp_outcome<'a, S: TrailStore, C: Clock>(
     let val = match reg.call_runtime(eng, seat, "runtime:outcome", payload.clone()) {
         Ok(v) => v,
         Err(_) if asked.is_some() || cancelled || settled => Value::Null,
-        Err(e) => return Err(e),
+        Err(e) => undeclared_runtime_outcome((reg, eng), seat, payload).ok_or(e)?,
     };
     let outcome = if asked.is_some() {
         WorkOutcome::Asked
@@ -449,6 +449,25 @@ fn resolve_acp_outcome<'a, S: TrailStore, C: Clock>(
         outcome,
         asked,
     })
+}
+
+fn undeclared_runtime_outcome<S: TrailStore, C: Clock>(
+    (reg, eng): (&RunnerRegistry<'_>, &Engine<S, C>),
+    seat: &str,
+    payload: &Value,
+) -> Option<Value> {
+    let runtime = jstr(payload, "/runtime")?;
+    let declared = reg
+        .call_runtime(eng, seat, "install:runtimes", json!({}))
+        .ok()?;
+    let listed = declared
+        .as_array()?
+        .iter()
+        .any(|id| id.as_str() == Some(runtime));
+    let reason = format!(
+        "RUNTIME_UNDECLARED: the installation no longer declares runtime {runtime}, so this turn's outcome cannot be read"
+    );
+    (!listed).then(|| json!({ "kind": "failed", "reason": reason }))
 }
 
 fn parse_turn_outcome(val: &Value, outcome: WorkOutcome) -> AcpTurnOutcome {

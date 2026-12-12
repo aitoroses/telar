@@ -327,19 +327,19 @@ impl FilesPower {
             Err(FilesError::NotFound { .. }) => return Ok(Vec::new()),
             Err(err) => return Err(err),
         };
-        let entries = fs::read_dir(&target).map_err(|err| FilesError::Io {
+        let io_error = |err: io::Error| FilesError::Io {
             message: err.to_string(),
-        })?;
+        };
+        let entries = fs::read_dir(&target).map_err(io_error)?;
         let mut names = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(|err| FilesError::Io {
-                message: err.to_string(),
-            })?;
+            let entry = entry.map_err(io_error)?;
             let path = entry.path();
             reject_if_symlink(&path)?;
-            let meta = fs::symlink_metadata(&path).map_err(|err| FilesError::Io {
-                message: err.to_string(),
-            })?;
+            let meta = match fs::symlink_metadata(&path) {
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                other => other.map_err(io_error)?,
+            };
             if !meta.is_dir()
                 && !meta.file_type().is_symlink()
                 && let Some(name) = entry.file_name().to_str()

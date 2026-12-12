@@ -16,12 +16,7 @@ impl HostSession {
         clock: &dyn Clock,
         err: &mut impl Write,
     ) -> Result<PassStats, String> {
-        if !self.has_turns() {
-            let _ = self.reload_if_changed(err)?;
-        } else if !self.loaded.fingerprint_matches() {
-            self.collect_turns(clock, err, self.turns.mode())?;
-            return Ok(PassStats::default());
-        }
+        let _ = self.reload_if_changed(err)?;
         self.run_loaded_pass_with_clock(clock, err)
     }
 
@@ -91,7 +86,9 @@ impl HostSession {
     fn collect_held(&mut self, clock: &dyn Clock, err: &mut impl Write) -> Result<(), String> {
         let _ = self.sync_or_open(err)?;
         let opened = self.opened.as_mut().ok_or("HOST_ERROR: trail not open")?;
-        let pass = (&[][..], &mut self.turns);
-        run_seat_turn_pass(&self.loaded.config, &self.home, clock, (opened, err), pass).map(drop)
+        let loaded = &self.loaded;
+        let current: &dyn Fn() -> bool = &|| loaded.fingerprint_matches();
+        let pass = (&[][..], &mut self.turns, current);
+        run_seat_turn_pass(&loaded.config, &self.home, clock, (opened, err), pass).map(drop)
     }
 }

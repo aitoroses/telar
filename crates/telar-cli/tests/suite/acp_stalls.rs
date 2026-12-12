@@ -1,5 +1,9 @@
 #[cfg(test)]
-mod tests {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
+)]
+pub(crate) mod tests {
     use crate::acp_runtime::tests::{
         Steps, ZombieFifoGuard, install_acp_reviewer, mkfifo_via_power, read_seat_state_json,
         read_turn_json,
@@ -160,7 +164,7 @@ for raw in sys.stdin:
         assert!(is_pgid_gone(pgid));
     }
 
-    struct HostGuard(Child);
+    pub(crate) struct HostGuard(Child);
 
     impl Drop for HostGuard {
         fn drop(&mut self) {
@@ -169,7 +173,7 @@ for raw in sys.stdin:
         }
     }
 
-    fn spawn_host(w: &World, args: &[&str]) -> HostGuard {
+    pub(crate) fn spawn_host(w: &World, args: &[&str]) -> HostGuard {
         let child = telar_process()
             .args(args)
             .current_dir(&w.dir)

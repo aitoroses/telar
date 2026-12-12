@@ -228,9 +228,6 @@ impl HostSession {
         err: &mut impl Write,
     ) -> Result<PassStats, String> {
         let started_ms = clock.now_utc_ms().as_i64();
-        if !self.loaded.fingerprint_matches() {
-            return Ok(PassStats::default());
-        }
         let replayed_before = match self.sync_or_open(err) {
             Ok(before) => before,
             Err(msg) => {
@@ -489,7 +486,7 @@ fn execute_opened_pass(
     let keep_going = adopt_and_move_for_host(opened, (&config.spec, &loaded.module, home), || {
         loaded.fingerprint_matches()
     })?;
-    if !keep_going {
+    if !keep_going || !loaded.fingerprint_matches() {
         return Ok(0);
     }
     let (attempted_displaced, displaced_spawns) =
@@ -504,7 +501,8 @@ fn execute_opened_pass(
     else {
         return Ok(displaced_spawns);
     };
-    let pass_turns = (seats.as_slice(), &mut *turns);
+    let current: &dyn Fn() -> bool = &|| loaded.fingerprint_matches();
+    let pass_turns = (seats.as_slice(), &mut *turns, current);
     let turn_spawns = run_seat_turn_pass(config, home, clock, (opened, &mut *err), pass_turns)?;
     let ended_spawns = close_ended_seats(
         opened,

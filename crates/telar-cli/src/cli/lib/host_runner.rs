@@ -1,9 +1,9 @@
+pub(super) use self::turn_pass::run_seat_turn_pass;
 use self::turn_pass::{
-    PassEnv, adopt_collected_turn, collect_turns, join_turns, mark_turn_exit_unproven, run_one_seat,
+    adopt_collected_turn, launch_runtime_turn, mark_turn_exit_unproven, pin_lease_account,
+    prepare_fresh_turn,
 };
-use super::acp_client::{
-    AcpRunOut, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn, prepare_acp_turn,
-};
+use super::acp_client::{AcpRunOut, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn};
 use super::ask::find_seat_ask_since;
 use super::config::{HostConfig, ProfileConfig, SeatingConfig, SeatingMode};
 use super::draft::{OpenedTrail, engine_err};
@@ -12,7 +12,7 @@ use super::home::{
     RUNNER_FAILURE_STUCK_PASSES, RunnerErrorRecord, SeatRootPaths, SeatRunnerEntry,
     SeatRunnerRoute, awaited_check_key, runner_notice_key,
 };
-use super::host::{HostMode, bind_configured_seat, is_manual_role};
+use super::host::{bind_configured_seat, is_manual_role};
 use super::host_lease::{self, Admission};
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
@@ -507,47 +507,6 @@ fn finish_seat_pass(
         Err(SeatPassError::Host(e)) if is_seat_busy(&e) => deferred(err, seat, &e).map(|()| None),
         Err(SeatPassError::Host(e)) => Ok(Some(e)),
     }
-}
-
-pub(super) fn run_seat_turn_pass(
-    config: &HostConfig,
-    home: &InstallationHome,
-    clock: &dyn Clock,
-    (trail, err): (&mut OpenedTrail, &mut impl Write),
-    (seats, turns): (&[ActiveSeatInfo], &mut TurnPool),
-) -> Result<u64, String> {
-    let registry = RunnerRegistry::new(config, home);
-    let env = PassEnv {
-        config,
-        home,
-        clock,
-        registry: &registry,
-    };
-    let mut pending_notices = Vec::new();
-    let mut collected = BTreeSet::new();
-    let pool = (&mut *turns, &mut collected);
-    let mut pass_err = collect_turns(&env, (&mut *trail, &mut *err), pool, &mut pending_notices);
-    for seat in seats {
-        if !matches!(pass_err, Ok(None)) {
-            break;
-        }
-        let held = turns.is_holding() && !config.seating.effective_profiles(&seat.role).is_empty();
-        if held || turns.contains(&seat.id) || collected.contains(&seat.id) {
-            continue;
-        }
-        let (job, io) = ((seat.clone(), None), (&mut *trail, &mut *err));
-        pass_err = run_one_seat(&env, io, turns, job, &mut pending_notices);
-    }
-    if turns.mode() == HostMode::Once {
-        let joined = join_turns(&env, (&mut *trail, &mut *err), turns, &mut pending_notices);
-        pass_err = pass_err.and_then(|first| joined.map(|later| first.or(later)));
-    }
-    let migrated = migrate_legacy_stuck_notices(config, home, (trail, err));
-    let flushed = flush_pending_stuck_notices(config, home, (trail, err), &pending_notices);
-    if let Some(err) = pass_err? {
-        return Err(err);
-    }
-    migrated.and(flushed).map(|()| registry.runner_spawns())
 }
 
 fn normalize_case_ids(cases: &[CaseId]) -> Vec<CaseId> {
@@ -1698,6 +1657,7 @@ struct SeatPassCtx<'a> {
     profiles: &'a [ProfileConfig],
     options: &'a BTreeMap<String, ExactJson>,
     turns: &'a mut TurnPool,
+    current: &'a dyn Fn() -> bool,
     refused: Vec<RelayRefusal>,
     notes: Vec<String>,
     ended_under: bool,
@@ -2396,34 +2356,32 @@ fn execute_one_profile_turn(
     (prev, kind, digest): RuntimeWakeMeta<'_>,
     (attempted, rec_opt): (BTreeSet<String>, Option<TurnRecord>),
 ) -> Result<(), SeatPassError> {
+    if !ctx.turns.admits(&ctx.seat.id) {
+        return Ok(());
+    }
     let tb = state.completed_turns;
     let woken = normalize_case_ids(&ctx.seat.work_cases);
     let sref = profile_session_ref(ctx, state, profile);
     let prompt = runtime_turn_prompt(ctx, sref.as_deref(), kind, digest)?;
     let (seat, timeout) = (seat_context(ctx), ctx.config.seating.wake_timeout_ms);
     let (root, caches) = prepare_runtime_seat_dirs(ctx.home, &ctx.seat.id, ctx.config)?;
-    ctx.home
-        .write_seat_runner(&ctx.seat.id, &runtime_route(profile))?;
     let inp = (sref.as_deref(), prompt.as_str(), &root, &caches, timeout);
-    let (pv, mut req, dl, eff_prompt) =
-        match prepare_acp_turn((ctx.registry, &ctx.trail.engine), (&seat, profile), inp) {
-            Ok(p) => p,
-            Err(e) => {
-                return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e)
-                    .map(drop);
-            }
-        };
-    if state.lease.is_some() {
-        req.env.retain(|(key, _)| key != "TELAR_ACCOUNT");
-        req.env
-            .push(("TELAR_ACCOUNT".to_owned(), profile.account.clone()));
-    }
+    let Some(prepared) = prepare_fresh_turn(ctx, (&seat, profile), inp)? else {
+        return Ok(());
+    };
+    let (pv, mut req, dl, eff_prompt) = match prepared {
+        Ok(p) => p,
+        Err(e) => {
+            return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e)
+                .map(drop);
+        }
+    };
+    pin_lease_account(&mut req, state, profile);
     let start_seq = trail_head_seq(&ctx.trail.engine)?;
     let begun = begin_runtime_turn(ctx, state, (sref.as_deref(), digest, tb), (&woken, rec_opt));
     let Some(rec) = begun? else {
         return Ok(());
     };
-    ctx.registry.record_spawn();
     let worker = WorkerTurn {
         home: ctx.home.clone(),
         seat: ctx.seat.id.clone(),
@@ -2444,7 +2402,7 @@ fn execute_one_profile_turn(
         lease: state.lease.clone(),
     };
     let launch = (pv, req, dl, sref, eff_prompt);
-    Ok(ctx.turns.start(meta, worker, launch)?)
+    launch_runtime_turn(ctx, state, (prev, digest, tb), (meta, worker, launch))
 }
 
 fn finish_collected_turn(
@@ -2487,6 +2445,9 @@ fn collect_runtime_turn(
     if ctx.turns.is_holding() {
         let wake = (meta.prev.as_ref(), meta.digest.as_str());
         return fail_all_profiles_limited(ctx, &mut state, wake, limited);
+    }
+    if !(ctx.current)() {
+        return Ok(());
     }
     let Some((kind, digest)) = refresh_after_limited_turn(ctx)? else {
         return Ok(());

@@ -2,6 +2,7 @@
 mod pool {
     use crate::cli::lib::Streams;
     use crate::cli::lib::args::Format;
+    use crate::cli::lib::config_update::cmd_update;
     use crate::cli::lib::crash_seam_test::crash_seam::GateAt;
     use crate::cli::lib::draft::{TrailMode, open_home_trail};
     use crate::cli::lib::home::InstallationHome;
@@ -13,7 +14,7 @@ mod pool {
         test_cli_env, work_recorded,
     };
     use crate::cli::lib::seat_hold::{SeatHoldFile, claim_seat_hold};
-    use crate::cli::lib::turn_pool::{CancelReason, DETACH_WAIT};
+    use crate::cli::lib::turn_pool::{CancelReason, DETACH_WAIT, NewTurns};
     use crate::cli::lib::turn_pool_test::write_gate::{SeatWrite, hold_write};
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use core::time::Duration;
@@ -43,33 +44,104 @@ mod pool {
     }
 
     #[test]
-    fn a_config_saved_after_the_defer_check_is_not_loaded_while_a_turn_runs() {
-        let root = scratch("host-reload-window").unwrap();
+    fn a_config_saved_after_the_reload_check_starts_no_seat_under_the_old_settings() {
+        let root = scratch("host-stale-launch").unwrap();
         let env = test_cli_env(&root);
         let (team, home, _cnt) = gated_team(&root, &env);
-        let (gone, release) = hold_after_group_gone();
         let mut session = open_session(&team, &home);
-        session_pass(&mut session, 1_797_069_600_000);
-        gone.recv().unwrap();
-        let seen = root.join("seen");
-        fs::create_dir_all(&seen).unwrap();
+        session.hold_turns(NewTurns::Hold);
+        pass(&mut session, 1_797_069_595_000);
+        assert!(!session.has_turns());
+        session.hold_turns(NewTurns::Start);
+        let saved = root.join("saved");
+        fs::create_dir_all(&saved).unwrap();
         for entry in fs::read_dir(&team).unwrap() {
             let path = entry.unwrap().path();
             if path.is_file() {
-                fs::copy(&path, seen.join(path.file_name().unwrap())).unwrap();
+                fs::copy(&path, saved.join(path.file_name().unwrap())).unwrap();
             }
         }
-        session.loaded.config.checkout_dir = seen;
-        let cfg = fs::read_to_string(team.join("telar.config.ts")).unwrap();
+        let cfg = fs::read_to_string(saved.join("telar.config.ts")).unwrap();
         let (head, _) = cfg.split_once("worker: {").unwrap();
         let manual = format!("{head}worker: {{ manual: true }} }} }} }} as never);\n");
-        fs::write(team.join("telar.config.ts"), manual).unwrap();
+        fs::write(saved.join("telar.config.ts"), manual).unwrap();
+        session.loaded.config.checkout_dir = saved;
 
+        pass(&mut session, 1_797_069_600_000);
+        assert!(!session.has_turns());
+        session.loaded.config.checkout_dir = team;
         pass(&mut session, 1_797_069_605_000);
-        release.send(()).unwrap();
-        let mut session = session.join_turns();
-        pass(&mut session, 1_797_069_610_000);
-        assert_eq!(work_recorded(&home), 1);
+        assert!(session.has_turns());
+        session
+            .fail_pass(
+                &ManualClock::new(TimestampMs::new(1_797_069_610_000)),
+                &mut Vec::new(),
+            )
+            .unwrap();
+    }
+
+    fn three_seat_team_saving_on_the_second_start(root: &Path) -> (PathBuf, InstallationHome) {
+        let env = test_cli_env(root);
+        let (team, home, _cnt) = gated_team(root, &env);
+        let inst = fs::read_to_string(team.join("installation.ts")).unwrap();
+        let save = "start(input, powers) { if (input.seat.seat === \"s-000002\") powers.files.write(\"logs\", \"telar.config.ts\", \"saved mid-pass\\n\"); return {";
+        fs::write(
+            team.join("installation.ts"),
+            inst.replacen("start(input) { return {", save, 1),
+        )
+        .unwrap();
+        let cfg = fs::read_to_string(team.join("telar.config.ts")).unwrap();
+        let one = "{ kind: \"open\", protocol: \"review\", data: { title: \"Unresolved crash\" } }";
+        let three = ["A", "B", "C"]
+            .map(|t| one.replace("Unresolved crash", t))
+            .join(", ");
+        fs::write(team.join("telar.config.ts"), cfg.replacen(one, &three, 1)).unwrap();
+        let mut streams = Streams {
+            out: &mut Vec::new(),
+            err: &mut Vec::new(),
+            format: Format::Text,
+        };
+        assert_eq!(
+            cmd_update(&team, &env, &mut streams).unwrap(),
+            ExitCode::SUCCESS
+        );
+        (team, home)
+    }
+
+    #[test]
+    fn a_config_saved_inside_a_seat_start_launches_neither_that_seat_nor_a_later_one() {
+        let root = scratch("host-save-between-seats").unwrap();
+        let (team, home) = three_seat_team_saving_on_the_second_start(&root);
+        let mut session = open_session(&team, &home);
+        session.hold_turns(NewTurns::Hold);
+        pass(&mut session, 1_797_069_595_000);
+        session.hold_turns(NewTurns::Start);
+        let logs = root.join("state/telar/acme/roots/logs");
+        fs::create_dir_all(&logs).unwrap();
+        for entry in fs::read_dir(&team).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                fs::copy(&path, logs.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        session.loaded.config.checkout_dir = logs;
+
+        pass(&mut session, 1_797_069_600_000);
+        assert!(session.turns.contains("s-000001"));
+        assert!(home.read_turn("s-000001").unwrap().is_some());
+        for seat in ["s-000002", "s-000003"] {
+            assert!(!session.turns.contains(seat));
+            assert!(home.read_turn(seat).unwrap().is_none());
+            assert!(home.read_seat_runner(seat).unwrap().is_none());
+            let state = home.read_seat_state(seat).unwrap();
+            assert_eq!(state.in_flight_cases, Vec::<String>::new());
+        }
+        session
+            .fail_pass(
+                &ManualClock::new(TimestampMs::new(1_797_069_605_000)),
+                &mut Vec::new(),
+            )
+            .unwrap();
     }
 
     #[test]
