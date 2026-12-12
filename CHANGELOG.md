@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.23.0](https://github.com/aitoroses/telar/compare/v6.22.0...v6.23.0) (2026-12-12)
+
+
+### Features
+
+* **cli,sdk:** harden mixed legacy-runner and ACP profile seating ([#590](https://github.com/aitoroses/telar/issues/590)) ([b11e8e1](https://github.com/aitoroses/telar/commit/b11e8e1da79431f91dd680c6d86295e209f42d54)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+* **cli:** harden persistent multi-case ACP seats and cost attribution ([#588](https://github.com/aitoroses/telar/issues/588)) ([38dea76](https://github.com/aitoroses/telar/commit/38dea761222ad07ee9fb81a6c17326615cf3a4f2))
+
 ## [6.22.0](https://github.com/aitoroses/telar/compare/v6.21.0...v6.22.0) (2026-12-12)
 
 
