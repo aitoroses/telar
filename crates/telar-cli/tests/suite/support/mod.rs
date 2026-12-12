@@ -36,6 +36,16 @@ pub(super) fn telar_cmd() -> Command {
     Command::from_std(telar_process())
 }
 
+pub(super) fn without_ambient_telar(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    for (key, _) in env::vars_os() {
+        if key.to_string_lossy().starts_with("TELAR_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
 pub(super) fn shared_cache_dir(fallback: PathBuf) -> PathBuf {
     env::var_os("TELAR_TEST_CACHE_DIR").map_or(fallback, PathBuf::from)
 }

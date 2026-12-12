@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::{parse_refusal, telar_bin, telar_cmd};
+    use crate::support::{parse_refusal, telar_bin, telar_cmd, without_ambient_telar};
     use assert_cmd::Command;
     use predicates::prelude::PredicateBooleanExt;
     use predicates::str::contains;
@@ -465,7 +465,7 @@ export default cfg;
             .join("../../scripts/check-installation-compat.sh");
         let telar_bin = telar_bin().to_str().unwrap();
 
-        Command::new(&script)
+        without_ambient_telar(&script)
             .args([telar_bin, ok_file.to_str().unwrap()])
             .env("HOME", &poison)
             .env("XDG_CONFIG_HOME", poison.join("c"))
@@ -479,7 +479,7 @@ export default cfg;
             .stdout(contains("CHECKED demo (1 scenarios, replay ok"));
         assert_eq!(fs::read_dir(&poison).unwrap().count(), 0);
 
-        let bad_out = Command::new(&script)
+        let bad_out = without_ambient_telar(&script)
             .args([telar_bin, bad_file.to_str().unwrap()])
             .assert()
             .failure()
