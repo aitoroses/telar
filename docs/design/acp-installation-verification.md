@@ -392,7 +392,7 @@ patching file accounts.ts
 CHECKED telar (3 scenarios, replay ok)
 ```
 
-The host has been ok since the restart. No verifier seat had bound on the runtime yet. When the stall fix ships and the installation runs it, the deadline returns to 2 hours as a new change in this log.
+This reload itself stalled the host a second time, with five ACP turns in flight; the conductor session restarted it, and passes resumed at 16:12:29 UTC on the 30-minute config (see [Failures](#the-host-stopped-completing-passes-during-an-acp-turn)). No verifier seat had bound on the runtime yet. When the stall fix ships and the installation runs it, the deadline returns to 2 hours as a new change in this log.
 
 ### Change 6: lead on the runtime
 
@@ -416,7 +416,7 @@ The installation config has no `lead` entry, so the lead takes the default `seat
 Steps:
 
 1. Wait until both fixes are released, guild pins that telar, and the installation runs it (`telar status` shows the version).
-2. Pre-move check, run right before applying: no lead case is open and no lead seat runs a turn.
+2. Pre-move check, run right before applying: no lead case is open and no lead seat runs a turn. Until the stall fix runs on the installation, also apply only when no runtime turn of any role is in flight, or apply together with a host restart (see [Failures](#the-host-stopped-completing-passes-during-an-acp-turn)).
 
    ```sh
    for r in reviewer builder verifier lead; do echo "== $r"; telar cases --waiting-on $r --flat --wide; done
@@ -583,4 +583,13 @@ Every builder and verifier seat on the runtime hits this. A test that runs `tela
 
 ### The host stopped completing passes during an ACP turn
 
-After change 5, while an ACP builder turn ran, the host stopped completing passes for about 12 minutes, so no other seat, gate or merge advanced. The conductor session restarted the host, and it has been ok since. Turns already run off the host pass (telar 6.29.0) and a stalled adapter is torn down after the cancel grace (telar 6.30.0), so a pass still blocks on a running turn somewhere. A fix is ordered: a host pass never blocks on a running ACP turn. Until it ships, change 3b caps every turn at 30 minutes.
+The host stalled twice after change 5, each time with ACP turns in flight, and the conductor session restarted it both times:
+
+| Stall | Began (UTC) | Turns in flight | Restart (UTC) | Passes resumed (UTC) |
+| --- | --- | --- | --- | --- |
+| 1 | about 12 minutes before the first restart | an ACP builder turn | before 16:07 | after the restart |
+| 2 | 16:07:34, right after the change 3b reload | five | 16:12:09 | 16:12:29, on the 30-minute config |
+
+Both stalls began within 3 s of a config reload while runtime turns ran, and reloads with no turn running never stalled. The second restart cut the five turns in flight. During the second stall, `telar status` kept reporting the host `ok` for more than 4 minutes with no pass completed.
+
+Turns already run off the host pass (telar 6.29.0) and a stalled adapter is torn down after the cancel grace (telar 6.30.0), so the config reload path still waits on running turns. A fix is ordered: a host pass never blocks on a running ACP turn. Until it runs on the installation, every host change is applied only with no runtime turn in flight, or together with a host restart, and change 3b caps every turn at 30 minutes.
