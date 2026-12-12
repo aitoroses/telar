@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.20.0](https://github.com/aitoroses/telar/compare/v6.19.0...v6.20.0) (2026-12-12)
+
+
+### Features
+
+* **cli,sdk:** add per-seat workspace roots, owner sweep, and capped shared caches ([#582](https://github.com/aitoroses/telar/issues/582)) ([8472835](https://github.com/aitoroses/telar/commit/8472835b394fc411e5e8104ee1c5a65b29c3c0d4))
+
 ## [6.19.0](https://github.com/aitoroses/telar/compare/v6.18.0...v6.19.0) (2026-12-12)
 
 
