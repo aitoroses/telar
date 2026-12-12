@@ -7,7 +7,8 @@ use core::time::Duration;
 use rustix::io::{FdFlags, fcntl_setfd};
 use signal_hook::consts::{SIGINT, SIGQUIT};
 use signal_hook::flag;
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -238,7 +239,7 @@ fn launch_error(req: &CommandRequest, code: u8) -> ProcessError {
     }
 }
 
-fn split_gate() -> Result<(OwnedFd, UnixStream), ProcessError> {
+fn split_gate() -> Result<(OwnedFd, File), ProcessError> {
     let (a, b) = UnixStream::pair().map_err(|err| io_error(err.to_string()))?;
     let (gate, parent) = if a.as_raw_fd() < b.as_raw_fd() {
         (a, b)
@@ -251,10 +252,10 @@ fn split_gate() -> Result<(OwnedFd, UnixStream), ProcessError> {
         return Err(io_error(String::from(message)));
     }
     fcntl_setfd(&gate, FdFlags::empty()).map_err(|err| io_error(err.to_string()))?;
-    Ok((gate, parent))
+    Ok((gate, File::from(OwnedFd::from(parent))))
 }
 
-fn spawn_gated(req: &CommandRequest) -> Result<(Child, UnixStream), ProcessError> {
+fn spawn_gated(req: &CommandRequest) -> Result<(Child, File), ProcessError> {
     let (gate, parent) = split_gate()?;
     let script = gate_script(gate.as_raw_fd());
     let head = ["-c", &script, "telar-attach-gate", &req.executable].map(String::from);
@@ -284,15 +285,11 @@ pub(super) fn attach_inherited_verified(
         drop(child.wait());
         return Err(io_error(message));
     }
-    let mut exec_failed = Vec::new();
-    let read = gate.read_to_end(&mut exec_failed);
-    drop(gate);
+    let exec_failed = io::copy(&mut gate, &mut io::sink());
     let code = wait_raw_code(&mut child)?;
-    read.map_err(|err| io_error(err.to_string()))?;
-    if exec_failed.is_empty() {
-        Ok(ExitCode::from(code))
-    } else {
-        Err(launch_error(req, code))
+    match exec_failed.map_err(|err| io_error(err.to_string()))? {
+        0 => Ok(ExitCode::from(code)),
+        _ => Err(launch_error(req, code)),
     }
 }
 
