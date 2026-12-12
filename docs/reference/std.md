@@ -242,3 +242,17 @@ export const config = machine.config(settings);
 A standard [installation](../learn/01-why-telar.md#installation) for observing shared account capacity. Register provider adapters in the installation entry with `machine.withReaders` and export its `declare` and `call`. The host polls one source per enabled account. Missing readers report unavailable. The owner can run `telar query accounts` to see the latest observations.
 
 `machine.explain` takes the [configuration](std-types.md#machineconfig), the requesting installation, ordered groups of compatible accounts, current UTC milliseconds and observed account state. It filters access before returning reasons. Among eligible accounts in a group it prefers earlier spending tiers, then sooner resets, then input order. Its result is advisory. It grants no lease and starts no process.
+
+Each grant reserves the account's `perTurn` fraction in every window. The default is 0.05. An active lease counts against the turn limit even after its heartbeat deadline. A confirmed return frees the turn. Its quota reservation remains until a newer observation covers the return. A provider cooldown still applies after that observation.
+
+The installation opens a standing `capacity` case. The owner can answer `pause`, `reserve`, `limit` or `setSpendingOrder`. List a subset in `delegate` to let a manual delegate answer those kinds. A reserve can only increase protection and a limit can only lower the configured turn count. Reducing the limit lets running turns finish.
+
+For example, to pause an account for five minutes, submit this answer on the capacity case using the authorized seat.
+
+```json
+{"kind":"pause","account":"account-a","reason":"Drain running work","expires":{"kind":"duration","ms":300000}}
+```
+
+A deadline uses `{kind:"deadline", at}` in UTC milliseconds. For a reset use `{kind:"reset", account, window, at}` with the reset instant from the named window. Later observations cannot extend that deadline. Expired decisions drop out on the next request. The allocator recomputes policy from current configuration and remaining decisions.
+
+Use `telar query overrides --json` for decision history and `telar query leases --json` for the grant and latest renewal or return. The shared installation's owner sees the full trail. The delegate sees the capacity case through its seat. Register any reader capabilities as the second argument to `machine.withReaders` and grant only the powers the adapter needs.

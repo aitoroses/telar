@@ -38,6 +38,7 @@ export type QuotaReader = (account: string, nowMs: number, powers: WorldPowers) 
 
 export interface MachineConfig {
   readonly name: string;
+  readonly delegate?: readonly Decision[];
   readonly capacity: { readonly turns: number };
   readonly accounts: Readonly<
     Record<
@@ -101,8 +102,8 @@ function validate(cfg: MachineConfig) {
   const problems: { path: string; message: string; fix: string }[] = [];
   const issue = (path: string, fix: string) =>
     problems.push({ path, message: "Invalid capacity configuration", fix });
-  const accounts = cfg.accounts;
-  if (!positive(cfg.capacity.turns)) issue("capacity.turns", "Choose a positive integer");
+  const accounts = cfg.accounts ?? {};
+  if (!positive(cfg.capacity?.turns)) issue("capacity.turns", "Choose a positive integer");
   for (const [id, account] of Object.entries(accounts)) {
     if (!identifier(id) || !identifier(account.provider))
       issue("accounts." + id, "Use a valid account and provider id");
@@ -111,9 +112,13 @@ function validate(cfg: MachineConfig) {
       account.cap === 0 ||
       !fraction(account.reserve ?? 0) ||
       !fraction(account.perTurn ?? 0.05) ||
-      (account.perTurn ?? 0.05) <= 0
+      (account.perTurn ?? 0.05) <= 0 ||
+      (account.perTurn ?? 0.05) > account.cap
     )
-      issue("accounts." + id, "Choose a positive cap and a reserve between zero and one");
+      issue(
+        "accounts." + id,
+        "Use positive perTurn up to the cap and a reserve between zero and one",
+      );
   }
   const check = (path: string, ids: readonly string[]) => {
     if (
@@ -123,10 +128,26 @@ function validate(cfg: MachineConfig) {
     )
       issue(path, "List distinct declared accounts");
   };
-  for (const [id, entry] of Object.entries(cfg.installations)) {
-    check("installations." + id + ".accounts", entry.accounts);
+  for (const [id, entry] of Object.entries(cfg.installations ?? {})) {
+    if (!Array.isArray(entry.accounts))
+      issue("installations." + id + ".accounts", "Supply an array of account ids");
+    else check("installations." + id + ".accounts", entry.accounts);
+  }
+  if (
+    cfg.delegate &&
+    (new Set(cfg.delegate).size !== cfg.delegate.length ||
+      cfg.delegate.some((d) => !decisions.includes(d)))
+  )
+    issue("delegate", "Choose distinct capacity decisions");
+  if (!cfg.policy?.quota || !cfg.policy.leases || !Array.isArray(cfg.policy.spend)) {
+    issue("policy", "Provide spending tiers, quota freshness and lease timing");
+    return problems;
   }
   const { spend, quota, leases } = cfg.policy;
+  if (!spend.every(Array.isArray)) {
+    issue("policy.spend", "Supply an array of account tiers");
+    return problems;
+  }
   if (spend.length > 0) check("policy.spend", spend.flat());
   if (spend.some((tier) => tier.length === 0)) issue("policy.spend", "Remove empty tiers");
   if (
@@ -268,6 +289,7 @@ const lease = protocol("lease", {
     installation: reference,
     seat: reference,
     turn: reference,
+    explanation: t.optional(t.string()),
     account: reference,
     expiresAt: t.int({ min: 1 }),
   }),
@@ -289,6 +311,7 @@ const lease = protocol("lease", {
 interface Allocation extends Pick<CapacityRequest, "installation" | "groups" | "nowMs"> {
   readonly config: MachineConfig;
   readonly active: readonly { account: string; expiresAt: number }[];
+  readonly overrides?: readonly Override[];
   readonly returned: readonly { account: string; at: number; limitedUntil?: number }[];
   readonly observations: readonly { account: string; reading: string; at: number }[];
 }
@@ -334,6 +357,15 @@ function allocationInput(raw: unknown): raw is Allocation {
   )
     return false;
   return (
+    (raw["overrides"] === undefined ||
+      (Array.isArray(raw["overrides"]) &&
+        raw["overrides"].every(
+          (v: unknown) =>
+            record(v) &&
+            typeof v["kind"] === "string" &&
+            Number.isSafeInteger(v["at"]) &&
+            record(v["data"]),
+        ))) &&
     typeof raw["installation"] === "string" &&
     Number.isSafeInteger(raw["nowMs"]) &&
     Array.isArray(raw["groups"]) &&
@@ -363,9 +395,114 @@ function allocationInput(raw: unknown): raw is Allocation {
     )
   );
 }
+interface Override {
+  readonly kind: string;
+  readonly at: number;
+  readonly data: Readonly<Record<string, unknown>>;
+}
+function effectivePolicy(input: Allocation) {
+  const cfg = input.config;
+  const accounts = { ...cfg.accounts };
+  const paused = new Map<string, number>();
+  let turns = cfg.capacity.turns;
+  let spend = cfg.policy.spend;
+  for (const { at, kind, data } of input.overrides ?? []) {
+    const end = data["expires"];
+    if (!record(end)) continue;
+    const expiry = end["kind"] === "duration" && positive(end["ms"]) ? at + end["ms"] : end["at"];
+    if (
+      end["kind"] === "reset" &&
+      (typeof end["window"] !== "string" ||
+        typeof end["account"] !== "string" ||
+        !Object.hasOwn(accounts, end["account"]))
+    )
+      continue;
+    if (!positive(expiry) || expiry <= input.nowMs || at > input.nowMs) continue;
+    const id = data["account"];
+    if (kind === "limit" && positive(data["turns"]))
+      turns = Math.min(cfg.capacity.turns, data["turns"]);
+    if (kind === "setSpendingOrder" && Array.isArray(data["order"])) {
+      const order: unknown[] = data["order"];
+      if (
+        order.length &&
+        new Set(order).size === order.length &&
+        order.every((key): key is string => typeof key === "string" && Object.hasOwn(accounts, key))
+      )
+        spend = order.map((key) => [key]);
+    }
+    if (typeof id !== "string" || !Object.hasOwn(accounts, id)) continue;
+    const base = cfg.accounts[id];
+    if (!base) continue;
+    if (kind === "pause") paused.set(id, expiry);
+    if (kind === "reserve" && typeof data["fraction"] === "number" && fraction(data["fraction"]))
+      accounts[id] = { ...base, reserve: Math.max(base.reserve ?? 0, data["fraction"]) };
+  }
+  return {
+    cfg: { ...cfg, capacity: { turns }, accounts, policy: { ...cfg.policy, spend } },
+    paused,
+  };
+}
+const owner = role("owner", { view: "all" });
+const delegate = role("delegate", { view: "lineage" });
+const deadline = t.int({ min: 1 });
+const expiry = {
+  reason: reference,
+  expires: t.union(
+    {
+      duration: { ms: deadline },
+      deadline: { at: deadline },
+      reset: { account: reference, window: reference, at: deadline },
+    },
+    { tag: "kind" },
+  ),
+};
+const decision = contract(
+  "capacity-change",
+  t.union(
+    {
+      pause: { ...expiry, account: reference },
+      reserve: { ...expiry, account: reference, fraction: t.number({ min: 0, max: 1 }) },
+      limit: { ...expiry, turns: t.int({ min: 1 }) },
+      setSpendingOrder: { ...expiry, order: t.array(reference, { nonEmpty: true }) },
+      close: { reason: reference },
+    },
+    { tag: "kind" },
+  ),
+);
+const decisions = ["pause", "reserve", "limit", "setSpendingOrder"] as const;
+type Decision = (typeof decisions)[number];
+function control(cfg: MachineConfig) {
+  const changes = bound("changes", { max: 1000000, onLimit: owner });
+  return protocol("capacity", {
+    data: fields({}),
+    states: ["open", "closed"],
+    start: "open",
+    final: ["closed"],
+    standing: ["open"],
+    steps: [
+      step("close", {
+        from: "open",
+        to: "closed",
+        optional: true,
+        needs: [answer(owner, decision, ["close"])],
+      }),
+      ...decisions.map((kind) =>
+        step(kind === "setSpendingOrder" ? "spend" : kind, {
+          from: "open",
+          to: "open",
+          optional: true,
+          bound: changes,
+          needs: [
+            answer(cfg.delegate?.includes(kind) ? [owner, delegate] : [owner], decision, [kind]),
+          ],
+        }),
+      ),
+    ],
+  });
+}
 function allocate(input: unknown) {
   if (!allocationInput(input)) throw new Error("Invalid allocation request");
-  const cfg = input.config;
+  const { cfg, paused } = effectivePolicy(input);
   const timing = cfg.policy.leases;
   if (input.active.length >= cfg.capacity.turns)
     return {
@@ -388,7 +525,10 @@ function allocate(input: unknown) {
       }
     }
     const returned = input.returned.filter((item) => item.account === id);
-    const limitedUntil = returned.reduce((at, item) => Math.max(at, item.limitedUntil ?? 0), 0);
+    const limitedUntil = returned.reduce(
+      (at, item) => Math.max(at, item.limitedUntil ?? 0),
+      paused.get(id) ?? 0,
+    );
     const observed = reading.kind === "observed" ? reading.observedAt : 0;
     const outstanding =
       input.active.filter((item) => item.account === id).length +
@@ -403,7 +543,41 @@ function allocate(input: unknown) {
   return { ...timing, ...result, reason: result.preferred ? "granted" : "unavailable" };
 }
 
-function create(readers: Readonly<Record<string, QuotaReader>>): ResourceInstallation {
+const historyRow = schema<{ caseId: string; at: number; details: string }>((raw) => {
+  if (!record(raw)) return undefined;
+  const { caseId, at, details } = raw;
+  return typeof caseId === "string" && typeof at === "number" && typeof details === "string"
+    ? { caseId, at, details }
+    : undefined;
+});
+const historyColumns = { caseId: "id", at: "time", details: "text" } as const;
+const historyShow = ["caseId", "at", "details"] as const;
+const leasesView = defineView({
+  name: "leases",
+  summary: "Granted turns with their latest renewal or confirmed return",
+  sql: `SELECT o.case_id AS caseId,o.at_ms AS at,
+ json_object('grant',json_extract(o.payload,'$.data'),'latest',
+  (SELECT json_extract(a.payload,'$.payload') FROM facts a
+   WHERE a.kind='answer-recorded' AND a.case_id=o.case_id ORDER BY a.seq DESC LIMIT 1)) AS details
+ FROM facts o WHERE o.kind='case-opened' AND json_extract(o.payload,'$.protocol')='lease' ORDER BY o.seq DESC`,
+  row: historyRow,
+  columns: historyColumns,
+  show: historyShow,
+});
+const overridesView = defineView({
+  name: "overrides",
+  summary: "Capacity decisions with the expiry supplied by the answering seat",
+  sql: `SELECT a.case_id AS caseId,a.at_ms AS at,json_extract(a.payload,'$.payload') AS details
+ FROM facts a JOIN facts o ON o.case_id=a.case_id AND o.kind='case-opened'
+ WHERE a.kind='answer-recorded' AND json_extract(o.payload,'$.protocol')='capacity' ORDER BY a.seq DESC`,
+  row: historyRow,
+  columns: historyColumns,
+  show: historyShow,
+});
+function create(
+  readers: Readonly<Record<string, QuotaReader>>,
+  capabilities: readonly ("network" | "process" | "files")[] = [],
+): ResourceInstallation {
   const source = quotaSource(readers);
   const observation = protocol("observation", {
     states: ["received", "recorded"],
@@ -412,11 +586,15 @@ function create(readers: Readonly<Record<string, QuotaReader>>): ResourceInstall
     data: fields({ account: t.string({ nonEmpty: true }), reading: t.string({ nonEmpty: true }) }),
     steps: [step("record", { from: "received", to: "recorded" })],
   });
-  const owner = role("owner", { view: "all" });
+
   const configure = (cfg: MachineConfig) => ({
     name: cfg.name,
-    seating: { roles: { allocator: { manual: true } } },
-    capacity: { turns: cfg.capacity?.turns },
+    ...(cfg.delegate ? { delegate: cfg.delegate } : {}),
+    initialCases: [{ kind: "open", protocol: "capacity", data: {} }],
+    seating: {
+      roles: { allocator: { manual: true }, owner: { manual: true }, delegate: { manual: true } },
+    },
+    capacity: { turns: cfg.capacity?.turns ?? 0 },
     accounts: Object.fromEntries(
       Object.entries(cfg.accounts ?? {}).map(
         ([id, { provider, cap, reserve, enabled, perTurn }]) => [
@@ -434,7 +612,17 @@ function create(readers: Readonly<Record<string, QuotaReader>>): ResourceInstall
     installations: Object.fromEntries(
       Object.entries(cfg.installations ?? {}).map(([id, { accounts }]) => [id, { accounts }]),
     ),
-    policy: cfg.policy,
+    policy: {
+      spend: cfg.policy?.spend ?? [],
+      quota: {
+        refreshMs: cfg.policy?.quota?.refreshMs ?? 0,
+        staleAfterMs: cfg.policy?.quota?.staleAfterMs ?? 0,
+      },
+      leases: {
+        heartbeatMs: cfg.policy?.leases?.heartbeatMs ?? 0,
+        expiresAfterMs: cfg.policy?.leases?.expiresAfterMs ?? 0,
+      },
+    },
     ...(cfg.grants ? { grants: cfg.grants } : {}),
     sources: Object.fromEntries(
       Object.entries(cfg.accounts ?? {})
@@ -443,7 +631,11 @@ function create(readers: Readonly<Record<string, QuotaReader>>): ResourceInstall
           account,
           {
             source: sourceId,
-            options: { account, provider: v.provider, refreshMs: cfg.policy.quota.refreshMs },
+            options: {
+              account,
+              provider: v.provider,
+              refreshMs: cfg.policy?.quota?.refreshMs ?? 0,
+            },
             opens: { protocol: "observation", data: { account } },
           } as const,
         ]),
@@ -458,8 +650,9 @@ function create(readers: Readonly<Record<string, QuotaReader>>): ResourceInstall
   >({
     name: "machine",
     config: configure,
+    capabilities,
     sources: [source],
-    views: [accountsView],
+    views: [accountsView, leasesView, overridesView],
     fills: {
       "hook:machine.allocate": (args) => allocate(args),
       "hook:machine.send": (args) =>
@@ -469,19 +662,20 @@ function create(readers: Readonly<Record<string, QuotaReader>>): ResourceInstall
     },
     admit: validate,
     spec: (cfg) => {
+      const capacity = control(cfg);
       const roster: RosterInput = {
         seating: {},
-        bindings: { allocator: { by: "case" } },
+        bindings: { allocator: { by: "case" }, owner: { by: "all" }, delegate: { by: "case" } },
         caps: Object.fromEntries(Object.entries(cfg.accounts).map(([key, v]) => [key, v.cap])),
         grants: cfg.grants ?? {},
       };
       return installation({
         name: "machine",
-        roles: [owner, allocator],
+        roles: [owner, allocator, delegate],
         hooks: { send: "machine.send" },
         classes: [],
-        root: observation,
-        protocols: [observation, lease],
+        root: capacity,
+        protocols: [observation, lease, capacity],
         roster,
         rules: {
           capacity: cfg.capacity,

@@ -145,7 +145,7 @@ import type { MachineConfig } from "telar/std";
 export const capacity: MachineConfig["capacity"] = { turns: 2 };
 ```
 
-[Installation](../learn/01-why-telar.md#installation) settings for [shared capacity](std.md#machine). Each account names a provider and a cap in the interval (0, 1]. An optional reserve protects a fraction of the full allowance. Each installation lists the accounts it may request. Refresh, freshness and lease intervals use milliseconds. The source receives an account reference. Keep credentials outside configuration.
+[Installation](../learn/01-why-telar.md#installation) settings for [shared capacity](std.md#machine). Each account names a provider and a cap in the interval (0, 1]. An optional reserve protects a fraction of the full allowance. The perTurn fraction bounds new commitments. The delegate list grants specific capacity decisions. Each installation lists the accounts it may request. Refresh, freshness and lease intervals use milliseconds. The source receives an account reference. Keep credentials outside configuration.
 
 ### `QuotaReader`
 ```ts

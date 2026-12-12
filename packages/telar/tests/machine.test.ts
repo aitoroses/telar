@@ -7,6 +7,7 @@ import { machine, type MachineConfig, type QuotaReader } from "../src/std.js";
 
 const cfg: MachineConfig = {
   name: "machine",
+  delegate: ["pause"],
   capacity: { turns: 2 },
   accounts: {
     "account-a": { provider: "sample", cap: 0.8 },
@@ -206,6 +207,101 @@ it("records and replays quota without retaining extra provider fields", () => {
     expect(rows).toContain("account-b");
     expect(rows).toContain("0.31");
     expect(rows).not.toContain("sensitive-sample");
+    const answer = (seat: string, data: object) => {
+      writeFileSync(
+        join(dir, "answer.json"),
+        JSON.stringify({ reason: "Drain", expires: { kind: "duration", ms: 5000 }, ...data }),
+      );
+      return run("answer", "c-000001", "answer.json", "--seat", seat);
+    };
+    expect(() => answer("s-000001", { kind: "limit", turns: 1 })).toThrow();
+    expect(answer("s-000001", { kind: "pause", account: "account-a" })).toContain(
+      "ANSWER_RECORDED",
+    );
+    expect(answer("s-000002", { kind: "limit", turns: 1 })).toContain("ANSWER_RECORDED");
+    expect(run("query", "overrides", "--json")).toContain('"count":2');
+    expect(run("query", "leases", "--json")).toContain('"count":0');
     run("replay");
+  });
+});
+
+const sample = {
+  account: "account-a",
+  at: 100,
+  reading: JSON.stringify({
+    kind: "observed",
+    observedAt: 100,
+    windows: [{ id: "near", usedFraction: 0.72, resetsAt: 500 }],
+  }),
+};
+function allocate(changes: Record<string, unknown> = {}) {
+  return machine.call({
+    type: "call",
+    id: "1",
+    point: "hook:machine.allocate",
+    args: {
+      config: cfg,
+      installation: "alpha",
+      nowMs: 150,
+      groups: [["account-a", "account-b"]],
+      active: [],
+      returned: [],
+      observations: [sample],
+      ...changes,
+    },
+  });
+}
+describe("shared allocation", () => {
+  it("tracks outstanding reservations until a later reading covers a return", () => {
+    expect(allocate()).toMatchObject({ value: { preferred: "account-a" } });
+    expect(allocate({ active: [{ account: "account-a", expiresAt: 200 }] })).toMatchObject({
+      value: { reason: "unavailable" },
+    });
+    expect(allocate({ returned: [{ account: "account-a", at: 100 }] })).toMatchObject({
+      value: { reason: "unavailable" },
+    });
+    expect(allocate({ returned: [{ account: "account-a", at: 99 }] })).toMatchObject({
+      value: { preferred: "account-a" },
+    });
+    expect(
+      allocate({ returned: [{ account: "account-a", at: 99, limitedUntil: 220 }] }),
+    ).toMatchObject({ value: { reason: "unavailable", retryAt: 220 } });
+  });
+  it("holds the last turn after heartbeat loss", () => {
+    expect(
+      allocate({
+        active: [
+          { account: "account-a", expiresAt: 100 },
+          { account: "account-b", expiresAt: 300 },
+        ],
+      }),
+    ).toMatchObject({ value: { reason: "quarantined" } });
+  });
+  it("expires delegated decisions and drains existing grants", () => {
+    const pause = {
+      kind: "pause",
+      at: 100,
+      data: { account: "account-a", expires: { kind: "duration", ms: 100 } },
+    };
+    expect(allocate({ overrides: [pause] })).toMatchObject({
+      value: { reason: "unavailable", retryAt: 200 },
+    });
+    expect(allocate({ overrides: [pause], nowMs: 200 })).toMatchObject({
+      value: { preferred: "account-a" },
+    });
+    const limit = {
+      kind: "limit",
+      at: 100,
+      data: { turns: 1, expires: { kind: "deadline", at: 300 } },
+    };
+    expect(
+      allocate({ overrides: [limit], active: [{ account: "account-b", expiresAt: 260 }] }),
+    ).toMatchObject({ value: { reason: "capacity" } });
+    const reserve = {
+      kind: "reserve",
+      at: 120,
+      data: { account: "account-a", fraction: 0.4, expires: { kind: "deadline", at: 300 } },
+    };
+    expect(allocate({ overrides: [reserve] })).toMatchObject({ value: { reason: "unavailable" } });
   });
 });
