@@ -14,9 +14,9 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 | 3 | reviewer | A limited turn advances to the next profile in the same pass; telar-core names no adapter or account | pending |
 | 4 | reviewer | An ended seat's `seat-roots/<seat>` and worktree are gone; a host restart sweeps the roots of ended seats | pending |
 | 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | pending |
-| 6a | builder | The builder seat rebound on the runtime continues this outcome; its turns carry outcome and usd | the rebound seat continues this outcome; its first turn's `work-recorded` row is pending |
-| 6b | verifier | Verifier turns carry outcome and usd | pending |
-| 6c | lead | Lead turns carry outcome and usd | pending |
+| 6a | builder | The builder seat rebound on the runtime continues this outcome; its turns carry outcome and usd | proven: the rebound seat's first turn is recorded `done` with profile, session and usd |
+| 6b | verifier | Verifier turns carry outcome and usd | verifier moved (change 5); the first verifier turn's row is pending |
+| 6c | lead | Lead turns carry outcome and usd | change 6 prepared; it waits on c-000376 and c-000377 |
 
 ## Profiles
 
@@ -361,7 +361,46 @@ Derived from the host config at 15:37 UTC; it dry-applies cleanly (`patch --dry-
    },
 ```
 
-`telar check` on the host: pending.
+The conductor session's pre-move check at 15:44:53 UTC: one reviewer reading open on the runtime, the builder on Part 8 and this cutover, and no verifier or lead case. Change 5 was applied at 15:44:54 UTC:
+
+```text
+patching file installations/telar/telar.config.ts
+CHECKED telar (3 scenarios, replay ok)
+```
+
+From 15:44:54 UTC the reviewer, builder and verifier run on `guild/runtime/acp/1`. The bb runner serves the lead, the chief of staff and the architect.
+
+### Change 6: lead on the runtime
+
+The lead merges, so it moves last, and only after both seat-environment fixes ship and the installation runs them: a runtime seat finds the installation release without its own cache (c-000376), and telar's tests pass inside a runtime seat's environment (c-000377). See [Failures](#a-fresh-runtime-seat-starts-with-an-empty-release-cache).
+
+The installation config has no `lead` entry, so the lead takes the default `seating.runner`. Change 6 adds one. Derived from the host config at 15:50 UTC, it dry-applies cleanly:
+
+```diff
+--- a/installations/telar/telar.config.ts
++++ b/installations/telar/telar.config.ts
+@@ -77,6 +77,7 @@
+       builder: { mode: "turn", profiles: acpProfiles.builder },
+       verifier: { mode: "turn", profiles: acpProfiles.verifier },
+       reviewer: { mode: "turn", profiles: acpProfiles.reviewer },
++      lead: { mode: "turn", profiles: acpProfiles.lead },
+     },
+   },
+ });
+```
+
+Steps:
+
+1. Wait until both fixes are released, guild pins that telar, and the installation runs it (`telar status` shows the version).
+2. Pre-move check, run right before applying: no lead case is open and no lead seat runs a turn.
+
+   ```sh
+   for r in reviewer builder verifier lead; do echo "== $r"; telar cases --waiting-on $r --flat --wide; done
+   ```
+
+3. Apply the diff, then run `telar check`. If it does not pass, restore the file and record the output.
+4. Read the first lead turn's `work-recorded` row (outcome, profile, session, usd) after it ends; that is the Part 6c proof.
+5. If a lead turn fails, restore the lead to `guild/runner/bb/1` at once (remove the `lead` line), run `telar check`, and record the failure, so merges keep working.
 
 ## Part 2: reviewer turn on the runtime
 
@@ -450,7 +489,13 @@ CHECKED telar (3 scenarios, replay ok, cases 0b06328357d4cdddad8e6261e914651057a
 
 See [A fresh runtime seat starts with an empty release cache](#a-fresh-runtime-seat-starts-with-an-empty-release-cache) for the cause.
 
-The turn's `work-recorded` row (outcome, profile, session, usd) exists only after the turn ends, so the conductor session reads it then.
+After the turn ended, the conductor session read its `work-recorded` row read-only on the host:
+
+| Outcome | Profile | Session | Started (UTC) | Ended (UTC) | usd | Tokens | Readings scope |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `done` | `guild/runtime/acp/1@claude-primary` | present | 15:35:15 | 15:44:21 | 2.092 | input 1,650, output 25,742, cache read 4,758,858, cache write 125,803 | `turn` |
+
+The rebound builder seat continued this outcome on the runtime, and its turn carries outcome, profile, session and usd. Part 6a holds.
 
 ## Part 6b: verifier
 
