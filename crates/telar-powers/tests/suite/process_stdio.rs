@@ -2,11 +2,11 @@
 mod tests {
     use core::time::Duration;
     use std::fs;
-    use std::path::Path;
     use std::time::Instant;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
     use telar_powers::process::{
         CallDeadline, CommandRequest, LinePoll, ProcessError, ProcessPower, StdioRequest,
+        confirm_process_group_exited,
     };
     use telar_scratch::scratch;
 
@@ -286,6 +286,13 @@ mod tests {
         assert_eq!(shutdown.exit_code(), 0);
     }
 
+    fn pid_is_alive(pid: u32) -> bool {
+        let args = sh_args(&format!("kill -0 {pid} 2>/dev/null"));
+        let power = process_power(vec![AllowedCommand::new("/bin/sh", args.clone()).unwrap()]);
+        let req = CommandRequest::new("/bin/sh", args);
+        power.run_command(&req).unwrap().exit_code() == 0
+    }
+
     #[test]
     fn close_stdin_and_wait_reaps_orphaned_grandchild_in_process_group() {
         let dir = scratch("powers-stdio-pgid").unwrap();
@@ -297,20 +304,22 @@ mod tests {
         let args = sh_args(&script);
         let power = process_power(vec![AllowedCommand::new("/bin/sh", args.clone()).unwrap()]);
         let mut child = power.spawn_stdio("/bin/sh", &args).unwrap();
+        let pgid = child.process_group_id().unwrap();
         assert_eq!(child.read_line().unwrap().as_deref(), Some("ready"));
         let gpid: u32 = fs::read_to_string(&pid_file)
             .unwrap()
             .trim()
             .parse()
             .unwrap();
-        assert!(Path::new(&format!("/proc/{gpid}")).exists());
+        assert!(pid_is_alive(gpid));
         let shutdown = child
             .close_stdin_and_wait_timeout(Duration::from_secs(5))
             .unwrap();
         assert_eq!(shutdown.exit_code(), 0);
         assert!(
-            !Path::new(&format!("/proc/{gpid}")).exists(),
+            !pid_is_alive(gpid),
             "grandchild pid {gpid} survived stdio shutdown"
         );
+        confirm_process_group_exited(pgid).unwrap();
     }
 }

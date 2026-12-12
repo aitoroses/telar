@@ -87,18 +87,28 @@ mod controlled_clock {
     use super::super::Streams;
     use super::super::args::Format;
     use super::super::config_update::cmd_update;
+    use super::super::draft::{OpenedTrail, TrailMode, open_trail_with};
     use super::super::home::{
         CliEnv, InstallationHome, RUNNER_ERRORS, RunnerErrorRecord, Terminal,
     };
-    use super::super::host::{HostSession, ensure_trail_initialized, load_host_state};
+    use super::super::host::{
+        HostSession, LoadedHost, bind_configured_seat, ensure_trail_initialized, load_host_state,
+    };
+    use super::super::host_runner::{end_and_settle_seat_with_confirm, write_seat_state};
     use serde_json::json;
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use telar_core::world::{Clock, TimestampMs};
-    use telar_powers::process::ExitCode;
+    use std::rc::Rc;
+    use telar_core::protocol::RoleName;
+    use telar_core::seat::{SeatId, SeatKey, SeatLabels};
+    use telar_core::world::{Clock, ManualClock, TimestampMs};
+    use telar_powers::process::{ExitCode, ProcessError};
+    use telar_scenario::plugin::PluginHost;
     use telar_scratch::scratch;
+    use telar_std::host::RunnerOp;
 
     struct FileClock {
         path: PathBuf,
@@ -243,5 +253,119 @@ for raw in sys.stdin:
             .unwrap();
         assert_eq!(fs::read_to_string(&cnt_a).unwrap().trim(), "2");
         assert_eq!(fs::read_to_string(&cnt_b).unwrap().trim(), "1");
+    }
+
+    fn setup_single_worker_team(root: &Path) -> (InstallationHome, LoadedHost) {
+        let team = root.join("team");
+        fs::create_dir_all(&team).unwrap();
+        let inst = "import { answer, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from \"telar/spec\";\nimport { acpRuntime } from \"telar/std\";\nconst worker = role(\"worker\", { view: \"all\" });\nconst ops = defineClass(\"ops\", { authorized: [worker] });\nconst empty = contract(\"empty\", {});\nconst task = protocol(\"task\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(worker, empty)] })] });\nexport const acme = defineInstallation({ name: \"acme\", runtimes: [acpRuntime], spec: () => installation({ name: \"acme\", roles: [worker], classes: [ops], protocols: [task], root: task, roster: { seating: {}, caps: {}, bindings: { worker: { by: \"all\" } } } }) });\nexport const { declare, call } = acme;\n";
+        let cfg = "import { acme } from \"./installation.ts\";\nexport default acme.config({ name: \"acme\", pollIntervalMs: 5000, initialCases: [{ kind: \"open\", protocol: \"task\", data: { title: \"Settle test\" } }], seating: { roles: { worker: { mode: \"turn\", profile: { runtime: \"telar.std/runtime/acp/1\", account: \"acct-1\", cfg: { executable: \"/bin/true\" } } } } } } as never);\n";
+        fs::write(team.join("installation.ts"), inst).unwrap();
+        fs::write(team.join("telar.config.ts"), cfg).unwrap();
+        let env = test_cli_env(root);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut streams = Streams {
+            out: &mut out,
+            err: &mut err,
+            format: Format::Text,
+        };
+        assert_eq!(
+            cmd_update(&team, &env, &mut streams).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let home = InstallationHome::resolve("acme", &env).unwrap();
+        home.ensure_created(&team).unwrap();
+        let loaded = load_host_state(&team).unwrap();
+        ensure_trail_initialized(&loaded.config, &loaded.plugins, &home).unwrap();
+        (home, loaded)
+    }
+
+    fn prepare_pgid_seat(
+        home: &InstallationHome,
+        loaded: &LoadedHost,
+        trail: &mut OpenedTrail,
+        pgid: u32,
+    ) -> (SeatId, PathBuf) {
+        trail.begin_write().unwrap();
+        let req = (
+            RoleName::new("worker").unwrap(),
+            SeatKey::All,
+            SeatLabels::new(),
+        );
+        let sid = bind_configured_seat(&mut trail.engine, &loaded.config, req).unwrap();
+        trail.commit().unwrap();
+        let seat_root = home.ensure_seat_root(sid.as_str()).unwrap().root;
+        let mut state = home.read_seat_state(sid.as_str()).unwrap();
+        state.active_pgid = Some(pgid);
+        write_seat_state(home, sid.as_str(), &state).unwrap();
+        (sid, seat_root)
+    }
+
+    fn unconfirmed_pgid(pgid: u32) -> Result<(), ProcessError> {
+        Err(ProcessError::ProcessGroupNotExited {
+            pgid,
+            message: String::from("still alive"),
+        })
+    }
+
+    fn confirmed_pgid(pgid: u32) -> Result<(), ProcessError> {
+        if pgid == 42_424 {
+            Ok(())
+        } else {
+            Err(ProcessError::ProcessGroupNotExited {
+                pgid,
+                message: String::from("unexpected pgid"),
+            })
+        }
+    }
+
+    fn runner_errors(home: &InstallationHome) -> BTreeMap<String, RunnerErrorRecord> {
+        home.read_state_map(RUNNER_ERRORS).unwrap()
+    }
+
+    #[test]
+    fn seat_end_fails_and_retries_when_process_group_exit_unconfirmed() {
+        let root = scratch("host-seat-end-pgid-retry").unwrap();
+        let (home, loaded) = setup_single_worker_team(&root);
+        let plugins = Rc::new(RefCell::new(PluginHost::new(Some(&loaded.plugins))));
+        let mut trail = open_trail_with(
+            &home,
+            TrailMode::ReadWriteLazy,
+            plugins,
+            Some(&loaded.config.spec),
+        )
+        .unwrap();
+        let (sid, seat_root) = prepare_pgid_seat(&home, &loaded, &mut trail, 42_424);
+        let mut clock = ManualClock::new(TimestampMs::new(1_797_069_600_000));
+        let mut err = Vec::new();
+        let clk: &dyn Clock = &clock;
+        end_and_settle_seat_with_confirm(
+            (&loaded.config, &home, clk),
+            (&mut trail, &mut err),
+            &sid,
+            unconfirmed_pgid,
+        )
+        .unwrap();
+        assert!(trail.engine.seats()[&sid].as_active().is_some());
+        assert!(seat_root.is_dir());
+        assert_eq!(
+            home.read_seat_state("s-000001").unwrap().active_pgid,
+            Some(42_424)
+        );
+        let errs = runner_errors(&home);
+        assert_eq!(errs["s-000001"].operation, RunnerOp::End);
+
+        clock.set(TimestampMs::new(errs["s-000001"].next_retry_at_ms));
+        let clk: &dyn Clock = &clock;
+        end_and_settle_seat_with_confirm(
+            (&loaded.config, &home, clk),
+            (&mut trail, &mut err),
+            &sid,
+            confirmed_pgid,
+        )
+        .unwrap();
+        assert!(trail.engine.seats()[&sid].as_active().is_none());
+        assert!(!seat_root.exists());
+        assert!(!runner_errors(&home).contains_key("s-000001"));
     }
 }

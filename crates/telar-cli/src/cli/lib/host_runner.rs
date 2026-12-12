@@ -31,7 +31,9 @@ use telar_core::protocol::{
 use telar_core::seat::{SeatHolder, SeatId, SeatKey, SeatLabels, SeatRecord};
 use telar_core::trail::{Entry, Fact, MessageOrigin, Seq, TrailStore, WorkOutcome};
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
-use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
+use telar_powers::process::{
+    CommandOutput, CommandRequest, ProcessError, ProcessPower, confirm_process_group_exited,
+};
 use telar_scenario::explore::stranded_cases;
 use telar_std::host::{
     RelayRefusal, RunnerOp, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
@@ -1463,6 +1465,57 @@ fn record_end_failure(
     Ok(())
 }
 
+fn confirm_seat_process_group_exited_with<F>(
+    home: &InstallationHome,
+    sid: &str,
+    confirm: F,
+) -> Result<Result<(), String>, String>
+where
+    F: FnOnce(u32) -> Result<(), ProcessError>,
+{
+    let mut state = read_seat_state(home, sid)?;
+    let Some(pgid) = state.active_pgid else {
+        return Ok(Ok(()));
+    };
+    if let Err(err) = confirm(pgid) {
+        return Ok(Err(format!("RUNNER_ERROR: {err}")));
+    }
+    state.active_pgid = None;
+    write_seat_state(home, sid, &state)?;
+    Ok(Ok(()))
+}
+
+fn ensure_seat_process_group_exited_with<F>(
+    ctx: &mut CleanupCtx<'_>,
+    (trail, err): (&OpenedTrail, &mut impl Write),
+    (sid, role): (&SeatId, &str),
+    confirm: F,
+) -> Result<bool, String>
+where
+    F: FnOnce(u32) -> Result<(), ProcessError>,
+{
+    let state = read_seat_state(ctx.home, sid.as_str())?;
+    if state.active_pgid.is_none() {
+        return Ok(true);
+    }
+    let now_ms = ctx.clock.now_utc_ms().as_i64();
+    if ctx.backoff == BackoffPolicy::Honor
+        && is_runner_backed_off(ctx.home, sid.as_str(), RunnerOp::End, None, now_ms)?
+    {
+        return Ok(false);
+    }
+    match confirm_seat_process_group_exited_with(ctx.home, sid.as_str(), confirm)? {
+        Ok(()) => {
+            ctx.home.clear_runner_failure(sid.as_str())?;
+            Ok(true)
+        }
+        Err(msg) => {
+            record_end_failure(ctx, (trail, err), (sid, role), (&msg, now_ms))?;
+            Ok(false)
+        }
+    }
+}
+
 fn end_and_settle_one_seat<F>(
     ctx: &mut CleanupCtx<'_>,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
@@ -1472,6 +1525,26 @@ fn end_and_settle_one_seat<F>(
 where
     F: Fn(&Engine<SqliteTrailStore, ManualClock>) -> Vec<SeatId>,
 {
+    end_and_settle_one_seat_with(
+        ctx,
+        (trail, err),
+        (sid, policy),
+        still_closable,
+        confirm_process_group_exited,
+    )
+}
+
+fn end_and_settle_one_seat_with<F, P>(
+    ctx: &mut CleanupCtx<'_>,
+    (trail, err): (&mut OpenedTrail, &mut impl Write),
+    (sid, policy): (&SeatId, RoutePolicy),
+    still_closable: &F,
+    confirm_pgid: P,
+) -> Result<(), String>
+where
+    F: Fn(&Engine<SqliteTrailStore, ManualClock>) -> Vec<SeatId>,
+    P: FnOnce(u32) -> Result<(), ProcessError>,
+{
     let Some(record) = trail.engine.seats().get(sid) else {
         return Ok(());
     };
@@ -1480,6 +1553,9 @@ where
     }
     let role = record.role().as_str().to_owned();
     let binding = record.binding().clone();
+    if !ensure_seat_process_group_exited_with(ctx, (trail, err), (sid, &role), confirm_pgid)? {
+        return Ok(());
+    }
     let cleanup = if let Some((ref_id, cleanup)) = ending_ref(ctx.home, trail, sid)? {
         if !end_live_seat(ctx, (trail, err), (sid, role, binding), (&ref_id, policy))? {
             return Ok(());
@@ -1489,6 +1565,35 @@ where
         RefCleanup::Keep
     };
     commit_settled_seat(ctx, trail, (sid, cleanup), still_closable)
+}
+
+#[cfg(test)]
+pub(super) fn end_and_settle_seat_with_confirm<P>(
+    (config, home, clock): (&HostConfig, &InstallationHome, &dyn Clock),
+    (trail, err): (&mut OpenedTrail, &mut impl Write),
+    sid: &SeatId,
+    confirm_pgid: P,
+) -> Result<(), String>
+where
+    P: FnOnce(u32) -> Result<(), ProcessError>,
+{
+    let registry = RunnerRegistry::new(config, home);
+    let mut ctx = CleanupCtx {
+        config,
+        home,
+        clock,
+        backoff: BackoffPolicy::Honor,
+        registry: &registry,
+        pending_notices: Vec::new(),
+    };
+    let closable = |_: &Engine<SqliteTrailStore, ManualClock>| vec![sid.clone()];
+    end_and_settle_one_seat_with(
+        &mut ctx,
+        (trail, err),
+        (sid, RoutePolicy::AllowCurrentSeating),
+        &closable,
+        confirm_pgid,
+    )
 }
 
 fn commit_settled_seat<F>(
@@ -1984,6 +2089,11 @@ struct RuntimeTurnHooks<'a, 'b> {
 }
 
 impl AcpTurnHooks for RuntimeTurnHooks<'_, '_> {
+    fn on_process_group(&mut self, pgid: Option<u32>) -> Result<(), String> {
+        self.state.active_pgid = pgid;
+        write_seat_state(self.ctx.home, &self.ctx.seat.id, self.state)
+    }
+
     fn on_session(&mut self, sid: &str) -> Result<(), String> {
         self.state
             .profile_sessions
@@ -2148,6 +2258,22 @@ fn served_runtime_turn_cases(
     Ok(served.into_iter().collect())
 }
 
+fn clear_prior_active_pgid(
+    home: &InstallationHome,
+    seat: &str,
+    state: &mut SeatRunnerState,
+) -> Result<Result<(), String>, String> {
+    let Some(pgid) = state.active_pgid else {
+        return Ok(Ok(()));
+    };
+    if let Err(err) = confirm_process_group_exited(pgid) {
+        return Ok(Err(format!("RUNNER_ERROR: {err}")));
+    }
+    state.active_pgid = None;
+    write_seat_state(home, seat, state)?;
+    Ok(Ok(()))
+}
+
 fn execute_one_profile_turn(
     ctx: &mut SeatPassCtx<'_>,
     profile: &ProfileConfig,
@@ -2158,6 +2284,9 @@ fn execute_one_profile_turn(
     let tb = state.completed_turns;
     let woken = normalize_case_ids(&ctx.seat.work_cases);
     let sref = profile_session_ref(ctx, state, profile);
+    if let Err(e) = clear_prior_active_pgid(ctx.home, &ctx.seat.id, state)? {
+        return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e);
+    }
     let prompt = runtime_turn_prompt(ctx, sref.as_deref(), kind, digest)?;
     let (seat, timeout) = (seat_context(ctx), ctx.config.seating.wake_timeout_ms);
     let (root, caches) = prepare_runtime_seat_dirs(ctx.home, &ctx.seat.id, ctx.config)?;
@@ -3363,7 +3492,7 @@ fn read_seat_state(home: &InstallationHome, seat: &str) -> Result<SeatRunnerStat
     home.read_seat_state(seat)
 }
 
-fn write_seat_state(
+pub(super) fn write_seat_state(
     home: &InstallationHome,
     seat: &str,
     local: &SeatRunnerState,

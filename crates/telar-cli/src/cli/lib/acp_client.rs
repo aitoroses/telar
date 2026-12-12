@@ -15,7 +15,9 @@ use telar_core::protocol::{
 };
 use telar_core::trail::{ReadingsScope, TrailStore, Work, WorkEvidence, WorkOutcome};
 use telar_core::world::{Clock, TimestampMs};
-use telar_powers::process::{CallDeadline, GrantedStdioProcess, LinePoll, StdioRequest};
+use telar_powers::process::{
+    CallDeadline, GrantedStdioProcess, LinePoll, ProcessError, StdioRequest,
+};
 use telar_std::host::{RunnerReport, RunnerState, SeatRef, format_utc_iso};
 
 const ASK_POLL_STEP: Duration = Duration::from_millis(25);
@@ -34,6 +36,7 @@ pub(super) enum AcpTurnOutcome {
 }
 
 pub(super) trait AcpTurnHooks {
+    fn on_process_group(&mut self, pgid: Option<u32>) -> Result<(), String>;
     fn on_session(&mut self, sid: &str) -> Result<(), String>;
     fn poll_ask(&mut self) -> Result<Option<String>, String>;
 }
@@ -239,24 +242,15 @@ pub(super) fn run_acp_turn(
     Ok((started_at, ended_at, payload))
 }
 
-fn drive_acp(
-    req: &StdioRequest,
-    timeout: Duration,
-    prompt: &str,
+fn drive_acp_rpcs(
+    p: &mut GrantedStdioProcess,
+    dl: CallDeadline,
+    (cwd, prompt): (&str, &str),
     st: &mut AcpState,
     hooks: &mut dyn AcpTurnHooks,
 ) -> Result<Value, AcpFailure> {
-    let pw = granted_process(&req.executable, &req.args).map_err(AcpFailure::msg)?;
-    let mut p = pw
-        .spawn_stdio_with(req)
-        .map_err(|e| AcpFailure::msg(format!("ACP_SPAWN_ERROR: {e}")))?;
-    let dl = CallDeadline::start(timeout);
     let init = json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false }, "clientInfo": { "name": "telar", "version": env!("CARGO_PKG_VERSION") } });
-    drop(rpc(&mut p, dl, (1, "initialize", &init), None)?);
-    let cwd = req
-        .cwd
-        .as_deref()
-        .map_or_else(String::new, |d| d.display().to_string());
+    drop(rpc(p, dl, (1, "initialize", &init), None)?);
     let (m, sp) = st.session.as_ref().map_or_else(
         || ("session/new", json!({ "cwd": cwd, "mcpServers": [] })),
         |id| {
@@ -266,7 +260,7 @@ fn drive_acp(
             )
         },
     );
-    let sr = rpc(&mut p, dl, (2, m, &sp), None)?;
+    let sr = rpc(p, dl, (2, m, &sp), None)?;
     st.model = jstr(&sr, "/models/currentModelId").map(ToOwned::to_owned);
     if st.session.is_none() {
         let id = jstr(&sr, "/sessionId").ok_or_else(|| {
@@ -284,14 +278,39 @@ fn drive_acp(
         hooks,
         cancel_sent: false,
     };
-    let res = rpc(
-        &mut p,
-        dl,
-        (3, "session/prompt", &pq),
-        Some(&mut prompt_ctx),
-    );
-    drop(p.close_stdin_and_wait_timeout(Duration::from_secs(5)));
-    res
+    rpc(p, dl, (3, "session/prompt", &pq), Some(&mut prompt_ctx))
+}
+
+fn drive_acp(
+    req: &StdioRequest,
+    timeout: Duration,
+    prompt: &str,
+    st: &mut AcpState,
+    hooks: &mut dyn AcpTurnHooks,
+) -> Result<Value, AcpFailure> {
+    let pw = granted_process(&req.executable, &req.args).map_err(AcpFailure::msg)?;
+    let mut p = pw
+        .spawn_stdio_with(req)
+        .map_err(|e| AcpFailure::msg(format!("ACP_SPAWN_ERROR: {e}")))?;
+    if let Some(pgid) = p.process_group_id() {
+        hooks
+            .on_process_group(Some(pgid))
+            .map_err(AcpFailure::msg)?;
+    }
+    let dl = CallDeadline::start(timeout);
+    let cwd = req
+        .cwd
+        .as_deref()
+        .map_or_else(String::new, |d| d.display().to_string());
+    let res = drive_acp_rpcs(&mut p, dl, (&cwd, prompt), st, hooks);
+    if let Err(err @ ProcessError::ProcessGroupNotExited { .. }) =
+        p.close_stdin_and_wait_timeout(Duration::from_secs(5))
+    {
+        Err(AcpFailure::msg(format!("ACP_SHUTDOWN_ERROR: {err}")))
+    } else {
+        hooks.on_process_group(None).map_err(AcpFailure::msg)?;
+        res
+    }
 }
 
 struct PromptWatch<'a> {

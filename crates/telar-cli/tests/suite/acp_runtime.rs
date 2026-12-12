@@ -2414,7 +2414,8 @@ for raw in sys.stdin:
         let sr_path = w.xdg[1].join("telar/acme/seat-runners.json");
         let sr: Value = serde_json::from_str(&fs::read_to_string(sr_path).unwrap()).unwrap();
         assert_eq!(sr["s-000003"]["runner"], json!("telar.std/runtime/acp/1"));
-        assert_eq!(sr["s-000003"]["options"], json!({}));
+        assert_eq!(sr["s-000003"]["options"]["account"], json!("acct-mig"));
+        assert!(sr["s-000003"]["options"]["cfg"].is_object());
         assert!(sr.get("s-000002").is_none());
         w.telar().arg("replay").assert().code(0);
     }
@@ -3160,6 +3161,15 @@ for raw in sys.stdin:
             .code(0);
     }
 
+    fn pid_is_alive(pid: u32) -> bool {
+        Command::new("/bin/sh")
+            .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
     fn assert_pid_exited(pid_path: &Path) {
         let pid: u32 = fs::read_to_string(pid_path)
             .unwrap()
@@ -3167,7 +3177,7 @@ for raw in sys.stdin:
             .parse()
             .unwrap();
         assert!(
-            !Path::new(&format!("/proc/{pid}")).exists(),
+            !pid_is_alive(pid),
             "agent pid {pid} still alive between turns"
         );
     }
@@ -3456,6 +3466,66 @@ for raw in sys.stdin:
             w.payloads("seat-closed")
                 .iter()
                 .any(|s| s["seat_id"] == json!("s-000001"))
+        );
+        assert!(!w.xdg[2].join("telar/acme/seat-roots/s-000001").exists());
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn spawn_detached_pgid(pid_file: &Path) -> u32 {
+        let spawn = Command::new("python3")
+            .args([
+                "-c",
+                "import subprocess, sys; p = subprocess.Popen(['/bin/sh', '-c', 'sleep 60'], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); open(sys.argv[1], 'w').write(str(p.pid))",
+                pid_file.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(spawn.status.success());
+        fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn acp_seat_end_reaps_recorded_active_pgid_before_removing_seat_root() {
+        let w = World::new("acp-seat-end-active-pgid");
+        let (exe, cfg_path) = write_fake_acp(
+            &w,
+            &json!({
+                "log": w.dir.join("acp.jsonl").display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("ans.json").display().to_string(),
+                "turns": [{ "sessionId": "sess-pg-1", "currentModelId": "model-a", "answerCase": "c-000001", "usage": { "inputTokens": 100, "outputTokens": 50 } }]
+            }),
+        );
+        fs::write(w.dir.join("installation.ts"), OBSOLETE_CFG_INST).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cfg = json!({ "executable": exe, "args": [cfg_path], "pricing": { "model-a": { "input": 2, "output": 4 } } });
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"task\", data: {{ title: \"Reap pgid\" }} }}], seating: {{ roles: {{ owner: {{ manual: true }}, worker: {{ mode: \"turn\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-1\", cfg: {cfg} }} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+        w.host_once();
+        w.host_once();
+
+        let pgid = spawn_detached_pgid(&w.dir.join("orphan.pgid"));
+        assert!(pid_is_alive(pgid));
+        let state_path = w.xdg[2].join("telar/acme/seats/s-000001.json");
+        let mut st: Value =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        st["activePgid"] = json!(pgid);
+        fs::write(&state_path, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+
+        answer_as_seat(&w, "acme/s-000002", &json!({}));
+        w.host_once();
+        assert!(
+            !pid_is_alive(pgid),
+            "recorded activePgid {pgid} survived seat end"
         );
         assert!(!w.xdg[2].join("telar/acme/seat-roots/s-000001").exists());
         w.telar().arg("replay").assert().code(0);
