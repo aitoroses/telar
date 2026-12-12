@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use telar_core::case::Engine;
 use telar_core::protocol::CaseId;
@@ -119,6 +119,14 @@ impl Job {
     }
 }
 
+static UNPROVEN: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+pub(super) fn unproven_groups() -> Vec<u32> {
+    let mut groups = UNPROVEN.lock().unwrap_or_else(PoisonError::into_inner);
+    groups.retain(|pgid| !is_pgid_gone(*pgid));
+    groups.iter().copied().collect()
+}
+
 pub(super) struct IdleAdapter {
     open: OpenAdapter,
     home: InstallationHome,
@@ -197,7 +205,6 @@ pub(super) struct TurnPool {
     turns: BTreeMap<String, InFlight>,
     idle: BTreeMap<String, IdleAdapter>,
     open_failed: BTreeSet<String>,
-    unproven: BTreeMap<String, u32>,
     detached: BTreeSet<String>,
     done_tx: Sender<()>,
     done_rx: Receiver<()>,
@@ -213,7 +220,6 @@ impl Default for TurnPool {
             turns: BTreeMap::new(),
             idle: BTreeMap::new(),
             open_failed: BTreeSet::new(),
-            unproven: BTreeMap::new(),
             detached: BTreeSet::new(),
             done_tx,
             done_rx,
@@ -309,14 +315,12 @@ impl TurnPool {
             return Ok(());
         };
         if let Some(pgid) = idle.park()? {
-            self.unproven.insert(seat.to_owned(), pgid);
+            UNPROVEN
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(pgid);
         }
         Ok(())
-    }
-
-    pub(super) fn parks_unproven(&mut self) -> bool {
-        self.unproven.retain(|_, pgid| !is_pgid_gone(*pgid));
-        !self.unproven.is_empty()
     }
 
     pub(super) fn park_unbound(

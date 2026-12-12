@@ -1,6 +1,6 @@
 use super::home::files_for_dir;
 use super::host_runner::granted_process;
-use super::turn_pool::NewTurns;
+use super::turn_pool::{NewTurns, unproven_groups};
 use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ pub(super) struct ExeWatch {
     files: FilesPower,
     argv: Vec<String>,
     seen: FileIdentity,
+    reported: Option<FileIdentity>,
 }
 
 impl ExeWatch {
@@ -26,6 +27,7 @@ impl ExeWatch {
             files,
             argv: argv.to_vec(),
             seen,
+            reported: None,
         })
     }
 
@@ -41,6 +43,17 @@ impl ExeWatch {
             return Ok(NewTurns::Start);
         }
         if turns_in_flight() {
+            return Ok(NewTurns::Hold);
+        }
+        let unproven = unproven_groups();
+        if !unproven.is_empty() {
+            if self.reported.replace(now) != Some(now) {
+                let exe = &self.exe;
+                writeln!(
+                    err,
+                    "HOST_REEXEC_HELD: {exe} changed; it runs once unproven adapter groups {unproven:?} are gone"
+                )?;
+            }
             return Ok(NewTurns::Hold);
         }
         self.seen = now;

@@ -1,4 +1,4 @@
-use super::{WAIT_POLL_STEP, poll_pgid_gone, raw_pgid, remaining_until, wait_step};
+use super::{WAIT_POLL_STEP, raw_pgid, remaining_until, wait_pgid_gone, wait_step};
 use core::fmt;
 use core::time::Duration;
 use rustix::process::{Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
@@ -108,7 +108,7 @@ impl LiveGroup {
         wait_step(remaining_until(grace_end));
         signal_group(pgid, Signal::KILL);
         let status = child.wait().ok();
-        let gone = poll_pgid_gone(pgid, GROUP_EXIT_WAIT);
+        let gone = wait_pgid_gone(pgid, GROUP_EXIT_WAIT);
         let exit = if gone {
             GroupExit::Gone
         } else {

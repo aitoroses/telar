@@ -207,7 +207,8 @@ fn wait_step(step: Duration) {
     }
 }
 
-fn poll_pgid_gone(pgid: u32, limit: Duration) -> bool {
+#[must_use]
+pub fn wait_pgid_gone(pgid: u32, limit: Duration) -> bool {
     if is_pgid_gone(pgid) {
         return true;
     }

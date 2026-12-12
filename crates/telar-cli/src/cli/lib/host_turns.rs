@@ -1,10 +1,10 @@
 use super::super::exe_watch::ExeWatch;
-use super::super::turn_pool::{CancelReason, NewTurns};
+use super::super::turn_pool::{CancelReason, NewTurns, unproven_groups};
 use super::{
     CliEnv, Clock, ClockPower, Duration, ExitCode, HostMode, HostSession, PassStats, Streams,
     Write, io, mint_clock_power, run_seat_turn_pass,
 };
-use telar_powers::process::{CallDeadline, StopRequest};
+use telar_powers::process::{CallDeadline, StopRequest, wait_pgid_gone};
 
 const STOP_POLL: Duration = Duration::from_millis(200);
 
@@ -83,7 +83,7 @@ impl HostSession {
     }
 
     pub(in super::super) fn park_for_exec(&mut self) -> bool {
-        self.has_turns() || self.turns.park_where(|_| true).is_err() || self.turns.parks_unproven()
+        self.has_turns() || self.turns.park_where(|_| true).is_err()
     }
 
     pub(in super::super) const fn hold_turns(&mut self, new_turns: NewTurns) {
@@ -101,6 +101,13 @@ impl HostSession {
         let parked = self.turns.park_where(|_| true).err();
         for failure in lost.into_iter().chain(parked) {
             writeln!(err, "{failure}")?;
+        }
+        for pgid in unproven_groups() {
+            writeln!(
+                err,
+                "HOST_STOP_WAITING: adapter group {pgid} exit is unproven; host.lock is held until it is gone"
+            )?;
+            while !wait_pgid_gone(pgid, STOP_POLL) {}
         }
         self.close(err)
     }

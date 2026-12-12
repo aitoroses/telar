@@ -8,9 +8,10 @@ mod tests {
     use crate::support::telar_bin;
     use serde_json::{Value, json};
     use std::fs::{self, OpenOptions};
+    use std::io::{BufRead, BufReader, Lines};
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, ChildStderr, Command, Stdio};
     use std::thread;
     use telar_cli::cli::HostSession;
     use telar_core::world::{GrantIssuer, ManualClock, PowerKind, TimestampMs};
@@ -428,14 +429,8 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
     #[test]
     fn live_mode_attach_after_an_unproven_park_writes_no_ready_mark_and_leaves_the_seat_stuck() {
         let probe = World::new("live-attach-zombie-fifo");
-        let (release, reaped) = (
-            probe.dir.join("release.fifo"),
-            probe.dir.join("reaped.fifo"),
-        );
-        mkfifo_via_power(&release);
-        mkfifo_via_power(&reaped);
-        let keeper = json!({ "release": release.display().to_string(), "reaped": reaped.display().to_string() });
-        let script = json!({ "prompts": [{ "answer": "c-000001" }], "zombieKeeper": keeper });
+        let zombie = Zombie::new(&probe);
+        let script = json!({ "prompts": [{ "answer": "c-000001" }], "zombieKeeper": zombie.cfg });
         let (l, resume_log) = attach_world("live-attach-unproven", &script);
         let (mut session, mut clock) = joined(&l.w);
         run_session_pass(&mut session, &mut clock, 1_000);
@@ -457,8 +452,7 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
                 json!(adapter)
             );
 
-            drop(OpenOptions::new().write(true).open(&release).unwrap());
-            assert_eq!(fs::read(&reaped).unwrap(), b"");
+            zombie.reap();
             run_session_pass(&mut session, &mut clock, 4_000);
             run_session_pass(&mut session, &mut clock, 5_000);
             let out = attach.join().unwrap();
@@ -482,7 +476,19 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
             .map(ToOwned::to_owned)
     }
 
-    struct HostGuard(Child);
+    struct HostGuard(Child, Lines<BufReader<ChildStderr>>);
+
+    impl HostGuard {
+        fn said(&mut self, words: &[&str]) -> String {
+            self.1
+                .find(|line| {
+                    let line = line.as_deref().unwrap_or_default();
+                    words.iter().any(|w| line.starts_with(w))
+                })
+                .unwrap()
+                .unwrap()
+        }
+    }
 
     impl Drop for HostGuard {
         fn drop(&mut self) {
@@ -496,7 +502,7 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
             clippy::disallowed_methods,
             reason = "runs the compiled telar host loop in an integration test"
         )]
-        let child = Command::new(exe)
+        let mut child = Command::new(exe)
             .args(args)
             .current_dir(&w.dir)
             .env_clear()
@@ -505,10 +511,39 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
             .env("XDG_DATA_HOME", &w.xdg[1])
             .env("XDG_STATE_HOME", &w.xdg[2])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        HostGuard(child)
+        let lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        HostGuard(child, lines)
+    }
+
+    struct Zombie {
+        cfg: Value,
+        release: PathBuf,
+        reaped: PathBuf,
+    }
+
+    impl Zombie {
+        fn new(probe: &World) -> Self {
+            let (release, reaped) = (
+                probe.dir.join("release.fifo"),
+                probe.dir.join("reaped.fifo"),
+            );
+            mkfifo_via_power(&release);
+            mkfifo_via_power(&reaped);
+            let cfg = json!({ "release": release.display().to_string(), "reaped": reaped.display().to_string() });
+            Self {
+                cfg,
+                release,
+                reaped,
+            }
+        }
+
+        fn reap(&self) {
+            drop(OpenOptions::new().write(true).open(&self.release).unwrap());
+            assert_eq!(fs::read(&self.reaped).unwrap(), b"");
+        }
     }
 
     #[test]
@@ -546,74 +581,116 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         drop(OpenOptions::new().write(true).open(&linger).unwrap());
     }
 
-    fn after_passes(w: &World, passes: usize, act: impl FnOnce()) {
-        let files = files_at(&w.xdg[2].join("telar/acme"));
-        let mut watcher = files.watch("last-pass.json").unwrap();
-        drop(watcher.add_dir_json(&files, ".", &[]));
-        let read = || fs::read_to_string(w.xdg[2].join("telar/acme/last-pass.json")).ok();
-        let mut last = read();
-        act();
-        let mut seen = 0;
-        while seen < passes {
+    fn host_locked(w: &World) -> bool {
+        files_at(&w.xdg[2].join("telar/acme"))
+            .is_locked("host.lock")
+            .unwrap()
+    }
+
+    fn wait_for_unlock(w: &World) {
+        let watcher = files_at(&w.xdg[2].join("telar/acme"))
+            .watch("host.lock")
+            .unwrap();
+        while host_locked(w) {
             watcher.recv().unwrap();
-            let now = read();
-            if now != last {
-                (seen, last) = (seen.saturating_add(1), now);
-            }
         }
+    }
+
+    fn swap_in_probe(l: &Live, exe: &Path, (adapter, round): (u32, &str)) -> PathBuf {
+        let group = l.w.bin.join("group-probe");
+        write_exec(&group, GROUP_PY);
+        let (next, seen) = (l.w.bin.join(round), l.w.dir.join(format!("{round}.seen")));
+        let (group, seen_at, real) = (group.display(), seen.display(), telar_bin().display());
+        let wrapper = format!(
+            "#!/bin/sh\n{group} {adapter} >{seen_at}\ncat {seen_at} >&2\nexec {real} \"$@\"\n"
+        );
+        write_exec(&next, &wrapper);
+        fs::rename(&next, exe).unwrap();
+        seen
     }
 
     #[test]
     fn live_mode_host_all_reexecs_only_once_an_unproven_park_is_gone_and_reloads_the_session() {
         let probe = World::new("live-reexec-fifo");
-        let fifo = |name: &str| {
-            let path = probe.dir.join(name);
-            mkfifo_via_power(&path);
-            path
-        };
-        let (spawned, loaded) = (fifo("spawn.fifo"), fifo("load.fifo"));
-        let (release, reaped) = (fifo("release.fifo"), fifo("reaped.fifo"));
+        let zombie = Zombie::new(&probe);
+        let (spawned, loaded) = (probe.dir.join("spawn.fifo"), probe.dir.join("load.fifo"));
+        mkfifo_via_power(&spawned);
+        mkfifo_via_power(&loaded);
         let script = json!({
             "prompts": [{ "answer": "c-000001" }],
             "spawnFifo": spawned.display().to_string(),
             "loadFifo": loaded.display().to_string(),
-            "zombieKeeper": { "release": release.display().to_string(), "reaped": reaped.display().to_string() },
+            "zombieKeeper": zombie.cfg,
         });
         let l = live_world("live-reexec", &["note"], &script, &json!({}));
         l.w.telar().args(["resume", "acme"]).assert().code(0);
         let exe = l.w.bin.join("telar-host");
         fs::copy(telar_bin(), &exe).unwrap();
-        let _host = spawn_host(&l.w, &exe, &["host", "--all"]);
+        let mut host = spawn_host(&l.w, &exe, &["host", "--all"]);
         assert_eq!(fs::read(&spawned).unwrap(), b"");
         wait_for_trail(&l.w, |w| !w.payloads("work-recorded").is_empty());
         let adapter = l.adapter();
+        let said = ["HOST_REEXEC_HELD", "alive", "gone"];
 
-        let (group, seen) = (l.w.bin.join("group-probe"), probe.dir.join("group-at-exec"));
-        write_exec(&group, GROUP_PY);
-        let next = l.w.bin.join("telar-next");
-        let (group, seen_at, real) = (group.display(), seen.display(), telar_bin().display());
-        write_exec(
-            &next,
-            &format!("#!/bin/sh\n{group} {adapter} >{seen_at}\nexec {real} \"$@\"\n"),
-        );
-        after_passes(&l.w, 2, || fs::rename(&next, &exe).unwrap());
+        let first = swap_in_probe(&l, &exe, (adapter, "first"));
+        assert!(host.said(&said).starts_with("HOST_REEXEC_HELD"));
         assert!(
-            !seen.exists(),
+            !first.exists(),
             "the host re-executed beside unproven group {adapter}"
         );
-        assert_eq!(
-            read_seat_state_json(&l.w, "s-000001")["activePgid"],
-            json!(adapter)
+        l.w.telar().args(["pause", "acme"]).assert().code(0);
+        wait_for_unlock(&l.w);
+        let second = swap_in_probe(&l, &exe, (adapter, "second"));
+        assert!(
+            host.said(&said).starts_with("HOST_REEXEC_HELD"),
+            "a paused instance dropped the proof"
         );
+        assert!(!second.exists());
 
-        drop(OpenOptions::new().write(true).open(&release).unwrap());
-        assert_eq!(fs::read(&reaped).unwrap(), b"");
+        zombie.reap();
+        assert_eq!(host.said(&said), "gone");
+        l.w.telar().args(["resume", "acme"]).assert().code(0);
         assert_eq!(fs::read(&spawned).unwrap(), b"");
         assert_eq!(fs::read(&loaded).unwrap(), b"");
-        assert_eq!(fs::read_to_string(&seen).unwrap(), "gone\n");
         assert!(l.loaded("sess-live"));
         assert_eq!(l.spawns(), 2);
         assert_ne!(l.adapter(), adapter);
+    }
+
+    #[test]
+    fn live_mode_sigterm_holds_the_lock_until_an_unproven_adapter_group_is_gone() {
+        let probe = World::new("live-sigterm-zombie-fifo");
+        let (zombie, spawned) = (Zombie::new(&probe), probe.dir.join("spawn.fifo"));
+        mkfifo_via_power(&spawned);
+        let script = json!({ "prompts": [{ "answer": "c-000001" }], "spawnFifo": spawned.display().to_string(), "zombieKeeper": zombie.cfg });
+        let l = live_world("live-sigterm-zombie", &["note"], &script, &json!({}));
+        let mut host = spawn_host(&l.w, telar_bin(), &["host"]);
+        assert_eq!(fs::read(&spawned).unwrap(), b"");
+        wait_for_trail(&l.w, |w| !w.payloads("work-recorded").is_empty());
+        let adapter = l.adapter();
+        term(&host.0);
+
+        assert!(
+            host.said(&["HOST_STOP_WAITING"])
+                .contains(&adapter.to_string())
+        );
+        assert!(host.0.try_wait().unwrap().is_none());
+        assert!(host_locked(&l.w));
+        zombie.reap();
+        assert!(host.0.wait().unwrap().success());
+        assert!(!host_locked(&l.w));
+    }
+
+    fn term(host: &Child) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "delivers SIGTERM to the compiled host loop in an integration test"
+        )]
+        let term = Command::new("kill")
+            .args(["-TERM", &host.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(term.success());
     }
 
     #[test]
@@ -628,15 +705,7 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         wait_for_trail(&l.w, |w| !w.payloads("work-recorded").is_empty());
         let adapter = l.adapter();
         assert!(!is_pgid_gone(adapter));
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "delivers SIGTERM to the compiled host loop in an integration test"
-        )]
-        let term = Command::new("kill")
-            .args(["-TERM", &host.0.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(term.success());
+        term(&host.0);
         assert!(host.0.wait().unwrap().success());
         assert!(is_pgid_gone(adapter), "SIGTERM left adapter {adapter}");
         assert!(
