@@ -140,8 +140,12 @@ fn history(trail: &OpenedTrail) -> Result<History, String> {
                         .get("kind")
                         .and_then(Value::as_str)
                         .unwrap_or_else(|| shape.as_str());
+                    let observation = data
+                        .pointer("/expires/account")
+                        .and_then(Value::as_str)
+                        .and_then(|account| hist.observations.get(account));
                     hist.overrides
-                        .push(json!({"at":at,"kind":kind,"data":data}));
+                        .push(json!({"at":at,"kind":kind,"data":data,"observation":observation}));
                 }
                 _ => {}
             }
