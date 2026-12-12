@@ -2,11 +2,11 @@
 use super::acp_client::run_acp_turn as drive_runtime_turn;
 use super::acp_client::{AcpRunOut, AcpTurnHooks};
 use super::config::ProfileConfig;
+#[cfg(test)]
+use super::crash_seam_test::crash_seam::drive_with_crash_plan as drive_runtime_turn;
 use super::home::InstallationHome;
 use super::host::HostMode;
 use super::host_runner::ActiveSeatInfo;
-#[cfg(test)]
-use super::host_runner_test::crash_seam::drive_with_crash_plan as drive_runtime_turn;
 use super::seat_state::write_seat_state_while;
 #[cfg(test)]
 use super::turn_pool_test::write_gate::stall_write;

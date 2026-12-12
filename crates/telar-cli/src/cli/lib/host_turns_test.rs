@@ -2,12 +2,12 @@
 mod pool {
     use crate::cli::lib::Streams;
     use crate::cli::lib::args::Format;
+    use crate::cli::lib::crash_seam_test::crash_seam::GateAt;
     use crate::cli::lib::draft::{TrailMode, open_home_trail};
     use crate::cli::lib::home::InstallationHome;
     use crate::cli::lib::host::{
         HostMode, HostSession, cmd_host, ensure_trail_initialized, hold_host_lock, load_host_state,
     };
-    use crate::cli::lib::host_runner_test::crash_seam::GateAt;
     use crate::cli::lib::host_runner_test::unresolved_launch_crash::{
         gated_team, hold_after_group_gone, hold_turn_at, session_pass, submit_empty_answer,
         test_cli_env, work_recorded,
@@ -388,13 +388,17 @@ mod pool {
         let (team, home, cnt) = gated_team(&root, &env);
         let acp = json!({ "counter": cnt.display().to_string(), "blockUntilCancel": true });
         fs::write(team.join("acp.json"), acp.to_string()).unwrap();
+        let (sent, release) = hold_turn_at(GateAt::CancelSent);
         let mut session = open_session(&team, &home);
         pass(&mut session, 1_797_069_600_000);
         assert!(session.turns.cancel("s-000001", first));
+        sent.recv().unwrap();
         for _ in 0..answers {
             submit_empty_answer(&root, &env);
         }
         pass(&mut session, 1_797_069_605_000);
+        assert!(session.has_turns());
+        release.send(()).unwrap();
         let mut session = session.join_turns();
         pass(&mut session, 1_797_069_610_000);
         work_outcomes(&home)
