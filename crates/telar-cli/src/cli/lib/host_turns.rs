@@ -1,5 +1,8 @@
 use super::super::turn_pool::NewTurns;
-use super::{Clock, HostMode, HostSession, PassStats, Write, io, run_seat_turn_pass};
+use super::{
+    Clock, ClockPower, Duration, HostMode, HostSession, PassStats, Write, io, run_seat_turn_pass,
+};
+use telar_powers::process::CallDeadline;
 #[cfg(test)]
 #[path = "host_turns_test.rs"]
 mod tests;
@@ -32,6 +35,26 @@ impl HostSession {
         !self.turns.is_empty()
     }
 
+    pub(in super::super) fn turns_due(&self) -> Option<Duration> {
+        self.turns.next_due()
+    }
+
+    pub(in super::super) fn enforce_turns(&mut self, clock: &dyn Clock) {
+        self.turns.enforce(clock);
+    }
+
+    pub(super) fn wait_next_pass(&mut self, clock: &ClockPower) {
+        let pass = CallDeadline::start(Duration::from_millis(self.poll_interval_ms()));
+        loop {
+            let rest = pass.remaining();
+            clock.wait_interval(self.turns_due().map_or(rest, |due| due.min(rest)));
+            self.turns.enforce(clock);
+            if pass.is_expired() {
+                return;
+            }
+        }
+    }
+
     pub(in super::super) const fn hold_turns(&mut self, new_turns: NewTurns) {
         let _held = self.turns.hold(new_turns);
     }
@@ -45,7 +68,7 @@ impl HostSession {
             self.turns.cancel(&seat);
         }
         let lost = self.collect_turns(clock, err, HostMode::Once).err();
-        self.turns.join_all();
+        self.turns.join_all(clock);
         lost.map_or(Ok(()), |lost| writeln!(err, "{lost}"))?;
         self.close(err)
     }

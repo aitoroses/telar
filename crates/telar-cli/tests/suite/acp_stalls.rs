@@ -1,13 +1,15 @@
 #[cfg(test)]
 mod tests {
     use crate::acp_runtime::tests::{
-        Steps, ZombieFifoGuard, install_acp_reviewer, read_seat_state_json, read_turn_json,
+        Steps, ZombieFifoGuard, install_acp_reviewer, mkfifo_via_power, read_seat_state_json,
+        read_turn_json,
     };
     use crate::host_runners::tests::World;
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
     use telar_powers::process::is_pgid_gone;
 
     const STALLED_ACP_PY: &str = r#"#!/usr/bin/env python3
@@ -33,6 +35,7 @@ for raw in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
         if mode == "stdoutClosed":
             os.close(1)
+            alive = open(cfg["aliveFifo"], "w") if "aliveFifo" in cfg else None
             sys.stdin.read()
             os._exit(0)
     elif m == "session/new":
@@ -154,5 +157,73 @@ for raw in sys.stdin:
 
         zf.release_and_wait();
         assert!(is_pgid_gone(pgid));
+    }
+
+    struct HostGuard(Child);
+
+    impl Drop for HostGuard {
+        fn drop(&mut self) {
+            drop(self.0.kill());
+            drop(self.0.wait());
+        }
+    }
+
+    fn spawn_host(w: &World, args: &[&str]) -> HostGuard {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "runs the compiled telar host loop in an integration test"
+        )]
+        let child = Command::new(env!("CARGO_BIN_EXE_telar"))
+            .args(args)
+            .current_dir(&w.dir)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", w.bin.display()))
+            .env("XDG_CONFIG_HOME", &w.xdg[0])
+            .env("XDG_DATA_HOME", &w.xdg[1])
+            .env("XDG_STATE_HOME", &w.xdg[2])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        HostGuard(child)
+    }
+
+    fn install_slow_polling_stall(w: &World) -> PathBuf {
+        let alive = w.dir.join("adapter-alive.fifo");
+        mkfifo_via_power(&alive);
+        let extra = json!({ "aliveFifo": alive.display().to_string() });
+        let (cfg, _pid_file) = write_stalled_acp(w, "stdoutClosed", &extra);
+        install_acp_reviewer(w, Steps::One, &cfg.to_string());
+        let path = w.dir.join("telar.config.ts");
+        let config = fs::read_to_string(&path).unwrap();
+        let slow = config.replacen(
+            "name: \"acme\", ",
+            "name: \"acme\", pollIntervalMs: 600000, ",
+            1,
+        );
+        assert_ne!(slow, config);
+        fs::write(&path, slow).unwrap();
+        alive
+    }
+
+    fn wait_for_adapter_killed(alive: &Path) {
+        assert_eq!(fs::read(alive).unwrap(), b"");
+    }
+
+    #[test]
+    fn acp_host_loop_tears_down_a_stalled_turn_between_slow_passes() {
+        let w = World::new("acp-loop-stall-slow-poll");
+        let alive = install_slow_polling_stall(&w);
+        let _host = spawn_host(&w, &["host"]);
+        wait_for_adapter_killed(&alive);
+    }
+
+    #[test]
+    fn acp_host_all_tears_down_a_stalled_turn_between_slow_passes() {
+        let w = World::new("acp-all-stall-slow-poll");
+        let alive = install_slow_polling_stall(&w);
+        w.telar().args(["resume", "acme"]).assert().code(0);
+        let _host = spawn_host(&w, &["host", "--all"]);
+        wait_for_adapter_killed(&alive);
     }
 }

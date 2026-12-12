@@ -4,7 +4,7 @@ mod tests {
     use std::thread;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
     use telar_powers::process::{
-        GrantedStdioProcess, GroupExit, LinePoll, ProcessPower, is_pgid_gone,
+        GrantedStdioProcess, GroupExit, LinePoll, ProcessError, ProcessPower, is_pgid_gone,
     };
 
     const ZOMBIE_KEEPER_PY: &str = "import os, signal, sys\nc = os.fork()\nif c == 0:\n    signal.pause()\n    os._exit(0)\nos.setpgid(c, int(sys.argv[1]))\nprint('joined', flush=True)\nsys.stdin.read()\nos.waitpid(c, 0)\n";
@@ -24,11 +24,13 @@ mod tests {
         spawn("python3", &args)
     }
 
-    fn poll_until_done(mut adapter: GrantedStdioProcess) -> (LinePoll, GrantedStdioProcess) {
+    fn poll_until_done(
+        mut adapter: GrantedStdioProcess,
+    ) -> (Result<LinePoll, ProcessError>, GrantedStdioProcess) {
         loop {
             match adapter.poll_line_until_teardown(Duration::from_millis(25)) {
                 Ok(LinePoll::Pending) => {}
-                polled => return (polled.unwrap(), adapter),
+                polled => return (polled, adapter),
             }
         }
     }
@@ -44,15 +46,19 @@ mod tests {
         let worker = thread::spawn(move || poll_until_done(adapter));
 
         assert_eq!(live.exit(), None);
-        assert_eq!(live.teardown(), GroupExit::Unproven);
+        assert!(live.kill());
         let (polled, adapter) = worker.join().unwrap();
-        assert_eq!(polled, LinePoll::Eof);
+        assert!(
+            matches!(polled, Err(ProcessError::Crashed { .. })),
+            "{polled:?}"
+        );
         assert_eq!(adapter.pgid(), None);
+        assert_eq!(live.exit(), Some(GroupExit::Unproven));
         assert!(!is_pgid_gone(pgid), "the zombie keeps group {pgid} alive");
 
         let mut joiner = spawn_py(LATE_JOINER_PY, pgid);
         assert_eq!(joiner.read_line().unwrap().as_deref(), Some("in"));
-        assert_eq!(live.teardown(), GroupExit::Unproven);
+        assert!(live.kill());
         assert_eq!(live.exit(), Some(GroupExit::Unproven));
         drop(adapter);
         joiner.write_line("ping").unwrap();

@@ -9,6 +9,7 @@ use super::host_runner::ActiveSeatInfo;
 #[cfg(test)]
 use super::host_runner_test::crash_seam::drive_with_crash_plan as drive_runtime_turn;
 use core::mem;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,13 +18,14 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use telar_core::protocol::CaseId;
-use telar_powers::process::{CallDeadline, GroupExit, LiveGroup, StdioRequest};
+use telar_core::world::Clock;
+use telar_powers::process::{CallDeadline, LiveGroup, StdioRequest};
 use telar_std::host::{ActiveLease, SeatRunnerState, TurnRecord};
 
 pub(super) type TurnLaunch = (Value, StdioRequest, Duration, Option<String>, String);
 
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
-const DETACH_WAIT: Duration = Duration::from_secs(1);
+pub(super) const DETACH_WAIT: Duration = Duration::from_secs(1);
 pub(super) const POLL_STEP: Duration = Duration::from_millis(25);
 
 pub(super) struct WorkerTurn {
@@ -62,9 +64,49 @@ struct InFlight {
     meta: TurnMeta,
     cancel: Arc<OnceLock<CallDeadline>>,
     group: Arc<OnceLock<LiveGroup>>,
+    abandoned: Arc<AtomicBool>,
     deadline: CallDeadline,
-    torn: Option<CallDeadline>,
+    killed: bool,
+    torn: Option<i64>,
     handle: JoinHandle<WorkerDone>,
+}
+
+impl InFlight {
+    fn due(&self) -> Option<Duration> {
+        match self.cancel.get() {
+            None => Some(self.deadline.remaining()),
+            Some(grace) if !grace.is_expired() => Some(grace.remaining()),
+            Some(_) if !self.killed && self.group.get().is_some() => Some(POLL_STEP),
+            Some(_) => None,
+        }
+    }
+
+    fn tear_down(&mut self, now: i64) {
+        match self.group.get() {
+            Some(group) if !self.killed && group.kill() => {
+                self.killed = true;
+                self.torn = Some(now);
+            }
+            Some(_) => {}
+            None => {
+                let _ = self.torn.get_or_insert(now);
+            }
+        }
+    }
+
+    fn abandon(&self) -> Option<u32> {
+        self.abandoned.store(true, Ordering::SeqCst);
+        let group = self.group.get()?;
+        let _signalled = group.kill();
+        Some(group.pgid())
+    }
+
+    fn stuck(&self, now: i64) -> bool {
+        let unreaped = self.group.get().is_none_or(|group| group.exit().is_none());
+        let wait = i64::try_from(DETACH_WAIT.as_millis()).unwrap_or(i64::MAX);
+        let waited = self.torn.is_some_and(|t| now >= t.saturating_add(wait));
+        unreaped && waited && !self.handle.is_finished()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,11 +146,13 @@ impl TurnPool {
         (pv, req, deadline, sref, prompt): TurnLaunch,
     ) -> Result<(), String> {
         let (cancel, group) = (Arc::new(OnceLock::new()), Arc::new(OnceLock::new()));
+        let abandoned = Arc::new(AtomicBool::new(false));
         let (seat, done) = (turn.seat.clone(), self.done_tx.clone());
         let mut hooks = WorkerHooks {
             turn,
             cancel: Arc::clone(&cancel),
             group: Arc::clone(&group),
+            abandoned: Arc::clone(&abandoned),
         };
         let handle = thread::Builder::new()
             .name(format!("telar-turn-{seat}"))
@@ -124,7 +168,9 @@ impl TurnPool {
             meta,
             cancel,
             group,
+            abandoned,
             deadline: CallDeadline::start(deadline),
+            killed: false,
             torn: None,
             handle,
         };
@@ -163,34 +209,33 @@ impl TurnPool {
             || self.detached.contains(seat)
     }
 
-    pub(super) fn join_all(&mut self) {
+    pub(super) fn join_all(&mut self, clock: &dyn Clock) {
         while !self.turns.is_empty() {
             self.wait(POLL_STEP);
-            drop(self.take_finished());
+            drop(self.take_finished(clock));
         }
     }
 
-    fn enforce(&mut self) {
+    pub(super) fn enforce(&mut self, clock: &dyn Clock) {
+        let now = clock.now_utc_ms().as_i64();
         let overdue: Vec<String> = self
             .turns
             .iter()
-            .filter(|(_, turn)| turn.deadline.is_expired())
+            .filter(|(_, turn)| turn.cancel.get().is_none() && turn.deadline.is_expired())
             .map(|(seat, _)| seat.clone())
             .collect();
         for seat in overdue {
             let _cancelled = self.cancel(&seat);
         }
         for turn in self.turns.values_mut() {
-            if !turn.cancel.get().is_some_and(CallDeadline::is_expired) {
-                continue;
+            if turn.cancel.get().is_some_and(CallDeadline::is_expired) {
+                turn.tear_down(now);
             }
-            match turn.group.get().map(LiveGroup::teardown) {
-                Some(GroupExit::Gone | GroupExit::Unproven) | None => {}
-            }
-            let _ = turn
-                .torn
-                .get_or_insert_with(|| CallDeadline::start(DETACH_WAIT));
         }
+    }
+
+    pub(super) fn next_due(&self) -> Option<Duration> {
+        self.turns.values().filter_map(InFlight::due).min()
     }
 
     pub(super) fn running(&self) -> Vec<(String, u64)> {
@@ -206,14 +251,13 @@ impl TurnPool {
             .filter_map(|(seat, turn)| Some((seat.as_str(), turn.meta.lease.as_mut()?)))
     }
 
-    pub(super) fn take_finished(&mut self) -> Vec<(TurnMeta, TurnEnd)> {
-        self.enforce();
+    pub(super) fn take_finished(&mut self, clock: &dyn Clock) -> Vec<(TurnMeta, TurnEnd)> {
+        self.enforce(clock);
+        let now = clock.now_utc_ms().as_i64();
         let ended: Vec<String> = self
             .turns
             .iter()
-            .filter(|(_, turn)| {
-                turn.handle.is_finished() || turn.torn.is_some_and(|t| t.is_expired())
-            })
+            .filter(|(_, turn)| turn.handle.is_finished() || turn.stuck(now))
             .map(|(seat, _)| seat.clone())
             .collect();
         let mut out = Vec::new();
@@ -227,7 +271,7 @@ impl TurnPool {
                     Err(payload) => panic::resume_unwind(payload),
                 }
             } else {
-                let pgid = turn.group.get().map(LiveGroup::pgid);
+                let pgid = turn.abandon();
                 self.detached.insert(seat);
                 out.push((turn.meta, TurnEnd::Detached(pgid)));
             }
@@ -244,6 +288,7 @@ struct WorkerHooks {
     turn: WorkerTurn,
     cancel: Arc<OnceLock<CallDeadline>>,
     group: Arc<OnceLock<LiveGroup>>,
+    abandoned: Arc<AtomicBool>,
 }
 
 impl WorkerHooks {
@@ -270,6 +315,9 @@ impl AcpTurnHooks for WorkerHooks {
 
     fn on_spawn(&mut self, group: &LiveGroup) -> Result<(), String> {
         drop(self.group.set(group.clone()));
+        if self.abandoned.load(Ordering::SeqCst) {
+            return Err("ACP_DETACHED: the host stopped waiting before the spawn".into());
+        }
         self.turn.state.active_pgid = Some(group.pgid());
         self.save(|s| s.launch_unresolved = false)
     }

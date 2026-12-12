@@ -9,10 +9,14 @@ mod pool {
     use crate::cli::lib::host_runner_test::unresolved_launch_crash::{
         gated_team, hold_after_group_gone, session_pass, test_cli_env, work_recorded,
     };
+    use crate::cli::lib::turn_pool::DETACH_WAIT;
+    use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     use serde_json::json;
     use std::fs;
     use std::path::Path;
-    use telar_core::world::{ManualClock, TimestampMs};
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use telar_core::world::{Clock, ManualClock, TimestampMs};
     use telar_powers::process::ExitCode;
     use telar_scratch::scratch;
 
@@ -85,6 +89,65 @@ mod pool {
                 .active_pgid
                 .is_none()
         );
+    }
+
+    struct HeldClock {
+        now: AtomicI64,
+        step: AtomicI64,
+        reads: mpsc::Sender<()>,
+    }
+
+    impl Clock for HeldClock {
+        fn now_utc_ms(&self) -> TimestampMs {
+            self.reads.send(()).unwrap_or_default();
+            let step = self.step.load(Ordering::SeqCst);
+            TimestampMs::new(self.now.fetch_add(step, Ordering::SeqCst))
+        }
+    }
+
+    #[test]
+    fn a_fatal_error_waits_for_a_worker_that_reaped_its_group_until_it_clears_the_seat() {
+        let root = scratch("host-fatal-reaped-worker").unwrap();
+        let env = test_cli_env(&root);
+        let (team, home, cnt) = gated_team(&root, &env);
+        let acp = json!({ "counter": cnt.display().to_string(), "blockUntilCancel": true, "ignoreCancel": true });
+        fs::write(team.join("acp.json"), acp.to_string()).unwrap();
+        let (gone, release) = hold_after_group_gone();
+        let mut session = open_session(&team, &home);
+        session_pass(&mut session, 1_797_069_600_000);
+        let (reads_tx, reads) = mpsc::channel();
+        let clock = Arc::new(HeldClock {
+            now: AtomicI64::new(1_797_069_605_000),
+            step: AtomicI64::new(0),
+            reads: reads_tx,
+        });
+        let released = Arc::new(AtomicBool::new(false));
+        let (held_clock, held_flag, held_home) =
+            (Arc::clone(&clock), Arc::clone(&released), home.clone());
+        let holder = thread::spawn(move || {
+            gone.recv().unwrap();
+            let step = i64::try_from(DETACH_WAIT.as_millis()).unwrap();
+            held_clock.step.store(step, Ordering::SeqCst);
+            while reads.try_recv().is_ok() {}
+            for _ in 0..3 {
+                reads.recv().unwrap();
+            }
+            let pgid = held_home.read_seat_state("s-000001").unwrap().active_pgid;
+            held_flag.store(true, Ordering::SeqCst);
+            release.send(()).unwrap();
+            pgid
+        });
+
+        session.fail_pass(&*clock, &mut Vec::new()).unwrap();
+        assert!(
+            released.load(Ordering::SeqCst),
+            "the host gave up on a worker that had reaped its group"
+        );
+        assert!(holder.join().unwrap().is_some());
+        let state = home.read_seat_state("s-000001").unwrap();
+        assert!(state.active_pgid.is_none() && !state.launch_unresolved);
+        assert_eq!(work_recorded(&home), 1);
+        assert!(hold_host_lock(&home).is_ok());
     }
 
     #[test]

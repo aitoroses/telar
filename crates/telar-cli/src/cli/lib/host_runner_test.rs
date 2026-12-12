@@ -59,9 +59,9 @@ pub(super) mod crash_seam {
         }
 
         fn on_group_gone(&mut self) -> Result<(), String> {
-            self.real.on_group_gone()?;
             self.gate.reached.send(()).map_err(|e| e.to_string())?;
-            self.gate.release.recv().map_err(|e| e.to_string())
+            self.gate.release.recv().map_err(|e| e.to_string())?;
+            self.real.on_group_gone()
         }
 
         fn on_session(&mut self, sid: &str) -> Result<(), String> {

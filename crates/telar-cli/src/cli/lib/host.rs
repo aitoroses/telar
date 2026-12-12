@@ -411,7 +411,7 @@ fn run_loop<O: Write, E: Write>(
             session.fail_pass(&clock, streams.err)?;
             return streams.failed(&msg);
         }
-        clock.wait_interval(Duration::from_millis(session.poll_interval_ms()));
+        session.wait_next_pass(&clock);
     }
 }
 

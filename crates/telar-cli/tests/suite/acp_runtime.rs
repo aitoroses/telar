@@ -3543,7 +3543,7 @@ for raw in sys.stdin:
         );
     }
 
-    fn mkfifo_via_power(path: &Path) {
+    pub(crate) fn mkfifo_via_power(path: &Path) {
         let args = vec![path.display().to_string()];
         let kind = PowerKind::Process {
             allowed_execs: vec![AllowedCommand::new("mkfifo", args.clone()).unwrap()],

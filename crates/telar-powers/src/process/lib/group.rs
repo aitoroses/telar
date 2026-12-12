@@ -3,7 +3,7 @@ use core::fmt;
 use core::time::Duration;
 use rustix::process::{Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use std::process::{Child, ExitStatus};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::Instant;
 
 const GROUP_TERM_GRACE: Duration = Duration::from_millis(20);
@@ -17,69 +17,81 @@ pub enum GroupExit {
 
 #[derive(Clone)]
 pub struct LiveGroup {
-    slot: Arc<Mutex<GroupSlot>>,
+    inner: Arc<GroupInner>,
 }
 
-struct GroupSlot {
+struct GroupInner {
     pgid: u32,
-    child: Option<Child>,
-    exit: Option<GroupExit>,
+    child: Mutex<Option<Child>>,
+    exit: OnceLock<GroupExit>,
 }
 
 impl fmt::Debug for LiveGroup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LiveGroup")
-            .field("pgid", &self.pgid())
+            .field("pgid", &self.inner.pgid)
             .finish_non_exhaustive()
     }
 }
 
 impl LiveGroup {
     pub(super) fn new(child: Child) -> Self {
-        let slot = GroupSlot {
+        let inner = GroupInner {
             pgid: child.id(),
-            child: Some(child),
-            exit: None,
+            child: Mutex::new(Some(child)),
+            exit: OnceLock::new(),
         };
         Self {
-            slot: Arc::new(Mutex::new(slot)),
+            inner: Arc::new(inner),
         }
-    }
-
-    fn slot(&self) -> MutexGuard<'_, GroupSlot> {
-        self.slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[must_use]
     pub fn pgid(&self) -> u32 {
-        self.slot().pgid
+        self.inner.pgid
     }
 
     #[must_use]
     pub fn exit(&self) -> Option<GroupExit> {
-        self.slot().exit
+        self.inner.exit.get().copied()
     }
 
     #[must_use]
-    pub fn teardown(&self) -> GroupExit {
-        self.reap().0
+    pub fn kill(&self) -> bool {
+        let slot = match self.inner.child.try_lock() {
+            Ok(slot) => slot,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        if slot.is_some() {
+            signal_group(self.inner.pgid, Signal::KILL);
+        }
+        drop(slot);
+        true
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Child>> {
+        self.inner
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn unreaped_pgid(&self) -> Option<u32> {
-        let slot = self.slot();
-        slot.child.as_ref().map(|_| slot.pgid)
+        self.lock().as_ref().map(|_| self.inner.pgid)
     }
 
     pub(super) fn leader_exited_unreaped(&self) -> Option<bool> {
-        self.slot().child.as_ref().map(leader_exited)
+        self.lock().as_ref().map(leader_exited)
     }
 
     pub(super) fn reap(&self) -> (GroupExit, Option<ExitStatus>) {
-        let mut slot = self.slot();
-        let pgid = slot.pgid;
-        let Some(mut child) = slot.child.take() else {
-            return (slot.exit.unwrap_or(GroupExit::Unproven), None);
+        let mut slot = self.lock();
+        let Some(mut child) = slot.take() else {
+            drop(slot);
+            return (self.exit().unwrap_or(GroupExit::Unproven), None);
         };
+        let pgid = self.inner.pgid;
         signal_group(pgid, Signal::TERM);
         let grace_end = Instant::now().checked_add(GROUP_TERM_GRACE);
         while !leader_exited(&child) && !remaining_until(grace_end).is_zero() {
@@ -88,12 +100,13 @@ impl LiveGroup {
         wait_step(remaining_until(grace_end));
         signal_group(pgid, Signal::KILL);
         let status = child.wait().ok();
-        let exit = if poll_pgid_gone(pgid, GROUP_EXIT_WAIT) {
+        let gone = poll_pgid_gone(pgid, GROUP_EXIT_WAIT);
+        let exit = if gone {
             GroupExit::Gone
         } else {
             GroupExit::Unproven
         };
-        slot.exit = Some(exit);
+        let exit = *self.inner.exit.get_or_init(|| exit);
         drop(slot);
         (exit, status)
     }
