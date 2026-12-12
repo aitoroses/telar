@@ -19,7 +19,7 @@ use core::slice;
 use serde::{Deserialize, Serialize};
 use telar_core::trail::{Work, WorkEvidence};
 use telar_powers::files::FilesError;
-use telar_std::host::cap_last_reply;
+use telar_std::host::{HostStdError, cap_last_reply, only_read_inbox};
 
 const DIR: &str = "completions";
 
@@ -61,6 +61,12 @@ struct StagedWork {
     session: Option<String>,
 }
 
+fn next_turn(completed: u64) -> Result<u64, String> {
+    completed
+        .checked_add(1)
+        .ok_or_else(|| String::from("HOST_ERROR: the seat's turn count overflowed"))
+}
+
 fn conflict(seat: &str, detail: &str) -> String {
     format!("COMPLETION_CONFLICT: seat {seat}: {detail}")
 }
@@ -70,6 +76,13 @@ fn pending_path(seat: &str) -> String {
 }
 
 impl AcpTurnOutcome {
+    const fn retry_after(&self) -> Option<i64> {
+        if let Self::Limited { retry_after_ms, .. } = self {
+            return *retry_after_ms;
+        }
+        None
+    }
+
     const fn work(&self) -> WorkOutcome {
         match self {
             Self::Done => WorkOutcome::Done,
@@ -125,9 +138,7 @@ impl StagedWork {
 
 impl PendingCompletion {
     fn turn(&self) -> Result<u64, String> {
-        self.turns_before
-            .checked_add(1)
-            .ok_or_else(|| String::from("HOST_ERROR: the seat's turn count overflowed"))
+        next_turn(self.turns_before)
     }
 
     fn report(&self, seat: &str) -> Result<RunnerReport, String> {
@@ -162,10 +173,7 @@ fn write_pending(
 ) -> Result<(), String> {
     let files = home.state_files()?;
     if files.probe_exists(&pending_path(seat)).map_err(state_err)? {
-        return Err(conflict(
-            seat,
-            "an earlier pending completion is unresolved",
-        ));
+        return Err(conflict(seat, "a pending completion is unresolved"));
     }
     #[cfg(test)]
     completion_stop(home, CompletionStop::Stage)?;
@@ -202,53 +210,50 @@ pub(super) fn stage_completion(
     (turns_before, start_seq, served): (u64, u64, &[CaseId]),
     (launch, rep, outcome): (TurnRecord, RunnerReport, AcpTurnOutcome),
 ) -> Result<PendingCompletion, String> {
-    let seat = ctx.seat.id.as_str();
-    let [work] = rep.work.as_slice() else {
-        return Err(conflict(seat, "a runtime turn reports exactly one work"));
-    };
-    let observed_at_ms = ctx.clock.now_utc_ms().as_i64();
-    let mut failures: BTreeMap<String, RunnerErrorRecord> =
-        ctx.home.read_state_map(RUNNER_ERRORS)?;
-    let pending = PendingCompletion {
-        profile: profile.key(),
-        turns_before,
-        start_seq,
-        observed_at_ms,
-        poll_interval_ms: ctx.config.poll_interval_ms,
-        digest: digest.to_owned(),
-        launch,
-        prev: prev.cloned(),
-        prior_failure: failures.remove(seat),
-        work: StagedWork::from_work(work),
-        runner_ref: rep.runner_ref,
-        holder: rep.holder,
-        last_reply: cap_last_reply(rep.last_reply),
-        served: seat_case_strings(served),
-        outcome: staged_outcome(ctx, outcome, observed_at_ms),
-    };
-    if let Err(err) = write_pending(ctx.home, seat, &pending) {
+    let (seat, observed_at_ms) = (ctx.seat.id.as_str(), ctx.clock.now_utc_ms().as_i64());
+    let outcome = staged_outcome(ctx, outcome, observed_at_ms);
+    let staged = (|| {
+        let [work] = rep.work.as_slice() else {
+            return Err(conflict(seat, "a runtime turn reports exactly one work"));
+        };
+        let mut failures: BTreeMap<String, RunnerErrorRecord> =
+            ctx.home.read_state_map(RUNNER_ERRORS)?;
+        let pending = PendingCompletion {
+            profile: profile.key(),
+            turns_before,
+            start_seq,
+            observed_at_ms,
+            poll_interval_ms: ctx.config.poll_interval_ms,
+            digest: digest.to_owned(),
+            launch,
+            prev: prev.cloned(),
+            prior_failure: failures.remove(seat),
+            work: StagedWork::from_work(work),
+            runner_ref: rep.runner_ref.clone(),
+            holder: rep.holder.clone(),
+            last_reply: cap_last_reply(rep.last_reply.clone()),
+            served: seat_case_strings(served),
+            outcome: outcome.clone(),
+        };
+        write_pending(ctx.home, seat, &pending).map(|()| pending)
+    })();
+    staged.or_else(|err| {
         state.launch_unresolved = true;
-        hold_limit(state, &pending);
+        hold_limit(state, &profile.key(), &outcome);
         write_seat_state(ctx.home, seat, state)?;
-        return Err(err);
-    }
-    Ok(pending)
+        Err(err)
+    })
 }
 
-fn hold_limit(state: &mut SeatRunnerState, pending: &PendingCompletion) -> Option<i64> {
-    let AcpTurnOutcome::Limited { retry_after_ms, .. } = &pending.outcome else {
-        return None;
-    };
-    let until = (*retry_after_ms)?;
-    state
-        .profile_retry_after_ms
-        .insert(pending.profile.clone(), until);
+fn hold_limit(state: &mut SeatRunnerState, profile: &str, outcome: &AcpTurnOutcome) -> Option<i64> {
+    let until = outcome.retry_after()?;
+    let limits = &mut state.profile_retry_after_ms;
+    limits.insert(profile.to_owned(), until);
     if let Some(lease) = &mut state.lease {
         lease.limited_until = Some(until);
     }
     Some(until)
 }
-
 pub(super) fn finish_completion(
     ctx: &mut SeatPassCtx<'_>,
     state: &mut SeatRunnerState,
@@ -282,13 +287,8 @@ fn check_pending(seat: &str, state: &SeatRunnerState, p: &PendingCompletion) -> 
     let holder = |key: &str| p.holder.get(key).map_or("", String::as_str);
     let fits = p.work.session.as_deref().unwrap_or_default() == p.runner_ref
         && p.profile == format!("{}@{}", holder("runtime"), holder("account"))
-        && !matches!(
-            p.outcome,
-            AcpTurnOutcome::Limited {
-                retry_after_ms: None,
-                ..
-            }
-        )
+        && (p.outcome.work() != WorkOutcome::Limited
+            || p.outcome.retry_after() > Some(p.observed_at_ms))
         && p.launch.seat == seat
         && p.launch.told_turn == format!("turn:{}", p.turns_before)
         && [p.turns_before, turn].contains(&state.completed_turns);
@@ -308,65 +308,47 @@ fn commit_or_verify(
     ctx.trail
         .sync_from_store(slice::from_ref(ctx.config.spec.cases()))?;
     let seat_id = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
-    let Some(work) = report.work.first() else {
-        return Err(conflict(&ctx.seat.id, "its pending completion holds no work").into());
+    let uncased = |w: &Work| Work {
+        cases: Vec::new(),
+        ..w.clone()
     };
-    let seats = ctx.trail.engine.seats();
-    let Some(seat) = seats.get(&seat_id).filter(|s| s.has_work(&work.id)) else {
-        if state.completed_turns != pending.turns_before {
-            return Err(conflict(&ctx.seat.id, "its state counts a turn the trail lacks").into());
-        }
+    let turn = pending.turn()?;
+    let found = turn_works(ctx, (pending.start_seq, turn))?;
+    let committed: Vec<Work> = found.iter().map(uncased).collect();
+    if committed.is_empty() && state.completed_turns == pending.turns_before {
         let served = parse_case_id_set(&pending.served);
         return record_on_trail(ctx, report, &served, state);
-    };
+    }
+    let seats = ctx.trail.engine.seats();
+    let staged: Vec<Work> = report.work.iter().map(uncased).collect();
+    let detail = format!("the trail holds other work for turn {turn}");
+    let seat = seats
+        .get(&seat_id)
+        .filter(|_| committed == staged)
+        .ok_or_else(|| conflict(&ctx.seat.id, &detail))?;
     let fitted = fit_trail_seat(seat, report, None).map_err(invalid_runner_budget_err)?;
-    verify_committed(&ctx.trail.engine, (&seat_id, pending.start_seq), work)?;
     Ok(fitted.delta)
 }
 
-fn checked_seat_work(
-    engine: &Engine<SqliteTrailStore, ManualClock>,
-    seat_id: &SeatId,
-    after: u64,
-) -> Result<Vec<Work>, String> {
-    let store = engine.store();
+fn turn_works(ctx: &SeatPassCtx<'_>, (after, turn): (u64, u64)) -> Result<Vec<Work>, String> {
+    let store = ctx.trail.engine.store();
     let stored = Seq::new(after)
         .map_or_else(|| store.read_all(), |seq| store.read_since(seq))
         .map_err(|e| format!("TRAIL_ERROR: {e}"))?;
+    let suffix = format!(":turn-{turn}");
     Ok(stored
         .into_iter()
         .filter_map(|raw| raw.check().ok())
         .filter_map(|entry| {
-            if let Fact::WorkRecorded { seat_id: sid, work } = entry.fact()
-                && sid == seat_id
+            if let Fact::WorkRecorded { seat_id, work } = entry.fact()
+                && seat_id.as_str() == ctx.seat.id
+                && work.id.as_str().ends_with(&suffix)
             {
                 return Some(work.clone());
             }
             None
         })
         .collect())
-}
-
-fn verify_committed(
-    engine: &Engine<SqliteTrailStore, ManualClock>,
-    (seat_id, after): (&SeatId, u64),
-    staged: &Work,
-) -> Result<(), String> {
-    let found = checked_seat_work(engine, seat_id, after)?
-        .into_iter()
-        .find(|work| work.id == staged.id);
-    let uncased = |w: &Work| Work {
-        cases: Vec::new(),
-        ..w.clone()
-    };
-    let detail = format!(
-        "the trail holds work {} that this turn did not record",
-        staged.id
-    );
-    found
-        .filter(|work| uncased(work) == uncased(staged))
-        .map(drop)
-        .ok_or_else(|| conflict(seat_id.as_str(), &detail))
 }
 
 fn settle_state(
@@ -383,7 +365,7 @@ fn settle_state(
             .profile_sessions
             .insert(pending.profile.clone(), pending.runner_ref.clone());
     }
-    if hold_limit(state, pending).is_some() {
+    if hold_limit(state, &pending.profile, &pending.outcome).is_some() {
         let len = ctx.profiles.len();
         let at = ctx.profiles.iter().position(|p| p.key() == pending.profile);
         let after = at.map(|idx| idx.saturating_add(1).checked_rem(len).unwrap_or(0));
@@ -478,6 +460,32 @@ fn save_completed(
     ctx.home.write_turn(&rec)
 }
 
+pub(super) fn refuse_used_turn_id(
+    ctx: &SeatPassCtx<'_>,
+    session: Option<String>,
+    turns_before: u64,
+) -> Result<Option<String>, SeatPassError> {
+    let next = turns_before.saturating_add(1);
+    let id = session.as_ref().map(|s| format!("{s}:turn-{next}"));
+    let key = id.as_deref().and_then(|id| NonEmptyString::new(id).ok());
+    let seat = SeatId::new(ctx.seat.id.as_str()).ok();
+    let seat = seat.and_then(|s| ctx.trail.engine.seats().get(&s));
+    if !seat.zip(key).is_some_and(|(seat, key)| seat.has_work(&key)) {
+        return Ok(session);
+    }
+    let detail = format!("work {} is already on the trail", id.unwrap_or_default());
+    Err(SeatPassError::Runner(conflict(&ctx.seat.id, &detail)))
+}
+
+pub(super) fn backoff_holds(ctx: &SeatPassCtx<'_>, r: &RunnerErrorRecord) -> Result<bool, String> {
+    let (work, err) = (&ctx.seat.work, |e: HostStdError| format!("HOST_ERROR: {e}"));
+    let read = match ctx.home.read_turn(&ctx.seat.id)? {
+        Some(failed) if failed.is_wake_failure() => only_read_inbox(&failed, work).map_err(err)?,
+        Some(_) | None => false,
+    };
+    Ok(read || r.work_digest == Some(work.digest().map_err(err)?))
+}
+
 pub(super) fn settle_orphan_working(
     ctx: &SeatPassCtx<'_>,
     state: &mut SeatRunnerState,
@@ -488,11 +496,13 @@ pub(super) fn settle_orphan_working(
     }
     let launched = format!("turn:{}", state.completed_turns);
     let launch = prev.filter(|p| p.phase == TurnPhase::Woken && p.told_turn == launched);
-    let turn = state
-        .completed_turns
-        .checked_add(1)
-        .ok_or_else(|| String::from("HOST_ERROR: the seat's turn count overflowed"))?;
-    let found = committed_runtime_work(ctx, turn)?;
+    let turn = next_turn(state.completed_turns)?;
+    let mut works = turn_works(ctx, (0, turn))?.into_iter();
+    let (found, more) = (works.next(), works.next());
+    if more.is_some() {
+        let detail = format!("several committed works claim turn {turn}");
+        return Err(conflict(&ctx.seat.id, &detail));
+    }
     (state.last_state, state.in_flight_cases) = (RunnerState::Idle, Vec::new());
     let Some(work) = found else {
         let unproven =
@@ -523,35 +533,11 @@ pub(super) fn settle_orphan_working(
     #[cfg(test)]
     completion_stop(ctx.home, CompletionStop::Orphan)?;
     state.completed_turns = turn;
-    if let (Some(profile), Some(session)) = (&work.profile, &work.session) {
-        let key = profile.as_str().to_owned();
-        state
-            .profile_sessions
-            .insert(key, session.as_str().to_owned());
-    }
+    let saved = work.profile.zip(work.session);
+    let saved = saved.map(|(p, s)| (p.as_str().to_owned(), s.as_str().to_owned()));
+    state.profile_sessions.extend(saved);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
     Ok(false)
-}
-
-fn committed_runtime_work(ctx: &SeatPassCtx<'_>, turn: u64) -> Result<Option<Work>, String> {
-    let seat = ctx.seat.id.as_str();
-    let seat_id = SeatId::new(seat).map_err(|e| format!("HOST_ERROR: {e}"))?;
-    let mut found = checked_seat_work(&ctx.trail.engine, &seat_id, 0)?
-        .into_iter()
-        .filter(|w| {
-            let owner = w.session.as_ref().map_or(seat, NonEmptyString::as_str);
-            w.profile.is_some()
-                && w.outcome.is_some()
-                && w.id.as_str() == format!("{owner}:turn-{turn}")
-        });
-    let first = found.next();
-    if found.next().is_some() {
-        return Err(conflict(
-            seat,
-            &format!("several committed works claim turn {turn}"),
-        ));
-    }
-    Ok(first)
 }
 
 pub(in super::super) fn seat_info(

@@ -642,6 +642,14 @@ pub fn decide_turn(
     })
 }
 
+pub fn only_read_inbox(prev: &TurnRecord, work: &SeatWork) -> Result<bool, HostStdError> {
+    Ok(!prev.standing_only
+        && !prev.debt_digests.is_empty()
+        && work.unread.is_empty()
+        && !work.standing_only
+        && prev.debt_digests == work.debt_digests()?)
+}
+
 pub fn decide_runtime_turn(
     prev: Option<&TurnRecord>,
     work: &SeatWork,
@@ -649,17 +657,13 @@ pub fn decide_runtime_turn(
     thread: &ThreadSnapshot,
     now_ms: TimestampMs,
 ) -> Result<TurnOutcome, HostStdError> {
-    let read_only = prev.filter(|p| {
+    let woken = prev.filter(|p| {
         p.phase == TurnPhase::Woken
             && thread.status == ThreadStatus::Idle
             && thread.turn_marker != p.told_turn
-            && !p.standing_only
-            && !p.debt_digests.is_empty()
-            && work.unread.is_empty()
-            && !work.standing_only
     });
-    let normalized = match read_only {
-        Some(prior) if prior.debt_digests == work.debt_digests()? => Some(TurnRecord {
+    let normalized = match woken {
+        Some(prior) if only_read_inbox(prior, work)? => Some(TurnRecord {
             digest: work.digest()?,
             ..prior.clone()
         }),

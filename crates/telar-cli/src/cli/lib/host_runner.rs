@@ -1,5 +1,5 @@
 use self::turn_completion::{
-    FixedFailure, finish_completion, settle_orphan_working, stage_completion,
+    FixedFailure, finish_completion, refuse_used_turn_id, settle_orphan_working, stage_completion,
 };
 pub(super) use self::turn_completion::{
     has_pending_completion, recover_pending_completions, seat_info,
@@ -1796,12 +1796,7 @@ fn seat_backoff_status(
             if !sync_and_refresh_seat(ctx)? {
                 return Ok((true, true));
             }
-            let digest = ctx
-                .seat
-                .work
-                .digest()
-                .map_err(|e| format!("HOST_ERROR: {e}"))?;
-            Ok((rec.work_digest.as_deref() == Some(digest.as_str()), true))
+            Ok((turn_completion::backoff_holds(ctx, rec)?, true))
         }
         RunnerOp::End => Ok((false, false)),
     }
@@ -2348,7 +2343,7 @@ fn execute_one_profile_turn(
     }
     let tb = state.completed_turns;
     let woken = normalize_case_ids(&ctx.seat.work_cases);
-    let sref = profile_session_ref(ctx, state, profile);
+    let sref = refuse_used_turn_id(ctx, profile_session_ref(ctx, state, profile), tb)?;
     let prompt = runtime_turn_prompt(ctx, sref.as_deref(), kind, digest)?;
     let (seat, timeout) = (seat_context(ctx), ctx.config.seating.wake_timeout_ms);
     let (root, caches) = prepare_runtime_seat_dirs(ctx.home, &ctx.seat.id, ctx.config)?;

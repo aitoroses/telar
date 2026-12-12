@@ -52,6 +52,8 @@ for raw in sys.stdin:
         res = {"sessionId": sid, "models": models}
     elif m == "session/prompt":
         open(cnt_path, "w").write(str(idx + 1))
+        if "corrupt" in turn:
+            open(turn["corrupt"], "w").write("{ not json")
         with open(cfg["log"], "a", encoding="utf-8") as log:
             log.write(json.dumps({"session": sid, "method": m}) + "\n")
         res = {"stopReason": turn.get("stopReason", "end_turn"), "usage": turn["usage"]}
@@ -428,6 +430,7 @@ for raw in sys.stdin:
         let t = limited_a_after_b("completion-integrity", CompletionStop::BeforeCommit);
         let path = pending_file(&t);
         let staged = fs::read_to_string(&path).unwrap();
+        let observed = serde_json::from_str::<Value>(&staged).unwrap()["observedAtMs"].clone();
         let tampered = [
             ("/turnsBefore", json!(0)),
             ("/turnsBefore", json!(3)),
@@ -436,6 +439,7 @@ for raw in sys.stdin:
             ("/profile", json!("wrong-profile")),
             ("/holder/account", json!("acct-b")),
             ("/outcome/retry_after_ms", Value::Null),
+            ("/outcome/retry_after_ms", observed),
         ];
         for (field, value) in tampered {
             let mut doc: Value = serde_json::from_str(&staged).unwrap();
@@ -443,6 +447,7 @@ for raw in sys.stdin:
             fs::write(&path, doc.to_string()).unwrap();
             assert_seat_kept(&t, T0 + 400_000);
         }
+        fs::write(&path, &staged).unwrap();
         let seat_file = t.home.state_dir.join(format!("seats/{SEAT}.json"));
         let seat_state = fs::read_to_string(&seat_file).unwrap();
         let mut advanced: Value = serde_json::from_str(&seat_state).unwrap();
@@ -463,7 +468,7 @@ for raw in sys.stdin:
 
     const MACHINE_CONFIG: &str = "import { machine } from \"./installation.ts\";\nexport default machine.config({ name: \"machine\", capacity: { turns: 1 }, accounts: { \"acct-a\": { provider: \"sample\", cap: 1 } }, installations: { acme: { accounts: [\"acct-a\"] } }, policy: { spend: [], quota: { refreshMs: 5000, staleAfterMs: 60000 }, leases: { heartbeatMs: 1000, expiresAfterMs: 2000 } } });\n";
 
-    fn leased_team(tag: &str, stop: CompletionStop) -> (Team, InstallationHome, i64) {
+    fn leased_team(tag: &str, before: impl FnOnce(&Team)) -> (Team, InstallationHome, i64) {
         let (t, profiles) = two_profile_team(tag, &[limited(T0 + 86_400_000_000, 100)], &[]);
         write_config(&t, &[&profiles[0]]);
         let dir = t.dir.join("../machine");
@@ -502,7 +507,7 @@ for raw in sys.stdin:
             "reviewer: { mode:",
             "reviewer: { machine: \"machine\", mode:",
         );
-        stop_completion(&t.home, stop);
+        before(&t);
         passes(&t, &[at]);
         assert_eq!(prompts(&t, "a").len(), 1);
         (t, machine, at)
@@ -523,7 +528,8 @@ for raw in sys.stdin:
 
     #[test]
     fn completion_pending_integrity_keeps_the_grant_until_the_result_settles() {
-        let (t, machine, at) = leased_team("completion-grant-stage", CompletionStop::Stage);
+        let stop = |stop| move |t: &Team| stop_completion(&t.home, stop);
+        let (t, machine, at) = leased_team("completion-grant-stage", stop(CompletionStop::Stage));
         assert!(!pending_file(&t).exists());
         assert_grant_kept(&t, &machine);
         passes(&t, &[at.saturating_add(1), at.saturating_add(60_000)]);
@@ -534,7 +540,8 @@ for raw in sys.stdin:
         let cooling: Vec<i64> = state.profile_retry_after_ms.values().copied().collect();
         assert_eq!(cooling, [T0 + 86_400_000_000]);
 
-        let (t, machine, at) = leased_team("completion-grant-budget", CompletionStop::BeforeCommit);
+        let budget = stop(CompletionStop::BeforeCommit);
+        let (t, machine, at) = leased_team("completion-grant-budget", budget);
         let path = pending_file(&t);
         let staged = fs::read_to_string(&path).unwrap();
         let mut doc: Value = serde_json::from_str(&staged).unwrap();
@@ -576,5 +583,60 @@ for raw in sys.stdin:
             let cooling: Vec<i64> = state.profile_retry_after_ms.values().copied().collect();
             assert_eq!(cooling, [T0 + 300_000], "{stop:?}");
         }
+    }
+
+    #[test]
+    fn completion_pending_integrity_keeps_the_grant_when_staging_cannot_read_failures() {
+        let (t, machine, at) = leased_team("completion-grant-errors", |t| {
+            let cfg = t.dir.join("a.json");
+            let mut doc: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+            doc["turns"][0]["corrupt"] = json!(t.home.state_dir.join(RUNNER_ERRORS));
+            fs::write(&cfg, doc.to_string()).unwrap();
+        });
+        assert!(!pending_file(&t).exists());
+        assert_grant_kept(&t, &machine);
+        fs::write(t.home.state_dir.join(RUNNER_ERRORS), "{}").unwrap();
+        passes(&t, &[at.saturating_add(1_000), at.saturating_add(60_000)]);
+        assert_grant_kept(&t, &machine);
+        assert_eq!(prompts(&t, "a").len(), 1);
+    }
+
+    #[test]
+    fn completion_pending_integrity_refuses_a_second_commit_under_another_session() {
+        let t = limited_a_after_b("completion-other-session", CompletionStop::AfterCommit);
+        let path = pending_file(&t);
+        let staged = fs::read_to_string(&path).unwrap();
+        let mut doc: Value = serde_json::from_str(&staged).unwrap();
+        doc["runnerRef"] = json!("sess-other");
+        doc["work"]["session"] = json!("sess-other");
+        fs::write(&path, doc.to_string()).unwrap();
+        passes(&t, &[T0 + 80_000, T0 + 90_000]);
+        assert!(path.exists());
+        assert_eq!(ids(&t), ["sess-a:turn-1", "sess-b:turn-2", "sess-a:turn-3"]);
+        assert_eq!([prompts(&t, "a").len(), prompts(&t, "b").len()], [2, 1]);
+        fs::write(&path, &staged).unwrap();
+        passes(&t, &[T0 + 100_000]);
+        assert!(!path.exists());
+        assert_eq!(ids(&t), ["sess-a:turn-1", "sess-b:turn-2", "sess-a:turn-3"]);
+    }
+
+    #[test]
+    fn completion_pending_integrity_refuses_a_launch_whose_work_id_is_on_the_trail() {
+        let a = [limited(T0 + 60_000, 100), ended("end_turn", 200)];
+        let (t, profiles) = two_profile_team("completion-used-id", &a, &[]);
+        write_config(&t, &[&profiles[0]]);
+        passes(&t, &[T0]);
+        assert_eq!(ids(&t), ["sess-a:turn-1"]);
+        let seat_file = t.home.state_dir.join(format!("seats/{SEAT}.json"));
+        let mut seat: Value =
+            serde_json::from_str(&fs::read_to_string(&seat_file).unwrap()).unwrap();
+        seat.as_object_mut()
+            .unwrap()
+            .remove("completedTurns")
+            .unwrap();
+        fs::write(&seat_file, seat.to_string()).unwrap();
+        passes(&t, &[T0 + 60_000, T0 + 70_000]);
+        assert_eq!(prompts(&t, "a"), ["sess-a"]);
+        assert_eq!(ids(&t), ["sess-a:turn-1"]);
     }
 }

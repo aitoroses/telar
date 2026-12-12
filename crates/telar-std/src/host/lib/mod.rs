@@ -29,7 +29,6 @@ pub use self::seat::{
     SeatAddress, SeatCli, TELAR_SEAT_ENV, start_prompt, stuck_notice_rendered, turn_prompt,
 };
 pub use self::source::{SourceInstance, SourcePoll, SourceProblem, parse_sources, poll_source};
-pub use self::turn::decide_runtime_turn;
 pub use self::turn::{
     ActionableRoles, CaseSeatStatus, CaseStatus, SeatWork, StuckNotice, StuckNoticeToken,
     StuckReason, StuckTarget, ThreadSnapshot, ThreadStatus, Turn, TurnOutcome, TurnPhase,
@@ -37,6 +36,7 @@ pub use self::turn::{
     initial_wake_kind, record_turn_wake_failure, resolve_stuck_role, runner_failure_episode,
     short_digest,
 };
+pub use self::turn::{decide_runtime_turn, only_read_inbox};
 
 use thiserror::Error;
 
