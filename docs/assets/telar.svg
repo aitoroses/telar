@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="270" viewBox="0 0 1200 270" role="img" aria-labelledby="title">
+  <title id="title">Telar · Protocol engine</title>
+  <defs>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1.25" fill="#8095AF" opacity=".34"/>
+    </pattern>
+    <linearGradient id="veil">
+      <stop offset="0" stop-color="#0D1726"/>
+      <stop offset=".34" stop-color="#0D1726"/>
+      <stop offset=".52" stop-color="#0D1726" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="frame"><rect width="1200" height="270" rx="20"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1200" height="270" fill="#0D1726"/>
+    <rect width="1200" height="270" fill="url(#grid)"/>
+    <g fill="none" stroke-linecap="round">
+      <path d="M433 55H604Q628 55 646 73L770 197Q788 215 812 215H1230" stroke="#0D1726" stroke-width="24"/>
+      <path d="M433 55H604Q628 55 646 73L770 197Q788 215 812 215H1230" stroke="#71E8D0" stroke-width="8"/>
+      <path d="M433 215H604Q628 215 646 197L770 73Q788 55 812 55H1230" stroke="#0D1726" stroke-width="24"/>
+      <path d="M433 215H604Q628 215 646 197L770 73Q788 55 812 55H1230" stroke="#5BB4F9" stroke-width="8"/>
+      <path d="M433 135H780Q804 135 822 117L847 92Q865 74 889 74H929Q953 74 971 92L1076 197Q1094 215 1118 215H1230" stroke="#0D1726" stroke-width="24"/>
+      <path d="M433 135H780Q804 135 822 117L847 92Q865 74 889 74H929Q953 74 971 92L1076 197Q1094 215 1118 215H1230" stroke="#A795FF" stroke-width="8"/>
+      <path d="M433 135H780Q804 135 822 153L847 178Q865 196 889 196H929Q953 196 971 178L1076 73Q1094 55 1118 55H1230" stroke="#0D1726" stroke-width="24"/>
+      <path d="M433 135H780Q804 135 822 153L847 178Q865 196 889 196H929Q953 196 971 178L1076 73Q1094 55 1118 55H1230" stroke="#FFE19A" stroke-width="8"/>
+    </g>
+    <circle cx="571" cy="55" r="12" fill="#0D1726" stroke="#71E8D0" stroke-width="6"/>
+    <circle cx="571" cy="215" r="12" fill="#0D1726" stroke="#5BB4F9" stroke-width="6"/>
+    <circle cx="755" cy="135" r="12" fill="#0D1726" stroke="#FFE19A" stroke-width="6"/>
+    <circle cx="903" cy="74" r="12" fill="#0D1726" stroke="#A795FF" stroke-width="6"/>
+    <circle cx="903" cy="196" r="12" fill="#0D1726" stroke="#FFE19A" stroke-width="6"/>
+    <circle cx="1138" cy="215" r="12" fill="#0D1726" stroke="#A795FF" stroke-width="6"/>
+    <circle cx="1138" cy="55" r="12" fill="#0D1726" stroke="#FFE19A" stroke-width="6"/>
+    <rect width="1200" height="270" fill="url(#veil)"/>
+    <text x="66" y="156" font-family="Arial,Helvetica,sans-serif" font-weight="700" font-size="136" letter-spacing="-2" fill="#F7FAFF">telar</text>
+    <text x="74" y="222" font-family="Menlo,Consolas,monospace" font-size="22" font-weight="bold" letter-spacing="3.6" fill="#71E8D0">PROTOCOL ENGINE</text>
+  </g>
+</svg>
