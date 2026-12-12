@@ -299,7 +299,13 @@ The diff dry-applied to the host config and passed `telar check` on a scratch co
 
 Builder check at 15:18 UTC: three builder seats were open, one for the Part 7b follow-up (mid-turn), one for the hook-mutex follow-up and one for this cutover. All three worktrees were clean and pushed (`status=0 unpushed=0`).
 
-`telar check` on the host: pending, to be relayed by the conductor session.
+The conductor session applied change 4 at 15:33:12 UTC, when no builder turn was running and every builder worktree was clean and pushed. `telar check` on the host:
+
+```text
+CHECKED telar (3 scenarios, replay ok)
+```
+
+The host then bound the new builder seat with its seat root, `activePgid` set and `launchUnresolved` null, and the old seat's worktree is gone.
 
 The trail shows the move (`telar case c-000312 --story --all`): the bb builder seat of this outcome settled and a fresh builder seat bound to it a minute later.
 
@@ -327,7 +333,17 @@ From 15:34 UTC the builder runs on `guild/runtime/acp/1`. The bb runner serves t
 
 ### Change 5: verifier on the runtime
 
-Derived from the host config at 15:37 UTC; it dry-applies cleanly (`patch --dry-run -p1` in `~/.config/telar`). The conductor session applies it when no verifier case is open, then runs `telar check`.
+Derived from the host config at 15:37 UTC; it dry-applies cleanly (`patch --dry-run -p1` in `~/.config/telar`). The steps follow the same pattern as change 2:
+
+1. Pre-move check, run again right before applying: no verifier case is open, so no verifier seat holds a turn or a worktree.
+
+   ```sh
+   for r in reviewer builder verifier lead; do echo "== $r"; telar cases --waiting-on $r --flat --wide; done
+   ```
+
+2. Apply the diff below, then run `telar check`. If it does not pass, restore the file and record the output.
+3. Observe the first verifier turn on the runtime: the verifier is seated only for a `new-shape` outcome in `proving`, or for a reading of a `new-shape` result. Read its `work-recorded` row (outcome, profile, session, usd) after the turn ends; that is the Part 6b proof.
+4. If the turn fails, restore `runner: "guild/runner/bb/1"` for the verifier the same day, run `telar check`, and record the failure.
 
 ```diff
 --- a/installations/telar/telar.config.ts
