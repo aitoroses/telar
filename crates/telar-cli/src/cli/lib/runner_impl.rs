@@ -60,7 +60,7 @@ impl<'a> RunnerRegistry<'a> {
         self.spawns.get()
     }
 
-    fn record_spawn(&self) {
+    pub(super) fn record_spawn(&self) {
         self.spawns.set(self.spawns.get().saturating_add(1));
     }
 

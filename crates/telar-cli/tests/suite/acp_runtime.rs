@@ -8,7 +8,9 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
     use std::time::UNIX_EPOCH;
+    use telar_cli::cli::{HostSession, PassStats, WatchEnv};
     use telar_core::protocol::{parse_exact_json, validate_json_schema};
+    use telar_core::world::{ManualClock, TimestampMs};
     use telar_scratch::scratch;
     use telar_std::host::{RunnerState, SeatRunnerState};
 
@@ -143,7 +145,21 @@ for raw in sys.stdin:
         for check_cmd in script.get("runChecks", []):
             chk = subprocess.run(check_cmd, check=True, capture_output=True, text=True)
             log({"checkCmd": check_cmd, "stdout": chk.stdout.strip()})
-        if script.get("answerCase"):
+        if script.get("readUnread"):
+            telar_bin = cfg.get("telarBin", "telar")
+            show_out = subprocess.run([telar_bin, "show", "--json"], check=True, capture_output=True, text=True)
+            show_doc = json.loads(show_out.stdout)
+            for item in show_doc.get("unread", []):
+                subprocess.run([telar_bin, "read", item["message"]], check=True)
+                log({"readMessage": item["message"], "case": item["case"]})
+        if script.get("answerCases"):
+            telar_bin = cfg.get("telarBin", "telar")
+            ans_path = cfg["answerFile"]
+            with open(ans_path, "w", encoding="utf-8") as af:
+                json.dump(script.get("answerPayload", {}), af)
+            for cid in script["answerCases"]:
+                subprocess.run([telar_bin, "answer", cid, ans_path], check=True)
+        elif script.get("answerCase"):
             telar_bin = cfg.get("telarBin", "telar")
             ans_path = cfg["answerFile"]
             with open(ans_path, "w", encoding="utf-8") as af:
@@ -2610,6 +2626,460 @@ for raw in sys.stdin:
         );
         assert!((r["usd"].as_f64().unwrap() - 0.002).abs() < 1e-9);
         assert_case_cost_known(&w, "c-000002", 2, 0.006);
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn world_watch_env(w: &World) -> WatchEnv {
+        WatchEnv {
+            cwd: w.dir.clone(),
+            xdg_config: w.xdg[0].clone(),
+            xdg_data: w.xdg[1].clone(),
+            xdg_state: w.xdg[2].clone(),
+            seat: None,
+        }
+    }
+
+    fn world_xdg_env_json(w: &World) -> Value {
+        json!({
+            "XDG_CONFIG_HOME": w.xdg[0].display().to_string(),
+            "XDG_DATA_HOME": w.xdg[1].display().to_string(),
+            "XDG_STATE_HOME": w.xdg[2].display().to_string(),
+        })
+    }
+
+    fn run_session_pass(
+        session: &mut HostSession,
+        clock: &mut ManualClock,
+        at_ms: i64,
+    ) -> (PassStats, String) {
+        clock.set(TimestampMs::new(at_ms));
+        let mut err = Vec::new();
+        let stats = session.run_pass_with_clock(clock, &mut err).unwrap();
+        (stats, String::from_utf8(err).unwrap())
+    }
+
+    fn read_turn_json(w: &World, seat: &str) -> Value {
+        let p = w.xdg[2].join(format!("telar/acme/turns/{seat}.json"));
+        serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
+    }
+
+    fn read_case_cost(w: &World, case_id: &str) -> Value {
+        let out = w
+            .telar()
+            .args(["case", case_id, "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "case {case_id} failed");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["cost"].clone()
+    }
+
+    fn worker_answer_case(w: &World, case_id: &str) {
+        let ans = w.dir.join("worker-ans.json");
+        fs::write(&ans, "{}").unwrap();
+        w.telar()
+            .args(["answer", case_id, ans.to_str().unwrap()])
+            .assert()
+            .code(0);
+    }
+
+    fn send_worker_note(w: &World, case_id: &str, text: &str) {
+        let msg = w.dir.join("worker-msg.json");
+        fs::write(
+            &msg,
+            json!({ "to": "lead", "kind": "note", "payload": { "text": text } }).to_string(),
+        )
+        .unwrap();
+        w.telar()
+            .args(["send", case_id, msg.to_str().unwrap(), "--as", "worker"])
+            .assert()
+            .code(0);
+    }
+
+    fn install_persistent_lead(w: &World, binding_expr: &str, cfg_expr: &str, initial_cases: &str) {
+        let inst = format!(
+            concat!(
+                "import {{ ack, answer, contract, defineClass, defineInstallation, fields, guide, installation, message, openChild, protocol, role, step, t }} from \"telar/spec\";\n",
+                "import {{ acpRuntime }} from \"telar/std\";\n",
+                "const lead = role(\"lead\", {{ view: \"all\" }});\n",
+                "const worker = role(\"worker\", {{ view: \"all\" }});\n",
+                "const ops = defineClass(\"ops\", {{ authorized: [lead, worker] }});\n",
+                "const empty = contract(\"empty\", {{}});\n",
+                "const note = message(\"note\", {{ payload: contract(\"note-p\", {{ text: t.string({{ nonEmpty: true }}) }}), template: (p) => guide`Note: ${{p.text}}`, ack: ack.none() }});\n",
+                "const subwork = protocol(\"subwork\", {{\n",
+                "  data: fields({{ title: t.string({{ nonEmpty: true }}), area: t.string({{ nonEmpty: true }}) }}),\n",
+                "  states: [\"triage\", \"building\", \"review\", \"done\"], start: \"triage\", final: [\"done\"],\n",
+                "  steps: [\n",
+                "    step(\"go\", {{ from: \"triage\", to: \"building\", needs: [answer(lead, empty)] }}),\n",
+                "    step(\"deliver\", {{ from: \"building\", to: \"review\", needs: [answer(worker, empty)] }}),\n",
+                "    step(\"close\", {{ from: \"review\", to: \"done\", needs: [answer(lead, empty)] }}),\n",
+                "  ],\n",
+                "}});\n",
+                "const work = protocol(\"work\", {{\n",
+                "  data: fields({{ title: t.string({{ nonEmpty: true }}), area: t.string({{ nonEmpty: true }}) }}),\n",
+                "  states: [\"triage\", \"building\", \"spawned\", \"review\", \"approved\", \"done\"], start: \"triage\", final: [\"done\"],\n",
+                "  children: [subwork],\n",
+                "  steps: [\n",
+                "    step(\"go\", {{ from: \"triage\", to: \"building\", needs: [answer(lead, empty)] }}),\n",
+                "    step(\"spawn\", {{ from: \"building\", to: \"spawned\", needs: [answer(worker, empty)], then: [openChild(subwork, {{ for: worker, data: {{ title: \"Case 2\", area: \"core\" }} }})] }}),\n",
+                "    step(\"deliver\", {{ from: \"spawned\", to: \"review\", needs: [answer(worker, empty)] }}),\n",
+                "    step(\"approve\", {{ from: \"review\", to: \"approved\", needs: [answer(lead, empty)] }}),\n",
+                "    step(\"close\", {{ from: \"approved\", to: \"done\", needs: [answer(worker, empty)] }}),\n",
+                "  ],\n",
+                "}});\n",
+                "export const acme = defineInstallation({{ name: \"acme\", runtimes: [acpRuntime], spec: () => installation({{ name: \"acme\", roles: [lead, worker], classes: [ops], protocols: [work, subwork], messages: [note], root: work, roster: {{ seating: {{}}, caps: {{}}, bindings: {{ lead: {binding_expr} }} }} }}) }});\n",
+                "export const {{ declare, call }} = acme;\n",
+            ),
+            binding_expr = binding_expr,
+        );
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: {initial_cases}, seating: {{ roles: {{ worker: {{ manual: true }}, lead: {{ mode: \"turn\", profiles: [{cfg_expr}] }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+        w.telar().arg("check").assert().code(0);
+    }
+
+    fn make_persistent_profile(
+        w: &World,
+        account: &str,
+        turns: &Value,
+    ) -> (PathBuf, PathBuf, String) {
+        let (log_path, pid_path) = (w.dir.join("acp.jsonl"), w.dir.join("lead.pid"));
+        let (exe, cfg_path) = write_fake_acp(
+            w,
+            &json!({
+                "log": log_path.display().to_string(),
+                "pidFile": pid_path.display().to_string(),
+                "counterFile": w.dir.join("counter.txt").display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("lead-ans.json").display().to_string(),
+                "turns": turns,
+            }),
+        );
+        let prof = json!({
+            "runtime": "telar.std/runtime/acp/1",
+            "account": account,
+            "cfg": { "executable": exe, "args": [cfg_path], "env": world_xdg_env_json(w), "pricing": { "model-a": { "input": 2, "output": 10 } } }
+        });
+        (log_path, pid_path, prof.to_string())
+    }
+
+    fn assert_case_cost_eq(w: &World, case_id: &str, (turns, shared): (u64, u64), usd: f64) {
+        let c = read_case_cost(w, case_id);
+        assert_eq!(
+            (&c["known"], &c["turns"], &c["sharedTurns"]),
+            (&json!(true), &json!(turns), &json!(shared)),
+            "{case_id}={c}"
+        );
+        assert!(
+            (c["usd"].as_f64().unwrap() - usd).abs() < 1e-9,
+            "{case_id}={c}"
+        );
+    }
+
+    fn assert_persistent_lead_costs_and_rpc(w: &World, log_path: &Path) {
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 3, "works={works:?}");
+        let expected_cases = [
+            json!(["c-000001"]),
+            json!(["c-000002"]),
+            json!(["c-000001", "c-000002"]),
+        ];
+        for (wk, cases) in works.iter().zip(expected_cases) {
+            assert_work_meta(
+                wk,
+                "done",
+                "telar.std/runtime/acp/1@acct-lead-1",
+                "sess-lead-1",
+            );
+            assert_eq!(wk["cases"], cases);
+        }
+        assert_case_cost_eq(w, "c-000001", (2, 1), 0.009);
+        assert_case_cost_eq(w, "c-000002", (2, 1), 0.011);
+        let rpc = read_acp_log(log_path);
+        let methods: Vec<&str> = rpc.iter().filter_map(|e| e["method"].as_str()).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "initialize",
+                "session/new",
+                "session/prompt",
+                "initialize",
+                "session/load",
+                "session/prompt",
+                "initialize",
+                "session/load",
+                "session/prompt",
+            ]
+        );
+        assert!(
+            rpc.iter()
+                .any(|e| e["case"] == json!("c-000002") && e.get("readMessage").is_some())
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn acp_persistent_lead_reuses_session_across_sequential_unread_and_shared_turns() {
+        let w = World::new("acp-persistent-lead");
+        let turns = json!([
+            { "sessionId": "sess-lead-1", "currentModelId": "model-a", "promptChunks": ["triage-1"], "answerCase": "c-000001", "usage": { "inputTokens": 1000, "outputTokens": 200 } },
+            { "currentModelId": "model-a", "promptChunks": ["triage-2"], "readUnread": true, "answerCase": "c-000002", "usage": { "inputTokens": 1500, "outputTokens": 300 } },
+            { "currentModelId": "model-a", "promptChunks": ["close-both"], "answerCases": ["c-000002", "c-000001"], "usage": { "inputTokens": 2500, "outputTokens": 500 } }
+        ]);
+        let (log_path, pid_path, prof) = make_persistent_profile(&w, "acct-lead-1", &turns);
+        let init_cases =
+            r#"[{ kind: "open", protocol: "work", data: { title: "Case 1", area: "core" } }]"#;
+        install_persistent_lead(&w, r#"{ by: "all" }"#, &prof, init_cases);
+
+        let mut session = HostSession::open(world_watch_env(&w)).unwrap();
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        assert_eq!(
+            run_session_pass(&mut session, &mut clock, 1_000)
+                .0
+                .runner_spawns,
+            1
+        );
+        assert_pid_gone(&pid_path);
+
+        let (p2, _) = run_session_pass(&mut session, &mut clock, 2_000);
+        assert_eq!((p2.facts_replayed, p2.runner_spawns), (0, 0));
+        assert_eq!(read_turn_json(&w, "s-000001")["phase"], json!("clear"));
+        let (p3, _) = run_session_pass(&mut session, &mut clock, 3_000);
+        assert_eq!((p3.facts_replayed, p3.runner_spawns), (0, 0));
+
+        worker_answer_case(&w, "c-000001");
+        send_worker_note(&w, "c-000002", "context for case 2");
+        assert_eq!(
+            run_session_pass(&mut session, &mut clock, 4_000)
+                .0
+                .runner_spawns,
+            1
+        );
+        assert_pid_gone(&pid_path);
+        let (p5, _) = run_session_pass(&mut session, &mut clock, 5_000);
+        assert_eq!((p5.facts_replayed, p5.runner_spawns), (0, 0));
+        assert_eq!(read_turn_json(&w, "s-000001")["phase"], json!("clear"));
+
+        worker_answer_case(&w, "c-000001");
+        worker_answer_case(&w, "c-000002");
+        assert_eq!(
+            run_session_pass(&mut session, &mut clock, 6_000)
+                .0
+                .runner_spawns,
+            1
+        );
+        assert_pid_gone(&pid_path);
+        let (p7, _) = run_session_pass(&mut session, &mut clock, 7_000);
+        assert_eq!((p7.facts_replayed, p7.runner_spawns), (0, 0));
+        assert_eq!(read_turn_json(&w, "s-000001")["phase"], json!("clear"));
+        session.close(&mut Vec::new()).unwrap();
+
+        assert_persistent_lead_costs_and_rpc(&w, &log_path);
+    }
+
+    fn simulate_crashed_idle_relaunch(w: &World, seat: &str) {
+        let path = w.xdg[2].join(format!("telar/acme/seats/{seat}.json"));
+        let mut st: SeatRunnerState =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        st.last_state = RunnerState::Working;
+        st.in_flight_cases = vec![String::from("c-000001")];
+        fs::write(&path, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn acp_persistent_field_seat_marks_stuck_without_rewake_and_resumes_on_new_work() {
+        let w = World::new("acp-persistent-field-stuck");
+        let turns = json!([
+            { "sessionId": "sess-field-1", "currentModelId": "model-a", "promptChunks": ["forgot to answer"], "usage": { "inputTokens": 500, "outputTokens": 100 } },
+            { "currentModelId": "model-a", "promptChunks": ["recovered"], "readUnread": true, "answerCase": "c-000001", "usage": { "inputTokens": 500, "outputTokens": 100 } }
+        ]);
+        let (log_path, pid_path, prof) = make_persistent_profile(&w, "acct-field", &turns);
+        let init_cases =
+            r#"[{ kind: "open", protocol: "work", data: { title: "Case 1", area: "core" } }]"#;
+        install_persistent_lead(&w, r#"{ by: "field", field: "area" }"#, &prof, init_cases);
+
+        let mut session = HostSession::open(world_watch_env(&w)).unwrap();
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        assert_eq!(
+            run_session_pass(&mut session, &mut clock, 1_000)
+                .0
+                .runner_spawns,
+            1
+        );
+
+        let (p2, err2) = run_session_pass(&mut session, &mut clock, 2_000);
+        assert_eq!((p2.facts_replayed, p2.runner_spawns), (0, 0));
+        assert!(err2.contains("STUCK_NOTICE "), "err2={err2}");
+        assert_eq!(read_turn_json(&w, "s-000001")["phase"], json!("stuck"));
+
+        let (p3, _) = run_session_pass(&mut session, &mut clock, 3_000);
+        assert_eq!((p3.facts_replayed, p3.runner_spawns), (0, 0));
+        assert_eq!(prompt_count(&log_path), 1);
+
+        send_worker_note(&w, "c-000001", "please triage now");
+        assert_eq!(
+            run_session_pass(&mut session, &mut clock, 4_000)
+                .0
+                .runner_spawns,
+            1
+        );
+        assert_pid_gone(&pid_path);
+        let (p5, _) = run_session_pass(&mut session, &mut clock, 5_000);
+        assert_eq!((p5.facts_replayed, p5.runner_spawns), (0, 0));
+        assert_eq!(read_turn_json(&w, "s-000001")["phase"], json!("clear"));
+
+        simulate_crashed_idle_relaunch(&w, "s-000001");
+        let (p6, _) = run_session_pass(&mut session, &mut clock, 6_000);
+        assert_eq!((p6.facts_replayed, p6.runner_spawns), (0, 0));
+        assert_eq!(read_turn_json(&w, "s-000001")["phase"], json!("clear"));
+        let st = read_seat_state_json(&w, "s-000001");
+        assert_eq!(
+            (&st["lastState"], st.get("inFlightCases")),
+            (&json!("idle"), None)
+        );
+        session.close(&mut Vec::new()).unwrap();
+
+        let rpc = read_acp_log(&log_path);
+        let load = rpc.iter().find(|e| e["method"] == "session/load").unwrap();
+        assert_eq!(load["params"]["sessionId"], json!("sess-field-1"));
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn install_standing_and_real_lead(w: &World, prof_json: &str) {
+        let inst = concat!(
+            "import { ack, answer, contract, defineClass, defineInstallation, fields, guide, installation, message, openChild, protocol, role, step, t } from \"telar/spec\";\n",
+            "import { acpRuntime } from \"telar/std\";\n",
+            "const lead = role(\"lead\", { view: \"all\" });\n",
+            "const worker = role(\"worker\", { view: \"all\" });\n",
+            "const ops = defineClass(\"ops\", { authorized: [lead, worker] });\n",
+            "const empty = contract(\"empty\", {});\n",
+            "const note = message(\"note\", { payload: contract(\"note-p\", { text: t.string({ nonEmpty: true }) }), template: (p) => guide`Note: ${p.text}`, ack: ack.none() });\n",
+            "const task = protocol(\"task\", {\n",
+            "  data: fields({ title: t.string({ nonEmpty: true }) }),\n",
+            "  states: [\"open\", \"wait\", \"done\"], start: \"open\", final: [\"done\"],\n",
+            "  steps: [\n",
+            "    step(\"triage\", { from: \"open\", to: \"wait\", needs: [answer(lead, empty)] }),\n",
+            "    step(\"finish\", { from: \"wait\", to: \"done\", needs: [answer(worker, empty)] }),\n",
+            "  ],\n",
+            "});\n",
+            "const area = protocol(\"area\", {\n",
+            "  data: fields({ title: t.string({ nonEmpty: true }) }),\n",
+            "  states: [\"open\", \"active\", \"closed\"], start: \"open\", final: [\"closed\"], standing: [\"open\", \"active\"],\n",
+            "  children: [task],\n",
+            "  steps: [\n",
+            "    step(\"open-task\", { from: \"open\", to: \"active\", needs: [answer(worker, empty)], then: [openChild(task, { for: worker, data: { title: \"Task B\" } })] }),\n",
+            "    step(\"retire\", { from: \"open\", to: \"closed\", needs: [answer(lead, empty)] }),\n",
+            "    step(\"retire-active\", { from: \"active\", to: \"closed\", needs: [answer(lead, empty)] }),\n",
+            "  ],\n",
+            "});\n",
+            "export const acme = defineInstallation({ name: \"acme\", runtimes: [acpRuntime], spec: () => installation({ name: \"acme\", roles: [lead, worker], classes: [ops], protocols: [area, task], messages: [note], root: area, roster: { seating: {}, caps: {}, bindings: { lead: { by: \"all\" } } } }) });\n",
+            "export const { declare, call } = acme;\n",
+        );
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"area\", data: {{ title: \"Area 1\" }} }}, {{ kind: \"open\", protocol: \"task\", data: {{ title: \"Task A\" }} }}], seating: {{ roles: {{ worker: {{ manual: true }}, lead: {{ mode: \"turn\", profiles: [{prof_json}] }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+        w.telar().arg("check").assert().code(0);
+    }
+
+    #[test]
+    fn acp_persistent_seat_attributes_unread_and_excludes_standing_from_real_work_cases() {
+        let w = World::new("acp-persistent-standing-unread");
+        let turns = json!([
+            { "sessionId": "sess-stand-1", "currentModelId": "model-a", "promptChunks": ["task-a"], "answerCase": "c-000002", "usage": { "inputTokens": 1000, "outputTokens": 200 } },
+            { "currentModelId": "model-a", "promptChunks": ["msg-and-b"], "readUnread": true, "answerCase": "c-000003", "usage": { "inputTokens": 2000, "outputTokens": 400 } }
+        ]);
+        let (_, _, prof) = make_persistent_profile(&w, "acct-lead", &turns);
+        install_standing_and_real_lead(&w, &prof);
+
+        let mut session = HostSession::open(world_watch_env(&w)).unwrap();
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        assert_eq!(
+            run_session_pass(&mut session, &mut clock, 1_000)
+                .0
+                .runner_spawns,
+            1
+        );
+
+        let (p2, _) = run_session_pass(&mut session, &mut clock, 2_000);
+        assert_eq!((p2.facts_replayed, p2.runner_spawns), (0, 0));
+        let (p3, _) = run_session_pass(&mut session, &mut clock, 3_000);
+        assert_eq!((p3.facts_replayed, p3.runner_spawns), (0, 0));
+
+        worker_answer_case(&w, "c-000001");
+        send_worker_note(&w, "c-000002", "update on task A");
+        assert_eq!(
+            run_session_pass(&mut session, &mut clock, 4_000)
+                .0
+                .runner_spawns,
+            1
+        );
+        session.close(&mut Vec::new()).unwrap();
+
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 2, "works={works:?}");
+        assert_eq!(works[0]["cases"], json!(["c-000002"]));
+        assert_eq!(works[1]["cases"], json!(["c-000002", "c-000003"]));
+        assert_eq!(read_case_cost(&w, "c-000001")["turns"], json!(0));
+        assert_case_cost_eq(&w, "c-000002", (2, 1), 0.008);
+        assert_case_cost_eq(&w, "c-000003", (1, 1), 0.004);
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn read_case_state(w: &World, case_id: &str) -> Value {
+        let out = w
+            .telar()
+            .args(["case", case_id, "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "case {case_id} failed");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["state"].clone()
+    }
+
+    #[test]
+    fn acp_mixed_turn_includes_standing_case_actually_served_by_turn() {
+        let w = World::new("acp-mixed-standing-served");
+        let turns = json!([{
+            "sessionId": "sess-mixed-1",
+            "currentModelId": "model-a",
+            "promptChunks": ["triaged task and retired standing area"],
+            "answerCases": ["c-000002", "c-000001"],
+            "usage": { "inputTokens": 1000, "outputTokens": 200 }
+        }]);
+        let (_, pid_path, prof) = make_persistent_profile(&w, "acct-lead", &turns);
+        install_standing_and_real_lead(&w, &prof);
+
+        let mut session = HostSession::open(world_watch_env(&w)).unwrap();
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        assert_eq!(
+            run_session_pass(&mut session, &mut clock, 1_000)
+                .0
+                .runner_spawns,
+            1
+        );
+        assert_pid_gone(&pid_path);
+        let (p2, _) = run_session_pass(&mut session, &mut clock, 2_000);
+        assert_eq!((p2.facts_replayed, p2.runner_spawns), (0, 0));
+        assert_eq!(read_turn_json(&w, "s-000001")["phase"], json!("clear"));
+        session.close(&mut Vec::new()).unwrap();
+
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 1, "works={works:?}");
+        assert_eq!(works[0]["cases"], json!(["c-000001", "c-000002"]));
+        assert_case_cost_eq(&w, "c-000001", (1, 1), 0.002);
+        assert_case_cost_eq(&w, "c-000002", (1, 1), 0.002);
+        assert_eq!(read_case_state(&w, "c-000001"), json!("closed"));
+        assert_eq!(read_case_state(&w, "c-000002"), json!("wait"));
         w.telar().arg("replay").assert().code(0);
     }
 }
