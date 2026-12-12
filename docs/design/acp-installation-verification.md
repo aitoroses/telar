@@ -370,6 +370,30 @@ CHECKED telar (3 scenarios, replay ok)
 
 From 15:44:54 UTC the reviewer, builder and verifier run on `guild/runtime/acp/1`. The bb runner serves the lead, the chief of staff and the architect.
 
+### Change 3b: a 30-minute turn deadline (stopgap)
+
+While an ACP builder turn ran, the host stopped completing passes for about 12 minutes, and the conductor session restarted it (see [Failures](#the-host-stopped-completing-passes-during-an-acp-turn)). Until the fix for that stall ships, every ACP profile's turn deadline is 30 minutes instead of 2 hours, as decided on the spec conversation. This bounds how long one stalled turn can hold the host.
+
+```diff
+--- a/accounts.ts
++++ b/accounts.ts
+@@ -126,4 +126,4 @@
+ const codexAcp = ["-y", "@agentclientprotocol/codex-acp@2.14.0"];
+ /** Turn deadline: a whole reading or build must fit; the host tears down a stalled turn after its cancel grace. */
+-const turnTimeoutMs = 7_200_000;
++const turnTimeoutMs = 1_800_000;
+ const claudeConfigDir: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+```
+
+Applied on the host by the conductor session at 16:07:37 UTC:
+
+```text
+patching file accounts.ts
+CHECKED telar (3 scenarios, replay ok)
+```
+
+The host has been ok since the restart. No verifier seat had bound on the runtime yet. When the stall fix ships and the installation runs it, the deadline returns to 2 hours as a new change in this log.
+
 ### Change 6: lead on the runtime
 
 The lead merges, so it moves last, and only after both seat-environment fixes ship and the installation runs them: a runtime seat finds the installation release without its own cache (c-000376), and telar's tests pass inside a runtime seat's environment (c-000377). See [Failures](#a-fresh-runtime-seat-starts-with-an-empty-release-cache).
@@ -556,3 +580,7 @@ exit=0
 ```
 
 Every builder and verifier seat on the runtime hits this. A test that runs `telar` should clear `TELAR_SEAT`, and socket paths should not depend on the length of `TMPDIR`. Both are test fixes in telar, and they are escalated with the release-cache finding.
+
+### The host stopped completing passes during an ACP turn
+
+After change 5, while an ACP builder turn ran, the host stopped completing passes for about 12 minutes, so no other seat, gate or merge advanced. The conductor session restarted the host, and it has been ok since. Turns already run off the host pass (telar 6.29.0) and a stalled adapter is torn down after the cancel grace (telar 6.30.0), so a pass still blocks on a running turn somewhere. A fix is ordered: a host pass never blocks on a running ACP turn. Until it ships, change 3b caps every turn at 30 minutes.
