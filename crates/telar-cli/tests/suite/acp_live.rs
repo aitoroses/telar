@@ -5,6 +5,7 @@ mod tests {
         telar_bin_str, world_watch_env, world_xdg_env_json, write_exec,
     };
     use crate::host_runners::tests::World;
+    use crate::support::telar_bin;
     use serde_json::{Value, json};
     use std::fs::{self, OpenOptions};
     use std::os::unix::net::UnixListener;
@@ -15,6 +16,7 @@ mod tests {
     use telar_core::world::{GrantIssuer, ManualClock, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
     use telar_powers::process::is_pgid_gone;
+    use telar_scratch::socket_dir;
 
     const TERMINAL: &str = "telar.std/surface/terminal/1";
     const SESSION_SLOT: &str = concat!("{", "session}");
@@ -286,8 +288,8 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
 
     #[test]
     fn live_mode_one_adapter_and_one_prompt_in_flight() {
-        let w = World::new("live-one-prompt-sock");
-        let hold = w.dir.join("hold.sock");
+        let sockets = socket_dir("live").unwrap();
+        let hold = sockets.join("hold.sock");
         let script = json!({ "prompts": [{ "holdSocket": hold.display().to_string(), "answer": "c-000001" }] });
         let l = live_world("live-one-prompt", &["brief"], &script, &json!({}));
         let listener = UnixListener::bind(&hold).unwrap();
@@ -509,7 +511,7 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
             "spawnFifo": spawned.display().to_string(),
         });
         let l = live_world("live-crash", &["note"], &script, &json!({}));
-        let host = spawn_host(&l.w, Path::new(env!("CARGO_BIN_EXE_telar")), &["host"]);
+        let host = spawn_host(&l.w, telar_bin(), &["host"]);
         assert_eq!(fs::read(&spawned).unwrap(), b"");
         wait_for_trail(&l.w, |w| !w.payloads("work-recorded").is_empty());
         drop(host);
@@ -550,7 +552,7 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         let l = live_world("live-reexec", &["note"], &script, &json!({}));
         l.w.telar().args(["resume", "acme"]).assert().code(0);
         let exe = l.w.bin.join("telar-host");
-        fs::copy(env!("CARGO_BIN_EXE_telar"), &exe).unwrap();
+        fs::copy(telar_bin(), &exe).unwrap();
         let _host = spawn_host(&l.w, &exe, &["host", "--all"]);
         assert_eq!(fs::read(&spawned).unwrap(), b"");
         wait_for_trail(&l.w, |w| !w.payloads("work-recorded").is_empty());
@@ -579,7 +581,7 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         mkfifo_via_power(&spawned);
         let script = json!({ "prompts": [{ "answer": "c-000001" }], "spawnFifo": spawned.display().to_string() });
         let l = live_world("live-sigterm", &["note"], &script, &json!({}));
-        let mut host = spawn_host(&l.w, Path::new(env!("CARGO_BIN_EXE_telar")), &["host"]);
+        let mut host = spawn_host(&l.w, telar_bin(), &["host"]);
         assert_eq!(fs::read(&spawned).unwrap(), b"");
         wait_for_trail(&l.w, |w| !w.payloads("work-recorded").is_empty());
         let adapter = l.adapter();
