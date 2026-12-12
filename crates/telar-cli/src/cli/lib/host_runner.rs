@@ -1225,16 +1225,19 @@ fn runtime_end_profile(
     sid: &SeatId,
     role: &str,
     route: &SeatRunnerRoute,
-) -> Option<Value> {
+) -> Option<(String, Value)> {
     if let (Some(ExactJson::String(account)), Some(ExactJson::Object(cfg))) =
         (route.options.get("account"), route.options.get("cfg"))
         && !account.is_empty()
     {
-        return Some(json!({
-            "runtime": route.runner,
-            "account": account,
-            "cfg": data_map_to_value(cfg),
-        }));
+        return Some((
+            account.clone(),
+            json!({
+                "runtime": route.runner,
+                "account": account,
+                "cfg": data_map_to_value(cfg),
+            }),
+        ));
     }
     let holder_account = trail
         .engine
@@ -1251,11 +1254,47 @@ fn runtime_end_profile(
         .iter()
         .find(|p| p.runtime == route.runner && holder_account == Some(p.account.as_str()))
         .or_else(|| profiles.iter().find(|p| p.runtime == route.runner))?;
-    Some(json!({
-        "runtime": matched.runtime,
-        "account": matched.account,
-        "cfg": data_map_to_value(&matched.cfg),
-    }))
+    Some((
+        matched.account.clone(),
+        json!({
+            "runtime": matched.runtime,
+            "account": matched.account,
+            "cfg": data_map_to_value(&matched.cfg),
+        }),
+    ))
+}
+
+fn runtime_end_session(
+    ctx: &CleanupCtx<'_>,
+    trail: &OpenedTrail,
+    sid: &SeatId,
+    (runtime, account): (&str, &str),
+    ref_id: &str,
+) -> Result<Option<String>, String> {
+    let state = read_seat_state(ctx.home, sid.as_str())?;
+    let key = format!("{runtime}@{account}");
+    if let Some(found) = state.profile_sessions.get(&key) {
+        return Ok(Some(found.clone()));
+    }
+    if !state.profile_sessions.is_empty() {
+        return Ok(None);
+    }
+    let Some(holder) = trail.engine.seats().get(sid).map(SeatRecord::holder) else {
+        return Ok(None);
+    };
+    let get = |k: &str| NonEmptyString::new(k).ok().and_then(|key| holder.get(&key));
+    let rt = get("runtime").map(NonEmptyString::as_str);
+    let acct = get("account").map(NonEmptyString::as_str);
+    let holder_ref = get("ref").map(NonEmptyString::as_str);
+    if rt == Some(runtime) && acct == Some(account) {
+        return Ok(holder_ref
+            .or_else(|| (!ref_id.is_empty()).then_some(ref_id))
+            .map(ToOwned::to_owned));
+    }
+    if rt.is_none() && acct.is_none() && !ref_id.is_empty() {
+        return Ok(Some(ref_id.to_owned()));
+    }
+    Ok(None)
 }
 
 fn end_runtime_route(
@@ -1271,9 +1310,10 @@ fn end_runtime_route(
     {
         return Ok(Err(e));
     }
-    let Some(profile) = runtime_end_profile(ctx, trail, sid, role, route) else {
+    let Some((account, profile)) = runtime_end_profile(ctx, trail, sid, role, route) else {
         return Ok(Ok(()));
     };
+    let session = runtime_end_session(ctx, trail, sid, (&route.runner, &account), ref_id)?;
     let seat_root = ctx.home.ensure_seat_root(sid.as_str())?;
     let seat = SeatRef {
         installation: ctx.config.name.clone(),
@@ -1290,8 +1330,8 @@ fn end_runtime_route(
             json!(seat_root.work.display().to_string()),
         ),
     ]);
-    if !ref_id.is_empty() {
-        args.insert(String::from("session"), json!(ref_id));
+    if let Some(sess) = session.filter(|s| !s.is_empty()) {
+        args.insert(String::from("session"), json!(sess));
     }
     if let Err(e) = ctx
         .registry

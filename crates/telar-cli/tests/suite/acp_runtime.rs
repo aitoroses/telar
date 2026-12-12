@@ -3291,4 +3291,173 @@ for raw in sys.stdin:
         assert_worktree_cleaned(&w, "s-000001");
         w.telar().arg("replay").assert().code(0);
     }
+
+    fn install_failover_end_recorder(w: &World, profiles_json: &str) {
+        let inst = concat!(
+            "import { answer, contract, defineClass, defineInstallation, defineRuntime, fields, installation, protocol, role, RuntimeError, step, t, type StandardSchema } from \"telar/spec\";\n",
+            "import { acpRuntime, type AcpRuntimeCfg } from \"telar/std\";\n",
+            "const worker = role(\"worker\", { view: \"all\" });\n",
+            "const owner = role(\"owner\", { view: \"all\" });\n",
+            "const ops = defineClass(\"ops\", { authorized: [worker, owner] });\n",
+            "const empty = contract(\"empty\", {});\n",
+            "const task = protocol(\"task\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(worker, empty)] }), step(\"close\", { from: \"open\", to: \"done\", needs: [answer(owner, empty)] })] });\n",
+            "interface Cfg extends AcpRuntimeCfg { readonly failStart?: boolean; }\n",
+            "const schema: StandardSchema<Cfg> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: raw as Cfg }) } };\n",
+            "const rt = defineRuntime({\n",
+            "  id: \"acme/runtime/rec/1\", modes: [\"turn\"], cfg: schema,\n",
+            "  start(input, powers) {\n",
+            "    if (input.profile.cfg.failStart) throw new RuntimeError(\"START_FAIL\", \"boom\");\n",
+            "    const { failStart: _, ...rest } = input.profile.cfg;\n",
+            "    return acpRuntime.start({ ...input, profile: { ...input.profile, runtime: \"telar.std/runtime/acp/1\", cfg: rest } as never }, powers);\n",
+            "  },\n",
+            "  outcome(input) {\n",
+            "    const { failStart: _, ...rest } = input.profile.cfg;\n",
+            "    return acpRuntime.outcome({ ...input, profile: { ...input.profile, runtime: \"telar.std/runtime/acp/1\", cfg: rest } as never });\n",
+            "  },\n",
+            "  end(input, powers) {\n",
+            "    const prev = powers.files.read(\"logs\", \"end.jsonl\") ?? \"\";\n",
+            "    const line = JSON.stringify({ runtime: input.profile.runtime, account: input.profile.account, session: input.session ?? null });\n",
+            "    powers.files.write(\"logs\", \"end.jsonl\", `${prev}${line}\\n`);\n",
+            "  },\n",
+            "});\n",
+            "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"files\"], runtimes: [rt], spec: () => installation({ name: \"acme\", roles: [worker, owner], classes: [ops], protocols: [task], root: task, roster: { seating: {}, caps: {}, bindings: { worker: { by: \"case\" } }, grants: { acme: { roots: [{ root: \"logs\" }], files: [{ root: \"logs\" }] } } } }) });\n",
+            "export const { declare, call } = acme;\n",
+        );
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"task\", data: {{ title: \"Failover\" }} }}], seating: {{ roles: {{ owner: {{ manual: true }}, worker: {{ mode: \"turn\", profiles: {profiles_json} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+    }
+
+    fn read_end_log(w: &World) -> Vec<Value> {
+        read_acp_log(&w.xdg[2].join("telar/acme/roots/logs/end.jsonl"))
+    }
+
+    #[test]
+    fn acp_failover_teardown_pairs_each_route_with_its_own_session() {
+        let w = World::new("acp-failover-end-sessions");
+        let (exe1, cfg1) = write_fake_acp(
+            &w,
+            &json!({ "log": w.dir.join("a1.jsonl").display().to_string(), "turns": [{ "sessionId": "sess-prof-a", "stopReason": "rate_limited", "retryAfter": "2099-01-01T00:00:00Z" }] }),
+        );
+        let exe2 = w.bin.join("fake-acp-2");
+        write_exec(&exe2, FAKE_ACP_PY);
+        let cfg2_path = w.dir.join("fake-acp-2.json");
+        fs::write(
+            &cfg2_path,
+            serde_json::to_string(&json!({
+                "log": w.dir.join("a2.jsonl").display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("ans.json").display().to_string(),
+                "turns": [{ "sessionId": "sess-prof-b", "currentModelId": "model-a", "answerCase": "c-000001", "usage": { "inputTokens": 100, "outputTokens": 50 } }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let profiles = json!([
+            { "runtime": "acme/runtime/rec/1", "account": "acct-a", "cfg": { "executable": exe1, "args": [cfg1] } },
+            { "runtime": "acme/runtime/rec/1", "account": "acct-b", "cfg": { "executable": exe2.display().to_string(), "args": [cfg2_path.display().to_string()], "pricing": { "model-a": { "input": 2, "output": 4 } } } }
+        ]);
+        install_failover_end_recorder(&w, &profiles.to_string());
+        w.host_once();
+        w.host_once();
+
+        assert_eq!(
+            read_end_log(&w),
+            vec![
+                json!({ "runtime": "acme/runtime/rec/1", "account": "acct-a", "session": "sess-prof-a" }),
+                json!({ "runtime": "acme/runtime/rec/1", "account": "acct-b", "session": "sess-prof-b" }),
+            ]
+        );
+    }
+
+    #[test]
+    fn acp_failover_start_failure_teardown_passes_no_session_for_unstarted_profile() {
+        let w = World::new("acp-failover-start-fail-end");
+        let (exe1, cfg1) = write_fake_acp(
+            &w,
+            &json!({ "log": w.dir.join("a1.jsonl").display().to_string(), "turns": [{ "sessionId": "sess-prof-a", "stopReason": "rate_limited", "retryAfter": "2099-01-01T00:00:00Z" }] }),
+        );
+        let profiles = json!([
+            { "runtime": "acme/runtime/rec/1", "account": "acct-a", "cfg": { "executable": exe1, "args": [cfg1] } },
+            { "runtime": "acme/runtime/rec/1", "account": "acct-b", "cfg": { "executable": exe1, "args": [cfg1], "failStart": true } }
+        ]);
+        install_failover_end_recorder(&w, &profiles.to_string());
+        w.host_once();
+        answer_as_seat(&w, "acme/s-000002", &json!({}));
+        w.host_once();
+
+        assert_eq!(
+            read_end_log(&w),
+            vec![
+                json!({ "runtime": "acme/runtime/rec/1", "account": "acct-a", "session": "sess-prof-a" }),
+                json!({ "runtime": "acme/runtime/rec/1", "account": "acct-b", "session": null }),
+            ]
+        );
+        assert!(!w.xdg[2].join("telar/acme/seat-roots/s-000001").exists());
+    }
+
+    const OBSOLETE_CFG_INST: &str = concat!(
+        "import { answer, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from \"telar/spec\";\n",
+        "import { acpRuntime } from \"telar/std\";\n",
+        "const worker = role(\"worker\", { view: \"all\" });\n",
+        "const owner = role(\"owner\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [worker, owner] });\n",
+        "const empty = contract(\"empty\", {});\n",
+        "const task = protocol(\"task\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"reviewing\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"deliver\", { from: \"open\", to: \"reviewing\", needs: [answer(worker, empty)] }), step(\"close\", { from: \"reviewing\", to: \"done\", needs: [answer(owner, empty)] })] });\n",
+        "export const acme = defineInstallation({ name: \"acme\", runtimes: [acpRuntime], spec: () => installation({ name: \"acme\", roles: [worker, owner], classes: [ops], protocols: [task], root: task, roster: { seating: {}, caps: {}, bindings: { worker: { by: \"case\" } } } }) });\n",
+        "export const { declare, call } = acme;\n",
+    );
+
+    #[test]
+    fn acp_absent_end_hook_settles_with_obsolete_stored_cfg() {
+        let w = World::new("acp-obsolete-cfg-end");
+        let log_path = w.dir.join("acp.jsonl");
+        let (exe, cfg_path) = write_fake_acp(
+            &w,
+            &json!({
+                "log": log_path.display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("ans.json").display().to_string(),
+                "turns": [{ "sessionId": "sess-obs-1", "currentModelId": "model-a", "answerCase": "c-000001", "usage": { "inputTokens": 100, "outputTokens": 50 } }]
+            }),
+        );
+        fs::write(w.dir.join("installation.ts"), OBSOLETE_CFG_INST).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cfg = json!({ "executable": exe, "args": [cfg_path], "pricing": { "model-a": { "input": 2, "output": 4 } } });
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"task\", data: {{ title: \"Obsolete cfg\" }} }}], seating: {{ roles: {{ owner: {{ manual: true }}, worker: {{ mode: \"turn\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-1\", cfg: {cfg} }} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+        w.host_once();
+        w.host_once();
+
+        let routes_path = w.xdg[1].join("telar/acme/seat-runners.json");
+        let mut routes: Value =
+            serde_json::from_str(&fs::read_to_string(&routes_path).unwrap()).unwrap();
+        assert_eq!(
+            routes["s-000001"]["runner"],
+            json!("telar.std/runtime/acp/1")
+        );
+        routes["s-000001"]["options"]["cfg"] = json!({ "obsoleteSchemaKey": 42 });
+        fs::write(&routes_path, serde_json::to_string_pretty(&routes).unwrap()).unwrap();
+
+        answer_as_seat(&w, "acme/s-000002", &json!({}));
+        w.host_once();
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|s| s["seat_id"] == json!("s-000001"))
+        );
+        assert!(!w.xdg[2].join("telar/acme/seat-roots/s-000001").exists());
+        w.telar().arg("replay").assert().code(0);
+    }
 }

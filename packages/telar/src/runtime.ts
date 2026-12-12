@@ -146,6 +146,7 @@ export function defineRuntime<const Id extends RuntimeId, C>(
       }
     : undefined;
   const dispatch: RuntimePlugin<Id, C>["dispatch"] = (pt, a, powers = hostWorldPowers()) => {
+    if (pt === "runtime:end" && input.end === undefined) return {};
     const p = isRec(a) && isRec(a["profile"]) ? a["profile"] : undefined;
     const acc = p ? str(p, "account") : undefined;
     if (!isRec(a) || !p || !acc) throw new RuntimeError("INVALID_INPUT", `${pt} needs profile`);

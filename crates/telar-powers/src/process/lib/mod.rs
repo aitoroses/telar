@@ -4,6 +4,8 @@ pub use self::run::{CommandOutput, CommandRequest};
 
 use core::fmt;
 use core::time::Duration;
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -20,6 +22,8 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_STDERR_BYTES: usize = 65_536;
 const TERMINATE_STDERR_WAIT: Duration = Duration::from_millis(200);
 const WAIT_POLL_STEP: Duration = Duration::from_millis(5);
+const PGID_TERM_GRACE: Duration = Duration::from_millis(500);
+const PGID_KILL_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProcessError {
@@ -273,6 +277,7 @@ enum DrainStatus {
 
 pub struct GrantedStdioProcess {
     child: Option<Child>,
+    pgid: Option<Pid>,
     stdin_tx: Option<mpsc::Sender<StdinWrite>>,
     stdout_rx: Receiver<LineMessage>,
     stderr_eof_rx: Option<Receiver<()>>,
@@ -434,6 +439,8 @@ impl GrantedStdioProcess {
         let Ok(status) = self.wait_child_until(deadline) else {
             return Err(self.timed_out_error(timeout));
         };
+        let grace = remaining_until(deadline).min(PGID_TERM_GRACE);
+        reap_process_group(self.pgid.take(), grace);
         match status {
             Some(st) if st.success() => Ok(ProcessShutdown {
                 exit_code: st.code().unwrap_or(0),
@@ -514,6 +521,8 @@ impl GrantedStdioProcess {
         let Ok(status) = self.wait_child_until(deadline) else {
             return Err(self.timed_out_error(timeout));
         };
+        let grace = remaining_until(deadline).min(PGID_TERM_GRACE);
+        reap_process_group(self.pgid.take(), grace);
         match status {
             Some(st) if !st.success() => Err(ProcessError::Crashed {
                 exit_code: st.code(),
@@ -552,13 +561,57 @@ impl GrantedStdioProcess {
 
     fn terminate_and_collect(&mut self) -> Option<ExitStatus> {
         self.stdin_tx = None;
+        let pgid = self.pgid.take();
+        if let Some(group) = pgid {
+            signal_process_group(group, Signal::KILL);
+        }
         let status = self.child.take().and_then(|mut child| {
             drop(child.kill());
             child.wait().ok()
         });
+        reap_process_group(pgid, Duration::ZERO);
         let _ = self.collect_stderr_until(Instant::now().checked_add(TERMINATE_STDERR_WAIT));
         status
     }
+}
+
+fn wait_pgid_gone(pgid: Pid, deadline: Option<Instant>) -> bool {
+    let (_tx, rx) = mpsc::channel::<()>();
+    loop {
+        if matches!(test_kill_process_group(pgid), Err(Errno::SRCH)) {
+            return true;
+        }
+        let rem = remaining_until(deadline);
+        if rem.is_zero() {
+            return false;
+        }
+        match rx.recv_timeout(rem.min(WAIT_POLL_STEP)) {
+            Ok(()) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+        }
+    }
+}
+
+fn signal_process_group(pgid: Pid, signal: Signal) {
+    match kill_process_group(pgid, signal) {
+        Ok(()) | Err(_) => {}
+    }
+}
+
+fn reap_process_group(pgid: Option<Pid>, term_grace: Duration) {
+    let Some(pgid) = pgid else {
+        return;
+    };
+    if matches!(test_kill_process_group(pgid), Err(Errno::SRCH)) {
+        return;
+    }
+    if !term_grace.is_zero() {
+        signal_process_group(pgid, Signal::TERM);
+        if wait_pgid_gone(pgid, Instant::now().checked_add(term_grace)) {
+            return;
+        }
+    }
+    signal_process_group(pgid, Signal::KILL);
+    let _ = wait_pgid_gone(pgid, Instant::now().checked_add(PGID_KILL_WAIT));
 }
 
 pub(super) fn spawn_error(executable: &str, err: &io::Error) -> ProcessError {
@@ -589,6 +642,7 @@ fn spawn_verified(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    cmd.process_group(0);
     let mut child = cmd
         .args(args)
         .stdin(Stdio::piped())
@@ -596,6 +650,7 @@ fn spawn_verified(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| spawn_error(executable, &err))?;
+    let pgid = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
     let stdin_tx = child.stdin.take().map(|pipe| {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || write_stdin_loop(pipe, &rx));
@@ -620,6 +675,7 @@ fn spawn_verified(
     }
     Ok(GrantedStdioProcess {
         child: Some(child),
+        pgid,
         stdin_tx,
         stdout_rx,
         stderr_eof_rx: Some(stderr_eof_rx),

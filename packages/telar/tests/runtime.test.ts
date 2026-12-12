@@ -563,6 +563,35 @@ describe("RuntimePlugin SDK and acpRuntime", () => {
     });
     expect(endNoop).toEqual({ type: "answer", id: "6", value: {} });
 
+    const endObsoleteCfg = inst.call({
+      type: "call",
+      id: "7",
+      point: "runtime:end",
+      args: {
+        runtime: ACP_RUNTIME_ID,
+        seat: {
+          installation: "acme",
+          seat: "s-000001",
+          role: "reviewer",
+          binding: { kind: "case", case_id: "c-000001" },
+        },
+        profile: {
+          runtime: ACP_RUNTIME_ID,
+          account: "a1",
+          cfg: { obsoleteLegacyKey: true },
+        },
+        session: "s-1",
+        workspace: "/ws",
+      },
+    });
+    expect(endObsoleteCfg).toEqual({ type: "answer", id: "7", value: {} });
+    expect(
+      acpRuntime.dispatch("runtime:end", {
+        runtime: ACP_RUNTIME_ID,
+        profile: { runtime: ACP_RUNTIME_ID, account: "a1", cfg: { obsoleteLegacyKey: 1 } },
+      }),
+    ).toEqual({});
+
     const schema: StandardSchema<Record<string, never>> = {
       "~standard": { version: 1, vendor: "other", validate: () => ({ value: {} }) },
     };

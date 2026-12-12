@@ -2,6 +2,7 @@
 mod tests {
     use core::time::Duration;
     use std::fs;
+    use std::path::Path;
     use std::time::Instant;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
     use telar_powers::process::{
@@ -283,5 +284,33 @@ mod tests {
         );
         let shutdown = child.close_stdin_and_wait().unwrap();
         assert_eq!(shutdown.exit_code(), 0);
+    }
+
+    #[test]
+    fn close_stdin_and_wait_reaps_orphaned_grandchild_in_process_group() {
+        let dir = scratch("powers-stdio-pgid").unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let script = format!(
+            "(exec >/dev/null 2>&1; sleep 60) & printf '%s\\n' \"$!\" > '{}'; echo ready; cat >/dev/null",
+            pid_file.display()
+        );
+        let args = sh_args(&script);
+        let power = process_power(vec![AllowedCommand::new("/bin/sh", args.clone()).unwrap()]);
+        let mut child = power.spawn_stdio("/bin/sh", &args).unwrap();
+        assert_eq!(child.read_line().unwrap().as_deref(), Some("ready"));
+        let gpid: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(Path::new(&format!("/proc/{gpid}")).exists());
+        let shutdown = child
+            .close_stdin_and_wait_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(shutdown.exit_code(), 0);
+        assert!(
+            !Path::new(&format!("/proc/{gpid}")).exists(),
+            "grandchild pid {gpid} survived stdio shutdown"
+        );
     }
 }
