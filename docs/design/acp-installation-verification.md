@@ -1,0 +1,802 @@
+# ACP Runtime Cutover on the Installation (#544 Parts 2-6)
+
+This record proves [telar#544](https://github.com/aitoroses/telar/issues/544) Parts 2, 3, 4, 5, 6a, 6b and 6c on the running installation, after its reviewer, builder, verifier and lead roles move from the bb runner (`guild/runner/bb/1`) to the guild ACP runtime (`guild/runtime/acp/1`, guild v0.49.0, telar 6.26.0). Every output below comes from the running installation, never a scratch installation or a scenario. `$HOME` is normalized to `~`, and no machine or account holder is named.
+
+The installation config lives on the host, outside every repository. Seats never edit it: each change below was applied on the host by the User's conductor session, which ran the host-only checks and returned their output. Seats checked everything else with telar verbs (`telar case`, `telar status --json`, `telar replay`).
+
+The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the table-priced accounting rule used here. [ADR 0071](../adr/0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md) defines the runtime port, and [Runners](../reference/runners.md#runtime-plugins) defines turn lifecycle, profile failover and pricing.
+
+## Status
+
+| Part | Role | Done-when | State |
+| --- | --- | --- | --- |
+| 2 | reviewer | A real reading completes; its `work-recorded` carries outcome, profile, session and usd; no adapter process and no `activePgid` between turns | proven: after the fix (#623), reviewer turns on the runtime are recorded `done` with usd |
+| 3 | reviewer | A limited turn advances to the next profile in the same pass; telar-core names no adapter or account | pending |
+| 4 | reviewer | An ended seat's `seat-roots/<seat>` and worktree are gone; a host restart sweeps the roots of ended seats | an ended seat's root and worktree are gone; the restart listings are pending |
+| 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | the builder asked at 19:01 UTC; its `asked` row and the inbox entry are pending |
+| 6a | builder | The builder seat rebound on the runtime continues this outcome; its turns carry outcome and usd | proven: the rebound seat's first turn is recorded `done` with profile, session and usd |
+| 6b | verifier | Verifier turns carry outcome and usd | proven: the first verifier turn is recorded `done` with profile, session and usd |
+| 6c | lead | Lead turns carry outcome and usd | proven: five lead turns recorded `done` with one session and usd; no adapter process between turns |
+
+## Profiles
+
+Each account has one profile on `guild/runtime/acp/1`. The Claude accounts run `@agentclientprotocol/claude-agent-acp@0.117.1` and the `sol` account runs `@agentclientprotocol/codex-acp@2.14.0`, the versions the Part 0 probe passed, both through `npx` on the host `PATH`. `claude-seedtag` sets its own `CLAUDE_CONFIG_DIR`, `claude-primary` uses the default, and `ANTHROPIC_MODEL` selects the role's model. Prices are USD per million tokens from guild's `MODEL_PRICING` (standard tier, 5-minute cache writes).
+
+| Role | Profiles, in failover order | Model |
+| --- | --- | --- |
+| reviewer | `sol`, `claude-primary`, `claude-seedtag` | `gpt-6.2-sol`, then `sonnet` |
+| builder | `claude-primary`, `claude-seedtag` | `opus` |
+| verifier | `claude-primary`, `claude-seedtag` | `sonnet` |
+| lead | `claude-primary`, `claude-seedtag` | `opus` |
+
+`claude-personal2` stays out. Per-role effort is not set, because `AcpRuntimeCfg` has no effort field.
+
+Both adapters answered `initialize` on the host before the first change:
+
+```sh
+INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}'
+for pkg in @agentclientprotocol/claude-agent-acp@0.117.1 @agentclientprotocol/codex-acp@2.14.0; do
+  echo "== $pkg"; (echo "$INIT"; sleep 25) | timeout 40 npx -y $pkg 2>/dev/null | head -1 | cut -c1-300
+done
+```
+
+```text
+== @agentclientprotocol/claude-agent-acp@0.117.1
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"claudeCode":{"promptQueueing":true},"authStatus":{}},"promptCapabilities":{"image":true,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":true,"acp":true},"auth":{"logout":{},"status":{}},"quota":{},"prov
+== @agentclientprotocol/codex-acp@2.14.0
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"@agentclientprotocol/codex-acp","title":"Codex","version":"2.14.0"},"agentCapabilities":{"auth":{"logout":{},"status":{}},"providers":{},"quota":{},"loadSession":true,"promptCapabilities":{"embeddedContext":true,"image":true}
+```
+
+The inlined cargo target cache entry (`workspaceCacheFiles` `.cargo/config.toml`) stays, because builder and verifier seats on `guild/runtime/acp/1` still compile Rust in guild worktrees that the runtime prepares with `workspaceCacheFiles`.
+
+The shared target has a cost, seen while building this record: every seat worktree builds into `roots/cache/telar/cargo-target` (from `roots/workspaces/.cargo/config.toml`), and `telar-source-check` tests read files under `env!("CARGO_MANIFEST_DIR")`. While other builder seats compiled, two full `just check` runs in this worktree failed 2 and 4 of those tests with `NotFound`. The same 11 tests passed alone (`cargo nextest run -p telar-source-check binary::`). This record does not change the entry.
+
+## Config-change log
+
+Paths are relative to the telar config directory (`~/.config/telar`). Each change is followed by `telar check` on the host.
+
+### Change 1: profiles in `accounts.ts`
+
+Adds `acpProfiles`; no role uses it yet. Applied on the host at 09:31 UTC with one fix: `CLAUDE_CONFIG_DIR` holds the absolute path, because env values do not expand `~` (shown as `~` below).
+
+```diff
+--- a/accounts.ts
++++ b/accounts.ts
+@@ -120,3 +120,46 @@
+       ],
+     },
+ ] as const;
++
++/** ACP runtime profiles (telar#544): one per account, run on guild/runtime/acp/1. */
++const ACP_RUNTIME = "guild/runtime/acp/1" as const;
++const claudeAcp = ["-y", "@agentclientprotocol/claude-agent-acp@0.117.1"];
++const codexAcp = ["-y", "@agentclientprotocol/codex-acp@2.14.0"];
++const claudeConfigDir: Readonly<Record<string, Readonly<Record<string, string>>>> = {
++  "claude-primary": {},
++  "claude-seedtag": { CLAUDE_CONFIG_DIR: "~/.cc-subscription-switch/accounts/seedtag" },
++};
++/** USD per million tokens, from guild's MODEL_PRICING (standard tier, 5-minute cache writes). */
++const claudePricing = {
++  "claude-opus-5-5": { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
++  "claude-sonnet-5-5": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
++  "claude-haiku-5-5": { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
++  "claude-fable-5-2": { input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10 },
++};
++const solPricing = {
++  "gpt-6.2-sol": { input: 2, output: 10, cacheRead: 0.1 },
++  "gpt-6.1-sol": { input: 2, output: 10, cacheRead: 0.1 },
++};
++const claudeProfile = (account: "claude-primary" | "claude-seedtag", model: "opus" | "sonnet") => ({
++  runtime: ACP_RUNTIME,
++  account,
++  cfg: {
++    executable: "npx",
++    args: claudeAcp,
++    env: { ...claudeConfigDir[account], ANTHROPIC_MODEL: model },
++    model: `claude-${model}-5-5`,
++    pricing: claudePricing,
++  },
++});
++const solProfile = {
++  runtime: ACP_RUNTIME,
++  account: "sol",
++  cfg: { executable: "npx", args: codexAcp, model: "gpt-6.2-sol", pricing: solPricing },
++};
++
++export const acpProfiles = {
++  reviewer: [solProfile, claudeProfile("claude-primary", "sonnet"), claudeProfile("claude-seedtag", "sonnet")],
++  builder: [claudeProfile("claude-primary", "opus"), claudeProfile("claude-seedtag", "opus")],
++  verifier: [claudeProfile("claude-primary", "sonnet"), claudeProfile("claude-seedtag", "sonnet")],
++  lead: [claudeProfile("claude-primary", "opus"), claudeProfile("claude-seedtag", "opus")],
++} as const;
+```
+
+`telar check` on the host:
+
+```text
+CHECKED telar (3 scenarios, replay ok)
+```
+
+### Change 2: reviewer on the runtime
+
+Pre-move check: no reviewer, verifier or lead case is open, so no reviewer seat holds a turn or a worktree.
+
+```sh
+for r in reviewer builder verifier lead; do echo "== $r"; telar cases --waiting-on $r --flat --wide; done
+```
+
+```text
+== reviewer
+No matching cases.
+== builder
+CASE      STATE           WAITS ON  TITLE
+c-000312  building 2m28   builder   #544 Parts 2-6 live cutover on the installation
+c-000057  building 24m55  builder   #544 Part 7: attach and release, terminal surface
+== verifier
+No matching cases.
+== lead
+No matching cases.
+```
+
+```diff
+--- a/installations/telar/telar.config.ts
++++ b/installations/telar/telar.config.ts
+@@ -1,7 +1,7 @@
+ import {
+   "guild" as installation,
+ } from "github:aitoroses/telar-guild@v0.49.0";
+-import { personalAccounts, personalRouting, workAccounts } from "../../accounts.ts";
++import { acpProfiles, personalAccounts, personalRouting, workAccounts } from "../../accounts.ts";
+ 
+ export default installation.config({
+   name: "telar",
+@@ -80,9 +80,7 @@
+       verifier: {
+         runner: "guild/runner/bb/1",
+       },
+-      reviewer: {
+-        runner: "guild/runner/bb/1",
+-      },
++      reviewer: { mode: "turn", profiles: acpProfiles.reviewer },
+     },
+   },
+ });
+```
+
+`telar check` on the host passed with the same output. The first reviewer turn on the runtime failed (see [Failures](#failures)), and the conductor session reverted change 2 at 09:35:40 UTC the same day, so the reviewer is back on `guild/runner/bb/1`. Change 1 stays.
+
+### Engine fixes before the next move
+
+The first reviewer turn showed that a whole ACP turn was bounded by the wake budget and ran inside the host pass (see [Failures](#failures)). Two telar outcomes fixed this, and the cutover waited on both:
+
+- ACP turns run off the host pass with an optional per-profile turn deadline, `AcpRuntimeCfg.timeoutMs` (#612, telar 6.29.0).
+- The host pass tears down a stalled ACP turn after the cancel grace (#616, telar 6.30.0).
+
+At 14:52 UTC the conductor session reported that the installation runs telar 6.30.0 and guild v0.57.1:
+
+```text
+CHECKED telar (3 scenarios, replay ok)
+REPLAY_OK telar, 364 cases, 14094 entries
+```
+
+### Change 3: a turn deadline on every profile
+
+Without `timeoutMs`, a turn is still bounded by `seating.wakeTimeoutMs` (60 s). Every profile gets 2 h. A stalled adapter is torn down after the cancel grace, so the long deadline holds no seat on a hung turn.
+
+```diff
+--- a/accounts.ts
++++ b/accounts.ts
+@@ -125,6 +125,8 @@
+ const ACP_RUNTIME = "guild/runtime/acp/1" as const;
+ const claudeAcp = ["-y", "@agentclientprotocol/claude-agent-acp@0.117.1"];
+ const codexAcp = ["-y", "@agentclientprotocol/codex-acp@2.14.0"];
++/** Turn deadline: a whole reading or build must fit; the host tears down a stalled turn after its cancel grace. */
++const turnTimeoutMs = 7_200_000;
+ const claudeConfigDir: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+   "claude-primary": {},
+   "claude-seedtag": { CLAUDE_CONFIG_DIR: "~/.cc-subscription-switch/accounts/seedtag" },
+@@ -149,12 +151,13 @@
+     env: { ...claudeConfigDir[account], ANTHROPIC_MODEL: model },
+     model: `claude-${model}-5-5`,
+     pricing: claudePricing,
++    timeoutMs: turnTimeoutMs,
+   },
+ });
+ const solProfile = {
+   runtime: ACP_RUNTIME,
+   account: "sol",
+-  cfg: { executable: "npx", args: codexAcp, model: "gpt-6.2-sol", pricing: solPricing },
++  cfg: { executable: "npx", args: codexAcp, model: "gpt-6.2-sol", pricing: solPricing, timeoutMs: turnTimeoutMs },
+ };
+ 
+ export const acpProfiles = {
+```
+
+Applied on the host by the conductor session:
+
+```text
+patching file accounts.ts
+CHECKED telar (3 scenarios, replay ok)
+```
+
+### Change 2, again: reviewer on the runtime
+
+Re-derived from the current host files, which now import guild v0.57.1:
+
+```diff
+--- a/installations/telar/telar.config.ts
++++ b/installations/telar/telar.config.ts
+@@ -1,7 +1,7 @@
+ import {
+   "guild" as installation,
+ } from "github:aitoroses/telar-guild@v0.57.1";
+-import { personalAccounts, personalRouting, workAccounts } from "../../accounts.ts";
++import { acpProfiles, personalAccounts, personalRouting, workAccounts } from "../../accounts.ts";
+ 
+ export default installation.config({
+   name: "telar",
+@@ -80,9 +80,7 @@
+       verifier: {
+         runner: "guild/runner/bb/1",
+       },
+-      reviewer: {
+-        runner: "guild/runner/bb/1",
+-      },
++      reviewer: { mode: "turn", profiles: acpProfiles.reviewer },
+     },
+   },
+ });
+```
+
+Both changes dry-applied cleanly to the host files, and together they passed `telar check` on a scratch copy under another instance name, which was then retired and removed.
+
+Pre-move check at 14:52:56 UTC. A reviewer reading is open, so change 2 waits until no reviewer case is open:
+
+```text
+== reviewer
+CASE      STATE                  WAITS ON  TITLE
+c-000364  reading-reviewer 5m13  reviewer  reviewer reading of c-000355 · #544: fatal drain detach does not wait on the hook mutex
+== builder
+CASE      STATE           WAITS ON  TITLE
+c-000362  building 16m42  builder   #544 Part 7b follow-up: attach fails on a missing executable, keeps stderr
+c-000312  building 40s    builder   #544 Parts 2-6 live cutover on the installation
+== verifier
+No matching cases.
+== lead
+No matching cases.
+```
+
+The conductor session repeated the check right before applying. At 14:59:49 UTC no reviewer case was open, and the only open builder cases were the Part 7b follow-up, the hook-mutex follow-up and this cutover. No verifier or lead case was open. Change 2 was applied at 14:59:50 UTC:
+
+```text
+patching file installations/telar/telar.config.ts
+CHECKED telar (3 scenarios, replay ok)
+```
+
+From 14:59:50 UTC the reviewer runs on `guild/runtime/acp/1`, and the bb runner serves every other role.
+
+### Change 4: builder on the runtime
+
+The builder of this outcome is itself a builder seat. When this change is applied, the host settles every bb builder seat, which removes their worktrees, and binds a fresh builder seat on the runtime to this case. That seat continues from this PR's branch (`seat/telar/s-000299`), and its first turn is the Part 6a proof. The conductor session applies the change only when no builder turn is running and every builder worktree is clean and pushed.
+
+```diff
+--- a/installations/telar/telar.config.ts
++++ b/installations/telar/telar.config.ts
+@@ -74,9 +74,7 @@
+     runner: "guild/runner/bb/1",
+     roles: {
+       user: { manual: true },
+-      builder: {
+-        runner: "guild/runner/bb/1",
+-      },
++      builder: { mode: "turn", profiles: acpProfiles.builder },
+       verifier: {
+         runner: "guild/runner/bb/1",
+       },
+```
+
+The diff dry-applied to the host config and passed `telar check` on a scratch copy.
+
+Builder check at 15:18 UTC: three builder seats were open, one for the Part 7b follow-up (mid-turn), one for the hook-mutex follow-up and one for this cutover. All three worktrees were clean and pushed (`status=0 unpushed=0`).
+
+The conductor session applied change 4 at 15:33:12 UTC, when no builder turn was running and every builder worktree was clean and pushed. `telar check` on the host:
+
+```text
+CHECKED telar (3 scenarios, replay ok)
+```
+
+The host then bound the new builder seat with its seat root, `activePgid` set and `launchUnresolved` null, and the old seat's worktree is gone.
+
+The trail shows the move (`telar case c-000312 --story --all`): the bb builder seat of this outcome settled and a fresh builder seat bound to it a minute later.
+
+```text
+15:34  seat s-000299 bound as builder
+15:34  seat s-000299 closed
+15:35  seat s-000354 bound as builder
+```
+
+At 15:37 UTC this was the only open builder case, and no reviewer, verifier or lead case was open:
+
+```text
+== reviewer
+No matching cases.
+== builder
+CASE      STATE          WAITS ON  TITLE
+c-000312  building 1m49  builder   #544 Parts 2-6 live cutover on the installation
+== verifier
+No matching cases.
+== lead
+No matching cases.
+```
+
+From 15:34 UTC the builder runs on `guild/runtime/acp/1`. The bb runner serves the verifier, the lead, the chief of staff and the architect.
+
+### Change 5: verifier on the runtime
+
+Derived from the host config at 15:37 UTC; it dry-applies cleanly (`patch --dry-run -p1` in `~/.config/telar`). The steps follow the same pattern as change 2:
+
+1. Pre-move check, run again right before applying: no verifier case is open, so no verifier seat holds a turn or a worktree.
+
+   ```sh
+   for r in reviewer builder verifier lead; do echo "== $r"; telar cases --waiting-on $r --flat --wide; done
+   ```
+
+2. Apply the diff below, then run `telar check`. If it does not pass, restore the file and record the output.
+3. Observe the first verifier turn on the runtime: the verifier is seated only for a `new-shape` outcome in `proving`, or for a reading of a `new-shape` result. Read its `work-recorded` row (outcome, profile, session, usd) after the turn ends; that is the Part 6b proof.
+4. If the turn fails, restore `runner: "guild/runner/bb/1"` for the verifier the same day, run `telar check`, and record the failure.
+
+```diff
+--- a/installations/telar/telar.config.ts
++++ b/installations/telar/telar.config.ts
+@@ -75,9 +75,7 @@
+     roles: {
+       user: { manual: true },
+       builder: { mode: "turn", profiles: acpProfiles.builder },
+-      verifier: {
+-        runner: "guild/runner/bb/1",
+-      },
++      verifier: { mode: "turn", profiles: acpProfiles.verifier },
+       reviewer: { mode: "turn", profiles: acpProfiles.reviewer },
+     },
+   },
+```
+
+The conductor session's pre-move check at 15:44:53 UTC: one reviewer reading open on the runtime, the builder on Part 8 and this cutover, and no verifier or lead case. Change 5 was applied at 15:44:54 UTC:
+
+```text
+patching file installations/telar/telar.config.ts
+CHECKED telar (3 scenarios, replay ok)
+```
+
+From 15:44:54 UTC the reviewer, builder and verifier run on `guild/runtime/acp/1`. The bb runner serves the lead, the chief of staff and the architect.
+
+### Change 3b: a 30-minute turn deadline (stopgap)
+
+While an ACP builder turn ran, the host stopped completing passes for about 12 minutes, and the conductor session restarted it (see [Failures](#the-host-stopped-completing-passes-during-an-acp-turn)). Until the fix for that stall ships, every ACP profile's turn deadline is 30 minutes instead of 2 hours, as decided on the spec conversation. This bounds how long one stalled turn can hold the host.
+
+```diff
+--- a/accounts.ts
++++ b/accounts.ts
+@@ -126,4 +126,4 @@
+ const codexAcp = ["-y", "@agentclientprotocol/codex-acp@2.14.0"];
+ /** Turn deadline: a whole reading or build must fit; the host tears down a stalled turn after its cancel grace. */
+-const turnTimeoutMs = 7_200_000;
++const turnTimeoutMs = 1_800_000;
+ const claudeConfigDir: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+```
+
+Applied on the host by the conductor session at 16:07:37 UTC:
+
+```text
+patching file accounts.ts
+CHECKED telar (3 scenarios, replay ok)
+```
+
+This reload itself stalled the host a second time, with five ACP turns in flight; the conductor session restarted it, and passes resumed at 16:12:29 UTC on the 30-minute config (see [Failures](#the-host-stopped-completing-passes-during-an-acp-turn)). No verifier seat had bound on the runtime yet. When the stall fix ships and the installation runs it, the deadline returns to 2 hours as a new change in this log.
+
+### Change 6: lead on the runtime
+
+The lead merges, so it moves last, and only after both seat-environment fixes ship and the installation runs them: a runtime seat finds the installation release without its own cache (c-000376), and telar's tests pass inside a runtime seat's environment (c-000377). See [Failures](#a-fresh-runtime-seat-starts-with-an-empty-release-cache).
+
+The installation config has no `lead` entry, so the lead takes the default `seating.runner`. Change 6 adds one. Re-derived from the host config after the upgrade to guild v0.57.3, it applies with `patch --dry-run --fuzz=0 -p1`:
+
+```diff
+--- a/installations/telar/telar.config.ts
++++ b/installations/telar/telar.config.ts
+@@ -91,6 +91,7 @@
+       builder: { mode: "turn", profiles: acpProfiles.builder },
+       verifier: { mode: "turn", profiles: acpProfiles.verifier },
+       reviewer: { mode: "turn", profiles: acpProfiles.reviewer },
++      lead: { mode: "turn", profiles: acpProfiles.lead },
+     },
+   },
+ });
+```
+
+Steps:
+
+1. Wait until both fixes are released, guild pins that telar, and the installation runs it (`telar status` shows the version). Both are released in telar 6.31.3 (17:27 UTC), with the stall fix; see [Engine fixes released in 6.31.3](#engine-fixes-released-in-6313).
+2. Pre-move check, run right before applying: no lead case is open and no lead seat runs a turn. Until the stall fix runs on the installation, also apply only when no runtime turn of any role is in flight, or apply together with a host restart (see [Failures](#the-host-stopped-completing-passes-during-an-acp-turn)).
+
+   ```sh
+   for r in reviewer builder verifier lead; do echo "== $r"; telar cases --waiting-on $r --flat --wide; done
+   ```
+
+3. Apply the diff, then run `telar check`. If it does not pass, restore the file and record the output.
+4. Read the first lead turn's `work-recorded` row (outcome, profile, session, usd) after it ends; that is the Part 6c proof.
+5. If a lead turn fails, restore the lead to `guild/runner/bb/1` at once (remove the `lead` line), run `telar check`, and record the failure, so merges keep working.
+
+### Engine fixes released in 6.31.3
+
+telar 6.31.3, published at 17:27 UTC, holds every fix this cutover waited on after change 5:
+
+- A runtime seat reads the installation release from the host's cache (#625), so a fresh seat's first `telar show` no longer refuses `INSTALLATION_RELEASE_UNCACHED`.
+- Tests run the `telar` binary with a cleared environment and bind sockets outside `TMPDIR` (#626), so `just check` passes inside a runtime seat.
+- A host pass never blocks on a running ACP turn (#627), the fix for both host stalls.
+
+telar 6.31.1 already holds the fix that records a turn cancelled after its seat answered as `done` (#623), so Part 2's outcome check is repeated on the first reviewer turn after the upgrade.
+
+### Intermediate upgrade: telar 6.31.2 and guild v0.57.3
+
+At 17:29 UTC the conductor session stopped the host with no runtime turn in flight, so no turn was cut, and upgraded the installation from telar 6.30.0 and guild v0.57.1 to telar 6.31.2 and guild v0.57.3. Its checks right after the upgrade:
+
+```text
+CHECKED telar (3 scenarios, replay ok)
+REPLAY_OK telar, 401 cases, 15936 entries
+```
+
+A later check by the chief of staff saw `telar --version` print `telar 6.31.2`, `telar check --json` return `ok: true` with 3 scenarios and no warnings, and `telar replay` count 15957 entries, because the trail had grown since the upgrade.
+
+telar 6.31.2 holds the fix that records a turn cancelled after its seat answered as `done` (#623), but none of the three fixes released in 6.31.3. So the lead stays on the bb runner, the turn deadline stays at 30 minutes, and changes 6 and 7 stay pending until guild pins 6.31.3 and the conductor session upgrades again. That upgrade runs with no runtime turn in flight. The host re-executes on it, so changes 6 and 7 go in with it, each followed by `telar check`.
+
+### Upgrade to telar 6.31.3 and guild v0.57.4
+
+The conductor session stopped the host at 18:00:05 UTC and upgraded the installation from telar 6.31.2 and guild v0.57.3 to telar 6.31.3 and guild v0.57.4. One runtime turn, one second old, was in flight and was cut; the stop was meant to find none. Its checks:
+
+```text
+CHECKED telar (3 scenarios, replay ok)
+REPLAY_OK telar, 405 cases, 16113 entries
+```
+
+The host is ok. The installation now runs every fix the lead move waited on, including the host-pass stall fix. A config reload with turns in flight is expected not to stall the host now; the first such reload is the check, and its pass times are recorded here (changes 6 and 7 did not provide one). Changes 6 and 7 are staged with the conductor session and were not applied with this upgrade; each follows with its own `telar check`.
+
+### Change 7: the turn deadline back to 2 hours
+
+With the stall fix running, change 3b's stopgap is undone. Derived from the host `accounts.ts`, it applies with `patch --dry-run --fuzz=0 -p1`. It carries two context lines on each side, so no line holding a home path is part of the patch. It is applied together with the upgrade:
+
+```diff
+--- a/accounts.ts
++++ b/accounts.ts
+@@ -127,5 +127,5 @@
+ const codexAcp = ["-y", "@agentclientprotocol/codex-acp@2.14.0"];
+ /** Turn deadline: a whole reading or build must fit; the host tears down a stalled turn after its cancel grace. */
+-const turnTimeoutMs = 1_800_000;
++const turnTimeoutMs = 7_200_000;
+ const claudeConfigDir: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+   "claude-primary": {},
+```
+
+### Changes 6 and 7 applied
+
+The conductor session applied both on telar 6.31.3 and guild v0.57.4.
+
+Change 6 went in at 18:30:18 UTC with no runtime turn in flight, adding the `lead` line at line 94 of `installations/telar/telar.config.ts`:
+
+```text
+CHECKED telar (3 scenarios, replay ok)
+```
+
+The host stayed ok on 6.31.3.
+
+Change 7 found no idle window in the nine minutes after change 6. At 18:55:15 UTC the conductor session stopped the host, which cut one runtime turn four seconds old, set `turnTimeoutMs = 7_200_000` at line 129 of `accounts.ts`, and restarted the host. The first pass after the restart ran at 18:55:17 UTC:
+
+```text
+CHECKED telar (3 scenarios, replay ok)
+REPLAY_OK telar, 410 cases, 16401 entries
+```
+
+The chief of staff checked the host files afterwards: line 94 holds the `lead` entry and line 129 holds the 2-hour deadline. From 18:30:18 UTC the reviewer, builder, verifier and lead all run on `guild/runtime/acp/1`; the bb runner serves the chief of staff and the architect.
+
+Neither change tested the stall fix. Change 6 reloaded with no turn in flight, and change 7 went in by a restart, not a live reload. A config reload with turns in flight on 6.31.3 is still unobserved.
+
+## Part 2: reviewer turn on the runtime
+
+The first reviewer reading on the runtime is c-000367, the reviewer reading of c-000355. From `telar case c-000367` and `telar case c-000367 --story --all`:
+
+```text
+c-000367 reading reopen since 1m03 ago · opened 2m59 ago under c-000355
+cost         $0.21
+2026-12-12T15:06:41.548Z reviewer s-000349 answered break-reading
+2026-12-12T15:06:41.548Z step reviewer-reopen: reading-reviewer → resolving-reopen
+2026-12-12T15:06:41.548Z closed reopen
+2026-12-12T15:06:44.764Z seat s-000349 closed
+```
+
+`telar case c-000367 --json` gives the cost as known, from one turn: `{"known":true,"usd":0.2147916,"reason":null,"turns":1,"unknownTurns":0,"sharedTurns":0}`.
+
+The conductor session's host checks at 15:07 UTC:
+
+- The turn ran on profile `sol` (`codex-acp` 2.14.0). The seat bound at 15:04, answered at 15:06 and closed at 15:06.
+- The host log has `ACP stopReason: cancelled` at 15:06:44 UTC.
+- Between turns, the seat's `seats/<seat>.json` and `seat-roots/<seat>` are gone. The only runtime adapter alive belongs to the second reviewer reading (c-000368), which was already running, with `activePgid` set and `launchUnresolved` null. The other ACP processes belong to the bb runner.
+
+The cancel is by design. The answer closed the reading and ended its seat, and the host cancels the in-flight turn of a seat that ended (`crates/telar-cli/src/cli/lib/host.rs`: ended seats go through `turns.cancel`). `acpRuntime.outcome` records every stopReason other than `end_turn` (and the rate-limit stops) as `failed`, so this paid turn is probably recorded as `failed` with reason `ACP stopReason: cancelled`. No telar verb prints a turn's outcome, profile or session, so the host reads the `work-recorded` fact read-only:
+
+```sh
+sqlite3 -readonly -header -column ~/.local/share/telar/telar/trail.sqlite "
+SELECT seq, case_id,
+       json_extract(payload, '$.seat_id') AS seat, json_extract(payload, '$.outcome') AS outcome,
+       json_extract(payload, '$.profile') AS profile, json_extract(payload, '$.session') AS session,
+       json_extract(payload, '$.started_at') AS started, json_extract(payload, '$.ended_at') AS ended,
+       json_extract(payload, '$.evidence') AS evidence
+FROM facts WHERE kind = 'work-recorded' AND json_extract(payload, '$.seat_id') = 's-000349' ORDER BY seq;"
+```
+
+The host has no `sqlite3` CLI, so the conductor session ran the same query with Python's `sqlite3` module in read-only mode (`mode=ro`). It ran it for both reviewer seats:
+
+| Reading | Outcome | Profile | Session | Started (UTC) | Ended (UTC) | usd | Readings scope |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| c-000367 | `failed` | `guild/runtime/acp/1@sol` | present | 15:04:54 | 15:06:43 | 0.2148 | `turn` |
+| c-000368 | `failed` | `guild/runtime/acp/1@sol` | present | 15:05:52 | 15:14:44 | 0.1819 | `turn` |
+
+Both readings completed and their verdicts landed, so change 2 stays. Each turn carries a profile, a session and a usd reading. The outcome is wrong: a turn the host cancels because its seat answered and ended is recorded as `failed`. The fix is ordered as c-000370: such a turn is recorded as `done`. Part 2's outcome check is repeated after that fix reaches the installation.
+
+The fix shipped in telar 6.31.1, and the installation ran it from the 17:29 UTC upgrade to 6.31.2. The reviewer reading of Part 8 (c-000402) ran on `sol` and answered at 17:46 UTC. The conductor session read its `work-recorded` rows read-only on the host:
+
+| Row (seq) | Outcome | usd |
+| --- | --- | --- |
+| 16023 | `done` | 0.077 |
+| 16043 | `done` | 0.163 |
+
+The host log has no `ACP stopReason: cancelled` after 17:28 UTC, and every one of the seven runtime `work-recorded` rows written since 17:29 UTC read `done` when the conductor session checked. A turn the host cancels after its seat answered is now recorded as `done`, so Part 2 holds.
+
+## Part 3: profile failover and a clean core
+
+telar-core names no adapter, account or guild runtime:
+
+```sh
+rg -n -i 'claude-agent-acp|codex-acp|claude-primary|claude-seedtag|claude-personal2|\bsol\b|guild/runtime' crates/telar-core/src; echo "exit=$?"
+```
+
+```text
+exit=1
+```
+
+The check was repeated on `main` at 5d70fba9 with the same result.
+
+Failover: pending. By the architect's decision on this outcome, a real limited turn is used if one occurs. Otherwise a stub profile that answers `session/prompt` with a JSON-RPC 429 runs first on the reviewer for one turn, and is then removed.
+
+The stub lives on the host at `~/.config/telar/stubs/acp-429-stub.mjs`, outside every repository:
+
+```js
+import { createInterface } from "node:readline";
+
+const send = (msg) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
+const retryAfter = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+
+createInterface({ input: process.stdin }).on("line", (line) => {
+  let req;
+  try {
+    req = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (req.id === undefined) return;
+  switch (req.method) {
+    case "initialize":
+      return send({ id: req.id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "acp-429-stub", version: "1" } } });
+    case "session/new":
+    case "session/load":
+      return send({ id: req.id, result: { sessionId: req.params?.sessionId ?? "stub-429" } });
+    case "session/prompt":
+      return send({ id: req.id, error: { code: 429, message: "stub rate limit (Part 3)", data: { retryAfter } } });
+    default:
+      return send({ id: req.id, error: { code: -32601, message: `stub: ${req.method} not supported` } });
+  }
+});
+```
+
+Fed `initialize`, `session/new`, a `session/cancel` notification and `session/prompt` on stdin, it answers:
+
+```text
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"acp-429-stub","version":"1"}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"stub-429"}}
+{"jsonrpc":"2.0","id":3,"error":{"code":429,"message":"stub rate limit (Part 3)","data":{"retryAfter":"2026-12-12T19:27:13.620Z"}}}
+```
+
+The host classifies a structured JSON-RPC 429 as `limited` and starts the turn on the next profile when it collects the limited turn ([Runners](../reference/runners.md#runtime-plugins); `acp_structured_429_rpc_error_fails_over_to_second_profile` in `crates/telar-cli/tests/suite/acp_runtime.rs`). guild refuses two profiles with the same account on one role (`Repeated account`), so the stub takes the `sol` slot for that turn instead of being added beside it, and the next profile is `claude-primary`.
+
+### Change 8: the stub first on the reviewer
+
+`args` holds the absolute path of the stub (shown as `~` here), because env and argument values do not expand `~`. It applies with `patch --dry-run --fuzz=0 -p1`:
+
+```diff
+--- a/accounts.ts
++++ b/accounts.ts
+@@ -160,7 +160,12 @@
+   cfg: { executable: "npx", args: codexAcp, model: "gpt-6.2-sol", pricing: solPricing, timeoutMs: turnTimeoutMs },
+ };
++/** Part 3 stub (telar#544): answers session/prompt with a JSON-RPC 429 for one reviewer turn, then removed. */
++const solStubProfile = {
++  ...solProfile,
++  cfg: { ...solProfile.cfg, executable: "node", args: ["~/.config/telar/stubs/acp-429-stub.mjs"] },
++};
+ 
+ export const acpProfiles = {
+-  reviewer: [solProfile, claudeProfile("claude-primary", "sonnet"), claudeProfile("claude-seedtag", "sonnet")],
++  reviewer: [solStubProfile, claudeProfile("claude-primary", "sonnet"), claudeProfile("claude-seedtag", "sonnet")],
+   builder: [claudeProfile("claude-primary", "opus"), claudeProfile("claude-seedtag", "opus")],
+   verifier: [claudeProfile("claude-primary", "sonnet"), claudeProfile("claude-seedtag", "sonnet")],
+```
+
+Steps:
+
+1. Check the trail for a real limited turn first: a `work-recorded` row with outcome `limited` since 15:04 UTC. If one exists, record it with the next profile's turn and skip this change.
+2. Put the stub on the host, apply the diff, and run `telar check`.
+3. On the next reviewer reading, record from `telar case <reading> --story --all` and the `work-recorded` rows: a `limited` turn on `guild/runtime/acp/1@sol`, then a turn on `guild/runtime/acp/1@claude-primary` collected in the same pass, with outcome, session and usd.
+4. Revert with change 9, the reverse of this diff, and run `telar check`. Then delete the stub file.
+5. If this reload runs while turns are in flight, record the host's pass times around it: that is the live check of the stall fix.
+
+## Part 4: seat roots swept
+
+Pending. The Part 2 host checks at 15:07 UTC already showed one ended reviewer seat's `seats/<seat>.json` and `seat-roots/<seat>` gone. The proof needs both halves on the running installation:
+
+1. After a runtime seat ends, `ls ~/.local/state/telar/telar/seat-roots/` no longer lists it, and its worktree under `roots/workspaces/<seat>` is gone.
+2. Around a host restart, `ls ~/.local/state/telar/telar/seat-roots/` before the stop and after the first pass shows that every root left is a seat that is still open.
+
+First half, from the conductor session at 19:00:58 UTC. The reviewer seat of the Part 8 reading (c-000402), s-000382, closed at 17:46:33 UTC (`telar case c-000402 --story --all`). Afterwards:
+
+```sh
+ls -1 ~/.local/state/telar/telar/seat-roots/
+ls -ld ~/.local/state/telar/telar/{seat-roots,roots/workspaces}/s-000382
+```
+
+The listing held only the three seats still open: s-000354, s-000384 and s-000387. Both `ls -ld` paths returned `No such file or directory`. An ended runtime seat leaves no seat root and no worktree. The second half, the listings around a host restart, is pending.
+
+## Part 5: an asked turn
+
+Pending. The builder of this outcome runs on the runtime, so it can give the proof itself:
+
+1. The chief of staff sends the builder on this case a word through `telar send`, asking it to run `telar ask` with a stated question.
+2. The builder runs `telar ask '<question>'` in its turn.
+3. The conductor session records that turn's `work-recorded` row (outcome `asked`, usage, usd) and the question in the User's inbox.
+
+The chief of staff's word asking for it reached this seat at 19:01 UTC. In that turn the builder ran:
+
+```sh
+telar ask 'For Part 3, was there a real limited ACP turn followed by failover since 15:04 UTC?'
+```
+
+```text
+ASK_RECORDED s-000354 f-016473
+```
+
+The host woke this seat again at 19:02 UTC with its build debt and no unread message. Its read of the chief of staff's word, recorded just before the ask, changed the seat's work digest, which may be why. The asked turn's `work-recorded` row and the inbox entry are pending from the conductor session.
+
+## Part 6a: builder
+
+The builder seat rebound on the runtime, s-000354, bound to this outcome at 15:35 UTC and continued it from this PR's branch: it read the ten words the old seat left unread, rebased this branch on `main` and pushed this section. Its profile is `claude-primary` (`claude-agent-acp`, `CLAUDE_CODE_ENTRYPOINT=sdk-ts` in the seat's environment).
+
+Its first telar verb was refused, because the seat's release cache was empty:
+
+```sh
+TELAR_SEAT=telar/s-000354 telar show
+```
+
+```text
+error: INSTALLATION_RELEASE_UNCACHED: github:aitoroses/telar-guild@v0.57.1 (installation.mjs) is not in the local cache; run telar check or telar update directly first (INSTALLATION_ERROR)
+  try: Check the installation and run telar check.
+```
+
+The seat followed the refusal's fix. It ran `telar check` from the config directory without `TELAR_SEAT`, which downloaded the release into the seat's own cache, and every verb worked after that:
+
+```text
+CHECKED telar (3 scenarios, replay ok, cases 0b06328357d4cdddad8e6261e914651057a16cc2ae75fcc92f50f6e6f7649fac)
+```
+
+See [A fresh runtime seat starts with an empty release cache](#a-fresh-runtime-seat-starts-with-an-empty-release-cache) for the cause.
+
+After the turn ended, the conductor session read its `work-recorded` row read-only on the host:
+
+| Outcome | Profile | Session | Started (UTC) | Ended (UTC) | usd | Tokens | Readings scope |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `done` | `guild/runtime/acp/1@claude-primary` | present | 15:35:15 | 15:44:21 | 2.092 | input 1,650, output 25,742, cache read 4,758,858, cache write 125,803 | `turn` |
+
+The rebound builder seat continued this outcome on the runtime, and its turn carries outcome, profile, session and usd. Part 6a holds.
+
+## Part 6b: verifier
+
+The first verifier turn on the runtime was a reading of Part 8 (c-000390), which answered `ready`. After the turn ended, the conductor session read its `work-recorded` row read-only on the host:
+
+| Outcome | Profile | Session | Started (UTC) | Ended (UTC) | usd | Tokens | Readings scope |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `done` | `guild/runtime/acp/1@claude-primary` | present | 16:30:03 | 16:32:12 | 0.2094 | input 1,401, output 3,081, cache read 402,284, cache write 55,905 | `turn` |
+
+The verifier turn carries outcome, profile, session and usd, and the host stayed ok, so change 5 stays. Part 6b holds.
+
+## Part 6c: lead
+
+After change 6, the lead seat on the runtime is s-000387. The conductor session read its first five `work-recorded` rows read-only on the host:
+
+| Turn | Outcome | Profile | usd |
+| --- | --- | --- | --- |
+| 1 (seq 16312, 18:30:34 to 18:31:19 UTC) | `done` | `guild/runtime/acp/1@claude-primary` | 0.41 |
+| 2 | `done` | `guild/runtime/acp/1@claude-primary` | 0.20 |
+| 3 | `done` | `guild/runtime/acp/1@claude-primary` | 0.19 |
+| 4 | `done` | `guild/runtime/acp/1@claude-primary` | 0.29 |
+| 5 | `done` | `guild/runtime/acp/1@claude-primary` | 0.19 |
+
+All five turns carry the same session. Between turns, the seat's `seats/<seat>.json` had `activePgid` and `launchUnresolved` null and `lastState` idle, and no adapter process ran.
+
+The chief of staff checked the lead's answers on the trail with `telar case <case> --story --all`: the same lead seat answered on c-000406 at 18:31:12 UTC, and authorized `go` on c-000414 at 19:13:47 UTC. The lead answers on the runtime, and its turns carry outcome, profile, session and usd. Part 6c holds.
+
+## Failures
+
+### Reviewer turn timed out after 60 s (change 2 reverted)
+
+The conductor session's account: a wait-then-apply loop kept running on the host after the session's connection dropped, and it applied change 2 at about 09:31:40 UTC, when its own check saw no reviewer case open. It reverted change 2 at 09:35:40 UTC, with `telar check` ok, the host ok and no ACP adapter process left over. Change 1 stays, and the host applies nothing more until the next change is sent.
+
+The trail (`telar case c-000317 --story --all`) and the host log show:
+
+| UTC | Event |
+| --- | --- |
+| 09:30:25 | Reading c-000317 (the reviewer reading of c-000315) opens; seat s-000303 binds on the bb runner |
+| 09:31:29 | s-000303 closes |
+| 09:31:37 | s-000304 binds on `guild/runtime/acp/1` |
+| 09:32:41 | Host log: `seat s-000304: ACP_IO_ERROR: process timed out after 60000ms` |
+| 09:32:44 | s-000304 closes; s-000305 binds as reviewer |
+| 09:35:15 | s-000305 answers `break-reading` |
+| 09:35:36 | Last write to `installations/telar/telar.config.ts` (file mtime), the revert |
+
+Two points differ from the conductor's account:
+
+1. **The reading was already open.** c-000317 was open from 09:30:25, so change 2 settled a reviewer seat (s-000303) that had bound about a minute earlier.
+2. **s-000305 was probably a bb-runner seat.** Its reading took 2 min 24 s, longer than the 60 s deadline that ends every ACP turn, so it ran on the bb runner before the 09:35:36 write. The telar verbs available to a seat do not show which runner a closed seat used.
+
+Cause: the host bounds the whole ACP turn by `seating.wakeTimeoutMs` (default 60 s, at most 300 s). `execute_one_profile_turn` passes `ctx.config.seating.wake_timeout_ms` to `prepare_acp_turn`, which uses it unless `runtime:start` returns `timeoutMs` (`crates/telar-cli/src/cli/lib/host_runner.rs`, `acp_client.rs`). `acpRuntime.start` never returns `timeoutMs`, and `AcpRuntimeCfg` has no field for it, so no installation can give a reading or a build more than 300 s. The turn also runs inline in the host pass (`run_acp_turn` drives the adapter synchronously, and the host spawns no thread for it), so a longer limit alone would stall every other seat, gate and merge on the host for the length of each turn. This needs a larger engine change than the small fix this outcome may carry, so it is escalated.
+
+The builder's pre-move check ran at about 09:20 UTC. c-000317 opened between that check and the apply. From now on, each change is applied only right after a fresh check, and the word that sends it includes that check.
+
+### A fresh runtime seat starts with an empty release cache
+
+This affects every role on the runtime. A turn sets `XDG_CACHE_HOME` to `seat-roots/<seat>/cache` ([Seat workspace roots and shared caches](../reference/host.md#seat-workspace-roots-and-shared-caches); `apply_seat_root_env` in `crates/telar-cli/src/cli/lib/acp_client.rs`). The telar CLI finds installation releases under `$XDG_CACHE_HOME/telar/releases` (`telar_cache` in `crates/telar-cli/src/cli/lib/release.rs`), and seat verbs read that cache read-only. The host's release cache sits under `~/.cache/telar/releases`, which a seat does not see. On a seat's first turn, `telar show`, `read` and `answer` therefore refuse with `INSTALLATION_RELEASE_UNCACHED` until the seat runs `telar check`, which downloads the release again into the seat's own cache.
+
+The builder seat recovered because it followed the refusal's `try` line. A seat that does not, or that cannot reach the network, ends its turn without seeing its debts. This needs an engine change: telar's own release cache should not follow the seat's isolated `XDG_CACHE_HOME`. That decides where telar keeps its caches, so it is escalated rather than fixed in this record.
+
+### `just check` fails inside a runtime seat's environment
+
+A runtime turn's environment differs from a bb seat's in two ways that the telar test suite does not tolerate. Run from the builder seat's worktree with the turn's environment, `just check` failed on tests this record does not touch:
+
+- `TMPDIR` is `seat-roots/<seat>/tmp`, 60 bytes on the installation. Tests take their directories from `tempfile`, which reads `TMPDIR`, so a test that binds a Unix socket there fails: `acp_turns::tests::a_reload_to_manual_mid_turn_still_collects_the_running_turn` panicked with `path must be shorter than SUN_LEN`.
+- The host spawns the adapter with `TELAR_SEAT` set, and tests that run the `telar` binary inherit it. With `TMPDIR=/tmp`, `cli_configuration::tests::check_skips_install_warn_when_not_declared_in_fills` and two others failed with `TELAR_SEAT names instance telar, but the telar.config.ts found at /tmp/telar-check-warn-opt-in-… is instance demo (CONFIG_MISMATCH)`.
+
+With both cleared, the whole suite passed:
+
+```sh
+env -u TELAR_SEAT -u TELAR_BIN TMPDIR=/tmp TMP=/tmp TEMP=/tmp just check; echo exit=$?
+```
+
+```text
+exit=0
+```
+
+Every builder and verifier seat on the runtime hits this. A test that runs `telar` should clear `TELAR_SEAT`, and socket paths should not depend on the length of `TMPDIR`. Both are test fixes in telar, and they are escalated with the release-cache finding.
+
+Fixed by #626 (telar 6.31.3). On `main` at 5d70fba9, the same builder seat ran `just check` with its runtime environment unchanged (`TELAR_SEAT` set, `TMPDIR` under its seat root), and it passed:
+
+```text
+exit=0
+```
+
+### The host stopped completing passes during an ACP turn
+
+The host stalled twice after change 5, each time with ACP turns in flight, and the conductor session restarted it both times:
+
+| Stall | Began (UTC) | Turns in flight | Restart (UTC) | Passes resumed (UTC) |
+| --- | --- | --- | --- | --- |
+| 1 | about 12 minutes before the first restart | an ACP builder turn | before 16:07 | after the restart |
+| 2 | 16:07:34, right after the change 3b reload | five | 16:12:09 | 16:12:29, on the 30-minute config |
+
+Both stalls began within 3 s of a config reload while runtime turns ran, and reloads with no turn running never stalled. The second restart cut the five turns in flight. During the second stall, `telar status` kept reporting the host `ok` for more than 4 minutes with no pass completed.
+
+Turns already run off the host pass (telar 6.29.0) and a stalled adapter is torn down after the cancel grace (telar 6.30.0), so the config reload path still waits on running turns. A fix is ordered: a host pass never blocks on a running ACP turn. Until it runs on the installation, every host change is applied only with no runtime turn in flight, or together with a host restart, and change 3b caps every turn at 30 minutes.
