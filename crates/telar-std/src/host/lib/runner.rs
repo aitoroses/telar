@@ -292,6 +292,9 @@ impl WireWork {
             ended_at: text("endedAt", &self.ended_at)?,
             evidence,
             cases: cases.into_iter().collect(),
+            outcome: None,
+            profile: None,
+            session: None,
         })
     }
 }
@@ -966,6 +969,9 @@ mod tests {
             ended_at: text("2026-11-30T10:00:05Z"),
             evidence: None,
             cases: Vec::new(),
+            outcome: None,
+            profile: None,
+            session: None,
         };
         assert!(!state.apply_poll(&RunnerReport {
             runner_ref: String::from("thread-1"),

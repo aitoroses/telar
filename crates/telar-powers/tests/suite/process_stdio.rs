@@ -1,9 +1,12 @@
 #[cfg(test)]
 mod tests {
     use core::time::Duration;
+    use std::fs;
     use std::time::Instant;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
-    use telar_powers::process::{CallDeadline, CommandRequest, ProcessError, ProcessPower};
+    use telar_powers::process::{
+        CallDeadline, CommandRequest, ProcessError, ProcessPower, StdioRequest,
+    };
     use telar_scratch::scratch;
 
     fn process_power(allowed: Vec<AllowedCommand>) -> ProcessPower {
@@ -239,5 +242,25 @@ mod tests {
             );
             assert!(start.elapsed() < Duration::from_secs(1));
         }
+    }
+
+    #[test]
+    fn spawn_stdio_with_applies_cwd_and_env() {
+        let dir = scratch("powers-stdio-cwd-env").unwrap();
+        let script = "printf '%s|%s\\n' \"$PWD\" \"$TELAR_SEAT\"";
+        let args = vec![String::from("-c"), String::from(script)];
+        let power = process_power(vec![AllowedCommand::new("/bin/sh", args.clone()).unwrap()]);
+        let req = StdioRequest {
+            executable: String::from("/bin/sh"),
+            args,
+            cwd: Some(dir.to_path_buf()),
+            env: vec![(String::from("TELAR_SEAT"), String::from("inst/s-1"))],
+        };
+        let mut child = power.spawn_stdio_with(&req).unwrap();
+        let line = child.read_line().unwrap().expect("stdout line");
+        let canonical = fs::canonicalize(&dir).unwrap();
+        assert_eq!(line, format!("{}|inst/s-1", canonical.display()));
+        let shutdown = child.close_stdin_and_wait().unwrap();
+        assert_eq!(shutdown.exit_code(), 0);
     }
 }

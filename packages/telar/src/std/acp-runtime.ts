@@ -1,0 +1,129 @@
+import { defineRuntime, type RuntimePlugin, type TokenUsage } from "../runtime.js";
+import type { StandardSchema } from "../standard-schema.js";
+
+export const ACP_RUNTIME_ID = "telar.std/runtime/acp/1";
+export interface AcpModelPrice {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead?: number | undefined;
+  readonly cacheWrite?: number | undefined;
+}
+export interface AcpRuntimeCfg {
+  readonly executable: string;
+  readonly args?: readonly string[] | undefined;
+  readonly env?: Readonly<Record<string, string>> | undefined;
+  readonly model?: string | undefined;
+  readonly pricing?: Readonly<Record<string, AcpModelPrice>> | undefined;
+  readonly transcriptDir?: string | undefined;
+}
+
+type Rec = Readonly<Record<string, unknown>>;
+const isRec = (v: unknown): v is Rec => typeof v === "object" && v !== null && !Array.isArray(v);
+const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const isStr = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
+const num = (o: Rec, ...ks: string[]): number => ks.map((k) => o[k]).find(isNum) ?? 0;
+const KEYS = new Set(["executable", "args", "env", "model", "pricing", "transcriptDir"]);
+const bad = (path: string[], message: string) => ({ issues: [{ path, message }] });
+const strVal = (v: unknown) => (typeof v === "string" ? v : undefined);
+
+function checkMap<T>(raw: unknown, k: string, fn: (v: unknown) => T | undefined) {
+  if (!isRec(raw)) return bad([k], "object");
+  const v: Record<string, T> = {};
+  for (const [ek, x] of Object.entries(raw)) {
+    const val = fn(x);
+    if (val === undefined) return bad([k, ek], "invalid");
+    v[ek] = val;
+  }
+  return { v };
+}
+
+const parsePrice = (e: unknown): AcpModelPrice | undefined => {
+  if (!isRec(e) || !isNum(e["input"]) || !isNum(e["output"])) return undefined;
+  const [cr, cw] = [e["cacheRead"], e["cacheWrite"]];
+  return (cr === undefined || isNum(cr)) && (cw === undefined || isNum(cw))
+    ? { input: e["input"], output: e["output"], cacheRead: cr, cacheWrite: cw }
+    : undefined;
+};
+
+const acpCfgSchema: StandardSchema<AcpRuntimeCfg> = {
+  "~standard": {
+    version: 1,
+    vendor: "telar.std",
+    validate(raw) {
+      if (!isRec(raw)) return bad([], "object");
+      const unk = Object.keys(raw).find((k) => !KEYS.has(k));
+      if (unk) return bad([unk], `unknown ${unk}`);
+      const { executable: ex, args: a, env: re, pricing: rp, model: m, transcriptDir: td } = raw;
+      if (!isStr(ex)) return bad(["executable"], "string");
+      const okA = Array.isArray(a) && a.every((x): x is string => typeof x === "string");
+      if (a !== undefined && !okA) return bad(["args"], "string[]");
+      const env = re === undefined ? undefined : checkMap(re, "env", strVal);
+      if (env && "issues" in env) return env;
+      const pr = rp === undefined ? undefined : checkMap(rp, "pricing", parsePrice);
+      if (pr && "issues" in pr) return pr;
+      if (m !== undefined && !isStr(m)) return bad(["model"], "string");
+      if (td !== undefined && !isStr(td)) return bad(["transcriptDir"], "string");
+      const [args, model] = [okA ? a : undefined, isStr(m) ? m : undefined];
+      const transcriptDir = isStr(td) ? td : undefined;
+      return { value: { executable: ex, args, env: env?.v, pricing: pr?.v, model, transcriptDir } };
+    },
+  },
+};
+
+function priceTurn(raw: unknown, currentModel: string | undefined, cfg: AcpRuntimeCfg) {
+  const rows: [string | undefined, Rec][] = [];
+  if (isRec(raw)) {
+    const m = raw["_meta"];
+    const q = isRec(m) && isRec(m["quota"]) ? m["quota"] : undefined;
+    for (const x of q && Array.isArray(q["model_usage"]) ? q["model_usage"] : [])
+      if (isRec(x) && typeof x["model"] === "string" && isRec(x["token_count"]))
+        rows.push([x["model"], x["token_count"]]);
+    if (!rows.length && isRec(raw["usage"])) rows.push([currentModel ?? cfg.model, raw["usage"]]);
+  }
+  const t = [0, 0, 0, 0, 0];
+  let [cost, ok] = [0, rows.length > 0];
+  for (const [model, r] of rows) {
+    const [i, o] = [num(r, "inputTokens"), num(r, "outputTokens")];
+    const cr = num(r, "cachedReadTokens", "cachedInputTokens");
+    const cw = num(r, "cachedWriteTokens", "cacheWriteInputTokens");
+    const th = num(r, "thoughtTokens", "reasoningOutputTokens");
+    [i, o, cr, cw, th].forEach((n, k) => (t[k] = (t[k] ?? 0) + n));
+    const b = model?.split("[")[0] ?? "";
+    const p = model && cfg.pricing ? (cfg.pricing[model] ?? cfg.pricing[b]) : undefined;
+    if (!p) ok = false;
+    else
+      cost +=
+        (i * p.input + o * p.output + cr * (p.cacheRead ?? 0) + cw * (p.cacheWrite ?? 0)) / 1e6;
+  }
+  const usage: TokenUsage = {
+    input: t[0] ?? 0,
+    output: t[1] ?? 0,
+    cacheRead: t[2] || undefined,
+    cacheWrite: t[3] || undefined,
+    thought: t[4] || undefined,
+  };
+  return { usage, costUsd: ok ? cost : undefined, hasUsage: rows.length > 0 };
+}
+
+export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = defineRuntime({
+  id: ACP_RUNTIME_ID,
+  modes: ["turn"],
+  cfg: acpCfgSchema,
+  start({ profile: { cfg: c }, workspace: cwd }) {
+    return { transport: "acp", executable: c.executable, args: c.args, env: c.env, cwd };
+  },
+  outcome({ profile, session, text, currentModel, promptResult, error }) {
+    if (error !== undefined) return { kind: "failed", session, reason: error };
+    const { usage, costUsd, hasUsage } = priceTurn(promptResult, currentModel, profile.cfg);
+    const sr = isRec(promptResult) ? promptResult["stopReason"] : undefined;
+    if (typeof sr === "string" && sr !== "end_turn") {
+      const reason = `ACP stopReason: ${sr}`;
+      return hasUsage
+        ? { kind: "failed", session, reason, usage, costUsd }
+        : { kind: "failed", session, reason };
+    }
+    return { kind: "done", session: session ?? "", text, usage, costUsd };
+  },
+  transcriptPath: ({ cfg }, session) =>
+    cfg.transcriptDir ? `${cfg.transcriptDir.replace(/\/+$/, "")}/${session}.jsonl` : undefined,
+});

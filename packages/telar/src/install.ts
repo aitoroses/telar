@@ -45,6 +45,7 @@ import {
   type WorldNetworkResponse,
 } from "./powers.js";
 import { RunnerError, type AnyRunner, type RunnerPoint } from "./runner.js";
+import { RuntimeError, type AnyRuntime } from "./runtime.js";
 import { SourceError, type AnySource, type SourcesConfig } from "./source.js";
 import type { TelarScenarioV1 } from "./scenario/types.js";
 import { mergeSeating, type Seating } from "./seating.js";
@@ -164,6 +165,7 @@ export interface DefineInstallationInput<
   /** @deprecated Use `views` with `defineView` instead. */
   readonly queries?: readonly Query[];
   readonly runners?: Runners;
+  readonly runtimes?: readonly AnyRuntime[];
   readonly sources?: Sources;
   readonly evaluators?: readonly AnyEvaluator[];
   readonly upcasters?: readonly AnyUpcaster[];
@@ -268,6 +270,7 @@ interface RuntimeInstallInput {
   readonly views?: readonly View[];
   readonly queries?: readonly Query[];
   readonly runners?: readonly AnyRunner[];
+  readonly runtimes?: readonly AnyRuntime[];
   readonly sources?: readonly AnySource[];
   readonly evaluators?: readonly AnyEvaluator[];
   readonly upcasters?: readonly AnyUpcaster[];
@@ -541,6 +544,27 @@ function callRunnerPoint(
   return resolveRunner(runners, args).dispatch(point, args, hostWorldPowers());
 }
 
+function runtimeTable(name: string, list: readonly AnyRuntime[]): ReadonlyMap<string, AnyRuntime> {
+  const m = new Map<string, AnyRuntime>();
+  for (const r of list) {
+    if (
+      (!r.id.startsWith(`${name}/runtime/`) && !r.id.startsWith("telar.std/runtime/")) ||
+      m.has(r.id)
+    )
+      throw new RuntimeError("INVALID_RUNTIME", `invalid runtime ${r.id}`);
+    m.set(r.id, r);
+  }
+  return m;
+}
+
+function getRuntime(m: ReadonlyMap<string, AnyRuntime>, args: unknown): AnyRuntime {
+  const p = isRec(args) && isRec(args["profile"]) ? args["profile"]["runtime"] : undefined;
+  const id = isRec(args) ? (args["runtime"] ?? p) : undefined;
+  const r = typeof id === "string" ? m.get(id) : undefined;
+  if (!r) throw new RuntimeError("UNKNOWN_RUNTIME", `unknown runtime ${JSON.stringify(id)}`);
+  return r;
+}
+
 function sourceTable(sources: readonly AnySource[]): ReadonlyMap<string, AnySource> {
   const table = new Map<string, AnySource>();
   for (const source of sources) {
@@ -747,6 +771,7 @@ export function defineInstallation(
   const queries = queryTable(input.queries ?? [], views);
   const runnerList = Object.freeze([...(input.runners ?? [])]);
   const runners = runnerTable(input.name, runnerList, fills);
+  const runtimes = runtimeTable(input.name, input.runtimes ?? []);
   const sourceList = Object.freeze([...(input.sources ?? [])]);
   const sources = sourceTable(sourceList);
   const evaluators = evaluatorTable(input.name, input.evaluators ?? [], fills);
@@ -756,6 +781,7 @@ export function defineInstallation(
   const fillKeys = [
     ...Object.keys(fills),
     ...(runners.size > 0 ? RUNNER_FILL_POINTS : []),
+    ...(runtimes.size > 0 ? ["runtime:start", "runtime:outcome", "runtime:transcript-path"] : []),
     ...(sources.size > 0 ? ["source:poll"] : []),
     ...[...evaluators.keys()].map((id) => `${EVALUATOR_POINT}${id}`),
     ...[...upcasters.keys()].map((id) => `${UPCASTER_POINT}${id}`),
@@ -918,6 +944,17 @@ export function defineInstallation(
           value: checked.ok ? { ok: true } : { ok: false, issues: checked.issues },
         };
       }
+      if (point === "install:runtimes") return { type: "answer", id, value: [...runtimes.keys()] };
+      if (point === "install:runtime-admit") {
+        const rt = getRuntime(runtimes, args);
+        const mode = isRec(args) && typeof args["mode"] === "string" ? args["mode"] : "turn";
+        const ok = (mode === "turn" || mode === "live") && rt.modes.includes(mode);
+        const res = ok
+          ? rt.admitCfg(isRec(args) ? args["cfg"] : undefined)
+          : { ok: false as const, issues: [{ path: ["mode"], message: `unsupported ${mode}` }] };
+        const value = res.ok ? { ok: true } : { ok: false, issues: res.issues };
+        return { type: "answer", id, value };
+      }
       if (point === "install:sources") {
         const declared = [...sources.values()].map((s) => ({
           id: s.id,
@@ -968,6 +1005,13 @@ export function defineInstallation(
       ) {
         return { type: "answer", id, value: callRunnerPoint(runners, point, args) };
       }
+      if (
+        runtimes.size > 0 &&
+        (point === "runtime:start" ||
+          point === "runtime:outcome" ||
+          point === "runtime:transcript-path")
+      )
+        return { type: "answer", id, value: getRuntime(runtimes, args).dispatch(point, args) };
       if (point.startsWith(EVALUATOR_POINT)) {
         return { type: "answer", id, value: callEvaluator(evaluators, point, args) };
       }
@@ -988,6 +1032,7 @@ export function defineInstallation(
         err instanceof QueryError ||
         err instanceof ViewError ||
         err instanceof RunnerError ||
+        err instanceof RuntimeError ||
         err instanceof SourceError ||
         err instanceof ObserverError ||
         err instanceof PowerError

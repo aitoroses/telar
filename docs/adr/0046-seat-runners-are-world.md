@@ -65,3 +65,5 @@ Every seam where `telar` meets the world follows one pattern:
 ## Amended
 
 [ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) adds `identity: { env, value }` to the runner's report, so a command inside a runner's thread finds its seat.
+
+2026-12-12, [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md) introduces the declarative `RuntimePlugin` port with ACP JSON-RPC 2.0 as the default turn-mode transport (`telar.std/runtime/acp/1`), additive per-turn `outcome`, `profile`, and `session` fields on `work-recorded`, and one uniform table-priced usage accounting path, running side by side with legacy runners until migration completes.

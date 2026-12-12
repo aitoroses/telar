@@ -271,7 +271,7 @@ function readDebts(raw: unknown): readonly RunnerDebt[] {
   return raw.map(readDebt);
 }
 
-function readSeatRef(raw: unknown): RunnerSeatRef {
+export function readSeatRef(raw: unknown): RunnerSeatRef {
   if (
     !isRec(raw) ||
     typeof raw["installation"] !== "string" ||

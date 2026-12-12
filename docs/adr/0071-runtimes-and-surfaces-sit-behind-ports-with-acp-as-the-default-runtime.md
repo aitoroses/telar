@@ -1,0 +1,72 @@
+# ADR 0071: Runtimes and surfaces sit behind ports, with ACP as the default runtime
+
+## Status
+
+Accepted. 2026-12-12. Amends [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and [ADR 0046](0046-seat-runners-are-world.md).
+
+## Context
+
+Under [ADR 0046](0046-seat-runners-are-world.md), seat execution lives behind the legacy `Runner` (`wake`, `poll`, `end`) seam where an external orchestrator (such as `bb`) is both the user surface and the process runner. When that server is unreachable, seats stop even though the host and agents run on the same machine. Cost is reconstructed post hoc from thread snapshots and transcripts rather than recorded directly per turn, and runner options mix tool-specific logic with orchestration.
+
+The [Part 0 ACP adapter probe](../design/acp-adapter-probe.md) proved that the maintained Claude, Codex, and `agy` ACP adapters all support cross-process `session/load`, report per-turn wire token usage (with native transcripts on disk), and support native CLI resume on the same session id. No CLI per-turn fallback is needed for Part 2.
+
+## Decision
+
+### 1. Plugins describe, the host executes
+
+- Runtime, surface, and workspace plugins return descriptive data (command, environment, cwd, outcome interpretation, and optional native transcript path); the host alone starts processes, touches the disk, speaks ACP, and writes the trail.
+- Runtime plugins in QuickJS require no process power of their own ([ADR 0013](0013-plugins-get-the-four-powers-only-through-grants.md)).
+- Core types (`telar-core`) remain completely tool-free: runtimes, accounts, profiles, and session references are opaque strings, and plugin settings (`cfg`) are opaque to the core.
+
+### 2. The `RuntimePlugin` port
+
+- `Profile<C>` identifies how a role runs a turn: `{ runtime: RuntimeId; account: string; cfg: C }`.
+- `SessionRef` is an opaque native session identifier returned by the runtime on the first turn (`session/new`) and passed back on subsequent turns (`session/load`).
+- `TokenUsage` captures per-turn token counts (`input`, `output`, optional `cacheRead`, `cacheWrite`, `thought`).
+- `TurnOutcome` is a four-variant discriminated union:
+  - `{ kind: "done"; session: SessionRef; text: string; usage: TokenUsage; costUsd?: number }`
+  - `{ kind: "asked"; session: SessionRef; question: string; usage: TokenUsage; costUsd?: number }`
+  - `{ kind: "limited"; session?: SessionRef; retryAfter?: string; reason?: string }`
+  - `{ kind: "failed"; session?: SessionRef; reason: string }`
+- `RuntimePlugin<Id, C>` defines:
+  - `id` (`<namespace>/runtime/<name>/<v>`), `modes` (`("turn" | "live")[]`), and `cfg` (`StandardSchema<C>`)
+  - `start(input)` returning a declarative `RuntimeStartSpec` (`transport: "acp"`, `executable`, `args`, `env`, `cwd`, optional `timeoutMs`)
+  - `outcome(input)` mapping raw turn execution output into `TurnOutcome`
+  - Optional `cancel`, `events` (in ACP `session/update` vocabulary), `resumeCmd(profile, session)`, `since`, and read-only `transcriptPath(profile, session, workspace)` for primary-source transcript inspection without copying transcripts into the trail.
+- `telar/std` ships `acpRuntime` (`telar.std/runtime/acp/1`), parametrized by `{ executable, args?, env?, model?, pricing?, transcriptDir? }`.
+- `defineInstallation` accepts `runtimes: [...]`, exposing `install:runtimes`, `install:runtime-admit`, `runtime:start`, `runtime:outcome`, and `runtime:transcript-path` alongside legacy `runners` until Part 9 removes the legacy runner path.
+
+### 3. Seat states, modes, and turn lifecycle
+
+- A seat has three states: `idle`, `running`, and `held` (when attached on a surface; `asked`, `limited`, and `failed` are turn outcomes, not states).
+- Each role configures `mode: "turn" | "live"` (`"turn"` by default) and `profile` in `seating.roles.<role>`.
+- In `turn` mode:
+  1. Before spawning an adapter process, the host persists the seat's running-turn marker so a host restart mid-turn relaunches on the persisted `SessionRef`.
+  2. The host invokes `runtime:start`, merges `TELAR_SEAT=<installation>/<seat>`, and runs one ACP JSON-RPC 2.0 session over `ProcessPower::spawn_stdio_with`: `initialize` -> `session/new` (recording `SessionRef` immediately) or `session/load` -> `session/prompt` -> clean child shutdown.
+  3. All `session/update` notifications emitted during `session/load` before `session/load` resolves are history replay and are discarded; only `agent_message_chunk` updates emitted during `session/prompt` form the turn's output text.
+  4. Between turns, zero agent processes exist for that seat.
+  5. The host invokes `runtime:outcome`, records `seat-bound` (`holder.ref = session`) and `work-recorded` in the trail, and marks the seat `idle`. `failed` outcomes record a `work-recorded` fact with `outcome: "failed"` and route into the existing backoff and stuck-notice path.
+
+### 4. Trail `work-recorded` additive fields and single table-priced accounting
+
+- `Work` in `telar-core::trail` gains three optional additive fields, omitted from JSON when absent so existing trails replay unchanged:
+  - `outcome?: "done" | "asked" | "limited" | "failed"`
+  - `profile?: NonEmptyString` (opaque profile identifier recorded per turn so multi-session seats keep full ordered history across failover or reconfiguration)
+  - `session?: NonEmptyString` (opaque `SessionRef` recorded per turn)
+- Per-turn token and USD cost readings are written under `evidence` with `readingsScope: "turn"` (`tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `tokens.thought`, and `usd`).
+- All adapters share one uniform table-priced accounting rule from the [Part 0 probe](../design/acp-adapter-probe.md):
+  - When `session/prompt` carries `_meta.quota.model_usage`, iterate every entry, price each model's `token_count` against the configured pricing table, and sum tokens and USD cost across all entries (never double-counting with top-level `usage`).
+  - When `_meta.quota.model_usage` is absent, price top-level `usage` using the active model id from `session/new` or `session/load` (`models.currentModelId`, falling back to `cfg.model`).
+  - Never mix cumulative session cost (`usage_update.cost.amount`) with per-turn table-priced costs.
+
+### 5. CLI and configuration context
+
+- `telar.config.ts` gains `seating.roles.<role>.profile` and `seating.roles.<role>.mode` alongside legacy `seating.runner` and `seating.roles.<role>.runner`.
+- `telar check` validates declared runtime ids (`UNKNOWN_RUNTIME`), profile `cfg` schemas, and supported modes (`INVALID_SEATING`) before `telar host` runs.
+- Legacy runners and `RuntimePlugin` runtimes coexist side by side within one installation until every role migrates.
+
+## Consequences
+
+- Installations adopt ACP runtimes role by role through `telar.config.ts` without touching `telar-core`.
+- Idle `turn`-mode seats hold zero OS processes and record exact per-turn session, profile, outcome, token, and USD cost facts directly in the trail.
+- Multi-profile failover, seat workspaces, `telar ask`, interactive attach, `SurfacePlugin`, `live` mode, and removal of the legacy runner build incrementally on this port in subsequent parts.

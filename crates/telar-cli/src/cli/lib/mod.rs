@@ -1,3 +1,4 @@
+mod acp_client;
 mod actions;
 mod args;
 mod build;

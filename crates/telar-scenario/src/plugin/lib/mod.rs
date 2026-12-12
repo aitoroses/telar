@@ -148,7 +148,13 @@ impl Fill {
         }
         if matches!(
             raw,
-            "source:poll" | "observer:observe" | "action:run" | "install:warn"
+            "source:poll"
+                | "observer:observe"
+                | "action:run"
+                | "install:warn"
+                | "runtime:start"
+                | "runtime:outcome"
+                | "runtime:transcript-path"
         ) {
             return Ok(Self::WorldPoint(raw.to_owned()));
         }

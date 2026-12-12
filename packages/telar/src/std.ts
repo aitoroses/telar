@@ -18,6 +18,8 @@ export {
   type StdBriefUrgency,
   type StdTypedRef,
 } from "./std/brief.js";
+export { ACP_RUNTIME_ID, acpRuntime } from "./std/acp-runtime.js";
+export type { AcpModelPrice, AcpRuntimeCfg } from "./std/acp-runtime.js";
 export {
   CLAUDE_CODE_RUNNER_ID,
   claudeCodeRunner,
