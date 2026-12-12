@@ -580,11 +580,11 @@ export const { declare, call } = acme;
         let at_crash = snapshot.expect("the host spawned before the real hooks ran");
         assert_eq!(at_crash["launchUnresolved"], json!(true));
         assert!(at_crash.get("activePgid").is_none());
-        let after_crash = fs::read_to_string(&cnt).unwrap();
+        make_executable(&exe, TURN_ONE_ACP_PY);
 
         run_pass(&team, &home, 1_797_069_610_000);
         run_pass(&team, &home, 1_797_069_620_000);
-        assert_eq!(fs::read_to_string(&cnt).unwrap(), after_crash);
+        assert_eq!(fs::read_to_string(&cnt).unwrap().trim(), "1");
         assert!(home.read_seat_state("s-000001").unwrap().launch_unresolved);
         let turn = home.read_turn("s-000001").unwrap().unwrap();
         assert_eq!(turn.phase, TurnPhase::Stuck);
@@ -598,6 +598,7 @@ export const { declare, call } = acme;
         submit_empty_answer(&root, &env);
         run_pass(&team, &home, 1_797_069_630_000);
         run_pass(&team, &home, 1_797_069_640_000);
+        assert_eq!(fs::read_to_string(&cnt).unwrap().trim(), "1");
         assert!(keep.exists());
         assert!(
             !root
