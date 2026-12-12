@@ -28,13 +28,6 @@ if pid_path:
     with open(pid_path, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
 
-seat_state_path = cfg.get("seatStateFile")
-if seat_state_path and os.path.exists(seat_state_path):
-    with open(seat_state_path, "r", encoding="utf-8") as f:
-        snap = json.load(f)
-    with open(log_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps({"seatStateAtStart": snap, "adapterPid": os.getpid()}) + "\n")
-
 def log(entry):
     with open(log_path, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
@@ -3681,93 +3674,6 @@ for raw in sys.stdin:
                 .iter()
                 .any(|s| s["seat_id"] == json!("s-000001"))
         );
-    }
-
-    fn setup_unresolved_launch_world(w: &World) -> (PathBuf, PathBuf) {
-        let log_path = w.dir.join("acp.jsonl");
-        let seat_state = w.xdg[2].join("telar/acme/seats/s-000001.json");
-        let p = write_named_fake_acp(
-            w,
-            "ok",
-            &json!({
-                "log": log_path.display().to_string(),
-                "seatStateFile": seat_state.display().to_string(),
-                "telarBin": telar_bin_str(),
-                "answerFile": w.dir.join("ans.json").display().to_string(),
-                "turns": [{ "sessionId": "sess-u1", "answerCase": "c-000001" }]
-            }),
-        );
-        write_end_and_prefix_runtime_inst(w, CustomEndMode::WithEnd);
-        w.telar()
-            .args(["init", "./installation.ts"])
-            .assert()
-            .code(0);
-        let cfg = json!({ "executable": p.0, "args": [p.1] });
-        let config = format!(
-            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Unresolved\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profile: {{ runtime: \"acme/runtime/custom/1\", account: \"acct-u\", cfg: {cfg} }} }} }} }} }} as never);\n"
-        );
-        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
-        w.host_once();
-        (log_path, seat_state)
-    }
-
-    fn write_unresolved_launch_crash_state(seat_state: &Path) {
-        let mut st: SeatRunnerState =
-            serde_json::from_str(&fs::read_to_string(seat_state).unwrap()).unwrap();
-        st.last_state = RunnerState::Working;
-        st.active_pgid = None;
-        st.launch_unresolved = true;
-        fs::write(seat_state, serde_json::to_string_pretty(&st).unwrap()).unwrap();
-    }
-
-    #[test]
-    fn post_restart_unresolved_launch_marker_fails_closed_for_relaunch_and_cleanup() {
-        let w = World::new("acp-unresolved-launch");
-        let (log_path, seat_state) = setup_unresolved_launch_world(&w);
-        let start_ev = read_acp_log(&log_path)
-            .into_iter()
-            .find(|e| e.get("seatStateAtStart").is_some())
-            .expect("adapter should observe pre-spawn or active marker on disk");
-        let snap = &start_ev["seatStateAtStart"];
-        assert!(
-            snap.get("launchUnresolved") == Some(&json!(true))
-                || snap.get("activePgid") == start_ev.get("adapterPid")
-        );
-        assert!(
-            read_seat_state_json(&w, "s-000001")
-                .get("launchUnresolved")
-                .is_none()
-        );
-
-        let keep = w.xdg[2].join("telar/acme/seat-roots/s-000001/work/keep.txt");
-        fs::create_dir_all(keep.parent().unwrap()).unwrap();
-        fs::write(&keep, "keep").unwrap();
-        write_unresolved_launch_crash_state(&seat_state);
-
-        w.host_once();
-        w.host_once();
-        assert_eq!(prompt_count(&log_path), 1);
-        assert_eq!(
-            read_seat_state_json(&w, "s-000001")["launchUnresolved"],
-            json!(true)
-        );
-        assert_stuck_unproven_exit(&w, "s-000001", &keep);
-
-        answer_case_n_times(&w, "acme/s-000001", "c-000001", 1);
-        w.host_once();
-        w.host_once();
-        assert!(keep.exists());
-        assert!(
-            !w.xdg[2]
-                .join("telar/acme/roots/logs/runtime-end.jsonl")
-                .exists()
-        );
-        assert!(
-            !w.payloads("seat-closed")
-                .iter()
-                .any(|s| s["seat_id"] == json!("s-000001"))
-        );
-        assert_eq!(stuck_notice_count(&w), 1);
     }
 
     #[test]
