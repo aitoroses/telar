@@ -8,6 +8,7 @@ use super::host_runner::{
     BackoffPolicy, RoutePolicy, end_and_settle_seats, sweep_closed_seat_state,
 };
 use super::refusal::{cli_refusal, render_refusal};
+use super::turn_pool::TurnPool;
 use core::slice;
 use std::cell::RefCell;
 use std::io::{self, Write};
@@ -123,7 +124,7 @@ fn settle_every_seat(
     opened.sync_from_store(slice::from_ref(config.spec.cases()))?;
     let open = active_seat_ids(&opened.engine);
     opened.commit()?;
-    sweep_closed_seat_state(&opened.engine, home)?;
+    sweep_closed_seat_state(&opened.engine, home, &TurnPool::default())?;
     let closed = active
         .into_iter()
         .filter(|seat| !open.contains(seat))

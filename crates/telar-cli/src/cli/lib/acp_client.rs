@@ -18,7 +18,7 @@ use telar_core::world::{Clock, TimestampMs};
 use telar_powers::process::{CallDeadline, GrantedStdioProcess, LinePoll, StdioRequest};
 use telar_std::host::{RunnerReport, RunnerState, SeatRef, format_utc_iso};
 
-const ASK_POLL_STEP: Duration = Duration::from_millis(25);
+const CANCEL_POLL_STEP: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AcpTurnOutcome {
@@ -39,14 +39,13 @@ pub(super) trait AcpTurnHooks {
     fn on_spawn(&mut self, pgid: u32) -> Result<(), String>;
     fn on_group_gone(&mut self) -> Result<(), String>;
     fn on_session(&mut self, sid: &str) -> Result<(), String>;
-    fn poll_ask(&mut self) -> Result<Option<String>, String>;
+    fn cancel_requested(&mut self) -> Result<bool, String>;
 }
 
 struct AcpState {
     session: Option<String>,
     model: Option<String>,
     text: String,
-    asked: Option<String>,
 }
 
 struct AcpFailure {
@@ -203,14 +202,8 @@ pub(super) fn run_acp_turn(
         session: sref.map(ToOwned::to_owned),
         model: None,
         text: String::new(),
-        asked: None,
     };
     let res = drive_acp(req, timeout, prompt, &mut st, hooks);
-    if st.asked.is_none()
-        && let Ok(Some(q)) = hooks.poll_ask()
-    {
-        st.asked = Some(q);
-    }
     let ended_at = format_utc_iso(now_utc_ms()?);
     let err_msg = res.as_ref().err().map(|e| e.message.as_str());
     let rpc_err = res.as_ref().err().and_then(|e| e.rpc_error.as_ref());
@@ -220,7 +213,6 @@ pub(super) fn run_acp_turn(
         "session": st.session,
         "text": st.text,
         "currentModel": st.model,
-        "asked": st.asked,
         "promptResult": res.as_ref().ok(),
         "error": err_msg,
         "rpcError": rpc_err,
@@ -271,8 +263,13 @@ fn drive_acp_session(
     hooks: &mut dyn AcpTurnHooks,
 ) -> Result<Value, AcpFailure> {
     let dl = CallDeadline::start(timeout);
+    let mut w = PromptWatch {
+        session_id: None,
+        text: &mut st.text,
+        hooks,
+    };
     let init = json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false }, "clientInfo": { "name": "telar", "version": env!("CARGO_PKG_VERSION") } });
-    drop(rpc(p, dl, (1, "initialize", &init), None)?);
+    drop(rpc(p, dl, (1, "initialize", &init), &mut w)?);
     let cwd = req
         .cwd
         .as_deref()
@@ -286,54 +283,43 @@ fn drive_acp_session(
             )
         },
     );
-    let sr = rpc(p, dl, (2, m, &sp), None)?;
+    let sr = rpc(p, dl, (2, m, &sp), &mut w)?;
     st.model = jstr(&sr, "/models/currentModelId").map(ToOwned::to_owned);
     if st.session.is_none() {
         let id = jstr(&sr, "/sessionId").ok_or_else(|| {
             AcpFailure::msg(String::from("ACP_PROTOCOL_ERROR: missing sessionId"))
         })?;
         st.session = Some(id.to_owned());
-        hooks.on_session(id).map_err(AcpFailure::msg)?;
+        w.hooks.on_session(id).map_err(AcpFailure::msg)?;
     }
     let sid = st.session.as_deref().unwrap_or_default();
     let pq = json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": prompt }] });
-    let mut prompt_ctx = PromptWatch {
-        session_id: sid,
-        text: &mut st.text,
-        asked: &mut st.asked,
-        hooks,
-        cancel_sent: false,
-    };
-    rpc(p, dl, (3, "session/prompt", &pq), Some(&mut prompt_ctx))
+    (w.session_id, *w.text) = (Some(sid), String::new());
+    rpc(p, dl, (3, "session/prompt", &pq), &mut w)
 }
 
 struct PromptWatch<'a> {
-    session_id: &'a str,
+    session_id: Option<&'a str>,
     text: &'a mut String,
-    asked: &'a mut Option<String>,
     hooks: &'a mut dyn AcpTurnHooks,
-    cancel_sent: bool,
 }
 
-fn maybe_cancel_on_ask(
+fn maybe_cancel(
     p: &mut GrantedStdioProcess,
     dl: CallDeadline,
     watch: &mut PromptWatch<'_>,
 ) -> Result<(), String> {
-    if watch.cancel_sent {
-        return Ok(());
-    }
-    if let Some(q) = watch.hooks.poll_ask()? {
-        *watch.asked = Some(q);
+    if watch.hooks.cancel_requested()?
+        && let Some(sid) = watch.session_id.take()
+    {
         let note = json!({
             "jsonrpc": "2.0",
             "method": "session/cancel",
-            "params": { "sessionId": watch.session_id },
+            "params": { "sessionId": sid },
         })
         .to_string();
         p.write_line_before(&note, dl)
             .map_err(|e| format!("ACP_IO_ERROR: {e}"))?;
-        watch.cancel_sent = true;
     }
     Ok(())
 }
@@ -341,15 +327,12 @@ fn maybe_cancel_on_ask(
 fn next_rpc_line(
     p: &mut GrantedStdioProcess,
     dl: CallDeadline,
-    watch: Option<&mut PromptWatch<'_>>,
+    w: &mut PromptWatch<'_>,
 ) -> Result<Option<String>, String> {
     let io = |e| format!("ACP_IO_ERROR: {e}");
-    let Some(w) = watch else {
-        return p.read_line_before(dl).map_err(io);
-    };
     loop {
-        maybe_cancel_on_ask(p, dl, w)?;
-        match p.poll_line_before(ASK_POLL_STEP, dl).map_err(io)? {
+        maybe_cancel(p, dl, w)?;
+        match p.poll_line_before(CANCEL_POLL_STEP, dl).map_err(io)? {
             LinePoll::Line(line) => return Ok(Some(line)),
             LinePoll::Eof => return Ok(None),
             LinePoll::Pending => {}
@@ -385,13 +368,13 @@ fn rpc(
     p: &mut GrantedStdioProcess,
     dl: CallDeadline,
     (id, m, params): (u64, &str, &Value),
-    mut watch: Option<&mut PromptWatch<'_>>,
+    w: &mut PromptWatch<'_>,
 ) -> Result<Value, AcpFailure> {
     let io = |e| AcpFailure::msg(format!("ACP_IO_ERROR: {e}"));
     let f = json!({ "jsonrpc": "2.0", "id": id, "method": m, "params": params }).to_string();
     p.write_line_before(&f, dl).map_err(io)?;
     let want = json!(id);
-    while let Some(line) = next_rpc_line(p, dl, watch.as_deref_mut()).map_err(AcpFailure::msg)? {
+    while let Some(line) = next_rpc_line(p, dl, w).map_err(AcpFailure::msg)? {
         let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
         };
@@ -403,8 +386,7 @@ fn rpc(
                 return Err(format_rpc_failure(e));
             }
             return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
-        } else if let Some(w) = watch.as_deref_mut()
-            && jstr(&msg, "/method") == Some("session/update")
+        } else if jstr(&msg, "/method") == Some("session/update")
             && jstr(&msg, "/params/update/sessionUpdate") == Some("agent_message_chunk")
             && let Some(chunk) = jstr(&msg, "/params/update/content/text")
         {

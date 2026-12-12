@@ -9,6 +9,7 @@ use super::host::{
     HostMode, HostSession, ensure_trail_initialized, load_host_state, mint_clock_power,
 };
 use super::refusal::{cli_refusal, render_refusal};
+use super::turn_pool::NewTurns;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -30,6 +31,7 @@ struct SupervisedInstance {
     home: InstallationHome,
     config_dir: PathBuf,
     session: Option<HostSession>,
+    draining: bool,
     lock: Option<HeldLock>,
     next_due_ms: i64,
     last_poll_ms: i64,
@@ -42,17 +44,32 @@ impl SupervisedInstance {
             home: reg.home,
             config_dir: reg.config_dir,
             session: None,
+            draining: false,
             lock: None,
             next_due_ms: 0,
             last_poll_ms: DEFAULT_BACKOFF_BASE_MS,
             consecutive_errors: 0,
         }
     }
+
+    fn drop_session(&mut self) {
+        self.draining = self.has_turns();
+        if !self.draining {
+            self.session = None;
+        }
+    }
+
+    fn has_turns(&self) -> bool {
+        self.session.as_ref().is_some_and(HostSession::has_turns)
+    }
 }
+
+type StartPolicy = (HostMode, NewTurns);
 
 struct Supervisor {
     instances: BTreeMap<String, SupervisedInstance>,
     reported_invalid: BTreeMap<String, String>,
+    policy: StartPolicy,
 }
 
 impl Supervisor {
@@ -60,7 +77,12 @@ impl Supervisor {
         Self {
             instances: BTreeMap::new(),
             reported_invalid: BTreeMap::new(),
+            policy: (HostMode::Loop, NewTurns::Start),
         }
+    }
+
+    fn has_turns(&self) -> bool {
+        self.instances.values().any(SupervisedInstance::has_turns)
     }
 
     fn sync_registered(&mut self, cli_env: &CliEnv, clock: &ClockPower) -> Result<(), String> {
@@ -81,7 +103,8 @@ impl Supervisor {
         }
         self.reported_invalid
             .retain(|name, _| invalid.contains_key(name));
-        self.instances.retain(|name, _| active.contains_key(name));
+        self.instances
+            .retain(|name, inst| active.contains_key(name) || inst.has_turns());
         for (name, reg) in active {
             self.upsert_registered(name, reg);
         }
@@ -111,7 +134,7 @@ impl Supervisor {
         };
         if existing.config_dir != reg.config_dir {
             existing.config_dir = reg.config_dir;
-            existing.session = None;
+            existing.drop_session();
             existing.next_due_ms = 0;
         }
     }
@@ -134,18 +157,20 @@ impl Supervisor {
             return;
         }
         match inst.home.read_host_meta() {
-            Ok(None) => {
-                self.instances.remove(name);
-            }
-            Ok(Some(meta)) if meta.paused == PauseState::Paused => {
-                self.instances.remove(name);
-            }
-            Ok(Some(meta)) => {
+            Ok(Some(meta)) if meta.paused == PauseState::Active => {
                 if inst.config_dir != meta.config_dir {
                     inst.config_dir = meta.config_dir;
-                    inst.session = None;
+                    inst.drop_session();
                 }
-                tick_instance(inst, clock);
+                if inst.draining {
+                    drain_instance(inst, clock);
+                } else {
+                    tick_instance(inst, clock, self.policy);
+                }
+            }
+            _ if inst.has_turns() => drain_instance(inst, clock),
+            Ok(_) => {
+                self.instances.remove(name);
             }
             Err(error) => {
                 let home = inst.home.clone();
@@ -181,6 +206,7 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
         Err(msg) => return streams.failed(&msg),
     };
     let mut supervisor = Supervisor::new();
+    supervisor.policy.0 = mode;
     match mode {
         HostMode::Once => match supervisor.tick(cli_env, &clock) {
             Ok(()) => Ok(ExitCode::SUCCESS),
@@ -190,7 +216,8 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
             let mut watch = ExeWatch::start(&cli_env.argv);
             loop {
                 if let Some(watch) = watch.as_mut() {
-                    watch.reexec_if_replaced(streams.err)?;
+                    supervisor.policy.1 =
+                        watch.reexec_if_replaced(streams.err, || supervisor.has_turns())?;
                 }
                 if let Err(msg) = supervisor.tick(cli_env, &clock) {
                     writeln!(streams.err, "{msg}")?;
@@ -202,12 +229,33 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
     }
 }
 
-fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
+fn drain_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
+    let mut log = StampedLines::new(clock);
+    let collect = |s: &mut HostSession| s.collect_turns(clock, &mut log, HostMode::Loop);
+    let result = inst.session.as_mut().map_or(Ok(()), collect);
+    if !log.buf.is_empty() {
+        let text = String::from_utf8_lossy(&log.buf);
+        drop(inst.home.append_host_log(&text));
+    }
+    if let Err(msg) = result {
+        record_fault(inst, clock, &msg);
+        return;
+    }
+    if inst.draining && !inst.has_turns() {
+        inst.drop_session();
+    }
+    inst.next_due_ms = clock
+        .now_utc_ms()
+        .as_i64()
+        .saturating_add(inst.last_poll_ms);
+}
+
+fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower, policy: StartPolicy) {
     if !acquire_lock(inst, clock) {
         return;
     }
     let mut log = StampedLines::new(clock);
-    let result = run_instance_pass(inst, &mut log);
+    let result = run_instance_pass(inst, &mut log, policy);
     if !log.buf.is_empty() {
         let text = String::from_utf8_lossy(&log.buf);
         drop(inst.home.append_host_log(&text));
@@ -223,7 +271,7 @@ fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
                 .saturating_add(inst.last_poll_ms);
         }
         Err(msg) => {
-            inst.session = None;
+            inst.drop_session();
             record_fault(inst, clock, &msg);
         }
     }
@@ -298,7 +346,11 @@ fn acquire_lock(inst: &mut SupervisedInstance, clock: &ClockPower) -> bool {
     }
 }
 
-fn run_instance_pass(inst: &mut SupervisedInstance, log: &mut impl Write) -> Result<u64, String> {
+fn run_instance_pass(
+    inst: &mut SupervisedInstance,
+    log: &mut impl Write,
+    policy: StartPolicy,
+) -> Result<u64, String> {
     if inst.session.is_none() {
         let loaded = load_host_state(&inst.config_dir)?;
         if loaded.config.name != inst.home.name {
@@ -325,6 +377,7 @@ fn run_instance_pass(inst: &mut SupervisedInstance, log: &mut impl Write) -> Res
     let Some(session) = inst.session.as_mut() else {
         return Err(String::from("HOST_ERROR: host state failed to load"));
     };
+    session.apply_policy(policy);
     let _ = session.run_pass(log)?;
     Ok(session.poll_interval_ms())
 }
@@ -378,6 +431,10 @@ fn parse_error_parts(raw: &str) -> (String, String) {
 }
 
 #[cfg(test)]
+#[path = "multi_host_test.rs"]
+mod pause_test;
+
+#[cfg(test)]
 mod tests {
     use super::{StampedLines, Supervisor};
     use crate::cli::lib::home::{CliEnv, InstallationHome, PauseState, Terminal};
@@ -412,7 +469,7 @@ mod tests {
         );
     }
 
-    fn test_env(root: &Path) -> CliEnv {
+    pub(super) fn test_env(root: &Path) -> CliEnv {
         CliEnv {
             xdg_config_home: Some(root.join("config").to_str().unwrap().to_owned()),
             xdg_data_home: Some(root.join("data").to_str().unwrap().to_owned()),

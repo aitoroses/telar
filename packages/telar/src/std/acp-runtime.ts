@@ -16,6 +16,7 @@ export interface AcpRuntimeCfg {
   readonly pricing?: Readonly<Record<string, AcpModelPrice>> | undefined;
   readonly transcriptDir?: string | undefined;
   readonly resumeCmd?: readonly string[] | undefined;
+  readonly timeoutMs?: number | undefined;
 }
 
 type Rec = Readonly<Record<string, unknown>>;
@@ -31,7 +32,12 @@ const KEYS = new Set([
   "pricing",
   "transcriptDir",
   "resumeCmd",
+  "timeoutMs",
 ]);
+const MIN_TIMEOUT_MS = 1_000;
+const MAX_TIMEOUT_MS = 86_400_000;
+const isTimeoutMs = (v: unknown): v is number =>
+  Number.isInteger(v) && typeof v === "number" && v >= MIN_TIMEOUT_MS && v <= MAX_TIMEOUT_MS;
 const bad = (path: string[], message: string) => ({ issues: [{ path, message }] });
 const strVal = (v: unknown) => (typeof v === "string" ? v : undefined);
 
@@ -62,7 +68,8 @@ const acpCfgSchema: StandardSchema<AcpRuntimeCfg> = {
       if (!isRec(raw)) return bad([], "object");
       const unk = Object.keys(raw).find((k) => !KEYS.has(k));
       if (unk) return bad([unk], `unknown ${unk}`);
-      const { executable: ex, args: a, env: re, pricing: rp, model: m, transcriptDir: td } = raw;
+      const { executable: ex, args: a, env: re, pricing: rp, model: m } = raw;
+      const { transcriptDir: td, timeoutMs: tm } = raw;
       if (!isStr(ex)) return bad(["executable"], "string");
       const okA = Array.isArray(a) && a.every((x): x is string => typeof x === "string");
       if (a !== undefined && !okA) return bad(["args"], "string[]");
@@ -75,10 +82,13 @@ const acpCfgSchema: StandardSchema<AcpRuntimeCfg> = {
       if (pr && "issues" in pr) return pr;
       if (m !== undefined && !isStr(m)) return bad(["model"], "string");
       if (td !== undefined && !isStr(td)) return bad(["transcriptDir"], "string");
+      if (tm !== undefined && !isTimeoutMs(tm))
+        return bad(["timeoutMs"], `integer from ${MIN_TIMEOUT_MS} to ${MAX_TIMEOUT_MS}`);
       const [args, model] = [okA ? a : undefined, isStr(m) ? m : undefined];
       const transcriptDir = isStr(td) ? td : undefined;
+      const timeoutMs = isTimeoutMs(tm) ? tm : undefined;
       const value = { executable: ex, args, env: env?.v, pricing: pr?.v, model, transcriptDir };
-      return { value: okR ? { ...value, resumeCmd: rc } : value };
+      return { value: { ...value, timeoutMs, ...(okR ? { resumeCmd: rc } : {}) } };
     },
   },
 };
@@ -215,7 +225,8 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
   modes: ["turn"],
   cfg: acpCfgSchema,
   start({ profile: { cfg: c }, workspace: cwd }) {
-    return { transport: "acp", executable: c.executable, args: c.args, env: c.env, cwd };
+    const { executable, args, env, timeoutMs } = c;
+    return { transport: "acp", executable, args, env, cwd, timeoutMs };
   },
   outcome({ profile, session, text, currentModel, asked, promptResult, error, rpcError }) {
     const { usage, costUsd, hasUsage } = priceTurn(
