@@ -1,5 +1,8 @@
 import type { Source, SourcesConfig, DefinedInstallation } from "../spec.js";
 import {
+  answer,
+  contract,
+  decodeSendHookArgs,
   defineInstallation,
   defineView,
   defineSource,
@@ -41,6 +44,7 @@ export interface MachineConfig {
       {
         readonly provider: string;
         readonly cap: number;
+        readonly perTurn?: number;
         readonly reserve?: number;
         readonly enabled?: boolean;
       }
@@ -101,7 +105,13 @@ function validate(cfg: MachineConfig) {
   for (const [id, account] of Object.entries(accounts)) {
     if (!identifier(id) || !identifier(account.provider))
       issue("accounts." + id, "Use a valid account and provider id");
-    if (!fraction(account.cap) || account.cap === 0 || !fraction(account.reserve ?? 0))
+    if (
+      !fraction(account.cap) ||
+      account.cap === 0 ||
+      !fraction(account.reserve ?? 0) ||
+      !fraction(account.perTurn ?? 0.05) ||
+      (account.perTurn ?? 0.05) <= 0
+    )
       issue("accounts." + id, "Choose a positive cap and a reserve between zero and one");
   }
   const check = (path: string, ids: readonly string[]) => {
@@ -237,6 +247,160 @@ const accountsView = defineView({
   show: ["account", "observed", "reading"],
 });
 
+const allocator = role("allocator", { view: "lineage" });
+const leaseAction = contract(
+  "lease-action",
+  t.union(
+    {
+      renew: { expiresAt: t.int({ min: 1 }) },
+      return: { limitedUntil: t.optional(t.int({ min: 1 })) },
+    },
+    { tag: "kind" },
+  ),
+);
+const reference = t.string({ nonEmpty: true });
+const lease = protocol("lease", {
+  states: ["granted", "returned"],
+  start: "granted",
+  final: ["returned"],
+  data: fields({
+    installation: reference,
+    seat: reference,
+    turn: reference,
+    account: reference,
+    expiresAt: t.int({ min: 1 }),
+  }),
+  steps: [
+    step("renew", {
+      from: "granted",
+      to: "granted",
+      needs: [answer(allocator, leaseAction, ["renew"])],
+    }),
+    step("return", {
+      from: "granted",
+      to: "returned",
+      needs: [answer(allocator, leaseAction, ["return"])],
+    }),
+  ],
+});
+
+interface Allocation extends Pick<CapacityRequest, "installation" | "groups" | "nowMs"> {
+  readonly config: MachineConfig;
+  readonly active: readonly { account: string; expiresAt: number }[];
+  readonly returned: readonly { account: string; at: number; limitedUntil?: number }[];
+  readonly observations: readonly { account: string; reading: string; at: number }[];
+}
+
+function record(raw: unknown): raw is Record<string, unknown> {
+  return typeof raw === "object" && raw !== null && !Array.isArray(raw);
+}
+function decodeReading(json: string, now: number): QuotaReading {
+  const raw: unknown = JSON.parse(json);
+  if (
+    !record(raw) ||
+    raw["kind"] !== "observed" ||
+    typeof raw["observedAt"] !== "number" ||
+    !Array.isArray(raw["windows"])
+  )
+    return unavailable;
+  const windows: WindowReading[] = [];
+  for (const value of raw["windows"]) {
+    if (
+      !record(value) ||
+      typeof value["id"] !== "string" ||
+      typeof value["usedFraction"] !== "number" ||
+      (value["resetsAt"] !== undefined && typeof value["resetsAt"] !== "number")
+    )
+      return unavailable;
+    windows.push({
+      id: value["id"],
+      usedFraction: value["usedFraction"],
+      ...(value["resetsAt"] === undefined ? {} : { resetsAt: value["resetsAt"] }),
+    });
+  }
+  return normalize({ kind: "observed", observedAt: raw["observedAt"], windows }, now);
+}
+function allocationInput(raw: unknown): raw is Allocation {
+  if (
+    !record(raw) ||
+    !record(raw["config"]) ||
+    !record(raw["config"]["capacity"]) ||
+    !positive(raw["config"]["capacity"]["turns"]) ||
+    !record(raw["config"]["accounts"]) ||
+    !record(raw["config"]["installations"]) ||
+    !record(raw["config"]["policy"])
+  )
+    return false;
+  return (
+    typeof raw["installation"] === "string" &&
+    Number.isSafeInteger(raw["nowMs"]) &&
+    Array.isArray(raw["groups"]) &&
+    raw["groups"].every(
+      (group: unknown) =>
+        Array.isArray(group) && group.every((id: unknown) => typeof id === "string"),
+    ) &&
+    Array.isArray(raw["active"]) &&
+    raw["active"].every(
+      (v: unknown) => record(v) && typeof v["account"] === "string" && positive(v["expiresAt"]),
+    ) &&
+    Array.isArray(raw["returned"]) &&
+    raw["returned"].every(
+      (v: unknown) =>
+        record(v) &&
+        typeof v["account"] === "string" &&
+        Number.isSafeInteger(v["at"]) &&
+        (v["limitedUntil"] == null || positive(v["limitedUntil"])),
+    ) &&
+    Array.isArray(raw["observations"]) &&
+    raw["observations"].every(
+      (v: unknown) =>
+        record(v) &&
+        typeof v["account"] === "string" &&
+        typeof v["reading"] === "string" &&
+        Number.isSafeInteger(v["at"]),
+    )
+  );
+}
+function allocate(input: unknown) {
+  if (!allocationInput(input)) throw new Error("Invalid allocation request");
+  const cfg = input.config;
+  const timing = cfg.policy.leases;
+  if (input.active.length >= cfg.capacity.turns)
+    return {
+      ...timing,
+      reason: input.active.some((item) => item.expiresAt <= input.nowMs)
+        ? "quarantined"
+        : "capacity",
+    };
+  const state: Record<string, AccountState> = {};
+  for (const id of Object.keys(cfg.accounts)) {
+    const observation = input.observations
+      .filter((item) => item.account === id)
+      .toSorted((a, b) => b.at - a.at)[0];
+    let reading: QuotaReading = unavailable;
+    if (observation) {
+      try {
+        reading = decodeReading(observation.reading, input.nowMs);
+      } catch {
+        reading = unavailable;
+      }
+    }
+    const returned = input.returned.filter((item) => item.account === id);
+    const limitedUntil = returned.reduce((at, item) => Math.max(at, item.limitedUntil ?? 0), 0);
+    const observed = reading.kind === "observed" ? reading.observedAt : 0;
+    const outstanding =
+      input.active.filter((item) => item.account === id).length +
+      returned.filter((item) => item.at >= observed).length;
+    state[id] = {
+      reading,
+      limitedUntil,
+      committedFraction: outstanding * (cfg.accounts[id]?.perTurn ?? 0.05),
+    };
+  }
+  const result = explain(cfg, { ...input, state });
+  return { ...timing, ...result, reason: result.preferred ? "granted" : "unavailable" };
+}
+
 function create(readers: Readonly<Record<string, QuotaReader>>): ResourceInstallation {
   const source = quotaSource(readers);
   const observation = protocol("observation", {
@@ -251,15 +415,18 @@ function create(readers: Readonly<Record<string, QuotaReader>>): ResourceInstall
     name: cfg.name,
     capacity: { turns: cfg.capacity?.turns },
     accounts: Object.fromEntries(
-      Object.entries(cfg.accounts ?? {}).map(([id, { provider, cap, reserve, enabled }]) => [
-        id,
-        {
-          provider,
-          cap,
-          ...(reserve === undefined ? {} : { reserve }),
-          ...(enabled === undefined ? {} : { enabled }),
-        },
-      ]),
+      Object.entries(cfg.accounts ?? {}).map(
+        ([id, { provider, cap, reserve, enabled, perTurn }]) => [
+          id,
+          {
+            provider,
+            cap,
+            ...(perTurn === undefined ? {} : { perTurn }),
+            ...(reserve === undefined ? {} : { reserve }),
+            ...(enabled === undefined ? {} : { enabled }),
+          },
+        ],
+      ),
     ),
     installations: Object.fromEntries(
       Object.entries(cfg.installations ?? {}).map(([id, { accounts }]) => [id, { accounts }]),
@@ -290,19 +457,28 @@ function create(readers: Readonly<Record<string, QuotaReader>>): ResourceInstall
     config: configure,
     sources: [source],
     views: [accountsView],
+    fills: {
+      "hook:machine.allocate": (args) => allocate(args),
+      "hook:machine.send": (args) =>
+        decodeSendHookArgs(args).case.protocol === "lease"
+          ? { allow: false, reason: "Only the runtime host can settle a lease" }
+          : { allow: true },
+    },
     admit: validate,
     spec: (cfg) => {
       const roster: RosterInput = {
         seating: {},
+        bindings: { allocator: { by: "case" } },
         caps: Object.fromEntries(Object.entries(cfg.accounts).map(([key, v]) => [key, v.cap])),
         grants: cfg.grants ?? {},
       };
       return installation({
         name: "machine",
-        roles: [owner],
+        roles: [owner, allocator],
+        hooks: { send: "machine.send" },
         classes: [],
         root: observation,
-        protocols: [observation],
+        protocols: [observation, lease],
         roster,
         rules: {
           capacity: cfg.capacity,
@@ -348,7 +524,7 @@ function status(cfg: MachineConfig, id: string, state: AccountState, now: number
     return { account: id, reason: "stale" };
   const cap = Math.min(account.cap, 1 - (account.reserve ?? 0));
   const blocked = reading.windows.filter(
-    (w) => w.usedFraction + (state.committedFraction ?? 0) >= cap,
+    (w) => w.usedFraction + (state.committedFraction ?? 0) + (account.perTurn ?? 0.05) > cap,
   );
   const resets = reading.windows.flatMap((w) => (w.resetsAt === undefined ? [] : [w.resetsAt]));
   if (resets.some((at) => at <= now)) return { account: id, reason: "refresh" };
