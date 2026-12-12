@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. 2026-12-12. Amends [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and [ADR 0046](0046-seat-runners-are-world.md).
+Amended. 2026-12-12. Amends [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and [ADR 0046](0046-seat-runners-are-world.md).
 
 ## Context
 
@@ -70,3 +70,7 @@ The [Part 0 ACP adapter probe](../design/acp-adapter-probe.md) proved that the m
 - Installations adopt ACP runtimes role by role through `telar.config.ts` without touching `telar-core`.
 - Idle `turn`-mode seats hold zero OS processes and record exact per-turn session, profile, outcome, token, and USD cost facts directly in the trail.
 - Multi-profile failover, seat workspaces, `telar ask`, interactive attach, `SurfacePlugin`, `live` mode, and removal of the legacy runner build incrementally on this port in subsequent parts.
+
+## Amended
+
+2026-12-12, [ADR 0074](0074-telar-attach-and-surface-plugin-amend-the-verb-set.md): adds the `SurfacePlugin` port and default `terminalSurface`, the optional `RuntimePlugin` `resumeCmd` and `since` hooks, trail-recorded held state with dead-holder recovery, the `cancelled` work outcome, and `telar attach <seat> [--now] [--surface <id>]` with automatic release on exit.

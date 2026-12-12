@@ -1,0 +1,64 @@
+# ADR 0074: `telar attach` and `SurfacePlugin` amend the verb set
+
+## Status
+
+Accepted. 2026-12-12. Amends [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md).
+
+## Context
+
+Under [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md), seats execute turns behind `RuntimePlugin` and persist a native `SessionRef` on the trail. Operators need an interactive way to step into any seat's native session from a surface without coupling `telar` to a specific external UI app, while guaranteeing that the host never races an attached human, that closing the session automatically returns control to the host without a manual release verb, and that attached turns and their cost appear on the trail.
+
+## Decision
+
+### 1. Operator verb `telar attach`
+
+- Add one Operator verb to the [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) verb set:
+
+  ```sh
+  telar attach <seat> [--now] [--surface <id>]
+  ```
+
+- `<seat>` names an active seat (`<seat>` in the resolved instance, or `<instance>/<seat>`).
+- Default (waiting) attach records the seat as held on the trail, waits for any in-flight background turn on that seat to finish cleanly, hands the interactive terminal to the seat's native session via the selected surface, and releases the hold automatically when the attached process exits.
+- `--now` additionally signals the running ACP turn to send `session/cancel` once so the turn ends immediately, records it on the trail as `work-recorded` with `outcome: "cancelled"`, and hands off to the interactive session.
+- `--surface <id>` selects a `SurfacePlugin`. Without it the surface is always `telar.std/surface/terminal/1`, which every installation has even when it declares no surfaces.
+- There is no manual `telar release` verb: releasing the hold is always automatic on attached process exit (or on dead-holder recovery).
+
+### 2. The `SurfacePlugin` port and `terminalSurface`
+
+- `SurfacePlugin<Id, C>` defines:
+  - `id` (`<namespace>/surface/<name>/<v>`) and `cfg` (`StandardSchema<C>`)
+  - `inbox({ cfg, status })` projecting actionable, stuck, and held items from a `telar.status/2` JSON document
+  - `attach({ cfg, seat, session, workspace, resumeCmd })` returning a declarative `SurfaceAttachSpec` (`{ mode: "inherited-tty", command }`)
+  - optional `notify({ cfg, seat, text })`
+- `telar/std` ships `terminalSurface` (`telar.std/surface/terminal/1`) as the default terminal surface.
+- `defineInstallation` accepts `surfaces: [...]` and always adds `terminalSurface`, exposing `install:surfaces`, `install:surface-admit`, `surface:inbox`, and `surface:attach` in every installation.
+- The default lives in the port and only there: a `surface:*` call with no `surface` argument resolves to `terminalSurface`, so `telar attach` passes `--surface` through without a default of its own ([ADR 0040](0040-a-change-deletes-what-it-replaces-and-a-second-way-is-a-defect.md)).
+- `telar.config.ts` accepts optional `surfaces: { [<surfaceId>]: cfg }`, validated by `telar check` (`UNKNOWN_SURFACE`, `INVALID_SURFACE`).
+
+### 3. `RuntimePlugin` interactive attach hooks
+
+- `RuntimePlugin` adds two optional hooks wired as `runtime:resume-cmd` and `runtime:since`:
+  - `resumeCmd(profile, session, workspace)` returns `{ executable, args?, env?, cwd? }` to attach interactively to `session`. `acpRuntime` parametrizes this via opaque `cfg.resumeCmd` substituting `{session}` with zero tool names in core or runtime code.
+  - `since(profile, session, workspace, afterMs, transcript?)` summarizes post-attach work (`{ usage?, costUsd?, text? }`) from native transcript entries at or after `afterMs`, priced through the same pricing table as background turns. The host reads the optional native transcript file resolved by `runtime:transcript-path` and passes its contents to `runtime:since` so runtime plugins remain pure in QuickJS.
+
+### 4. Held state, ownership and release
+
+- **The trail is the sole source of truth for the held state.** Holding a seat writes a `seat-bound` fact setting the reserved trail holder key `held` to the surface id; releasing removes `held`. Neither `Runner` reports nor `SPILL_ORDER` may overwrite or spill `held`.
+- **One write takes the hold.** `telar attach` checks the hold, writes the hold file and records `held` inside one trail write transaction. A second attach waits on the trail's write lock and then refuses with `SEAT_HELD`. Only the attach whose PID the hold file names clears `held` and the file on exit.
+- **The host marks the seat before it prepares a turn.** Before each profile attempt, the host checks the hold and marks `seats/<seat>.json` `Working` inside one trail write transaction. A held seat is left `Idle` and gets no turn. After taking the hold, `telar attach` waits while the seat is `Working` under a running host. So either the host turn runs and the attach waits for it, or the attach holds and the host skips the seat.
+- A local file at `$XDG_STATE_HOME/telar/<instance>/holds/<seat>.json` (`{ pid, force, requestedAtMs, attachedAtMs?, launching?, childPid? }`) serves two purposes only: signalling `--now` (`force: true`) to an active ACP turn and proving whether the holder is alive. A hold file without `held` on the trail never holds a seat.
+- **The hold lasts until the native process has exited.** The holder is alive while the `telar attach` PID is alive, while the native process PID (`childPid`) is alive, or while a launch is unresolved (`launching` with no `childPid`, which fails closed until the User removes the hold file). Otherwise the holder is dead, and so is a `held` with no hold file. The next host pass or attach clears a dead holder's `held` and file inside its write transaction.
+- While a seat is held by a live holder, `telar host` starts no background turn for it, a second `telar attach` refuses with `SEAT_HELD`, and `telar status` lists it (`instances[].heldSeats` in `telar.status/2`, with no seat or thread ids).
+- `telar attach` runs the resolved command through `ProcessPower::attach_to_inherited` with inherited stdin, stdout and stderr, `TELAR_SEAT=<instance>/<seat>`, and the workspace `cwd`. While it runs, `telar attach` catches `SIGINT` and `SIGQUIT`, so Ctrl-C typed in the attached session reaches the native tool and never kills `telar attach` before it records the turn.
+- On process exit, `telar attach` invokes `runtime:since`, commits a `work-recorded` fact (`outcome: "done"`, `profile`, `session`, `evidence`, `cases`), clears any stale turn record, and releases `held`, so later host turns continue on the same `SessionRef`.
+
+### 5. The `cancelled` work outcome
+
+- `work-recorded` `outcome` gains `cancelled`. Like `asked`, the host decides it: when it sent `session/cancel` for a `--now` attach, the turn is `cancelled` whatever the runtime returns, and `runtime:outcome` receives `cancelled: true` to price it. A `cancelled` turn is not a failure: it adds no backoff and no stuck notice.
+
+## Consequences
+
+- Operators attach directly from the terminal to any runtime-backed seat, waiting for an active turn or interrupting it cleanly with `--now`, and every attached turn's cost lands in the trail alongside background turns.
+- `telar-core` remains tool-free. `telar.trail/1` gains the `cancelled` work outcome; trails without it replay unchanged.
+- Future live-mode seats (Part 8) and external UI surfaces such as `bb` (Part 9) reuse the same `SurfacePlugin` port, trail hold state, and auto-release lifecycle.

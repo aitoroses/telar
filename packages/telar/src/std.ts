@@ -20,6 +20,8 @@ export {
 } from "./std/brief.js";
 export { ACP_RUNTIME_ID, acpRuntime } from "./std/acp-runtime.js";
 export type { AcpModelPrice, AcpRuntimeCfg } from "./std/acp-runtime.js";
+export { TERMINAL_SURFACE_ID, terminalSurface } from "./std/terminal-surface.js";
+export type { TerminalSurfaceCfg } from "./std/terminal-surface.js";
 export {
   CLAUDE_CODE_RUNNER_ID,
   claudeCodeRunner,

@@ -15,6 +15,7 @@ export interface AcpRuntimeCfg {
   readonly model?: string | undefined;
   readonly pricing?: Readonly<Record<string, AcpModelPrice>> | undefined;
   readonly transcriptDir?: string | undefined;
+  readonly resumeCmd?: readonly string[] | undefined;
 }
 
 type Rec = Readonly<Record<string, unknown>>;
@@ -22,7 +23,15 @@ const isRec = (v: unknown): v is Rec => typeof v === "object" && v !== null && !
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const isStr = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
 const num = (o: Rec, ...ks: string[]): number => ks.map((k) => o[k]).find(isNum) ?? 0;
-const KEYS = new Set(["executable", "args", "env", "model", "pricing", "transcriptDir"]);
+const KEYS = new Set([
+  "executable",
+  "args",
+  "env",
+  "model",
+  "pricing",
+  "transcriptDir",
+  "resumeCmd",
+]);
 const bad = (path: string[], message: string) => ({ issues: [{ path, message }] });
 const strVal = (v: unknown) => (typeof v === "string" ? v : undefined);
 
@@ -57,6 +66,9 @@ const acpCfgSchema: StandardSchema<AcpRuntimeCfg> = {
       if (!isStr(ex)) return bad(["executable"], "string");
       const okA = Array.isArray(a) && a.every((x): x is string => typeof x === "string");
       if (a !== undefined && !okA) return bad(["args"], "string[]");
+      const rc = raw["resumeCmd"];
+      const okR = Array.isArray(rc) && rc.length > 0 && rc.every((x): x is string => isStr(x));
+      if (rc !== undefined && !okR) return bad(["resumeCmd"], "non-empty string[]");
       const env = re === undefined ? undefined : checkMap(re, "env", strVal);
       if (env && "issues" in env) return env;
       const pr = rp === undefined ? undefined : checkMap(rp, "pricing", parsePrice);
@@ -65,7 +77,8 @@ const acpCfgSchema: StandardSchema<AcpRuntimeCfg> = {
       if (td !== undefined && !isStr(td)) return bad(["transcriptDir"], "string");
       const [args, model] = [okA ? a : undefined, isStr(m) ? m : undefined];
       const transcriptDir = isStr(td) ? td : undefined;
-      return { value: { executable: ex, args, env: env?.v, pricing: pr?.v, model, transcriptDir } };
+      const value = { executable: ex, args, env: env?.v, pricing: pr?.v, model, transcriptDir };
+      return { value: okR ? { ...value, resumeCmd: rc } : value };
     },
   },
 };
@@ -253,4 +266,9 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
   },
   transcriptPath: ({ cfg }, session) =>
     cfg.transcriptDir ? `${cfg.transcriptDir.replace(/\/+$/, "")}/${session}.jsonl` : undefined,
+  resumeCmd({ cfg }, session, workspace) {
+    if (!cfg.resumeCmd?.length) return undefined;
+    const [executable, ...args] = cfg.resumeCmd.map((p) => p.replaceAll("{session}", session));
+    return executable ? { executable, args, env: cfg.env, cwd: workspace } : undefined;
+  },
 });

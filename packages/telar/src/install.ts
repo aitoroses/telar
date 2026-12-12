@@ -46,6 +46,8 @@ import {
 } from "./powers.js";
 import { RunnerError, type AnyRunner, type RunnerPoint } from "./runner.js";
 import { RuntimeError, type AnyRuntime } from "./runtime.js";
+import { SurfaceError, type AnySurface } from "./surface.js";
+import { terminalSurface } from "./std/terminal-surface.js";
 import { SourceError, type AnySource, type SourcesConfig } from "./source.js";
 import type { TelarScenarioV1 } from "./scenario/types.js";
 import { mergeSeating, type Seating } from "./seating.js";
@@ -75,6 +77,7 @@ export interface InstallationConfigBase<
 > {
   readonly name: string;
   readonly seating?: Seating<Runners> | undefined;
+  readonly surfaces?: Readonly<Record<string, Readonly<Record<string, unknown>>>> | undefined;
   readonly sources?: SourcesConfig<Sources> | undefined;
   readonly slots?: TelarSpecV1["roster"]["slots"];
   readonly diskBudgetBytes?: number | undefined;
@@ -167,6 +170,7 @@ export interface DefineInstallationInput<
   readonly queries?: readonly Query[];
   readonly runners?: Runners;
   readonly runtimes?: readonly AnyRuntime[];
+  readonly surfaces?: readonly AnySurface[];
   readonly sources?: Sources;
   readonly evaluators?: readonly AnyEvaluator[];
   readonly upcasters?: readonly AnyUpcaster[];
@@ -223,6 +227,7 @@ function isRec(value: unknown): value is Rec {
 interface RuntimeConfigBase {
   readonly name: string;
   readonly seating?: Seating<readonly AnyRunner[]> | undefined;
+  readonly surfaces?: Readonly<Record<string, Readonly<Record<string, unknown>>>> | undefined;
   readonly sources?: SourcesConfig<readonly AnySource[]> | undefined;
   readonly slots?: TelarSpecV1["roster"]["slots"];
   readonly diskBudgetBytes?: number | undefined;
@@ -273,6 +278,7 @@ interface RuntimeInstallInput {
   readonly queries?: readonly Query[];
   readonly runners?: readonly AnyRunner[];
   readonly runtimes?: readonly AnyRuntime[];
+  readonly surfaces?: readonly AnySurface[];
   readonly sources?: readonly AnySource[];
   readonly evaluators?: readonly AnyEvaluator[];
   readonly upcasters?: readonly AnyUpcaster[];
@@ -567,6 +573,23 @@ function getRuntime(m: ReadonlyMap<string, AnyRuntime>, args: unknown): AnyRunti
   return r;
 }
 
+function surfaceTable(name: string, list: readonly AnySurface[]): ReadonlyMap<string, AnySurface> {
+  const m = new Map<string, AnySurface>([[terminalSurface.id, terminalSurface]]);
+  for (const s of list) {
+    if (s === terminalSurface) continue;
+    const ok = s.id.startsWith(`${name}/surface/`) || s.id.startsWith("telar.std/surface/");
+    if (!ok || m.has(s.id)) throw new SurfaceError("INVALID_SURFACE", `invalid surface ${s.id}`);
+    m.set(s.id, s);
+  }
+  return m;
+}
+function getSurface(m: ReadonlyMap<string, AnySurface>, args: unknown): AnySurface {
+  const id = isRec(args) ? (args["surface"] ?? terminalSurface.id) : terminalSurface.id;
+  const s = typeof id === "string" ? m.get(id) : undefined;
+  if (!s) throw new SurfaceError("UNKNOWN_SURFACE", `unknown surface ${JSON.stringify(id)}`);
+  return s;
+}
+
 function sourceTable(sources: readonly AnySource[]): ReadonlyMap<string, AnySource> {
   const table = new Map<string, AnySource>();
   for (const source of sources) {
@@ -774,6 +797,7 @@ export function defineInstallation(
   const runnerList = Object.freeze([...(input.runners ?? [])]);
   const runners = runnerTable(input.name, runnerList, fills);
   const runtimes = runtimeTable(input.name, input.runtimes ?? []);
+  const surfaces = surfaceTable(input.name, input.surfaces ?? []);
   const sourceList = Object.freeze([...(input.sources ?? [])]);
   const sources = sourceTable(sourceList);
   const evaluators = evaluatorTable(input.name, input.evaluators ?? [], fills);
@@ -784,8 +808,16 @@ export function defineInstallation(
     ...Object.keys(fills),
     ...(runners.size > 0 ? RUNNER_FILL_POINTS : []),
     ...(runtimes.size > 0
-      ? ["runtime:start", "runtime:outcome", "runtime:transcript-path", "runtime:end"]
+      ? [
+          "runtime:start",
+          "runtime:outcome",
+          "runtime:transcript-path",
+          "runtime:resume-cmd",
+          "runtime:end",
+        ]
       : []),
+    "surface:inbox",
+    "surface:attach",
     ...(sources.size > 0 ? ["source:poll"] : []),
     ...[...evaluators.keys()].map((id) => `${EVALUATOR_POINT}${id}`),
     ...[...upcasters.keys()].map((id) => `${UPCASTER_POINT}${id}`),
@@ -961,6 +993,12 @@ export function defineInstallation(
         const value = res.ok ? { ok: true } : { ok: false, issues: res.issues };
         return { type: "answer", id, value };
       }
+      if (point === "install:surfaces") return { type: "answer", id, value: [...surfaces.keys()] };
+      if (point === "install:surface-admit") {
+        const res = getSurface(surfaces, args).admitCfg(isRec(args) ? args["cfg"] : undefined);
+        const value = res.ok ? { ok: true } : { ok: false, issues: res.issues };
+        return { type: "answer", id, value };
+      }
       if (point === "install:sources") {
         const declared = [...sources.values()].map((s) => ({
           id: s.id,
@@ -1016,6 +1054,7 @@ export function defineInstallation(
         (point === "runtime:start" ||
           point === "runtime:outcome" ||
           point === "runtime:transcript-path" ||
+          point === "runtime:resume-cmd" ||
           point === "runtime:end")
       )
         return {
@@ -1023,6 +1062,8 @@ export function defineInstallation(
           id,
           value: getRuntime(runtimes, args).dispatch(point, args, hostWorldPowers()),
         };
+      if (point === "surface:inbox" || point === "surface:attach")
+        return { type: "answer", id, value: getSurface(surfaces, args).dispatch(point, args) };
       if (point.startsWith(EVALUATOR_POINT)) {
         return { type: "answer", id, value: callEvaluator(evaluators, point, args) };
       }
@@ -1044,6 +1085,7 @@ export function defineInstallation(
         err instanceof ViewError ||
         err instanceof RunnerError ||
         err instanceof RuntimeError ||
+        err instanceof SurfaceError ||
         err instanceof SourceError ||
         err instanceof ObserverError ||
         err instanceof PowerError

@@ -130,7 +130,13 @@ describe("defineRunner", () => {
       spec: () => acme.config({ name: "acme" }).spec,
     });
 
-    expect(acme.declare.fills).toEqual(["runner:wake", "runner:poll", "runner:end"]);
+    expect(acme.declare.fills).toEqual([
+      "runner:wake",
+      "runner:poll",
+      "runner:end",
+      "surface:inbox",
+      "surface:attach",
+    ]);
     expect(acme.call({ type: "call", id: "1", point: "install:runners", args: {} })).toEqual({
       type: "answer",
       id: "1",

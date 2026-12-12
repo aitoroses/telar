@@ -1947,6 +1947,29 @@ for raw in sys.stdin:
     }
 
     #[test]
+    fn check_refuses_unknown_surface_and_invalid_surface_cfg() {
+        let w = World::new("surface-check");
+        install_acp_reviewer(&w, Steps::One, r#"{ "executable": "/bin/true" }"#);
+        w.telar().arg("check").assert().code(0);
+        for (surfaces, code) in [
+            (r#"{ "acme/surface/unknown/1": {} }"#, "UNKNOWN_SURFACE"),
+            (
+                r#"{ "telar.std/surface/terminal/1": { bad: true } }"#,
+                "INVALID_SURFACE",
+            ),
+        ] {
+            let config = format!(
+                "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", surfaces: {surfaces}, seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-rev\", cfg: {{ executable: \"/bin/true\" }} }} }} }} }} }} as never);\n"
+            );
+            fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+            let out = w.telar().args(["check", "--json"]).output().unwrap();
+            assert!(!out.status.success());
+            let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(doc["error"]["code"], json!(code), "{doc}");
+        }
+    }
+
+    #[test]
     fn check_rejects_duplicate_profile_identity() {
         let w = World::new("acp-check-dup-profile");
         let dup = json!([

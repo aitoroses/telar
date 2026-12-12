@@ -161,6 +161,24 @@ fn parse_host_config(
     })
 }
 
+type SurfaceConfigs = BTreeMap<String, BTreeMap<String, ExactJson>>;
+
+pub(super) fn parse_surfaces(raw: Option<&ExactJson>) -> Result<SurfaceConfigs, String> {
+    let Some(val) = raw.filter(|v| !matches!(v, ExactJson::Null)) else {
+        return Ok(BTreeMap::new());
+    };
+    let obj = val
+        .as_object()
+        .ok_or("INVALID_SURFACE: surfaces must be an object")?;
+    obj.iter()
+        .map(|(id, e)| {
+            parse_options_map(&format!("surfaces.{id}"), Some(e))
+                .map(|cfg| (id.clone(), cfg))
+                .map_err(|m| m.replacen("INVALID_CONFIG:", "INVALID_SURFACE:", 1))
+        })
+        .collect()
+}
+
 fn parse_initial_cases(raw: Option<&ExactJson>) -> Result<Vec<LiveInput>, String> {
     let Some(val) = raw else {
         return Ok(Vec::new());

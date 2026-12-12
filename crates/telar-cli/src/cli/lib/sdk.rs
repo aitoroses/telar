@@ -130,6 +130,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/std.ts"),
     ),
     (
+        "surface.ts",
+        include_str!("../../../../../packages/telar/src/surface.ts"),
+    ),
+    (
         "std/accuracy.ts",
         include_str!("../../../../../packages/telar/src/std/accuracy.ts"),
     ),
@@ -220,6 +224,10 @@ const SDK_FILES: &[(&str, &str)] = &[
     (
         "std/schedule.ts",
         include_str!("../../../../../packages/telar/src/std/schedule.ts"),
+    ),
+    (
+        "std/terminal-surface.ts",
+        include_str!("../../../../../packages/telar/src/std/terminal-surface.ts"),
     ),
     (
         "std/waived-findings.ts",

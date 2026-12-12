@@ -155,7 +155,10 @@ impl Fill {
                 | "runtime:start"
                 | "runtime:outcome"
                 | "runtime:transcript-path"
+                | "runtime:resume-cmd"
                 | "runtime:end"
+                | "surface:inbox"
+                | "surface:attach"
         ) {
             return Ok(Self::WorldPoint(raw.to_owned()));
         }
