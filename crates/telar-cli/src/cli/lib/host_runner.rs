@@ -3,7 +3,7 @@ use super::acp_client::{
     prepare_acp_turn, run_acp_turn,
 };
 use super::ask::find_seat_ask_since;
-use super::config::{HostConfig, ProfileConfig, SeatingMode};
+use super::config::{HostConfig, ProfileConfig, SeatingConfig, SeatingMode};
 use super::draft::{OpenedTrail, engine_err};
 use super::home::{
     GateFault, GateFaultMap, InstallationHome, LegacyStuckNotice, RUNNER_ERRORS,
@@ -923,33 +923,64 @@ fn seat_has_legacy_holder(engine: &Engine<SqliteTrailStore, ManualClock>, sid: &
     has("runner") && !has("runtime")
 }
 
+fn is_manual_in_seating(seating: &SeatingConfig, role: &str) -> bool {
+    seating
+        .roles
+        .get(role)
+        .is_some_and(|r| r.mode == SeatingMode::Manual)
+}
+
+fn seat_has_runtime_holder(rec: &SeatRecord) -> bool {
+    NonEmptyString::new("runtime").is_ok_and(|key| rec.holder().contains_key(&key))
+}
+
+fn seat_is_runner_runtime_migrated(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    home: &InstallationHome,
+    seating: &SeatingConfig,
+    routes: &BTreeMap<String, SeatRunnerEntry>,
+    (sid, rec): (&SeatId, &SeatRecord),
+) -> Result<bool, String> {
+    let role = rec.role().as_str();
+    if rec.as_active().is_none() || is_manual_in_seating(seating, role) {
+        return Ok(false);
+    }
+    let configured_is_runtime = !seating.effective_profiles(role).is_empty();
+    if let Some(entry) = routes.get(sid.as_str()) {
+        return Ok(entry.primary.runner.contains("/runtime/") != configured_is_runtime);
+    }
+    let state = read_seat_state(home, sid.as_str())?;
+    let has_ref = recorded_ref(engine, sid).is_some()
+        || state.legacy_ref.is_some()
+        || state.lost_ref.is_some();
+    if !has_ref {
+        return Ok(false);
+    }
+    let seat_is_runtime = seat_has_runtime_holder(rec) || !state.profile_sessions.is_empty();
+    Ok(seat_is_runtime != configured_is_runtime)
+}
+
+pub(super) fn displaced_seat_ids_for_seating(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    seating: &SeatingConfig,
+    home: &InstallationHome,
+) -> Result<Vec<SeatId>, String> {
+    let mut ids: BTreeSet<SeatId> = engine.mismatched_seat_ids().into_iter().collect();
+    let routes = home.read_seat_runners()?;
+    for (sid, rec) in engine.seats() {
+        if seat_is_runner_runtime_migrated(engine, home, seating, &routes, (sid, rec))? {
+            ids.insert(sid.clone());
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+
 pub(super) fn displaced_seat_ids(
     engine: &Engine<SqliteTrailStore, ManualClock>,
     config: &HostConfig,
     home: &InstallationHome,
 ) -> Result<Vec<SeatId>, String> {
-    let mut ids: BTreeSet<SeatId> = engine.mismatched_seat_ids().into_iter().collect();
-    let routes = home.read_seat_runners()?;
-    if routes.is_empty() {
-        return Ok(ids.into_iter().collect());
-    }
-    for (sid, rec) in engine.seats() {
-        if rec.as_active().is_none() || is_manual_role(config, rec.role().as_str()) {
-            continue;
-        }
-        let Some(entry) = routes.get(sid.as_str()) else {
-            continue;
-        };
-        let stored_is_runtime = entry.primary.runner.contains("/runtime/");
-        let configured_is_runtime = !config
-            .seating
-            .effective_profiles(rec.role().as_str())
-            .is_empty();
-        if stored_is_runtime != configured_is_runtime {
-            ids.insert(sid.clone());
-        }
-    }
-    Ok(ids.into_iter().collect())
+    displaced_seat_ids_for_seating(engine, &config.seating, home)
 }
 
 fn fallback_cleanup_route(
@@ -1001,12 +1032,16 @@ fn resolve_cleanup_route(
 pub(super) fn check_displaced_cleanup_routes<V>(
     home: &InstallationHome,
     trail: &OpenedTrail,
+    seating: Option<&SeatingConfig>,
     mut verify_route: V,
 ) -> Result<Option<Refusal>, String>
 where
     V: FnMut(&str, &SeatRunnerRoute) -> Result<(), String>,
 {
-    let displaced = trail.engine.mismatched_seat_ids();
+    let displaced = match seating {
+        Some(cfg) => displaced_seat_ids_for_seating(&trail.engine, cfg, home)?,
+        None => trail.engine.mismatched_seat_ids(),
+    };
     if displaced.is_empty() {
         return Ok(None);
     }

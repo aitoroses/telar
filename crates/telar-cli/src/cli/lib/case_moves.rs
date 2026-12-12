@@ -1,3 +1,4 @@
+use super::config::SeatingConfig;
 use super::configuration::ConfigFailure;
 use super::draft::{MaybeSendGate, OpenedTrail, build_send_gate, engine_err};
 use super::home::{CASE_PINS, CasePins, InstallationHome};
@@ -49,9 +50,10 @@ pub(super) fn verify_displaced_with_module(
     module: &VerifiedModule,
     home: &InstallationHome,
     opened: &OpenedTrail,
+    seating: Option<&SeatingConfig>,
 ) -> Result<Option<Refusal>, String> {
     let mut transport: Option<JsTransport> = None;
-    check_displaced_cleanup_routes(home, opened, |path, route| {
+    check_displaced_cleanup_routes(home, opened, seating, |path, route| {
         if transport.is_none() {
             transport = Some(
                 JsTransport::open(module, CallDeadline::default_call())
@@ -126,7 +128,7 @@ pub(super) fn check_adopt_preflight(
     if !plan.has_changes() {
         return Ok(AdoptPreflight { plan, gate: None });
     }
-    if let Some(refusal) = verify_displaced_with_module(module, home, opened)? {
+    if let Some(refusal) = verify_displaced_with_module(module, home, opened, None)? {
         return Err(ConfigFailure::Refused(refusal));
     }
     if let Some(refusal) = verify_open_case_observers(module, opened)? {

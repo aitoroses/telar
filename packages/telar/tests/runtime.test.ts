@@ -383,6 +383,55 @@ describe("RuntimePlugin SDK and acpRuntime", () => {
       retryAfter: "2026-12-12T04:10:00Z",
       reason: "Request failed",
     });
+
+    const fromStructuredUsage = acpRuntime.dispatch("runtime:outcome", {
+      profile: pricedProfile,
+      session: "sess-lim-4",
+      text: "",
+      currentModel: "model-a",
+      error: "ACP_RPC_ERROR[429]: Too Many Requests",
+      rpcError: {
+        code: 429,
+        message: "Too Many Requests",
+        data: {
+          retryAfter: "2026-12-12T04:15:00Z",
+          usage: { inputTokens: 500, outputTokens: 100 },
+        },
+      },
+    });
+    expect(fromStructuredUsage).toEqual({
+      kind: "limited",
+      session: "sess-lim-4",
+      retryAfter: "2026-12-12T04:15:00Z",
+      reason: "ACP_RPC_ERROR[429]: Too Many Requests",
+      usage: { input: 500, output: 100 },
+      costUsd: 0.002,
+    });
+
+    const fromFlatErrorData = acpRuntime.dispatch("runtime:outcome", {
+      profile: pricedProfile,
+      session: "sess-lim-5",
+      text: "",
+      currentModel: "model-a",
+      error: "ACP_RPC_ERROR[429]: Too Many Requests",
+      rpcError: {
+        code: 429,
+        message: "Too Many Requests",
+        data: {
+          retryAfter: "2026-12-12T04:20:00Z",
+          inputTokens: 500,
+          outputTokens: 100,
+        },
+      },
+    });
+    expect(fromFlatErrorData).toEqual({
+      kind: "limited",
+      session: "sess-lim-5",
+      retryAfter: "2026-12-12T04:20:00Z",
+      reason: "ACP_RPC_ERROR[429]: Too Many Requests",
+      usage: { input: 500, output: 100 },
+      costUsd: 0.002,
+    });
   });
 
   it("wires runtimes into defineInstallation call dispatch", () => {

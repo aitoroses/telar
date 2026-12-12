@@ -2426,4 +2426,99 @@ for raw in sys.stdin:
         assert!(!seat_root_dir(&w, "s-000003").exists());
         w.telar().arg("replay").assert().code(0);
     }
+
+    #[test]
+    fn migrating_live_legacy_seat_without_saved_route_refuses_and_skips_acp() {
+        let w = World::new("acp-mig-missing-route");
+        let log_path = w.dir.join("never-acp.jsonl");
+        init_mixed_verifier(
+            &w,
+            "{ by: \"case\" }",
+            Steps::Two,
+            &json!({ "runner": "acme/runner/fake/1", "options": { "tag": "v1" } }),
+        );
+        w.host_once();
+        fs::remove_file(w.xdg[1].join("telar/acme/seat-runners.json")).unwrap();
+
+        let p1 = write_named_fake_acp(
+            &w,
+            "missing",
+            &json!({
+                "log": log_path.display().to_string(),
+                "turns": [{ "sessionId": "sess-never", "currentModelId": "model-a", "usage": { "inputTokens": 100, "outputTokens": 50 } }]
+            }),
+        );
+        let seating = mixed_seating_with_profiles(
+            "v1",
+            &json!([{ "runtime": "telar.std/runtime/acp/1", "account": "acct-missing", "cfg": { "executable": p1.0, "args": [p1.1], "pricing": { "model-a": { "input": 2, "output": 10 } } } }]),
+        );
+        write_mixed_config(&w, &seating.to_string());
+
+        let checked = w.telar().arg("check").assert().code(1);
+        let check_out = String::from_utf8_lossy(&checked.get_output().stdout);
+        assert!(check_out.contains("ADOPTION_REFUSED"), "{check_out}");
+
+        let hosted = w.telar().args(["host", "--once"]).assert().code(1);
+        let host_out = String::from_utf8_lossy(&hosted.get_output().stdout);
+        assert!(host_out.contains("ADOPTION_REFUSED"), "{host_out}");
+
+        assert!(!log_path.exists());
+        assert!(
+            !w.payloads("seat-closed")
+                .iter()
+                .any(|s| s["seat_id"] == json!("s-000002"))
+        );
+        assert_eq!(w.seat_trail_ref("s-000002"), json!("legacy-s-000002"));
+    }
+
+    #[test]
+    fn mixed_seating_verifier_acp_structured_429_usage_fails_over_with_complete_cost() {
+        let w = World::new("acp-mixed-429-usage");
+        let (log1, log2) = (w.dir.join("v429-1.jsonl"), w.dir.join("v429-2.jsonl"));
+        let c1 = json!({
+            "log": log1.display().to_string(),
+            "turns": [{ "sessionId": "sess-429-u1", "currentModelId": "model-a", "failCode": 429, "failReason": "Too Many Requests", "failData": { "retryAfter": "2099-01-01T00:00:00Z", "usage": { "inputTokens": 500, "outputTokens": 100 } } }]
+        });
+        let c2 = json!({
+            "log": log2.display().to_string(),
+            "answerFile": w.dir.join("ans.json").display().to_string(),
+            "turns": [{ "sessionId": "sess-429-u2", "currentModelId": "model-a", "promptChunks": ["verified-after-429"], "answerCase": "c-000002", "usage": { "inputTokens": 1000, "outputTokens": 200 } }]
+        });
+        let (p1, p2) = (
+            write_named_fake_acp(&w, "v429p1", &c1),
+            write_named_fake_acp(&w, "v429p2", &c2),
+        );
+        let pricing = json!({ "model-a": { "input": 2, "output": 10 } });
+        let seating = mixed_seating_with_profiles(
+            "global-legacy",
+            &json!([
+                { "runtime": "telar.std/runtime/acp/1", "account": "acct-429-1", "cfg": { "executable": p1.0, "args": [p1.1], "pricing": pricing } },
+                { "runtime": "telar.std/runtime/acp/1", "account": "acct-429-2", "cfg": { "executable": p2.0, "args": [p2.1], "pricing": pricing } }
+            ]),
+        );
+        init_mixed_verifier(&w, "{ by: \"case\" }", Steps::One, &seating);
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+
+        let v_works: Vec<Value> = w
+            .payloads("work-recorded")
+            .into_iter()
+            .filter(|wk| wk["cases"] == json!(["c-000002"]))
+            .collect();
+        assert_eq!(v_works.len(), 2, "v_works={v_works:?}");
+        assert_work_meta(
+            &v_works[0],
+            "limited",
+            "telar.std/runtime/acp/1@acct-429-1",
+            "sess-429-u1",
+        );
+        let r = &v_works[0]["evidence"]["readings"];
+        assert_eq!(
+            (&r["tokens.input"], &r["tokens.output"]),
+            (&json!(500), &json!(100))
+        );
+        assert!((r["usd"].as_f64().unwrap() - 0.002).abs() < 1e-9);
+        assert_case_cost_known(&w, "c-000002", 2, 0.006);
+        w.telar().arg("replay").assert().code(0);
+    }
 }

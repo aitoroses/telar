@@ -70,6 +70,29 @@ const acpCfgSchema: StandardSchema<AcpRuntimeCfg> = {
   },
 };
 
+const TOKEN_KEYS = [
+  "inputTokens",
+  "outputTokens",
+  "cachedReadTokens",
+  "cachedInputTokens",
+  "cachedWriteTokens",
+  "cacheWriteInputTokens",
+  "thoughtTokens",
+  "reasoningOutputTokens",
+];
+const hasTokenFields = (rec: Rec): boolean => TOKEN_KEYS.some((k) => isNum(rec[k]));
+
+function usagePayload(
+  promptResult: unknown,
+  rpcError: { readonly data?: unknown } | undefined,
+): unknown {
+  if (promptResult !== undefined && promptResult !== null) return promptResult;
+  const data = rpcError && isRec(rpcError.data) ? rpcError.data : undefined;
+  if (!data) return undefined;
+  if (isRec(data["_meta"]) || isRec(data["usage"])) return data;
+  return hasTokenFields(data) ? { usage: data, model: data["model"] } : undefined;
+}
+
 function priceTurn(raw: unknown, currentModel: string | undefined, cfg: AcpRuntimeCfg) {
   const rows: [string | undefined, Rec][] = [];
   if (isRec(raw)) {
@@ -78,7 +101,8 @@ function priceTurn(raw: unknown, currentModel: string | undefined, cfg: AcpRunti
     for (const x of q && Array.isArray(q["model_usage"]) ? q["model_usage"] : [])
       if (isRec(x) && typeof x["model"] === "string" && isRec(x["token_count"]))
         rows.push([x["model"], x["token_count"]]);
-    if (!rows.length && isRec(raw["usage"])) rows.push([currentModel ?? cfg.model, raw["usage"]]);
+    const fallbackModel = currentModel ?? pickStr(raw, "model") ?? cfg.model;
+    if (!rows.length && isRec(raw["usage"])) rows.push([fallbackModel, raw["usage"]]);
   }
   const t = [0, 0, 0, 0, 0];
   let [cost, ok] = [0, rows.length > 0];
@@ -181,7 +205,11 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
     return { transport: "acp", executable: c.executable, args: c.args, env: c.env, cwd };
   },
   outcome({ profile, session, text, currentModel, asked, promptResult, error, rpcError }) {
-    const { usage, costUsd, hasUsage } = priceTurn(promptResult, currentModel, profile.cfg);
+    const { usage, costUsd, hasUsage } = priceTurn(
+      usagePayload(promptResult, rpcError),
+      currentModel,
+      profile.cfg,
+    );
     if (asked !== undefined) {
       return { kind: "asked", session: session ?? "", question: asked, usage, costUsd };
     }
@@ -197,7 +225,9 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
           ...(hasUsage ? { usage, costUsd } : {}),
         };
       }
-      return { kind: "failed", session, reason };
+      return hasUsage
+        ? { kind: "failed", session, reason, usage, costUsd }
+        : { kind: "failed", session, reason };
     }
     const sr = isRec(promptResult) ? promptResult["stopReason"] : undefined;
     if (typeof sr === "string" && LIMITED_STOPS.has(sr.toLowerCase())) {
