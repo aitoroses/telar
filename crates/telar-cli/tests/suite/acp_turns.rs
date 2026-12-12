@@ -14,7 +14,7 @@ mod tests {
     use telar_cli::cli::HostSession;
     use telar_core::world::{GrantIssuer, ManualClock, PowerKind, TimestampMs};
     use telar_powers::files::{FileWatcher, FilesPower};
-    use telar_scratch::socket_dir;
+    use telar_scratch::{Scratch, socket_dir};
 
     #[test]
     fn acp_turn_runs_off_the_pass_and_a_later_pass_collects_it() {
@@ -266,6 +266,7 @@ mod tests {
 
     struct BuildThenReview {
         w: World,
+        _sockets: Scratch,
         build_hold: UnixListener,
         review_hold: UnixListener,
         build: Value,
@@ -290,7 +291,8 @@ mod tests {
 
     fn install_build_then_review(tag: &str) -> BuildThenReview {
         let w = World::new(tag);
-        let (build_sock, review_sock) = (w.dir.join("build.sock"), w.dir.join("review.sock"));
+        let sockets = socket_dir("hold").unwrap();
+        let (build_sock, review_sock) = (sockets.join("build.sock"), sockets.join("review.sock"));
         let hold = |sock: &Path, case: &str| json!({ "sessionId": format!("sess-{case}"), "holdSocket": sock.display().to_string(), "answerCase": case });
         let answer = json!({ "sessionId": "sess-c-000002", "answerCase": "c-000002" });
         let build = agent_cfg(&w, "build", &json!([hold(&build_sock, "c-000001")]));
@@ -307,6 +309,7 @@ mod tests {
             build_hold: UnixListener::bind(&build_sock).unwrap(),
             review_hold: UnixListener::bind(&review_sock).unwrap(),
             w,
+            _sockets: sockets,
             build,
             review,
         }
@@ -395,7 +398,8 @@ mod tests {
     #[test]
     fn a_turn_whose_runtime_a_reload_removed_is_recorded_failed() {
         let w = World::new("acp-turn-runtime-removed");
-        let hold = w.dir.join("hold.sock");
+        let sockets = socket_dir("hold").unwrap();
+        let hold = sockets.join("hold.sock");
         let (exe, cfg_path) = write_fake_acp(
             &w,
             &json!({
