@@ -10,13 +10,13 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 
 | Part | Role | Done-when | State |
 | --- | --- | --- | --- |
-| 2 | reviewer | A real reading completes; its `work-recorded` carries outcome, profile, session and usd; no adapter process and no `activePgid` between turns | readings complete with profile, session and usd; the outcome reads `failed` until c-000370 |
+| 2 | reviewer | A real reading completes; its `work-recorded` carries outcome, profile, session and usd; no adapter process and no `activePgid` between turns | proven: after the fix (#623), reviewer turns on the runtime are recorded `done` with usd |
 | 3 | reviewer | A limited turn advances to the next profile in the same pass; telar-core names no adapter or account | pending |
 | 4 | reviewer | An ended seat's `seat-roots/<seat>` and worktree are gone; a host restart sweeps the roots of ended seats | pending |
 | 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | pending |
 | 6a | builder | The builder seat rebound on the runtime continues this outcome; its turns carry outcome and usd | proven: the rebound seat's first turn is recorded `done` with profile, session and usd |
 | 6b | verifier | Verifier turns carry outcome and usd | proven: the first verifier turn is recorded `done` with profile, session and usd |
-| 6c | lead | Lead turns carry outcome and usd | change 6 prepared; its fixes are in telar 6.31.3, so it waits on the upgrade |
+| 6c | lead | Lead turns carry outcome and usd | the installation runs telar 6.31.3; changes 6 and 7 are staged with the conductor session |
 
 ## Profiles
 
@@ -449,6 +449,17 @@ A later check by the chief of staff saw `telar --version` print `telar 6.31.2`, 
 
 telar 6.31.2 holds the fix that records a turn cancelled after its seat answered as `done` (#623), but none of the three fixes released in 6.31.3. So the lead stays on the bb runner, the turn deadline stays at 30 minutes, and changes 6 and 7 stay pending until guild pins 6.31.3 and the conductor session upgrades again. That upgrade runs with no runtime turn in flight. The host re-executes on it, so changes 6 and 7 go in with it, each followed by `telar check`.
 
+### Upgrade to telar 6.31.3 and guild v0.57.4
+
+The conductor session stopped the host at 18:00:05 UTC and upgraded the installation from telar 6.31.2 and guild v0.57.3 to telar 6.31.3 and guild v0.57.4. One runtime turn, one second old, was in flight and was cut; the stop was meant to find none. Its checks:
+
+```text
+CHECKED telar (3 scenarios, replay ok)
+REPLAY_OK telar, 405 cases, 16113 entries
+```
+
+The host is ok. The installation now runs every fix the lead move waited on, including the host-pass stall fix. A config reload with turns in flight is expected not to stall the host now; the first such reload is the check, and its pass times are recorded here. Changes 6 and 7 are staged with the conductor session and were not applied with this upgrade; each follows with its own `telar check`.
+
 ### Change 7: the turn deadline back to 2 hours
 
 With the stall fix running, change 3b's stopgap is undone. Derived from the host `accounts.ts`, it applies with `patch --dry-run --fuzz=0 -p1`. It carries two context lines on each side, so no line holding a home path is part of the patch. It is applied together with the upgrade:
@@ -506,6 +517,15 @@ The host has no `sqlite3` CLI, so the conductor session ran the same query with 
 | c-000368 | `failed` | `guild/runtime/acp/1@sol` | present | 15:05:52 | 15:14:44 | 0.1819 | `turn` |
 
 Both readings completed and their verdicts landed, so change 2 stays. Each turn carries a profile, a session and a usd reading. The outcome is wrong: a turn the host cancels because its seat answered and ended is recorded as `failed`. The fix is ordered as c-000370: such a turn is recorded as `done`. Part 2's outcome check is repeated after that fix reaches the installation.
+
+The fix shipped in telar 6.31.1, and the installation ran it from the 17:29 UTC upgrade to 6.31.2. The reviewer reading of Part 8 (c-000402) ran on `sol` and answered at 17:46 UTC. The conductor session read its `work-recorded` rows read-only on the host:
+
+| Row (seq) | Outcome | usd |
+| --- | --- | --- |
+| 16023 | `done` | 0.077 |
+| 16043 | `done` | 0.163 |
+
+The host log has no `ACP stopReason: cancelled` after 17:28 UTC, and every one of the seven runtime `work-recorded` rows written since 17:29 UTC read `done` when the conductor session checked. A turn the host cancels after its seat answered is now recorded as `done`, so Part 2 holds.
 
 ## Part 3: profile failover and a clean core
 
