@@ -275,6 +275,32 @@ CHECKED telar (3 scenarios, replay ok)
 
 From 14:59:50 UTC the reviewer runs on `guild/runtime/acp/1`, and the bb runner serves every other role.
 
+### Change 4: builder on the runtime
+
+The builder of this outcome is itself a builder seat. When this change is applied, the host settles every bb builder seat, which removes their worktrees, and binds a fresh builder seat on the runtime to this case. That seat continues from this PR's branch (`seat/telar/s-000299`), and its first turn is the Part 6a proof. The conductor session applies the change only when no builder turn is running and every builder worktree is clean and pushed.
+
+```diff
+--- a/installations/telar/telar.config.ts
++++ b/installations/telar/telar.config.ts
+@@ -74,9 +74,7 @@
+     runner: "guild/runner/bb/1",
+     roles: {
+       user: { manual: true },
+-      builder: {
+-        runner: "guild/runner/bb/1",
+-      },
++      builder: { mode: "turn", profiles: acpProfiles.builder },
+       verifier: {
+         runner: "guild/runner/bb/1",
+       },
+```
+
+The diff dry-applied to the host config and passed `telar check` on a scratch copy.
+
+Builder check at 15:18 UTC: three builder seats were open, one for the Part 7b follow-up (mid-turn), one for the hook-mutex follow-up and one for this cutover. All three worktrees were clean and pushed (`status=0 unpushed=0`).
+
+`telar check` on the host: pending.
+
 ## Part 2: reviewer turn on the runtime
 
 The first reviewer reading on the runtime is c-000367, the reviewer reading of c-000355. From `telar case c-000367` and `telar case c-000367 --story --all`:
