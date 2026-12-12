@@ -916,11 +916,9 @@ fn missing_stored_route_refusal(sid: &SeatId, ref_id: &str) -> Refusal {
 }
 
 fn seat_has_legacy_holder(engine: &Engine<SqliteTrailStore, ManualClock>, sid: &SeatId) -> bool {
-    let Some(holder) = engine.seats().get(sid).map(SeatRecord::holder) else {
-        return false;
-    };
-    let has = |k: &str| NonEmptyString::new(k).is_ok_and(|key| holder.contains_key(&key));
-    has("runner") && !has("runtime")
+    engine.seats().get(sid).is_some_and(|rec| {
+        NonEmptyString::new("runner").is_ok_and(|key| rec.holder().contains_key(&key))
+    })
 }
 
 fn is_manual_in_seating(seating: &SeatingConfig, role: &str) -> bool {
@@ -930,8 +928,20 @@ fn is_manual_in_seating(seating: &SeatingConfig, role: &str) -> bool {
         .is_some_and(|r| r.mode == SeatingMode::Manual)
 }
 
-fn seat_has_runtime_holder(rec: &SeatRecord) -> bool {
-    NonEmptyString::new("runtime").is_ok_and(|key| rec.holder().contains_key(&key))
+fn seat_has_runtime_provenance(rec: &SeatRecord, state: &SeatRunnerState) -> bool {
+    let get = |k: &str| {
+        NonEmptyString::new(k)
+            .ok()
+            .and_then(|key| rec.holder().get(&key))
+            .map(NonEmptyString::as_str)
+    };
+    if get("runner").is_some() {
+        return false;
+    }
+    if !state.profile_sessions.is_empty() {
+        return true;
+    }
+    get("runtime").is_some_and(|rt| rt.contains("/runtime/")) && get("account").is_some()
 }
 
 fn seat_is_runner_runtime_migrated(
@@ -956,8 +966,7 @@ fn seat_is_runner_runtime_migrated(
     if !has_ref {
         return Ok(false);
     }
-    let seat_is_runtime = seat_has_runtime_holder(rec) || !state.profile_sessions.is_empty();
-    Ok(seat_is_runtime != configured_is_runtime)
+    Ok(seat_has_runtime_provenance(rec, &state) != configured_is_runtime)
 }
 
 pub(super) fn displaced_seat_ids_for_seating(
@@ -992,6 +1001,12 @@ fn fallback_cleanup_route(
     if is_manual_role(ctx.config, role) {
         return None;
     }
+    if let Some(runner) = ctx.config.seating.effective_runner(role) {
+        return Some(SeatRunnerRoute {
+            runner: runner.to_owned(),
+            options: ctx.config.seating.effective_options(role),
+        });
+    }
     if seat_has_legacy_holder(&trail.engine, sid)
         && let Some(runner) = ctx.config.seating.runner.as_deref()
     {
@@ -1003,7 +1018,7 @@ fn fallback_cleanup_route(
     let runner = seat_runner_id(ctx.config, role)?;
     Some(SeatRunnerRoute {
         runner: runner.to_owned(),
-        options: ctx.config.seating.effective_options(role),
+        options: BTreeMap::new(),
     })
 }
 

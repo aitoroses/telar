@@ -2103,11 +2103,18 @@ for raw in sys.stdin:
         "const legacy = defineRunner({\n",
         "  id: \"acme/runner/fake/1\",\n",
         "  options: optSchema,\n",
-        "  wake({ seat, options }, powers) { const prev = powers.files.read(\"logs\", \"legacy.jsonl\") ?? \"\"; powers.files.write(\"logs\", \"legacy.jsonl\", prev + JSON.stringify({ op: \"wake\", seat: seat.seat, role: seat.role, tag: options.tag }) + \"\\n\"); return { ref: `legacy-${seat.seat}`, state: \"idle\", holder: { runner: \"fake\" }, work: [{ id: `lw-${seat.seat}`, startedAt: \"2026-12-12T00:00:00.000Z\", endedAt: \"2026-12-12T00:00:01.000Z\", evidence: { readingsScope: \"turn\", readings: { usd: 0.1 } } }] }; },\n",
+        "  wake({ seat, options }, powers) { const prev = powers.files.read(\"logs\", \"legacy.jsonl\") ?? \"\"; powers.files.write(\"logs\", \"legacy.jsonl\", prev + JSON.stringify({ op: \"wake\", runner: \"fake\", seat: seat.seat, role: seat.role, tag: options.tag }) + \"\\n\"); return { ref: `legacy-${seat.seat}`, state: \"idle\", holder: { runner: \"fake\" }, work: [{ id: `lw-${seat.seat}`, startedAt: \"2026-12-12T00:00:00.000Z\", endedAt: \"2026-12-12T00:00:01.000Z\", evidence: { readingsScope: \"turn\", readings: { usd: 0.1 } } }] }; },\n",
         "  poll: ({ ref }) => ({ ref, state: \"idle\" }),\n",
-        "  end({ seat, ref, options }, powers) { if (powers.files.read(\"logs\", \"fail-end.flag\")) throw new RunnerError(\"END_FAILED\", \"legacy teardown unavailable\"); const prev = powers.files.read(\"logs\", \"legacy.jsonl\") ?? \"\"; powers.files.write(\"logs\", \"legacy.jsonl\", prev + JSON.stringify({ op: \"end\", seat: seat.seat, role: seat.role, ref, tag: options.tag }) + \"\\n\"); },\n",
+        "  end({ seat, ref, options }, powers) { if (powers.files.read(\"logs\", \"fail-end.flag\")) throw new RunnerError(\"END_FAILED\", \"legacy teardown unavailable\"); const prev = powers.files.read(\"logs\", \"legacy.jsonl\") ?? \"\"; powers.files.write(\"logs\", \"legacy.jsonl\", prev + JSON.stringify({ op: \"end\", runner: \"fake\", seat: seat.seat, role: seat.role, ref, tag: options.tag }) + \"\\n\"); },\n",
         "});\n",
-        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"files\"], runners: [legacy], runtimes: [acpRuntime], spec: () => installation({ name: \"acme\", roles: [worker, verifier], classes: [ops], protocols: [work, verify], root: work, roster: { seating: {}, caps: {}, bindings: { worker: { by: \"case\" }, verifier: __V_BIND__ }, grants: { acme: { roots: [{ root: \"logs\" }], files: [{ root: \"logs\", mode: \"read-write\" }] } } } }) });\n",
+        "const legacyAlt = defineRunner({\n",
+        "  id: \"acme/runner/alt/1\",\n",
+        "  options: optSchema,\n",
+        "  wake({ seat, options }, powers) { const prev = powers.files.read(\"logs\", \"legacy.jsonl\") ?? \"\"; powers.files.write(\"logs\", \"legacy.jsonl\", prev + JSON.stringify({ op: \"wake\", runner: \"alt\", seat: seat.seat, role: seat.role, tag: options.tag }) + \"\\n\"); return { ref: `legacy-${seat.seat}`, state: \"idle\", holder: { runner: \"claude-code\", runtime: \"claude-code\" }, work: [{ id: `la-${seat.seat}`, startedAt: \"2026-12-12T00:00:00.000Z\", endedAt: \"2026-12-12T00:00:01.000Z\", evidence: { readingsScope: \"turn\", readings: { usd: 0.1 } } }] }; },\n",
+        "  poll: ({ ref }) => ({ ref, state: \"idle\" }),\n",
+        "  end({ seat, ref, options }, powers) { const prev = powers.files.read(\"logs\", \"legacy.jsonl\") ?? \"\"; powers.files.write(\"logs\", \"legacy.jsonl\", prev + JSON.stringify({ op: \"end\", runner: \"alt\", seat: seat.seat, role: seat.role, ref, tag: options.tag }) + \"\\n\"); },\n",
+        "});\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"files\"], runners: [legacy, legacyAlt], runtimes: [acpRuntime], spec: () => installation({ name: \"acme\", roles: [worker, verifier], classes: [ops], protocols: [work, verify], root: work, roster: { seating: {}, caps: {}, bindings: { worker: { by: \"case\" }, verifier: __V_BIND__ }, grants: { acme: { roots: [{ root: \"logs\" }], files: [{ root: \"logs\", mode: \"read-write\" }] } } } }) });\n",
         "export const { declare, call } = acme;\n",
     );
 
@@ -2427,15 +2434,14 @@ for raw in sys.stdin:
         w.telar().arg("replay").assert().code(0);
     }
 
-    #[test]
-    fn migrating_live_legacy_seat_without_saved_route_refuses_and_skips_acp() {
-        let w = World::new("acp-mig-missing-route");
+    fn assert_missing_route_migration_refused(label: &str, initial_runner: &str) {
+        let w = World::new(label);
         let log_path = w.dir.join("never-acp.jsonl");
         init_mixed_verifier(
             &w,
             "{ by: \"case\" }",
             Steps::Two,
-            &json!({ "runner": "acme/runner/fake/1", "options": { "tag": "v1" } }),
+            &json!({ "runner": initial_runner, "options": { "tag": "v1" } }),
         );
         w.host_once();
         fs::remove_file(w.xdg[1].join("telar/acme/seat-runners.json")).unwrap();
@@ -2448,10 +2454,16 @@ for raw in sys.stdin:
                 "turns": [{ "sessionId": "sess-never", "currentModelId": "model-a", "usage": { "inputTokens": 100, "outputTokens": 50 } }]
             }),
         );
-        let seating = mixed_seating_with_profiles(
-            "v1",
-            &json!([{ "runtime": "telar.std/runtime/acp/1", "account": "acct-missing", "cfg": { "executable": p1.0, "args": [p1.1], "pricing": { "model-a": { "input": 2, "output": 10 } } } }]),
-        );
+        let seating = json!({
+            "runner": initial_runner,
+            "options": { "tag": "v1" },
+            "roles": {
+                "verifier": {
+                    "mode": "turn",
+                    "profiles": [{ "runtime": "telar.std/runtime/acp/1", "account": "acct-missing", "cfg": { "executable": p1.0, "args": [p1.1], "pricing": { "model-a": { "input": 2, "output": 10 } } } }]
+                }
+            }
+        });
         write_mixed_config(&w, &seating.to_string());
 
         let checked = w.telar().arg("check").assert().code(1);
@@ -2469,6 +2481,85 @@ for raw in sys.stdin:
                 .any(|s| s["seat_id"] == json!("s-000002"))
         );
         assert_eq!(w.seat_trail_ref("s-000002"), json!("legacy-s-000002"));
+    }
+
+    #[test]
+    fn migrating_live_legacy_seat_without_saved_route_refuses_and_skips_acp() {
+        assert_missing_route_migration_refused("acp-mig-missing-route", "acme/runner/fake/1");
+        assert_missing_route_migration_refused("acp-mig-missing-claude-like", "acme/runner/alt/1");
+    }
+
+    fn assert_missing_route_role_override_cleanup(
+        label: &str,
+        worker_role_cfg: &Value,
+        expected_runner: &str,
+        expected_tag: &str,
+    ) {
+        let w = World::new(label);
+        let log_path = w.dir.join("v-ok.jsonl");
+        let p1 = write_named_fake_acp(
+            &w,
+            "ok",
+            &json!({ "log": log_path.display().to_string(), "turns": [{ "sessionId": "sess-v-ok", "currentModelId": "model-a", "usage": { "inputTokens": 100, "outputTokens": 50 } }] }),
+        );
+        let seating = json!({
+            "runner": "acme/runner/fake/1",
+            "options": { "tag": "global-legacy" },
+            "roles": {
+                "worker": worker_role_cfg,
+                "verifier": {
+                    "mode": "turn",
+                    "profiles": [{ "runtime": "telar.std/runtime/acp/1", "account": "acct-v", "cfg": { "executable": p1.0, "args": [p1.1], "pricing": { "model-a": { "input": 2, "output": 10 } } } }]
+                }
+            }
+        });
+        init_mixed_verifier(&w, "{ by: \"case\" }", Steps::One, &seating);
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+
+        fs::remove_file(w.xdg[1].join("telar/acme/seat-runners.json")).unwrap();
+        let ans = w.dir.join("worker-ans.json");
+        fs::write(&ans, "{}").unwrap();
+        w.telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["answer", "c-000001", ans.to_str().unwrap()])
+            .assert()
+            .code(0);
+        w.host_once();
+
+        let legacy_log = read_legacy_log(&w);
+        assert!(
+            legacy_log.iter().any(|e| {
+                e["op"] == "end"
+                    && e["runner"] == expected_runner
+                    && e["seat"] == "s-000001"
+                    && e["ref"] == "legacy-s-000001"
+                    && e["tag"] == expected_tag
+            }),
+            "legacy_log={legacy_log:?}"
+        );
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|s| s["seat_id"] == json!("s-000001"))
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn missing_route_cleanup_preserves_unmigrated_role_runner_and_options_override() {
+        assert_missing_route_role_override_cleanup(
+            "acp-missing-route-role-runner",
+            &json!({ "runner": "acme/runner/alt/1", "options": { "tag": "worker-alt" } }),
+            "alt",
+            "worker-alt",
+        );
+        assert_missing_route_role_override_cleanup(
+            "acp-missing-route-role-opts",
+            &json!({ "options": { "tag": "worker-opt" } }),
+            "fake",
+            "worker-opt",
+        );
     }
 
     #[test]
