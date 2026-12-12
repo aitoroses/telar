@@ -1,7 +1,8 @@
 pub(super) use self::turn_pass::run_seat_turn_pass;
 use self::turn_pass::{
-    adopt_collected_turn, launch_runtime_turn, mark_turn_exit_unproven, pin_lease_account,
-    prepare_fresh_turn, reopen_live_seat, settle_orphan_working,
+    adopt_collected_turn, decide_for_seat, fail_before_recording, launch_runtime_turn,
+    mark_turn_exit_unproven, pin_lease_account, prepare_fresh_turn, reopen_live_seat,
+    settle_orphan_working,
 };
 use super::acp_client::{AcpRunOut, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn};
 use super::ask::find_seat_ask_since;
@@ -2466,6 +2467,7 @@ fn finish_profile_turn(
             .profile_sessions
             .insert(profile.key(), rep.runner_ref.clone());
     }
+    fail_before_recording(ctx, &rec, &turn_outcome)?;
     let delta = record_on_trail(ctx, &rep, &served, state)?;
     state.apply_wake_for_cases_with_delta(&rep, seat_case_strings(&served), &delta);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
@@ -2710,11 +2712,7 @@ fn apply_pass_outcome(
     prev: Option<&TurnRecord>,
     snapshot: &ThreadSnapshot,
 ) -> Result<(), SeatPassError> {
-    let cases = seat_case_strings(&ctx.seat.cases);
-    let now_ms = ctx.clock.now_utc_ms();
-    let outcome = decide_turn(prev, &ctx.seat.work, cases, snapshot, now_ms)
-        .map_err(|e| format!("HOST_ERROR: {e}"))?;
-    match outcome {
+    match decide_for_seat(ctx, prev, snapshot)? {
         TurnOutcome::SkipBusy | TurnOutcome::NoOp => {
             clear_runner_failure_if(ctx.home, &ctx.seat.id, |rec| rec.operation != RunnerOp::End)?;
             Ok(())

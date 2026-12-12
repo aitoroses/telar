@@ -1,4 +1,4 @@
-use super::super::acp_client::{PreparedTurn, StartInputs, prepare_acp_turn};
+use super::super::acp_client::{AcpTurnOutcome, PreparedTurn, StartInputs, prepare_acp_turn};
 use super::super::config::ProfileConfig;
 use super::super::host::HostMode;
 use super::super::seat_hold::{is_seat_held, sweep_seat_holds};
@@ -16,7 +16,10 @@ use super::{
 };
 use telar_core::protocol::NonEmptyString;
 use telar_powers::process::StdioRequest;
-use telar_std::host::{RunnerState, StuckReason, TurnPhase};
+use telar_std::host::{
+    RunnerState, StuckReason, ThreadSnapshot, TurnOutcome, TurnPhase, decide_runtime_turn,
+    decide_turn, record_turn_wake_failure,
+};
 
 pub(super) struct PassEnv<'a> {
     pub(super) config: &'a HostConfig,
@@ -366,4 +369,34 @@ fn launch_work_recorded(ctx: &SeatPassCtx<'_>, state: &SeatRunnerState) -> bool 
         .flatten()
         .filter_map(|owner| NonEmptyString::new(format!("{owner}:turn-{turn}")).ok())
         .any(|id| seat.has_work(&id))
+}
+
+pub(super) fn fail_before_recording(
+    ctx: &SeatPassCtx<'_>,
+    launched: &TurnRecord,
+    outcome: &AcpTurnOutcome,
+) -> Result<(), String> {
+    let (AcpTurnOutcome::Failed { reason } | AcpTurnOutcome::Limited { reason, .. }) = outcome
+    else {
+        return Ok(());
+    };
+    let mark = (launched.thread.clone(), launched.told_turn.clone());
+    let cases = seat_case_strings(&ctx.seat.cases);
+    let failed = record_turn_wake_failure(None, &ctx.seat.work, cases, mark, reason)
+        .map_err(|e| format!("HOST_ERROR: {e}"))?;
+    ctx.home.write_turn(&failed.record)
+}
+
+pub(super) fn decide_for_seat(
+    ctx: &SeatPassCtx<'_>,
+    prev: Option<&TurnRecord>,
+    snapshot: &ThreadSnapshot,
+) -> Result<TurnOutcome, String> {
+    let decide = if ctx.profiles.is_empty() {
+        decide_turn
+    } else {
+        decide_runtime_turn
+    };
+    let (cases, now_ms) = (seat_case_strings(&ctx.seat.cases), ctx.clock.now_utc_ms());
+    decide(prev, &ctx.seat.work, cases, snapshot, now_ms).map_err(|e| format!("HOST_ERROR: {e}"))
 }

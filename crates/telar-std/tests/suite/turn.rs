@@ -8,8 +8,8 @@ mod tests {
         CaseSeatStatus, CaseStatus, LAST_REPLY_MAX_CHARS, MAX_RUNNER_BACKOFF_MS, RunnerOp,
         RunnerReport, RunnerState, SeatRunnerState, SeatWork, StuckNotice, StuckReason,
         StuckTarget, ThreadSnapshot, ThreadStatus, Turn, TurnOutcome, TurnPhase, TurnRecord,
-        WakeFailure, WakeKind, cap_last_reply, classify_case_status, decide_turn,
-        initial_turn_record, normalize_runner_failure, parse_runner_report,
+        WakeFailure, WakeKind, cap_last_reply, classify_case_status, decide_runtime_turn,
+        decide_turn, initial_turn_record, normalize_runner_failure, parse_runner_report,
         record_turn_wake_failure, resolve_stuck_role, runner_backoff_ms, stuck_notice_rendered,
     };
 
@@ -160,30 +160,46 @@ mod tests {
     }
 
     #[test]
-    fn a_completed_turn_that_only_read_its_inbox_stops_but_new_work_wakes() {
+    fn a_runtime_turn_that_only_read_its_inbox_stops_but_polled_seats_and_new_work_wake() {
         let cases = vec![String::from("c-000001")];
         let mut launched = work_with_debt("d1");
         launched.unread = vec![parse_exact_json(r#"{"message":"m-1"}"#).unwrap()];
         let TurnOutcome::Wake { record: woken, .. } =
-            decide_turn(None, &launched, cases.clone(), &idle("t0"), t(1_000)).unwrap()
+            decide_runtime_turn(None, &launched, cases.clone(), &idle("t0"), t(1_000)).unwrap()
         else {
             panic!("expected Wake on unread evidence");
         };
         let read = work_with_debt("d1");
         let TurnOutcome::MarkStuck { record, .. } =
-            decide_turn(Some(&woken), &read, cases.clone(), &idle("t1"), t(3_000)).unwrap()
+            decide_runtime_turn(Some(&woken), &read, cases.clone(), &idle("t1"), t(3_000)).unwrap()
         else {
-            panic!("expected the idle stop after a read-only turn");
+            panic!("expected the idle stop after a read-only runtime turn");
         };
         assert_eq!(record.reason, Some(StuckReason::EndedIdleWithoutActing));
         assert_eq!(
-            decide_turn(Some(&record), &read, cases.clone(), &idle("t1"), t(4_000)).unwrap(),
+            decide_runtime_turn(Some(&record), &read, cases.clone(), &idle("t1"), t(4_000))
+                .unwrap(),
             TurnOutcome::NoOp
         );
+        let polled = decide_turn(Some(&woken), &read, cases.clone(), &idle("t1"), t(3_000));
+        assert!(matches!(polled.unwrap(), TurnOutcome::Wake { .. }));
+        let failed = record_turn_wake_failure(
+            Some(&woken),
+            &launched,
+            cases.clone(),
+            (String::from("thread-1"), String::from("t0")),
+            "ACP stopReason: max_tokens",
+        )
+        .unwrap()
+        .record;
+        let retried =
+            decide_runtime_turn(Some(&failed), &read, cases.clone(), &idle("t1"), t(5_000));
+        assert!(matches!(retried.unwrap(), TurnOutcome::Wake { .. }));
         let mut fresh = work_with_debt("d1");
         fresh.unread = vec![parse_exact_json(r#"{"message":"m-2"}"#).unwrap()];
         for next in [fresh, work_with_debt("d2")] {
-            let outcome = decide_turn(Some(&woken), &next, cases.clone(), &idle("t1"), t(5_000));
+            let outcome =
+                decide_runtime_turn(Some(&woken), &next, cases.clone(), &idle("t1"), t(6_000));
             assert!(matches!(outcome.unwrap(), TurnOutcome::Wake { .. }));
         }
     }

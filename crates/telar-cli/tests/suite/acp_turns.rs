@@ -11,6 +11,7 @@ mod tests {
     use crate::host_runners::tests::World;
     use serde_json::{Value, json};
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use telar_cli::cli::HostSession;
@@ -443,11 +444,15 @@ mod tests {
     }
 
     fn idle_builder_world(tag: &str, hold: &Path) -> (World, PathBuf) {
+        builder_world(tag, hold, "end_turn")
+    }
+
+    fn builder_world(tag: &str, hold: &Path, read_stop: &str) -> (World, PathBuf) {
         let w = World::new(tag);
         let usage = json!({ "inputTokens": 500, "outputTokens": 100 });
         let turns = json!([
             { "sessionId": "sess-build", "currentModelId": "model-a", "promptChunks": ["looked, did nothing"], "usage": usage },
-            { "currentModelId": "model-a", "promptChunks": ["read it"], "holdSocket": hold.display().to_string(), "readUnread": true, "usage": usage },
+            { "currentModelId": "model-a", "promptChunks": ["read it"], "holdSocket": hold.display().to_string(), "readUnread": true, "stopReason": read_stop, "usage": usage },
             { "currentModelId": "model-a", "promptChunks": ["built"], "readUnread": true, "answerCase": "c-000001", "usage": usage }
         ]);
         let (log_path, _, prof) = make_persistent_profile(&w, "acct-build", &turns);
@@ -475,7 +480,24 @@ mod tests {
         ]
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum StopsBefore {
+        SavingTurn,
+        SavingState,
+    }
+
     fn held_read_only_turn(w: &World, clock: &mut ManualClock, hold: &UnixListener) -> [String; 2] {
+        let launch = held_read_turn(w, clock, hold, StopsBefore::SavingState);
+        assert_eq!(w.payloads("work-recorded").len(), 2);
+        launch
+    }
+
+    fn held_read_turn(
+        w: &World,
+        clock: &mut ManualClock,
+        hold: &UnixListener,
+        stop: StopsBefore,
+    ) -> [String; 2] {
         let mut session = HostSession::open(world_watch_env(w)).unwrap();
         assert_eq!(
             run_session_pass(&mut session, clock, 10_000)
@@ -485,12 +507,50 @@ mod tests {
         );
         let (prompted, _) = hold.accept().unwrap();
         let launch = seat_files(w).map(|f| fs::read_to_string(f).unwrap());
+        let turns = w.xdg[2].join("telar/acme/turns");
+        if stop == StopsBefore::SavingTurn {
+            fs::set_permissions(&turns, fs::Permissions::from_mode(0o555)).unwrap();
+        }
         release(prompted);
         let mut session = session.join_turns();
-        run_session_pass(&mut session, clock, 10_500);
+        clock.set(TimestampMs::new(10_500));
+        drop(session.run_pass_with_clock(clock, &mut Vec::new()));
+        fs::set_permissions(&turns, fs::Permissions::from_mode(0o755)).unwrap();
         session.close(&mut Vec::new()).unwrap();
-        assert_eq!(w.payloads("work-recorded").len(), 2);
         launch
+    }
+
+    fn assert_read_turn_retries_once(read_stop: &str, stop: StopsBefore) {
+        let sockets = socket_dir("hold").unwrap();
+        let hold = sockets.join("read.sock");
+        let (w, log) = builder_world(&format!("acp-read-{read_stop}-{stop:?}"), &hold, read_stop);
+        let listener = UnixListener::bind(&hold).unwrap();
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        assert_eq!(host_passes(&w, &mut clock, &[1_000, 2_000]), 1);
+        send_worker_note(&w, "c-000001", "fresh evidence");
+        let launch = held_read_turn(&w, &mut clock, &listener, stop);
+        assert_eq!(prompt_count(&log), 2);
+        if stop == StopsBefore::SavingState {
+            fs::write(&seat_files(&w)[1], &launch[1]).unwrap();
+        }
+        let later = [3_600_000, 7_200_000, 10_800_000];
+        assert_eq!(
+            host_passes(&w, &mut clock, &later),
+            1,
+            "{read_stop} {stop:?}"
+        );
+        assert_eq!(prompt_count(&log), 3);
+        assert_eq!(read_turn_json(&w, "s-000001")["phase"], json!("clear"));
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn a_read_turn_that_failed_or_was_limited_retries_after_the_host_stops_mid_save() {
+        for read_stop in ["max_tokens", "rate_limited"] {
+            for stop in [StopsBefore::SavingTurn, StopsBefore::SavingState] {
+                assert_read_turn_retries_once(read_stop, stop);
+            }
+        }
     }
 
     fn restart_after_crash(

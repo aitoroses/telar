@@ -32,9 +32,9 @@ pub use self::source::{SourceInstance, SourcePoll, SourceProblem, parse_sources,
 pub use self::turn::{
     ActionableRoles, CaseSeatStatus, CaseStatus, SeatWork, StuckNotice, StuckNoticeToken,
     StuckReason, StuckTarget, ThreadSnapshot, ThreadStatus, Turn, TurnOutcome, TurnPhase,
-    TurnRecord, WakeFailure, WakeKind, classify_case_status, decide_turn, initial_turn_record,
-    initial_wake_kind, record_turn_wake_failure, resolve_stuck_role, runner_failure_episode,
-    short_digest,
+    TurnRecord, WakeFailure, WakeKind, classify_case_status, decide_runtime_turn, decide_turn,
+    initial_turn_record, initial_wake_kind, record_turn_wake_failure, resolve_stuck_role,
+    runner_failure_episode, short_digest,
 };
 
 use thiserror::Error;
