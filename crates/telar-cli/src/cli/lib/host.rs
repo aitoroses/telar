@@ -26,7 +26,7 @@ use super::runner_impl::InstallationWorld;
 use super::seat_identity::{is_manual_seat, manual_holder};
 use super::show::{ended_seat_ids, uncovered_debts};
 use super::sources::{SourceReports, poll_sources};
-use super::turn_pool::{NewTurns, TurnPool};
+use super::turn_pool::TurnPool;
 use super::watch::WatchEnv;
 use super::{Streams, default_evaluators, default_validators};
 use core::time::Duration;
@@ -49,6 +49,9 @@ use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::RunEvaluators;
 use telar_std::observe::ObserverAnswer;
 use telar_store::sqlite::{HostPassRecord, SqliteTrailStore};
+
+#[path = "host_turns.rs"]
+mod turns;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
 
@@ -139,7 +142,6 @@ pub struct HostSession {
     reports: SourceReports,
     last_watch: Option<WatchState>,
     turns: TurnPool,
-    mode: HostMode,
     _lock: Option<HeldLock>,
 }
 
@@ -189,57 +191,8 @@ impl HostSession {
             reports: SourceReports::default(),
             last_watch: None,
             turns: TurnPool::default(),
-            mode: HostMode::Loop,
             _lock: lock,
         }
-    }
-
-    #[must_use]
-    pub const fn join_turns(mut self) -> Self {
-        self.mode = HostMode::Once;
-        self
-    }
-
-    pub(super) fn has_turns(&self) -> bool {
-        !self.turns.is_empty()
-    }
-
-    pub(super) const fn hold_turns(&mut self, new_turns: NewTurns) {
-        let _held = self.turns.hold(new_turns);
-    }
-
-    pub(super) fn collect_turns(
-        &mut self,
-        clock: &dyn Clock,
-        err: &mut impl Write,
-        mode: HostMode,
-    ) -> Result<(), String> {
-        if self.turns.is_empty() {
-            return Ok(());
-        }
-        let collected = self.collect_held(clock, err, mode);
-        if collected.is_err() {
-            drop(self.close(err));
-        }
-        collected
-    }
-
-    fn collect_held(
-        &mut self,
-        clock: &dyn Clock,
-        err: &mut impl Write,
-        mode: HostMode,
-    ) -> Result<(), String> {
-        let _ = self.sync_or_open(err)?;
-        let Some(opened) = self.opened.as_mut() else {
-            return Err(String::from("HOST_ERROR: host trail session is not open"));
-        };
-        let before = self.turns.hold(NewTurns::Hold);
-        let pass = (&[][..], &mut self.turns, mode);
-        let collected =
-            run_seat_turn_pass(&self.loaded.config, &self.home, clock, (opened, err), pass);
-        let _held = self.turns.hold(before);
-        collected.map(drop)
     }
 
     pub(super) const fn poll_interval_ms(&self) -> u64 {
@@ -268,20 +221,6 @@ impl HostSession {
         self.run_pass_with_clock(&clock, err)
     }
 
-    pub fn run_pass_with_clock(
-        &mut self,
-        clock: &dyn Clock,
-        err: &mut impl Write,
-    ) -> Result<PassStats, String> {
-        if self.has_turns() && !self.loaded.fingerprint_matches() {
-            return self
-                .collect_turns(clock, err, self.mode)
-                .map(|()| PassStats::default());
-        }
-        let _ = self.reload_if_changed(err)?;
-        self.run_loaded_pass_with_clock(clock, err)
-    }
-
     pub(super) fn run_loaded_pass_with_clock(
         &mut self,
         clock: &dyn Clock,
@@ -306,7 +245,7 @@ impl HostSession {
             (&self.loaded, &self.home, clock),
             (&mut self.reports, err),
             self.last_watch,
-            (&mut self.turns, self.mode),
+            &mut self.turns,
         ) {
             Ok(runner_spawns) => {
                 let facts_replayed = opened
@@ -465,14 +404,10 @@ fn run_loop<O: Write, E: Write>(
     let mut watch = ExeWatch::start(&cli_env.argv);
     loop {
         if let Some(watch) = watch.as_mut() {
-            let new_turns = watch.reexec_if_replaced(streams.err, || session.has_turns())?;
-            session.hold_turns(new_turns);
+            session.hold_turns(watch.reexec_if_replaced(streams.err, || session.has_turns())?);
         }
         if let Err(msg) = session.run_pass_with_clock(&clock, streams.err) {
-            if let Err(lost) = session.collect_turns(&clock, streams.err, HostMode::Once) {
-                writeln!(streams.err, "{lost}")?;
-            }
-            session.close(streams.err)?;
+            session.end_after_error(&clock, streams.err)?;
             return streams.failed(&msg);
         }
         clock.wait_interval(Duration::from_millis(session.poll_interval_ms()));
@@ -547,7 +482,7 @@ fn execute_opened_pass(
     (loaded, home, clock): (&LoadedHost, &InstallationHome, &dyn Clock),
     (reports, err): (&mut SourceReports, &mut impl Write),
     last_watch: Option<WatchState>,
-    (turns, mode): (&mut TurnPool, HostMode),
+    turns: &mut TurnPool,
 ) -> Result<u64, String> {
     let config = &loaded.config;
     let keep_going = adopt_and_move_for_host(opened, (&config.spec, &loaded.module, home), || {
@@ -568,7 +503,7 @@ fn execute_opened_pass(
     else {
         return Ok(displaced_spawns);
     };
-    let pass_turns = (seats.as_slice(), &mut *turns, mode);
+    let pass_turns = (seats.as_slice(), &mut *turns);
     let turn_spawns = run_seat_turn_pass(config, home, clock, (opened, &mut *err), pass_turns)?;
     let ended_spawns = close_ended_seats(
         opened,
@@ -1034,9 +969,7 @@ fn close_ended_seats(
     let _ = execute_pending_actions(opened, config, home)?;
     let ended: Vec<SeatId> = ended_seat_ids(&opened.engine)
         .into_iter()
-        .filter(|sid| !skip.contains(sid))
-        .inspect(|sid| turns.cancel(sid.as_str()))
-        .filter(|sid| !turns.contains(sid.as_str()))
+        .filter(|sid| !skip.contains(sid) && !turns.cancel(sid.as_str()))
         .collect();
     if ended.is_empty() {
         sweep_closed_seat_state(&opened.engine, home, turns)?;

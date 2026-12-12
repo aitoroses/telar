@@ -1,8 +1,13 @@
+#[cfg(not(test))]
+use super::acp_client::run_acp_turn as drive_runtime_turn;
 use super::acp_client::{AcpRunOut, AcpTurnHooks};
 use super::config::ProfileConfig;
 use super::home::InstallationHome;
 use super::home::write_seat_state;
+use super::host::HostMode;
 use super::host_runner::ActiveSeatInfo;
+#[cfg(test)]
+use super::host_runner_test::crash_seam::drive_with_crash_plan as drive_runtime_turn;
 use core::mem;
 use core::time::Duration;
 use serde_json::Value;
@@ -68,6 +73,7 @@ pub(super) struct TurnPool {
     done_tx: Sender<()>,
     done_rx: Receiver<()>,
     new_turns: NewTurns,
+    mode: HostMode,
 }
 
 impl Default for TurnPool {
@@ -78,6 +84,7 @@ impl Default for TurnPool {
             done_tx,
             done_rx,
             new_turns: NewTurns::Start,
+            mode: HostMode::Loop,
         }
     }
 }
@@ -125,10 +132,18 @@ impl TurnPool {
         mem::replace(&mut self.new_turns, new_turns)
     }
 
-    pub(super) fn cancel(&self, seat: &str) {
-        if let Some(turn) = self.turns.get(seat) {
-            turn.cancel.store(true, Ordering::SeqCst);
-        }
+    pub(super) const fn mode(&self) -> HostMode {
+        self.mode
+    }
+
+    pub(super) const fn set_mode(&mut self, mode: HostMode) -> HostMode {
+        mem::replace(&mut self.mode, mode)
+    }
+
+    pub(super) fn cancel(&self, seat: &str) -> bool {
+        let turn = self.turns.get(seat);
+        turn.inspect(|t| t.cancel.store(true, Ordering::SeqCst))
+            .is_some()
     }
 
     pub(super) fn running(&self) -> Vec<(String, u64)> {
@@ -248,24 +263,4 @@ impl AcpTurnHooks for WorkerHooks<'_> {
     fn cancel_requested(&mut self) -> bool {
         self.cancel.load(Ordering::SeqCst)
     }
-}
-
-type AcpTurnCall<'a> = (&'a Value, &'a StdioRequest, Duration);
-
-#[cfg(not(test))]
-fn drive_runtime_turn(
-    call: AcpTurnCall<'_>,
-    prompt: (Option<&str>, &str),
-    hooks: &mut dyn AcpTurnHooks,
-) -> Result<AcpRunOut, String> {
-    super::acp_client::run_acp_turn(call, prompt, hooks)
-}
-
-#[cfg(test)]
-fn drive_runtime_turn(
-    call: AcpTurnCall<'_>,
-    prompt: (Option<&str>, &str),
-    hooks: &mut dyn AcpTurnHooks,
-) -> Result<AcpRunOut, String> {
-    super::host_runner_test::crash_seam::drive_with_crash_plan(call, prompt, hooks)
 }
