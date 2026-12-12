@@ -947,6 +947,7 @@ fn collect_active_seat_info(
             binding: record.binding().clone(),
             work: built.work,
             cases: built.cases,
+            work_cases: built.work_cases,
             debt_lines: built.debt_lines,
             unread_lines: built.unread_lines,
             wake_debts: built.wake_debts,

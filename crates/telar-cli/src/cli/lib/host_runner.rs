@@ -29,7 +29,7 @@ use telar_core::protocol::{
     canonicalize_json, data_map_to_value, parse_exact_json, sha256_hex,
 };
 use telar_core::seat::{SeatHolder, SeatId, SeatKey, SeatLabels, SeatRecord};
-use telar_core::trail::{Entry, Fact, Seq, TrailStore, WorkOutcome};
+use telar_core::trail::{Entry, Fact, MessageOrigin, Seq, TrailStore, WorkOutcome};
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_scenario::explore::stranded_cases;
@@ -60,6 +60,7 @@ pub(super) struct ActiveSeatInfo {
     pub binding: SeatKey,
     pub work: SeatWork,
     pub cases: Vec<CaseId>,
+    pub work_cases: Vec<CaseId>,
     pub debt_lines: Vec<String>,
     pub unread_lines: Vec<UnreadLine>,
     pub wake_debts: Vec<ExactJson>,
@@ -68,6 +69,7 @@ pub(super) struct ActiveSeatInfo {
 pub(super) struct BuiltSeatWork {
     pub work: SeatWork,
     pub cases: Vec<CaseId>,
+    pub work_cases: Vec<CaseId>,
     pub debt_lines: Vec<String>,
     pub unread_lines: Vec<UnreadLine>,
     pub wake_debts: Vec<ExactJson>,
@@ -1461,6 +1463,7 @@ fn refresh_seat_work(ctx: &mut SeatPassCtx<'_>) -> Result<(), String> {
     let built = build_seat_work(&ctx.trail.engine, seat_id.as_str(), &debts, &messages);
     ctx.seat.work = built.work;
     ctx.seat.cases = built.cases;
+    ctx.seat.work_cases = built.work_cases;
     ctx.seat.debt_lines = built.debt_lines;
     ctx.seat.unread_lines = built.unread_lines;
     ctx.seat.wake_debts = built.wake_debts;
@@ -1674,29 +1677,51 @@ fn seat_runner_id<'a>(c: &'a HostConfig, role: &str) -> Option<&'a str> {
         .or_else(|| c.seating.effective_runner(role))
 }
 
+fn runtime_idle_snapshot(ctx: &SeatPassCtx<'_>, id: &str, completed_turns: u64) -> ThreadSnapshot {
+    ThreadSnapshot {
+        id: id.to_owned(),
+        title: format!(
+            "telar {} {} · {}",
+            ctx.config.name, ctx.seat.id, ctx.seat.role
+        ),
+        status: ThreadStatus::Idle,
+        turn_marker: format!("turn:{completed_turns}"),
+    }
+}
+
 fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let mut state = read_seat_state(ctx.home, &ctx.seat.id)?;
     let sref = seat_ref(ctx, &mut state)?;
-    if seat_backoff_status(ctx, ctx.clock.now_utc_ms().as_i64())?.0 || !sync_and_refresh_seat(ctx)?
-    {
+    let now = ctx.clock.now_utc_ms();
+    let (backed_off, has_error) = seat_backoff_status(ctx, now.as_i64())?;
+    if backed_off || !sync_and_refresh_seat(ctx)? {
         return Ok(());
     }
     let prev = ctx.home.read_turn(&ctx.seat.id)?;
     let relaunch = state.last_state == RunnerState::Working;
     if !relaunch && let Some(id) = sref {
-        let s = &ctx.seat;
-        let snap = ThreadSnapshot {
-            id: id.clone(),
-            title: format!("telar {} {} · {}", ctx.config.name, s.id, s.role),
-            status: ThreadStatus::Idle,
-            turn_marker: format!("turn:{}", state.completed_turns),
-        };
+        if !has_error
+            && can_skip_idle_poll(
+                &state,
+                prev.as_ref(),
+                &ctx.seat,
+                (&id, &ctx.config.name, now),
+            )?
+        {
+            return Ok(());
+        }
+        let snap = runtime_idle_snapshot(ctx, &id, state.completed_turns);
         return apply_pass_outcome(ctx, &id, &mut state, prev.as_ref(), &snap);
     }
-    state.last_state = RunnerState::Idle;
+    if relaunch {
+        state.last_state = RunnerState::Idle;
+        state.in_flight_cases.clear();
+        write_seat_state(ctx.home, &ctx.seat.id, &state)?;
+    }
     if !ctx.seat.work.has_work() {
-        if relaunch {
-            write_seat_state(ctx.home, &ctx.seat.id, &state)?;
+        if let Some(id) = sref {
+            let snap = runtime_idle_snapshot(ctx, &id, state.completed_turns);
+            return apply_pass_outcome(ctx, &id, &mut state, prev.as_ref(), &snap);
         }
         return Ok(clear_initial_empty_work(ctx, prev.as_ref())?);
     }
@@ -1715,7 +1740,7 @@ fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
 type WakeMeta<'a> = (Option<&'a TurnRecord>, Option<&'a str>, &'a str);
 type RuntimeWakeMeta<'a> = (Option<&'a TurnRecord>, WakeKind, &'a str);
 type RefreshedWake = (WakeKind, String);
-type FinishTurnInputs<'a> = (u64, &'a [CaseId], TurnRecord, &'a AcpRunOut);
+type FinishTurnInputs<'a> = (u64, u64, &'a [CaseId], TurnRecord, &'a AcpRunOut);
 
 enum ProfileTurnStep {
     Done,
@@ -1919,6 +1944,68 @@ fn run_runtime_turn(
     fail_all_profiles_limited(ctx, state, (prev, cur_digest.as_str()), last_limited)
 }
 
+fn seat_authored_case(entry: &Entry, seat: &SeatId) -> Option<CaseId> {
+    if let Fact::AnswerRecorded {
+        case_id, seat_id, ..
+    }
+    | Fact::MessageRead {
+        case_id, seat_id, ..
+    }
+    | Fact::MessageAcked {
+        case_id, seat_id, ..
+    } = entry.fact()
+    {
+        return (seat_id == seat).then(|| case_id.clone());
+    }
+    if let Fact::MessageRecorded {
+        case_id,
+        origin: MessageOrigin::DirectSeat { from_seat },
+        ..
+    } = entry.fact()
+    {
+        return (from_seat == seat).then(|| case_id.clone());
+    }
+    if let Fact::CaseWaitRecorded {
+        case_id, by_seat, ..
+    }
+    | Fact::CaseWithdrawn {
+        case_id, by_seat, ..
+    } = entry.fact()
+    {
+        return (by_seat == seat).then(|| case_id.clone());
+    }
+    if let Fact::CaseOpened { case_id, .. } = entry.fact() {
+        let p = entry.provenance();
+        let owned = p.reference() == Some(seat.as_str()) || p.source() == seat.as_str();
+        return owned.then(|| case_id.clone());
+    }
+    None
+}
+
+fn served_runtime_turn_cases(
+    ctx: &SeatPassCtx<'_>,
+    start_seq: u64,
+    woken: &[CaseId],
+) -> Result<Vec<CaseId>, String> {
+    if matches!(ctx.seat.binding, SeatKey::Case { .. }) {
+        return Ok(woken.to_vec());
+    }
+    let seat_id = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    let store = ctx.trail.engine.store();
+    let stored = Seq::new(start_seq)
+        .map_or_else(|| store.read_all(), |after| store.read_since(after))
+        .map_err(|e| format!("TRAIL_ERROR: {e}"))?;
+    let mut served: BTreeSet<CaseId> = woken.iter().cloned().collect();
+    for raw in stored {
+        if let Ok(entry) = raw.check()
+            && let Some(cid) = seat_authored_case(&entry, &seat_id)
+        {
+            served.insert(cid);
+        }
+    }
+    Ok(served.into_iter().collect())
+}
+
 fn execute_one_profile_turn(
     ctx: &mut SeatPassCtx<'_>,
     profile: &ProfileConfig,
@@ -1927,7 +2014,7 @@ fn execute_one_profile_turn(
     rec_opt: Option<TurnRecord>,
 ) -> Result<ProfileTurnStep, SeatPassError> {
     let tb = state.completed_turns;
-    let woken = normalize_case_ids(&ctx.seat.cases);
+    let woken = normalize_case_ids(&ctx.seat.work_cases);
     let sref = profile_session_ref(ctx, state, profile);
     let prompt = runtime_turn_prompt(ctx, sref.as_deref(), kind, digest)?;
     let (seat, timeout) = (seat_context(ctx), ctx.config.seating.wake_timeout_ms);
@@ -1948,6 +2035,7 @@ fn execute_one_profile_turn(
         (sref.as_deref(), digest, tb),
         (&woken, rec_opt),
     )?;
+    ctx.registry.record_spawn();
     let mut hooks = RuntimeTurnHooks {
         ctx,
         state,
@@ -1961,7 +2049,7 @@ fn execute_one_profile_turn(
         profile,
         state,
         (prev, sref.as_deref(), digest),
-        (tb, &woken, rec, &out),
+        (tb, start_seq, &woken, rec, &out),
     )
 }
 
@@ -1970,9 +2058,10 @@ fn finish_profile_turn(
     profile: &ProfileConfig,
     state: &mut SeatRunnerState,
     (prev, sref, digest): WakeMeta<'_>,
-    (tb, woken, mut rec, out): FinishTurnInputs<'_>,
+    (tb, start_seq, woken, mut rec, out): FinishTurnInputs<'_>,
 ) -> Result<ProfileTurnStep, SeatPassError> {
-    let next = (woken, tb.saturating_add(1));
+    let served = served_runtime_turn_cases(ctx, start_seq, woken)?;
+    let next = (served.as_slice(), tb.saturating_add(1));
     let pair = (ctx.registry, &ctx.trail.engine);
     let (rep, turn_outcome) = match finish_acp_turn(pair, (&ctx.seat.id, profile), next, out) {
         Ok(r) => r,
@@ -1986,8 +2075,8 @@ fn finish_profile_turn(
             .profile_sessions
             .insert(profile.key(), rep.runner_ref.clone());
     }
-    let delta = record_on_trail(ctx, &rep, woken, state)?;
-    state.apply_wake_for_cases_with_delta(&rep, seat_case_strings(woken), &delta);
+    let delta = record_on_trail(ctx, &rep, &served, state)?;
+    state.apply_wake_for_cases_with_delta(&rep, seat_case_strings(&served), &delta);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
     match turn_outcome {
         AcpTurnOutcome::Done | AcpTurnOutcome::Asked => {
@@ -3188,7 +3277,7 @@ fn collect_unread_work(
     engine: &Engine<SqliteTrailStore, ManualClock>,
     seat: &str,
     messages: &[SeatMessage],
-    cases: &mut BTreeSet<CaseId>,
+    (cases, active_cases): (&mut BTreeSet<CaseId>, &mut BTreeSet<CaseId>),
 ) -> (Vec<ExactJson>, Vec<UnreadLine>) {
     let mut unread_items = Vec::new();
     let mut unread_lines = Vec::new();
@@ -3200,6 +3289,7 @@ fn collect_unread_work(
             unread_lines.push(format_unread_line(msg, rendered));
             if !is_self_stuck_notice(engine, msg, seat) {
                 cases.insert(msg.case_id.clone());
+                active_cases.insert(msg.case_id.clone());
                 unread_items.push(unread_exact_json(msg, rendered));
             }
         }
@@ -3213,11 +3303,9 @@ pub(super) fn build_seat_work(
     debts: &[OpenDebt],
     messages: &[SeatMessage],
 ) -> BuiltSeatWork {
-    let mut debt_items = Vec::new();
-    let mut debt_lines = Vec::new();
-    let mut standing_debts = Vec::new();
-    let mut wake_debts = Vec::new();
-    let mut cases = BTreeSet::new();
+    let (mut debt_items, mut debt_lines) = (Vec::new(), Vec::new());
+    let (mut standing_debts, mut wake_debts) = (Vec::new(), Vec::new());
+    let (mut cases, mut active_cases) = (BTreeSet::new(), BTreeSet::new());
     for debt in debts {
         if !debt.is_waiting() {
             continue;
@@ -3226,15 +3314,23 @@ pub(super) fn build_seat_work(
         let item = debt_exact_json(engine, debt);
         if debt.is_standing() {
             standing_debts.push(item.clone());
+        } else {
+            active_cases.insert(debt.case_id().clone());
         }
         debt_items.push(item);
         debt_lines.push(describe_debt(debt));
         wake_debts.push(wake_debt_json(debt));
     }
-    let (unread_items, unread_lines) = collect_unread_work(engine, seat, messages, &mut cases);
+    let (unread_items, unread_lines) =
+        collect_unread_work(engine, seat, messages, (&mut cases, &mut active_cases));
     let standing_only = !debt_items.is_empty()
         && unread_items.is_empty()
         && standing_debts.len() == debt_items.len();
+    let work_cases = if active_cases.is_empty() {
+        cases.iter().cloned().collect()
+    } else {
+        active_cases.into_iter().collect()
+    };
     BuiltSeatWork {
         work: SeatWork {
             seat: seat.to_owned(),
@@ -3244,6 +3340,7 @@ pub(super) fn build_seat_work(
             standing_debts,
         },
         cases: cases.into_iter().collect(),
+        work_cases,
         debt_lines,
         unread_lines,
         wake_debts,

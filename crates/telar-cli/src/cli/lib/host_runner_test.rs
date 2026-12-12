@@ -17,6 +17,7 @@ fn seat_info(debts: Vec<ExactJson>) -> ActiveSeatInfo {
             standing_debts: Vec::new(),
         },
         cases: Vec::new(),
+        work_cases: Vec::new(),
         debt_lines: Vec::new(),
         unread_lines: Vec::new(),
         wake_debts: Vec::new(),
