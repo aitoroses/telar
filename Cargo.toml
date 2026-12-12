@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "6.28.0"
+version = "6.29.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/aitoroses/telar"
 edition = "2024"
