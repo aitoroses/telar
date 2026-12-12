@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.31.0](https://github.com/aitoroses/telar/compare/v6.30.0...v6.31.0) (2026-12-12)
+
+
+### Features
+
+* **attach:** telar attach holds a seat on the terminal surface ([#617](https://github.com/aitoroses/telar/issues/617)) ([d5f652d](https://github.com/aitoroses/telar/commit/d5f652d716111c7e840c9825ffdca39fab738311)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.30.0](https://github.com/aitoroses/telar/compare/v6.29.0...v6.30.0) (2026-12-12)
 
 
