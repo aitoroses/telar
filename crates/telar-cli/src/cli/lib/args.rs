@@ -190,7 +190,7 @@ pub(super) enum Verb {
     },
     #[command(
         about = "Case-centred status: your turn, stuck, running, and waiting cases",
-        after_help = "Examples:\n  telar status\n  telar status --all\n  telar status --since 1d\n  telar status --check\n  telar status --json"
+        after_help = "Examples:\n  telar status\n  telar status --all\n  telar status --since 1d\n  telar status --check\n  telar status --json\n  telar status --surface telar.std/surface/terminal/1 --watch"
     )]
     Status {
         #[arg(long, help = "Show every registered instance")]
@@ -210,6 +210,14 @@ pub(super) enum Verb {
         watch: bool,
         #[arg(long, help = "Print JSON")]
         json: bool,
+        #[arg(
+            long,
+            value_name = "ID",
+            value_parser = clap::builder::NonEmptyStringValueParser::new(),
+            conflicts_with_all = ["all", "since", "check", "json"],
+            help = "Print one instance's inbox as the installation's surface ID projects it"
+        )]
+        surface: Option<String>,
     },
     #[command(
         about = "List or run a view the installation declares",

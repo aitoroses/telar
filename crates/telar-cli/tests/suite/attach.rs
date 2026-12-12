@@ -138,6 +138,14 @@ sys.exit(cfg.get("exitCode", 0))
         w.xdg[2].join("telar/acme/holds/s-000001.json")
     }
 
+    fn surface_rows(w: &World) -> Vec<String> {
+        let out = w.telar().args(["status", "--surface", TERMINAL]).output();
+        let out = out.unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        text.lines().skip(1).map(ToOwned::to_owned).collect()
+    }
+
     fn latest_seat_held(w: &World) -> Option<String> {
         w.payloads("seat-bound")
             .last()
@@ -506,10 +514,13 @@ sys.exit(cfg.get("exitCode", 0))
             let st_txt =
                 String::from_utf8(w.telar().arg("status").output().unwrap().stdout).unwrap();
             assert!(st_txt.contains("held") && st_txt.contains(TERMINAL));
+            let held_row = format!("  held  reviewer  c-000001  on {TERMINAL}");
+            assert!(surface_rows(&w).contains(&held_row), "{held_row}");
             drop(rel);
             assert!(attach.join().unwrap().status.success());
         });
         assert_eq!(latest_seat_held(&w), None);
+        assert!(!surface_rows(&w).iter().any(|row| row.contains("held")));
         let stray = hold_file_path(&w);
         fs::create_dir_all(stray.parent().unwrap()).unwrap();
         let body = format!(

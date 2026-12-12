@@ -63,6 +63,7 @@ mod secrets;
 mod send;
 mod show;
 mod sources;
+mod status_surface;
 mod status_view;
 mod suite;
 mod turn_pool;
@@ -108,6 +109,8 @@ use self::retire::cmd_retire;
 use self::send::{SendArgs, cmd_send};
 pub use self::show::watch_show_with_source;
 use self::show::{ShowArgs, cmd_show};
+pub use self::status_surface::watch_status_surface_with_source;
+use self::status_surface::{SurfaceCmd, cmd_status_surface, status_needs_host};
 pub use self::status_view::watch_status_with_source;
 use self::status_view::{CheckMode, StatusCmd, StatusScope, cmd_bare, cmd_status};
 use self::suite::cmd_test;
@@ -170,6 +173,7 @@ enum Command {
     Reply(ReplyArgs),
     Show(ShowArgs),
     Status(StatusCmd),
+    StatusSurface(SurfaceCmd),
     CheckAll { format: Format },
     QueryAll(QueryArgs),
     HostAll(HostMode),
@@ -272,6 +276,7 @@ const fn format_of(command: &Command) -> Format {
         Command::Reply(args) => args.format(),
         Command::QueryAll(args) | Command::InConfig(ConfigVerb::Query(args)) => args.format(),
         Command::Home
+        | Command::StatusSurface(_)
         | Command::Init(_)
         | Command::Use(_)
         | Command::Pause(_)
@@ -413,10 +418,19 @@ fn status_cmd(verb: Verb) -> Command {
         check,
         watch,
         json,
+        surface,
     } = verb
     else {
         return Command::Home;
     };
+    let watch = if watch {
+        WatchMode::Watch
+    } else {
+        WatchMode::Once
+    };
+    if let Some(surface) = surface {
+        return Command::StatusSurface(SurfaceCmd { surface, watch });
+    }
     Command::Status(StatusCmd {
         scope: if all {
             StatusScope::All
@@ -429,11 +443,7 @@ fn status_cmd(verb: Verb) -> Command {
         } else {
             CheckMode::Normal
         },
-        watch: if watch {
-            WatchMode::Watch
-        } else {
-            WatchMode::Once
-        },
+        watch,
         format: if json { Format::Json } else { Format::Text },
     })
 }
@@ -535,6 +545,7 @@ fn dispatch<O: Write, E: Write>(
         Command::Reply(reply_args) => cmd_reply(&reply_args, cli_env, streams),
         Command::Show(show_args) => cmd_show(&show_args, cli_env, streams),
         Command::Status(status_cmd) => cmd_status(&status_cmd, cli_env, streams),
+        Command::StatusSurface(cmd) => cmd_status_surface(&cmd, cli_env, streams),
         Command::CheckAll { format } => cmd_check_all(format, cli_env, streams),
         Command::QueryAll(query_args) => cmd_query_all(&query_args, cli_env, streams),
         Command::HostAll(mode) => cmd_host_all(mode, cli_env, streams),
@@ -589,6 +600,9 @@ fn authorize_seat_command(command: &Command, cli_env: &CliEnv) -> Result<(), Ref
         && target != &address.installation
     {
         return Err(foreign_verb_refusal(&address, target));
+    }
+    if matches!(command, Command::StatusSurface(_)) {
+        return Err(status_needs_host());
     }
     let Some(target) = cli_env.explicit_instance.as_deref() else {
         return Ok(());
@@ -696,6 +710,7 @@ fn validate_instance_flag_target(command: &Command, instance: &str) -> Result<()
         | Command::Withdraw(_)
         | Command::Ask(_)
         | Command::Reply(_)
+        | Command::StatusSurface(_)
         | Command::Status(StatusCmd {
             scope: StatusScope::Single,
             ..

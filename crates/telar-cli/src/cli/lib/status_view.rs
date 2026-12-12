@@ -19,6 +19,7 @@ use super::show::{
     StuckDetail, append_missing_note, stranded_map_with_detail, transient_retry_note,
     waiting_check_note,
 };
+use super::status_surface::status_needs_host;
 use super::watch::{
     StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, WatchTarget, open_watcher,
     run_loop, run_loop_with, status_key,
@@ -77,6 +78,7 @@ pub(super) struct StatusCmd {
 }
 
 type ParsedSince = (String, TimestampMs);
+type Entries = Vec<RegisteredEntry>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LockState {
@@ -91,7 +93,7 @@ enum TrailHealth {
 }
 
 #[derive(Default)]
-struct SinceCounts {
+pub(super) struct SinceCounts {
     opened: usize,
     closed: usize,
     cancelled: usize,
@@ -279,10 +281,10 @@ fn parse_since_opt(raw: Option<&str>, now: TimestampMs) -> Result<Option<ParsedS
 }
 
 #[derive(Clone, Copy)]
-struct InspectOpts {
-    cutoff: Option<TimestampMs>,
-    check_mode: CheckMode,
-    now: TimestampMs,
+pub(super) struct InspectOpts {
+    pub cutoff: Option<TimestampMs>,
+    pub check_mode: CheckMode,
+    pub now: TimestampMs,
 }
 
 fn build_status_doc(
@@ -318,7 +320,7 @@ fn build_status_doc(
     }))
 }
 
-fn resolve_entries(scope: StatusScope, cli_env: &CliEnv) -> Result<Vec<RegisteredEntry>, Refusal> {
+pub(super) fn resolve_entries(scope: StatusScope, cli_env: &CliEnv) -> Result<Entries, Refusal> {
     if scope == StatusScope::All {
         authorize_cross_instance(cli_env)?;
         return InstallationHome::list_registered(cli_env)
@@ -326,11 +328,7 @@ fn resolve_entries(scope: StatusScope, cli_env: &CliEnv) -> Result<Vec<Registere
     }
     let context = Context::resolve(cli_env)?;
     if context.seat().is_some() {
-        return Err(cli_refusal(
-            "STATUS_NEEDS_HOST",
-            "the host view shows every case, and a seat sees only its own view",
-            "Run telar show for this seat's view, or telar status without TELAR_SEAT.",
-        ));
+        return Err(status_needs_host());
     }
     if let Context::Config(dir) = &context {
         return resolve_status_config_dir(dir, cli_env);
@@ -473,7 +471,7 @@ fn inspect_invalid(
     }
 }
 
-fn inspect_instance(
+pub(super) fn inspect_instance(
     reg: &RegisteredInstance,
     opts: InspectOpts,
     counts: &mut SinceCounts,
