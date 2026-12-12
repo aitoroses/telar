@@ -475,7 +475,7 @@ export interface RosterDecl {
   readonly caps: Rec<number>;
   readonly spendCapUsd?: number;
   readonly grants: Rec<GranteeGrantsDecl>;
-  readonly slots?: Rec<number>;
+  readonly slots?: Rec<number | { readonly limit: number; readonly reserved: number }>;
 }
 
 export interface HooksDecl {

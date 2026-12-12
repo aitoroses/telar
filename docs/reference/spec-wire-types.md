@@ -642,7 +642,7 @@ Seat-binding scope rule (`"case"`, `"all"`, `"field"`, or `"ancestor"`) in [`Ros
 ```ts
 import type { GranteeGrantsDecl, RoleBindingDecl, RosterDecl, SeatBindingDecl } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<RosterDecl, { readonly seating: Readonly<Record<string, SeatBindingDecl>>; readonly bindings?: Readonly<Record<string, RoleBindingDecl>>; readonly caps: Readonly<Record<string, number>>; readonly spendCapUsd?: number; readonly grants: Readonly<Record<string, GranteeGrantsDecl>>; readonly slots?: Readonly<Record<string, number>> }> = true;
+export const check: Eq<RosterDecl, { readonly seating: Readonly<Record<string, SeatBindingDecl>>; readonly bindings?: Readonly<Record<string, RoleBindingDecl>>; readonly caps: Readonly<Record<string, number>>; readonly spendCapUsd?: number; readonly grants: Readonly<Record<string, GranteeGrantsDecl>>; readonly slots?: Readonly<Record<string, number | { readonly limit: number; readonly reserved: number }>> }> = true;
 ```
 
 Compiled roster section of [`TelarSpecV1`](#telarspecv1)`.roster`, lowered from [`RosterInput`](spec-types.md#rosterinput) with `seating`, optional `bindings`, `caps`, optional `spendCapUsd`, `grants`, and optional named [slot](../learn/02-protocols-and-needs.md#slot) `slots`. See [Seat](../learn/03-roles-seats-and-views.md#seat) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).

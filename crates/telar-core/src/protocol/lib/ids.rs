@@ -1,7 +1,8 @@
-use super::jcs::{ExactJson, JsonInteger, sha256_hex};
+use super::jcs::{ExactJson, JsonInteger, JsonNumber, sha256_hex};
 use core::fmt;
 use core::num::NonZeroU32;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -295,7 +296,29 @@ branded_id!(BoundName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(SlotName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-pub struct SlotLimit(JsonInteger);
+#[serde(into = "SlotWire")]
+pub struct SlotLimit(JsonInteger, Option<JsonInteger>);
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum SlotWire {
+    Total(JsonInteger),
+    Reserved {
+        limit: JsonInteger,
+        reserved: JsonInteger,
+    },
+}
+
+impl From<SlotLimit> for SlotWire {
+    fn from(value: SlotLimit) -> Self {
+        value
+            .1
+            .map_or(Self::Total(value.0), |reserved| Self::Reserved {
+                limit: value.0,
+                reserved,
+            })
+    }
+}
 
 impl SlotLimit {
     #[must_use]
@@ -305,12 +328,48 @@ impl SlotLimit {
 
     #[must_use]
     pub fn from_json_integer(value: JsonInteger) -> Option<Self> {
-        value.is_positive().then_some(Self(value))
+        value.is_positive().then_some(Self(value, None))
     }
 
     #[must_use]
     pub fn from_exact(value: &ExactJson) -> Option<Self> {
+        if let Some(fields) = value.as_object() {
+            if fields.len() != 2 {
+                return None;
+            }
+            return Self::with_reserve(
+                JsonInteger::from_exact(fields.get("limit")?)?,
+                JsonInteger::from_exact(fields.get("reserved")?)?,
+            );
+        }
         JsonInteger::from_exact(value).and_then(Self::from_json_integer)
+    }
+
+    fn with_reserve(limit: JsonInteger, reserved: JsonInteger) -> Option<Self> {
+        (limit.is_positive() && reserved.as_i64() >= 0 && reserved <= limit)
+            .then_some(Self(limit, Some(reserved)))
+    }
+
+    #[must_use]
+    pub fn reserved(self) -> u64 {
+        self.1.and_then(JsonInteger::to_u64).unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn to_exact(self) -> ExactJson {
+        let total = ExactJson::Number(JsonNumber::from_json_integer(self.0));
+        self.1.map_or_else(
+            || total.clone(),
+            |reserved| {
+                ExactJson::Object(BTreeMap::from([
+                    ("limit".to_owned(), total.clone()),
+                    (
+                        "reserved".to_owned(),
+                        ExactJson::Number(JsonNumber::from_json_integer(reserved)),
+                    ),
+                ]))
+            },
+        )
     }
 
     #[must_use]
@@ -326,8 +385,11 @@ impl SlotLimit {
 
 impl<'de> Deserialize<'de> for SlotLimit {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::from_json_integer(JsonInteger::deserialize(deserializer)?)
-            .ok_or_else(|| D::Error::custom("slot limit must be positive"))
+        match SlotWire::deserialize(deserializer)? {
+            SlotWire::Total(value) => Self::from_json_integer(value),
+            SlotWire::Reserved { limit, reserved } => Self::with_reserve(limit, reserved),
+        }
+        .ok_or_else(|| D::Error::custom("invalid slot capacity or reserve"))
     }
 }
 

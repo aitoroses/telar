@@ -117,7 +117,7 @@ export interface RosterInput<
   readonly caps: Rec<number>;
   readonly spendCapUsd?: number | undefined;
   readonly grants?: Rec<GranteeGrantsDecl> | undefined;
-  readonly slots?: Rec<number> | undefined;
+  readonly slots?: RosterDecl["slots"];
 }
 
 export interface InstallationInput<
@@ -1947,14 +1947,21 @@ function lowerRoster(
       grants[k] = lowerGranteeGrants(v, `roster.grants.${k}`, k, githubTokenOwners);
     }
   }
-  const slots: Record<string, number> = {};
+  const slots: Record<string, NonNullable<RosterDecl["slots"]>[string]> = {};
   if (roster.slots !== undefined) {
     for (const [k, v] of Object.entries(roster.slots)) {
       checkId(k, `roster.slots.${k}`);
       if (!declaredSlots.has(k)) {
         fail(`roster.slots.${k}`, `unknown slot ${JSON.stringify(k)}`);
       }
-      slots[k] = checkPositiveInt(v, `roster.slots.${k}`);
+      const path = `roster.slots.${k}`;
+      if (typeof v === "number") slots[k] = checkPositiveInt(v, path);
+      else {
+        const limit = checkPositiveInt(v.limit, path + ".limit");
+        if (!Number.isSafeInteger(v.reserved) || v.reserved < 0 || v.reserved > limit)
+          fail(path + ".reserved", "expected an integer from zero through the slot limit");
+        slots[k] = { limit, reserved: v.reserved };
+      }
     }
   }
   return {

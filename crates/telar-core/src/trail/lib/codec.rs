@@ -723,12 +723,7 @@ fn write_adoption_slots(
     }
     let encoded = slots
         .iter()
-        .map(|(name, limit)| {
-            (
-                name.as_str().to_owned(),
-                ExactJson::Number(JsonNumber::from_json_integer(limit.as_json_integer())),
-            )
-        })
+        .map(|(name, limit)| (name.as_str().to_owned(), limit.to_exact()))
         .collect();
     map.insert("slots".to_owned(), ExactJson::Object(encoded));
 }
