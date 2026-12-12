@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.30.0](https://github.com/aitoroses/telar/compare/v6.29.0...v6.30.0) (2026-12-12)
+
+
+### Features
+
+* **acp:** the host pass tears down a stalled ACP turn after the cancel grace ([#616](https://github.com/aitoroses/telar/issues/616)) ([6c1e650](https://github.com/aitoroses/telar/commit/6c1e65036f74079fc8a5222c0db7f6a01cd024cf)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.29.0](https://github.com/aitoroses/telar/compare/v6.28.0...v6.29.0) (2026-12-12)
 
 
