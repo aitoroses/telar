@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.33.0](https://github.com/aitoroses/telar/compare/v6.32.2...v6.33.0) (2026-12-12)
+
+
+### Features
+
+* **core,cli,view,store:** telar reply answers an open telar ask question ([#635](https://github.com/aitoroses/telar/issues/635)) ([055c136](https://github.com/aitoroses/telar/commit/055c136c85a9a7d3c33fe92422a4ebe2094ff3aa)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.32.2](https://github.com/aitoroses/telar/compare/v6.32.1...v6.32.2) (2026-12-12)
 
 
