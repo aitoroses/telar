@@ -67,7 +67,7 @@ jobs:
           path: ~/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu
           key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
       - if: steps.affected.outputs.code == 'true' && matrix.recipe != 'hygiene' && steps.rustup.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: "1.100.0"
           components: clippy, rustfmt
@@ -129,7 +129,7 @@ jobs:
           path: ~/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu
           key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
       - if: steps.affected.outputs.code == 'true' && steps.rustup.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: "1.100.0"
           components: clippy, rustfmt
