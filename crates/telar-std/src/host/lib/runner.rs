@@ -395,6 +395,8 @@ pub struct SeatRunnerState {
     pub active_pgid: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub launch_unresolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_conflict: Option<String>,
 }
 
 impl SeatRunnerState {
@@ -408,12 +410,7 @@ impl SeatRunnerState {
         delta: &SpillDelta,
     ) {
         let parts = partition_holder(holder);
-        for key in parts.trail.keys() {
-            if !delta.spilled.contains_key(key) {
-                self.runtime_state.remove(key);
-            }
-        }
-        for key in &delta.cleared {
+        for key in parts.trail.keys().chain(&delta.cleared) {
             if !delta.spilled.contains_key(key) {
                 self.runtime_state.remove(key);
             }

@@ -109,6 +109,9 @@ pub(super) fn launch_guard(
     state: &SeatRunnerState,
 ) -> Result<TurnGuard, SeatPassError> {
     let seat = ctx.seat.id.as_str();
+    if let Some(blocked) = &state.completion_conflict {
+        return Err(SeatPassError::Runner(blocked.clone()));
+    }
     let sid = SeatId::new(seat).map_err(|e| format!("HOST_ERROR: {e}"))?;
     let guard =
         SeatHistory::read(ctx.trail.engine.store(), &sid)?.guard(seat, state.completed_turns)?;
@@ -145,11 +148,24 @@ fn project(launch: &TurnRecord, work: &Work, n: u64) -> TurnRecord {
         Some(outcome @ (WorkOutcome::Failed | WorkOutcome::Limited)) => {
             let ended = format!("COMPLETION_RECOVERED: turn {n} ended {}", outcome.as_str());
             (rec.phase, rec.reason) = (TurnPhase::WakeFailed, Some(StuckReason::WakeFailed(ended)));
-            (rec.notified_episode, rec.started_at_ms) = (None, None);
+            rec.notified_episode = None;
         }
         Some(WorkOutcome::Done | WorkOutcome::Cancelled) | None => {}
     }
     rec
+}
+
+const fn settled_phase(work: &Work) -> TurnPhase {
+    match work.outcome {
+        Some(WorkOutcome::Asked) => TurnPhase::Asked,
+        Some(WorkOutcome::Failed | WorkOutcome::Limited) => TurnPhase::WakeFailed,
+        Some(WorkOutcome::Done | WorkOutcome::Cancelled) | None => TurnPhase::Woken,
+    }
+}
+
+fn explains(launch: &TurnRecord, work: &Work, n: u64) -> bool {
+    launch.phase == TurnPhase::Woken
+        || (launch.phase == settled_phase(work) && project(launch, work, n) == *launch)
 }
 
 fn is_launch_of(rec: &TurnRecord, n: u64, last: RunnerState) -> bool {
@@ -167,29 +183,34 @@ fn is_launch_of(rec: &TurnRecord, n: u64, last: RunnerState) -> bool {
     }
 }
 
-fn check_match(seat: &str, state: &SeatRunnerState, work: &Work) -> Result<(), SeatPassError> {
-    let profile = work.profile.as_ref().map_or("", NonEmptyString::as_str);
-    let session = work.session.as_ref().map(NonEmptyString::as_str);
-    if let Some(saved) = state.profile_sessions.get(profile)
-        && Some(saved.as_str()) != session
-    {
-        let detail = format!("{} ran on another session than {saved}", work.id);
-        return Err(SeatPassError::Runner(conflict(seat, &detail)));
-    }
-    let limited = work.outcome == Some(WorkOutcome::Limited);
-    if limited
+fn cooled(state: &SeatRunnerState, profile: &str, launch: &TurnRecord) -> bool {
+    let saved = state.profile_retry_after_ms.get(profile).copied();
+    let fresh = saved
+        .zip(launch.started_at_ms)
+        .is_some_and(|(until, at)| until > at);
+    fresh
         && state
             .lease
             .as_ref()
-            .is_some_and(|l| l.limited_until.is_none())
-    {
-        let detail = format!(
-            "{} was limited and its grant has no recorded deadline",
-            work.id
-        );
-        return Err(SeatPassError::Runner(conflict(seat, &detail)));
-    }
-    Ok(())
+            .is_none_or(|l| l.limited_until.is_some())
+}
+
+fn check_match(
+    seat: &str,
+    state: &SeatRunnerState,
+    (launch, work): (&TurnRecord, &Work),
+) -> Result<(), SeatPassError> {
+    let profile = work.profile.as_ref().map_or("", NonEmptyString::as_str);
+    let session = work.session.as_ref().map(NonEmptyString::as_str);
+    let saved = state.profile_sessions.get(profile);
+    let detail = if let Some(saved) = saved.filter(|s| Some(s.as_str()) != session) {
+        format!("{} ran on another session than {saved}", work.id)
+    } else if work.outcome == Some(WorkOutcome::Limited) && !cooled(state, profile, launch) {
+        format!("{} was limited and its cooldown was not saved", work.id)
+    } else {
+        return Ok(());
+    };
+    Err(SeatPassError::Runner(conflict(seat, &detail)))
 }
 
 fn apply_repair(
@@ -231,36 +252,83 @@ fn recover_turn(
         return Err(SeatPassError::Runner(conflict(seat, detail)));
     };
     let prev = home.read_turn(seat)?;
-    let launch = prev.filter(|p| is_launch_of(p, n, state.last_state));
+    let launch = prev
+        .clone()
+        .filter(|p| is_launch_of(p, n, state.last_state));
     if !seat_has_runtime_provenance(rec, state) || (!working && launch.is_none()) || n == 0 {
         return Ok(());
+    }
+    let block = |detail: String| Err(SeatPassError::Runner(conflict(seat, &detail)));
+    if let Some(other) = prev.filter(|p| p.seat != seat) {
+        return block(format!("its turn record names seat {}", other.seat));
     }
     let history = SeatHistory::read(store, sid)?;
     history.later_than(seat, n)?;
     let Some(work) = history.turns.get(&n) else {
-        return Ok(());
+        let unproven = format!("turn {n} is counted but no work commits it");
+        return if working { Ok(()) } else { block(unproven) };
     };
-    let Some(launch) = launch.filter(|l| l.phase == TurnPhase::Woken || project(l, work, n) == *l)
-    else {
-        let detail = format!("{} is committed without its launch record", work.id);
-        return Err(SeatPassError::Runner(conflict(seat, &detail)));
+    let Some(launch) = launch.filter(|l| explains(l, work, n)) else {
+        return block(format!(
+            "{} is committed without its launch record",
+            work.id
+        ));
     };
-    check_match(seat, state, work)?;
+    check_match(seat, state, (&launch, work))?;
     apply_repair(home, (seat, n), (state, &launch, work))
+}
+
+fn recover_seat_turn(
+    stores: (&SqliteTrailStore, &InstallationHome),
+    seat: (&SeatId, &SeatRecord),
+    state: &mut SeatRunnerState,
+) -> Result<(), SeatPassError> {
+    let found = recover_turn(stores, seat, state);
+    let blocked = match &found {
+        Err(SeatPassError::Runner(e) | SeatPassError::Host(e)) => Some(e.clone()),
+        Err(SeatPassError::StuckWake) | Ok(()) => None,
+    };
+    if blocked != state.completion_conflict {
+        state.completion_conflict = blocked;
+        write_seat_state(stores.1, seat.0.as_str(), state)?;
+    }
+    found
+}
+
+fn recover_unsettled_turn(
+    stores: (&SqliteTrailStore, &InstallationHome),
+    seat: (&SeatId, &SeatRecord),
+    state: &mut SeatRunnerState,
+) -> Result<(), SeatPassError> {
+    let settled = state.last_state != RunnerState::Working && state.lease.is_none();
+    if settled && state.completion_conflict.is_none() {
+        return Ok(());
+    }
+    recover_seat_turn(stores, seat, state)
+}
+
+pub(super) fn blocks_settlement(
+    stores: (&SqliteTrailStore, &InstallationHome),
+    seat: (&SeatId, &SeatRecord),
+    (state, err): (&mut SeatRunnerState, &mut impl Write),
+) -> Result<bool, String> {
+    let Err(SeatPassError::Runner(e) | SeatPassError::Host(e)) =
+        recover_unsettled_turn(stores, seat, state)
+    else {
+        return Ok(false);
+    };
+    report_seat_failure(err, seat.0.as_str(), &e).map(|()| true)
 }
 
 pub(super) fn recover_dispatched_turn(
     ctx: &SeatPassCtx<'_>,
     state: &mut SeatRunnerState,
 ) -> Result<(), SeatPassError> {
-    if state.last_state != RunnerState::Working && state.lease.is_none() {
-        return Ok(());
-    }
     let sid = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
     let Some(rec) = ctx.trail.engine.seats().get(&sid) else {
         return Ok(());
     };
-    recover_turn((ctx.trail.engine.store(), ctx.home), (&sid, rec), state)
+    recover_unsettled_turn((ctx.trail.engine.store(), ctx.home), (&sid, rec), state)
 }
 
 pub(in super::super) fn recover_seat_turns(
@@ -283,7 +351,7 @@ pub(in super::super) fn recover_seat_turns(
                 if state.launch_unresolved || state.active_pgid.is_some() {
                     return Ok(());
                 }
-                recover_turn((engine.store(), home), (sid, rec), &mut state)
+                recover_seat_turn((engine.store(), home), (sid, rec), &mut state)
             });
         if let Err(SeatPassError::Runner(e) | SeatPassError::Host(e)) = recovered {
             report_seat_failure(err, seat, &e)?;

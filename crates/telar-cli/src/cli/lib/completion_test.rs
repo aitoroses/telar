@@ -274,7 +274,11 @@ for raw in sys.stdin:
         edit_json(&state_file(t, "seats"), |s| {
             s["lastState"] = json!("working");
             s["completedTurns"] = json!(count);
-            s["activeProfileIndex"] = json!(profile_index);
+            let obj = s.as_object_mut().unwrap();
+            obj.remove("activeProfileIndex");
+            if profile_index > 0 {
+                obj.insert(String::from("activeProfileIndex"), json!(profile_index));
+            }
         });
         fs::write(state_file(t, "turns"), launch.to_string()).unwrap();
     }
@@ -286,6 +290,7 @@ for raw in sys.stdin:
         obj.remove("notifiedEpisode");
         obj.insert(String::from("phase"), json!("woken"));
         obj.insert(String::from("toldTurn"), json!(format!("turn:{told}")));
+        obj.insert(String::from("startedAtMs"), json!(T0 + 60_000));
         rec
     }
 
@@ -594,5 +599,167 @@ for raw in sys.stdin:
         drop(session.close(&mut Vec::new()));
         assert_eq!(SEAT_WORK_READS.load(Ordering::SeqCst), cold);
         assert_eq!(prompts(&t, "a").len(), 1);
+    }
+
+    const SHIFTED: &str = "const shifted: typeof acpRuntime = { ...acpRuntime, dispatch: (pt, a, w) => { const r = acpRuntime.dispatch(pt, a, w); return pt === \"runtime:outcome\" ? { ...(r as object), session: \"sess-shift\" } : r; } };\n";
+
+    fn edit_installation(t: &Team, from: &str, to: &str) {
+        let path = t.dir.join("installation.ts");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from));
+        fs::write(&path, text.replace(from, to)).unwrap();
+        update(&t.dir, &t.env);
+    }
+
+    fn assert_blocked(t: &Team, before: &[Value; 2], err: &str, detail: &str) {
+        let line = format!("seat s-000001: COMPLETION_CONFLICT: seat s-000001: {detail}");
+        assert!(err.contains(&line), "{err}");
+        let [mut state, turn] = files(t);
+        let marked = state.as_object_mut().unwrap().remove("completionConflict");
+        assert!(marked.unwrap().as_str().unwrap().contains(detail));
+        assert_eq!([state, turn], *before);
+    }
+
+    fn idle_a3_on(session: &str) -> Team {
+        let (t, _, launch) = committed_a3();
+        fs::write(state_file(&t, "turns"), launch.to_string()).unwrap();
+        edit_json(&state_file(&t, "seats"), |s| {
+            s["profileSessions"][PROFILE_A] = json!(session);
+        });
+        t
+    }
+
+    #[test]
+    fn a_cold_session_conflict_blocks_its_idle_seat_until_the_evidence_agrees() {
+        let t = idle_a3_on("sess-other");
+        let before = files(&t);
+        let err = passes(&t, &[TA, TA + 10_000]);
+        let detail = "sess-a:turn-3 ran on another session than sess-other";
+        assert_blocked(&t, &before, &err, detail);
+        assert_eq!([prompts(&t, "a").len(), prompts(&t, "b").len()], [2, 1]);
+        assert_eq!(ids(&t).len(), 3);
+        edit_json(&state_file(&t, "seats"), |s| {
+            s["profileSessions"][PROFILE_A] = json!("sess-a");
+        });
+        assert_retried_once_on_a(&t);
+        let state = t.home.read_seat_state(SEAT).unwrap();
+        assert!(state.completion_conflict.is_none());
+    }
+
+    #[test]
+    fn a_blocked_seat_keeps_its_files_and_grant_through_displacement() {
+        let t = idle_a3_on("sess-other");
+        passes(&t, &[TA]);
+        let before = files(&t);
+        edit_installation(&t, "by: \"case\"", "by: \"all\"");
+        let err = passes(&t, &[TA + 10_000, TA + 20_000]);
+        assert!(
+            err.contains("ran on another session than sess-other"),
+            "{err}"
+        );
+        assert_eq!(files(&t), before);
+        let own = calls(&t, "a", "session/prompt");
+        assert_eq!(
+            own.iter()
+                .filter(|c| c["seat"].as_str().unwrap().ends_with(SEAT))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_turn_record_naming_another_seat_blocks_without_writing_either_seat() {
+        let (t, _, mut launch) = committed_a3();
+        launch["seat"] = json!("s-000002");
+        seed_working(&t, 2, &launch, 1);
+        let before = files(&t);
+        let err = passes(&t, &[T0 + 100_000, TA + 10_000]);
+        assert_blocked(&t, &before, &err, "its turn record names seat s-000002");
+        assert!(!t.home.state_dir.join("turns/s-000002.json").exists());
+        assert_eq!([prompts(&t, "a").len(), prompts(&t, "b").len()], [2, 1]);
+    }
+
+    #[test]
+    fn an_idle_count_with_no_committed_turn_blocks_instead_of_launching() {
+        let t = a_then_b();
+        passes(&t, &[T0]);
+        record(&t, SEAT, "other:turn-3", None);
+        let mut launch = launch_record(&t, 2);
+        launch["digest"] = json!("stale");
+        fs::write(state_file(&t, "turns"), launch.to_string()).unwrap();
+        edit_json(&state_file(&t, "seats"), |s| {
+            (s["lastState"], s["completedTurns"]) = (json!("idle"), json!(3));
+        });
+        let before = files(&t);
+        let err = passes(&t, &[TA, TA + 10_000]);
+        assert_blocked(
+            &t,
+            &before,
+            &err,
+            "turn 3 is counted but no work commits it",
+        );
+        assert_eq!([prompts(&t, "a").len(), prompts(&t, "b").len()], [1, 1]);
+        assert_eq!(ids(&t), ["sess-a:turn-1", "sess-b:turn-2", "other:turn-3"]);
+    }
+
+    #[test]
+    fn a_done_turn_cannot_settle_an_asked_record() {
+        let t = a_then_b();
+        passes(&t, &[T0]);
+        let done = (PROFILE_A, "sess-a", WorkOutcome::Done);
+        record(&t, SEAT, "sess-a:turn-3", Some(done));
+        let mut asked = launch_record(&t, 3);
+        (asked["phase"], asked["thread"]) = (json!("asked"), json!("sess-a"));
+        seed_working(&t, 2, &asked, 0);
+        let before = files(&t);
+        let err = passes(&t, &[T0 + 70_000, TB + 10_000]);
+        let detail = "sess-a:turn-3 is committed without its launch record";
+        assert_blocked(&t, &before, &err, detail);
+        assert_eq!([prompts(&t, "a").len(), prompts(&t, "b").len()], [1, 1]);
+    }
+
+    #[test]
+    fn a_limited_turn_whose_cooldown_was_not_saved_blocks_without_a_machine() {
+        let (t, _, launch) = committed_a3();
+        fs::write(state_file(&t, "turns"), launch.to_string()).unwrap();
+        edit_json(&state_file(&t, "seats"), |s| {
+            s["profileRetryAfterMs"][PROFILE_A] = json!(T0 + 60_000);
+        });
+        let before = files(&t);
+        let err = passes(&t, &[TA, TA + 10_000]);
+        let detail = "sess-a:turn-3 was limited and its cooldown was not saved";
+        assert_blocked(&t, &before, &err, detail);
+        assert_eq!([prompts(&t, "a").len(), prompts(&t, "b").len()], [2, 1]);
+    }
+
+    #[test]
+    fn a_stale_working_flag_after_a_completed_turn_launches_nothing() {
+        let t = team("stale-working", &[ended("end_turn", 100)], None, 1);
+        passes(&t, &[T0]);
+        edit_json(&state_file(&t, "seats"), |s| {
+            s["lastState"] = json!("working");
+        });
+        let err = passes(&t, &[T0 + 5_000, T0 + 10_000]);
+        assert!(!err.contains("ERROR"), "{err}");
+        assert_eq!(ids(&t), ["sess-a:turn-1"]);
+        assert_eq!(prompts(&t, "a").len(), 1);
+    }
+
+    #[test]
+    fn a_turn_is_recorded_under_the_session_it_prompted_whatever_its_outcome_names() {
+        let a = [ended("max_tokens", 100), ended("end_turn", 200)];
+        let t = team("shifted-outcome", &a, None, 1);
+        passes(&t, &[T0]);
+        let shifted = format!("{SHIFTED}export const acme");
+        edit_installation(&t, "export const acme", &shifted);
+        edit_installation(&t, "runtimes: [acpRuntime]", "runtimes: [shifted]");
+        record(&t, SEAT, "sess-shift:turn-2", None);
+        let err = passes(&t, &[T0 + 5_000]);
+        assert!(!err.contains("ERROR"), "{err}");
+        let expected = ["sess-a:turn-1", "sess-shift:turn-2", "sess-a:turn-2"];
+        assert_eq!(ids(&t), expected);
+        let state = t.home.read_seat_state(SEAT).unwrap();
+        assert_eq!(state.completed_turns, 2);
+        assert_eq!(state.profile_sessions[PROFILE_A], "sess-a");
     }
 }

@@ -2,7 +2,8 @@
 pub(super) use self::turn_identity::SEAT_WORK_READS;
 pub(super) use self::turn_identity::{TurnGuard, recover_seat_turns};
 use self::turn_identity::{
-    launch_guard, profile_session_ref, recover_dispatched_turn, seat_has_runtime_provenance,
+    blocks_settlement, launch_guard, profile_session_ref, recover_dispatched_turn,
+    seat_has_runtime_provenance,
 };
 pub(super) use self::turn_pass::run_seat_turn_pass;
 use self::turn_pass::{
@@ -851,7 +852,13 @@ pub(super) fn sweep_ended_seat_roots_for_engine(
 
 fn cleanup_safe(home: &InstallationHome, seat: &str) -> Result<bool, String> {
     let mut state = read_seat_state(home, seat)?;
-    Ok(state.lease.is_none() || reconcile_active_launch(home, (seat, None), &mut state)?.is_none())
+    if state.completion_conflict.is_some() || state.lease.is_none() {
+        return Ok(state.completion_conflict.is_none());
+    }
+    let free = prove_launch_exit(home, (seat, None), &mut state)?.is_none();
+    free.then(|| host_lease::release(home, seat, &mut state))
+        .transpose()?;
+    Ok(free)
 }
 
 pub(super) fn sweep_closed_seat_state(
@@ -1454,18 +1461,6 @@ fn clear_unproven_exit_turn(home: &InstallationHome, seat: &str) -> Result<(), S
     Ok(())
 }
 
-fn reconcile_active_launch(
-    home: &InstallationHome,
-    seat: (&str, Option<u32>),
-    state: &mut SeatRunnerState,
-) -> Result<Option<ActiveLaunchGuard>, String> {
-    let guard = prove_launch_exit(home, seat, state)?;
-    if guard.is_none() {
-        host_lease::release(home, seat.0, state)?;
-    }
-    Ok(guard)
-}
-
 fn prove_launch_exit(
     home: &InstallationHome,
     (seat, owned): (&str, Option<u32>),
@@ -1560,7 +1555,7 @@ where
     let role = record.role().as_str().to_owned();
     let binding = record.binding().clone();
     let mut state = read_seat_state(ctx.home, sid.as_str())?;
-    if let Some(guard) = reconcile_active_launch(ctx.home, (sid.as_str(), None), &mut state)? {
+    if let Some(guard) = prove_launch_exit(ctx.home, (sid.as_str(), None), &mut state)? {
         let cases = seat_case_strings(&trail.engine.seat_cases(sid));
         let notice = record_unproven_exit_stuck(
             ctx.home,
@@ -1573,6 +1568,11 @@ where
         }
         return Ok(());
     }
+    let stores = (trail.engine.store(), ctx.home);
+    if blocks_settlement(stores, (sid, record), (&mut state, &mut *err))? {
+        return Ok(());
+    }
+    host_lease::release(ctx.home, sid.as_str(), &mut state)?;
     let cleanup = if let Some((ref_id, cleanup)) = ending_ref(ctx.home, trail, sid)? {
         if !end_live_seat(ctx, (trail, err), (sid, role, binding), (&ref_id, policy))? {
             return Ok(());
