@@ -373,7 +373,7 @@ fn finish_grant(
         expires_after_ms: decision.expires_after_ms,
         limited_until: None,
     });
-    super::home::write_seat_state(req.home, req.seat, state)?;
+    super::seat_state::write_seat_state(req.home, req.seat, state)?;
     trail.commit()?;
     Ok(Admission::Granted(*idx))
 }
@@ -465,7 +465,7 @@ pub(super) fn release(
     {
         answer(home, seat, lease, None)?;
         state.lease = None;
-        super::home::write_seat_state(home, seat, state)?;
+        super::seat_state::write_seat_state(home, seat, state)?;
     }
     Ok(())
 }

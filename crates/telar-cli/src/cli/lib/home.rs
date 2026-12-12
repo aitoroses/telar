@@ -1,5 +1,6 @@
 use super::config::{is_valid_shared_cache_name, parse_disk_budget_bytes};
 use super::refusal::cli_refusal;
+use super::seat_state::remove_seat_state;
 use anstream::ColorChoice;
 use core::fmt::Display;
 use core::time::Duration;
@@ -530,25 +531,6 @@ pub(super) struct InstallationHome {
     pub state_dir: PathBuf,
 }
 
-pub(super) fn write_seat_state(
-    home: &InstallationHome,
-    seat: &str,
-    local: &SeatRunnerState,
-) -> Result<(), String> {
-    let state = home.state_files()?;
-    state
-        .ensure_root()
-        .map_err(|e| format!("STATE_ERROR: {e}"))?;
-    let rel = format!("seats/{seat}.json");
-    let text = format!(
-        "{}\n",
-        serde_json::to_string_pretty(local).map_err(|e| e.to_string())?
-    );
-    state
-        .replace_string(&rel, &text)
-        .map_err(|e| format!("STATE_ERROR: {e}"))
-}
-
 impl InstallationHome {
     pub(super) fn resolve(name: &str, cli_env: &CliEnv) -> Result<Self, String> {
         validate_installation_name(name)?;
@@ -877,7 +859,7 @@ impl InstallationHome {
             serde_json::to_string_pretty(record).map_err(|e| e.to_string())?
         );
         state
-            .write_string(&rel, &text)
+            .replace_string(&rel, &text)
             .map_err(|e| format!("STATE_ERROR: {e}"))
     }
 
@@ -1179,10 +1161,9 @@ impl InstallationHome {
     }
 
     pub(super) fn clean_seat_private_state(&self, seat: &str) -> Result<(), String> {
-        let seat_file = format!("seats/{seat}.json");
-        let rm = self.state_files()?.remove_file(&seat_file);
+        let rm = remove_seat_state(self, seat);
         [
-            rm.map(drop).map_err(state_err),
+            rm,
             self.remove_turn(seat),
             self.remove_seat_hold(seat),
             self.clear_stuck_notice(seat),

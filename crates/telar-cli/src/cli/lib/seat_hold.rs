@@ -1,5 +1,6 @@
 use super::draft::{OpenedTrail, engine_err};
-use super::home::{InstallationHome, state_err, write_seat_state};
+use super::home::{InstallationHome, state_err};
+use super::seat_state::write_seat_state;
 use super::turn_pool::TurnPool;
 use core::slice;
 use serde::{Deserialize, Serialize};
