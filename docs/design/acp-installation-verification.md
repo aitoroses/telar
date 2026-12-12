@@ -562,15 +562,95 @@ rg -n -i 'claude-agent-acp|codex-acp|claude-primary|claude-seedtag|claude-person
 exit=1
 ```
 
-Failover: pending.
+The check was repeated on `main` at 5d70fba9 with the same result.
+
+Failover: pending. By the architect's decision on this outcome, a real limited turn is used if one occurs. Otherwise a stub profile that answers `session/prompt` with a JSON-RPC 429 runs first on the reviewer for one turn, and is then removed.
+
+The stub lives on the host at `~/.config/telar/stubs/acp-429-stub.mjs`, outside every repository:
+
+```js
+import { createInterface } from "node:readline";
+
+const send = (msg) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
+const retryAfter = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+
+createInterface({ input: process.stdin }).on("line", (line) => {
+  let req;
+  try {
+    req = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (req.id === undefined) return;
+  switch (req.method) {
+    case "initialize":
+      return send({ id: req.id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "acp-429-stub", version: "1" } } });
+    case "session/new":
+    case "session/load":
+      return send({ id: req.id, result: { sessionId: req.params?.sessionId ?? "stub-429" } });
+    case "session/prompt":
+      return send({ id: req.id, error: { code: 429, message: "stub rate limit (Part 3)", data: { retryAfter } } });
+    default:
+      return send({ id: req.id, error: { code: -32601, message: `stub: ${req.method} not supported` } });
+  }
+});
+```
+
+Fed `initialize`, `session/new`, a `session/cancel` notification and `session/prompt` on stdin, it answers:
+
+```text
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"acp-429-stub","version":"1"}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"stub-429"}}
+{"jsonrpc":"2.0","id":3,"error":{"code":429,"message":"stub rate limit (Part 3)","data":{"retryAfter":"2026-12-12T19:27:13.620Z"}}}
+```
+
+The host classifies a structured JSON-RPC 429 as `limited` and starts the turn on the next profile when it collects the limited turn ([Runners](../reference/runners.md#runtime-plugins); `acp_structured_429_rpc_error_fails_over_to_second_profile` in `crates/telar-cli/tests/suite/acp_runtime.rs`). guild refuses two profiles with the same account on one role (`Repeated account`), so the stub takes the `sol` slot for that turn instead of being added beside it, and the next profile is `claude-primary`.
+
+### Change 8: the stub first on the reviewer
+
+`args` holds the absolute path of the stub (shown as `~` here), because env and argument values do not expand `~`. It applies with `patch --dry-run --fuzz=0 -p1`:
+
+```diff
+--- a/accounts.ts
++++ b/accounts.ts
+@@ -160,7 +160,12 @@
+   cfg: { executable: "npx", args: codexAcp, model: "gpt-6.2-sol", pricing: solPricing, timeoutMs: turnTimeoutMs },
+ };
++/** Part 3 stub (telar#544): answers session/prompt with a JSON-RPC 429 for one reviewer turn, then removed. */
++const solStubProfile = {
++  ...solProfile,
++  cfg: { ...solProfile.cfg, executable: "node", args: ["~/.config/telar/stubs/acp-429-stub.mjs"] },
++};
+ 
+ export const acpProfiles = {
+-  reviewer: [solProfile, claudeProfile("claude-primary", "sonnet"), claudeProfile("claude-seedtag", "sonnet")],
++  reviewer: [solStubProfile, claudeProfile("claude-primary", "sonnet"), claudeProfile("claude-seedtag", "sonnet")],
+   builder: [claudeProfile("claude-primary", "opus"), claudeProfile("claude-seedtag", "opus")],
+   verifier: [claudeProfile("claude-primary", "sonnet"), claudeProfile("claude-seedtag", "sonnet")],
+```
+
+Steps:
+
+1. Check the trail for a real limited turn first: a `work-recorded` row with outcome `limited` since 15:04 UTC. If one exists, record it with the next profile's turn and skip this change.
+2. Put the stub on the host, apply the diff, and run `telar check`.
+3. On the next reviewer reading, record from `telar case <reading> --story --all` and the `work-recorded` rows: a `limited` turn on `guild/runtime/acp/1@sol`, then a turn on `guild/runtime/acp/1@claude-primary` collected in the same pass, with outcome, session and usd.
+4. Revert with change 9, the reverse of this diff, and run `telar check`. Then delete the stub file.
+5. If this reload runs while turns are in flight, record the host's pass times around it: that is the live check of the stall fix.
 
 ## Part 4: seat roots swept
 
-Pending.
+Pending. The Part 2 host checks at 15:07 UTC already showed one ended reviewer seat's `seats/<seat>.json` and `seat-roots/<seat>` gone. The proof needs both halves on the running installation:
+
+1. After a runtime seat ends, `ls ~/.local/state/telar/telar/seat-roots/` no longer lists it, and its worktree under `roots/workspaces/<seat>` is gone.
+2. Around a host restart, `ls ~/.local/state/telar/telar/seat-roots/` before the stop and after the first pass shows that every root left is a seat that is still open.
 
 ## Part 5: an asked turn
 
-Pending.
+Pending. The builder of this outcome runs on the runtime, so it can give the proof itself:
+
+1. The chief of staff sends the builder on this case a word through `telar send`, asking it to run `telar ask` with a stated question.
+2. The builder runs `telar ask '<question>'` in its turn.
+3. The conductor session records that turn's `work-recorded` row (outcome `asked`, usage, usd) and the question in the User's inbox.
 
 ## Part 6a: builder
 
