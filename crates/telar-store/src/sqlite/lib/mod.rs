@@ -232,36 +232,6 @@ impl SqliteTrailStore {
         )
     }
 
-    pub fn read_case_data_entries(
-        &self,
-        cases: &[String],
-        fields: &[String],
-    ) -> Result<Vec<StoredEntry>, StoreError> {
-        if cases.is_empty() {
-            return Ok(Vec::new());
-        }
-        let case_marks = vec!["?"; cases.len()].join(", ");
-        let mut cells: Vec<SqlValue> = cases.iter().cloned().map(SqlValue::Text).collect();
-        let data_clause = if fields.is_empty() {
-            String::new()
-        } else {
-            let field_marks = vec!["?"; fields.len()].join(", ");
-            cells.extend(fields.iter().cloned().map(SqlValue::Text));
-            format!(
-                " OR (+kind = 'case-data-recorded' AND json_extract(payload, '$.field') IN ({field_marks}))"
-            )
-        };
-        let sql = format!(
-            "SELECT {FACT_COLUMNS} FROM facts WHERE case_id IN ({case_marks}) AND (+kind IN ('case-opened', 'case-moved', 'case-closed', 'case-cancelled'){data_clause}) ORDER BY case_id ASC, seq ASC"
-        );
-        let refs: Vec<&dyn ToSql> = cells.iter().map(|value| -> &dyn ToSql { value }).collect();
-        let raw_rows = self
-            .db
-            .query_rows(&sql, &refs, map_raw_entry_row)
-            .map_err(|err| map_files_err(&err))?;
-        decode_raw_rows(raw_rows)
-    }
-
     pub fn view(&self, filter: &ViewFilter<'_>) -> Result<Self, StoreError> {
         copy_view(self, filter)
     }
