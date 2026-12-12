@@ -8,6 +8,7 @@ export type SessionRef = string;
 export type RuntimeMode = "turn" | "live";
 export interface Profile<C = Readonly<Record<string, unknown>>> {
   readonly runtime: RuntimeId;
+  readonly group?: string | undefined;
   readonly account: string;
   readonly cfg: C;
 }

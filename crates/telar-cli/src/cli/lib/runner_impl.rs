@@ -339,6 +339,14 @@ fn check_role_seating(
 ) -> Result<(), Refusal> {
     let mut uncovered = BTreeSet::new();
     for (role, rc) in &seating.roles {
+        if let Some(hook) = &rc.profile_hook
+            && !matches!(transport.declaration(),StdioFrame::Declare{fills,..} if fills.contains(&format!("hook:{hook}")))
+        {
+            return Err(invalid_seating(
+                format!("seating.roles.{role}.profileHook: unknown hook {hook:?}"),
+                "Declare the hook in this installation's fills.",
+            ));
+        }
         if !rc.profiles.is_empty() {
             check_role_profiles(transport, (role, rc), runtimes)?;
             continue;

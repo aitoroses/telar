@@ -201,8 +201,12 @@ Per-role seating entry combining `manual?`, mutually exclusive `profile` or orde
 
 ### `RoleSeatingBase`
 ```ts
-import type { Profile, RoleSeatingBase, RuntimeMode } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RoleSeatingBase, { readonly manual?: boolean | undefined; readonly profile?: Profile | undefined; readonly profiles?: readonly [Profile, ...Profile[]] | undefined; readonly mode?: RuntimeMode | undefined }> = true;
+import type { Profile, RoleSeatingBase, RuntimeMode } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RoleSeatingBase, { readonly machine?: string | undefined; readonly profileHook?: string | undefined; readonly manual?: boolean | undefined; readonly profile?: Profile | undefined; readonly profiles?: readonly [Profile, ...Profile[]] | undefined; readonly mode?: RuntimeMode | undefined }> = true;
 ```
+Set `machine` to the registered name of a shared [capacity installation](std.md#machine) to require a grant before each runtime attempt. Its host must have recorded a fresh reading for at least one of the role's granted accounts. Omitting `machine` keeps local profile failover.
+
+An installation can set `profileHook` to a declared hook name. The host calls it with the role, binding, active cases, installation configuration and eligible accounts before each shared request. It returns an ordered subset of those account ids. A duplicate or unknown id stops the attempt.
+
 Base interface for [`RoleSeating`](#roleseating) declaring optional `manual?: boolean` to opt a role out of automatic waking, plus optional [`Profile`](#profile) (`profile`), ordered failover list (`profiles`), and [`RuntimeMode`](#runtimemode) (`mode`) for runtime-backed roles. See [Seat](../learn/03-roles-seats-and-views.md#seat).
 
 ### `RunnerChoice`
@@ -405,8 +409,10 @@ Execution mode supported by a [`RuntimePlugin`](#runtimeplugin): `"turn"` spawns
 
 ### `Profile`
 ```ts
-import type { Profile, RuntimeId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Profile<{ readonly executable: string }>, { readonly runtime: RuntimeId; readonly account: string; readonly cfg: { readonly executable: string } }> = true;
+import type { Profile, RuntimeId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Profile<{ readonly executable: string }>, { readonly runtime: RuntimeId; readonly group?: string | undefined; readonly account: string; readonly cfg: { readonly executable: string } }> = true;
 ```
+When a role uses shared capacity, give each profile a distinct account. Adjacent profiles with the same `group` must have identical runtime and settings. The shared policy can choose among these accounts. An ungrouped profile stands alone. The host tries the groups in list order and checks availability again after a limit. It sets `TELAR_ACCOUNT` to the selected account id for the leased ACP process. The adapter must use that reference to select its authentication context.
+
 Runtime seating profile binding a declared [`RuntimeId`](#runtimeid), an `account` label recorded on each turn, and runtime-specific `cfg`. See [Seat](../learn/03-roles-seats-and-views.md#seat).
 
 ### `TokenUsage`

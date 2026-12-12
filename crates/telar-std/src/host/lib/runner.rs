@@ -353,7 +353,23 @@ const fn is_zero_usize(value: &usize) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ActiveLease {
+    pub machine: String,
+    pub case: String,
+    pub turn: String,
+    pub renew_at: i64,
+    pub heartbeat_ms: i64,
+    pub expires_after_ms: i64,
+    pub limited_until: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SeatRunnerState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<ActiveLease>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub lease_attempt: usize,
     #[serde(default)]
     pub completed_turns: u64,
     #[serde(default)]

@@ -5,7 +5,9 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use telar_core::protocol::{ExactJson, InstallationSpec, JsonInteger, parse_exact_json};
+use telar_core::protocol::{
+    ExactJson, InstallationSpec, JsonInteger, is_valid_instance_name, parse_exact_json,
+};
 use telar_scenario::loader::{LiveInput, ScenarioInput};
 use telar_std::host::{SourceInstance, parse_sources};
 
@@ -27,6 +29,7 @@ pub(super) enum SeatingMode {
 pub(super) struct ProfileConfig {
     pub runtime: String,
     pub account: String,
+    pub group: Option<String>,
     pub cfg: BTreeMap<String, ExactJson>,
 }
 
@@ -43,6 +46,8 @@ pub(super) struct RoleSeatingConfig {
     pub options: BTreeMap<String, ExactJson>,
     pub profiles: Vec<ProfileConfig>,
     pub profile_list: bool,
+    pub machine: Option<String>,
+    pub profile_hook: Option<String>,
     pub run_mode: Option<String>,
 }
 
@@ -107,6 +112,7 @@ pub(super) struct SharedCacheConfig {
 pub(super) struct HostConfig {
     pub name: String,
     pub checkout_dir: PathBuf,
+    pub profile_config: Option<Value>,
     pub spec: InstallationSpec,
     pub initial_cases: Vec<LiveInput>,
     pub seating: SeatingConfig,
@@ -149,6 +155,11 @@ fn parse_host_config(
     Ok(HostConfig {
         name,
         checkout_dir,
+        profile_config: seating
+            .roles
+            .values()
+            .any(|r| r.profile_hook.is_some())
+            .then(|| raw.to_value()),
         spec,
         initial_cases,
         seating,
@@ -237,6 +248,20 @@ fn parse_role_seating(role: &str, val: &ExactJson) -> Result<RoleSeatingConfig, 
             "INVALID_CONFIG: seating.roles.{role}: cannot set both runner and profile"
         ));
     }
+    let machine =
+        parse_opt_non_empty_str(val, "machine", &format!("seating.roles.{role}.machine"))?;
+    let profile_hook = parse_opt_non_empty_str(
+        val,
+        "profileHook",
+        &format!("seating.roles.{role}.profileHook"),
+    )?;
+    if let Some(name) = &machine {
+        validate_machine_role(role, name, &profiles)?;
+    } else if profile_hook.is_some() {
+        return Err(format!(
+            "INVALID_CONFIG: seating.roles.{role}.profileHook requires a machine"
+        ));
+    }
     Ok(RoleSeatingConfig {
         mode: if manual {
             SeatingMode::Manual
@@ -247,8 +272,39 @@ fn parse_role_seating(role: &str, val: &ExactJson) -> Result<RoleSeatingConfig, 
         options,
         profiles,
         profile_list,
+        machine,
+        profile_hook,
         run_mode,
     })
+}
+
+fn validate_machine_role(role: &str, name: &str, profiles: &[ProfileConfig]) -> Result<(), String> {
+    let path = format!("seating.roles.{role}");
+    if !is_valid_instance_name(name) || profiles.is_empty() {
+        return Err(format!(
+            "INVALID_CONFIG: {path}.machine requires a registered installation name and runtime profiles"
+        ));
+    }
+    let mut accounts = BTreeSet::new();
+    let mut groups = BTreeMap::new();
+    for (idx, p) in profiles.iter().enumerate() {
+        if !accounts.insert(&p.account) {
+            return Err(format!(
+                "INVALID_CONFIG: {path}.profiles[{idx}].account: use a distinct account per profile"
+            ));
+        }
+        if let Some(group) = &p.group
+            && let Some((last, prior)) = groups.insert(group, (idx, p))
+            && (last.checked_add(1) != Some(idx)
+                || prior.runtime != p.runtime
+                || prior.cfg != p.cfg)
+        {
+            return Err(format!(
+                "INVALID_CONFIG: {path}.profiles[{idx}].group: keep equivalent profiles adjacent with the same runtime and cfg"
+            ));
+        }
+    }
+    Ok(())
 }
 
 type ParsedProfiles = (Vec<ProfileConfig>, bool);
@@ -313,6 +369,7 @@ fn parse_profile(path: &str, raw: Option<&ExactJson>) -> Result<Option<ProfileCo
     Ok(Some(ProfileConfig {
         runtime: req("runtime")?,
         account: req("account")?,
+        group: parse_opt_non_empty_str(v, "group", &format!("{path}.group"))?,
         cfg,
     }))
 }

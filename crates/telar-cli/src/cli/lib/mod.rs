@@ -26,6 +26,7 @@ mod files_bridge;
 mod files_bridge_test;
 mod home;
 mod host;
+mod host_lease;
 mod host_openings;
 mod host_runner;
 #[cfg(test)]

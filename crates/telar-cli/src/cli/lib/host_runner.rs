@@ -8,9 +8,10 @@ use super::draft::{OpenedTrail, engine_err};
 use super::home::{
     GateFault, GateFaultMap, InstallationHome, LegacyStuckNotice, RUNNER_ERRORS,
     RUNNER_FAILURE_STUCK_PASSES, RunnerErrorRecord, SeatRootPaths, SeatRunnerEntry,
-    SeatRunnerRoute, awaited_check_key, runner_notice_key,
+    SeatRunnerRoute, awaited_check_key, runner_notice_key, write_seat_state,
 };
 use super::host::{bind_configured_seat, is_manual_role};
+use super::host_lease::{self, Admission};
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
 use super::seat_identity::is_manual_seat;
@@ -864,8 +865,11 @@ fn is_seat_ended_in_trail(engine: &Engine<SqliteTrailStore, ManualClock>, seat: 
 }
 
 fn can_delete_seat_root(home: &InstallationHome, seat: &str) -> bool {
-    read_seat_state(home, seat)
-        .is_ok_and(|state| !state.launch_unresolved && state.active_pgid.is_none_or(is_pgid_gone))
+    read_seat_state(home, seat).is_ok_and(|state| {
+        state.lease.is_none()
+            && !state.launch_unresolved
+            && state.active_pgid.is_none_or(is_pgid_gone)
+    })
 }
 
 pub(super) fn sweep_ended_seat_roots_for_engine(
@@ -877,6 +881,14 @@ pub(super) fn sweep_ended_seat_roots_for_engine(
     })
 }
 
+fn cleanup_safe(home: &InstallationHome, seat: &str) -> Result<bool, String> {
+    let mut state = read_seat_state(home, seat)?;
+    if state.lease.is_some() {
+        return Ok(reconcile_active_launch(home, seat, &mut state)?.is_none());
+    }
+    Ok(true)
+}
+
 pub(super) fn sweep_closed_seat_state(
     engine: &Engine<SqliteTrailStore, ManualClock>,
     home: &InstallationHome,
@@ -884,6 +896,7 @@ pub(super) fn sweep_closed_seat_state(
     let mut first_err = None;
     for seat in home.tracked_seat_state_ids()? {
         if is_seat_ended_in_trail(engine, &seat)
+            && cleanup_safe(home, &seat)?
             && can_delete_seat_root(home, &seat)
             && let Err(err) = home.clean_seat_private_state(&seat)
         {
@@ -1499,11 +1512,13 @@ fn reconcile_active_launch(
         return Ok(Some(ActiveLaunchGuard::Unresolved));
     }
     let Some(pgid) = state.active_pgid else {
+        host_lease::release(home, seat, state)?;
         return Ok(None);
     };
     if is_pgid_gone(pgid) {
         state.active_pgid = None;
         write_seat_state(home, seat, state)?;
+        host_lease::release(home, seat, state)?;
         clear_unproven_exit_turn(home, seat)?;
         return Ok(None);
     }
@@ -2182,6 +2197,12 @@ impl AcpTurnHooks for RuntimeTurnHooks<'_, '_> {
     }
 
     fn poll_ask(&mut self) -> Result<Option<String>, String> {
+        host_lease::heartbeat(
+            self.ctx.home,
+            &self.ctx.seat.id,
+            self.state,
+            self.ctx.clock.now_utc_ms().as_i64(),
+        )?;
         let store = self.ctx.trail.engine.store();
         Ok(find_seat_ask_since(store, &self.ctx.seat.id, self.start_seq)?.map(|a| a.question))
     }
@@ -2227,6 +2248,113 @@ fn refresh_after_limited_turn(
     Ok(Some((initial_wake_kind(&ctx.seat.work), next_digest)))
 }
 
+type RoutedProfiles<'a> = Vec<(usize, &'a ProfileConfig)>;
+
+fn profile_order(
+    ctx: &SeatPassCtx<'_>,
+    hook: &str,
+    selected: &[(usize, &ProfileConfig)],
+) -> Result<Vec<String>, String> {
+    let accounts: Vec<_> = selected.iter().map(|(_, p)| &p.account).collect();
+    let cases: Vec<_> = ctx
+        .seat
+        .work_cases
+        .iter()
+        .filter_map(|id| ctx.trail.engine.snapshot(id))
+        .map(|case| {
+            json!({
+                "protocol": case.protocol().as_str(),
+                "data": data_map_to_value(case.data()),
+                "scope": case.scope()
+            })
+        })
+        .collect();
+    let seat = serde_json::to_value(seat_context(ctx)).map_err(|e| e.to_string())?;
+    let args = json!({
+        "config": ctx.config.profile_config,
+        "binding": seat.get("binding"),
+        "role": ctx.seat.role,
+        "cases": cases,
+        "accounts": accounts
+    });
+    let value = ctx.registry.call_runtime(
+        &ctx.trail.engine,
+        &ctx.seat.id,
+        &format!("hook:{hook}"),
+        args,
+    )?;
+
+    serde_json::from_value(value).map_err(|e| format!("PROFILE_ROUTE_INVALID: {e}"))
+}
+
+fn routed_profiles<'a>(
+    ctx: &SeatPassCtx<'a>,
+    state: &SeatRunnerState,
+    now: i64,
+) -> Result<RoutedProfiles<'a>, String> {
+    let selected: Vec<_> = ctx
+        .profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !is_profile_cooled_down(state, p, now))
+        .collect();
+    let Some(hook) = ctx
+        .config
+        .seating
+        .roles
+        .get(&ctx.seat.role)
+        .and_then(|r| r.profile_hook.as_ref())
+    else {
+        return Ok(selected);
+    };
+    let order = profile_order(ctx, hook, &selected)?;
+    let mut available: BTreeMap<_, _> = selected
+        .into_iter()
+        .map(|item| (item.1.account.as_str(), item))
+        .collect();
+    order
+        .iter()
+        .map(|account| {
+            available.remove(account.as_str()).ok_or_else(|| {
+                String::from("PROFILE_ROUTE_INVALID: expected a subset of eligible accounts")
+            })
+        })
+        .collect()
+}
+
+fn select_runtime_profile(
+    ctx: &mut SeatPassCtx<'_>,
+    state: &mut SeatRunnerState,
+    idx: usize,
+) -> Result<Option<usize>, String> {
+    let Some(machine) = ctx
+        .config
+        .seating
+        .roles
+        .get(&ctx.seat.role)
+        .and_then(|r| r.machine.as_deref())
+    else {
+        return Ok(Some(idx));
+    };
+    let now = ctx.clock.now_utc_ms().as_i64();
+    let profiles = routed_profiles(ctx, state, now)?;
+    let request = host_lease::Request {
+        home: ctx.home,
+        machine,
+        seat: &ctx.seat.id,
+        now,
+        profiles,
+    };
+    match host_lease::acquire(&request, state)? {
+        Admission::Granted(index) => Ok(Some(index)),
+        Admission::Wait { reason, retry_at } => {
+            let retry = retry_at.map_or_else(String::new, |at| format!("; retry at {at}"));
+            ctx.notes.push(format!("CAPACITY_WAIT: {reason}{retry}"));
+            Ok(None)
+        }
+    }
+}
+
 fn run_runtime_turn(
     ctx: &mut SeatPassCtx<'_>,
     state: &mut SeatRunnerState,
@@ -2247,24 +2375,29 @@ fn run_runtime_turn(
             return Ok(());
         }
         let idx = start.saturating_add(offset).checked_rem(len).unwrap_or(0);
+        let Some(idx) = select_runtime_profile(ctx, state, idx)? else {
+            return Ok(());
+        };
         let Some(profile) = ctx.profiles.get(idx) else {
             break;
         };
         let now_ms = ctx.clock.now_utc_ms().as_i64();
-        if is_profile_cooled_down(state, profile, now_ms) {
+        if state.lease.is_none() && is_profile_cooled_down(state, profile, now_ms) {
             continue;
         }
         state.profile_retry_after_ms.remove(&profile.key());
         state.active_profile_index = idx;
         let meta = (prev, cur_kind, cur_digest.as_str());
-        match execute_one_profile_turn(ctx, profile, state, meta, rec_opt.take())? {
+        let result = execute_one_profile_turn(ctx, profile, state, meta, rec_opt.take());
+        if let Ok(ProfileTurnStep::Limited { retry_after_ms, .. }) = &result {
+            record_profile_cooldown(ctx, state, profile, idx, *retry_after_ms)?;
+        }
+        host_lease::release(ctx.home, &ctx.seat.id, state)?;
+        match result? {
             ProfileTurnStep::Done => return Ok(()),
             ProfileTurnStep::Limited {
-                retry_after_ms,
-                reason,
-                runner_ref,
+                reason, runner_ref, ..
             } => {
-                record_profile_cooldown(ctx, state, profile, idx, retry_after_ms)?;
                 last_limited = Some((reason, runner_ref));
                 let Some((next_kind, next_digest)) = refresh_after_limited_turn(ctx)? else {
                     return Ok(());
@@ -2388,13 +2521,18 @@ fn execute_one_profile_turn(
     ctx.home
         .write_seat_runner(&ctx.seat.id, &runtime_route(profile))?;
     let inp = (sref.as_deref(), prompt.as_str(), &root, &caches, timeout);
-    let (pv, req, dl, eff_prompt) =
+    let (pv, mut req, dl, eff_prompt) =
         match prepare_acp_turn((ctx.registry, &ctx.trail.engine), (&seat, profile), inp) {
             Ok(p) => p,
             Err(e) => {
                 return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e);
             }
         };
+    if state.lease.is_some() {
+        req.env.retain(|(key, _)| key != "TELAR_ACCOUNT");
+        req.env
+            .push(("TELAR_ACCOUNT".to_owned(), profile.account.clone()));
+    }
     let start_seq = trail_head_seq(&ctx.trail.engine)?;
     let mut rec = begin_runtime_turn(ctx, state, (sref.as_deref(), digest, tb), (&woken, rec_opt))?;
     ctx.registry.record_spawn();
@@ -2492,6 +2630,9 @@ fn record_profile_cooldown(
     let until = retry_after_ms
         .filter(|&ts| ts > now_ms)
         .unwrap_or_else(|| now_ms.saturating_add(fallback_delay));
+    if let Some(lease) = &mut state.lease {
+        lease.limited_until = Some(until);
+    }
     state.profile_retry_after_ms.insert(profile.key(), until);
     let len = ctx.profiles.len();
     if len > 0 {
@@ -3585,25 +3726,6 @@ fn legacy_seat_ref(home: &InstallationHome, seat: &str) -> Result<Option<String>
 
 fn read_seat_state(home: &InstallationHome, seat: &str) -> Result<SeatRunnerState, String> {
     home.read_seat_state(seat)
-}
-
-fn write_seat_state(
-    home: &InstallationHome,
-    seat: &str,
-    local: &SeatRunnerState,
-) -> Result<(), String> {
-    let state = home.state_files()?;
-    state
-        .ensure_root()
-        .map_err(|e| format!("STATE_ERROR: {e}"))?;
-    let rel = format!("seats/{seat}.json");
-    let text = format!(
-        "{}\n",
-        serde_json::to_string_pretty(local).map_err(|e| e.to_string())?
-    );
-    state
-        .replace_string(&rel, &text)
-        .map_err(|e| format!("STATE_ERROR: {e}"))
 }
 
 fn is_self_stuck_notice(
