@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::shared_cache_dir;
+    use crate::support::{shared_cache_dir, telar_bin, telar_cmd};
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -43,9 +43,8 @@ mod tests {
         }
 
         fn telar(&self) -> Command {
-            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            let mut cmd = telar_cmd();
             cmd.current_dir(&self.dir)
-                .env_clear()
                 .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
                 .env("XDG_CONFIG_HOME", &self.xdg[0])
                 .env("XDG_DATA_HOME", &self.xdg[1])
@@ -585,7 +584,7 @@ mod tests {
 
         let payload = world.dir.join("empty.json");
         fs::write(&payload, "{}").unwrap();
-        let telar_bin = assert_cmd::cargo::cargo_bin!("telar");
+        let telar_bin = telar_bin();
         let hook = format!(
             "#!/bin/sh\nset -eu\nrm -f '{}'\nTELAR_SEAT=acme/s-000001 '{}' answer c-000001 '{}' >/dev/null\n",
             world.poll_hook.display(),
@@ -818,7 +817,7 @@ mod tests {
         assert_eq!(world.host_once_stderr(), "");
 
         fs::write(&world.reply, "second race reply").unwrap();
-        let telar_bin = assert_cmd::cargo::cargo_bin!("telar");
+        let telar_bin = telar_bin();
         let hook = format!(
             "#!/bin/sh\nset -eu\nrm -f '{}'\nTELAR_SEAT=acme/s-000001 '{}' read '{}' >/dev/null\n",
             world.poll_hook.display(),

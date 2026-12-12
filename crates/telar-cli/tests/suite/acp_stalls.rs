@@ -5,11 +5,12 @@ mod tests {
         read_turn_json,
     };
     use crate::host_runners::tests::World;
+    use crate::support::telar_process;
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, Stdio};
     use telar_powers::process::is_pgid_gone;
 
     const STALLED_ACP_PY: &str = r#"#!/usr/bin/env python3
@@ -169,14 +170,9 @@ for raw in sys.stdin:
     }
 
     fn spawn_host(w: &World, args: &[&str]) -> HostGuard {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "runs the compiled telar host loop in an integration test"
-        )]
-        let child = Command::new(env!("CARGO_BIN_EXE_telar"))
+        let child = telar_process()
             .args(args)
             .current_dir(&w.dir)
-            .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", w.bin.display()))
             .env("XDG_CONFIG_HOME", &w.xdg[0])
             .env("XDG_DATA_HOME", &w.xdg[1])

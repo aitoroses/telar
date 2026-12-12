@@ -1,7 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::Home;
-    use assert_cmd::Command;
+    use crate::support::{Home, telar_cmd};
     use assert_cmd::assert::Assert;
     use core::slice;
     use predicates::prelude::PredicateBooleanExt;
@@ -27,10 +26,6 @@ mod tests {
         include_str!("../../../../docs/design/examples/t2-gated-check.scenario.json");
     const VECTORS_JSON: &str =
         include_str!("../../../../docs/design/examples/t2-spec-vectors.json");
-
-    fn telar_cmd() -> Command {
-        Command::cargo_bin("telar").unwrap()
-    }
 
     fn write_json(dir: &Path, name: &str, value: &Value) -> String {
         let path = dir.join(name);

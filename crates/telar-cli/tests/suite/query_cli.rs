@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::{parse_refusal, shared_cache_dir};
+    use crate::support::{parse_refusal, shared_cache_dir, telar_cmd};
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -54,10 +54,8 @@ mod tests {
         }
 
         fn telar(&self) -> Command {
-            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            let mut cmd = telar_cmd();
             cmd.current_dir(&self.dir)
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
                 .env("HOME", self.dir.join("home"))
                 .env(
                     "XDG_CACHE_HOME",

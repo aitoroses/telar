@@ -4,7 +4,7 @@
     reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
 )]
 pub(crate) mod tests {
-    use crate::host_runners::tests::World;
+    use crate::{host_runners::tests::World, support::telar_bin};
     use core::time::Duration;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -294,7 +294,7 @@ for raw in sys.stdin:
     }
 
     pub(crate) fn telar_bin_str() -> String {
-        assert_cmd::cargo::cargo_bin!("telar").display().to_string()
+        telar_bin().display().to_string()
     }
 
     pub(crate) fn assert_case_usd(w: &World, expected: f64) {

@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::shared_cache_dir;
+    use crate::support::{shared_cache_dir, telar_cmd};
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -38,10 +38,8 @@ mod tests {
         }
 
         fn telar(&self) -> Command {
-            let mut c = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            let mut c = telar_cmd();
             c.current_dir(&self.dir)
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
                 .env("XDG_CONFIG_HOME", &self.xdg[0])
                 .env("XDG_DATA_HOME", &self.xdg[1])
                 .env("XDG_STATE_HOME", &self.xdg[2])
@@ -226,11 +224,9 @@ export const {{ declare, call }} = acme;
             "import {{ acme as i }} from \"./installation.ts\";\nexport default i.config({{{CONFIG}}} as never);\n"
         );
         fs::write(dir.join("telar.config.ts"), cfg).unwrap();
-        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+        let mut cmd = telar_cmd();
         let out = cmd
             .current_dir(&dir)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
             .env("XDG_CONFIG_HOME", &xdg[0])
             .env("XDG_DATA_HOME", &xdg[1])
             .env("XDG_STATE_HOME", &xdg[2])

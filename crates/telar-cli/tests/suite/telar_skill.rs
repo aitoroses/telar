@@ -1,9 +1,9 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::Home;
+    use crate::support::{Home, telar_bin};
     use assert_cmd::Command;
     use serde_json::{Value, json};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
     const SKILL: &str = include_str!("../../../../skills/telar/SKILL.md");
@@ -46,7 +46,7 @@ mod tests {
     #[test]
     fn every_command_in_the_telar_skill_runs_and_ends_the_readers_case() {
         let home = base_home();
-        let bin = PathBuf::from(env!("CARGO_BIN_EXE_telar"));
+        let bin = telar_bin();
         let path = format!("{}:/usr/bin:/bin", bin.parent().unwrap().display());
         let (host, seat) = SKILL.split_once("## Seat verbs").unwrap();
         let (host, seat) = (sh_blocks(host), sh_blocks(seat));

@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::Home;
+    use crate::support::{Home, telar_bin};
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -295,7 +295,7 @@ sys.exit(p.wait())
 
     fn run_pty_80(home: &Home, cwd: &Path, args: &[&str]) -> String {
         let mut cmd = Command::new("python3");
-        cmd.args(["-c", PTY_80_PY, env!("CARGO_BIN_EXE_telar")])
+        cmd.args(["-c", PTY_80_PY, telar_bin().to_str().unwrap()])
             .args(args)
             .current_dir(cwd)
             .env_clear()
@@ -334,7 +334,7 @@ sys.exit(p.wait())
         let (home, outside) = two_instances("cases-cli-80col-escape");
         let bin_dir = home.root.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
-        symlink(env!("CARGO_BIN_EXE_telar"), bin_dir.join("telar")).unwrap();
+        symlink(telar_bin(), bin_dir.join("telar")).unwrap();
         let args = [
             "cases",
             "-i",
@@ -382,7 +382,7 @@ sys.exit(p.wait())
         let (home, outside) = two_instances("cases-cli-wide-footer");
         let bin_dir = home.root.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
-        symlink(env!("CARGO_BIN_EXE_telar"), bin_dir.join("telar")).unwrap();
+        symlink(telar_bin(), bin_dir.join("telar")).unwrap();
         let fields = "case,protocol,state,phase,openedAt,stateSince,age,cost,title";
         let args = [
             "-i", "fixture", "cases", "--all", "--state", "open", "--fields", fields, "--color",
@@ -431,7 +431,7 @@ sys.exit(p.wait())
         let (home, outside) = two_instances("cases-cli-tab-match");
         let bin_dir = home.root.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
-        symlink(env!("CARGO_BIN_EXE_telar"), bin_dir.join("telar")).unwrap();
+        symlink(telar_bin(), bin_dir.join("telar")).unwrap();
         let tabbed = vec!["reading"; 13].join("\t");
         let args = [
             "-i",

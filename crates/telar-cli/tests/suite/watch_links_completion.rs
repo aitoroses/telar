@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::Home;
+    use crate::support::{Home, telar_bin, telar_cmd};
     use serde_json::{Value, json};
     use std::collections::VecDeque;
     use std::fs;
@@ -35,7 +35,7 @@ mod tests {
     }
 
     fn bin() -> PathBuf {
-        PathBuf::from(env!("CARGO_BIN_EXE_telar"))
+        telar_bin().to_path_buf()
     }
 
     type WatchStep<'a> = Box<dyn FnMut() -> Result<bool, Refusal> + 'a>;
@@ -162,9 +162,8 @@ mod tests {
 
     fn assert_silent_outside_instance() {
         let empty = telar_scratch::scratch("s5-comp-empty").unwrap();
-        let out = assert_cmd::cargo::cargo_bin_cmd!("telar")
+        let out = telar_cmd()
             .current_dir(&empty)
-            .env_clear()
             .env("COMPLETE", "fish")
             .env("XDG_CONFIG_HOME", empty.join("cfg"))
             .env("XDG_DATA_HOME", empty.join("data"))

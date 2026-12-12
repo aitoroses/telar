@@ -7,7 +7,7 @@ root="$(mktemp -d)"
 trap 'rm -rf "$root"' EXIT
 mkdir "$root/bin"
 cp "$telar" "$root/bin/telar"
-echo "outside: using $("$root/bin/telar" --version)"
+echo "outside: using $(env -i "$root/bin/telar" --version)"
 
 failed=0
 

@@ -1,0 +1,16 @@
+id: test-telar-cmd-direct
+valid:
+  - "fn f() { let mut cmd = telar_cmd(); }"
+  - "fn f() { let path = telar_bin(); }"
+  - "fn f() { let cmd = assert_cmd::cargo::cargo_bin_cmd!(\"telar-source-check\"); }"
+  - "fn f() { let cmd = Command::cargo_bin(\"telar-source-check\"); }"
+  - "fn f() { let p = env!(\"CARGO_MANIFEST_DIR\"); }"
+  - "fn f() { let s = format!(\"{} {}\", cargo_bin!(\"other\"), foo(\"telar\")); }"
+invalid:
+  - "fn f() { let mut cmd = assert_cmd::cargo::cargo_bin_cmd!(\"telar\"); }"
+  - "fn f() { let mut cmd = cargo_bin_cmd!(\"telar\"); }"
+  - "fn f() { let bin = assert_cmd::cargo::cargo_bin!(\"telar\"); }"
+  - "fn f() { let out = Command::new(env!(\"CARGO_BIN_EXE_telar\")).output(); }"
+  - "fn f() { let cmd = Command::cargo_bin(\"telar\").unwrap(); }"
+  - "fn f() { let s = format!(\"{} show\", env!(\"CARGO_BIN_EXE_telar\")); }"
+  - "fn f() { let s = format!(\"{} x\", assert_cmd::cargo::cargo_bin!(\"telar\").display()); }"

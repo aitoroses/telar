@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::telar_cmd;
     use assert_cmd::Command;
     use assert_cmd::assert::Assert;
     use core::slice;
@@ -46,9 +47,8 @@ export function call(frame) {{
     }
 
     fn telar(dir: &Scratch) -> Command {
-        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+        let mut cmd = telar_cmd();
         cmd.current_dir(dir)
-            .env_clear()
             .env("PATH", "")
             .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
             .env("XDG_DATA_HOME", dir.join("xdg-data"))

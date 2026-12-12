@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::parse_refusal;
+    use crate::support::{parse_refusal, telar_cmd};
     use assert_cmd::Command;
     use predicates::str::contains;
     use serde_json::{Value, json};
@@ -49,7 +49,7 @@ export function call(frame) {
         fs::write(dir.join("telar.config.ts"), CONFIG).unwrap();
         fs::write(dir.join("installation.mjs"), module()).unwrap();
         let telar = || {
-            let mut cmd = Command::cargo_bin("telar").unwrap();
+            let mut cmd = telar_cmd();
             cmd.current_dir(&dir)
                 .env("XDG_CONFIG_HOME", dir.join(".xdg-config"))
                 .env("XDG_DATA_HOME", dir.join(".xdg-data"))

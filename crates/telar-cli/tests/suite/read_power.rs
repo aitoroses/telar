@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::{telar_bin, telar_cmd};
     use assert_cmd::Command;
     use serde_json::Value;
     use std::fs;
@@ -41,7 +42,7 @@ mod tests {
                 w.xdg[0].display(),
                 w.xdg[1].display(),
                 w.xdg[2].display(),
-                assert_cmd::cargo::cargo_bin!("telar").display(),
+                telar_bin().display(),
                 empty.display()
             );
             let agent = format!(
@@ -77,9 +78,8 @@ mod tests {
         }
 
         fn telar(&self) -> Command {
-            let mut c = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            let mut c = telar_cmd();
             c.current_dir(&self.dir)
-                .env_clear()
                 .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
                 .env("XDG_CONFIG_HOME", &self.xdg[0])
                 .env("XDG_DATA_HOME", &self.xdg[1])
