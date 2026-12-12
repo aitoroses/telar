@@ -6,18 +6,20 @@ mod pool {
     use crate::cli::lib::host::{
         HostMode, HostSession, cmd_host, ensure_trail_initialized, hold_host_lock, load_host_state,
     };
+    use crate::cli::lib::host_runner_test::crash_seam::GateAt;
     use crate::cli::lib::host_runner_test::unresolved_launch_crash::{
-        gated_team, hold_after_group_gone, session_pass, test_cli_env, work_recorded,
+        gated_team, hold_after_group_gone, hold_turn_at, session_pass, test_cli_env, work_recorded,
     };
     use crate::cli::lib::turn_pool::DETACH_WAIT;
-    use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use core::time::Duration;
     use serde_json::json;
     use std::fs;
     use std::path::Path;
     use std::sync::{Arc, mpsc};
     use std::thread;
-    use telar_core::world::{Clock, ManualClock, TimestampMs};
-    use telar_powers::process::ExitCode;
+    use telar_core::world::{ManualClock, TimestampMs};
+    use telar_powers::process::{ExitCode, Monotonic, is_pgid_gone};
     use telar_scratch::scratch;
 
     fn pass(session: &mut HostSession, now_ms: i64) {
@@ -91,18 +93,79 @@ mod pool {
         );
     }
 
-    struct HeldClock {
-        now: AtomicI64,
-        step: AtomicI64,
+    struct HeldTime {
+        now_ms: AtomicU64,
+        step_ms: AtomicU64,
         reads: mpsc::Sender<()>,
     }
 
-    impl Clock for HeldClock {
-        fn now_utc_ms(&self) -> TimestampMs {
-            self.reads.send(()).unwrap_or_default();
-            let step = self.step.load(Ordering::SeqCst);
-            TimestampMs::new(self.now.fetch_add(step, Ordering::SeqCst))
+    impl HeldTime {
+        fn install(session: &mut HostSession, step_ms: u64) -> (Arc<Self>, mpsc::Receiver<()>) {
+            let (reads, read) = mpsc::channel();
+            let time = Arc::new(Self {
+                now_ms: AtomicU64::new(0),
+                step_ms: AtomicU64::new(step_ms),
+                reads,
+            });
+            let shared: Arc<dyn Monotonic> = Arc::<Self>::clone(&time);
+            session.turns.set_time(shared);
+            (time, read)
         }
+    }
+
+    impl Monotonic for HeldTime {
+        fn elapsed(&self) -> Duration {
+            self.reads.send(()).unwrap_or_default();
+            let step = self.step_ms.load(Ordering::SeqCst);
+            Duration::from_millis(self.now_ms.fetch_add(step, Ordering::SeqCst))
+        }
+    }
+
+    const READS_PAST_GRACE_AND_DETACH: usize = 320;
+
+    fn detach_step_ms() -> u64 {
+        u64::try_from(DETACH_WAIT.as_millis()).unwrap()
+    }
+
+    #[test]
+    fn a_fatal_error_detaches_a_worker_held_in_reap_and_keeps_its_marker() {
+        let root = scratch("host-fatal-held-in-reap").unwrap();
+        let env = test_cli_env(&root);
+        let (team, home, cnt) = gated_team(&root, &env);
+        let acp = json!({ "counter": cnt.display().to_string(), "blockUntilCancel": true, "ignoreCancel": true });
+        fs::write(team.join("acp.json"), acp.to_string()).unwrap();
+        let (held, release) = hold_turn_at(GateAt::Reap);
+        let mut session = open_session(&team, &home);
+        session_pass(&mut session, 1_797_069_600_000);
+        held.recv().unwrap();
+        let pgid = home.read_seat_state("s-000001").unwrap().active_pgid;
+        assert!(pgid.is_some());
+        let (time, reads) = HeldTime::install(&mut session, 0);
+        let advanced = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&advanced);
+        let still = thread::spawn(move || {
+            for _ in 0..READS_PAST_GRACE_AND_DETACH {
+                reads.recv().unwrap();
+            }
+            flag.store(true, Ordering::SeqCst);
+            time.step_ms.store(detach_step_ms(), Ordering::SeqCst);
+        });
+
+        let utc = ManualClock::new(TimestampMs::new(1_797_069_600_000));
+        session.fail_pass(&utc, &mut Vec::new()).unwrap();
+        assert!(
+            advanced.load(Ordering::SeqCst),
+            "the host detached before its monotonic time advanced"
+        );
+        still.join().unwrap();
+        assert!(hold_host_lock(&home).is_ok());
+        assert_eq!(home.read_seat_state("s-000001").unwrap().active_pgid, pgid);
+        assert!(pgid.is_some_and(|pgid| !is_pgid_gone(pgid)));
+
+        release.send(()).unwrap();
+        held.recv().unwrap();
+        assert!(pgid.is_some_and(is_pgid_gone));
+        assert_eq!(home.read_seat_state("s-000001").unwrap().active_pgid, pgid);
     }
 
     #[test]
@@ -115,19 +178,12 @@ mod pool {
         let (gone, release) = hold_after_group_gone();
         let mut session = open_session(&team, &home);
         session_pass(&mut session, 1_797_069_600_000);
-        let (reads_tx, reads) = mpsc::channel();
-        let clock = Arc::new(HeldClock {
-            now: AtomicI64::new(1_797_069_605_000),
-            step: AtomicI64::new(0),
-            reads: reads_tx,
-        });
+        let (time, reads) = HeldTime::install(&mut session, 0);
         let released = Arc::new(AtomicBool::new(false));
-        let (held_clock, held_flag, held_home) =
-            (Arc::clone(&clock), Arc::clone(&released), home.clone());
+        let (held_flag, held_home) = (Arc::clone(&released), home.clone());
         let holder = thread::spawn(move || {
             gone.recv().unwrap();
-            let step = i64::try_from(DETACH_WAIT.as_millis()).unwrap();
-            held_clock.step.store(step, Ordering::SeqCst);
+            time.step_ms.store(detach_step_ms(), Ordering::SeqCst);
             while reads.try_recv().is_ok() {}
             for _ in 0..3 {
                 reads.recv().unwrap();
@@ -138,7 +194,8 @@ mod pool {
             pgid
         });
 
-        session.fail_pass(&*clock, &mut Vec::new()).unwrap();
+        let utc = ManualClock::new(TimestampMs::new(1_797_069_605_000));
+        session.fail_pass(&utc, &mut Vec::new()).unwrap();
         assert!(
             released.load(Ordering::SeqCst),
             "the host gave up on a worker that had reaped its group"

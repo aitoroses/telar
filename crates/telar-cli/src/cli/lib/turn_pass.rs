@@ -61,7 +61,7 @@ pub(super) fn collect_turns(
     pending_notices: &mut Vec<PendingStuckNotice>,
 ) -> Result<Option<String>, String> {
     let mut pass_err = None;
-    for (meta, done) in turns.take_finished(env.clock) {
+    for (meta, done) in turns.take_finished() {
         collected.insert(meta.seat.id.clone());
         let job = (meta.seat.clone(), Some((meta, done)));
         let failed = run_one_seat(env, (&mut *trail, &mut *err), turns, job, pending_notices)?;

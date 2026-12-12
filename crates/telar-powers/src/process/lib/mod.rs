@@ -95,6 +95,30 @@ impl CallDeadline {
     }
 }
 
+pub trait Monotonic: Send + Sync {
+    fn elapsed(&self) -> Duration;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Stopwatch {
+    origin: Instant,
+}
+
+impl Stopwatch {
+    #[must_use]
+    pub fn start() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl Monotonic for Stopwatch {
+    fn elapsed(&self) -> Duration {
+        self.origin.elapsed()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Limit {
     Until(CallDeadline),

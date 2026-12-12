@@ -113,7 +113,7 @@ normal = [
   "tsrs_core",
   "tsrs_vfs",
 ]
-dev = ["assert_cmd", "predicates", "rusqlite", "serde_json", "telar-scenario", "telar-scratch"]
+dev = ["assert_cmd", "predicates", "rusqlite", "serde_json", "telar-powers", "telar-scenario", "telar-scratch"]
 
 [workspace.metadata.dependencies.telar-scratch]
 normal = ["tempfile"]

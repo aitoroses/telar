@@ -39,8 +39,8 @@ impl HostSession {
         self.turns.next_due()
     }
 
-    pub(in super::super) fn enforce_turns(&mut self, clock: &dyn Clock) {
-        self.turns.enforce(clock);
+    pub(in super::super) fn enforce_turns(&mut self) {
+        self.turns.enforce();
     }
 
     pub(super) fn wait_next_pass(&mut self, clock: &ClockPower) {
@@ -48,7 +48,7 @@ impl HostSession {
         loop {
             let rest = pass.remaining();
             clock.wait_interval(self.turns_due().map_or(rest, |due| due.min(rest)));
-            self.turns.enforce(clock);
+            self.turns.enforce();
             if pass.is_expired() {
                 return;
             }
@@ -68,7 +68,7 @@ impl HostSession {
             self.turns.cancel(&seat);
         }
         let lost = self.collect_turns(clock, err, HostMode::Once).err();
-        self.turns.join_all(clock);
+        self.turns.join_all();
         lost.map_or(Ok(()), |lost| writeln!(err, "{lost}"))?;
         self.close(err)
     }

@@ -70,6 +70,14 @@ impl LiveGroup {
         true
     }
 
+    #[cfg(feature = "fixture")]
+    pub fn while_reaping<T>(&self, hold: impl FnOnce() -> T) -> T {
+        let slot = self.lock();
+        let out = hold();
+        drop(slot);
+        out
+    }
+
     fn lock(&self) -> MutexGuard<'_, Option<Child>> {
         self.inner
             .child
