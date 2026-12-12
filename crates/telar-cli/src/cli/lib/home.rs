@@ -1,4 +1,4 @@
-use super::config::parse_disk_budget_bytes;
+use super::config::{is_valid_shared_cache_name, parse_disk_budget_bytes};
 use super::refusal::cli_refusal;
 use anstream::ColorChoice;
 use core::fmt::Display;
@@ -415,8 +415,31 @@ const STUCK_NOTICE_REPLIES: &str = "stuck-notice-replies.sqlite";
 pub(super) const QUERY_CACHE: &str = "query-cache.sqlite";
 const HOST_PASSES: &str = "host-passes.sqlite";
 const HOST_PASSES_LIMIT: i64 = 5_000;
+const SEAT_ROOTS_DIR: &str = "seat-roots";
+const SHARED_CACHES_DIR: &str = "shared-caches";
 const ARCHIVE_DIR: &str = "_archive";
 const ARCHIVE_SLOTS: u32 = 1_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SeatRootPaths {
+    pub root: PathBuf,
+    pub work: PathBuf,
+    pub tmp: PathBuf,
+    pub cache: PathBuf,
+}
+
+fn validate_state_segment(kind: &str, value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.chars().any(char::is_control)
+    {
+        return Err(format!("STATE_ERROR: invalid {kind} segment {value:?}"));
+    }
+    Ok(())
+}
 
 fn state_err(err: impl Display) -> String {
     format!("STATE_ERROR: {err}")
@@ -1054,6 +1077,81 @@ impl InstallationHome {
             .map_err(|e| format!("STATE_ERROR: invalid seat state {rel}: {e}"))
     }
 
+    pub(super) fn ensure_seat_root(&self, seat: &str) -> Result<SeatRootPaths, String> {
+        validate_state_segment("seat", seat)?;
+        let state = self.state_files()?;
+        let root = state
+            .ensure_subroot(&format!("{SEAT_ROOTS_DIR}/{seat}"))
+            .map_err(state_err)?;
+        let work = state
+            .ensure_subroot(&format!("{SEAT_ROOTS_DIR}/{seat}/work"))
+            .map_err(state_err)?;
+        let tmp = state
+            .ensure_subroot(&format!("{SEAT_ROOTS_DIR}/{seat}/tmp"))
+            .map_err(state_err)?;
+        let cache = state
+            .ensure_subroot(&format!("{SEAT_ROOTS_DIR}/{seat}/cache"))
+            .map_err(state_err)?;
+        Ok(SeatRootPaths {
+            root,
+            work,
+            tmp,
+            cache,
+        })
+    }
+
+    pub(super) fn remove_seat_root(&self, seat: &str) -> Result<(), String> {
+        validate_state_segment("seat", seat)?;
+        let state = self.state_files()?;
+        let rel = format!("{SEAT_ROOTS_DIR}/{seat}");
+        if !state.probe_exists(&rel).map_err(state_err)? {
+            return Ok(());
+        }
+        let base = state.resolve_subroot(SEAT_ROOTS_DIR).map_err(state_err)?;
+        let _ = files_for_dir(&base)?
+            .remove_dir_all(seat)
+            .map_err(state_err)?;
+        Ok(())
+    }
+
+    pub(super) fn sweep_ended_seat_roots(
+        &self,
+        is_ended: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        let state = self.state_files()?;
+        let dirs = state.list_subdirs(SEAT_ROOTS_DIR).map_err(state_err)?;
+        let mut first_err = None;
+        for seat in dirs {
+            if is_ended(&seat)
+                && let Err(err) = self.remove_seat_root(&seat)
+            {
+                first_err.get_or_insert(err);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    pub(super) fn prepare_shared_cache(
+        &self,
+        name: &str,
+        max_bytes: u64,
+    ) -> Result<PathBuf, String> {
+        if !is_valid_shared_cache_name(name) {
+            return Err(format!("STATE_ERROR: invalid shared cache name {name:?}"));
+        }
+        let state = self.state_files()?;
+        let rel = format!("{SHARED_CACHES_DIR}/{name}");
+        if state.dir_size_bytes(&rel).map_err(state_err)? > max_bytes {
+            let base = state
+                .resolve_subroot(SHARED_CACHES_DIR)
+                .map_err(state_err)?;
+            let _ = files_for_dir(&base)?
+                .remove_dir_all(name)
+                .map_err(state_err)?;
+        }
+        state.ensure_subroot(&rel).map_err(state_err)
+    }
+
     pub(super) fn clean_seat_private_state(&self, seat: &str) -> Result<(), String> {
         let rm = self
             .state_files()?
@@ -1066,6 +1164,7 @@ impl InstallationHome {
             self.clear_stuck_notice(seat),
             self.clear_runner_failure(seat),
             self.remove_seat_runner(seat),
+            self.remove_seat_root(seat),
         ]
         .into_iter()
         .find_map(Result::err)

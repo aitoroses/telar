@@ -54,6 +54,7 @@ mod trail_schema;
 mod upgrade_cli;
 mod wait_withdraw_cli;
 mod watch_links_completion;
+mod worktree_match;
 
 #[test]
 #[expect(

@@ -993,4 +993,39 @@ export default {
             assert!(row.get("scope").is_none(), "unexpected scope field: {row}");
         }
     }
+
+    #[test]
+    fn shared_cache_needs_positive_integer_max_bytes() {
+        let dir = scratch("shared-cache-admit").unwrap();
+        installation(&dir);
+        telar(&dir)
+            .args(["init", "./installation.mjs"])
+            .assert()
+            .success();
+        let bad_cases = [
+            ("missing", "{ cargo: {} }"),
+            ("zero", "{ cargo: { maxBytes: 0 } }"),
+            ("negative", "{ cargo: { maxBytes: -1 } }"),
+            ("non-integer", "{ cargo: { maxBytes: 1.5 } }"),
+            ("bad-name", r#"{ "../escape": { maxBytes: 1024 } }"#),
+        ];
+        for (label, expr) in bad_cases {
+            let cfg = format!(
+                "import {{ score }} from \"./installation.mjs\";\nexport default score.config({{ name: \"outside\", sharedCaches: {expr}, seating: {{ roles: {{ lead: {{ manual: true }} }} }} }} as never);\n"
+            );
+            fs::write(dir.join("telar.config.ts"), cfg).unwrap();
+            let out = telar(&dir).arg("check").output().unwrap();
+            assert!(!out.status.success(), "{label} unexpectedly passed");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let refusal = parse_refusal(&out.stdout);
+            assert_eq!(refusal["code"], "INVALID_CONFIG", "{label}: {stdout}");
+        }
+        let good = "import { score } from \"./installation.mjs\";\nexport default score.config({ name: \"outside\", sharedCaches: { cargo: { maxBytes: 1048576 } }, seating: { roles: { lead: { manual: true } } } } as never);\n";
+        fs::write(dir.join("telar.config.ts"), good).unwrap();
+        telar(&dir)
+            .arg("check")
+            .assert()
+            .success()
+            .stdout(contains("CHECKED outside"));
+    }
 }

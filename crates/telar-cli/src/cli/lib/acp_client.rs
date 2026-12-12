@@ -1,11 +1,12 @@
 use super::config::ProfileConfig;
+use super::home::SeatRootPaths;
 use super::host_runner::granted_process;
 use super::runner_impl::{RunnerRegistry, now_utc_ms};
 use core::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use telar_core::case::Engine;
 use telar_core::protocol::{
     CaseId, ExactJson, NonEmptyString, data_map_to_value, parse_exact_json,
@@ -19,7 +20,7 @@ type SessionHook<'a> = &'a mut dyn FnMut(&str) -> Result<(), String>;
 type AcpState = (Option<String>, Option<String>, String);
 pub(super) type PreparedTurn = (Value, StdioRequest, Duration);
 pub(super) type TurnResult = (RunnerReport, Option<String>);
-pub(super) type StartInputs<'a> = (Option<&'a str>, &'a str, &'a Path, u64);
+pub(super) type StartInputs<'a> = (Option<&'a str>, &'a str, &'a SeatRootPaths, u64);
 pub(super) type AcpRunOut = (String, String, Value);
 
 #[derive(Deserialize, Default)]
@@ -41,15 +42,17 @@ fn jstr<'a>(v: &'a Value, p: &str) -> Option<&'a str> {
 pub(super) fn prepare_acp_turn<S: TrailStore, C: Clock>(
     (reg, eng): (&RunnerRegistry<'_>, &Engine<S, C>),
     (seat, prof): (&SeatRef, &ProfileConfig),
-    (sref, prompt, ws, timeout_ms): StartInputs<'_>,
+    (sref, prompt, seat_root, timeout_ms): StartInputs<'_>,
 ) -> Result<PreparedTurn, String> {
     let pv = json!({ "runtime": prof.runtime, "account": prof.account, "cfg": data_map_to_value(&prof.cfg) });
+    let ws = seat_root.work.as_path();
     let args = json!({ "runtime": prof.runtime, "session": sref.unwrap_or("new"), "profile": pv, "workspace": ws.display().to_string(), "prompt": prompt, "seat": seat });
     let raw = reg.call_runtime(eng, &seat.seat, "runtime:start", args)?;
     let mut s: StartSpec = serde_json::from_value(raw).map_err(|e| format!("start: {e}"))?;
     if s.executable.is_empty() {
         return Err(String::from("runtime:start missing executable"));
     }
+    apply_seat_root_env(&mut s.env, seat_root);
     let sid = format!("{}/{}", seat.installation, seat.seat);
     s.env.insert(String::from("TELAR_SEAT"), sid);
     let cwd = s
@@ -65,6 +68,21 @@ pub(super) fn prepare_acp_turn<S: TrailStore, C: Clock>(
         cwd: Some(cwd),
     };
     Ok((pv, req, dl))
+}
+
+fn apply_seat_root_env(env: &mut BTreeMap<String, String>, seat_root: &SeatRootPaths) {
+    let tmp = seat_root.tmp.display().to_string();
+    for key in ["TMPDIR", "TEMP", "TMP"] {
+        if env.get(key).is_none_or(String::is_empty) {
+            env.insert(String::from(key), tmp.clone());
+        }
+    }
+    if env.get("XDG_CACHE_HOME").is_none_or(String::is_empty) {
+        env.insert(
+            String::from("XDG_CACHE_HOME"),
+            seat_root.cache.display().to_string(),
+        );
+    }
 }
 
 pub(super) fn run_acp_turn(

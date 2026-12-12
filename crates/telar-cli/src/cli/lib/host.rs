@@ -17,7 +17,7 @@ use super::host_openings::open_initial_cases;
 use super::host_runner::{
     ActiveSeatInfo, BackoffPolicy, RoutePolicy, build_seat_work, end_and_settle_seats,
     observe_check_command, reconcile_gate_stuck_notices, run_seat_turn_pass,
-    sweep_closed_seat_state,
+    sweep_closed_seat_state, sweep_ended_seat_roots_for_engine,
 };
 use super::installation::{CONFIG, LOCK, read_module_in, verify_locked_imports};
 use super::observers::observe_in_installation;
@@ -289,6 +289,7 @@ impl HostSession {
             plugins,
             Some(&self.loaded.config.spec),
         )?;
+        sweep_ended_seat_roots_for_engine(&opened.engine, &self.home)?;
         self.last_watch = Some(opened.watch_state()?);
         self.opened = Some(opened);
         Ok(0)

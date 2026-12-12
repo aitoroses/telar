@@ -1,4 +1,4 @@
-use super::config::parse_disk_budget_bytes_from_value;
+use super::config::{parse_disk_budget_bytes_from_value, parse_shared_caches_from_value};
 use super::config_imports::exports_value;
 use super::config_modules::{
     collect_modules_with, evaluate_for_check, local_import_hashes, lock_for, pinned_imports,
@@ -264,6 +264,7 @@ pub(super) fn admitted_config_with(
     let config = evaluated.config;
     let name = config_name(&config)?;
     let disk_budget_bytes = validate_disk_budget(&config)?;
+    validate_shared_caches(&config)?;
     let (declared, declaration, transport, raw_spec, spec) =
         admit_runtime_with_cache((&source, text, &module), &config, cache)?;
     Ok(AdmittedConfig {
@@ -303,6 +304,19 @@ fn validate_disk_budget(config: &Value) -> Result<u64, ConfigFailure> {
             "Set diskBudgetBytes to a positive integer in telar.config.ts.",
         ))
     })
+}
+
+fn validate_shared_caches(config: &Value) -> Result<(), ConfigFailure> {
+    parse_shared_caches_from_value(config)
+        .map(drop)
+        .map_err(|msg| {
+            let clean = msg.strip_prefix("INVALID_CONFIG: ").unwrap_or(&msg);
+            ConfigFailure::Refused(cli_refusal(
+                "INVALID_CONFIG",
+                clean.to_owned(),
+                "Set each sharedCaches.<name>.maxBytes to a positive integer in telar.config.ts.",
+            ))
+        })
 }
 
 #[derive(Debug, Deserialize)]
