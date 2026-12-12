@@ -15,7 +15,7 @@ pub use self::process::{
     ProcessFailure, ProcessRequest, ProcessRun, WorldProcess, WorldRoots, grant_refused,
 };
 pub use self::runner::{
-    FittedTrailSeat, HeldRef, LAST_REPLY_MAX_CHARS, MAX_RUNNER_BACKOFF_MS,
+    ActiveProcessGroup, FittedTrailSeat, HeldRef, LAST_REPLY_MAX_CHARS, MAX_RUNNER_BACKOFF_MS,
     MAX_SEAT_BOUND_PAYLOAD_BYTES, NormalizedRunnerFailure, PartitionedHolder, RecordedReport,
     RelayRefusal, RelayedAnswer, RunnerOp, RunnerReport, RunnerState, SeatRef, SeatRunnerState,
     SpillDelta, TRAIL_HOLDER_KEYS, TRAIL_HOLDER_VALUE_MAX_BYTES, cap_last_reply, fit_trail_seat,

@@ -3471,28 +3471,44 @@ for raw in sys.stdin:
         w.telar().arg("replay").assert().code(0);
     }
 
-    fn spawn_detached_pgid(pid_file: &Path) -> u32 {
-        let spawn = Command::new("python3")
-            .args([
-                "-c",
-                "import subprocess, sys; p = subprocess.Popen(['/bin/sh', '-c', 'sleep 60'], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); open(sys.argv[1], 'w').write(str(p.pid))",
-                pid_file.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
+    struct DetachedGroupGuard(u32);
+
+    impl Drop for DetachedGroupGuard {
+        fn drop(&mut self) {
+            drop(
+                Command::new("/bin/sh")
+                    .args(["-c", &format!("kill -KILL -{} 2>/dev/null || true", self.0)])
+                    .output(),
+            );
+        }
+    }
+
+    fn spawn_detached_pgid(pid_file: &Path, token: Option<&str>) -> DetachedGroupGuard {
+        let mut cmd = Command::new("python3");
+        cmd.args([
+            "-c",
+            "import subprocess, sys; p = subprocess.Popen(['/bin/sh', '-c', 'sleep 60'], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); open(sys.argv[1], 'w').write(str(p.pid))",
+            pid_file.to_str().unwrap(),
+        ]);
+        if let Some(tok) = token {
+            cmd.env("TELAR_PROCESS_GROUP_TOKEN", tok);
+        } else {
+            cmd.env_remove("TELAR_PROCESS_GROUP_TOKEN");
+        }
+        let spawn = cmd.output().unwrap();
         assert!(spawn.status.success());
-        fs::read_to_string(pid_file)
+        let pgid: u32 = fs::read_to_string(pid_file)
             .unwrap()
             .trim()
             .parse()
-            .unwrap()
+            .unwrap();
+        assert!(pid_is_alive(pgid));
+        DetachedGroupGuard(pgid)
     }
 
-    #[test]
-    fn acp_seat_end_reaps_recorded_active_pgid_before_removing_seat_root() {
-        let w = World::new("acp-seat-end-active-pgid");
+    fn setup_pgid_settlement_world(w: &World, title: &str) {
         let (exe, cfg_path) = write_fake_acp(
-            &w,
+            w,
             &json!({
                 "log": w.dir.join("acp.jsonl").display().to_string(),
                 "telarBin": telar_bin_str(),
@@ -3507,25 +3523,74 @@ for raw in sys.stdin:
             .code(0);
         let cfg = json!({ "executable": exe, "args": [cfg_path], "pricing": { "model-a": { "input": 2, "output": 4 } } });
         let config = format!(
-            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"task\", data: {{ title: \"Reap pgid\" }} }}], seating: {{ roles: {{ owner: {{ manual: true }}, worker: {{ mode: \"turn\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-1\", cfg: {cfg} }} }} }} }} }} as never);\n"
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"task\", data: {{ title: {title:?} }} }}], seating: {{ roles: {{ owner: {{ manual: true }}, worker: {{ mode: \"turn\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-1\", cfg: {cfg} }} }} }} }} }} as never);\n"
         );
         fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+    }
+
+    fn write_active_process_group_marker(w: &World, seat: &str, pgid: u32, token: &str) {
+        let state_path = w.xdg[2].join(format!("telar/acme/seats/{seat}.json"));
+        let mut st: Value =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        st["activeProcessGroup"] = json!({ "pgid": pgid, "token": token });
+        fs::write(&state_path, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn acp_seat_end_reaps_owned_live_process_group_before_removing_seat_root() {
+        let w = World::new("acp-seat-end-owned-pgid");
+        setup_pgid_settlement_world(&w, "Reap owned pgid");
         w.host_once();
         w.host_once();
 
-        let pgid = spawn_detached_pgid(&w.dir.join("orphan.pgid"));
-        assert!(pid_is_alive(pgid));
-        let state_path = w.xdg[2].join("telar/acme/seats/s-000001.json");
-        let mut st: Value =
-            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
-        st["activePgid"] = json!(pgid);
-        fs::write(&state_path, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+        let owned = spawn_detached_pgid(&w.dir.join("owned.pgid"), Some("telar-pg-owned-1"));
+        write_active_process_group_marker(&w, "s-000001", owned.0, "telar-pg-owned-1");
 
         answer_as_seat(&w, "acme/s-000002", &json!({}));
         w.host_once();
         assert!(
-            !pid_is_alive(pgid),
-            "recorded activePgid {pgid} survived seat end"
+            !pid_is_alive(owned.0),
+            "owned process group {} survived seat end",
+            owned.0
+        );
+        assert!(!w.xdg[2].join("telar/acme/seat-roots/s-000001").exists());
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn acp_seat_end_and_turn_recovery_never_signal_unrelated_process_group() {
+        let w = World::new("acp-stale-pgid-unrelated");
+        let origin = init_origin_bare_repo(&w.dir);
+        let turns = json!([
+            { "sessionId": "sess-stale-1", "currentModelId": "model-a", "answerCase": "c-000001", "usage": { "inputTokens": 100, "outputTokens": 50 } },
+            { "currentModelId": "model-a", "answerCase": "c-000001", "usage": { "inputTokens": 100, "outputTokens": 50 } }
+        ]);
+        let (exe, cfg_path) = write_fake_acp(
+            &w,
+            &json!({ "log": w.dir.join("acp.jsonl").display().to_string(), "counterFile": w.dir.join("cnt.txt").display().to_string(), "telarBin": telar_bin_str(), "answerFile": w.dir.join("ans.json").display().to_string(), "turns": turns }),
+        );
+        let cfg = json!({ "executable": exe, "args": [cfg_path], "pricing": { "model-a": { "input": 2, "output": 4 } } });
+        install_worktree_builder(&w, &origin, &cfg.to_string());
+        w.host_once();
+        w.host_once();
+
+        let unrelated = spawn_detached_pgid(&w.dir.join("unrelated.pgid"), None);
+        write_active_process_group_marker(&w, "s-000001", unrelated.0, "telar-pg-stale-1");
+        answer_as_seat(&w, "acme/s-000002", &json!({ "_tag": "Reopen" }));
+        w.host_once();
+        assert!(
+            pid_is_alive(unrelated.0),
+            "turn recovery killed unrelated process group {}",
+            unrelated.0
+        );
+
+        write_active_process_group_marker(&w, "s-000001", unrelated.0, "telar-pg-stale-2");
+        answer_as_seat(&w, "acme/s-000002", &json!({ "_tag": "Accept" }));
+        w.host_once();
+        assert!(
+            pid_is_alive(unrelated.0),
+            "seat end killed unrelated process group {}",
+            unrelated.0
         );
         assert!(!w.xdg[2].join("telar/acme/seat-roots/s-000001").exists());
         w.telar().arg("replay").assert().code(0);

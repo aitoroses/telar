@@ -5,8 +5,8 @@ mod tests {
     use std::time::Instant;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
     use telar_powers::process::{
-        CallDeadline, CommandRequest, LinePoll, ProcessError, ProcessPower, StdioRequest,
-        confirm_process_group_exited,
+        CallDeadline, CommandRequest, LinePoll, ProcessError, ProcessGroupHandle, ProcessPower,
+        StdioRequest, confirm_process_group_exited,
     };
     use telar_scratch::scratch;
 
@@ -304,7 +304,7 @@ mod tests {
         let args = sh_args(&script);
         let power = process_power(vec![AllowedCommand::new("/bin/sh", args.clone()).unwrap()]);
         let mut child = power.spawn_stdio("/bin/sh", &args).unwrap();
-        let pgid = child.process_group_id().unwrap();
+        let handle = child.process_group().unwrap();
         assert_eq!(child.read_line().unwrap().as_deref(), Some("ready"));
         let gpid: u32 = fs::read_to_string(&pid_file)
             .unwrap()
@@ -320,6 +320,37 @@ mod tests {
             !pid_is_alive(gpid),
             "grandchild pid {gpid} survived stdio shutdown"
         );
-        confirm_process_group_exited(pgid).unwrap();
+        confirm_process_group_exited(&handle).unwrap();
+    }
+
+    #[test]
+    fn confirm_process_group_exited_reaps_owned_and_leaves_unrelated_group_alive() {
+        let args = sh_args("echo ready; cat >/dev/null");
+        let power = process_power(vec![AllowedCommand::new("/bin/sh", args.clone()).unwrap()]);
+        let mut owned = power.spawn_stdio("/bin/sh", &args).unwrap();
+        assert_eq!(owned.read_line().unwrap().as_deref(), Some("ready"));
+        let owned_handle = owned.process_group().unwrap();
+        let mut unrelated = power.spawn_stdio("/bin/sh", &args).unwrap();
+        assert_eq!(unrelated.read_line().unwrap().as_deref(), Some("ready"));
+        let unrelated_handle = unrelated.process_group().unwrap();
+        let stale = ProcessGroupHandle::new(
+            unrelated_handle.pgid(),
+            String::from("telar-pg-stale-marker"),
+        )
+        .unwrap();
+
+        confirm_process_group_exited(&stale).unwrap();
+        assert!(pid_is_alive(unrelated_handle.pgid()));
+
+        confirm_process_group_exited(&owned_handle).unwrap();
+        assert!(matches!(
+            owned.close_stdin_and_wait(),
+            Err(ProcessError::Crashed { .. })
+        ));
+        assert!(!pid_is_alive(owned_handle.pgid()));
+        assert!(pid_is_alive(unrelated_handle.pgid()));
+
+        let shutdown = unrelated.close_stdin_and_wait().unwrap();
+        assert_eq!(shutdown.exit_code(), 0);
     }
 }

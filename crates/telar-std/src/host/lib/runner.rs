@@ -351,6 +351,13 @@ const fn is_zero_usize(value: &usize) -> bool {
     *value == 0
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ActiveProcessGroup {
+    pub pgid: u32,
+    pub token: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SeatRunnerState {
@@ -375,7 +382,7 @@ pub struct SeatRunnerState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profile_retry_after_ms: BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_pgid: Option<u32>,
+    pub active_process_group: Option<ActiveProcessGroup>,
 }
 
 impl SeatRunnerState {

@@ -86,6 +86,7 @@ fn can_skip_idle_poll_matches_turn_and_runner_state_contract() {
 mod controlled_clock {
     use super::super::Streams;
     use super::super::args::Format;
+    use super::super::config::HostConfig;
     use super::super::config_update::cmd_update;
     use super::super::draft::{OpenedTrail, TrailMode, open_trail_with};
     use super::super::home::{
@@ -94,21 +95,27 @@ mod controlled_clock {
     use super::super::host::{
         HostSession, LoadedHost, bind_configured_seat, ensure_trail_initialized, load_host_state,
     };
-    use super::super::host_runner::{end_and_settle_seat_with_confirm, write_seat_state};
+    use super::super::host_runner::{
+        BackoffPolicy, CleanupCtx, RoutePolicy, end_and_settle_one_seat_with, write_seat_state,
+    };
+    use super::super::runner_impl::RunnerRegistry;
     use serde_json::json;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::fs;
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
+    use telar_core::case::Engine;
     use telar_core::protocol::RoleName;
     use telar_core::seat::{SeatId, SeatKey, SeatLabels};
     use telar_core::world::{Clock, ManualClock, TimestampMs};
-    use telar_powers::process::{ExitCode, ProcessError};
+    use telar_powers::process::{ExitCode, ProcessError, ProcessGroupHandle};
     use telar_scenario::plugin::PluginHost;
     use telar_scratch::scratch;
-    use telar_std::host::RunnerOp;
+    use telar_std::host::{ActiveProcessGroup, RunnerOp};
+    use telar_store::sqlite::SqliteTrailStore;
 
     struct FileClock {
         path: PathBuf,
@@ -296,27 +303,58 @@ for raw in sys.stdin:
         trail.commit().unwrap();
         let seat_root = home.ensure_seat_root(sid.as_str()).unwrap().root;
         let mut state = home.read_seat_state(sid.as_str()).unwrap();
-        state.active_pgid = Some(pgid);
+        state.active_process_group = Some(ActiveProcessGroup {
+            pgid,
+            token: String::from("telar-pg-retry-test"),
+        });
         write_seat_state(home, sid.as_str(), &state).unwrap();
         (sid, seat_root)
     }
 
-    fn unconfirmed_pgid(pgid: u32) -> Result<(), ProcessError> {
+    fn unconfirmed_pgid(handle: &ProcessGroupHandle) -> Result<(), ProcessError> {
         Err(ProcessError::ProcessGroupNotExited {
-            pgid,
+            pgid: handle.pgid(),
             message: String::from("still alive"),
         })
     }
 
-    fn confirmed_pgid(pgid: u32) -> Result<(), ProcessError> {
-        if pgid == 42_424 {
+    fn confirmed_pgid(handle: &ProcessGroupHandle) -> Result<(), ProcessError> {
+        if handle.pgid() == 42_424 && handle.token() == "telar-pg-retry-test" {
             Ok(())
         } else {
             Err(ProcessError::ProcessGroupNotExited {
-                pgid,
-                message: String::from("unexpected pgid"),
+                pgid: handle.pgid(),
+                message: String::from("unexpected process group"),
             })
         }
+    }
+
+    fn end_and_settle_seat_with_confirm<P>(
+        (config, home, clock): (&HostConfig, &InstallationHome, &dyn Clock),
+        (trail, err): (&mut OpenedTrail, &mut impl Write),
+        sid: &SeatId,
+        confirm_pgid: P,
+    ) -> Result<(), String>
+    where
+        P: FnOnce(&ProcessGroupHandle) -> Result<(), ProcessError>,
+    {
+        let registry = RunnerRegistry::new(config, home);
+        let mut ctx = CleanupCtx {
+            config,
+            home,
+            clock,
+            backoff: BackoffPolicy::Honor,
+            registry: &registry,
+            pending_notices: Vec::new(),
+        };
+        let closable = |_: &Engine<SqliteTrailStore, ManualClock>| vec![sid.clone()];
+        end_and_settle_one_seat_with(
+            &mut ctx,
+            (trail, err),
+            (sid, RoutePolicy::AllowCurrentSeating),
+            &closable,
+            confirm_pgid,
+        )
     }
 
     fn runner_errors(home: &InstallationHome) -> BTreeMap<String, RunnerErrorRecord> {
@@ -349,8 +387,13 @@ for raw in sys.stdin:
         assert!(trail.engine.seats()[&sid].as_active().is_some());
         assert!(seat_root.is_dir());
         assert_eq!(
-            home.read_seat_state("s-000001").unwrap().active_pgid,
-            Some(42_424)
+            home.read_seat_state("s-000001")
+                .unwrap()
+                .active_process_group,
+            Some(ActiveProcessGroup {
+                pgid: 42_424,
+                token: String::from("telar-pg-retry-test"),
+            })
         );
         let errs = runner_errors(&home);
         assert_eq!(errs["s-000001"].operation, RunnerOp::End);

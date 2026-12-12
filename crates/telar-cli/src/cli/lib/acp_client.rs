@@ -16,7 +16,7 @@ use telar_core::protocol::{
 use telar_core::trail::{ReadingsScope, TrailStore, Work, WorkEvidence, WorkOutcome};
 use telar_core::world::{Clock, TimestampMs};
 use telar_powers::process::{
-    CallDeadline, GrantedStdioProcess, LinePoll, ProcessError, StdioRequest,
+    CallDeadline, GrantedStdioProcess, LinePoll, ProcessError, ProcessGroupHandle, StdioRequest,
 };
 use telar_std::host::{RunnerReport, RunnerState, SeatRef, format_utc_iso};
 
@@ -36,7 +36,7 @@ pub(super) enum AcpTurnOutcome {
 }
 
 pub(super) trait AcpTurnHooks {
-    fn on_process_group(&mut self, pgid: Option<u32>) -> Result<(), String>;
+    fn on_process_group(&mut self, group: Option<ProcessGroupHandle>) -> Result<(), String>;
     fn on_session(&mut self, sid: &str) -> Result<(), String>;
     fn poll_ask(&mut self) -> Result<Option<String>, String>;
 }
@@ -292,9 +292,9 @@ fn drive_acp(
     let mut p = pw
         .spawn_stdio_with(req)
         .map_err(|e| AcpFailure::msg(format!("ACP_SPAWN_ERROR: {e}")))?;
-    if let Some(pgid) = p.process_group_id() {
+    if let Some(group) = p.process_group() {
         hooks
-            .on_process_group(Some(pgid))
+            .on_process_group(Some(group))
             .map_err(AcpFailure::msg)?;
     }
     let dl = CallDeadline::start(timeout);

@@ -1,16 +1,22 @@
+mod pgid;
+#[cfg(test)]
+mod pgid_test;
 mod run;
 
+pub use self::pgid::{PGID_TOKEN_ENV, ProcessGroupHandle, confirm_process_group_exited};
 pub use self::run::{CommandOutput, CommandRequest};
 
+use self::pgid::{
+    PGID_TERM_GRACE, next_pgid_token, reap_owned_process_group, signal_process_group,
+};
 use core::fmt;
 use core::time::Duration;
-use rustix::io::Errno;
-use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+use rustix::process::Signal;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 pub use std::process::ExitCode;
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -22,8 +28,6 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_STDERR_BYTES: usize = 65_536;
 const TERMINATE_STDERR_WAIT: Duration = Duration::from_millis(200);
 const WAIT_POLL_STEP: Duration = Duration::from_millis(5);
-const PGID_TERM_GRACE: Duration = Duration::from_millis(500);
-const PGID_KILL_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProcessError {
@@ -279,7 +283,7 @@ enum DrainStatus {
 
 pub struct GrantedStdioProcess {
     child: Option<Child>,
-    pgid: Option<Pid>,
+    pgid: Option<ProcessGroupHandle>,
     stdin_tx: Option<mpsc::Sender<StdinWrite>>,
     stdout_rx: Receiver<LineMessage>,
     stderr_eof_rx: Option<Receiver<()>>,
@@ -302,9 +306,8 @@ impl Drop for GrantedStdioProcess {
 
 impl GrantedStdioProcess {
     #[must_use]
-    pub fn process_group_id(&self) -> Option<u32> {
-        self.pgid
-            .and_then(|pid| u32::try_from(pid.as_raw_nonzero().get()).ok())
+    pub fn process_group(&self) -> Option<ProcessGroupHandle> {
+        self.pgid.clone()
     }
 
     pub fn write_line(&mut self, line: &str) -> Result<(), ProcessError> {
@@ -448,7 +451,7 @@ impl GrantedStdioProcess {
             return Err(self.timed_out_error(timeout));
         };
         let grace = remaining_until(deadline).min(PGID_TERM_GRACE);
-        reap_process_group(self.pgid, grace)?;
+        reap_owned_process_group(self.pgid.as_ref(), grace)?;
         self.pgid = None;
         match status {
             Some(st) if st.success() => Ok(ProcessShutdown {
@@ -535,7 +538,7 @@ impl GrantedStdioProcess {
             return Err(self.timed_out_error(timeout));
         };
         let grace = remaining_until(deadline).min(PGID_TERM_GRACE);
-        reap_process_group(self.pgid, grace)?;
+        reap_owned_process_group(self.pgid.as_ref(), grace)?;
         self.pgid = None;
         match status {
             Some(st) if !st.success() => Err(ProcessError::Crashed {
@@ -575,107 +578,22 @@ impl GrantedStdioProcess {
 
     fn terminate_and_collect(&mut self) -> Result<Option<ExitStatus>, ProcessError> {
         self.stdin_tx = None;
-        let pgid = self.pgid;
-        if let Some(group) = pgid {
-            signal_process_group(group, Signal::KILL);
+        if let Some(group) = self.pgid.as_ref()
+            && self.child.is_some()
+        {
+            signal_process_group(group.pid(), Signal::KILL);
         }
         let status = self.child.take().and_then(|mut child| {
             drop(child.kill());
             child.wait().ok()
         });
-        let reaped = reap_process_group(pgid, Duration::ZERO);
+        let reaped = reap_owned_process_group(self.pgid.as_ref(), Duration::ZERO);
         if reaped.is_ok() {
             self.pgid = None;
         }
         let _ = self.collect_stderr_until(Instant::now().checked_add(TERMINATE_STDERR_WAIT));
         reaped.map(|()| status)
     }
-}
-
-const fn pgid_exited(probe_result: Result<(), Errno>) -> bool {
-    matches!(probe_result, Err(Errno::SRCH))
-}
-
-fn wait_pgid_gone_with<P>(
-    pgid: Pid,
-    deadline: Option<Instant>,
-    probe: &mut P,
-) -> Result<(), ProcessError>
-where
-    P: FnMut(Pid) -> Result<(), Errno>,
-{
-    let (_tx, rx) = mpsc::channel::<()>();
-    loop {
-        let status = probe(pgid);
-        if pgid_exited(status) {
-            return Ok(());
-        }
-        let rem = remaining_until(deadline);
-        if rem.is_zero() {
-            let message = match status {
-                Ok(()) => String::from("process group still alive after SIGKILL"),
-                Err(errno) => format!("failed to confirm exit ({errno})"),
-            };
-            return Err(ProcessError::ProcessGroupNotExited {
-                pgid: u32::try_from(pgid.as_raw_nonzero().get()).unwrap_or(0),
-                message,
-            });
-        }
-        match rx.recv_timeout(rem.min(WAIT_POLL_STEP)) {
-            Ok(()) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
-        }
-    }
-}
-
-fn signal_process_group(pgid: Pid, signal: Signal) {
-    match kill_process_group(pgid, signal) {
-        Ok(()) | Err(_) => {}
-    }
-}
-
-fn reap_process_group_with<P, S>(
-    pgid: Pid,
-    (term_grace, kill_wait): (Duration, Duration),
-    mut probe: P,
-    mut signal: S,
-) -> Result<(), ProcessError>
-where
-    P: FnMut(Pid) -> Result<(), Errno>,
-    S: FnMut(Pid, Signal),
-{
-    if pgid_exited(probe(pgid)) {
-        return Ok(());
-    }
-    if !term_grace.is_zero() {
-        signal(pgid, Signal::TERM);
-        if wait_pgid_gone_with(pgid, Instant::now().checked_add(term_grace), &mut probe).is_ok() {
-            return Ok(());
-        }
-    }
-    signal(pgid, Signal::KILL);
-    wait_pgid_gone_with(pgid, Instant::now().checked_add(kill_wait), &mut probe)
-}
-
-fn reap_process_group(pgid: Option<Pid>, term_grace: Duration) -> Result<(), ProcessError> {
-    let Some(pgid) = pgid else {
-        return Ok(());
-    };
-    reap_process_group_with(
-        pgid,
-        (term_grace, PGID_KILL_WAIT),
-        test_kill_process_group,
-        signal_process_group,
-    )
-}
-
-pub fn confirm_process_group_exited(pgid: u32) -> Result<(), ProcessError> {
-    let Some(group) = i32::try_from(pgid).ok().and_then(Pid::from_raw) else {
-        return Err(ProcessError::ProcessGroupNotExited {
-            pgid,
-            message: String::from("invalid process group id"),
-        });
-    };
-    reap_process_group(Some(group), PGID_TERM_GRACE)
 }
 
 pub(super) fn spawn_error(executable: &str, err: &io::Error) -> ProcessError {
@@ -691,41 +609,9 @@ pub(super) fn spawn_error(executable: &str, err: &io::Error) -> ProcessError {
     }
 }
 
-fn spawn_verified(
-    executable: &str,
-    args: &[String],
-    env: &[(String, String)],
-    cwd: Option<&Path>,
-) -> Result<GrantedStdioProcess, ProcessError> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "ProcessPower is the sole A3 process execution boundary"
-    )]
-    let mut cmd = Command::new(executable);
-    cmd.envs(env.iter().map(|(k, v)| (k, v)));
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    cmd.process_group(0);
-    let mut child = cmd
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| spawn_error(executable, &err))?;
-    let pgid = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
-    let stdin_tx = child.stdin.take().map(|pipe| {
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || write_stdin_loop(pipe, &rx));
-        tx
-    });
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let (stdout_tx, stdout_rx) = mpsc::channel();
-    if let Some(out) = stdout {
-        thread::spawn(move || read_stdout_lines(out, &stdout_tx));
-    }
+type StderrCollector = (Arc<Mutex<Vec<u8>>>, Receiver<()>);
+
+fn spawn_stderr_collector(stderr: Option<ChildStderr>) -> StderrCollector {
     let stderr_buf = Arc::new(Mutex::new(Vec::new()));
     let (stderr_eof_tx, stderr_eof_rx) = mpsc::channel();
     if let Some(err_pipe) = stderr {
@@ -737,6 +623,45 @@ fn spawn_verified(
             }
         });
     }
+    (stderr_buf, stderr_eof_rx)
+}
+
+fn spawn_verified(
+    executable: &str,
+    args: &[String],
+    env: &[(String, String)],
+    cwd: Option<&Path>,
+) -> Result<GrantedStdioProcess, ProcessError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ProcessPower is the sole A3 process execution boundary"
+    )]
+    let mut cmd = Command::new(executable);
+    let token = next_pgid_token();
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
+    cmd.env(PGID_TOKEN_ENV, &token);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.process_group(0);
+    let mut child = cmd
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| spawn_error(executable, &err))?;
+    let pgid = ProcessGroupHandle::new(child.id(), token);
+    let stdin_tx = child.stdin.take().map(|pipe| {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || write_stdin_loop(pipe, &rx));
+        tx
+    });
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    if let Some(out) = child.stdout.take() {
+        thread::spawn(move || read_stdout_lines(out, &stdout_tx));
+    }
+    let (stderr_buf, stderr_eof_rx) = spawn_stderr_collector(child.stderr.take());
     Ok(GrantedStdioProcess {
         child: Some(child),
         pgid,
@@ -805,73 +730,5 @@ fn read_bounded_stderr(mut pipe: impl Read, shared: &Mutex<Vec<u8>>) {
         if let Some(slice) = chunk.get(..n.min(rem)) {
             guard.extend_from_slice(slice);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{ProcessError, confirm_process_group_exited, reap_process_group_with};
-    use core::time::Duration;
-    use rustix::io::Errno;
-    use rustix::process::{Pid, Signal};
-
-    #[test]
-    fn reap_process_group_returns_err_when_exit_is_unconfirmed() {
-        let pid = Pid::from_raw(42_424).unwrap();
-        let mut signals = Vec::new();
-        let err = reap_process_group_with(
-            pid,
-            (Duration::ZERO, Duration::ZERO),
-            |_| Ok(()),
-            |_, sig| signals.push(sig),
-        )
-        .unwrap_err();
-        assert_eq!(signals, vec![Signal::KILL]);
-        assert!(matches!(
-            err,
-            ProcessError::ProcessGroupNotExited { pgid: 42_424, .. }
-        ));
-    }
-
-    #[test]
-    fn reap_process_group_returns_err_on_permission_error() {
-        let pid = Pid::from_raw(42_425).unwrap();
-        let err = reap_process_group_with(
-            pid,
-            (Duration::ZERO, Duration::ZERO),
-            |_| Err(Errno::PERM),
-            |_, _| {},
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            ProcessError::ProcessGroupNotExited { pgid: 42_425, .. }
-        ));
-    }
-
-    #[test]
-    fn reap_process_group_succeeds_when_term_reaches_esrch() {
-        let pid = Pid::from_raw(42_426).unwrap();
-        let mut checks = 0_u32;
-        let mut signals = Vec::new();
-        reap_process_group_with(
-            pid,
-            (Duration::from_secs(1), Duration::ZERO),
-            |_| {
-                checks = checks.saturating_add(1);
-                if checks == 1 {
-                    Ok(())
-                } else {
-                    Err(Errno::SRCH)
-                }
-            },
-            |_, sig| signals.push(sig),
-        )
-        .unwrap();
-        assert_eq!(signals, vec![Signal::TERM]);
-        assert!(matches!(
-            confirm_process_group_exited(0),
-            Err(ProcessError::ProcessGroupNotExited { pgid: 0, .. })
-        ));
     }
 }

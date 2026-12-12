@@ -32,17 +32,18 @@ use telar_core::seat::{SeatHolder, SeatId, SeatKey, SeatLabels, SeatRecord};
 use telar_core::trail::{Entry, Fact, MessageOrigin, Seq, TrailStore, WorkOutcome};
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_powers::process::{
-    CommandOutput, CommandRequest, ProcessError, ProcessPower, confirm_process_group_exited,
+    CommandOutput, CommandRequest, ProcessError, ProcessGroupHandle, ProcessPower,
+    confirm_process_group_exited,
 };
 use telar_scenario::explore::stranded_cases;
 use telar_std::host::{
-    RelayRefusal, RunnerOp, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
-    SeatRunnerState, SeatWork, SpillDelta, StuckNotice, StuckNoticeToken, StuckReason, StuckTarget,
-    ThreadSnapshot, ThreadStatus, Turn, TurnOutcome, TurnPhase, TurnRecord, WakeFailure, WakeKind,
-    decide_turn, fit_trail_seat, hold_ref, initial_turn_record, initial_wake_kind,
-    normalize_runner_failure, partition_holder, record_report, record_turn_wake_failure,
-    recorded_ref, resolve_stuck_role, runner_backoff_ms, runner_failure_episode, short_digest,
-    start_prompt, stuck_notice_rendered, turn_prompt,
+    ActiveProcessGroup, RelayRefusal, RunnerOp, RunnerReport, RunnerState, SeatAddress, SeatCli,
+    SeatRef, SeatRunnerState, SeatWork, SpillDelta, StuckNotice, StuckNoticeToken, StuckReason,
+    StuckTarget, ThreadSnapshot, ThreadStatus, Turn, TurnOutcome, TurnPhase, TurnRecord,
+    WakeFailure, WakeKind, decide_turn, fit_trail_seat, hold_ref, initial_turn_record,
+    initial_wake_kind, normalize_runner_failure, partition_holder, record_report,
+    record_turn_wake_failure, recorded_ref, resolve_stuck_role, runner_backoff_ms,
+    runner_failure_episode, short_digest, start_prompt, stuck_notice_rendered, turn_prompt,
 };
 use telar_std::observe::{ObserverAnswer, parse_observer_answer};
 use telar_store::sqlite::SqliteTrailStore;
@@ -203,7 +204,7 @@ fn report_seat_notes(err: &mut impl Write, notes: &[String]) -> Result<(), Strin
     Ok(())
 }
 
-struct PendingStuckNotice {
+pub(super) struct PendingStuckNotice {
     storage_key: String,
     episode: String,
     seat: String,
@@ -887,13 +888,13 @@ pub(super) fn sweep_closed_seat_state(
     first_err.map_or(Ok(()), Err)
 }
 
-struct CleanupCtx<'a> {
-    config: &'a HostConfig,
-    home: &'a InstallationHome,
-    clock: &'a dyn Clock,
-    backoff: BackoffPolicy,
-    registry: &'a RunnerRegistry<'a>,
-    pending_notices: Vec<PendingStuckNotice>,
+pub(super) struct CleanupCtx<'a> {
+    pub(super) config: &'a HostConfig,
+    pub(super) home: &'a InstallationHome,
+    pub(super) clock: &'a dyn Clock,
+    pub(super) backoff: BackoffPolicy,
+    pub(super) registry: &'a RunnerRegistry<'a>,
+    pub(super) pending_notices: Vec<PendingStuckNotice>,
 }
 
 #[derive(Clone, Copy)]
@@ -1465,24 +1466,17 @@ fn record_end_failure(
     Ok(())
 }
 
-fn confirm_seat_process_group_exited_with<F>(
-    home: &InstallationHome,
-    sid: &str,
-    confirm: F,
-) -> Result<Result<(), String>, String>
+fn confirm_active_group_with<F>(group: &ActiveProcessGroup, confirm: F) -> Result<(), String>
 where
-    F: FnOnce(u32) -> Result<(), ProcessError>,
+    F: FnOnce(&ProcessGroupHandle) -> Result<(), ProcessError>,
 {
-    let mut state = read_seat_state(home, sid)?;
-    let Some(pgid) = state.active_pgid else {
-        return Ok(Ok(()));
+    let Some(handle) = ProcessGroupHandle::new(group.pgid, group.token.clone()) else {
+        return Err(format!(
+            "RUNNER_ERROR: process group {} exit unconfirmed: invalid ownership marker",
+            group.pgid
+        ));
     };
-    if let Err(err) = confirm(pgid) {
-        return Ok(Err(format!("RUNNER_ERROR: {err}")));
-    }
-    state.active_pgid = None;
-    write_seat_state(home, sid, &state)?;
-    Ok(Ok(()))
+    confirm(&handle).map_err(|err| format!("RUNNER_ERROR: {err}"))
 }
 
 fn ensure_seat_process_group_exited_with<F>(
@@ -1492,28 +1486,26 @@ fn ensure_seat_process_group_exited_with<F>(
     confirm: F,
 ) -> Result<bool, String>
 where
-    F: FnOnce(u32) -> Result<(), ProcessError>,
+    F: FnOnce(&ProcessGroupHandle) -> Result<(), ProcessError>,
 {
-    let state = read_seat_state(ctx.home, sid.as_str())?;
-    if state.active_pgid.is_none() {
+    let mut state = read_seat_state(ctx.home, sid.as_str())?;
+    let Some(group) = state.active_process_group.as_ref() else {
         return Ok(true);
-    }
+    };
     let now_ms = ctx.clock.now_utc_ms().as_i64();
     if ctx.backoff == BackoffPolicy::Honor
         && is_runner_backed_off(ctx.home, sid.as_str(), RunnerOp::End, None, now_ms)?
     {
         return Ok(false);
     }
-    match confirm_seat_process_group_exited_with(ctx.home, sid.as_str(), confirm)? {
-        Ok(()) => {
-            ctx.home.clear_runner_failure(sid.as_str())?;
-            Ok(true)
-        }
-        Err(msg) => {
-            record_end_failure(ctx, (trail, err), (sid, role), (&msg, now_ms))?;
-            Ok(false)
-        }
+    if let Err(msg) = confirm_active_group_with(group, confirm) {
+        record_end_failure(ctx, (trail, err), (sid, role), (&msg, now_ms))?;
+        return Ok(false);
     }
+    state.active_process_group = None;
+    write_seat_state(ctx.home, sid.as_str(), &state)?;
+    ctx.home.clear_runner_failure(sid.as_str())?;
+    Ok(true)
 }
 
 fn end_and_settle_one_seat<F>(
@@ -1534,7 +1526,7 @@ where
     )
 }
 
-fn end_and_settle_one_seat_with<F, P>(
+pub(super) fn end_and_settle_one_seat_with<F, P>(
     ctx: &mut CleanupCtx<'_>,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
     (sid, policy): (&SeatId, RoutePolicy),
@@ -1543,7 +1535,7 @@ fn end_and_settle_one_seat_with<F, P>(
 ) -> Result<(), String>
 where
     F: Fn(&Engine<SqliteTrailStore, ManualClock>) -> Vec<SeatId>,
-    P: FnOnce(u32) -> Result<(), ProcessError>,
+    P: FnOnce(&ProcessGroupHandle) -> Result<(), ProcessError>,
 {
     let Some(record) = trail.engine.seats().get(sid) else {
         return Ok(());
@@ -1565,35 +1557,6 @@ where
         RefCleanup::Keep
     };
     commit_settled_seat(ctx, trail, (sid, cleanup), still_closable)
-}
-
-#[cfg(test)]
-pub(super) fn end_and_settle_seat_with_confirm<P>(
-    (config, home, clock): (&HostConfig, &InstallationHome, &dyn Clock),
-    (trail, err): (&mut OpenedTrail, &mut impl Write),
-    sid: &SeatId,
-    confirm_pgid: P,
-) -> Result<(), String>
-where
-    P: FnOnce(u32) -> Result<(), ProcessError>,
-{
-    let registry = RunnerRegistry::new(config, home);
-    let mut ctx = CleanupCtx {
-        config,
-        home,
-        clock,
-        backoff: BackoffPolicy::Honor,
-        registry: &registry,
-        pending_notices: Vec::new(),
-    };
-    let closable = |_: &Engine<SqliteTrailStore, ManualClock>| vec![sid.clone()];
-    end_and_settle_one_seat_with(
-        &mut ctx,
-        (trail, err),
-        (sid, RoutePolicy::AllowCurrentSeating),
-        &closable,
-        confirm_pgid,
-    )
 }
 
 fn commit_settled_seat<F>(
@@ -2089,8 +2052,11 @@ struct RuntimeTurnHooks<'a, 'b> {
 }
 
 impl AcpTurnHooks for RuntimeTurnHooks<'_, '_> {
-    fn on_process_group(&mut self, pgid: Option<u32>) -> Result<(), String> {
-        self.state.active_pgid = pgid;
+    fn on_process_group(&mut self, group: Option<ProcessGroupHandle>) -> Result<(), String> {
+        self.state.active_process_group = group.map(|handle| ActiveProcessGroup {
+            pgid: handle.pgid(),
+            token: handle.token().to_owned(),
+        });
         write_seat_state(self.ctx.home, &self.ctx.seat.id, self.state)
     }
 
@@ -2263,13 +2229,13 @@ fn clear_prior_active_pgid(
     seat: &str,
     state: &mut SeatRunnerState,
 ) -> Result<Result<(), String>, String> {
-    let Some(pgid) = state.active_pgid else {
+    let Some(group) = state.active_process_group.as_ref() else {
         return Ok(Ok(()));
     };
-    if let Err(err) = confirm_process_group_exited(pgid) {
-        return Ok(Err(format!("RUNNER_ERROR: {err}")));
+    if let Err(err) = confirm_active_group_with(group, confirm_process_group_exited) {
+        return Ok(Err(err));
     }
-    state.active_pgid = None;
+    state.active_process_group = None;
     write_seat_state(home, seat, state)?;
     Ok(Ok(()))
 }
