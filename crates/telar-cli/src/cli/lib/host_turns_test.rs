@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod pool {
+    use crate::cli::lib::home::InstallationHome;
     use crate::cli::lib::host::{HostSession, ensure_trail_initialized, load_host_state};
     use crate::cli::lib::host_runner_test::unresolved_launch_crash::{
         gated_team, hold_after_group_gone, session_pass, test_cli_env, work_recorded,
@@ -17,7 +18,7 @@ mod pool {
             .unwrap();
     }
 
-    fn open_session(team: &Path, home: &crate::cli::lib::home::InstallationHome) -> HostSession {
+    fn open_session(team: &Path, home: &InstallationHome) -> HostSession {
         let loaded = load_host_state(team).unwrap();
         ensure_trail_initialized(&loaded.config, &loaded.plugins, home).unwrap();
         HostSession::from_loaded(team.to_path_buf(), loaded, home.clone(), None)
@@ -69,9 +70,9 @@ mod pool {
 
         let clock = ManualClock::new(TimestampMs::new(1_797_069_605_000));
         let mut err = Vec::new();
-        session.end_after_error(&clock, &mut err).unwrap();
+        session.fail_pass(&clock, &mut err).unwrap();
         assert!(!session.has_turns());
-        assert!(!err.is_empty());
+        assert!(String::from_utf8(err).unwrap().contains("ERROR"));
         assert_eq!(fs::read_to_string(&cnt).unwrap().trim(), "1");
         assert!(
             home.read_seat_state("s-000001")

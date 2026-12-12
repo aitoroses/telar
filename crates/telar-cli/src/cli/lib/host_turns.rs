@@ -1,10 +1,8 @@
 use super::super::turn_pool::NewTurns;
 use super::{Clock, HostMode, HostSession, PassStats, Write, io, run_seat_turn_pass};
-
 #[cfg(test)]
 #[path = "host_turns_test.rs"]
 mod tests;
-
 #[expect(
     clippy::multiple_inherent_impl,
     reason = "the file-size ratchet keeps the session's turn-pool half in its own file"
@@ -18,9 +16,8 @@ impl HostSession {
         if !self.has_turns() {
             let _ = self.reload_if_changed(err)?;
         } else if !self.loaded.fingerprint_matches() {
-            return self
-                .collect_turns(clock, err, self.turns.mode())
-                .map(|()| PassStats::default());
+            self.collect_turns(clock, err, self.turns.mode())?;
+            return Ok(PassStats::default());
         }
         self.run_loaded_pass_with_clock(clock, err)
     }
@@ -43,12 +40,10 @@ impl HostSession {
         let _policy = (self.turns.set_mode(mode), self.turns.hold(held));
     }
 
-    pub(super) fn end_after_error(
-        &mut self,
-        clock: &dyn Clock,
-        err: &mut impl Write,
-    ) -> io::Result<()> {
-        self.turns.cancel_all();
+    pub(super) fn fail_pass(&mut self, clock: &dyn Clock, err: &mut impl Write) -> io::Result<()> {
+        for (seat, _) in self.turns.running() {
+            self.turns.cancel(&seat);
+        }
         let lost = self.collect_turns(clock, err, HostMode::Once).err();
         self.turns.join_all();
         lost.map_or(Ok(()), |lost| writeln!(err, "{lost}"))?;
@@ -75,10 +70,9 @@ impl HostSession {
 
     fn collect_held(&mut self, clock: &dyn Clock, err: &mut impl Write) -> Result<(), String> {
         let _ = self.sync_or_open(err)?;
-        let opened = self
-            .opened
-            .as_mut()
-            .ok_or("HOST_ERROR: host trail session is not open")?;
+        let Some(opened) = self.opened.as_mut() else {
+            return Err(String::from("HOST_ERROR: host trail session is not open"));
+        };
         let pass = (&[][..], &mut self.turns);
         run_seat_turn_pass(&self.loaded.config, &self.home, clock, (opened, err), pass).map(drop)
     }

@@ -102,7 +102,7 @@ mod supervisor {
         tick_due(&mut sup, "acme");
         gone.recv().unwrap();
 
-        sup.hold_turns(NewTurns::Hold);
+        sup.policy.1 = NewTurns::Hold;
         home_b.set_paused(PauseState::Active).unwrap();
         sup.sync_registered(&env, &mint_clock_power().unwrap())
             .unwrap();

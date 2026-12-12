@@ -145,12 +145,6 @@ impl TurnPool {
             .is_some()
     }
 
-    pub(super) fn cancel_all(&self) {
-        self.turns
-            .values()
-            .for_each(|t| t.cancel.store(true, Ordering::SeqCst));
-    }
-
     pub(super) fn join_all(&mut self) {
         for turn in mem::take(&mut self.turns).into_values() {
             drop(turn.handle.join());

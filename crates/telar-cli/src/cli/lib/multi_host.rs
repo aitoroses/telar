@@ -64,10 +64,12 @@ impl SupervisedInstance {
     }
 }
 
+type StartPolicy = (HostMode, NewTurns);
+
 struct Supervisor {
     instances: BTreeMap<String, SupervisedInstance>,
     reported_invalid: BTreeMap<String, String>,
-    policy: (HostMode, NewTurns),
+    policy: StartPolicy,
 }
 
 impl Supervisor {
@@ -81,10 +83,6 @@ impl Supervisor {
 
     fn has_turns(&self) -> bool {
         self.instances.values().any(SupervisedInstance::has_turns)
-    }
-
-    const fn hold_turns(&mut self, new_turns: NewTurns) {
-        self.policy.1 = new_turns;
     }
 
     fn sync_registered(&mut self, cli_env: &CliEnv, clock: &ClockPower) -> Result<(), String> {
@@ -217,9 +215,8 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
             let mut watch = ExeWatch::start(&cli_env.argv);
             loop {
                 if let Some(watch) = watch.as_mut() {
-                    let new_turns =
+                    supervisor.policy.1 =
                         watch.reexec_if_replaced(streams.err, || supervisor.has_turns())?;
-                    supervisor.hold_turns(new_turns);
                 }
                 if let Err(msg) = supervisor.tick(cli_env, &clock) {
                     writeln!(streams.err, "{msg}")?;
@@ -252,7 +249,7 @@ fn drain_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
     inst.next_due_ms = now.saturating_add(inst.last_poll_ms);
 }
 
-fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower, policy: (HostMode, NewTurns)) {
+fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower, policy: StartPolicy) {
     if !acquire_lock(inst, clock) {
         return;
     }
@@ -351,7 +348,7 @@ fn acquire_lock(inst: &mut SupervisedInstance, clock: &ClockPower) -> bool {
 fn run_instance_pass(
     inst: &mut SupervisedInstance,
     log: &mut impl Write,
-    policy: (HostMode, NewTurns),
+    policy: StartPolicy,
 ) -> Result<u64, String> {
     if inst.session.is_none() {
         let loaded = load_host_state(&inst.config_dir)?;

@@ -408,7 +408,7 @@ fn run_loop<O: Write, E: Write>(
             session.hold_turns(watch.reexec_if_replaced(streams.err, || session.has_turns())?);
         }
         if let Err(msg) = session.run_pass_with_clock(&clock, streams.err) {
-            session.end_after_error(&clock, streams.err)?;
+            session.fail_pass(&clock, streams.err)?;
             return streams.failed(&msg);
         }
         clock.wait_interval(Duration::from_millis(session.poll_interval_ms()));
