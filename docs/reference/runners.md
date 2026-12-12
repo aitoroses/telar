@@ -568,3 +568,9 @@ Default terminal [`SurfacePlugin`](#surfaceplugin) exported by `telar/std`, pres
 import type { TerminalSurfaceCfg } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<TerminalSurfaceCfg, Readonly<Record<string, never>>> = true;
 ```
 Configuration accepted by [`terminalSurface`](#terminalsurface): the empty object `{}`. See [Runner](../learn/04-world-and-powers.md#runner) and [Surface plugins](#surface-plugins).
+
+## Reviewing a quiet turn
+
+An installation with a leased role can set `rules.turnReview` on its specification. For example, `{protocol:"task", state:"working", role:"worker", suspendTag:"Suspend", warnAfterMs:900000, reviewAfterMs:1800000}` warns after 15 minutes without a new turn or state transition. The review threshold is 30 minutes. Use `telar status` to check the warning and `telar case` to inspect the work.
+
+Before submitting a suspension answer, confirm the work has stopped and pause supervision. A running host, unknown exit or live lease blocks the change. The installation declares the authorized answering role and the path back through slot admission. See [ADR 0077](../adr/0077-review-inactive-turns-before-suspending-work.md).
