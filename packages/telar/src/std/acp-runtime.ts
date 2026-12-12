@@ -189,7 +189,13 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
       const reason = error ?? rpcError?.message ?? "ACP RPC error";
       if (isStructuredRateLimit(rpcError) || (error !== undefined && RATE_LIMIT_RE.test(error))) {
         const retryAfter = readErrorRetryAfter(error, rpcError);
-        return { kind: "limited", session, ...(retryAfter ? { retryAfter } : {}), reason };
+        return {
+          kind: "limited",
+          session,
+          ...(retryAfter ? { retryAfter } : {}),
+          reason,
+          ...(hasUsage ? { usage, costUsd } : {}),
+        };
       }
       return { kind: "failed", session, reason };
     }
@@ -199,7 +205,13 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
       const meta = isRec(rec["_meta"]) ? rec["_meta"] : undefined;
       const retryAfter = readRetryAfter(rec);
       const reason = pickStr(rec, "reason") ?? pickStr(meta, "reason") ?? `ACP stopReason: ${sr}`;
-      return { kind: "limited", session, ...(retryAfter ? { retryAfter } : {}), reason };
+      return {
+        kind: "limited",
+        session,
+        ...(retryAfter ? { retryAfter } : {}),
+        reason,
+        ...(hasUsage ? { usage, costUsd } : {}),
+      };
     }
     if (typeof sr === "string" && sr !== "end_turn") {
       const reason = `ACP stopReason: ${sr}`;

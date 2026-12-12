@@ -1516,7 +1516,7 @@ impl InstallationHome {
         Ok(())
     }
 
-    fn read_seat_runners(&self) -> Result<BTreeMap<String, SeatRunnerEntry>, String> {
+    pub(super) fn read_seat_runners(&self) -> Result<BTreeMap<String, SeatRunnerEntry>, String> {
         let share = self.share_files()?;
         if !share
             .probe_exists(SEAT_RUNNERS)

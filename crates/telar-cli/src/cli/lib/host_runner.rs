@@ -915,8 +915,70 @@ fn missing_stored_route_refusal(sid: &SeatId, ref_id: &str) -> Refusal {
     )
 }
 
+fn seat_has_legacy_holder(engine: &Engine<SqliteTrailStore, ManualClock>, sid: &SeatId) -> bool {
+    let Some(holder) = engine.seats().get(sid).map(SeatRecord::holder) else {
+        return false;
+    };
+    let has = |k: &str| NonEmptyString::new(k).is_ok_and(|key| holder.contains_key(&key));
+    has("runner") && !has("runtime")
+}
+
+pub(super) fn displaced_seat_ids(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    config: &HostConfig,
+    home: &InstallationHome,
+) -> Result<Vec<SeatId>, String> {
+    let mut ids: BTreeSet<SeatId> = engine.mismatched_seat_ids().into_iter().collect();
+    let routes = home.read_seat_runners()?;
+    if routes.is_empty() {
+        return Ok(ids.into_iter().collect());
+    }
+    for (sid, rec) in engine.seats() {
+        if rec.as_active().is_none() || is_manual_role(config, rec.role().as_str()) {
+            continue;
+        }
+        let Some(entry) = routes.get(sid.as_str()) else {
+            continue;
+        };
+        let stored_is_runtime = entry.primary.runner.contains("/runtime/");
+        let configured_is_runtime = !config
+            .seating
+            .effective_profiles(rec.role().as_str())
+            .is_empty();
+        if stored_is_runtime != configured_is_runtime {
+            ids.insert(sid.clone());
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+
+fn fallback_cleanup_route(
+    ctx: &CleanupCtx<'_>,
+    trail: &OpenedTrail,
+    sid: &SeatId,
+    role: &str,
+) -> Option<SeatRunnerRoute> {
+    if is_manual_role(ctx.config, role) {
+        return None;
+    }
+    if seat_has_legacy_holder(&trail.engine, sid)
+        && let Some(runner) = ctx.config.seating.runner.as_deref()
+    {
+        return Some(SeatRunnerRoute {
+            runner: runner.to_owned(),
+            options: ctx.config.seating.options.clone(),
+        });
+    }
+    let runner = seat_runner_id(ctx.config, role)?;
+    Some(SeatRunnerRoute {
+        runner: runner.to_owned(),
+        options: ctx.config.seating.effective_options(role),
+    })
+}
+
 fn resolve_cleanup_route(
     ctx: &CleanupCtx<'_>,
+    trail: &OpenedTrail,
     (sid, role, ref_id): (&SeatId, &str, &str),
     policy: RoutePolicy,
 ) -> Result<SeatRunnerEntry, String> {
@@ -925,13 +987,9 @@ fn resolve_cleanup_route(
     }
     let path = format!("seating.roles.{role}.runner");
     let route = if matches!(policy, RoutePolicy::AllowCurrentSeating)
-        && !is_manual_role(ctx.config, role)
-        && let Some(runner) = seat_runner_id(ctx.config, role)
+        && let Some(route) = fallback_cleanup_route(ctx, trail, sid, role)
     {
-        SeatRunnerRoute {
-            runner: runner.to_owned(),
-            options: ctx.config.seating.effective_options(role),
-        }
+        route
     } else if matches!(policy, RoutePolicy::RequireStored) {
         return Err(render_refusal(&missing_stored_route_refusal(sid, ref_id)));
     } else {
@@ -1154,7 +1212,7 @@ fn end_live_seat(
     {
         return Ok(false);
     }
-    let mut entry = resolve_cleanup_route(ctx, (sid, &role, ref_id), policy)?;
+    let mut entry = resolve_cleanup_route(ctx, trail, (sid, &role, ref_id), policy)?;
     let target = (sid, role.as_str(), &binding);
     let mut failures = Vec::new();
     for route in mem::take(&mut entry.pending_cleanup) {
@@ -1633,6 +1691,9 @@ fn profile_session_ref(
     let holder = ctx.trail.engine.seats().get(&seat_id)?.holder();
     let get = |k: &str| NonEmptyString::new(k).ok().and_then(|key| holder.get(&key));
     let ref_val = get("ref")?.as_str();
+    if get("runner").is_some() {
+        return None;
+    }
     let rt = get("runtime").map(NonEmptyString::as_str);
     let acct = get("account").map(NonEmptyString::as_str);
     let matches = (rt == Some(profile.runtime.as_str()) && acct == Some(profile.account.as_str()))
@@ -2007,7 +2068,7 @@ fn begin_runtime_turn(
         &ctx.seat.id,
         &SeatRunnerRoute {
             runner: profile.runtime.clone(),
-            options: ctx.options.clone(),
+            options: BTreeMap::new(),
         },
     )?;
     Ok(rec)
@@ -3012,7 +3073,7 @@ fn build_followup_prompt(
     ))
 }
 
-fn current_telar_bin() -> Result<String, String> {
+pub(super) fn current_telar_bin() -> Result<String, String> {
     let exe = env::current_exe()
         .map_err(|e| format!("HOST_ERROR: cannot resolve current telar binary: {e}"))?;
     exe.to_str()

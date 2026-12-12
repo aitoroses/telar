@@ -327,6 +327,32 @@ describe("RuntimePlugin SDK and acpRuntime", () => {
       reason: "account quota reached",
     });
 
+    const pricedProfile: Profile<AcpRuntimeCfg> = {
+      runtime: ACP_RUNTIME_ID,
+      account: "acct-1",
+      cfg: { executable: "agy", pricing: { "model-a": { input: 2, output: 10 } } },
+    };
+    const fromStopWithUsage = acpRuntime.outcome({
+      profile: pricedProfile,
+      session: "sess-lim-usage",
+      text: "",
+      currentModel: "model-a",
+      promptResult: {
+        stopReason: "rate_limited",
+        retryAfter: "2026-12-12T04:00:00Z",
+        reason: "account quota reached",
+        usage: { inputTokens: 500, outputTokens: 100 },
+      },
+    });
+    expect(fromStopWithUsage).toEqual({
+      kind: "limited",
+      session: "sess-lim-usage",
+      retryAfter: "2026-12-12T04:00:00Z",
+      reason: "account quota reached",
+      usage: { input: 500, output: 100 },
+      costUsd: 0.002,
+    });
+
     const fromErr = acpRuntime.outcome({
       profile,
       session: "sess-lim-2",
