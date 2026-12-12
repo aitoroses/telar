@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.24.0](https://github.com/aitoroses/telar/compare/v6.23.0...v6.24.0) (2026-12-12)
+
+
+### Features
+
+* **cli:** read cases and status from EngineCheckpoint ([#591](https://github.com/aitoroses/telar/issues/591)) ([bdeda91](https://github.com/aitoroses/telar/commit/bdeda914492842cfded7a7a15217a87c7fd4ff47)), closes [#533](https://github.com/aitoroses/telar/issues/533)
+
 ## [6.23.0](https://github.com/aitoroses/telar/compare/v6.22.0...v6.23.0) (2026-12-12)
 
 
