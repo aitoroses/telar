@@ -1970,11 +1970,7 @@ type FinishTurnInputs<'a> = (u64, u64, &'a [CaseId], TurnRecord, &'a AcpRunOut);
 
 enum ProfileTurnStep {
     Done,
-    Limited {
-        retry_after_ms: Option<i64>,
-        reason: String,
-        runner_ref: String,
-    },
+    Limited { reason: String, runner_ref: String },
 }
 
 fn profile_session_ref(
@@ -2416,10 +2412,8 @@ fn collect_runtime_turn(
     }
     let held = (&mut state, done.cancelled);
     let step = finish_collected_turn(ctx, &meta, held, (meta.rec.clone(), done.out));
-    if let Ok(ProfileTurnStep::Limited { retry_after_ms, .. }) = &step {
+    if let Ok(ProfileTurnStep::Limited { .. }) = &step {
         ctx.turns.park(&ctx.seat.id)?;
-        let idx = state.active_profile_index;
-        record_profile_cooldown(ctx, &mut state, &meta.profile, idx, *retry_after_ms)?;
     }
     host_lease::release(ctx.home, &ctx.seat.id, &mut state)?;
     let ProfileTurnStep::Limited {
@@ -2467,7 +2461,7 @@ fn finish_profile_turn(
             .profile_sessions
             .insert(profile.key(), rep.runner_ref.clone());
     }
-    fail_before_recording(ctx, &rec, &turn_outcome)?;
+    fail_before_recording(ctx, (state, profile), &rec, &turn_outcome)?;
     let delta = record_on_trail(ctx, &rep, &served, state)?;
     state.apply_wake_for_cases_with_delta(&rep, seat_case_strings(&served), &delta);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
@@ -2482,11 +2476,7 @@ fn finish_profile_turn(
             save_completed_runtime_turn(ctx, &mut rec, done, outcome)?;
             Ok(ProfileTurnStep::Done)
         }
-        AcpTurnOutcome::Limited {
-            retry_after_ms,
-            reason,
-        } => Ok(ProfileTurnStep::Limited {
-            retry_after_ms,
+        AcpTurnOutcome::Limited { reason, .. } => Ok(ProfileTurnStep::Limited {
             reason,
             runner_ref: rep.runner_ref,
         }),

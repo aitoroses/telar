@@ -11,8 +11,8 @@ use super::{
     Value, Write, collect_runtime_turn, fail_runtime_turn, find_seat_ask_since, finish_seat_pass,
     flush_pending_stuck_notices, hold_ref_on_trail, host_lease, migrate_legacy_stuck_notices,
     pass_seat, prepare_runtime_seat_dirs, profile_session_ref, read_seat_state,
-    record_unproven_exit_stuck, render_refusal, report_seat_failure, runtime_route,
-    seat_case_strings, seat_context, seat_runner_id, sync_and_refresh_seat,
+    record_profile_cooldown, record_unproven_exit_stuck, render_refusal, report_seat_failure,
+    runtime_route, seat_case_strings, seat_context, seat_runner_id, sync_and_refresh_seat,
 };
 use telar_core::protocol::NonEmptyString;
 use telar_powers::process::StdioRequest;
@@ -373,6 +373,7 @@ fn launch_work_recorded(ctx: &SeatPassCtx<'_>, state: &SeatRunnerState) -> bool 
 
 pub(super) fn fail_before_recording(
     ctx: &SeatPassCtx<'_>,
+    (state, profile): (&mut SeatRunnerState, &ProfileConfig),
     launched: &TurnRecord,
     outcome: &AcpTurnOutcome,
 ) -> Result<(), String> {
@@ -380,6 +381,10 @@ pub(super) fn fail_before_recording(
     else {
         return Ok(());
     };
+    if let AcpTurnOutcome::Limited { retry_after_ms, .. } = outcome {
+        let idx = state.active_profile_index;
+        record_profile_cooldown(ctx, state, profile, idx, *retry_after_ms)?;
+    }
     let mark = (launched.thread.clone(), launched.told_turn.clone());
     let cases = seat_case_strings(&ctx.seat.cases);
     let failed = record_turn_wake_failure(None, &ctx.seat.work, cases, mark, reason)

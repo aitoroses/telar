@@ -544,6 +544,65 @@ mod tests {
         w.telar().arg("replay").assert().code(0);
     }
 
+    fn fake_profile(w: &World, name: &str, turns: &Value) -> Value {
+        let log = w.dir.join(format!("acp-{name}.jsonl"));
+        let (exe, cfg) = write_fake_acp(
+            w,
+            &json!({
+                "log": log.display().to_string(),
+                "counterFile": w.dir.join(format!("counter-{name}.txt")).display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("lead-ans.json").display().to_string(),
+                "turns": turns,
+            }),
+        );
+        let own = w.dir.join(format!("acp-{name}.json"));
+        fs::rename(cfg, &own).unwrap();
+        json!({
+            "runtime": "telar.std/runtime/acp/1",
+            "account": format!("acct-{name}"),
+            "cfg": { "executable": exe, "args": [own], "env": world_xdg_env_json(w), "pricing": { "model-a": { "input": 2, "output": 10 } } }
+        })
+    }
+
+    #[test]
+    fn a_limited_read_turn_fails_over_before_its_retry_deadline_after_the_host_stops_mid_save() {
+        let sockets = socket_dir("hold").unwrap();
+        let hold = sockets.join("read.sock");
+        let w = World::new("acp-limited-failover");
+        let usage = json!({ "inputTokens": 500, "outputTokens": 100 });
+        let a = fake_profile(
+            &w,
+            "a",
+            &json!([
+                { "sessionId": "sess-a", "currentModelId": "model-a", "usage": usage },
+                { "currentModelId": "model-a", "holdSocket": hold.display().to_string(), "readUnread": true, "stopReason": "rate_limited", "retryAfter": "2030-01-01T00:00:00Z", "usage": usage },
+                { "currentModelId": "model-a", "answerCase": "c-000001", "usage": usage }
+            ]),
+        );
+        let b = fake_profile(
+            &w,
+            "b",
+            &json!([
+                { "sessionId": "sess-b", "currentModelId": "model-a", "answerCase": "c-000001", "usage": usage }
+            ]),
+        );
+        let cases =
+            r#"[{ kind: "open", protocol: "work", data: { title: "Case 1", area: "core" } }]"#;
+        install_persistent_lead(&w, r#"{ by: "case" }"#, &format!("{a}, {b}"), cases);
+        let listener = UnixListener::bind(&hold).unwrap();
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        assert_eq!(host_passes(&w, &mut clock, &[1_000, 2_000]), 1);
+        send_worker_note(&w, "c-000001", "fresh evidence");
+        held_read_turn(&w, &mut clock, &listener, StopsBefore::SavingTurn);
+
+        assert_eq!(host_passes(&w, &mut clock, &[11_000, 11_500]), 1);
+        let prompts = ["a", "b"].map(|p| prompt_count(&w.dir.join(format!("acp-{p}.jsonl"))));
+        assert_eq!(prompts, [2, 1]);
+        assert_eq!(read_turn_json(&w, "s-000001")["phase"], json!("clear"));
+        w.telar().arg("replay").assert().code(0);
+    }
+
     #[test]
     fn a_read_turn_that_failed_or_was_limited_retries_after_the_host_stops_mid_save() {
         for read_stop in ["max_tokens", "rate_limited"] {
