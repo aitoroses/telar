@@ -3,7 +3,7 @@
   "crates/telar-cli/src/cli/lib/case_view_test.rs": 1170,
   "crates/telar-cli/src/cli/lib/home.rs": 1979,
   "crates/telar-cli/src/cli/lib/host.rs": 1097,
-  "crates/telar-cli/src/cli/lib/host_runner.rs": 3841,
+  "crates/telar-cli/src/cli/lib/host_runner.rs": 3840,
   "crates/telar-cli/src/cli/lib/query.rs": 1179,
   "crates/telar-cli/src/cli/lib/runner_impl.rs": 1318,
   "crates/telar-cli/src/cli/lib/show.rs": 1144,

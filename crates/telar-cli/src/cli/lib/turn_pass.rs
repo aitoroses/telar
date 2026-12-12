@@ -1,3 +1,4 @@
+use super::super::acp_client::{PreparedTurn, StartInputs, prepare_acp_turn};
 use super::super::config::ProfileConfig;
 use super::super::host::HostMode;
 use super::super::seat_hold::sweep_seat_holds;
@@ -5,11 +6,11 @@ use super::super::turn_pool::{CancelReason, POLL_STEP, TurnEnd, TurnLaunch, Work
 use super::{
     AcpRunOut, ActiveLaunchGuard, ActiveSeatInfo, BTreeSet, Clock, Fact, HostConfig,
     InstallationHome, OpenedTrail, PendingStuckNotice, RunnerRegistry, SeatId, SeatPassCtx,
-    SeatPassError, SeatRunnerState, Seq, TrailStore, TurnMeta, TurnPool, TurnRecord, Value, Write,
-    collect_runtime_turn, fail_runtime_turn, find_seat_ask_since, finish_seat_pass,
+    SeatPassError, SeatRef, SeatRunnerState, Seq, TrailStore, TurnMeta, TurnPool, TurnRecord,
+    Value, Write, collect_runtime_turn, fail_runtime_turn, find_seat_ask_since, finish_seat_pass,
     flush_pending_stuck_notices, hold_ref_on_trail, host_lease, migrate_legacy_stuck_notices,
     pass_seat, read_seat_state, record_unproven_exit_stuck, render_refusal, report_seat_failure,
-    seat_case_strings, seat_runner_id, sync_and_refresh_seat,
+    runtime_route, seat_case_strings, seat_runner_id, sync_and_refresh_seat,
 };
 use telar_powers::process::StdioRequest;
 
@@ -21,6 +22,7 @@ pub(super) struct PassEnv<'a> {
     pub(super) current: &'a dyn Fn() -> bool,
 }
 
+type FreshTurn = Option<Result<PreparedTurn, String>>;
 type SeatJob = (ActiveSeatInfo, Option<(TurnMeta, TurnEnd)>);
 type SeatTurns<'a> = (&'a [ActiveSeatInfo], &'a mut TurnPool, &'a dyn Fn() -> bool);
 
@@ -263,4 +265,18 @@ pub(in super::super) fn run_seat_turn_pass(
         return Err(err);
     }
     migrated.and(flushed).map(|()| registry.runner_spawns())
+}
+
+pub(super) fn prepare_fresh_turn(
+    ctx: &SeatPassCtx<'_>,
+    (seat, profile): (&SeatRef, &ProfileConfig),
+    inp: StartInputs<'_>,
+) -> Result<FreshTurn, SeatPassError> {
+    let prepared = prepare_acp_turn((ctx.registry, &ctx.trail.engine), (seat, profile), inp);
+    if !(ctx.current)() {
+        return Ok(None);
+    }
+    ctx.home
+        .write_seat_runner(&ctx.seat.id, &runtime_route(profile))?;
+    Ok(Some(prepared))
 }

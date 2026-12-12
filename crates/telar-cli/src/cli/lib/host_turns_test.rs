@@ -109,7 +109,7 @@ mod pool {
     }
 
     #[test]
-    fn a_config_saved_between_two_seat_starts_stops_the_later_start() {
+    fn a_config_saved_inside_a_seat_start_launches_neither_that_seat_nor_a_later_one() {
         let root = scratch("host-save-between-seats").unwrap();
         let (team, home) = three_seat_team_saving_on_the_second_start(&root);
         let mut session = open_session(&team, &home);
@@ -127,10 +127,15 @@ mod pool {
         session.loaded.config.checkout_dir = logs;
 
         pass(&mut session, 1_797_069_600_000);
-        let started: Vec<bool> = ["s-000001", "s-000002", "s-000003"]
-            .map(|seat| home.read_turn(seat).unwrap().is_some())
-            .to_vec();
-        assert_eq!(started, vec![true, true, false]);
+        assert!(session.turns.contains("s-000001"));
+        assert!(home.read_turn("s-000001").unwrap().is_some());
+        for seat in ["s-000002", "s-000003"] {
+            assert!(!session.turns.contains(seat));
+            assert!(home.read_turn(seat).unwrap().is_none());
+            assert!(home.read_seat_runner(seat).unwrap().is_none());
+            let state = home.read_seat_state(seat).unwrap();
+            assert_eq!(state.in_flight_cases, Vec::<String>::new());
+        }
         session
             .fail_pass(
                 &ManualClock::new(TimestampMs::new(1_797_069_605_000)),

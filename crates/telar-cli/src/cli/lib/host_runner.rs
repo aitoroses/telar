@@ -1,10 +1,9 @@
 pub(super) use self::turn_pass::run_seat_turn_pass;
 use self::turn_pass::{
     adopt_collected_turn, launch_runtime_turn, mark_turn_exit_unproven, pin_lease_account,
+    prepare_fresh_turn,
 };
-use super::acp_client::{
-    AcpRunOut, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn, prepare_acp_turn,
-};
+use super::acp_client::{AcpRunOut, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn};
 use super::ask::find_seat_ask_since;
 use super::config::{HostConfig, ProfileConfig, SeatingConfig, SeatingMode};
 use super::draft::{OpenedTrail, engine_err};
@@ -2366,17 +2365,17 @@ fn execute_one_profile_turn(
     let prompt = runtime_turn_prompt(ctx, sref.as_deref(), kind, digest)?;
     let (seat, timeout) = (seat_context(ctx), ctx.config.seating.wake_timeout_ms);
     let (root, caches) = prepare_runtime_seat_dirs(ctx.home, &ctx.seat.id, ctx.config)?;
-    ctx.home
-        .write_seat_runner(&ctx.seat.id, &runtime_route(profile))?;
     let inp = (sref.as_deref(), prompt.as_str(), &root, &caches, timeout);
-    let (pv, mut req, dl, eff_prompt) =
-        match prepare_acp_turn((ctx.registry, &ctx.trail.engine), (&seat, profile), inp) {
-            Ok(p) => p,
-            Err(e) => {
-                return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e)
-                    .map(drop);
-            }
-        };
+    let Some(prepared) = prepare_fresh_turn(ctx, (&seat, profile), inp)? else {
+        return Ok(());
+    };
+    let (pv, mut req, dl, eff_prompt) = match prepared {
+        Ok(p) => p,
+        Err(e) => {
+            return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e)
+                .map(drop);
+        }
+    };
     pin_lease_account(&mut req, state, profile);
     let start_seq = trail_head_seq(&ctx.trail.engine)?;
     let begun = begin_runtime_turn(ctx, state, (sref.as_deref(), digest, tb), (&woken, rec_opt));
