@@ -35,6 +35,23 @@ pub(super) fn run_loop<O: Write, E: Write>(
     session.stop(&clock, streams.err)?;
     Ok(ExitCode::SUCCESS)
 }
+
+pub(super) fn run_once<O: Write, E: Write>(
+    mut session: HostSession,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let clock = match mint_clock_power() {
+        Ok(clock) => clock,
+        Err(msg) => return streams.failed(&msg),
+    };
+    let outcome = session.run_loaded_pass_with_clock(&clock, streams.err);
+    session.stop(&clock, streams.err)?;
+    match outcome {
+        Ok(_) => Ok(ExitCode::SUCCESS),
+        Err(msg) => streams.failed(&msg),
+    }
+}
+
 #[cfg(test)]
 #[path = "host_turns_test.rs"]
 mod tests;
@@ -95,21 +112,39 @@ impl HostSession {
     }
 
     pub fn stop(&mut self, clock: &dyn Clock, err: &mut impl Write) -> io::Result<()> {
-        self.turns.cancel_all(CancelReason::FatalDrain);
-        let lost = self.collect_turns(clock, err, HostMode::Once).err();
-        self.turns.join_all();
-        let parked = self.turns.park_where(|_| true).err();
-        for failure in lost.into_iter().chain(parked) {
-            writeln!(err, "{failure}")?;
+        Self::stop_all([self], clock, err)
+    }
+
+    pub(in super::super) fn stop_all<'s>(
+        sessions: impl IntoIterator<Item = &'s mut Self>,
+        clock: &dyn Clock,
+        err: &mut impl Write,
+    ) -> io::Result<()> {
+        let mut sessions: Vec<&mut Self> = sessions.into_iter().collect();
+        let mut written = Ok(());
+        for session in &mut sessions {
+            session.turns.cancel_all(CancelReason::FatalDrain);
+            let lost = session.collect_turns(clock, err, HostMode::Once).err();
+            session.turns.join_all();
+            let parked = session.turns.park_where(|_| true).err();
+            for failure in lost.into_iter().chain(parked) {
+                let line = writeln!(err, "{failure}");
+                written = written.and(line);
+            }
         }
         for pgid in unproven_groups() {
-            writeln!(
+            let line = writeln!(
                 err,
                 "HOST_STOP_WAITING: adapter group {pgid} exit is unproven; host.lock is held until it is gone"
-            )?;
+            );
+            written = written.and(line);
             while !wait_pgid_gone(pgid, STOP_POLL) {}
         }
-        self.close(err)
+        for session in sessions {
+            let closed = session.close(err);
+            written = written.and(closed);
+        }
+        written
     }
 
     pub(in super::super) fn collect_turns(

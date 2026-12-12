@@ -197,6 +197,11 @@ impl Supervisor {
         }
     }
 
+    fn stop(&mut self, clock: &ClockPower, err: &mut impl Write) -> io::Result<()> {
+        let sessions = self.instances.values_mut();
+        HostSession::stop_all(sessions.filter_map(|i| i.session.as_mut()), clock, err)
+    }
+
     fn next_wait_ms(&self, now: i64) -> u64 {
         let cap = now.saturating_add(DISCOVERY_POLL_MS);
         let turns = self.instances.values().filter_map(|inst| {
@@ -230,10 +235,14 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
     let mut supervisor = Supervisor::new();
     supervisor.policy.0 = mode;
     match mode {
-        HostMode::Once => match supervisor.tick(cli_env, &clock) {
-            Ok(()) => Ok(ExitCode::SUCCESS),
-            Err(msg) => streams.failed(&msg),
-        },
+        HostMode::Once => {
+            let ticked = supervisor.tick(cli_env, &clock);
+            supervisor.stop(&clock, streams.err)?;
+            match ticked {
+                Ok(()) => Ok(ExitCode::SUCCESS),
+                Err(msg) => streams.failed(&msg),
+            }
+        }
         HostMode::Loop => {
             let mut watch = ExeWatch::start(&cli_env.argv);
             loop {
