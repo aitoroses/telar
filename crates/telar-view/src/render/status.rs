@@ -236,6 +236,7 @@ fn render_instance_extras(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<
     render_runner_errors(idx, inst, lines);
     render_pinned(idx, inst, lines);
     render_rotated(idx, inst, lines);
+    render_inbox(idx, inst, lines);
 }
 
 fn render_disk(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
@@ -476,6 +477,46 @@ fn render_rotated(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
             ),
             Span::gap(1),
             Span::label("rotations"),
+        ]);
+        lines.push(spans);
+    }
+}
+
+fn push_inbox_cases(cases: &[String], base: &str, spans: &mut Line) {
+    if cases.is_empty() {
+        return;
+    }
+    spans.push(Span::gap(1));
+    for (c_idx, cid) in cases.iter().enumerate() {
+        if c_idx > 0 {
+            spans.extend([Span::label(","), Span::gap(1)]);
+        }
+        spans.push(sourced(
+            cid.clone(),
+            Style::Id,
+            format!("{base}/cases/{c_idx}"),
+        ));
+    }
+}
+
+fn render_inbox(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
+    for (q_idx, item) in inst.inbox.iter().enumerate() {
+        let base = format!("/instances/{idx}/inbox/{q_idx}");
+        let mut spans = vec![
+            Span::gap(2),
+            Span::label("inbox"),
+            Span::gap(2),
+            sourced(item.role.clone(), Style::Plain, format!("{base}/role")),
+        ];
+        push_inbox_cases(&item.cases, &base, &mut spans);
+        spans.extend([
+            Span::label(":"),
+            Span::gap(1),
+            sourced(
+                item.question.clone(),
+                Style::Plain,
+                format!("{base}/question"),
+            ),
         ]);
         lines.push(spans);
     }

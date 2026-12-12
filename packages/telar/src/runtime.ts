@@ -70,6 +70,7 @@ export interface RuntimePlugin<
     readonly session?: SessionRef | undefined;
     readonly text: string;
     readonly currentModel?: string | undefined;
+    readonly asked?: string | undefined;
     readonly promptResult?: unknown;
     readonly error?: string | undefined;
   }) => TurnOutcome;
@@ -121,12 +122,18 @@ export function defineRuntime<const Id extends RuntimeId, C>(
     }
     if (pt === "runtime:outcome") {
       const text = typeof a["text"] === "string" ? a["text"] : "";
-      const [cm, err, pr] = [str(a, "currentModel"), str(a, "error"), a["promptResult"]];
+      const [cm, asked, err, pr] = [
+        str(a, "currentModel"),
+        str(a, "asked"),
+        str(a, "error"),
+        a["promptResult"],
+      ];
       return input.outcome({
         profile,
         session,
         text,
         currentModel: cm,
+        asked,
         promptResult: pr,
         error: err,
       });

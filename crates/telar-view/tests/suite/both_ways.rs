@@ -25,9 +25,9 @@ mod tests {
     use telar_view::doc::{
         CaseDoc, CaseStatusDoc, CasesDoc, CasesScope, ColumnRole, CostDoc, Link, ScalarColumnRole,
         ShowBriefFieldDoc, ShowDoc, ShowOptionalStepDoc, ShowWaitingDoc, StateTime, StatusCheckDoc,
-        StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusPinnedDoc, StatusRotatedDoc,
-        StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusUnobservableDoc, StoryDoc, ViewArgMeta,
-        ViewDoc, ViewMeta,
+        StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusInboxItemDoc, StatusPinnedDoc,
+        StatusRotatedDoc, StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusUnobservableDoc,
+        StoryDoc, ViewArgMeta, ViewDoc, ViewMeta,
     };
     use telar_view::layout::{Layout, Toggle};
     use telar_view::render::{
@@ -3252,6 +3252,7 @@ mod tests {
             }],
             checks: Some(sample_status_checks()),
             disk: Some(sample_disk_usage()),
+            inbox: Vec::new(),
             cases: sample_status_cases(now),
         }
     }
@@ -3408,6 +3409,38 @@ mod tests {
         both_ways_status(&over_doc, &over_lines, now).unwrap();
         let over_text = render::plain(&over_lines);
         assert!(over_text.contains("[over budget]"), "{over_text}");
+    }
+
+    #[test]
+    fn status_doc_v2_inbox_holds_both_ways_and_schema() {
+        let now = TimestampMs::new(1_796_800_000_000);
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let mut inputs = sample_status_inputs(now);
+        inputs.instances[0].inbox = vec![StatusInboxItemDoc {
+            id: String::from("f-000012"),
+            seat: String::from("s-000001"),
+            role: String::from("builder"),
+            cases: vec![String::from("c-000001"), String::from("c-000002")],
+            question: String::from("Which target branch?"),
+            asked_at_ms: now.as_i64().saturating_sub(5_000),
+        }];
+        let doc = status(&inputs);
+        let schema = parse_exact_json(STATUS_V2_SCHEMA).unwrap();
+        let json_out = render::json(&doc).unwrap();
+        let errs = validate_json_schema(&schema, &[], &parse_exact_json(&json_out).unwrap());
+        assert!(errs.is_empty(), "{json_out}: {errs:?}");
+        let lines = render::status(&doc, &lay);
+        both_ways_status(&doc, &lines, now).unwrap();
+        let text = render::plain(&lines);
+        assert!(
+            text.contains("inbox  builder c-000001, c-000002: Which target branch?"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -4302,6 +4335,7 @@ mod tests {
                 rotated_seats: Vec::new(),
                 checks: None,
                 disk: None,
+                inbox: Vec::new(),
                 cases: parity_status_cases(w, turn_start),
             }],
             since: None,

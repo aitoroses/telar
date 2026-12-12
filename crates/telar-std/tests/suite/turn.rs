@@ -854,4 +854,37 @@ mod tests {
             TurnOutcome::NoOp
         );
     }
+
+    #[test]
+    fn asked_turn_pauses_on_same_digest_and_wakes_when_work_changes() {
+        let work = work_with_debt("d1");
+        let digest = work.digest().unwrap();
+        let cases = vec![String::from("c-000001")];
+        let asked: TurnRecord = serde_json::from_str(&format!(
+            r#"{{"seat":"s-000001","thread":"sess-1","digest":"{digest}","toldTurn":"turn:1","phase":"asked","cases":["c-000001"]}}"#
+        ))
+        .unwrap();
+        assert_eq!(asked.phase, TurnPhase::Asked);
+        assert_eq!(
+            decide_turn(
+                Some(&asked),
+                &work,
+                cases.clone(),
+                &idle("turn:1"),
+                t(10_000)
+            )
+            .unwrap(),
+            TurnOutcome::NoOp
+        );
+
+        let changed = work_with_debt("d2");
+        assert!(matches!(
+            decide_turn(Some(&asked), &changed, cases, &idle("turn:1"), t(20_000)).unwrap(),
+            TurnOutcome::Wake {
+                kind: WakeKind::Work,
+                record,
+                ..
+            } if record.phase == TurnPhase::Woken
+        ));
+    }
 }

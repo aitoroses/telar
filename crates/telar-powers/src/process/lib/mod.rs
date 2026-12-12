@@ -91,6 +91,13 @@ impl CallDeadline {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinePoll {
+    Line(String),
+    Eof,
+    Pending,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessShutdown {
     exit_code: i32,
     trailing_stdout: Vec<String>,
@@ -365,6 +372,38 @@ impl GrantedStdioProcess {
                 })
             }
             Err(RecvTimeoutError::Timeout) => Err(self.timed_out_error(deadline.timeout)),
+        }
+    }
+
+    pub fn poll_line_before(
+        &mut self,
+        wait: Duration,
+        deadline: CallDeadline,
+    ) -> Result<LinePoll, ProcessError> {
+        let remaining = remaining_until(deadline.deadline);
+        if remaining.is_zero() {
+            return Err(self.timed_out_error(deadline.timeout));
+        }
+        match self.stdout_rx.recv_timeout(remaining.min(wait)) {
+            Ok(Ok(Some(line))) => Ok(LinePoll::Line(line)),
+            Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => {
+                self.handle_eof(deadline.deadline, deadline.timeout)?;
+                Ok(LinePoll::Eof)
+            }
+            Ok(Err(message)) => {
+                let _ = self.terminate_and_collect();
+                Err(ProcessError::Io {
+                    message,
+                    stderr: self.captured_stderr.clone(),
+                })
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if remaining_until(deadline.deadline).is_zero() {
+                    Err(self.timed_out_error(deadline.timeout))
+                } else {
+                    Ok(LinePoll::Pending)
+                }
+            }
         }
     }
 

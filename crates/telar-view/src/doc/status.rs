@@ -31,6 +31,9 @@ impl StatusDoc {
         "/instances/*/runnerErrors/*/nextRetryAtMs",
         "/instances/*/checks/*/ok",
         "/instances/*/disk/overBudget",
+        "/instances/*/inbox/*/id",
+        "/instances/*/inbox/*/seat",
+        "/instances/*/inbox/*/askedAtMs",
         "/yourTurn/*/case",
         "/yourTurn/*/instance",
         "/yourTurn/*/protocol",
@@ -80,6 +83,7 @@ impl StatusDoc {
         "pinned",
         "rotated",
         "rotations",
+        "inbox",
         "your turn",
         "stuck",
         "running",
@@ -135,6 +139,20 @@ pub struct StatusInstanceDoc {
     pub checks: Option<Vec<StatusCheckDoc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk: Option<DiskUsageDoc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inbox: Vec<StatusInboxItemDoc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusInboxItemDoc {
+    pub id: String,
+    pub seat: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<String>,
+    pub question: String,
+    pub asked_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

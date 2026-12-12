@@ -196,7 +196,7 @@ Runs one installation continuously or one pass with `--once`, after it registers
 telar status [--all] [--since <dur|date>] [--check] [--watch] [--json]
 ```
 
-Reads the trail read-only (writing no locks, cache files, or trails) and evaluates the installation's locked configuration read-only to read its [disk budget](host.md#disk-budget), then renders the case-centred `telar.status/2` view ([schema](../design/telar.status.v2.schema.json)), both as text and with `--json`. With `--all`, it inspects every registered instance read-only. Seat and thread identifiers never appear in `telar status`; inspect one case with [`telar case <id>`](#telar-case) to see seat and thread details. See [Liveness in telar status](host.md#liveness-in-telar-status) for host liveness fields.
+Reads the trail read-only (writing no locks, cache files, or trails) and evaluates the installation's locked configuration read-only to read its [disk budget](host.md#disk-budget), then renders the case-centred `telar.status/2` view ([schema](../design/telar.status.v2.schema.json)), both as text and with `--json`. With `--all`, it inspects every registered instance read-only. Open questions recorded by active seats via [`telar ask`](#telar-ask) appear under each instance's `inbox` list (`instances[].inbox` in JSON, omitted when empty). Seat and thread identifiers never appear in text `telar status`; inspect one case with [`telar case <id>`](#telar-case) to see seat and thread details. See [Liveness in telar status](host.md#liveness-in-telar-status) for host liveness fields.
 
 ```text
 acme · host ok · 5.0.0 · team-kit v0.24.0 · 12s ago
@@ -408,6 +408,17 @@ Withdraws open case `<case>` under the protocol's `withdraw` rule ([ADR 0068](..
 - With `--dry-run`: runs the same checks and prints `DRY_RUN <case>` without writing.
 
 Refuses with `WITHDRAW_NOT_ALLOWED`, `WITHDRAW_NOT_ALLOWED_IN_STATE` (carrying `withdraw.guide` when declared), `WRONG_ROLE`, `INVALID_CASE`, `INVALID_CANCEL`, `UNKNOWN_CASE`, `CASE_NOT_OPEN`, `SENDER_REQUIRED`, `NOT_A_MANUAL_ROLE`, `SENDER_CONFLICT`, `SEAT_NOT_ELIGIBLE`, `SEAT_CLOSED`, `NO_CONFIG`, `NO_SEAT`, `UNKNOWN_SEAT`, `INVALID_SEAT`, `SEAT_VIEW_REFUSED`, or `TRAIL_ERROR`. See [Withdraw](../learn/02-protocols-and-needs.md#withdraw) and [Trail](trail.md#fact-kinds).
+
+### `telar ask`
+
+```sh
+telar ask <question> [--json]
+telar ask --file <path> [--json]
+```
+
+Records a question from the active seat on the [trail](../learn/01-why-telar.md#trail) (`extension-observed` at `input:telar.ask`) and surfaces it in the User's inbox ([ADR 0072](../adr/0072-telar-ask-amends-the-verb-set.md)). Requires `TELAR_SEAT` pointing to an active seat and non-empty trimmed question text (from `<question>` or `--file <path>`, `-` for stdin). Prints `ASK_RECORDED <seat> <id>` in text mode, or the question object (`id`, `seat`, `role`, `cases`, `question`, `askedAtMs`) with `--json`. When called during a [turn-mode runtime seat](host.md#turn-mode-runtime-seats) turn, the host detects the trail entry, sends ACP `session/cancel`, records `work-recorded` with `outcome: "asked"`, usage, and cost, pauses re-waking on unchanged work, and surfaces the open question in [`telar status`](#telar-status) until a subsequent non-`asked` turn completes or the seat closes.
+
+Refuses with `NO_SEAT`, `EMPTY_QUESTION`, `INVALID_SEAT`, `UNKNOWN_SEAT`, `SEAT_CLOSED`, `SEAT_VIEW_REFUSED`, `READ_ERROR`, or `TRAIL_ERROR`. A refusal writes nothing. See [Seat](../learn/03-roles-seats-and-views.md#seat) and [Trail](trail.md#fact-kinds).
 
 ## Authoring and verification
 

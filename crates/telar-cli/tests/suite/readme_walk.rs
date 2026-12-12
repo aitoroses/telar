@@ -412,6 +412,7 @@ mod tests {
                 "send",
                 "wait",
                 "withdraw",
+                "ask",
                 "build",
                 "test",
                 "replay",

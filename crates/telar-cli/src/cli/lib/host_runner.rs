@@ -1,4 +1,7 @@
-use super::acp_client::{PreparedSharedCaches, finish_acp_turn, prepare_acp_turn, run_acp_turn};
+use super::acp_client::{
+    AcpTurnHooks, PreparedSharedCaches, finish_acp_turn, prepare_acp_turn, run_acp_turn,
+};
+use super::ask::find_seat_ask_since;
 use super::config::{HostConfig, ProfileConfig, SeatingMode};
 use super::draft::{OpenedTrail, engine_err};
 use super::home::{
@@ -25,7 +28,7 @@ use telar_core::protocol::{
     canonicalize_json, data_map_to_value, parse_exact_json, sha256_hex,
 };
 use telar_core::seat::{SeatHolder, SeatId, SeatKey, SeatLabels, SeatRecord};
-use telar_core::trail::{Entry, Fact, Seq, TrailStore};
+use telar_core::trail::{Entry, Fact, Seq, TrailStore, WorkOutcome};
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_scenario::explore::stranded_cases;
@@ -1612,6 +1615,46 @@ fn prepare_runtime_seat_dirs(
     Ok((seat_root, shared_caches))
 }
 
+struct RuntimeTurnHooks<'a, 'b> {
+    ctx: &'a mut SeatPassCtx<'b>,
+    state: &'a mut SeatRunnerState,
+    rec: &'a mut TurnRecord,
+    start_seq: u64,
+}
+
+impl AcpTurnHooks for RuntimeTurnHooks<'_, '_> {
+    fn on_session(&mut self, sid: &str) -> Result<(), String> {
+        sid.clone_into(&mut self.rec.thread);
+        self.ctx.home.write_turn(self.rec)?;
+        hold_ref_on_trail(self.ctx, Some(sid), self.state)
+    }
+
+    fn poll_ask(&mut self) -> Result<Option<String>, String> {
+        let store = self.ctx.trail.engine.store();
+        Ok(find_seat_ask_since(store, &self.ctx.seat.id, self.start_seq)?.map(|a| a.question))
+    }
+}
+
+fn save_completed_runtime_turn(
+    ctx: &SeatPassCtx<'_>,
+    rec: &mut TurnRecord,
+    runner_ref: String,
+    completed_turns: u64,
+    outcome: WorkOutcome,
+) -> Result<(), String> {
+    ctx.home.clear_runner_failure(&ctx.seat.id)?;
+    ctx.home.clear_stuck_notice(&ctx.seat.id)?;
+    rec.thread = runner_ref;
+    if outcome == WorkOutcome::Asked {
+        rec.phase = TurnPhase::Asked;
+        rec.told_turn = format!("turn:{completed_turns}");
+        rec.started_at_ms = None;
+    } else {
+        rec.started_at_ms = Some(ctx.clock.now_utc_ms().as_i64());
+    }
+    ctx.home.write_turn(rec)
+}
+
 fn run_runtime_turn(
     ctx: &mut SeatPassCtx<'_>,
     profile: &ProfileConfig,
@@ -1624,29 +1667,26 @@ fn run_runtime_turn(
     }
     let tb = state.completed_turns;
     let woken = normalize_case_ids(&ctx.seat.cases);
-    let (seat, cfg) = (seat_context(ctx), ctx.config);
-    let (root, caches) = prepare_runtime_seat_dirs(ctx.home, &ctx.seat.id, cfg)?;
-    let inp = (
-        sref,
-        prompt.as_str(),
-        &root,
-        &caches,
-        cfg.seating.wake_timeout_ms,
-    );
+    let (seat, timeout) = (seat_context(ctx), ctx.config.seating.wake_timeout_ms);
+    let (root, caches) = prepare_runtime_seat_dirs(ctx.home, &ctx.seat.id, ctx.config)?;
+    let inp = (sref, prompt.as_str(), &root, &caches, timeout);
     let (pv, req, dl) =
         match prepare_acp_turn((ctx.registry, &ctx.trail.engine), (&seat, profile), inp) {
             Ok(p) => p,
             Err(e) => return fail_runtime_turn(ctx, state, (prev, sref, digest), tb, &e),
         };
+    let start_seq = trail_head_seq(&ctx.trail.engine)?;
     let mut rec = begin_runtime_turn(ctx, state, (sref, digest, tb), (&woken, rec_opt))?;
-    let out = run_acp_turn((&pv, &req, dl), (sref, &prompt), &mut |sid| {
-        sid.clone_into(&mut rec.thread);
-        ctx.home.write_turn(&rec)?;
-        hold_ref_on_trail(ctx, Some(sid), state)
-    })?;
+    let mut hooks = RuntimeTurnHooks {
+        ctx,
+        state,
+        rec: &mut rec,
+        start_seq,
+    };
+    let out = run_acp_turn((&pv, &req, dl), (sref, &prompt), &mut hooks)?;
     let next = (&woken[..], tb.saturating_add(1));
     let pair = (ctx.registry, &ctx.trail.engine);
-    let (rep, failed) = match finish_acp_turn(pair, (&ctx.seat.id, profile), next, &out) {
+    let (rep, outcome, failed) = match finish_acp_turn(pair, (&ctx.seat.id, profile), next, &out) {
         Ok(r) => r,
         Err(e) => {
             let cur = out.2.get("session").and_then(Value::as_str).or(sref);
@@ -1660,11 +1700,13 @@ fn run_runtime_turn(
         let mark = (rep.runner_ref, format!("turn:{tb}"));
         return handle_wake_failure(ctx, prev, mark, state.last_reply.clone(), (digest, &reason));
     }
-    ctx.home.clear_runner_failure(&ctx.seat.id)?;
-    ctx.home.clear_stuck_notice(&ctx.seat.id)?;
-    rec.thread = rep.runner_ref;
-    rec.started_at_ms = Some(ctx.clock.now_utc_ms().as_i64());
-    Ok(ctx.home.write_turn(&rec)?)
+    Ok(save_completed_runtime_turn(
+        ctx,
+        &mut rec,
+        rep.runner_ref,
+        state.completed_turns,
+        outcome,
+    )?)
 }
 
 fn fail_runtime_turn(
@@ -1952,9 +1994,10 @@ fn initial_wake_skipped(
     prev: Option<&TurnRecord>,
     digest: &str,
 ) -> Result<bool, String> {
-    if prev
-        .is_some_and(|p| p.phase == TurnPhase::Stuck && !p.is_wake_failure() && p.digest == digest)
-    {
+    if prev.is_some_and(|p| {
+        (p.phase == TurnPhase::Asked || (p.phase == TurnPhase::Stuck && !p.is_wake_failure()))
+            && p.digest == digest
+    }) {
         return Ok(true);
     }
     let now_ms = ctx.clock.now_utc_ms().as_i64();
