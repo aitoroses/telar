@@ -15,7 +15,7 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 | 4 | reviewer | An ended seat's `seat-roots/<seat>` and worktree are gone; a host restart sweeps the roots of ended seats | pending |
 | 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | pending |
 | 6a | builder | The builder seat rebound on the runtime continues this outcome; its turns carry outcome and usd | proven: the rebound seat's first turn is recorded `done` with profile, session and usd |
-| 6b | verifier | Verifier turns carry outcome and usd | verifier moved (change 5); the first verifier turn's row is pending |
+| 6b | verifier | Verifier turns carry outcome and usd | proven: the first verifier turn is recorded `done` with profile, session and usd |
 | 6c | lead | Lead turns carry outcome and usd | change 6 prepared; it waits on c-000376 and c-000377 |
 
 ## Profiles
@@ -523,7 +523,13 @@ The rebound builder seat continued this outcome on the runtime, and its turn car
 
 ## Part 6b: verifier
 
-Pending.
+The first verifier turn on the runtime was a reading of Part 8 (c-000390), which answered `ready`. After the turn ended, the conductor session read its `work-recorded` row read-only on the host:
+
+| Outcome | Profile | Session | Started (UTC) | Ended (UTC) | usd | Tokens | Readings scope |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `done` | `guild/runtime/acp/1@claude-primary` | present | 16:30:03 | 16:32:12 | 0.2094 | input 1,401, output 3,081, cache read 402,284, cache write 55,905 | `turn` |
+
+The verifier turn carries outcome, profile, session and usd, and the host stayed ok, so change 5 stays. Part 6b holds.
 
 ## Part 6c: lead
 
