@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.32.0](https://github.com/aitoroses/telar/compare/v6.31.3...v6.32.0) (2026-12-12)
+
+
+### Features
+
+* **acp:** live mode keeps one host-owned adapter open between turns ([#628](https://github.com/aitoroses/telar/issues/628)) ([a27af50](https://github.com/aitoroses/telar/commit/a27af50bb862f2c0688e5b5b96cfdbe1e6028aae)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.31.3](https://github.com/aitoroses/telar/compare/v6.31.2...v6.31.3) (2026-12-12)
 
 
