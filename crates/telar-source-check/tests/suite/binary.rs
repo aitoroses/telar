@@ -443,4 +443,82 @@ libc = "0.2"
             .stdout(contains("crates/demo/src/unix_unit/leaf.rs:2:"))
             .stdout(contains("WatchSource"));
     }
+
+    #[test]
+    fn file_size_ratchet_enforces_limit_ceiling_shrink_and_stale() {
+        let big = "fn f() {}\n".repeat(1_005);
+        let dir = repository("file-size", &[("src/big.rs", &big)], &["src/big.rs"]);
+        check(&dir)
+            .code(1)
+            .stdout(contains("src/big.rs: 1005 lines exceeds limit 1000"));
+
+        fs::create_dir_all(dir.join("rules")).unwrap();
+        let baseline = dir.join("rules/file-size-baseline.json");
+        fs::write(&baseline, "{\n  \"src/big.rs\": 1005\n}\n").unwrap();
+        check(&dir)
+            .code(0)
+            .stdout(contains("1 grandfathered, breaks: 0"));
+
+        fs::write(dir.join("src/big.rs"), "fn f() {}\n".repeat(1_006)).unwrap();
+        check(&dir)
+            .code(1)
+            .stdout(contains("exceeds grandfathered ceiling 1005"));
+
+        fs::write(dir.join("src/big.rs"), "fn f() {}\n".repeat(1_002)).unwrap();
+        check(&dir)
+            .code(1)
+            .stdout(contains("shrank from 1005 to 1002"));
+
+        fs::write(dir.join("src/big.rs"), "fn f() {}\n").unwrap();
+        check(&dir)
+            .code(1)
+            .stdout(contains("stale entry src/big.rs"));
+    }
+
+    #[test]
+    fn file_size_ratchet_refuses_raised_baseline_against_base() {
+        let big = "fn f() {}\n".repeat(1_005);
+        let dir = repository(
+            "file-size-base",
+            &[
+                ("src/big.rs", &big),
+                (
+                    "rules/file-size-baseline.json",
+                    "{\n  \"src/big.rs\": 1005\n}\n",
+                ),
+            ],
+            &["src/big.rs", "rules/file-size-baseline.json"],
+        );
+        git(
+            &dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "--quiet",
+                "-m",
+                "base",
+            ],
+        );
+
+        let check_with_base = || {
+            Command::cargo_bin("telar-source-check")
+                .unwrap()
+                .env("FILE_SIZE_BASE", "HEAD")
+                .arg(&*dir)
+                .assert()
+        };
+        let baseline = dir.join("rules/file-size-baseline.json");
+        fs::write(dir.join("src/big.rs"), "fn f() {}\n".repeat(1_006)).unwrap();
+        fs::write(&baseline, "{\n  \"src/big.rs\": 1006\n}\n").unwrap();
+        check_with_base()
+            .code(1)
+            .stdout(contains("ceiling grew from 1005 to 1006"));
+
+        fs::write(dir.join("src/big.rs"), "fn f() {}\n".repeat(1_002)).unwrap();
+        fs::write(&baseline, "{\n  \"src/big.rs\": 1002\n}\n").unwrap();
+        check_with_base().code(0);
+    }
 }

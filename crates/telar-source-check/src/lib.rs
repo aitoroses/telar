@@ -1,3 +1,9 @@
+mod file_size;
+
+pub use file_size::{
+    FILE_SIZE_BASELINE, FILE_SIZE_LIMIT, count_lines, file_size_breaks, file_size_ratchet_breaks,
+    is_checked_source, parse_file_size_baseline,
+};
 use ra_ap_rustc_lexer::{FrontmatterAllowed, TokenKind, strip_shebang, tokenize};
 use serde_json::Value;
 use std::collections::BTreeSet;
