@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::host_runners::tests::World;
+    use assert_cmd::Command;
     use core::time::Duration;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -152,6 +153,16 @@ for raw in sys.stdin:
             for item in show_doc.get("unread", []):
                 subprocess.run([telar_bin, "read", item["message"]], check=True)
                 log({"readMessage": item["message"], "case": item["case"]})
+        if script.get("writeFile"):
+            wf = script["writeFile"]
+            with open(os.path.join(os.getcwd(), wf["name"]), "w", encoding="utf-8") as f:
+                f.write(wf["text"])
+            if wf.get("commit"):
+                subprocess.run(["git", "add", "-A"], check=True)
+                subprocess.run(
+                    ["git", "-c", "user.name=t", "-c", "user.email=t@e.x", "commit", "-qm", wf["name"]],
+                    check=True,
+                )
         if script.get("answerCases"):
             telar_bin = cfg.get("telarBin", "telar")
             ans_path = cfg["answerFile"]
@@ -3080,6 +3091,204 @@ for raw in sys.stdin:
         assert_case_cost_eq(&w, "c-000002", (1, 1), 0.002);
         assert_eq!(read_case_state(&w, "c-000001"), json!("closed"));
         assert_eq!(read_case_state(&w, "c-000002"), json!("wait"));
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn init_origin_bare_repo(root: &Path) -> PathBuf {
+        let origin = root.join("origin.git");
+        let seed = root.join("seed");
+        let git = |cwd: &Path, args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@e.x")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@e.x")
+                .assert()
+                .success();
+        };
+        git(root, &["init", "-q", "--bare", "origin.git"]);
+        git(root, &["clone", "-q", origin.to_str().unwrap(), "seed"]);
+        git(&seed, &["checkout", "-q", "-b", "main"]);
+        fs::write(seed.join("README"), "base\n").unwrap();
+        git(&seed, &["add", "-A"]);
+        git(&seed, &["commit", "-qm", "base"]);
+        git(&seed, &["push", "-q", "origin", "main"]);
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        origin
+    }
+
+    fn install_worktree_builder(w: &World, origin: &Path, cfg_json: &str) {
+        let inst = format!(
+            concat!(
+                "import {{ answer, bound, contract, defineClass, defineInstallation, defineRuntime, fields, installation, protocol, role, step, t, type WorldPowers }} from \"telar/spec\";\n",
+                "import {{ GIT_WORKSPACE_GRANT, acpRuntime, gitWorkspace }} from \"telar/std\";\n",
+                "const builder = role(\"builder\", {{ view: \"all\" }});\n",
+                "const owner = role(\"owner\", {{ view: \"all\" }});\n",
+                "const ops = defineClass(\"ops\", {{ authorized: [builder, owner] }});\n",
+                "const empty = contract(\"empty\", {{}});\n",
+                "const review = contract(\"review\", t.union({{ Reopen: {{}}, Accept: {{}} }}));\n",
+                "const build = protocol(\"build\", {{ data: fields({{ title: t.string({{ nonEmpty: true }}) }}), states: [\"building\", \"reviewing\", \"done\"], start: \"building\", final: [\"done\"], steps: [step(\"deliver\", {{ from: \"building\", to: \"reviewing\", needs: [answer(builder, empty)] }}), step(\"reopen\", {{ from: \"reviewing\", to: \"building\", bound: bound({{ max: 2, onLimit: owner }}), needs: [answer(owner, review, {{ variants: [\"Reopen\"] }})] }}), step(\"accept\", {{ from: \"reviewing\", to: \"done\", needs: [answer(owner, review, {{ variants: [\"Accept\"] }})] }})] }});\n",
+                "const wsOf = (powers: WorldPowers) => gitWorkspace(powers, {{ repos: powers.roots[\"repos\"] ?? \"\", workspaces: powers.roots[\"workspaces\"] ?? \"\" }});\n",
+                "const rt = defineRuntime({{ id: \"acme/runtime/worktree/1\", modes: [\"turn\"], cfg: acpRuntime.cfg, start(input, powers) {{ const w = wsOf(powers).prepare({{ seat: input.seat.seat, branch: `acme/${{input.seat.seat}}`, repos: [{{ id: \"app\", url: {origin:?}, base: \"main\" }}] }}); const dir = w.repos[0]!.dir; return {{ ...acpRuntime.start({{ ...input, profile: {{ ...input.profile, runtime: \"telar.std/runtime/acp/1\" }} as never }}), cwd: dir, promptPrefix: `Work only inside ${{dir}}.` }}; }}, outcome: (input) => acpRuntime.outcome({{ ...input, profile: {{ ...input.profile, runtime: \"telar.std/runtime/acp/1\" }} as never }}), end(input, powers) {{ wsOf(powers).remove({{ seat: input.seat.seat, repos: [\"app\"], branch: `acme/${{input.seat.seat}}` }}); }} }});\n",
+                "export const acme = defineInstallation({{ name: \"acme\", capabilities: [\"process\", \"files\"], runtimes: [rt], spec: () => installation({{ name: \"acme\", roles: [builder, owner], classes: [ops], protocols: [build], root: build, roster: {{ seating: {{}}, caps: {{}}, bindings: {{ builder: {{ by: \"case\" }} }}, grants: {{ acme: {{ roots: [{{ root: \"repos\" }}, {{ root: \"workspaces\" }}], files: [{{ root: \"workspaces\" }}, {{ root: \"repos\" }}], process: [...GIT_WORKSPACE_GRANT] }} }} }} }}) }});\n",
+                "export const {{ declare, call }} = acme;\n",
+            ),
+            origin = origin.display().to_string(),
+        );
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"build\", data: {{ title: \"Build feature\" }} }}], seating: {{ roles: {{ owner: {{ manual: true }}, builder: {{ mode: \"turn\", profile: {{ runtime: \"acme/runtime/worktree/1\", account: \"acct-build\", cfg: {cfg_json} }} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+    }
+
+    fn answer_as_seat(w: &World, seat: &str, payload: &Value) {
+        let p = w.dir.join("owner-ans.json");
+        fs::write(&p, serde_json::to_string(payload).unwrap()).unwrap();
+        w.telar()
+            .env("TELAR_SEAT", seat)
+            .args(["answer", "c-000001", p.to_str().unwrap()])
+            .assert()
+            .code(0);
+    }
+
+    fn assert_pid_exited(pid_path: &Path) {
+        let pid: u32 = fs::read_to_string(pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "agent pid {pid} still alive between turns"
+        );
+    }
+
+    fn assert_worktree_cleaned(w: &World, seat: &str) {
+        let bare = w.xdg[2].join("telar/acme/roots/repos/app.git");
+        let ws = w.xdg[2].join(format!("telar/acme/roots/workspaces/{seat}"));
+        let seat_root = w.xdg[2].join(format!("telar/acme/seat-roots/{seat}"));
+        assert!(bare.is_dir(), "expected bare repo at {}", bare.display());
+        assert!(!ws.exists(), "worktree dir still exists: {}", ws.display());
+        assert!(
+            !seat_root.exists(),
+            "seat root still exists: {}",
+            seat_root.display()
+        );
+        let refs = Command::new("git")
+            .args(["for-each-ref", &format!("refs/heads/acme/{seat}")])
+            .current_dir(&bare)
+            .output()
+            .unwrap();
+        assert!(refs.status.success());
+        assert_eq!(String::from_utf8_lossy(&refs.stdout).trim(), "");
+        let wt = Command::new("git")
+            .args(["worktree", "list"])
+            .current_dir(&bare)
+            .output()
+            .unwrap();
+        assert!(wt.status.success());
+        assert!(!String::from_utf8_lossy(&wt.stdout).contains(seat));
+    }
+
+    fn assert_worktree_rpc_and_costs(w: &World, log_path: &Path, expected_cwd: &Path) {
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 2, "works={works:?}");
+        for (wk, inp, out, usd) in [
+            (&works[0], 1000, 500, 0.004_f64),
+            (&works[1], 2000, 500, 0.006_f64),
+        ] {
+            assert_work_meta(
+                wk,
+                "done",
+                "acme/runtime/worktree/1@acct-build",
+                "sess-wt-1",
+            );
+            let r = &wk["evidence"]["readings"];
+            assert_eq!(
+                (r["tokens.input"].clone(), r["tokens.output"].clone()),
+                (json!(inp), json!(out))
+            );
+            assert!((r["usd"].as_f64().unwrap() - usd).abs() < 1e-9);
+        }
+        assert_case_usd(w, 0.010);
+        let rpc = read_acp_log(log_path);
+        let methods: Vec<&str> = rpc.iter().filter_map(|e| e["method"].as_str()).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "initialize",
+                "session/new",
+                "session/prompt",
+                "initialize",
+                "session/load",
+                "session/prompt"
+            ]
+        );
+        let prompts: Vec<&Value> = rpc
+            .iter()
+            .filter(|e| e["method"] == "session/prompt")
+            .collect();
+        assert_eq!(prompts.len(), 2);
+        let prefix = format!("Work only inside {}.", expected_cwd.display());
+        for p in prompts {
+            assert_eq!(p["cwd"], json!(expected_cwd.display().to_string()));
+            assert!(
+                p["params"]["prompt"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&prefix)
+            );
+        }
+    }
+
+    #[test]
+    fn acp_worktree_builder_multi_turn_resumes_costs_and_cleans_up_on_seat_end() {
+        let w = World::new("acp-worktree-builder");
+        let origin = init_origin_bare_repo(&w.dir);
+        let (log_path, pid_path) = (w.dir.join("acp.jsonl"), w.dir.join("agent.pid"));
+        let turns = json!([
+            { "sessionId": "sess-wt-1", "currentModelId": "model-a", "writeFile": { "name": "feature.txt", "text": "v1", "commit": true }, "answerCase": "c-000001", "usage": { "inputTokens": 1000, "outputTokens": 500 } },
+            { "currentModelId": "model-a", "writeFile": { "name": "feature.txt", "text": "v2", "commit": true }, "answerCase": "c-000001", "usage": { "inputTokens": 2000, "outputTokens": 500 } }
+        ]);
+        let (exe, cfg_path) = write_fake_acp(
+            &w,
+            &json!({ "log": log_path.display().to_string(), "pidFile": pid_path.display().to_string(), "counterFile": w.dir.join("turn.count").display().to_string(), "telarBin": telar_bin_str(), "answerFile": w.dir.join("ans.json").display().to_string(), "turns": turns }),
+        );
+        let cfg = json!({ "executable": exe, "args": [cfg_path], "pricing": { "model-a": { "input": 2, "output": 4 } } });
+        install_worktree_builder(&w, &origin, &cfg.to_string());
+        w.telar().arg("check").assert().code(0);
+
+        w.host_once();
+        assert_pid_exited(&pid_path);
+        let wt_app = w.xdg[2].join("telar/acme/roots/workspaces/s-000001/app");
+        assert_eq!(
+            fs::read_to_string(wt_app.join("feature.txt")).unwrap(),
+            "v1"
+        );
+        assert!(w.xdg[2].join("telar/acme/seat-roots/s-000001").is_dir());
+
+        w.host_once();
+        answer_as_seat(&w, "acme/s-000002", &json!({ "_tag": "Reopen" }));
+        w.host_once();
+        assert_pid_exited(&pid_path);
+        assert_eq!(
+            fs::read_to_string(wt_app.join("feature.txt")).unwrap(),
+            "v2"
+        );
+
+        answer_as_seat(&w, "acme/s-000002", &json!({ "_tag": "Accept" }));
+        w.host_once();
+        assert_worktree_rpc_and_costs(&w, &log_path, &wt_app);
+        assert_worktree_cleaned(&w, "s-000001");
         w.telar().arg("replay").assert().code(0);
     }
 }

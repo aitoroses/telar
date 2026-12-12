@@ -17,6 +17,7 @@ import {
   type Profile,
   type Seating,
   type StandardSchema,
+  type WorldPowers,
 } from "../src/spec.js";
 import { ACP_RUNTIME_ID, acpRuntime, type AcpRuntimeCfg } from "../src/std.js";
 
@@ -461,6 +462,7 @@ describe("RuntimePlugin SDK and acpRuntime", () => {
 
     expect(inst.declare.fills).toContain("runtime:start");
     expect(inst.declare.fills).toContain("runtime:outcome");
+    expect(inst.declare.fills).toContain("runtime:end");
     expect(inst.declare.fills).toContain("runtime:transcript-path");
 
     const listed = inst.call({ type: "call", id: "1", point: "install:runtimes", args: {} });
@@ -538,6 +540,29 @@ describe("RuntimePlugin SDK and acpRuntime", () => {
       },
     });
 
+    const endNoop = inst.call({
+      type: "call",
+      id: "6",
+      point: "runtime:end",
+      args: {
+        runtime: ACP_RUNTIME_ID,
+        seat: {
+          installation: "acme",
+          seat: "s-000001",
+          role: "reviewer",
+          binding: { kind: "case", case_id: "c-000001" },
+        },
+        profile: {
+          runtime: ACP_RUNTIME_ID,
+          account: "a1",
+          cfg: { executable: "agy" },
+        },
+        session: "s-1",
+        workspace: "/ws",
+      },
+    });
+    expect(endNoop).toEqual({ type: "answer", id: "6", value: {} });
+
     const schema: StandardSchema<Record<string, never>> = {
       "~standard": { version: 1, vendor: "other", validate: () => ({ value: {} }) },
     };
@@ -563,5 +588,123 @@ describe("RuntimePlugin SDK and acpRuntime", () => {
           }),
       }),
     ).toThrow(RuntimeError);
+  });
+
+  it("passes WorldPowers to start and optional end, and preserves promptPrefix", () => {
+    const events: string[] = [];
+    const seenPowers: WorldPowers[] = [];
+    const custom = defineRuntime({
+      id: "acme/runtime/worktree/1",
+      modes: ["turn"],
+      cfg: acpRuntime.cfg,
+      start(input, powers) {
+        seenPowers.push(powers);
+        events.push(`start:${input.seat.seat}:${input.workspace}`);
+        return {
+          ...acpRuntime.start(
+            { ...input, profile: { ...input.profile, runtime: ACP_RUNTIME_ID } },
+            powers,
+          ),
+          cwd: `${input.workspace}/repo`,
+          promptPrefix: `Work inside ${input.workspace}/repo.`,
+        };
+      },
+      outcome: (input) =>
+        acpRuntime.outcome({ ...input, profile: { ...input.profile, runtime: ACP_RUNTIME_ID } }),
+      end(input, powers) {
+        seenPowers.push(powers);
+        events.push(`end:${input.seat.seat}:${input.session ?? "none"}:${input.workspace}`);
+      },
+    });
+
+    const fakePowers: WorldPowers = {
+      roots: { workspaces: "/state/roots/workspaces" },
+      process: () => {
+        throw new Error("unused");
+      },
+      files: {
+        read: () => "",
+        write: () => {},
+        remove: () => false,
+        removeDir: () => false,
+        checkWritable: () => {},
+      },
+      network: () => {
+        throw new Error("unused");
+      },
+      read: {
+        case: () => undefined,
+        lineage: () => [],
+        seats: () => [],
+        query: () => [],
+        rules: () => ({}),
+        instanceCase: () => ({ exists: false }),
+      },
+    };
+    const seat = {
+      installation: "acme",
+      seat: "s-000001",
+      role: "worker",
+      binding: { kind: "case" as const, case_id: "c-000001" },
+    };
+    const profile = {
+      runtime: "acme/runtime/worktree/1",
+      account: "acct-1",
+      cfg: { executable: "fake-acp" },
+    };
+
+    const spec = custom.dispatch(
+      "runtime:start",
+      {
+        runtime: "acme/runtime/worktree/1",
+        session: "new",
+        profile,
+        workspace: "/state/seat-roots/s-000001/work",
+        prompt: "do the work",
+        seat,
+      },
+      fakePowers,
+    );
+    expect(spec).toEqual({
+      transport: "acp",
+      executable: "fake-acp",
+      args: undefined,
+      env: undefined,
+      cwd: "/state/seat-roots/s-000001/work/repo",
+      promptPrefix: "Work inside /state/seat-roots/s-000001/work/repo.",
+    });
+
+    const ended = custom.dispatch(
+      "runtime:end",
+      {
+        runtime: "acme/runtime/worktree/1",
+        seat,
+        profile,
+        session: "sess-1",
+        workspace: "/state/seat-roots/s-000001/work",
+      },
+      fakePowers,
+    );
+    expect(ended).toEqual({});
+
+    const endedNoSession = custom.dispatch(
+      "runtime:end",
+      {
+        runtime: "acme/runtime/worktree/1",
+        seat,
+        profile,
+        session: "",
+        workspace: "/state/seat-roots/s-000001/work",
+      },
+      fakePowers,
+    );
+    expect(endedNoSession).toEqual({});
+
+    expect(seenPowers).toEqual([fakePowers, fakePowers, fakePowers]);
+    expect(events).toEqual([
+      "start:s-000001:/state/seat-roots/s-000001/work",
+      "end:s-000001:sess-1:/state/seat-roots/s-000001/work",
+      "end:s-000001:none:/state/seat-roots/s-000001/work",
+    ]);
   });
 });

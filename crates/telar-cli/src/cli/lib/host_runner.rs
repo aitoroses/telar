@@ -15,7 +15,7 @@ use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
 use super::seat_identity::is_manual_seat;
 use core::{mem, slice};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::io::Write;
@@ -1018,9 +1018,18 @@ fn fallback_cleanup_route(
         });
     }
     let runner = seat_runner_id(ctx.config, role)?;
+    let options = ctx
+        .config
+        .seating
+        .effective_profiles(role)
+        .first()
+        .map_or_else(
+            || ctx.config.seating.effective_options(role),
+            profile_route_options,
+        );
     Some(SeatRunnerRoute {
         runner: runner.to_owned(),
-        options: BTreeMap::new(),
+        options,
     })
 }
 
@@ -1200,6 +1209,99 @@ fn commit_cleanup_report(
     Ok(())
 }
 
+fn profile_route_options(profile: &ProfileConfig) -> BTreeMap<String, ExactJson> {
+    BTreeMap::from([
+        (
+            String::from("account"),
+            ExactJson::String(profile.account.clone()),
+        ),
+        (String::from("cfg"), ExactJson::Object(profile.cfg.clone())),
+    ])
+}
+
+fn runtime_end_profile(
+    ctx: &CleanupCtx<'_>,
+    trail: &OpenedTrail,
+    sid: &SeatId,
+    role: &str,
+    route: &SeatRunnerRoute,
+) -> Option<Value> {
+    if let (Some(ExactJson::String(account)), Some(ExactJson::Object(cfg))) =
+        (route.options.get("account"), route.options.get("cfg"))
+        && !account.is_empty()
+    {
+        return Some(json!({
+            "runtime": route.runner,
+            "account": account,
+            "cfg": data_map_to_value(cfg),
+        }));
+    }
+    let holder_account = trail
+        .engine
+        .seats()
+        .get(sid)
+        .and_then(|rec| {
+            NonEmptyString::new("account")
+                .ok()
+                .and_then(|k| rec.holder().get(&k))
+        })
+        .map(NonEmptyString::as_str);
+    let profiles = ctx.config.seating.effective_profiles(role);
+    let matched = profiles
+        .iter()
+        .find(|p| p.runtime == route.runner && holder_account == Some(p.account.as_str()))
+        .or_else(|| profiles.iter().find(|p| p.runtime == route.runner))?;
+    Some(json!({
+        "runtime": matched.runtime,
+        "account": matched.account,
+        "cfg": data_map_to_value(&matched.cfg),
+    }))
+}
+
+fn end_runtime_route(
+    ctx: &CleanupCtx<'_>,
+    trail: &OpenedTrail,
+    (sid, role, binding): (&SeatId, &str, &SeatKey),
+    (route, ref_id): (&SeatRunnerRoute, &str),
+) -> Result<Result<(), String>, String> {
+    let path = format!("seating.roles.{role}.profile.runtime");
+    if let Err(e) = ctx
+        .registry
+        .verify_runner_route(&path, &route.runner, &route.options)
+    {
+        return Ok(Err(e));
+    }
+    let Some(profile) = runtime_end_profile(ctx, trail, sid, role, route) else {
+        return Ok(Ok(()));
+    };
+    let seat_root = ctx.home.ensure_seat_root(sid.as_str())?;
+    let seat = SeatRef {
+        installation: ctx.config.name.clone(),
+        seat: sid.as_str().to_owned(),
+        role: role.to_owned(),
+        binding: binding.clone(),
+    };
+    let mut args = Map::from_iter([
+        (String::from("runtime"), json!(route.runner)),
+        (String::from("seat"), json!(seat)),
+        (String::from("profile"), profile),
+        (
+            String::from("workspace"),
+            json!(seat_root.work.display().to_string()),
+        ),
+    ]);
+    if !ref_id.is_empty() {
+        args.insert(String::from("session"), json!(ref_id));
+    }
+    if let Err(e) = ctx
+        .registry
+        .end_runtime(&trail.engine, sid.as_str(), Value::Object(args))
+    {
+        return Ok(Err(e));
+    }
+    Ok(Ok(()))
+}
+
 fn end_one_route(
     ctx: &CleanupCtx<'_>,
     trail: &mut OpenedTrail,
@@ -1207,7 +1309,7 @@ fn end_one_route(
     (route, ref_id): (&SeatRunnerRoute, &str),
 ) -> Result<Result<(), String>, String> {
     if route.runner.contains("/runtime/") {
-        return Ok(Ok(()));
+        return end_runtime_route(ctx, trail, (sid, role, binding), (route, ref_id));
     }
     let path = format!("seating.roles.{role}.runner");
     if let Err(e) = ctx
@@ -2019,22 +2121,23 @@ fn execute_one_profile_turn(
     let prompt = runtime_turn_prompt(ctx, sref.as_deref(), kind, digest)?;
     let (seat, timeout) = (seat_context(ctx), ctx.config.seating.wake_timeout_ms);
     let (root, caches) = prepare_runtime_seat_dirs(ctx.home, &ctx.seat.id, ctx.config)?;
-    let inp = (sref.as_deref(), prompt.as_str(), &root, &caches, timeout);
-    let (pv, req, dl) =
-        match prepare_acp_turn((ctx.registry, &ctx.trail.engine), (&seat, profile), inp) {
-            Ok(p) => p,
-            Err(e) => {
-                return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e);
-            }
-        };
-    let start_seq = trail_head_seq(&ctx.trail.engine)?;
-    let mut rec = begin_runtime_turn(
-        ctx,
-        profile,
-        state,
-        (sref.as_deref(), digest, tb),
-        (&woken, rec_opt),
+    ctx.home.write_seat_runner(
+        &ctx.seat.id,
+        &SeatRunnerRoute {
+            runner: profile.runtime.clone(),
+            options: profile_route_options(profile),
+        },
     )?;
+    let inp = (sref.as_deref(), prompt.as_str(), &root, &caches, timeout);
+    let prepared = match prepare_acp_turn((ctx.registry, &ctx.trail.engine), (&seat, profile), inp)
+    {
+        Ok(p) => p,
+        Err(e) => {
+            return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e);
+        }
+    };
+    let start_seq = trail_head_seq(&ctx.trail.engine)?;
+    let mut rec = begin_runtime_turn(ctx, state, (sref.as_deref(), digest, tb), (&woken, rec_opt))?;
     ctx.registry.record_spawn();
     let mut hooks = RuntimeTurnHooks {
         ctx,
@@ -2043,7 +2146,7 @@ fn execute_one_profile_turn(
         profile_key: profile.key(),
         start_seq,
     };
-    let out = run_acp_turn((&pv, &req, dl), (sref.as_deref(), &prompt), &mut hooks)?;
+    let out = run_acp_turn(&prepared, sref.as_deref(), &mut hooks)?;
     finish_profile_turn(
         ctx,
         profile,
@@ -2186,7 +2289,6 @@ fn fail_runtime_turn(
 
 fn begin_runtime_turn(
     ctx: &SeatPassCtx<'_>,
-    profile: &ProfileConfig,
     state: &mut SeatRunnerState,
     (sref, digest, tb): (Option<&str>, &str, u64),
     (woken, rec_opt): (&[CaseId], Option<TurnRecord>),
@@ -2203,13 +2305,6 @@ fn begin_runtime_turn(
     state.in_flight_cases = seat_case_strings(woken);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
     ctx.home.write_turn(&rec)?;
-    ctx.home.write_seat_runner(
-        &ctx.seat.id,
-        &SeatRunnerRoute {
-            runner: profile.runtime.clone(),
-            options: BTreeMap::new(),
-        },
-    )?;
     Ok(rec)
 }
 

@@ -58,7 +58,12 @@ impl AcpFailure {
         }
     }
 }
-pub(super) type PreparedTurn = (Value, StdioRequest, Duration);
+pub(super) struct PreparedTurn {
+    pub profile: Value,
+    pub request: StdioRequest,
+    pub timeout: Duration,
+    pub prompt: String,
+}
 pub(super) type TurnResult = (RunnerReport, AcpTurnOutcome);
 pub(super) type PreparedSharedCaches = BTreeMap<String, PathBuf>;
 pub(super) type StartInputs<'a> = (
@@ -78,6 +83,14 @@ struct StartSpec {
     env: BTreeMap<String, String>,
     cwd: Option<String>,
     timeout_ms: Option<u64>,
+    prompt_prefix: Option<String>,
+}
+
+fn apply_prompt_prefix(prefix: Option<&str>, prompt: &str) -> String {
+    prefix
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map_or_else(|| prompt.to_owned(), |p| format!("{p}\n\n{prompt}"))
 }
 
 fn jstr<'a>(v: &'a Value, p: &str) -> Option<&'a str> {
@@ -107,13 +120,19 @@ pub(super) fn prepare_acp_turn<S: TrailStore, C: Clock>(
         .map_or_else(|| ws.to_path_buf(), PathBuf::from);
     let dl = Duration::from_millis(s.timeout_ms.unwrap_or(timeout_ms));
     let env = s.env.into_iter().collect();
+    let final_prompt = apply_prompt_prefix(s.prompt_prefix.as_deref(), prompt);
     let req = StdioRequest {
         executable: s.executable,
         args: s.args,
         env,
         cwd: Some(cwd),
     };
-    Ok((pv, req, dl))
+    Ok(PreparedTurn {
+        profile: pv,
+        request: req,
+        timeout: dl,
+        prompt: final_prompt,
+    })
 }
 
 fn apply_telar_env(env: &mut BTreeMap<String, String>, seat: &SeatRef) -> Result<(), String> {
@@ -180,8 +199,8 @@ fn resolve_declared_shared_cache<'a>(
 }
 
 pub(super) fn run_acp_turn(
-    (pv, req, timeout): (&Value, &StdioRequest, Duration),
-    (sref, prompt): (Option<&str>, &str),
+    prepared: &PreparedTurn,
+    sref: Option<&str>,
     hooks: &mut dyn AcpTurnHooks,
 ) -> Result<AcpRunOut, String> {
     let started_at = format_utc_iso(now_utc_ms()?);
@@ -191,7 +210,13 @@ pub(super) fn run_acp_turn(
         text: String::new(),
         asked: None,
     };
-    let res = drive_acp(req, timeout, prompt, &mut st, hooks);
+    let res = drive_acp(
+        &prepared.request,
+        prepared.timeout,
+        &prepared.prompt,
+        &mut st,
+        hooks,
+    );
     if st.asked.is_none()
         && let Ok(Some(q)) = hooks.poll_ask()
     {
@@ -201,8 +226,8 @@ pub(super) fn run_acp_turn(
     let err_msg = res.as_ref().err().map(|e| e.message.as_str());
     let rpc_err = res.as_ref().err().and_then(|e| e.rpc_error.as_ref());
     let payload = json!({
-        "runtime": pv.get("runtime"),
-        "profile": pv,
+        "runtime": prepared.profile.get("runtime"),
+        "profile": &prepared.profile,
         "session": st.session,
         "text": st.text,
         "currentModel": st.model,

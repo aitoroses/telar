@@ -154,6 +154,7 @@ impl Fill {
                 | "install:warn"
                 | "runtime:start"
                 | "runtime:outcome"
+                | "runtime:end"
                 | "runtime:transcript-path"
         ) {
             return Ok(Self::WorldPoint(raw.to_owned()));

@@ -106,6 +106,15 @@ impl<'a> RunnerRegistry<'a> {
         self.with_seat_view(engine, seat, |js| js.exchange(point, args))
     }
 
+    pub(super) fn end_runtime<S: TrailStore, C: Clock>(
+        &self,
+        engine: &Engine<S, C>,
+        seat: &str,
+        args: Value,
+    ) -> Result<(), String> {
+        self.with_seat_view(engine, seat, |js| js.end_runtime(args))
+    }
+
     fn with_seat_view<S: TrailStore, C: Clock, T>(
         &self,
         engine: &Engine<S, C>,
@@ -906,9 +915,19 @@ impl InstallationWorld {
         }
     }
 
+    fn end_runtime(&mut self, args: Value) -> Result<(), String> {
+        match self.exchange_frame("runtime:end", args)? {
+            ExchangeReply::Answer(_) => Ok(()),
+            ExchangeReply::Error { code, .. } if code == "UNKNOWN_POINT" => Ok(()),
+            ExchangeReply::Error { rendered, .. } => Err(rendered),
+        }
+    }
+
     fn call_deadline(&self, point: &str) -> CallDeadline {
         match point {
-            "runner:wake" | "runner:end" => CallDeadline::start(self.wake_timeout),
+            "runner:wake" | "runner:end" | "runtime:start" | "runtime:end" => {
+                CallDeadline::start(self.wake_timeout)
+            }
             "runner:poll" => CallDeadline::start(self.poll_timeout),
             _ => CallDeadline::default_call(),
         }
