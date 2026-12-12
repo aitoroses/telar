@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.18.0](https://github.com/aitoroses/telar/compare/v6.17.0...v6.18.0) (2026-12-12)
+
+
+### Features
+
+* **core,cli:** record invalid advisory check args as failed advisory verdict ([#577](https://github.com/aitoroses/telar/issues/577)) ([15b44ce](https://github.com/aitoroses/telar/commit/15b44ce5f4dc4e4c360cc88ba7b1bfb9b13b7f7f))
+* **store,scenario,cli,std:** add query cache, checkpointed read models, and host-cost telemetry ([#565](https://github.com/aitoroses/telar/issues/565)) ([e78ed9c](https://github.com/aitoroses/telar/commit/e78ed9cc059114dfd6a7e1d2aeddc12cf319703c))
+
 ## [6.17.0](https://github.com/aitoroses/telar/compare/v6.16.0...v6.17.0) (2026-12-11)
 
 
