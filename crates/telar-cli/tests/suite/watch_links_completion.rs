@@ -272,6 +272,25 @@ export function call(frame) {
         home
     }
 
+    fn assert_blind_waiting_on(home: &Home, blind: Option<&str>) {
+        let blind_wait = complete(home, blind, &["cases", "--waiting-on", ""]);
+        let vals: Vec<&str> = blind_wait
+            .lines()
+            .filter_map(|l| l.split('\t').next())
+            .collect();
+        assert_eq!(vals.first().copied(), Some("me"));
+        assert!(
+            vals.contains(&"reader") && vals.contains(&"s-000001"),
+            "missing in-view waiting-on candidates: {blind_wait}"
+        );
+        assert!(
+            !blind_wait.contains("secret-auditor")
+                && !blind_wait.contains("s-000002")
+                && !blind_wait.contains("s-000003"),
+            "blind seat saw out-of-view waiting-on candidate: {blind_wait}"
+        );
+    }
+
     #[test]
     fn blind_seat_completion_leaks_no_out_of_view_ids_roles_seats_or_facts() {
         let home = setup_blind_fixture();
@@ -299,6 +318,7 @@ export function call(frame) {
             !blind_seats.contains("s-000002") && !blind_seats.contains("s-000003"),
             "blind seat saw out-of-view seat: {blind_seats}"
         );
+        assert_blind_waiting_on(&home, blind);
         let all_facts = complete(&home, None, &["query", "factlog", ""]);
         let blind_facts = complete(&home, blind, &["query", "factlog", ""]);
         let opened_facts: Vec<&str> = all_facts

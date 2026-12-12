@@ -292,7 +292,11 @@ fn open_engine_with_checkpoint(
             (evaluators(), gate),
         );
         match opened {
-            Ok((engine, _)) => return Ok((engine, Some(ckpt.last_seq()))),
+            Ok((engine, _)) => {
+                #[cfg(test)]
+                super::case_view_test::note_checkpoint_restore();
+                return Ok((engine, Some(ckpt.last_seq())));
+            }
             Err(b) => {
                 if !matches!(
                     b.0,

@@ -408,42 +408,31 @@ pub(super) fn seats_in(cli_env: &CliEnv) -> Vec<CompletionCandidate> {
     let Some(opened) = open_completion_engine(&home) else {
         return Vec::new();
     };
-    let engine = &opened.engine;
-    let out = match &principal {
-        Principal::Installation => {
-            let mut rows: Vec<(bool, String, String)> = engine
-                .seats()
-                .iter()
-                .map(|(id, rec)| {
-                    (
-                        rec.phase() == SeatPhase::Active,
-                        id.as_str().to_owned(),
-                        rec.role().as_str().to_owned(),
-                    )
-                })
-                .collect();
-            rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-            rows.into_iter()
-                .map(|(_, id, role)| CompletionCandidate::new(id).help(Some(role.into())))
-                .collect()
-        }
-        Principal::Seat(seat) => {
-            if !engine.seats().contains_key(seat) {
-                return Vec::new();
-            }
-            scoped_seats(engine, &principal)
-        }
-        Principal::Case(_) => scoped_seats(engine, &principal),
-    };
+    let out = seats_from_engine(&opened.engine, &principal);
     #[cfg(test)]
-    super::case_view_test::note_completion_sql(engine.store().handle().query_count());
+    super::case_view_test::note_completion_sql(opened.engine.store().handle().query_count());
     out
 }
 
 pub(super) fn waiting_on() -> Vec<CompletionCandidate> {
+    waiting_on_in(&completion_env())
+}
+
+pub(super) fn waiting_on_in(cli_env: &CliEnv) -> Vec<CompletionCandidate> {
     let mut out = vec![CompletionCandidate::new("me").help(Some("current seat".into()))];
-    out.extend(roles());
-    out.extend(seats());
+    let Some((home, principal)) = resolve_principal(cli_env) else {
+        return out;
+    };
+    let Some(opened) = open_completion_engine(&home) else {
+        return out;
+    };
+    let engine = &opened.engine;
+    if let Some(vocab) = vocab_from_engine(engine, &principal) {
+        out.extend(vocab.roles.into_iter().map(CompletionCandidate::new));
+    }
+    out.extend(seats_from_engine(engine, &principal));
+    #[cfg(test)]
+    super::case_view_test::note_completion_sql(engine.store().handle().query_count());
     out
 }
 
@@ -494,8 +483,43 @@ fn completion_vocab() -> Option<InstanceVocab> {
 pub(super) fn completion_vocab_in(cli_env: &CliEnv) -> Option<InstanceVocab> {
     let (home, principal) = resolve_principal(cli_env)?;
     let opened = open_completion_engine(&home)?;
-    let engine = &opened.engine;
-    let vocab = match &principal {
+    let vocab = vocab_from_engine(&opened.engine, &principal);
+    #[cfg(test)]
+    super::case_view_test::note_completion_sql(opened.engine.store().handle().query_count());
+    vocab
+}
+
+fn seats_from_engine(engine: &CaseEngine, principal: &Principal) -> Vec<CompletionCandidate> {
+    match principal {
+        Principal::Installation => {
+            let mut rows: Vec<(bool, String, String)> = engine
+                .seats()
+                .iter()
+                .map(|(id, rec)| {
+                    (
+                        rec.phase() == SeatPhase::Active,
+                        id.as_str().to_owned(),
+                        rec.role().as_str().to_owned(),
+                    )
+                })
+                .collect();
+            rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            rows.into_iter()
+                .map(|(_, id, role)| CompletionCandidate::new(id).help(Some(role.into())))
+                .collect()
+        }
+        Principal::Seat(seat) => {
+            if !engine.seats().contains_key(seat) {
+                return Vec::new();
+            }
+            scoped_seats(engine, principal)
+        }
+        Principal::Case(_) => scoped_seats(engine, principal),
+    }
+}
+
+fn vocab_from_engine(engine: &CaseEngine, principal: &Principal) -> Option<InstanceVocab> {
+    match principal {
         Principal::Installation => Some(installation_vocab_from_specs(
             engine.loaded_specs().values(),
         )),
@@ -503,22 +527,15 @@ pub(super) fn completion_vocab_in(cli_env: &CliEnv) -> Option<InstanceVocab> {
             let view = engine.seat_view(seat)?;
             Some(scoped_vocab_from_engine(
                 engine,
-                &principal,
+                principal,
                 view.visible_cases(),
             ))
         }
         Principal::Case(_) => {
-            let scope = engine.read_scope(&principal);
-            Some(scoped_vocab_from_engine(
-                engine,
-                &principal,
-                scope.visible(),
-            ))
+            let scope = engine.read_scope(principal);
+            Some(scoped_vocab_from_engine(engine, principal, scope.visible()))
         }
-    };
-    #[cfg(test)]
-    super::case_view_test::note_completion_sql(engine.store().handle().query_count());
-    vocab
+    }
 }
 
 fn scoped_seats(engine: &CaseEngine, principal: &Principal) -> Vec<CompletionCandidate> {

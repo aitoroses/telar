@@ -4,6 +4,7 @@ use telar_core::world::TimestampMs;
 #[derive(Default, Clone)]
 struct CaseCounters {
     trail_opens: u64,
+    checkpoint_restores: u64,
     case_rows: usize,
     status_sql_stmts: u64,
     completion_sql_stmts: u64,
@@ -24,6 +25,13 @@ pub(super) fn note_trail_open() {
     COUNTERS.with(|c| {
         let mut s = c.borrow_mut();
         s.trail_opens = s.trail_opens.saturating_add(1);
+    });
+}
+
+pub(super) fn note_checkpoint_restore() {
+    COUNTERS.with(|c| {
+        let mut s = c.borrow_mut();
+        s.checkpoint_restores = s.checkpoint_restores.saturating_add(1);
     });
 }
 
@@ -72,7 +80,7 @@ mod tests {
     use super::super::case_view::{CaseCmd, CaseMode, PagerMode, cmd_case};
     use super::super::cases_view::{CasesCmd, cmd_cases};
     use super::super::completion::{
-        CompletionStats, cases_with_prefix_env_stats, completion_vocab_in, seats_in,
+        CompletionStats, cases_with_prefix_env_stats, completion_vocab_in, seats_in, waiting_on_in,
     };
     use super::super::config_update::cmd_update;
     use super::super::draft::{TrailMode, open_trail_from};
@@ -1092,6 +1100,71 @@ export const call = demo.call;
         assert!(cold_inst.2.facts_replayed >= 100 && cold_seat.2.facts_replayed >= 100);
         assert_eq!(cold_inst.0, large_inst.0);
         assert_eq!(cold_seat.0, large_seat.0);
+        assert!(!ckpt.exists());
+    }
+
+    fn run_counted_waiting_on(
+        root: &Path,
+        seat: Option<&str>,
+    ) -> (Vec<CompletionItem>, CaseCounters) {
+        COUNTERS.with(|c| *c.borrow_mut() = CaseCounters::default());
+        let items = waiting_on_in(&test_env(root, seat))
+            .into_iter()
+            .map(|c| {
+                (
+                    c.get_value().to_string_lossy().into_owned(),
+                    c.get_help().map(ToString::to_string),
+                )
+            })
+            .collect();
+        let counters = COUNTERS.with(|c| c.borrow().clone());
+        (items, counters)
+    }
+
+    #[test]
+    fn waiting_on_completion_opens_once_restores_once_and_preserves_order_and_scope() {
+        let (small_root, _) = setup_section_home("cli-f1c3-wait-small", 5);
+        let (large_root, large_home) = setup_section_home("cli-f1c3-wait-large", 100);
+        let seat = Some("sec-open/s-000001");
+
+        let (small_inst, small_c) = run_counted_waiting_on(&small_root, None);
+        let (large_inst, large_c) = run_counted_waiting_on(&large_root, None);
+        let (scoped, scoped_c) = run_counted_waiting_on(&large_root, seat);
+        let (unknown, unknown_c) = run_counted_waiting_on(&large_root, Some("sec-open/s-999999"));
+
+        for c in [&small_c, &large_c, &scoped_c, &unknown_c] {
+            assert_eq!(
+                (c.trail_opens, c.checkpoint_restores, c.facts_replayed),
+                (1, 1, 0)
+            );
+        }
+        assert_eq!(large_c.completion_sql_stmts, small_c.completion_sql_stmts);
+
+        let expected_order = vec![
+            (String::from("me"), Some(String::from("current seat"))),
+            (String::from("lead"), None),
+            (String::from("s-000001"), Some(String::from("lead"))),
+        ];
+        assert_eq!(small_inst, expected_order);
+        assert_eq!(large_inst, expected_order);
+        assert_eq!(scoped, expected_order);
+        assert_eq!(
+            unknown,
+            vec![(String::from("me"), Some(String::from("current seat")))]
+        );
+
+        let ckpt = large_home.state_dir.join(ENGINE_CHECKPOINT);
+        fs::remove_file(&ckpt).unwrap();
+        let (cold_inst, cold_c) = run_counted_waiting_on(&large_root, None);
+        let (cold_scoped, cold_scoped_c) = run_counted_waiting_on(&large_root, seat);
+        assert_eq!((cold_c.trail_opens, cold_c.checkpoint_restores), (1, 0));
+        assert_eq!(
+            (cold_scoped_c.trail_opens, cold_scoped_c.checkpoint_restores),
+            (1, 0)
+        );
+        assert!(cold_c.facts_replayed >= 100 && cold_scoped_c.facts_replayed >= 100);
+        assert_eq!(cold_inst, large_inst);
+        assert_eq!(cold_scoped, scoped);
         assert!(!ckpt.exists());
     }
 }
