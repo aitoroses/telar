@@ -7,7 +7,7 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, Error as RusqliteError, OpenFlags, Row, ToSql, TransactionBehavior};
 use rusqlite::{Statement, StatementStatus};
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -17,7 +17,6 @@ use telar_core::world::{Grant, GrantError, PowerKind};
 use thiserror::Error;
 
 mod identity;
-mod lock;
 mod remove;
 mod wal_snapshot;
 mod watch;
@@ -25,7 +24,6 @@ mod watch;
 use self::wal_snapshot::open_guarded_ro_snapshot_connection;
 
 pub use self::identity::FileIdentity;
-pub use self::lock::HeldLock;
 pub use self::watch::{FileWatcher, WatchChange};
 
 const SQLITE_SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
@@ -164,30 +162,6 @@ impl FilesPower {
         })
     }
 
-    pub fn try_lock(&self, relative_path: &str) -> Result<Option<HeldLock>, FilesError> {
-        lock::try_lock(&self.lock_target(relative_path)?)
-    }
-
-    pub fn lock(&self, relative_path: &str) -> Result<HeldLock, FilesError> {
-        lock::lock(&self.lock_target(relative_path)?)
-    }
-
-    pub fn is_locked(&self, relative_path: &str) -> Result<bool, FilesError> {
-        match self.resolve_readable_file(relative_path) {
-            Ok(path) => lock::is_locked(&path),
-            Err(FilesError::NotFound { .. }) => Ok(false),
-            Err(err) => Err(err),
-        }
-    }
-
-    fn lock_target(&self, relative_path: &str) -> Result<PathBuf, FilesError> {
-        let rel = parse_relative_path(relative_path)?;
-        let canonical_root = canonical_root_dir(&self.root)?;
-        let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
-        reject_if_symlink(&target)?;
-        Ok(target)
-    }
-
     pub fn append_string(&self, relative_path: &str, content: &str) -> Result<(), FilesError> {
         let rel = parse_relative_path(relative_path)?;
         reject_if_symlink(&self.root)?;
@@ -203,6 +177,51 @@ impl FilesPower {
             .open(&target)
             .map_err(io)?;
         file.write_all(content.as_bytes()).map_err(io)
+    }
+
+    pub fn try_lock(&self, relative_path: &str) -> Result<Option<HeldLock>, FilesError> {
+        let rel = parse_relative_path(relative_path)?;
+        let canonical_root = canonical_root_dir(&self.root)?;
+        let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
+        reject_if_symlink(&target)?;
+        let io = |err: io::Error| FilesError::Io {
+            message: err.to_string(),
+        };
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&target)
+            .map_err(io)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(HeldLock { _file: file })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(err)) => Err(io(err)),
+        }
+    }
+
+    pub fn is_locked(&self, relative_path: &str) -> Result<bool, FilesError> {
+        let canonical_target = match self.resolve_readable_file(relative_path) {
+            Ok(path) => path,
+            Err(FilesError::NotFound { .. }) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let io = |err: io::Error| FilesError::Io {
+            message: err.to_string(),
+        };
+        let file = match OpenOptions::new().read(true).open(&canonical_target) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(io(err)),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => {
+                drop(file.unlock());
+                Ok(false)
+            }
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(err)) => Err(io(err)),
+        }
     }
 
     pub fn replace_string(&self, relative_path: &str, content: &str) -> Result<(), FilesError> {
@@ -602,6 +621,11 @@ impl FilesPower {
         check_sqlite_and_sidecars(&candidate)?;
         Ok(candidate)
     }
+}
+
+#[derive(Debug)]
+pub struct HeldLock {
+    _file: File,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

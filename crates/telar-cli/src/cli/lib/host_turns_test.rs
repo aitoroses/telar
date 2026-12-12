@@ -12,22 +12,21 @@ mod pool {
         gated_team, hold_after_group_gone, hold_turn_at, session_pass, test_cli_env, work_recorded,
     };
     use crate::cli::lib::seat_hold::{SeatHoldFile, claim_seat_hold};
-    use crate::cli::lib::seat_state::write_seat_state;
     use crate::cli::lib::turn_pool::DETACH_WAIT;
     use crate::cli::lib::turn_pool_test::write_gate::{SeatWrite, hold_write};
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use core::time::Duration;
     use serde_json::json;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, mpsc};
     use std::thread;
     use telar_core::seat::SeatId;
     use telar_core::trail::{Fact, TrailStore as _, WorkOutcome};
     use telar_core::world::{ManualClock, TimestampMs};
     use telar_powers::process::{ExitCode, Monotonic, current_pid, is_pgid_gone};
-    use telar_scratch::scratch;
-    use telar_std::host::{SeatRunnerState, StuckReason, TurnPhase, TurnRecord};
+    use telar_scratch::{Scratch, scratch};
+    use telar_std::host::{StuckReason, TurnPhase, TurnRecord};
 
     fn pass(session: &mut HostSession, now_ms: i64) {
         let clock = ManualClock::new(TimestampMs::new(now_ms));
@@ -187,14 +186,49 @@ mod pool {
 
     #[test]
     fn a_fatal_error_detaches_a_worker_stalled_in_its_write_after_it_reaped_its_group() {
-        let (state, turn) =
+        let stalled =
             assert_stalled_write_detaches("host-fatal-stall-group-gone", SeatWrite::GroupGone);
+        assert!(stalled.passed.contains("seat s-000001: SEAT_BUSY"));
+        let state = stalled.home.read_seat_state("s-000001").unwrap();
         let session = state.profile_sessions.values().next().unwrap();
-        assert_eq!(&turn.thread, session);
+        assert_eq!(&stalled.turn.thread, session);
+
+        let acp = json!({ "counter": stalled.cnt.display().to_string() });
+        fs::write(stalled.team.join("acp.json"), acp.to_string()).unwrap();
+        let mut next = stalled.next.join_turns();
+        session_pass(&mut next, 1_797_069_615_000);
+        assert_eq!(work_recorded(&stalled.home), 1);
+        let state = stalled.home.read_seat_state("s-000001").unwrap();
+        assert!(state.active_pgid.is_none() && !state.launch_unresolved);
+    }
+
+    struct Stalled {
+        _root: Scratch,
+        team: PathBuf,
+        cnt: PathBuf,
+        home: InstallationHome,
+        turn: TurnRecord,
+        next: HostSession,
+        passed: String,
+    }
+
+    fn owned_session(team: &Path, home: &InstallationHome) -> HostSession {
+        let loaded = load_host_state(team).unwrap();
+        ensure_trail_initialized(&loaded.config, &loaded.plugins, home).unwrap();
+        let lock = Some(hold_host_lock(home).unwrap());
+        HostSession::from_loaded(team.to_path_buf(), loaded, home.clone(), lock)
+    }
+
+    fn assert_exit_unproven(turn: &TurnRecord) {
+        assert_eq!(turn.phase, TurnPhase::Stuck);
+        assert!(matches!(
+            turn.reason,
+            Some(StuckReason::TurnExitUnproven { .. })
+        ));
     }
 
     fn stuck_pgid(turn: &TurnRecord) -> u32 {
-        assert_eq!(turn.phase, TurnPhase::Stuck);
+        assert_exit_unproven(turn);
         let Some(StuckReason::TurnExitUnproven { pgid: Some(pgid) }) = turn.reason else {
             panic!(
                 "the seat is not stuck on its unproven exit: {:?}",
@@ -204,17 +238,14 @@ mod pool {
         pgid
     }
 
-    fn assert_stalled_write_detaches(label: &str, at: SeatWrite) -> (SeatRunnerState, TurnRecord) {
+    fn assert_stalled_write_detaches(label: &str, at: SeatWrite) -> Stalled {
         let root = scratch(label).unwrap();
         let env = test_cli_env(&root);
         let (team, home, cnt) = gated_team(&root, &env);
         let acp = json!({ "counter": cnt.display().to_string(), "blockUntilCancel": true, "ignoreCancel": true });
         fs::write(team.join("acp.json"), acp.to_string()).unwrap();
         let (held, release) = hold_write(&home, at);
-        let loaded = load_host_state(&team).unwrap();
-        ensure_trail_initialized(&loaded.config, &loaded.plugins, &home).unwrap();
-        let lock = Some(hold_host_lock(&home).unwrap());
-        let mut session = HostSession::from_loaded(team, loaded, home.clone(), lock);
+        let mut session = owned_session(&team, &home);
         session_pass(&mut session, 1_797_069_600_000);
         let after_teardown = matches!(at, SeatWrite::GroupGone);
         if !after_teardown {
@@ -229,27 +260,31 @@ mod pool {
         }
         assert!(!session.has_turns());
         drop(session);
-        let _contender = hold_host_lock(&home).unwrap();
         let turn = home.read_turn("s-000001").unwrap().unwrap();
         let pgid = stuck_pgid(&turn);
-        let record = home.state_dir.join("turns/s-000001.json");
-        let stuck = fs::read_to_string(&record).unwrap();
-        let next = SeatRunnerState {
-            launch_unresolved: true,
-            active_pgid: None,
-            ..home.read_seat_state("s-000001").unwrap()
-        };
-        let (writer_home, launch) = (home.clone(), next.clone());
-        let writer =
-            thread::spawn(move || write_seat_state(&writer_home, "s-000001", &launch).unwrap());
+        let seat_file = home.state_dir.join("seats/s-000001.json");
+        let before = fs::read_to_string(&seat_file).unwrap();
+        let mut next = owned_session(&team, &home);
+        let mut out = Vec::new();
+        let utc = ManualClock::new(TimestampMs::new(1_797_069_610_000));
+        next.run_loaded_pass_with_clock(&utc, &mut out).unwrap();
+        assert!(!next.has_turns());
+        assert_eq!(fs::read_to_string(&seat_file).unwrap(), before);
 
         release.send(()).unwrap();
         assert!(held.recv().is_err());
-        writer.join().unwrap();
-        assert_eq!(home.read_seat_state("s-000001").unwrap(), next);
-        assert_eq!(fs::read_to_string(&record).unwrap(), stuck);
+        assert_exit_unproven(&home.read_turn("s-000001").unwrap().unwrap());
         assert!(is_pgid_gone(pgid));
-        (next, turn)
+        let passed = String::from_utf8(out).unwrap();
+        Stalled {
+            _root: root,
+            team,
+            cnt,
+            home,
+            turn,
+            next,
+            passed,
+        }
     }
 
     #[test]

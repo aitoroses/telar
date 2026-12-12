@@ -15,8 +15,9 @@ use super::host_lease::{self, Admission};
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
 use super::seat_hold::mark_working_unless_held;
+use super::seat_identity::is_manual_seat;
+use super::seat_state::{deferred, is_seat_busy, write_seat_state};
 use super::turn_pool::{TurnMeta, TurnPool, WorkerDone, WorkerTurn};
-use super::{seat_identity::is_manual_seat, seat_state::write_seat_state};
 use core::{mem, slice};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -501,6 +502,7 @@ fn finish_seat_pass(
     match passed {
         Ok(()) | Err(SeatPassError::StuckWake) => Ok(None),
         Err(SeatPassError::Runner(e)) => report_seat_failure(err, seat, &e).map(|()| None),
+        Err(SeatPassError::Host(e)) if is_seat_busy(&e) => deferred(err, seat, &e).map(|()| None),
         Err(SeatPassError::Host(e)) => Ok(Some(e)),
     }
 }
@@ -897,6 +899,7 @@ pub(super) fn sweep_closed_seat_state(
             && cleanup_safe(home, &seat)?
             && can_delete_seat_root(home, &seat)
             && let Err(err) = home.clean_seat_private_state(&seat)
+            && !is_seat_busy(&err)
         {
             first_err.get_or_insert(err);
         }
@@ -1133,12 +1136,11 @@ where
         pending_notices: Vec::new(),
     };
     for sid in ended {
-        end_and_settle_one_seat(
-            &mut ctx,
-            (&mut *trail, &mut *err),
-            (sid, policy),
-            &still_closable,
-        )?;
+        let io = (&mut *trail, &mut *err);
+        match end_and_settle_one_seat(&mut ctx, io, (sid, policy), &still_closable) {
+            Err(e) if is_seat_busy(&e) => deferred(err, sid.as_str(), &e)?,
+            settled => settled?,
+        }
     }
     flush_pending_stuck_notices(config, home, (trail, err), &ctx.pending_notices)?;
     Ok(registry.runner_spawns())

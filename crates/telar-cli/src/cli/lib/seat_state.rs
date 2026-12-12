@@ -1,5 +1,26 @@
 use super::home::{InstallationHome, state_err};
+use std::io::Write;
+use telar_powers::files::{FilesPower, HeldLock};
 use telar_std::host::SeatRunnerState;
+
+const SEAT_BUSY: &str = "SEAT_BUSY";
+
+pub(super) fn is_seat_busy(err: &str) -> bool {
+    err.starts_with(SEAT_BUSY)
+}
+
+pub(super) fn deferred(err: &mut impl Write, seat: &str, e: &str) -> Result<(), String> {
+    writeln!(err, "seat {seat}: {e}").map_err(|e| e.to_string())
+}
+
+fn hold_seat(state: &FilesPower, seat: &str) -> Result<(HeldLock, String), String> {
+    let lock = format!("seats/{seat}.lock");
+    let held = state.try_lock(&lock).map_err(state_err)?;
+    let held = held.ok_or_else(|| {
+        format!("{SEAT_BUSY}: an earlier turn is still writing the state of {seat}; retrying on the next pass")
+    })?;
+    Ok((held, lock))
+}
 
 pub(super) fn write_seat_state(
     home: &InstallationHome,
@@ -17,9 +38,7 @@ pub(super) fn write_seat_state_while(
 ) -> Result<(), String> {
     let state = home.state_files()?;
     state.ensure_root().map_err(state_err)?;
-    let _held = state
-        .lock(&format!("seats/{seat}.lock"))
-        .map_err(state_err)?;
+    let _held = hold_seat(&state, seat)?;
     still_owned()?;
     let rel = format!("seats/{seat}.json");
     let text = format!(
@@ -35,8 +54,7 @@ pub(super) fn remove_seat_state(home: &InstallationHome, seat: &str) -> Result<(
     if !state.probe_exists(&file).map_err(state_err)? {
         return Ok(());
     }
-    let lock = format!("seats/{seat}.lock");
-    let held = state.lock(&lock).map_err(state_err)?;
+    let (held, lock) = hold_seat(&state, seat)?;
     let removed = state
         .remove_file(&file)
         .and_then(|_| state.remove_file(&lock));
