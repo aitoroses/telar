@@ -14,6 +14,7 @@ use telar_core::world::{Grant, GrantError, PowerKind};
 use thiserror::Error;
 
 mod identity;
+mod remove;
 mod wal_snapshot;
 mod watch;
 
@@ -423,6 +424,30 @@ impl FilesPower {
                 message: err.to_string(),
             }),
         }
+    }
+
+    pub fn remove_dir_all(&self, relative_path: &str) -> Result<bool, FilesError> {
+        remove::remove_dir_all_in_subroot(&self.root, "", relative_path)
+    }
+
+    pub fn remove_dir_all_in_subroot(
+        &self,
+        subroot: &str,
+        relative_path: &str,
+    ) -> Result<bool, FilesError> {
+        remove::remove_dir_all_in_subroot(&self.root, subroot, relative_path)
+    }
+
+    pub fn check_contained_prefix(&self, relative_prefix: &str) -> Result<(), FilesError> {
+        remove::check_contained_subroot_prefix(&self.root, "", Some(relative_prefix))
+    }
+
+    pub fn check_contained_subroot_prefix(
+        &self,
+        subroot: &str,
+        relative_prefix: Option<&str>,
+    ) -> Result<(), FilesError> {
+        remove::check_contained_subroot_prefix(&self.root, subroot, relative_prefix)
     }
 
     pub fn rename_dir(&self, from: &str, to: &str) -> Result<(), FilesError> {

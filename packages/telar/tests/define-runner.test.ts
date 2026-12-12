@@ -266,6 +266,37 @@ describe("defineRunner", () => {
         },
       }),
     ).toEqual({ type: "answer", id: "6", value: {} });
+    expect(
+      acme.call({
+        type: "call",
+        id: "6b",
+        point: "runner:end",
+        args: {
+          runner: "acme/runner/fake/1",
+          seat: {
+            installation: "acme",
+            seat: "s-000002",
+            role: "worker",
+            binding: { kind: "case", case_id: "c-000001" },
+          },
+          ref: "",
+          options: {},
+        },
+      }),
+    ).toEqual({ type: "answer", id: "6b", value: {} });
+    expect(
+      acme.call({
+        type: "call",
+        id: "6c",
+        point: "runner:poll",
+        args: { runner: "acme/runner/fake/1", ref: "", options: {} },
+      }),
+    ).toMatchObject({
+      type: "error",
+      id: "6c",
+      code: "INVALID_INPUT",
+      message: "runner:poll requires a non-empty string ref",
+    });
     expect(calls).toEqual([
       'wake:s-000001:{"kind":"case","case_id":"c-000001"}:new:sonnet:go',
       'wake:s-000001:{"kind":"all"}:new::go',
@@ -273,6 +304,7 @@ describe("defineRunner", () => {
       'wake:s-000001:{"kind":"ancestor","protocol":"sprint","case_id":"c-000001"}:new::go',
       "poll:r-1",
       "end:r-1:s-000001",
+      "end::s-000002",
     ]);
 
     const configured = acme.config({

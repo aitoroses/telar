@@ -441,7 +441,7 @@ pub(crate) mod tests {
         assert!(!workspace.exists());
         w.host_once();
         assert_eq!(lost_ends(&w), 1, "{}", w.log_text());
-        assert_eq!(w.seat_state("s-000001").get("lostRef"), None);
+        assert!(!w.xdg[2].join("telar/acme/seats/s-000001.json").exists());
     }
 
     #[test]
@@ -462,7 +462,7 @@ pub(crate) mod tests {
                 .iter()
                 .any(|p| p["seat_id"] == json!("s-000001"))
         );
-        assert_eq!(w.seat_state("s-000001").get("lostRef"), None);
+        assert!(!w.xdg[2].join("telar/acme/seats/s-000001.json").exists());
         w.telar().arg("replay").assert().code(0);
     }
 
@@ -4122,5 +4122,443 @@ pub(crate) mod tests {
         );
         let pre_commit_bytes = capture_pre_commit_spill_state(&w);
         verify_spill_survives_stop_after_commit(&w, &ws, &ref_val, pre_commit_bytes);
+    }
+
+    fn assert_map_missing_keys(file: &Path, keys: &[&str]) {
+        let Ok(raw) = fs::read_to_string(file) else {
+            return;
+        };
+        let map: Value = serde_json::from_str(&raw).unwrap();
+        for key in keys {
+            assert!(map.get(*key).is_none(), "{key} left in {}", file.display());
+        }
+    }
+
+    fn assert_no_private_seat_state(w: &World, seat: &str) {
+        let state = w.xdg[2].join("telar/acme");
+        let share = w.xdg[1].join("telar/acme");
+        assert!(!state.join(format!("seats/{seat}.json")).exists());
+        assert!(!state.join(format!("turns/{seat}.json")).exists());
+        let runner_key = format!("runner:{seat}");
+        assert_map_missing_keys(&state.join("stuck-notices.json"), &[seat, &runner_key]);
+        assert_map_missing_keys(&state.join("runner-errors.json"), &[seat]);
+        assert_map_missing_keys(&share.join("seat-runners.json"), &[seat]);
+    }
+
+    fn merge_json_entries(file: &Path, entries: Vec<(String, Value)>) {
+        let mut map: serde_json::Map<String, Value> = fs::read_to_string(file)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        for (key, value) in entries {
+            map.insert(key, value);
+        }
+        fs::write(file, format!("{}\n", Value::Object(map))).unwrap();
+    }
+
+    fn plant_leftover_private_state(w: &World, seat: &str) {
+        let state = w.xdg[2].join("telar/acme");
+        let share = w.xdg[1].join("telar/acme");
+        fs::create_dir_all(state.join("seats")).unwrap();
+        fs::create_dir_all(state.join("turns")).unwrap();
+        fs::write(
+            state.join(format!("seats/{seat}.json")),
+            "{\"lastState\":\"idle\"}\n",
+        )
+        .unwrap();
+        let turn = json!({
+            "seat": seat, "thread": "t-1", "phase": "clear", "digest": "d",
+            "cases": ["c-000001"], "toldTurn": "turn:1", "retries": 0
+        });
+        fs::write(
+            state.join(format!("turns/{seat}.json")),
+            format!("{turn}\n"),
+        )
+        .unwrap();
+        let notice = |ep: &str| {
+            json!({
+                "episode": ep, "seat": seat, "role": "worker", "cases": ["c-000001"],
+                "reason": { "kind": "wake-failed", "detail": "boom" },
+                "target": { "kind": "role", "role": "worker" }
+            })
+        };
+        merge_json_entries(
+            &state.join("stuck-notices.json"),
+            vec![
+                (seat.to_owned(), notice("ep-1")),
+                (format!("runner:{seat}"), notice("ep-2")),
+            ],
+        );
+        merge_json_entries(
+            &state.join("runner-errors.json"),
+            vec![(
+                seat.to_owned(),
+                json!({
+                    "role": "worker", "operation": "wake", "code": "RUNNER_ERROR", "message": "boom",
+                    "fingerprint": "fp", "consecutiveFailures": 1, "firstFailedAtMs": 1,
+                    "lastFailedAtMs": 1, "nextRetryAtMs": 2
+                }),
+            )],
+        );
+        merge_json_entries(
+            &share.join("seat-runners.json"),
+            vec![(
+                seat.to_owned(),
+                json!({ "runner": "acme/runner/fake/1", "options": {} }),
+            )],
+        );
+    }
+
+    fn write_fail_after_prepare_agent(w: &World) {
+        let agent = format!(
+            concat!(
+                "#!/bin/sh\nset -eu\nLOG='{}'\n",
+                "case \"$1\" in\n",
+                "  wake-new) cat >/dev/null; mkdir -p \"$LOG.ws/$2\"; printf 'PREPARED seat=%s\\n' \"$2\" >> \"$LOG\"; exit 1 ;;\n",
+                "  poll) printf 'POLL ref=%s\\n' \"$2\" >> \"$LOG\"; exit 1 ;;\n",
+                "  end) printf 'END ref=%s seat=%s\\n' \"$2\" \"$3\" >> \"$LOG\"; rm -rf \"$LOG.ws/$3\" ;;\n",
+                "esac\n"
+            ),
+            w.log.display()
+        );
+        write_exec(&w.bin.join("fake-agent"), &agent);
+    }
+
+    #[test]
+    fn failed_first_wake_after_prepare_runs_end_with_empty_ref_and_cleans_private_state() {
+        for retire_instead in [false, true] {
+            let tag = if retire_instead {
+                "host-first-wake-retire"
+            } else {
+                "host-first-wake-close"
+            };
+            let w = World::new(tag);
+            write_fail_after_prepare_agent(&w);
+            init(
+                &w,
+                r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Fail"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+                " as never",
+            );
+            w.host_once();
+            let ws = PathBuf::from(format!("{}.ws/s-000001", w.log.display()));
+            assert!(ws.is_dir(), "prepare should have created workspace");
+            assert_eq!(w.seat_trail_ref("s-000001"), Value::Null);
+            if retire_instead {
+                w.telar().args(["retire", "acme"]).assert().code(0);
+            } else {
+                w.finish("s-000001", "c-000001");
+                w.host_once();
+            }
+            let log = w.log_text();
+            assert!(log.contains("END ref= seat=s-000001"), "{log}");
+            assert!(!log.contains("POLL "), "{log}");
+            assert!(!ws.exists(), "end should have removed prepared workspace");
+            assert_no_private_seat_state(&w, "s-000001");
+        }
+    }
+
+    #[test]
+    fn failed_followup_wake_preserves_live_route_for_cleanup_end() {
+        let w = World::new("host-live-route-followup-fail");
+        write_tagged_agent(&w, "agent-one");
+        let failing_two = format!(
+            concat!(
+                "#!/bin/sh\nset -eu\nLOG='{}'\n",
+                "case \"$2\" in\n",
+                "  poll) printf '{{\"ref\":\"%s\",\"state\":\"idle\"}}\\n' \"$3\" ;;\n",
+                "  wake-resume) printf 'FAIL_RESUME runner=%s model=%s ref=%s\\n' \"$1\" \"$4\" \"$3\" >> \"$LOG\"; exit 1 ;;\n",
+                "  end) printf 'END runner=%s bin=agent-two model=%s ref=%s seat=%s\\n' \"$1\" \"$5\" \"$3\" \"$4\" >> \"$LOG\" ;;\n",
+                "esac\n"
+            ),
+            w.log.display()
+        );
+        write_exec(&w.bin.join("agent-two"), &failing_two);
+        init_multi(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Live"}}],bindings:{worker:{by:"all"}},seating:{runner:"acme/runner/fake/1",options:{bin:"agent-one",model:"opus"},roles:{worker:{manual:false}}}"#,
+        );
+        w.host_once();
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Live"}},{kind:"open",protocol:"work",data:{title:"Next"}}],bindings:{worker:{by:"all"}},seating:{runner:"acme/runner/alt/1",options:{bin:"agent-two",model:"sonnet"},roles:{worker:{manual:false}}}"#,
+        );
+        w.host_once();
+        assert!(w.log_text().contains("FAIL_RESUME "), "{}", w.log_text());
+        let routes: Value = serde_json::from_str(
+            &fs::read_to_string(w.xdg[1].join("telar/acme/seat-runners.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(routes["s-000001"]["runner"], json!("acme/runner/fake/1"));
+        assert_eq!(routes["s-000001"]["options"]["model"], json!("opus"));
+
+        w.telar().args(["retire", "acme"]).assert().code(0);
+        assert!(
+            w.log_text()
+                .contains("END runner=fake bin=agent-one model=opus ref=thread-1 seat=s-000001"),
+            "{}",
+            w.log_text()
+        );
+        assert_no_private_seat_state(&w, "s-000001");
+    }
+
+    #[test]
+    fn interrupted_cleanup_finishes_on_next_host_pass_and_retire() {
+        let w = World::new("host-interrupted-cleanup-sweep");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Once"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        fs::write(&w.mode, "working").unwrap();
+        w.host_once();
+        w.finish("s-000001", "c-000001");
+        w.host_once();
+        assert_no_private_seat_state(&w, "s-000001");
+
+        plant_leftover_private_state(&w, "s-000001");
+        w.host_once();
+        assert_no_private_seat_state(&w, "s-000001");
+
+        plant_leftover_private_state(&w, "s-000001");
+        w.telar().args(["retire", "acme"]).assert().code(0);
+        assert_no_private_seat_state(&w, "s-000001");
+    }
+
+    #[test]
+    fn closed_seat_leftover_state_is_swept_without_affecting_active_seats() {
+        let w = World::new("host-closed-seat-sweep");
+        write_agent(&w);
+        init(&w, TWO_CASES, " as never");
+        fs::write(&w.mode, "working").unwrap();
+        w.host_once();
+        w.finish("s-000001", "c-000001");
+        w.host_once();
+        assert_no_private_seat_state(&w, "s-000001");
+        assert!(w.xdg[2].join("telar/acme/seats/s-000002.json").exists());
+
+        plant_leftover_private_state(&w, "s-000001");
+        w.host_once();
+        assert_no_private_seat_state(&w, "s-000001");
+        assert!(w.xdg[2].join("telar/acme/seats/s-000002.json").exists());
+        let routes: Value = serde_json::from_str(
+            &fs::read_to_string(w.xdg[1].join("telar/acme/seat-runners.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(routes.get("s-000001").is_none());
+        assert!(routes.get("s-000002").is_some());
+    }
+
+    fn init_shared_bare_repo(root: &Path) -> PathBuf {
+        let origin = root.join("origin");
+        let bare = root.join("app.git");
+        fs::create_dir_all(&origin).unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@e")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@e")
+                .assert()
+                .success();
+        };
+        run(&origin, &["init", "-q", "-b", "main"]);
+        run(&origin, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        run(root, &["init", "-q", "--bare", "app.git"]);
+        run(
+            &bare,
+            &["config", "remote.origin.url", origin.to_str().unwrap()],
+        );
+        run(
+            &bare,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        );
+        run(&bare, &["fetch", "-q", "origin"]);
+        bare
+    }
+
+    fn git_ref_exists(bare: &Path, branch: &str) -> bool {
+        Command::new("git")
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ])
+            .current_dir(bare)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    fn write_fail_prepare_git_agent(
+        w: &World,
+        (name, branch): (&str, &str),
+        (bare, ws_dir, fail_end): (&Path, &Path, &Path),
+    ) {
+        let script = format!(
+            concat!(
+                "#!/bin/sh\nset -eu\nLOG='{}'\nBARE='{}'\nWS='{}'\nFAIL='{}'\nBR='{}'\n",
+                "case \"$2\" in\n",
+                "  wake-new) cat >/dev/null; mkdir -p \"$WS/$3\"; ",
+                "git -C \"$BARE\" config -- \"telar-workspace.$3:$WS/$3/app.branch\" \"$BR\"; ",
+                "git -C \"$BARE\" worktree add -q -b \"$BR\" -- \"$WS/$3/app\" origin/main; ",
+                "printf 'PREPARED runner=%s bin={name} seat=%s\\n' \"$1\" \"$3\" >> \"$LOG\"; exit 1 ;;\n",
+                "  poll) printf 'POLL runner=%s bin={name} ref=%s\\n' \"$1\" \"$3\" >> \"$LOG\"; exit 1 ;;\n",
+                "  end) if [ -f \"$FAIL\" ]; then printf 'END_FAIL runner=%s bin={name} seat=%s\\n' \"$1\" \"$4\" >> \"$LOG\"; exit 1; fi; ",
+                "git -C \"$BARE\" worktree remove --force --force -- \"$WS/$4/app\"; ",
+                "git -C \"$BARE\" branch -D -- \"$BR\"; ",
+                "git -C \"$BARE\" config --unset-all -- \"telar-workspace.$4:$WS/$4/app.branch\"; ",
+                "rm -rf \"$WS/$4\"; ",
+                "printf 'END runner=%s bin={name} model=%s ref=%s seat=%s\\n' \"$1\" \"$5\" \"$3\" \"$4\" >> \"$LOG\" ;;\n",
+                "esac\n"
+            ),
+            w.log.display(),
+            bare.display(),
+            ws_dir.display(),
+            fail_end.display(),
+            branch,
+            name = name
+        );
+        write_exec(&w.bin.join(name), &script);
+    }
+
+    #[test]
+    fn retried_initial_wake_under_new_route_retains_and_cleans_all_routes() {
+        let w = World::new("host-initial-wake-multi-route");
+        let bare = init_shared_bare_repo(&w.dir);
+        let ws_one = w.dir.join("ws-one");
+        let ws_two = w.dir.join("ws-two");
+        let fail_end_one = w.dir.join("fail-end-one");
+        let no_fail = w.dir.join("no-fail");
+        write_fail_prepare_git_agent(
+            &w,
+            ("agent-one", "seat/one"),
+            (&bare, &ws_one, &fail_end_one),
+        );
+        write_fail_prepare_git_agent(&w, ("agent-two", "seat/two"), (&bare, &ws_two, &no_fail));
+
+        init_multi(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"One"}}],bindings:{worker:{by:"all"}},seating:{runner:"acme/runner/fake/1",options:{bin:"agent-one",model:"opus"},roles:{worker:{manual:false}}}"#,
+        );
+        w.host_once();
+        assert!(ws_one.join("s-000001/app").is_dir());
+        assert!(git_ref_exists(&bare, "seat/one"));
+
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"One"}},{kind:"open",protocol:"work",data:{title:"Two"}}],bindings:{worker:{by:"all"}},seating:{runner:"acme/runner/alt/1",options:{bin:"agent-two",model:"sonnet"},roles:{worker:{manual:false}}}"#,
+        );
+        w.host_once();
+        assert!(ws_two.join("s-000001/app").is_dir());
+        assert!(git_ref_exists(&bare, "seat/two"));
+
+        fs::write(&fail_end_one, "1").unwrap();
+        w.telar().args(["retire", "acme"]).assert().code(1);
+        assert_eq!(w.payloads("seat-closed"), Vec::<Value>::new());
+        assert!(ws_one.join("s-000001/app").is_dir());
+        assert!(git_ref_exists(&bare, "seat/one"));
+        assert!(!ws_two.join("s-000001").exists());
+        assert!(!git_ref_exists(&bare, "seat/two"));
+        let routes: Value = serde_json::from_str(
+            &fs::read_to_string(w.xdg[1].join("telar/acme/seat-runners.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(routes["s-000001"]["primaryDone"], json!(true));
+        assert_eq!(
+            routes["s-000001"]["pendingCleanup"][0]["runner"],
+            json!("acme/runner/fake/1")
+        );
+
+        fs::remove_file(&fail_end_one).unwrap();
+        w.telar().args(["retire", "acme"]).assert().code(0);
+        assert_multi_route_cleanup_settled(&w, &bare, &ws_one);
+    }
+
+    #[test]
+    fn retried_initial_wake_under_new_route_unavailable_older_runner_does_not_block_healthy_cleanup()
+     {
+        let w = World::new("host-initial-wake-unavailable-route");
+        let bare = init_shared_bare_repo(&w.dir);
+        let (ws_one, ws_two) = (w.dir.join("ws-one"), w.dir.join("ws-two"));
+        let no_fail = w.dir.join("no-fail");
+        write_fail_prepare_git_agent(&w, ("agent-one", "seat/one"), (&bare, &ws_one, &no_fail));
+        write_fail_prepare_git_agent(&w, ("agent-two", "seat/two"), (&bare, &ws_two, &no_fail));
+
+        init_multi(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"One"}}],bindings:{worker:{by:"all"}},seating:{runner:"acme/runner/fake/1",options:{bin:"agent-one",model:"opus"},roles:{worker:{manual:false}}}"#,
+        );
+        w.host_once();
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"One"}},{kind:"open",protocol:"work",data:{title:"Two"}}],bindings:{worker:{by:"all"}},seating:{runner:"acme/runner/alt/1",options:{bin:"agent-two",model:"sonnet"},roles:{worker:{manual:false}}}"#,
+        );
+        w.host_once();
+        assert!(ws_one.join("s-000001/app").is_dir() && ws_two.join("s-000001/app").is_dir());
+
+        fs::write(
+            w.dir.join("installation.ts"),
+            multi_runner_installation("[alt]"),
+        )
+        .unwrap();
+        w.telar().arg("update").assert().code(0);
+
+        let first = w.telar().args(["retire", "acme"]).assert().code(1);
+        let stderr = String::from_utf8_lossy(&first.get_output().stderr);
+        assert!(stderr.contains("UNKNOWN_RUNNER"), "{stderr}");
+        assert_eq!(w.payloads("seat-closed"), Vec::<Value>::new());
+        assert!(ws_one.join("s-000001/app").is_dir() && git_ref_exists(&bare, "seat/one"));
+        assert!(!ws_two.join("s-000001").exists() && !git_ref_exists(&bare, "seat/two"));
+        let routes: Value = serde_json::from_str(
+            &fs::read_to_string(w.xdg[1].join("telar/acme/seat-runners.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(routes["s-000001"]["primaryDone"], json!(true));
+        assert_eq!(
+            routes["s-000001"]["pendingCleanup"][0]["runner"],
+            json!("acme/runner/fake/1")
+        );
+
+        fs::write(
+            w.dir.join("installation.ts"),
+            multi_runner_installation("[fake, alt]"),
+        )
+        .unwrap();
+        w.telar().arg("update").assert().code(0);
+        w.telar().args(["retire", "acme"]).assert().code(0);
+        assert_multi_route_cleanup_settled(&w, &bare, &ws_one);
+    }
+
+    fn assert_multi_route_cleanup_settled(w: &World, bare: &Path, ws_one: &Path) {
+        let log = w.log_text();
+        assert_eq!(
+            log.matches("END runner=fake bin=agent-one model=opus ref= seat=s-000001")
+                .count(),
+            1,
+            "{log}"
+        );
+        assert_eq!(
+            log.matches("END runner=alt bin=agent-two model=sonnet ref= seat=s-000001")
+                .count(),
+            1,
+            "{log}"
+        );
+        assert!(!log.contains("POLL "), "{log}");
+        assert!(!ws_one.join("s-000001").exists());
+        assert!(!git_ref_exists(bare, "seat/one"));
+        assert_no_private_seat_state(w, "s-000001");
     }
 }

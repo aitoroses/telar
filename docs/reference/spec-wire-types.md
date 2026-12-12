@@ -704,10 +704,10 @@ Response returned by [`WorldPowers`](#worldpowers)`.network`, with HTTP `status`
 ```ts
 import type { WorldFilesPower } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<WorldFilesPower, { readonly read: (root: string, path: string) => string | undefined; readonly write: (root: string, path: string, content: string) => void; readonly remove: (root: string, path: string) => boolean }> = true;
+export const check: Eq<WorldFilesPower, { readonly read: (root: string, path: string) => string | undefined; readonly write: (root: string, path: string, content: string) => void; readonly remove: (root: string, path: string) => boolean; readonly removeDir: (root: string, path: string) => boolean; readonly checkWritable: (root: string, path?: string) => void }> = true;
 ```
 
-Root-scoped filesystem facade (`read`, `write`, `remove`) exposed on [`WorldPowers`](#worldpowers)`.files` and constructed in tests by [`fakeFiles`](spec-core.md#fakefiles). See [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants) and [Granted root](../learn/05-versions-and-queries.md#granted-root).
+Root-scoped filesystem facade (`read`, `write`, `remove`, `removeDir`, `checkWritable`) exposed on [`WorldPowers`](#worldpowers)`.files` and constructed in tests by [`fakeFiles`](spec-core.md#fakefiles). See [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants) and [Granted root](../learn/05-versions-and-queries.md#granted-root).
 
 ### `FakeFilesInput`
 

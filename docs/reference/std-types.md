@@ -64,7 +64,7 @@ import type { Check } from "telar/spec"; import type { compareBoolArgs, compareN
 Namespaced bundle of `number`, `bool`, and `string` comparison checks returned by [`stdCompareChecks`](std.md#stdcomparechecks) (default `NS = "telar"`); see [Evaluator](../learn/04-world-and-powers.md#evaluator).
 ### `GitWorkspace`
 ```ts
-import type { GitRepo, GitWorkspace, PreparedWorkspace } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<GitWorkspace, { prepare(input: { readonly seat: string; readonly branch: string; readonly repos: readonly GitRepo[] }): PreparedWorkspace; remove(input: { readonly seat: string; readonly repos: readonly string[] }): void }> = true;
+import type { GitRepo, GitWorkspace, PreparedWorkspace } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<GitWorkspace, { prepare(input: { readonly seat: string; readonly branch: string; readonly repos: readonly GitRepo[] }): PreparedWorkspace; remove(input: { readonly seat: string; readonly repos: readonly string[]; readonly branch?: string }): void }> = true;
 ```
 Handle returned by [`gitWorkspace`](git-workspace.md#gitworkspace) exposing `prepare` and `remove` for per-seat Git worktrees; see [Git workspace](../learn/06-std-patterns.md#git-workspace).
 ### `IsoUtcTimestamp`

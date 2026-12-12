@@ -17,6 +17,7 @@ use super::host_openings::open_initial_cases;
 use super::host_runner::{
     ActiveSeatInfo, BackoffPolicy, RoutePolicy, build_seat_work, end_and_settle_seats,
     observe_check_command, reconcile_gate_stuck_notices, run_seat_turn_pass,
+    sweep_closed_seat_state,
 };
 use super::installation::{CONFIG, LOCK, read_module_in, verify_locked_imports};
 use super::observers::observe_in_installation;
@@ -961,9 +962,10 @@ fn close_ended_seats(
         .filter(|sid| !skip.contains(sid))
         .collect();
     if ended.is_empty() {
+        sweep_closed_seat_state(&opened.engine, home)?;
         return Ok(0);
     }
-    end_and_settle_seats(
+    let spawns = end_and_settle_seats(
         (config, home, clock),
         (&mut *opened, err),
         (
@@ -972,7 +974,9 @@ fn close_ended_seats(
             BackoffPolicy::Honor,
         ),
         ended_seat_ids,
-    )
+    )?;
+    sweep_closed_seat_state(&opened.engine, home)?;
+    Ok(spawns)
 }
 
 #[cfg(test)]

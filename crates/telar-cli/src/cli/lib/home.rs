@@ -370,6 +370,30 @@ pub(super) struct SeatRunnerRoute {
     pub options: BTreeMap<String, ExactJson>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SeatRunnerEntry {
+    pub primary: SeatRunnerRoute,
+    pub primary_done: bool,
+    pub pending_cleanup: Vec<SeatRunnerRoute>,
+}
+
+impl SeatRunnerEntry {
+    pub(super) const fn new(primary: SeatRunnerRoute) -> Self {
+        Self {
+            primary,
+            primary_done: false,
+            pending_cleanup: Vec::new(),
+        }
+    }
+
+    pub(super) fn remaining_routes(&self) -> impl Iterator<Item = &SeatRunnerRoute> {
+        (!self.primary_done)
+            .then_some(&self.primary)
+            .into_iter()
+            .chain(&self.pending_cleanup)
+    }
+}
+
 pub(super) const HOST_LOCK: &str = "host.lock";
 pub(super) const CHECK_ERRORS: &str = "check-errors.json";
 pub(super) const CHECK_UNOBSERVABLE: &str = "check-unobservable.json";
@@ -1030,6 +1054,55 @@ impl InstallationHome {
             .map_err(|e| format!("STATE_ERROR: invalid seat state {rel}: {e}"))
     }
 
+    pub(super) fn clean_seat_private_state(&self, seat: &str) -> Result<(), String> {
+        let rm = self
+            .state_files()?
+            .remove_file(&format!("seats/{seat}.json"))
+            .map(drop)
+            .map_err(state_err);
+        [
+            rm,
+            self.remove_turn(seat),
+            self.clear_stuck_notice(seat),
+            self.clear_runner_failure(seat),
+            self.remove_seat_runner(seat),
+        ]
+        .into_iter()
+        .find_map(Result::err)
+        .map_or(Ok(()), Err)
+    }
+
+    pub(super) fn tracked_seat_state_ids(&self) -> Result<BTreeSet<String>, String> {
+        let mut ids = BTreeSet::new();
+        let state = self.state_files()?;
+        for dir in ["seats", "turns"] {
+            if state.probe_exists(dir).map_err(state_err)? {
+                let files = state.list_files(dir).map_err(state_err)?;
+                ids.extend(
+                    files
+                        .iter()
+                        .filter_map(|n| n.strip_suffix(".json").map(ToOwned::to_owned)),
+                );
+            }
+        }
+        ids.extend(
+            self.load_stuck_notices()?
+                .raw
+                .into_keys()
+                .filter_map(|key| {
+                    key.strip_prefix("runner:")
+                        .map(ToOwned::to_owned)
+                        .or_else(|| (!key.starts_with("gate:")).then_some(key))
+                }),
+        );
+        ids.extend(
+            self.read_state_map::<RunnerErrorRecord>(RUNNER_ERRORS)?
+                .into_keys(),
+        );
+        ids.extend(self.read_seat_runners()?.into_keys());
+        Ok(ids)
+    }
+
     pub(super) fn read_state_map<T: DeserializeOwned>(
         &self,
         file: &str,
@@ -1293,8 +1366,21 @@ impl InstallationHome {
             .map_err(state_err)
     }
 
-    pub(super) fn read_seat_runner(&self, seat: &str) -> Result<Option<SeatRunnerRoute>, String> {
+    pub(super) fn read_seat_runner(&self, seat: &str) -> Result<Option<SeatRunnerEntry>, String> {
         Ok(self.read_seat_runners()?.remove(seat))
+    }
+
+    pub(super) fn save_seat_runner(
+        &self,
+        seat: &str,
+        entry: &SeatRunnerEntry,
+    ) -> Result<(), String> {
+        let mut routes = self.read_seat_runners()?;
+        if routes.get(seat) == Some(entry) {
+            return Ok(());
+        }
+        routes.insert(seat.to_owned(), entry.clone());
+        self.write_seat_runners(&routes)
     }
 
     pub(super) fn write_seat_runner(
@@ -1302,12 +1388,29 @@ impl InstallationHome {
         seat: &str,
         route: &SeatRunnerRoute,
     ) -> Result<(), String> {
-        let mut routes = self.read_seat_runners()?;
-        if routes.get(seat) == Some(route) {
-            return Ok(());
+        let mut entry = self
+            .read_seat_runner(seat)?
+            .unwrap_or_else(|| SeatRunnerEntry::new(route.clone()));
+        if entry.primary != *route && !entry.primary_done {
+            push_unique_route(&mut entry.pending_cleanup, entry.primary.clone(), None);
         }
-        routes.insert(seat.to_owned(), route.clone());
-        self.write_seat_runners(&routes)
+        entry.pending_cleanup.retain(|item| item != route);
+        entry.primary = route.clone();
+        entry.primary_done = false;
+        self.save_seat_runner(seat, &entry)
+    }
+
+    pub(super) fn add_pending_cleanup_route(
+        &self,
+        seat: &str,
+        route: &SeatRunnerRoute,
+    ) -> Result<(), String> {
+        let Some(mut entry) = self.read_seat_runner(seat)? else {
+            return self.write_seat_runner(seat, route);
+        };
+        let skip = (!entry.primary_done).then_some(&entry.primary);
+        push_unique_route(&mut entry.pending_cleanup, route.clone(), skip);
+        self.save_seat_runner(seat, &entry)
     }
 
     pub(super) fn remove_seat_runner(&self, seat: &str) -> Result<(), String> {
@@ -1318,10 +1421,10 @@ impl InstallationHome {
         Ok(())
     }
 
-    fn read_seat_runners(&self) -> Result<BTreeMap<String, SeatRunnerRoute>, String> {
+    fn read_seat_runners(&self) -> Result<BTreeMap<String, SeatRunnerEntry>, String> {
         let share = self.share_files()?;
         if !share
-            .exists(SEAT_RUNNERS)
+            .probe_exists(SEAT_RUNNERS)
             .map_err(|e| format!("HOME_ERROR: {e}"))?
         {
             return Ok(BTreeMap::new());
@@ -1332,18 +1435,12 @@ impl InstallationHome {
         parse_seat_runners(&raw)
     }
 
-    fn write_seat_runners(&self, routes: &BTreeMap<String, SeatRunnerRoute>) -> Result<(), String> {
+    fn write_seat_runners(&self, routes: &BTreeMap<String, SeatRunnerEntry>) -> Result<(), String> {
         let share = self.share_files()?;
-        let mut out = Map::with_capacity(routes.len());
-        for (seat, route) in routes {
-            out.insert(
-                seat.clone(),
-                json!({
-                    "runner": route.runner,
-                    "options": data_map_to_value(&route.options),
-                }),
-            );
-        }
+        let out: Map<String, Value> = routes
+            .iter()
+            .map(|(seat, entry)| (seat.clone(), seat_runner_entry_json(entry)))
+            .collect();
         let text = format!(
             "{}\n",
             serde_json::to_string_pretty(&Value::Object(out)).map_err(|e| e.to_string())?
@@ -1364,7 +1461,52 @@ fn is_archive_suffix(suffix: &str) -> bool {
     date && slot && parts.next().is_none()
 }
 
-fn parse_seat_runners(raw: &str) -> Result<BTreeMap<String, SeatRunnerRoute>, String> {
+fn seat_runner_entry_json(entry: &SeatRunnerEntry) -> Value {
+    let route_val = |r: &SeatRunnerRoute| json!({ "runner": r.runner, "options": data_map_to_value(&r.options) });
+    let mut val = route_val(&entry.primary);
+    let Some(obj) = val.as_object_mut() else {
+        return val;
+    };
+    if entry.primary_done {
+        obj.insert(String::from("primaryDone"), Value::Bool(true));
+    }
+    if !entry.pending_cleanup.is_empty() {
+        let items = entry.pending_cleanup.iter().map(route_val).collect();
+        obj.insert(String::from("pendingCleanup"), Value::Array(items));
+    }
+    val
+}
+
+fn push_unique_route(
+    list: &mut Vec<SeatRunnerRoute>,
+    route: SeatRunnerRoute,
+    skip: Option<&SeatRunnerRoute>,
+) {
+    if skip != Some(&route) && !list.contains(&route) {
+        list.push(route);
+    }
+}
+
+fn parse_seat_route(seat: &str, entry: &ExactJson) -> Result<SeatRunnerRoute, String> {
+    let runner = entry
+        .get("runner")
+        .and_then(ExactJson::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("HOME_ERROR: invalid {SEAT_RUNNERS}: missing runner for {seat}"))?
+        .to_owned();
+    let options = match entry.get("options") {
+        None | Some(ExactJson::Null) => BTreeMap::new(),
+        Some(ExactJson::Object(map)) => map.clone(),
+        Some(_) => {
+            return Err(format!(
+                "HOME_ERROR: invalid {SEAT_RUNNERS}: options for {seat} must be an object"
+            ));
+        }
+    };
+    Ok(SeatRunnerRoute { runner, options })
+}
+
+fn parse_seat_runners(raw: &str) -> Result<BTreeMap<String, SeatRunnerEntry>, String> {
     let parsed =
         parse_exact_json(raw).map_err(|e| format!("HOME_ERROR: invalid {SEAT_RUNNERS}: {e}"))?;
     let obj = parsed
@@ -1372,24 +1514,33 @@ fn parse_seat_runners(raw: &str) -> Result<BTreeMap<String, SeatRunnerRoute>, St
         .ok_or_else(|| format!("HOME_ERROR: invalid {SEAT_RUNNERS}: expected object"))?;
     let mut routes = BTreeMap::new();
     for (seat, entry) in obj {
-        let runner = entry
-            .get("runner")
-            .and_then(ExactJson::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                format!("HOME_ERROR: invalid {SEAT_RUNNERS}: missing runner for {seat}")
-            })?
-            .to_owned();
-        let options = match entry.get("options") {
-            None | Some(ExactJson::Null) => BTreeMap::new(),
-            Some(ExactJson::Object(map)) => map.clone(),
-            Some(_) => {
-                return Err(format!(
-                    "HOME_ERROR: invalid {SEAT_RUNNERS}: options for {seat} must be an object"
-                ));
-            }
+        let bad = |msg: &str| format!("HOME_ERROR: invalid {SEAT_RUNNERS}: {msg} for {seat}");
+        let primary = parse_seat_route(seat, entry)?;
+        let primary_done = match entry.get("primaryDone") {
+            None => false,
+            Some(ExactJson::Bool(flag)) => *flag,
+            Some(_) => return Err(bad("bad primaryDone")),
         };
-        routes.insert(seat.clone(), SeatRunnerRoute { runner, options });
+        let skip = (!primary_done).then_some(&primary);
+        let pending_cleanup = match entry.get("pendingCleanup") {
+            None | Some(ExactJson::Null) => Vec::new(),
+            Some(ExactJson::Array(items)) => {
+                let mut acc = Vec::new();
+                for item in items {
+                    push_unique_route(&mut acc, parse_seat_route(seat, item)?, skip);
+                }
+                acc
+            }
+            Some(_) => return Err(bad("bad pendingCleanup")),
+        };
+        routes.insert(
+            seat.clone(),
+            SeatRunnerEntry {
+                primary,
+                primary_done,
+                pending_cleanup,
+            },
+        );
     }
     Ok(routes)
 }

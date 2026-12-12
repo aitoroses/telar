@@ -185,6 +185,16 @@ mod tests {
                 .code(0);
         }
 
+        fn approve_as_lead(&self, case_id: &str) {
+            let file = self.dir.join("approve.json");
+            fs::write(&file, "{}").unwrap();
+            self.telar()
+                .env("TELAR_SEAT", "acme/s-000002")
+                .args(["answer", case_id, file.to_str().unwrap()])
+                .assert()
+                .code(0);
+        }
+
         fn send_brief(&self, case_id: &str, text: &str) -> String {
             let file = self.dir.join("brief.json");
             fs::write(
@@ -276,7 +286,7 @@ mod tests {
         "    },\n",
         "    roster: {\n",
         "      seating: {},\n",
-        "      bindings: { worker: { by: \"all\" }, lead: { by: \"all\" } },\n",
+        "      bindings: { worker: { by: \"all\" }, lead: { by: \"case\" } },\n",
         "      caps: {},\n",
         "      grants: grants ?? {},\n",
         "    },\n",
@@ -370,6 +380,19 @@ mod tests {
         let (reloaded, _) = pass_at(&mut session, &mut clock, 9_000);
         assert_eq!(reloaded.runner_spawns, 2);
         assert_status_cases_count(&w, 2);
+
+        w.answer_as_worker("c-000002");
+        w.approve_as_lead("c-000001");
+        let (closed, _) = pass_at(&mut session, &mut clock, 10_000);
+        assert!(closed.facts_replayed > 0);
+        assert!(!w.state_path("seats/s-000002.json").exists());
+        assert!(!w.state_path("turns/s-000002.json").exists());
+
+        let log_after_close = w.log_lines().len();
+        let (idle_closed, _) = pass_at(&mut session, &mut clock, 11_000);
+        assert_eq!(idle_closed.facts_replayed, 0);
+        assert_eq!(idle_closed.runner_spawns, 0);
+        assert_file_unchanged(&w.log, log_after_close);
 
         let mut close_err = Vec::new();
         session.close(&mut close_err).unwrap();

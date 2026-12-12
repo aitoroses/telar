@@ -378,11 +378,14 @@ export function defineRunner<const Id extends RunnerId, Options>(
         powers,
       );
     }
-    if (!isRec(args) || typeof args["ref"] !== "string" || args["ref"].length === 0) {
-      throw new RunnerError("INVALID_INPUT", `${point} requires a non-empty string ref`);
-    }
     if (point === "runner:poll") {
+      if (!isRec(args) || typeof args["ref"] !== "string" || args["ref"].length === 0) {
+        throw new RunnerError("INVALID_INPUT", "runner:poll requires a non-empty string ref");
+      }
       return input.poll({ ref: args["ref"], options: validated.value }, powers);
+    }
+    if (!isRec(args) || typeof args["ref"] !== "string") {
+      throw new RunnerError("INVALID_INPUT", "runner:end requires a string ref");
     }
     input.end(
       { seat: readSeatRef(args["seat"]), ref: args["ref"], options: validated.value },

@@ -32,6 +32,15 @@ enum JsFilesReq {
         root: String,
         path: String,
     },
+    RemoveDir {
+        root: String,
+        path: String,
+    },
+    CheckWritable {
+        root: String,
+        #[serde(default)]
+        path: Option<String>,
+    },
 }
 
 pub(super) struct GrantedJsFilesBridge {
@@ -72,12 +81,11 @@ impl GrantedJsFilesBridge {
         reply
     }
 
-    fn resolve_power(
+    fn authorize_root(
         &self,
         root_name: &str,
         required: FilesGrantMode,
-        access: RootAccess,
-    ) -> Result<FilesPower, Refusal> {
+    ) -> Result<&FilesGrantDecl, Refusal> {
         let Some(grantee) = self.grantee.lock().ok().and_then(|g| g.clone()) else {
             return Err(cli_refusal(
                 "GRANT_REFUSED",
@@ -93,6 +101,16 @@ impl GrantedJsFilesBridge {
         if required == FilesGrantMode::ReadWrite && decl.mode != FilesGrantMode::ReadWrite {
             return Err(write_not_granted(&grantee, decl));
         }
+        Ok(decl)
+    }
+
+    fn resolve_power(
+        &self,
+        root_name: &str,
+        required: FilesGrantMode,
+        access: RootAccess,
+    ) -> Result<FilesPower, Refusal> {
+        let decl = self.authorize_root(root_name, required)?;
         if decl.root == "config" {
             return files_power_for_dir(&self.roots.config);
         }
@@ -103,6 +121,20 @@ impl GrantedJsFilesBridge {
         }
         .map_err(|err| map_files_err(&err))?;
         files_power_for_dir(&resolved)
+    }
+
+    fn check_writable_root(&self, root_name: &str, path: Option<&str>) -> Result<(), Refusal> {
+        let decl = self.authorize_root(root_name, FilesGrantMode::ReadWrite)?;
+        let base = files_power_for_dir(&self.roots.granted)?;
+        base.check_contained_subroot_prefix(&decl.root, path)
+            .map_err(|err| map_files_err(&err))
+    }
+
+    fn remove_dir_in_root(&self, root_name: &str, path: &str) -> Result<bool, Refusal> {
+        let decl = self.authorize_root(root_name, FilesGrantMode::ReadWrite)?;
+        let base = files_power_for_dir(&self.roots.granted)?;
+        base.remove_dir_all_in_subroot(&decl.root, path)
+            .map_err(|err| map_files_err(&err))
     }
 
     fn execute(&self, req: &JsFilesReq) -> Result<String, Refusal> {
@@ -135,6 +167,14 @@ impl GrantedJsFilesBridge {
                     self.resolve_power(root, FilesGrantMode::ReadWrite, RootAccess::ReadExisting)?;
                 let removed = power.remove_file(path).map_err(|err| map_files_err(&err))?;
                 Ok(json!({ "ok": true, "removed": removed }).to_string())
+            }
+            JsFilesReq::RemoveDir { root, path } => {
+                let removed = self.remove_dir_in_root(root, path)?;
+                Ok(json!({ "ok": true, "removed": removed }).to_string())
+            }
+            JsFilesReq::CheckWritable { root, path } => {
+                self.check_writable_root(root, path.as_deref())?;
+                Ok(json!({ "ok": true }).to_string())
             }
         }
     }
