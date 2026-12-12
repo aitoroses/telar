@@ -1886,7 +1886,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn host_pass_at(w: &World, clock: &mut ManualClock, at_ms: i64) -> String {
+    pub(crate) fn host_pass_at(w: &World, clock: &mut ManualClock, at_ms: i64) -> String {
         clock.set(TimestampMs::new(at_ms));
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = host_once_with_clock(watch_env(w), clock, &mut out, &mut err).unwrap();
@@ -1900,7 +1900,7 @@ pub(crate) mod tests {
         String::from_utf8(err).unwrap()
     }
 
-    fn write_backoff_agent(w: &World) -> PathBuf {
+    pub(crate) fn write_backoff_agent(w: &World) -> PathBuf {
         let bin = w.bin.join("backoff-agent");
         let counter = w.dir.join("attempt-counter.txt");
         let script = format!(
@@ -1935,7 +1935,7 @@ pub(crate) mod tests {
         bin
     }
 
-    const BACKOFF_INST: &str = concat!(
+    pub(crate) const BACKOFF_INST: &str = concat!(
         "import { RunnerError, answer, contract, defineClass, defineInstallation, defineRunner, defineSource, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const u = role(\"user\", { view: \"all\" });\n",
@@ -1994,7 +1994,7 @@ pub(crate) mod tests {
         init_backoff_world_with(tag, poll_ms, "")
     }
 
-    fn runner_errors_json(w: &World) -> Value {
+    pub(crate) fn runner_errors_json(w: &World) -> Value {
         let path = w.xdg[2].join("telar/acme/runner-errors.json");
         serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
     }
@@ -2006,7 +2006,7 @@ pub(crate) mod tests {
             .map_or_else(|| json!({}), |raw| serde_json::from_str(&raw).unwrap())
     }
 
-    fn count_calls(w: &World, op: &str) -> usize {
+    pub(crate) fn count_calls(w: &World, op: &str) -> usize {
         let needle = format!("CALL op={op} ");
         w.log_text()
             .lines()
@@ -2738,7 +2738,7 @@ pub(crate) mod tests {
         w.telar().args(["-i", "acme", "replay"]).assert().code(0);
     }
 
-    fn turn_json(w: &World, seat: &str) -> Value {
+    pub(crate) fn turn_json(w: &World, seat: &str) -> Value {
         let path = w.xdg[2].join(format!("telar/acme/turns/{seat}.json"));
         serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
     }

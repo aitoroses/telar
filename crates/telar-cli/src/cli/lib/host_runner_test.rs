@@ -401,7 +401,7 @@ export const { declare, call } = acme;
         cnt
     }
 
-    fn run_pass(team: &Path, home: &InstallationHome, now_ms: i64) {
+    pub(in super::super) fn run_pass(team: &Path, home: &InstallationHome, now_ms: i64) {
         let loaded = load_host_state(team).unwrap();
         let clock = ManualClock::new(TimestampMs::new(now_ms));
         let mut session =
@@ -499,7 +499,11 @@ export const { declare, call } = acme;
         (crashed, snapshot)
     }
 
-    fn add_machine(root: &Path, env: &CliEnv, team: &Path) -> (InstallationHome, i64) {
+    pub(in super::super) fn add_machine(
+        root: &Path,
+        env: &CliEnv,
+        team: &Path,
+    ) -> (InstallationHome, i64) {
         let dir = root.join("machine");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("installation.ts"),r#"import {machine as std} from "telar/std"
