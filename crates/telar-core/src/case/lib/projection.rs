@@ -488,6 +488,7 @@ fn apply_step(red: &mut WorldReducer, e: &Entry) -> Result<(), ReplayError> {
         .ok_or(ReplayError::InvalidSequence)?
         .as_u64()
         .saturating_sub(1);
+    super::ordering::apply_order(&mut red.table, case_id, st)?;
     record_state_entry(&mut red.table, case_id, (&sp, proto, st, &mv), e.at())?;
     red.table.batch_answers.remove(case_id);
     Ok(())

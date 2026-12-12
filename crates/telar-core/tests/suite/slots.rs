@@ -225,6 +225,132 @@ mod tests {
         assert_replays(&eng);
     }
 
+    fn ordered_spec() -> Value {
+        let mut spec = auto_slot_spec(Some(1));
+        spec["protocols"]["work"]["orderBy"] = json!("title");
+        spec["schemas"]["work-ans"]["variants"]["Order"] = json!({"kind":"struct","fields":{
+            "before":{"schema":{"kind":"ref","schema":"str"},"optional":true},
+            "target":{"schema":{"kind":"ref","schema":"str"}},
+            "position":{"schema":{"kind":"ref","schema":"str"}},
+            "reason":{"schema":{"kind":"ref","schema":"str"}}
+        }});
+        spec["protocols"]["work"]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "name":"move","from":"building","to":"building","optional":true,"order":"target",
+                "needs":[ans("worker","Order")],"then":[],"bound":{"max":10,"onLimit":"worker"}
+            }));
+        spec
+    }
+
+    #[test]
+    fn order_requires_a_declared_group_field_and_an_answer() {
+        let mut spec = ordered_spec();
+        spec["protocols"]["work"]["orderBy"] = json!("absent");
+        assert!(admit_err(&spec).iter().any(|e| e.contains("orderBy")));
+        let mut spec = ordered_spec();
+        spec["protocols"]["work"]["steps"][0]["order"] = json!("target");
+        assert!(admit_err(&spec).iter().any(|e| e.contains("direct answer")));
+    }
+
+    fn ready(eng: &mut Eng, title: &str) -> CaseId {
+        let id = open_work(eng, title);
+        eng.observe_check(
+            &CheckId::new("ready").unwrap(),
+            &data(&[("title", json!(title))]),
+            CheckOutcome::Passed,
+            None,
+        )
+        .unwrap();
+        id
+    }
+
+    #[test]
+    fn case_override_moves_before_group_and_blocked_group_does_not_reserve_capacity() {
+        let mut spec = ordered_spec();
+        spec["checks"] = json!({"ready":{"input":"ci-in"}});
+        spec["protocols"]["work"]["steps"][0]["needs"] = json!([
+            {"kind":"check","check":"ready","args":{"title":{"$field":"title"}}},
+            {"kind":"slot","slot":"build"}
+        ]);
+        let mut eng = new_engine(admit(&spec));
+        let worker = bind_worker(&mut eng);
+
+        let holder = ready(&mut eng, "holder");
+        let normal = ready(&mut eng, "normal");
+        let group = ready(&mut eng, "urgent");
+        let special = ready(&mut eng, "urgent");
+        let blocked = open_work(&mut eng, "blocked");
+        let case_target = format!("case:{}", special.as_str());
+        for (target, position, before) in [
+            ("group:urgent", "first", None),
+            (case_target.as_str(), "before", Some("group:urgent")),
+            ("group:blocked", "first", None),
+        ] {
+            let mut payload = data(&[
+                ("_tag", json!("Order")),
+                ("target", json!(target)),
+                ("position", json!(position)),
+                ("reason", json!("deadline")),
+            ]);
+            if let Some(other) = before {
+                payload.extend(data(&[("before", json!(other))]));
+            }
+            let admitted = eng
+                .admit_answer(&holder, &worker, DebtSubject::State, &payload)
+                .unwrap();
+            eng.submit_answer(&worker, admitted).unwrap();
+        }
+        submit_tag(&mut eng, &holder, &worker, "Done");
+        assert_eq!(eng.snapshot(&special).unwrap().state().as_str(), "building");
+        submit_tag(&mut eng, &special, &worker, "Done");
+        assert_eq!(eng.snapshot(&group).unwrap().state().as_str(), "building");
+        submit_tag(&mut eng, &group, &worker, "Done");
+        assert_eq!(eng.snapshot(&normal).unwrap().state().as_str(), "building");
+        assert_eq!(eng.snapshot(&blocked).unwrap().state().as_str(), "queued");
+        assert_replays(&eng);
+    }
+
+    #[test]
+    fn ranked_group_passes_nine_waiters_and_clear_restores_fifo() {
+        let mut eng = new_engine(admit(&ordered_spec()));
+        let worker = bind_worker(&mut eng);
+        let holder = open_work(&mut eng, "holder");
+        let waiting: Vec<_> = (0..9)
+            .map(|i| open_work(&mut eng, &format!("ordinary-{i}")))
+            .collect();
+        let urgent = open_work(&mut eng, "group-a");
+        let set = |eng: &mut Eng, id: &CaseId, position: &str| {
+            let payload = data(&[
+                ("_tag", json!("Order")),
+                ("target", json!("group:group-a")),
+                ("position", json!(position)),
+                ("reason", json!("deadline")),
+            ]);
+            let admitted = eng
+                .admit_answer(id, &worker, DebtSubject::State, &payload)
+                .unwrap();
+            eng.submit_answer(&worker, admitted).unwrap();
+        };
+        set(&mut eng, &holder, "first");
+        assert_eq!(eng.snapshot(&holder).unwrap().state().as_str(), "building");
+        let later = open_work(&mut eng, "group-a");
+        submit_tag(&mut eng, &holder, &worker, "Done");
+        assert_eq!(eng.snapshot(&urgent).unwrap().state().as_str(), "building");
+        submit_tag(&mut eng, &urgent, &worker, "Done");
+        assert_eq!(eng.snapshot(&later).unwrap().state().as_str(), "building");
+        let last = open_work(&mut eng, "group-a");
+        set(&mut eng, &later, "clear");
+        submit_tag(&mut eng, &later, &worker, "Done");
+        assert_eq!(
+            eng.snapshot(&waiting[0]).unwrap().state().as_str(),
+            "building"
+        );
+        assert_eq!(eng.snapshot(&last).unwrap().state().as_str(), "queued");
+        assert_replays(&eng);
+    }
+
     #[test]
     fn reentry_priority_and_fifo_ordering_with_deterministic_replay() {
         let mut eng = new_engine(admit(&auto_slot_spec(Some(1))));

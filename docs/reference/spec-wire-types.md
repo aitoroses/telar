@@ -470,10 +470,10 @@ Union of an inline [`BoundDecl`](#bounddecl) or a shared [`BoundRefDecl`](#bound
 ```ts
 import type { EffectDecl, NeedDecl, StepBoundDecl, StepDecl } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<StepDecl, { readonly name: string; readonly from: string; readonly to: string; readonly needs: readonly NeedDecl[]; readonly then: readonly EffectDecl[]; readonly bound?: StepBoundDecl; readonly optional?: boolean; readonly guide?: string }> = true;
+export const check: Eq<StepDecl, { readonly name: string; readonly from: string; readonly to: string; readonly needs: readonly NeedDecl[]; readonly then: readonly EffectDecl[]; readonly bound?: StepBoundDecl; readonly order?: string; readonly optional?: boolean; readonly guide?: string }> = true;
 ```
 
-Compiled state transition inside [`ProtocolDecl`](#protocoldecl)`.steps`, lowered from [`step`](spec-core.md#step) with `name`, `from`, `to`, `needs`, `then`, and optional `bound`, `optional`, and `guide`. See [Step](../learn/01-why-telar.md#step).
+Compiled state transition inside [`ProtocolDecl`](#protocoldecl)`.steps`, lowered from [`step`](spec-core.md#step) with `name`, `from`, `to`, `needs`, `then`, and optional `bound`, `order`, `optional`, and `guide`. See [Step](../learn/01-why-telar.md#step).
 
 ### `FieldByFieldDecl`
 
@@ -510,7 +510,7 @@ Compiled withdraw rule on [`ProtocolDecl`](#protocoldecl)`.withdraw`, lowered fr
 ```ts
 import type { BoundDecl, BriefPiece, DisplayDecl, EngineManagedFieldPolicy, NonEmpty, ProtocolDecl, SpecAckDecl, StepDecl, ViewPolicyDecl, WithdrawDecl } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<ProtocolDecl, { readonly states: readonly [string, string, ...string[]]; readonly start: string; readonly final: NonEmpty<string>; readonly standing?: readonly string[]; readonly slots?: Readonly<Record<string, NonEmpty<string>>>; readonly data: string; readonly openData?: string; readonly engineManagedFields?: Readonly<Record<string, EngineManagedFieldPolicy>>; readonly predecessorField?: string; readonly predecessorProtocol?: string; readonly roleViews?: Readonly<Record<string, ViewPolicyDecl>>; readonly brief?: readonly BriefPiece[]; readonly roleBriefs?: Readonly<Record<string, readonly BriefPiece[]>>; readonly display?: DisplayDecl; readonly guide?: string; readonly children: readonly string[]; readonly bounds?: Readonly<Record<string, BoundDecl>>; readonly acks?: Readonly<Record<string, SpecAckDecl>>; readonly upcaster?: string; readonly withdraw?: WithdrawDecl; readonly steps: NonEmpty<StepDecl> }> = true;
+export const check: Eq<ProtocolDecl, { readonly states: readonly [string, string, ...string[]]; readonly start: string; readonly final: NonEmpty<string>; readonly standing?: readonly string[]; readonly orderBy?: string; readonly slots?: Readonly<Record<string, NonEmpty<string>>>; readonly data: string; readonly openData?: string; readonly engineManagedFields?: Readonly<Record<string, EngineManagedFieldPolicy>>; readonly predecessorField?: string; readonly predecessorProtocol?: string; readonly roleViews?: Readonly<Record<string, ViewPolicyDecl>>; readonly brief?: readonly BriefPiece[]; readonly roleBriefs?: Readonly<Record<string, readonly BriefPiece[]>>; readonly display?: DisplayDecl; readonly guide?: string; readonly children: readonly string[]; readonly bounds?: Readonly<Record<string, BoundDecl>>; readonly acks?: Readonly<Record<string, SpecAckDecl>>; readonly upcaster?: string; readonly withdraw?: WithdrawDecl; readonly steps: NonEmpty<StepDecl> }> = true;
 ```
 
 Compiled protocol in [`TelarSpecV1`](#telarspecv1)`.protocols`, lowered from [`protocol`](spec-core.md#protocol) with states, optional named `slots`, case data schema ids, engine-managed fields, view/brief/ack overrides, optional [`DisplayDecl`](#displaydecl), child protocols, shared bounds, optional [`WithdrawDecl`](#withdrawdecl), and steps. See [Protocol](../learn/01-why-telar.md#protocol).

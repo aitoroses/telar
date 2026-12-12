@@ -551,6 +551,7 @@ pub(super) fn apply_step_taken_t5a(
         &recorded,
         &mut sel,
     )?;
+    super::ordering::apply_order(table, case_id, step_spec)?;
     let (ans, msg) = consume_batch_inputs(table, case_id, used);
     let Some(rec) = table.cases.get(case_id) else {
         return Ok(());

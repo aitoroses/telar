@@ -215,6 +215,8 @@ Frozen namespace of `MessageArgRef` handles (`msg.id`, `msg.kind`, `msg.toRole`,
 
 ### `protocol`
 
+`orderBy` selects a string or enum data field that links cases to the same ordering group. A missing or empty value leaves the case ungrouped.
+
 ```ts
 import {
   protocol, type AnyRole, type BriefPiece, type DisplaySectionInput, type Effect,
@@ -227,7 +229,7 @@ protocol satisfies <const Name extends string, const S extends string, const F e
   name: Name,
   def: {
     readonly states: readonly [S, S, ...S[]]; readonly start: NoInfer<S>; readonly final: NonEmpty<F>;
-    readonly standing?: readonly NoInfer<S>[]; readonly slots?: Readonly<Record<string, NonEmpty<NoInfer<S>>>>;
+    readonly standing?: readonly NoInfer<S>[]; readonly orderBy?: string; readonly slots?: Readonly<Record<string, NonEmpty<NoInfer<S>>>>;
     readonly data: D; readonly dataName?: string; readonly openDataName?: string;
     readonly predecessor?: { readonly field: FieldRef<string, string | undefined>; readonly protocol?: ProtocolTarget };
     readonly roleViews?: readonly RoleViewOverride[]; readonly brief?: readonly BriefPiece[]; readonly roleBriefs?: readonly RoleBriefOverride[];
@@ -269,12 +271,14 @@ Creates a frozen forward reference `ProtocolRef<Name, S, F>` to a [protocol](../
 
 ### `step`
 
+Set `order` to the answer field containing a target (`case:<id>` or `group:<key>`). A direct answer need supplies that field, a nonempty `reason` and a `position` of `first`, `before` or `clear`. For `before`, supply a different ranked target in `before`. A case position overrides its group. Clearing it restores inheritance. Eligible ranked cases come first for slots and seat debts. A promotion never interrupts an occupant.
+
 ```ts
 import { step, type Effect, type Guide, type Need, type Step, type StepBoundInput } from "telar/spec";
 
 step satisfies <const Name extends string, const From extends string, const To extends string>(
   name: Name,
-  def: { readonly from: From; readonly to: To; readonly needs?: readonly Need[]; readonly then?: readonly Effect[]; readonly bound?: StepBoundInput; readonly optional?: true; readonly guide?: Guide },
+  def: { readonly from: From; readonly to: To; readonly needs?: readonly Need[]; readonly then?: readonly Effect[]; readonly bound?: StepBoundInput; readonly order?: string; readonly optional?: true; readonly guide?: Guide },
 ) => Step<Name, From, To>;
 ```
 

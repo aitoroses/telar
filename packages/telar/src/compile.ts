@@ -1331,6 +1331,7 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
       needs,
       [THEN]: thenEffects,
       ...(stepBound !== undefined ? { bound: stepBound } : {}),
+      ...(s.order !== undefined ? { order: s.order } : {}),
       ...(s.optional === true ? { optional: true } : {}),
       ...(s.guide !== undefined ? { guide: s.guide } : {}),
     });
@@ -1351,6 +1352,7 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
     start: p.start,
     final: [...p.final],
     ...(standing.length > 0 ? { standing } : {}),
+    ...(p.orderBy !== undefined ? { orderBy: p.orderBy } : {}),
     ...(Object.keys(slots).length > 0 ? { slots } : {}),
     data: data.dataName,
     ...(data.openDataName !== undefined ? { openData: data.openDataName } : {}),

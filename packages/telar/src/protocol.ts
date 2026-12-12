@@ -145,6 +145,7 @@ export interface Step<
   readonly needs: readonly Need[];
   readonly then: readonly Effect[];
   readonly bound?: StepBoundInput;
+  readonly order?: string;
   readonly optional?: true;
   readonly guide?: string;
 }
@@ -243,6 +244,7 @@ export interface Protocol<
   readonly start: S;
   readonly final: NonEmpty<F>;
   readonly standing?: readonly S[];
+  readonly orderBy?: string;
   readonly slots?: Rec<NonEmpty<S>>;
   readonly data: D;
   readonly dataName?: string;
@@ -580,6 +582,7 @@ export function step<const Name extends string, const From extends string, const
     readonly needs?: readonly Need[] | undefined;
     readonly then?: readonly Effect[] | undefined;
     readonly bound?: StepBoundInput | undefined;
+    readonly order?: string | undefined;
     readonly optional?: true | undefined;
     readonly guide?: Guide | undefined;
   },
@@ -592,6 +595,7 @@ export function step<const Name extends string, const From extends string, const
     needs: Object.freeze([...(def.needs ?? [])]),
     [THEN]: Object.freeze([...(def.then ?? [])]),
     ...(def.bound !== undefined ? { bound: def.bound } : {}),
+    ...(def.order !== undefined ? { order: def.order } : {}),
     ...(def.optional !== undefined ? { optional: def.optional } : {}),
     ...(def.guide !== undefined ? { guide: def.guide.template } : {}),
   });
@@ -655,6 +659,7 @@ export function protocol<
     readonly start: NoInfer<S>;
     readonly final: NonEmpty<F>;
     readonly standing?: readonly NoInfer<S>[] | undefined;
+    readonly orderBy?: string | undefined;
     readonly slots?: Rec<NonEmpty<NoInfer<S>>> | undefined;
     readonly data: D;
     readonly dataName?: string | undefined;
@@ -750,6 +755,7 @@ export function protocol<
     start: def.start,
     final: freezeNonEmpty(def.final),
     ...(def.standing !== undefined ? { standing: Object.freeze([...def.standing]) } : {}),
+    ...(def.orderBy !== undefined ? { orderBy: def.orderBy } : {}),
     ...(resolvedSlots !== undefined ? { slots: resolvedSlots } : {}),
     data: def.data,
     ...(def.dataName !== undefined ? { dataName: def.dataName } : {}),
