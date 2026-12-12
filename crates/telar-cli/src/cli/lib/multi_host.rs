@@ -9,6 +9,8 @@ use super::host::{
     HostMode, HostSession, ensure_trail_initialized, load_host_state, mint_clock_power,
 };
 use super::refusal::{cli_refusal, render_refusal};
+use super::turn_pool::{NewTurns, TurnPool};
+use core::mem;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -30,6 +32,7 @@ struct SupervisedInstance {
     home: InstallationHome,
     config_dir: PathBuf,
     session: Option<HostSession>,
+    turns: TurnPool,
     lock: Option<HeldLock>,
     next_due_ms: i64,
     last_poll_ms: i64,
@@ -42,24 +45,51 @@ impl SupervisedInstance {
             home: reg.home,
             config_dir: reg.config_dir,
             session: None,
+            turns: TurnPool::default(),
             lock: None,
             next_due_ms: 0,
             last_poll_ms: DEFAULT_BACKOFF_BASE_MS,
             consecutive_errors: 0,
         }
     }
+
+    fn drop_session(&mut self) {
+        if let Some(mut session) = self.session.take() {
+            self.turns = session.take_turns();
+        }
+    }
+
+    fn has_turns(&self) -> bool {
+        !self.turns.is_empty() || self.session.as_ref().is_some_and(HostSession::has_turns)
+    }
 }
 
 struct Supervisor {
     instances: BTreeMap<String, SupervisedInstance>,
     reported_invalid: BTreeMap<String, String>,
+    mode: HostMode,
 }
 
 impl Supervisor {
-    const fn new() -> Self {
+    const fn new(mode: HostMode) -> Self {
         Self {
             instances: BTreeMap::new(),
             reported_invalid: BTreeMap::new(),
+            mode,
+        }
+    }
+
+    fn has_turns(&self) -> bool {
+        self.instances.values().any(SupervisedInstance::has_turns)
+    }
+
+    fn hold_turns(&mut self, new_turns: NewTurns) {
+        for session in self
+            .instances
+            .values_mut()
+            .filter_map(|i| i.session.as_mut())
+        {
+            session.hold_turns(new_turns);
         }
     }
 
@@ -111,7 +141,7 @@ impl Supervisor {
         };
         if existing.config_dir != reg.config_dir {
             existing.config_dir = reg.config_dir;
-            existing.session = None;
+            existing.drop_session();
             existing.next_due_ms = 0;
         }
     }
@@ -143,9 +173,9 @@ impl Supervisor {
             Ok(Some(meta)) => {
                 if inst.config_dir != meta.config_dir {
                     inst.config_dir = meta.config_dir;
-                    inst.session = None;
+                    inst.drop_session();
                 }
-                tick_instance(inst, clock);
+                tick_instance(inst, clock, self.mode);
             }
             Err(error) => {
                 let home = inst.home.clone();
@@ -180,7 +210,7 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
         Ok(clock) => clock,
         Err(msg) => return streams.failed(&msg),
     };
-    let mut supervisor = Supervisor::new();
+    let mut supervisor = Supervisor::new(mode);
     match mode {
         HostMode::Once => match supervisor.tick(cli_env, &clock) {
             Ok(()) => Ok(ExitCode::SUCCESS),
@@ -190,7 +220,9 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
             let mut watch = ExeWatch::start(&cli_env.argv);
             loop {
                 if let Some(watch) = watch.as_mut() {
-                    watch.reexec_if_replaced(streams.err)?;
+                    let new_turns =
+                        watch.reexec_if_replaced(streams.err, || supervisor.has_turns())?;
+                    supervisor.hold_turns(new_turns);
                 }
                 if let Err(msg) = supervisor.tick(cli_env, &clock) {
                     writeln!(streams.err, "{msg}")?;
@@ -202,12 +234,12 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
     }
 }
 
-fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
+fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower, mode: HostMode) {
     if !acquire_lock(inst, clock) {
         return;
     }
     let mut log = StampedLines::new(clock);
-    let result = run_instance_pass(inst, &mut log);
+    let result = run_instance_pass(inst, &mut log, mode);
     if !log.buf.is_empty() {
         let text = String::from_utf8_lossy(&log.buf);
         drop(inst.home.append_host_log(&text));
@@ -223,7 +255,7 @@ fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
                 .saturating_add(inst.last_poll_ms);
         }
         Err(msg) => {
-            inst.session = None;
+            inst.drop_session();
             record_fault(inst, clock, &msg);
         }
     }
@@ -298,7 +330,11 @@ fn acquire_lock(inst: &mut SupervisedInstance, clock: &ClockPower) -> bool {
     }
 }
 
-fn run_instance_pass(inst: &mut SupervisedInstance, log: &mut impl Write) -> Result<u64, String> {
+fn run_instance_pass(
+    inst: &mut SupervisedInstance,
+    log: &mut impl Write,
+    mode: HostMode,
+) -> Result<u64, String> {
     if inst.session.is_none() {
         let loaded = load_host_state(&inst.config_dir)?;
         if loaded.config.name != inst.home.name {
@@ -315,12 +351,13 @@ fn run_instance_pass(inst: &mut SupervisedInstance, log: &mut impl Write) -> Res
         inst.home
             .record_disk_budget(loaded.config.disk_budget_bytes)?;
         ensure_trail_initialized(&loaded.config, &loaded.plugins, &inst.home)?;
-        inst.session = Some(HostSession::from_loaded(
-            inst.config_dir.clone(),
-            loaded,
-            inst.home.clone(),
-            None,
-        ));
+        let dir = inst.config_dir.clone();
+        let mut session = HostSession::from_loaded(dir, loaded, inst.home.clone(), None);
+        session.adopt_turns(mem::take(&mut inst.turns));
+        inst.session = Some(match mode {
+            HostMode::Once => session.join_turns(),
+            HostMode::Loop => session,
+        });
     }
     let Some(session) = inst.session.as_mut() else {
         return Err(String::from("HOST_ERROR: host state failed to load"));
@@ -381,7 +418,7 @@ fn parse_error_parts(raw: &str) -> (String, String) {
 mod tests {
     use super::{StampedLines, Supervisor};
     use crate::cli::lib::home::{CliEnv, InstallationHome, PauseState, Terminal};
-    use crate::cli::lib::host::mint_clock_power;
+    use crate::cli::lib::host::{HostMode, mint_clock_power};
     use std::fs;
     use std::io::Write;
     use std::path::Path;
@@ -434,7 +471,7 @@ mod tests {
         home.ensure_created(&root.join("missing-checkout")).unwrap();
         home.set_paused(PauseState::Active).unwrap();
         let clock = mint_clock_power().unwrap();
-        let mut sup = Supervisor::new();
+        let mut sup = Supervisor::new(HostMode::Loop);
         sup.sync_registered(&env, &clock).unwrap();
         assert!(sup.instances.contains_key("alpha"));
 
@@ -453,7 +490,7 @@ mod tests {
         home.ensure_created(&root.join("missing-checkout")).unwrap();
         home.set_paused(PauseState::Active).unwrap();
         let clock = mint_clock_power().unwrap();
-        let mut sup = Supervisor::new();
+        let mut sup = Supervisor::new(HostMode::Loop);
         sup.sync_registered(&env, &clock).unwrap();
         assert!(sup.instances.contains_key("alpha"));
 

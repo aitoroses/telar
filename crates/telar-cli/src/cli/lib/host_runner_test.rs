@@ -7,12 +7,13 @@ use telar_std::host::{RunnerState, SeatRunnerState, SeatWork, StuckReason, TurnP
 #[cfg(test)]
 pub(super) mod crash_seam {
     use super::super::acp_client::{AcpRunOut, AcpTurnHooks, run_acp_turn};
-    use core::cell::RefCell;
+    use core::mem;
     use core::time::Duration;
     use serde_json::Value;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+    use std::sync::{Mutex, PoisonError};
     use telar_powers::process::StdioRequest;
 
     pub(super) struct CrashPlan {
@@ -21,8 +22,11 @@ pub(super) mod crash_seam {
         pub(super) snapshot: Option<Value>,
     }
 
-    thread_local! {
-        pub(super) static CRASH_PLAN: RefCell<Option<CrashPlan>> = const { RefCell::new(None) };
+    static CRASH_PLAN: Mutex<Option<CrashPlan>> = Mutex::new(None);
+
+    pub(super) fn set_plan(plan: Option<CrashPlan>) -> Option<CrashPlan> {
+        let mut slot = CRASH_PLAN.lock().unwrap_or_else(PoisonError::into_inner);
+        mem::replace(&mut *slot, plan)
     }
 
     struct CrashBeforePgid<'a> {
@@ -73,8 +77,8 @@ pub(super) mod crash_seam {
             self.real.on_session(sid)
         }
 
-        fn poll_ask(&mut self) -> Result<Option<String>, String> {
-            self.real.poll_ask()
+        fn cancel_requested(&mut self) -> bool {
+            self.real.cancel_requested()
         }
     }
 
@@ -89,7 +93,7 @@ pub(super) mod crash_seam {
         prompt: (Option<&str>, &str),
         real: &mut dyn AcpTurnHooks,
     ) -> Result<AcpRunOut, String> {
-        let Some(plan) = CRASH_PLAN.with(|c| c.borrow_mut().take()) else {
+        let Some(plan) = set_plan(None) else {
             return run_acp_turn(call, prompt, real);
         };
         let mut hooks = CrashBeforePgid {
@@ -99,7 +103,7 @@ pub(super) mod crash_seam {
         };
         let out = run_acp_turn(call, prompt, &mut hooks);
         let crashed = hooks.crashed;
-        CRASH_PLAN.with(|c| *c.borrow_mut() = Some(hooks.plan));
+        set_plan(Some(hooks.plan));
         assert!(!crashed, "SIMULATED_HOST_CRASH");
         out
     }
@@ -322,7 +326,7 @@ for raw in sys.stdin:
         let clock = FileClock {
             path: clock_file.clone(),
         };
-        let mut session = HostSession::from_loaded(team, loaded, home.clone(), None);
+        let mut session = HostSession::from_loaded(team, loaded, home.clone(), None).join_turns();
         session
             .run_loaded_pass_with_clock(&clock, &mut err)
             .unwrap();
@@ -358,7 +362,7 @@ mod unresolved_launch_crash {
     use super::super::home::{CliEnv, InstallationHome, Terminal};
     use super::super::host::{HostSession, ensure_trail_initialized, load_host_state};
     use super::super::host_lease::{self, Admission, Request};
-    use super::crash_seam::{CRASH_PLAN, CrashPlan};
+    use super::crash_seam::{CrashPlan, set_plan};
     use core::panic::AssertUnwindSafe;
     use serde_json::{Value, json};
     use std::fs;
@@ -450,7 +454,8 @@ export const { declare, call } = acme;
     fn run_pass(team: &Path, home: &InstallationHome, now_ms: i64) {
         let loaded = load_host_state(team).unwrap();
         let clock = ManualClock::new(TimestampMs::new(now_ms));
-        let mut session = HostSession::from_loaded(team.to_path_buf(), loaded, home.clone(), None);
+        let mut session =
+            HostSession::from_loaded(team.to_path_buf(), loaded, home.clone(), None).join_turns();
         let mut err = Vec::new();
         session
             .run_loaded_pass_with_clock(&clock, &mut err)
@@ -535,14 +540,12 @@ export const { declare, call } = acme;
             seat_file: seat_file.to_path_buf(),
             snapshot: None,
         };
-        CRASH_PLAN.with(|c| *c.borrow_mut() = Some(plan));
+        set_plan(Some(plan));
         let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
             run_pass(team, home, now_ms);
         }))
         .is_err();
-        let snapshot = CRASH_PLAN
-            .with(|c| c.borrow_mut().take())
-            .and_then(|p| p.snapshot);
+        let snapshot = set_plan(None).and_then(|p| p.snapshot);
         (crashed, snapshot)
     }
 
@@ -626,7 +629,7 @@ export default machine.config({
         host_lease::heartbeat(
             &home,
             req.seat,
-            &mut state,
+            state.lease.as_mut().unwrap(),
             request_at.saturating_add(1_000),
         )
         .unwrap();

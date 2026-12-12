@@ -439,12 +439,10 @@ fn answer(
 pub(super) fn heartbeat(
     home: &InstallationHome,
     seat: &str,
-    state: &mut SeatRunnerState,
+    lease: &mut ActiveLease,
     now: i64,
 ) -> Result<(), String> {
-    if let Some(lease) = &mut state.lease
-        && now >= lease.renew_at
-    {
+    if now >= lease.renew_at {
         answer(
             home,
             seat,

@@ -18,7 +18,7 @@ use telar_core::world::{Clock, TimestampMs};
 use telar_powers::process::{CallDeadline, GrantedStdioProcess, LinePoll, StdioRequest};
 use telar_std::host::{RunnerReport, RunnerState, SeatRef, format_utc_iso};
 
-const ASK_POLL_STEP: Duration = Duration::from_millis(25);
+const CANCEL_POLL_STEP: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AcpTurnOutcome {
@@ -39,14 +39,13 @@ pub(super) trait AcpTurnHooks {
     fn on_spawn(&mut self, pgid: u32) -> Result<(), String>;
     fn on_group_gone(&mut self) -> Result<(), String>;
     fn on_session(&mut self, sid: &str) -> Result<(), String>;
-    fn poll_ask(&mut self) -> Result<Option<String>, String>;
+    fn cancel_requested(&mut self) -> bool;
 }
 
 struct AcpState {
     session: Option<String>,
     model: Option<String>,
     text: String,
-    asked: Option<String>,
 }
 
 struct AcpFailure {
@@ -203,14 +202,8 @@ pub(super) fn run_acp_turn(
         session: sref.map(ToOwned::to_owned),
         model: None,
         text: String::new(),
-        asked: None,
     };
     let res = drive_acp(req, timeout, prompt, &mut st, hooks);
-    if st.asked.is_none()
-        && let Ok(Some(q)) = hooks.poll_ask()
-    {
-        st.asked = Some(q);
-    }
     let ended_at = format_utc_iso(now_utc_ms()?);
     let err_msg = res.as_ref().err().map(|e| e.message.as_str());
     let rpc_err = res.as_ref().err().and_then(|e| e.rpc_error.as_ref());
@@ -220,7 +213,6 @@ pub(super) fn run_acp_turn(
         "session": st.session,
         "text": st.text,
         "currentModel": st.model,
-        "asked": st.asked,
         "promptResult": res.as_ref().ok(),
         "error": err_msg,
         "rpcError": rpc_err,
@@ -300,7 +292,6 @@ fn drive_acp_session(
     let mut prompt_ctx = PromptWatch {
         session_id: sid,
         text: &mut st.text,
-        asked: &mut st.asked,
         hooks,
         cancel_sent: false,
     };
@@ -310,12 +301,11 @@ fn drive_acp_session(
 struct PromptWatch<'a> {
     session_id: &'a str,
     text: &'a mut String,
-    asked: &'a mut Option<String>,
     hooks: &'a mut dyn AcpTurnHooks,
     cancel_sent: bool,
 }
 
-fn maybe_cancel_on_ask(
+fn maybe_cancel(
     p: &mut GrantedStdioProcess,
     dl: CallDeadline,
     watch: &mut PromptWatch<'_>,
@@ -323,8 +313,7 @@ fn maybe_cancel_on_ask(
     if watch.cancel_sent {
         return Ok(());
     }
-    if let Some(q) = watch.hooks.poll_ask()? {
-        *watch.asked = Some(q);
+    if watch.hooks.cancel_requested() {
         let note = json!({
             "jsonrpc": "2.0",
             "method": "session/cancel",
@@ -348,8 +337,8 @@ fn next_rpc_line(
         return p.read_line_before(dl).map_err(io);
     };
     loop {
-        maybe_cancel_on_ask(p, dl, w)?;
-        match p.poll_line_before(ASK_POLL_STEP, dl).map_err(io)? {
+        maybe_cancel(p, dl, w)?;
+        match p.poll_line_before(CANCEL_POLL_STEP, dl).map_err(io)? {
             LinePoll::Line(line) => return Ok(Some(line)),
             LinePoll::Eof => return Ok(None),
             LinePoll::Pending => {}

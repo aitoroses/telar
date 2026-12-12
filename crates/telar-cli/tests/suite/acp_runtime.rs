@@ -6,6 +6,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs::{self, File};
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
     use std::time::UNIX_EPOCH;
     use telar_cli::cli::{HostSession, PassStats, WatchEnv};
@@ -100,6 +101,13 @@ for raw in sys.stdin:
             res["models"] = {"currentModelId": script["currentModelId"]}
         send({"jsonrpc": "2.0", "id": mid, "result": res})
     elif method == "session/prompt":
+        hold = script.get("holdSocket")
+        if hold:
+            import socket
+            with socket.socket(socket.AF_UNIX) as hs:
+                hs.connect(hold)
+                while hs.recv(64):
+                    pass
         zf = script.get("zombieFifos")
         if zf:
             helper = (
@@ -2881,7 +2889,7 @@ for raw in sys.stdin:
             r#"[{ kind: "open", protocol: "work", data: { title: "Case 1", area: "core" } }]"#;
         install_persistent_lead(&w, r#"{ by: "all" }"#, &prof, init_cases);
 
-        let mut session = HostSession::open(world_watch_env(&w)).unwrap();
+        let mut session = HostSession::open(world_watch_env(&w)).unwrap().join_turns();
         let mut clock = ManualClock::new(TimestampMs::new(1_000));
         assert_eq!(
             run_session_pass(&mut session, &mut clock, 1_000)
@@ -2927,6 +2935,54 @@ for raw in sys.stdin:
         assert_persistent_lead_costs_and_rpc(&w, &log_path);
     }
 
+    #[test]
+    fn acp_turn_runs_off_the_pass_and_a_later_pass_collects_it() {
+        let w = World::new("acp-turn-off-pass");
+        let (log_path, hold) = (w.dir.join("acp.jsonl"), w.dir.join("hold.sock"));
+        let (exe, cfg_path) = write_fake_acp(
+            &w,
+            &json!({
+                "log": log_path.display().to_string(),
+                "pidFile": w.dir.join("agent.pid").display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("ans.json").display().to_string(),
+                "turns": [{ "sessionId": "sess-long", "holdSocket": hold.display().to_string(), "answerCase": "c-000001" }]
+            }),
+        );
+        let env = world_xdg_env_json(&w);
+        let cfg = json!({ "executable": exe, "args": [cfg_path], "env": env, "timeoutMs": 20_000 });
+        install_acp_reviewer(&w, Steps::One, &cfg.to_string());
+        let listener = UnixListener::bind(&hold).unwrap();
+        let mut session = HostSession::open(world_watch_env(&w)).unwrap();
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        assert_eq!(
+            run_session_pass(&mut session, &mut clock, 1_000)
+                .0
+                .runner_spawns,
+            1
+        );
+        let (prompted, _) = listener.accept().unwrap();
+        let st = read_seat_state_json(&w, "s-000001");
+        assert!(st["activePgid"].is_number() && st.get("launchUnresolved").is_none());
+
+        let (p2, _) = run_session_pass(&mut session, &mut clock, 2_000);
+        assert_eq!(p2.runner_spawns, 0);
+        assert_eq!(w.payloads("work-recorded").len(), 0);
+        assert_eq!(read_seat_state_json(&w, "s-000001"), st);
+
+        drop(prompted);
+        let mut session = session.join_turns();
+        run_session_pass(&mut session, &mut clock, 3_000);
+        let closed = w.payloads("seat-closed");
+        assert!(closed.iter().any(|c| c["seat_id"] == json!("s-000001")));
+        let works = w.payloads("work-recorded");
+        let got = (works[0]["outcome"].clone(), works[0]["session"].clone());
+        assert_eq!(got, (json!("done"), json!("sess-long")));
+        assert_eq!(prompt_count(&log_path), 1);
+        assert_pid_gone(&w.dir.join("agent.pid"));
+        session.close(&mut Vec::new()).unwrap();
+    }
+
     fn simulate_crashed_idle_relaunch(w: &World, seat: &str) {
         let path = w.xdg[2].join(format!("telar/acme/seats/{seat}.json"));
         let mut st: SeatRunnerState =
@@ -2948,7 +3004,7 @@ for raw in sys.stdin:
             r#"[{ kind: "open", protocol: "work", data: { title: "Case 1", area: "core" } }]"#;
         install_persistent_lead(&w, r#"{ by: "field", field: "area" }"#, &prof, init_cases);
 
-        let mut session = HostSession::open(world_watch_env(&w)).unwrap();
+        let mut session = HostSession::open(world_watch_env(&w)).unwrap().join_turns();
         let mut clock = ManualClock::new(TimestampMs::new(1_000));
         assert_eq!(
             run_session_pass(&mut session, &mut clock, 1_000)
@@ -3047,7 +3103,7 @@ for raw in sys.stdin:
         let (_, _, prof) = make_persistent_profile(&w, "acct-lead", &turns);
         install_standing_and_real_lead(&w, &prof);
 
-        let mut session = HostSession::open(world_watch_env(&w)).unwrap();
+        let mut session = HostSession::open(world_watch_env(&w)).unwrap().join_turns();
         let mut clock = ManualClock::new(TimestampMs::new(1_000));
         assert_eq!(
             run_session_pass(&mut session, &mut clock, 1_000)
@@ -3104,7 +3160,7 @@ for raw in sys.stdin:
         let (_, pid_path, prof) = make_persistent_profile(&w, "acct-lead", &turns);
         install_standing_and_real_lead(&w, &prof);
 
-        let mut session = HostSession::open(world_watch_env(&w)).unwrap();
+        let mut session = HostSession::open(world_watch_env(&w)).unwrap().join_turns();
         let mut clock = ManualClock::new(TimestampMs::new(1_000));
         assert_eq!(
             run_session_pass(&mut session, &mut clock, 1_000)
