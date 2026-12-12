@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.29.0](https://github.com/aitoroses/telar/compare/v6.28.0...v6.29.0) (2026-12-12)
+
+
+### Features
+
+* **acp:** run ACP turns off the host pass, with a per-profile turn deadline ([#612](https://github.com/aitoroses/telar/issues/612)) ([5397365](https://github.com/aitoroses/telar/commit/539736576c2f8080c19eaf75620db93da4ab2358)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+* **lint:** enforce shrink-only 1000-line file-size ratchet in telar-source-check ([#613](https://github.com/aitoroses/telar/issues/613)) ([04ce41f](https://github.com/aitoroses/telar/commit/04ce41fbd3df6a41544b74ffb260db9bf37c685e))
+
 ## [6.28.0](https://github.com/aitoroses/telar/compare/v6.27.0...v6.28.0) (2026-12-12)
 
 
