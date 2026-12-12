@@ -1,5 +1,9 @@
 #[cfg(test)]
-mod tests {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
+)]
+pub(crate) mod tests {
     use crate::host_runners::tests::World;
     use core::time::Duration;
     use serde_json::{Value, json};
@@ -100,6 +104,12 @@ for raw in sys.stdin:
             res["models"] = {"currentModelId": script["currentModelId"]}
         send({"jsonrpc": "2.0", "id": mid, "result": res})
     elif method == "session/prompt":
+        if script.get("holdSocket"):
+            import socket
+            with socket.socket(socket.AF_UNIX) as hs:
+                hs.connect(script["holdSocket"])
+                while hs.recv(64):
+                    pass
         zf = script.get("zombieFifos")
         if zf:
             helper = (
@@ -232,7 +242,7 @@ for raw in sys.stdin:
         fs::set_permissions(path, perms).unwrap();
     }
 
-    fn write_fake_acp(w: &World, script_cfg: &Value) -> (String, String) {
+    pub(crate) fn write_fake_acp(w: &World, script_cfg: &Value) -> (String, String) {
         let exe = w.bin.join("fake-acp");
         write_exec(&exe, FAKE_ACP_PY);
         let cfg_path = w.dir.join("fake-acp-cfg.json");
@@ -241,12 +251,12 @@ for raw in sys.stdin:
     }
 
     #[derive(Clone, Copy)]
-    enum Steps {
+    pub(crate) enum Steps {
         One,
         Two,
     }
 
-    fn install_acp_reviewer(w: &World, steps_kind: Steps, cfg_json: &str) {
+    pub(crate) fn install_acp_reviewer(w: &World, steps_kind: Steps, cfg_json: &str) {
         let steps = match steps_kind {
             Steps::Two => {
                 r#"states: ["open", "mid", "done"], start: "open", final: ["done"], steps: [step("step1", { from: "open", to: "mid", needs: [answer(reviewer, empty)] }), step("step2", { from: "mid", to: "done", needs: [answer(reviewer, empty)] })]"#
@@ -278,12 +288,12 @@ for raw in sys.stdin:
             .collect()
     }
 
-    fn read_seat_state_json(w: &World, seat: &str) -> Value {
+    pub(crate) fn read_seat_state_json(w: &World, seat: &str) -> Value {
         let p = w.xdg[2].join(format!("telar/acme/seats/{seat}.json"));
         serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
     }
 
-    fn telar_bin_str() -> String {
+    pub(crate) fn telar_bin_str() -> String {
         assert_cmd::cargo::cargo_bin!("telar").display().to_string()
     }
 
@@ -1645,7 +1655,7 @@ for raw in sys.stdin:
         ])
     }
 
-    fn assert_pid_gone(pid_path: &Path) {
+    pub(crate) fn assert_pid_gone(pid_path: &Path) {
         let pid: u32 = fs::read_to_string(pid_path)
             .unwrap()
             .trim()
@@ -1654,7 +1664,7 @@ for raw in sys.stdin:
         assert!(is_pgid_gone(pid), "agent pgid {pid} still alive");
     }
 
-    fn prompt_count(log_path: &Path) -> usize {
+    pub(crate) fn prompt_count(log_path: &Path) -> usize {
         read_acp_log(log_path)
             .iter()
             .filter(|e| e["method"] == "session/prompt")
@@ -2674,7 +2684,7 @@ for raw in sys.stdin:
         w.telar().arg("replay").assert().code(0);
     }
 
-    fn world_watch_env(w: &World) -> WatchEnv {
+    pub(crate) fn world_watch_env(w: &World) -> WatchEnv {
         WatchEnv {
             cwd: w.dir.clone(),
             xdg_config: w.xdg[0].clone(),
@@ -2684,7 +2694,7 @@ for raw in sys.stdin:
         }
     }
 
-    fn world_xdg_env_json(w: &World) -> Value {
+    pub(crate) fn world_xdg_env_json(w: &World) -> Value {
         json!({
             "XDG_CONFIG_HOME": w.xdg[0].display().to_string(),
             "XDG_DATA_HOME": w.xdg[1].display().to_string(),
@@ -2692,7 +2702,7 @@ for raw in sys.stdin:
         })
     }
 
-    fn run_session_pass(
+    pub(crate) fn run_session_pass(
         session: &mut HostSession,
         clock: &mut ManualClock,
         at_ms: i64,
@@ -2703,7 +2713,7 @@ for raw in sys.stdin:
         (stats, String::from_utf8(err).unwrap())
     }
 
-    fn read_turn_json(w: &World, seat: &str) -> Value {
+    pub(crate) fn read_turn_json(w: &World, seat: &str) -> Value {
         let p = w.xdg[2].join(format!("telar/acme/turns/{seat}.json"));
         serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
     }
@@ -2881,7 +2891,7 @@ for raw in sys.stdin:
             r#"[{ kind: "open", protocol: "work", data: { title: "Case 1", area: "core" } }]"#;
         install_persistent_lead(&w, r#"{ by: "all" }"#, &prof, init_cases);
 
-        let mut session = HostSession::open(world_watch_env(&w)).unwrap();
+        let mut session = HostSession::open(world_watch_env(&w)).unwrap().join_turns();
         let mut clock = ManualClock::new(TimestampMs::new(1_000));
         assert_eq!(
             run_session_pass(&mut session, &mut clock, 1_000)
@@ -2948,7 +2958,7 @@ for raw in sys.stdin:
             r#"[{ kind: "open", protocol: "work", data: { title: "Case 1", area: "core" } }]"#;
         install_persistent_lead(&w, r#"{ by: "field", field: "area" }"#, &prof, init_cases);
 
-        let mut session = HostSession::open(world_watch_env(&w)).unwrap();
+        let mut session = HostSession::open(world_watch_env(&w)).unwrap().join_turns();
         let mut clock = ManualClock::new(TimestampMs::new(1_000));
         assert_eq!(
             run_session_pass(&mut session, &mut clock, 1_000)
@@ -3047,7 +3057,7 @@ for raw in sys.stdin:
         let (_, _, prof) = make_persistent_profile(&w, "acct-lead", &turns);
         install_standing_and_real_lead(&w, &prof);
 
-        let mut session = HostSession::open(world_watch_env(&w)).unwrap();
+        let mut session = HostSession::open(world_watch_env(&w)).unwrap().join_turns();
         let mut clock = ManualClock::new(TimestampMs::new(1_000));
         assert_eq!(
             run_session_pass(&mut session, &mut clock, 1_000)
@@ -3104,7 +3114,7 @@ for raw in sys.stdin:
         let (_, pid_path, prof) = make_persistent_profile(&w, "acct-lead", &turns);
         install_standing_and_real_lead(&w, &prof);
 
-        let mut session = HostSession::open(world_watch_env(&w)).unwrap();
+        let mut session = HostSession::open(world_watch_env(&w)).unwrap().join_turns();
         let mut clock = ManualClock::new(TimestampMs::new(1_000));
         assert_eq!(
             run_session_pass(&mut session, &mut clock, 1_000)
@@ -3142,7 +3152,7 @@ for raw in sys.stdin:
         (proc_handle, pgid)
     }
 
-    fn install_owner_and_acp_reviewer(w: &World, steps_kind: Steps, cfg_json: &str) {
+    pub(crate) fn install_owner_and_acp_reviewer(w: &World, steps_kind: Steps, cfg_json: &str) {
         let steps = match steps_kind {
             Steps::Two => {
                 r#"states: ["open", "mid", "done"], start: "open", final: ["done"], steps: [step("step1", { from: "open", to: "mid", needs: [answer(reviewer, empty)] }), step("step2", { from: "mid", to: "done", needs: [answer(reviewer, empty)] })]"#
@@ -3701,21 +3711,6 @@ for raw in sys.stdin:
             w.payloads("seat-closed")
                 .iter()
                 .any(|s| s["seat_id"] == json!("s-000001"))
-        );
-    }
-
-    #[test]
-    fn acp_spawn_error_clears_unresolved_launch_marker() {
-        let w = World::new("acp-spawn-error-clears-unresolved");
-        let cfg = json!({ "executable": w.dir.join("missing-acp-bin").display().to_string(), "args": [] });
-        install_owner_and_acp_reviewer(&w, Steps::One, &cfg.to_string());
-        w.host_once();
-        let st = read_seat_state_json(&w, "s-000001");
-        assert!(st.get("launchUnresolved").is_none());
-        assert!(st.get("activePgid").is_none());
-        assert_ne!(
-            read_turn_json(&w, "s-000001")["reason"]["kind"],
-            json!("turn-exit-unproven")
         );
     }
 }

@@ -59,6 +59,7 @@ mod show;
 mod sources;
 mod status_view;
 mod suite;
+mod turn_pool;
 mod turn_review;
 mod typescript;
 mod upgrade;

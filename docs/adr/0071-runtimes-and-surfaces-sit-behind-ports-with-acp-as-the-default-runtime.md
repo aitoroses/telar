@@ -33,7 +33,7 @@ The [Part 0 ACP adapter probe](../design/acp-adapter-probe.md) proved that the m
   - `start(input)` returning a declarative `RuntimeStartSpec` (`transport: "acp"`, `executable`, `args`, `env`, `cwd`, optional `timeoutMs`)
   - `outcome(input)` mapping raw turn execution output into `TurnOutcome`
   - Optional `cancel`, `events` (in ACP `session/update` vocabulary), `resumeCmd(profile, session)`, `since`, and read-only `transcriptPath(profile, session, workspace)` for primary-source transcript inspection without copying transcripts into the trail.
-- `telar/std` ships `acpRuntime` (`telar.std/runtime/acp/1`), parametrized by `{ executable, args?, env?, model?, pricing?, transcriptDir? }`.
+- `telar/std` ships `acpRuntime` (`telar.std/runtime/acp/1`), parametrized by `{ executable, args?, env?, model?, pricing?, transcriptDir?, timeoutMs? }` (`timeoutMs` added by the amendment below).
 - `defineInstallation` accepts `runtimes: [...]`, exposing `install:runtimes`, `install:runtime-admit`, `runtime:start`, `runtime:outcome`, and `runtime:transcript-path` alongside legacy `runners` until Part 9 removes the legacy runner path.
 
 ### 3. Seat states, modes, and turn lifecycle
@@ -64,6 +64,11 @@ The [Part 0 ACP adapter probe](../design/acp-adapter-probe.md) proved that the m
 - `telar.config.ts` gains `seating.roles.<role>.profile` and `seating.roles.<role>.mode` alongside legacy `seating.runner` and `seating.roles.<role>.runner`.
 - `telar check` validates declared runtime ids (`UNKNOWN_RUNTIME`), profile `cfg` schemas, and supported modes (`INVALID_SEATING`) before `telar host` runs.
 - Legacy runners and `RuntimePlugin` runtimes coexist side by side within one installation until every role migrates.
+
+## Amendment (2026-12-12, turns run off the host pass)
+
+6. **A turn runs beside the pass, not inside it.** A reading or build runs for minutes to hours, beyond the 300 s cap on `seating.wakeTimeoutMs`, and an inline turn kept every other seat waiting. The host pass now only starts and collects turns: each turn's adapter process and ACP session run beside the pass, while `runtime:start`, `runtime:outcome` and every trail write stay on the pass. At most one turn is in flight per seat, and the pass neither starts a turn for that seat nor writes its seat state until it collects the turn. The host owns every in-flight turn until it collects it: settling, rebinding, sweeping the state of an ended seat and `runtime:end` of that seat wait for the collection. A pause under `telar host --all` or a configuration change keeps the turns and `host.lock`, starts nothing new, and collects under the configuration the turns started with; the configuration is reloaded only on a pass that starts with no turn in flight. A fatal pass error cancels every turn and waits for its worker before the host exits. A cancelled turn gets a fixed 2 s grace in every phase of its session, then the live teardown of its adapter's process group, so an adapter that stalls in `initialize` or session setup, or ignores `session/cancel`, cannot hold the host and its lock until its deadline. While a replaced binary drains, no installation starts a turn and a limited turn starts no failover. `telar host --once` collects every turn it started before it exits. The process-lifetime rules of §3 hold across passes: the launch marker is persisted before spawn and replaced by the group id after it, and after a host restart a turn whose exit is unproven leaves its seat stuck and is never relaunched.
+7. **A profile sets its own turn deadline.** `AcpRuntimeCfg` gains optional `timeoutMs`, an integer from `1_000` to `86_400_000` ms, which `acpRuntime.start` returns as `RuntimeStartSpec.timeoutMs`. A turn is bounded by that value, else by `seating.wakeTimeoutMs`, so a reviewer and a builder can have different limits. `telar check` refuses any other value. The rule's one home is [Turn-mode runtime seats](../reference/host.md#turn-mode-runtime-seats).
 
 ## Consequences
 

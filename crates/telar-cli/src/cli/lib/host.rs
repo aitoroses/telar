@@ -26,6 +26,7 @@ use super::runner_impl::InstallationWorld;
 use super::seat_identity::{is_manual_seat, manual_holder};
 use super::show::{ended_seat_ids, uncovered_debts};
 use super::sources::{SourceReports, poll_sources};
+use super::turn_pool::TurnPool;
 use super::watch::WatchEnv;
 use super::{Streams, default_evaluators, default_validators};
 use core::fmt;
@@ -49,6 +50,9 @@ use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::RunEvaluators;
 use telar_std::observe::ObserverAnswer;
 use telar_store::sqlite::{HostPassRecord, SqliteTrailStore};
+
+#[path = "host_turns.rs"]
+mod turns;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
 
@@ -138,6 +142,7 @@ pub struct HostSession {
     opened: Option<OpenedTrail>,
     reports: SourceReports,
     last_watch: Option<WatchState>,
+    turns: TurnPool,
     _lock: Option<HeldLock>,
 }
 
@@ -186,6 +191,7 @@ impl HostSession {
             opened: None,
             reports: SourceReports::default(),
             last_watch: None,
+            turns: TurnPool::default(),
             _lock: lock,
         }
     }
@@ -216,15 +222,6 @@ impl HostSession {
         self.run_pass_with_clock(&clock, err)
     }
 
-    pub fn run_pass_with_clock(
-        &mut self,
-        clock: &dyn Clock,
-        err: &mut impl Write,
-    ) -> Result<PassStats, String> {
-        let _ = self.reload_if_changed(err)?;
-        self.run_loaded_pass_with_clock(clock, err)
-    }
-
     pub(super) fn run_loaded_pass_with_clock(
         &mut self,
         clock: &dyn Clock,
@@ -249,6 +246,7 @@ impl HostSession {
             (&self.loaded, &self.home, clock),
             (&mut self.reports, err),
             self.last_watch,
+            &mut self.turns,
         ) {
             Ok(runner_spawns) => {
                 let facts_replayed = opened
@@ -289,7 +287,7 @@ impl HostSession {
             plugins,
             Some(&self.loaded.config.spec),
         )?;
-        sweep_ended_seat_roots_for_engine(&opened.engine, &self.home)?;
+        sweep_ended_seat_roots_for_engine(&opened.engine, &self.home, &self.turns)?;
         self.last_watch = Some(opened.watch_state()?);
         self.opened = Some(opened);
         Ok(0)
@@ -353,7 +351,7 @@ pub(super) fn cmd_host<O: Write, E: Write>(
     }
     let session = HostSession::from_loaded(dir.to_path_buf(), loaded, home, Some(held));
     match mode {
-        HostMode::Once => run_once(session, streams),
+        HostMode::Once => run_once(session.join_turns(), streams),
         HostMode::Loop => run_loop(session, cli_env, streams),
     }
 }
@@ -407,10 +405,10 @@ fn run_loop<O: Write, E: Write>(
     let mut watch = ExeWatch::start(&cli_env.argv);
     loop {
         if let Some(watch) = watch.as_mut() {
-            watch.reexec_if_replaced(streams.err)?;
+            session.hold_turns(watch.reexec_if_replaced(streams.err, || session.has_turns())?);
         }
         if let Err(msg) = session.run_pass_with_clock(&clock, streams.err) {
-            session.close(streams.err)?;
+            session.fail_pass(&clock, streams.err)?;
             return streams.failed(&msg);
         }
         clock.wait_interval(Duration::from_millis(session.poll_interval_ms()));
@@ -469,7 +467,7 @@ pub fn host_once_with_clock<O: Write, E: Write>(
 ) -> io::Result<ExitCode> {
     let mut streams = Streams::new(out, err, super::args::Format::Text);
     let run = || -> Result<(), String> {
-        let mut session = HostSession::open(env)?;
+        let mut session = HostSession::open(env)?.join_turns();
         let outcome = session.run_loaded_pass_with_clock(clock, streams.err);
         drop(session.close(streams.err));
         outcome.map(|_| ())
@@ -485,6 +483,7 @@ fn execute_opened_pass(
     (loaded, home, clock): (&LoadedHost, &InstallationHome, &dyn Clock),
     (reports, err): (&mut SourceReports, &mut impl Write),
     last_watch: Option<WatchState>,
+    turns: &mut TurnPool,
 ) -> Result<u64, String> {
     let config = &loaded.config;
     let keep_going = adopt_and_move_for_host(opened, (&config.spec, &loaded.module, home), || {
@@ -494,7 +493,7 @@ fn execute_opened_pass(
         return Ok(0);
     }
     let (attempted_displaced, displaced_spawns) =
-        close_displaced_seats(opened, config, home, clock, &mut *err)?;
+        close_displaced_seats(opened, (config, home, clock), &mut *err, turns)?;
     let Some(seats) = prepare_pass_state(
         opened,
         loaded,
@@ -505,12 +504,13 @@ fn execute_opened_pass(
     else {
         return Ok(displaced_spawns);
     };
-    let turn_spawns = run_seat_turn_pass(config, home, clock, (opened, &mut *err), &seats)?;
+    let pass_turns = (seats.as_slice(), &mut *turns);
+    let turn_spawns = run_seat_turn_pass(config, home, clock, (opened, &mut *err), pass_turns)?;
     let ended_spawns = close_ended_seats(
         opened,
         (config, home, clock),
         &mut *err,
-        &attempted_displaced,
+        (&attempted_displaced, turns),
         last_watch,
     )?;
     opened.persist_checkpoint_if_needed();
@@ -523,12 +523,12 @@ fn execute_opened_pass(
 
 fn close_displaced_seats(
     opened: &mut OpenedTrail,
-    config: &HostConfig,
-    home: &InstallationHome,
-    clock: &dyn Clock,
+    (config, home, clock): (&HostConfig, &InstallationHome, &dyn Clock),
     err: &mut impl Write,
+    turns: &TurnPool,
 ) -> Result<DisplacedSeats, String> {
-    let displaced = displaced_seat_ids(&opened.engine, config, home)?;
+    let mut displaced = displaced_seat_ids(&opened.engine, config, home)?;
+    displaced.retain(|sid| !turns.contains(sid.as_str()));
     if displaced.is_empty() {
         return Ok((BTreeSet::new(), 0));
     }
@@ -960,7 +960,7 @@ fn close_ended_seats(
     opened: &mut OpenedTrail,
     (config, home, clock): (&HostConfig, &InstallationHome, &dyn Clock),
     err: &mut impl Write,
-    skip: &BTreeSet<SeatId>,
+    (skip, turns): (&BTreeSet<SeatId>, &TurnPool),
     last_watch: Option<WatchState>,
 ) -> Result<u64, String> {
     let watch = opened.watch_state()?;
@@ -970,10 +970,10 @@ fn close_ended_seats(
     let _ = execute_pending_actions(opened, config, home)?;
     let ended: Vec<SeatId> = ended_seat_ids(&opened.engine)
         .into_iter()
-        .filter(|sid| !skip.contains(sid))
+        .filter(|sid| !skip.contains(sid) && !turns.cancel(sid.as_str()))
         .collect();
     if ended.is_empty() {
-        sweep_closed_seat_state(&opened.engine, home)?;
+        sweep_closed_seat_state(&opened.engine, home, turns)?;
         return Ok(0);
     }
     let spawns = end_and_settle_seats(
@@ -986,7 +986,7 @@ fn close_ended_seats(
         ),
         ended_seat_ids,
     )?;
-    sweep_closed_seat_state(&opened.engine, home)?;
+    sweep_closed_seat_state(&opened.engine, home, turns)?;
     Ok(spawns)
 }
 

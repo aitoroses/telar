@@ -1,5 +1,6 @@
 use super::home::files_for_dir;
 use super::host_runner::granted_process;
+use super::turn_pool::NewTurns;
 use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -28,12 +29,19 @@ impl ExeWatch {
         })
     }
 
-    pub(super) fn reexec_if_replaced(&mut self, err: &mut impl Write) -> io::Result<()> {
+    pub(super) fn reexec_if_replaced(
+        &mut self,
+        err: &mut impl Write,
+        turns_in_flight: impl FnOnce() -> bool,
+    ) -> io::Result<NewTurns> {
         let Ok(now) = self.files.file_identity(&self.name) else {
-            return Ok(());
+            return Ok(NewTurns::Start);
         };
         if now == self.seen {
-            return Ok(());
+            return Ok(NewTurns::Start);
+        }
+        if turns_in_flight() {
+            return Ok(NewTurns::Hold);
         }
         self.seen = now;
         let failure = exec(&self.exe, &self.argv);
@@ -42,6 +50,7 @@ impl ExeWatch {
             "HOST_REEXEC_FAILED: {} changed and could not be executed: {failure}",
             self.exe
         )
+        .map(|()| NewTurns::Start)
     }
 }
 
