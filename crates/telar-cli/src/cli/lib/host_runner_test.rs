@@ -8,14 +8,13 @@ use telar_std::host::{RunnerState, SeatRunnerState, SeatWork, StuckReason, TurnP
 pub(super) mod crash_seam {
     use super::super::acp_client::{AcpRunOut, AcpTurnHooks, run_acp_turn};
     use core::mem;
-    use core::time::Duration;
     use serde_json::Value;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::mpsc::{Receiver, Sender};
     use std::sync::{Mutex, PoisonError};
-    use telar_powers::process::StdioRequest;
+    use telar_powers::process::{LiveGroup, StdioRequest};
 
     pub(super) struct CrashPlan {
         pub(super) adapter: Option<PathBuf>,
@@ -55,8 +54,8 @@ pub(super) mod crash_seam {
             self.real.on_spawn_failed()
         }
 
-        fn on_spawn(&mut self, pgid: u32) -> Result<(), String> {
-            self.real.on_spawn(pgid)
+        fn on_spawn(&mut self, group: &LiveGroup) -> Result<(), String> {
+            self.real.on_spawn(group)
         }
 
         fn on_group_gone(&mut self) -> Result<(), String> {
@@ -69,7 +68,7 @@ pub(super) mod crash_seam {
             self.real.on_session(sid)
         }
 
-        fn cancel_requested(&mut self) -> Result<bool, String> {
+        fn cancel_requested(&self) -> bool {
             self.real.cancel_requested()
         }
     }
@@ -105,7 +104,7 @@ pub(super) mod crash_seam {
             self.real.on_spawn_failed()
         }
 
-        fn on_spawn(&mut self, _pgid: u32) -> Result<(), String> {
+        fn on_spawn(&mut self, _group: &LiveGroup) -> Result<(), String> {
             self.snapshot_seat_file()?;
             self.crashed = true;
             Err(String::from("SIMULATED_HOST_CRASH"))
@@ -122,7 +121,7 @@ pub(super) mod crash_seam {
             self.real.on_session(sid)
         }
 
-        fn cancel_requested(&mut self) -> Result<bool, String> {
+        fn cancel_requested(&self) -> bool {
             self.real.cancel_requested()
         }
     }
@@ -134,7 +133,7 @@ pub(super) mod crash_seam {
         reason = "the panic stands in for the host process dying at the crash point"
     )]
     pub(in super::super) fn drive_with_crash_plan(
-        call: (&Value, &StdioRequest, Duration),
+        call: (&Value, &StdioRequest),
         prompt: (Option<&str>, &str),
         real: &mut dyn AcpTurnHooks,
     ) -> Result<AcpRunOut, String> {
@@ -502,6 +501,8 @@ for raw in sys.stdin:
     mid, m = msg.get("id"), msg.get("method")
     if m == "initialize" and not cfg.get("stallInit"):
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}) + "\n")
+        if cfg.get("closeStdout"):
+            sys.stdout.flush(); os.close(1); sys.stdin.read(); os._exit(0)
     elif m == "session/new":
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-u1"}}) + "\n")
     elif m == "session/load":

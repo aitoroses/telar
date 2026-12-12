@@ -1,18 +1,18 @@
+mod group;
 mod run;
 
+pub use self::group::{GroupExit, LiveGroup};
 pub use self::run::{CommandOutput, CommandRequest};
 
 use core::fmt;
 use core::time::Duration;
 use rustix::io::Errno;
-use rustix::process::{
-    Pid, Signal, WaitId, WaitIdOptions, kill_process_group, test_kill_process_group, waitid,
-};
+use rustix::process::{Pid, test_kill_process_group};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 pub use std::process::ExitCode;
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -22,8 +22,6 @@ use thiserror::Error;
 
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const ESRCH: Errno = Errno::SRCH;
-const GROUP_TERM_GRACE: Duration = Duration::from_millis(20);
-const GROUP_EXIT_WAIT: Duration = Duration::from_millis(200);
 const MAX_STDERR_BYTES: usize = 65_536;
 const TERMINATE_STDERR_WAIT: Duration = Duration::from_millis(200);
 const WAIT_POLL_STEP: Duration = Duration::from_millis(5);
@@ -94,6 +92,43 @@ impl CallDeadline {
 
     pub(super) const fn instant(&self) -> Option<Instant> {
         self.deadline
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Limit {
+    Until(CallDeadline),
+    Teardown,
+}
+
+impl Limit {
+    fn within(timeout: Duration) -> Self {
+        Self::Until(CallDeadline::start(timeout))
+    }
+
+    fn remaining(self) -> Option<Duration> {
+        match self {
+            Self::Until(dl) => Some(dl.remaining()),
+            Self::Teardown => None,
+        }
+    }
+
+    fn expired(self) -> bool {
+        self.remaining().is_some_and(|rem| rem.is_zero())
+    }
+
+    const fn timeout(self) -> Duration {
+        match self {
+            Self::Until(dl) => dl.timeout,
+            Self::Teardown => Duration::ZERO,
+        }
+    }
+
+    fn recv<T>(self, rx: &Receiver<T>) -> Result<T, RecvTimeoutError> {
+        self.remaining().map_or_else(
+            || rx.recv().map_err(RecvTimeoutError::from),
+            |rem| rx.recv_timeout(rem),
+        )
     }
 }
 
@@ -318,13 +353,12 @@ enum DrainStatus {
 }
 
 pub struct GrantedStdioProcess {
-    child: Option<Child>,
+    group: LiveGroup,
     stdin_tx: Option<mpsc::Sender<StdinWrite>>,
     stdout_rx: Receiver<LineMessage>,
     stderr_eof_rx: Option<Receiver<()>>,
     stderr_buf: Arc<Mutex<Vec<u8>>>,
     captured_stderr: String,
-    group_gone: bool,
 }
 
 impl fmt::Debug for GrantedStdioProcess {
@@ -343,25 +377,21 @@ impl Drop for GrantedStdioProcess {
 impl GrantedStdioProcess {
     #[must_use]
     pub fn pgid(&self) -> Option<u32> {
-        self.child.as_ref().map(Child::id)
+        self.group.unreaped_pgid()
     }
 
     #[must_use]
-    pub const fn is_group_gone(&self) -> bool {
-        self.group_gone
+    pub fn group_handle(&self) -> LiveGroup {
+        self.group.clone()
+    }
+
+    fn group_gone(&self) -> bool {
+        self.group.exit() == Some(GroupExit::Gone)
     }
 
     pub fn terminate_group(&mut self) -> bool {
         let _ = self.terminate_and_collect();
-        self.group_gone
-    }
-
-    pub fn shutdown_group(&mut self, timeout: Duration) -> bool {
-        if self.child.is_none() {
-            return self.group_gone;
-        }
-        drop(self.close_and_collect_timeout(timeout));
-        self.group_gone
+        self.group_gone()
     }
 
     pub fn write_line(&mut self, line: &str) -> Result<(), ProcessError> {
@@ -381,6 +411,14 @@ impl GrantedStdioProcess {
         line: &str,
         deadline: CallDeadline,
     ) -> Result<(), ProcessError> {
+        self.write_frame(line, Limit::Until(deadline))
+    }
+
+    pub fn write_line_until_teardown(&mut self, line: &str) -> Result<(), ProcessError> {
+        self.write_frame(line, Limit::Teardown)
+    }
+
+    fn write_frame(&mut self, line: &str, limit: Limit) -> Result<(), ProcessError> {
         if line.contains('\n') || line.contains('\r') {
             return Err(ProcessError::InvalidLine {
                 message: String::from("frame line must not contain CR or LF"),
@@ -392,9 +430,8 @@ impl GrantedStdioProcess {
                 stderr: self.captured_stderr.clone(),
             });
         };
-        let remaining = remaining_until(deadline.deadline);
-        if remaining.is_zero() {
-            return Err(self.timed_out_error(deadline.timeout));
+        if limit.expired() {
+            return Err(self.timed_out_error(limit.timeout()));
         }
         let mut payload = Vec::with_capacity(line.len().saturating_add(1));
         payload.extend_from_slice(line.as_bytes());
@@ -403,13 +440,13 @@ impl GrantedStdioProcess {
         if stdin_tx.send(StdinWrite { payload, done_tx }).is_err() {
             return Err(self.io_error(String::from("stdin writer exited")));
         }
-        match done_rx.recv_timeout(remaining) {
+        match limit.recv(&done_rx) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(message)) => Err(self.io_error(message)),
             Err(RecvTimeoutError::Disconnected) => {
                 Err(self.io_error(String::from("stdin writer exited")))
             }
-            Err(RecvTimeoutError::Timeout) => Err(self.timed_out_error(deadline.timeout)),
+            Err(RecvTimeoutError::Timeout) => Err(self.timed_out_error(limit.timeout())),
         }
     }
 
@@ -432,7 +469,7 @@ impl GrantedStdioProcess {
         match self.stdout_rx.recv_timeout(remaining) {
             Ok(Ok(Some(line))) => Ok(Some(line)),
             Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => {
-                self.handle_eof(deadline.deadline, deadline.timeout)
+                self.handle_eof(Limit::Until(deadline))
             }
             Ok(Err(message)) => {
                 let _ = self.terminate_and_collect();
@@ -445,19 +482,11 @@ impl GrantedStdioProcess {
         }
     }
 
-    pub fn poll_line_before(
-        &mut self,
-        wait: Duration,
-        deadline: CallDeadline,
-    ) -> Result<LinePoll, ProcessError> {
-        let remaining = remaining_until(deadline.deadline);
-        if remaining.is_zero() {
-            return Err(self.timed_out_error(deadline.timeout));
-        }
-        match self.stdout_rx.recv_timeout(remaining.min(wait)) {
+    pub fn poll_line_until_teardown(&mut self, wait: Duration) -> Result<LinePoll, ProcessError> {
+        match self.stdout_rx.recv_timeout(wait) {
             Ok(Ok(Some(line))) => Ok(LinePoll::Line(line)),
             Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => {
-                self.handle_eof(deadline.deadline, deadline.timeout)?;
+                self.handle_eof(Limit::Teardown)?;
                 Ok(LinePoll::Eof)
             }
             Ok(Err(message)) => {
@@ -467,13 +496,7 @@ impl GrantedStdioProcess {
                     stderr: self.captured_stderr.clone(),
                 })
             }
-            Err(RecvTimeoutError::Timeout) => {
-                if remaining_until(deadline.deadline).is_zero() {
-                    Err(self.timed_out_error(deadline.timeout))
-                } else {
-                    Ok(LinePoll::Pending)
-                }
-            }
+            Err(RecvTimeoutError::Timeout) => Ok(LinePoll::Pending),
         }
     }
 
@@ -493,8 +516,8 @@ impl GrantedStdioProcess {
         timeout: Duration,
     ) -> Result<ProcessShutdown, ProcessError> {
         self.stdin_tx = None;
-        let deadline = Instant::now().checked_add(timeout);
-        let trailing_stdout = match self.drain_stdout_until(deadline) {
+        let limit = Limit::within(timeout);
+        let trailing_stdout = match self.drain_stdout_until(limit) {
             DrainStatus::Done(lines) => lines,
             DrainStatus::IoError(message) => {
                 let _ = self.terminate_and_collect();
@@ -505,14 +528,14 @@ impl GrantedStdioProcess {
             }
             DrainStatus::TimedOut => return Err(self.timed_out_error(timeout)),
         };
-        if !self.collect_stderr_until(deadline) || self.wait_leader_unreaped(deadline).is_err() {
+        if !self.collect_stderr_until(limit) || self.wait_leader_unreaped(limit).is_err() {
             return Err(self.timed_out_error(timeout));
         }
         match self.finish_group_shutdown() {
             Some(st) if st.success() => Ok(ProcessShutdown {
                 exit_code: st.code().unwrap_or(0),
                 trailing_stdout,
-                group_gone: self.group_gone,
+                group_gone: self.group_gone(),
             }),
             Some(st) => Err(ProcessError::Crashed {
                 exit_code: st.code(),
@@ -521,7 +544,7 @@ impl GrantedStdioProcess {
             None => Ok(ProcessShutdown {
                 exit_code: 0,
                 trailing_stdout,
-                group_gone: self.group_gone,
+                group_gone: self.group_gone(),
             }),
         }
     }
@@ -547,10 +570,10 @@ impl GrantedStdioProcess {
         }
     }
 
-    fn drain_stdout_until(&self, deadline: Option<Instant>) -> DrainStatus {
+    fn drain_stdout_until(&self, limit: Limit) -> DrainStatus {
         let mut lines = Vec::new();
         loop {
-            match self.stdout_rx.recv_timeout(remaining_until(deadline)) {
+            match limit.recv(&self.stdout_rx) {
                 Ok(Ok(Some(line))) => lines.push(line),
                 Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => {
                     return DrainStatus::Done(lines);
@@ -561,9 +584,9 @@ impl GrantedStdioProcess {
         }
     }
 
-    fn collect_stderr_until(&mut self, deadline: Option<Instant>) -> bool {
+    fn collect_stderr_until(&mut self, limit: Limit) -> bool {
         let finished = if let Some(rx) = self.stderr_eof_rx.take() {
-            match rx.recv_timeout(remaining_until(deadline)) {
+            match limit.recv(&rx) {
                 Ok(()) | Err(RecvTimeoutError::Disconnected) => true,
                 Err(RecvTimeoutError::Timeout) => {
                     self.stderr_eof_rx = Some(rx);
@@ -579,13 +602,9 @@ impl GrantedStdioProcess {
         finished
     }
 
-    fn handle_eof(
-        &mut self,
-        deadline: Option<Instant>,
-        timeout: Duration,
-    ) -> Result<Option<String>, ProcessError> {
-        if !self.collect_stderr_until(deadline) || self.wait_leader_unreaped(deadline).is_err() {
-            return Err(self.timed_out_error(timeout));
+    fn handle_eof(&mut self, limit: Limit) -> Result<Option<String>, ProcessError> {
+        if !self.collect_stderr_until(limit) || self.wait_leader_unreaped(limit).is_err() {
+            return Err(self.timed_out_error(limit.timeout()));
         }
         match self.finish_group_shutdown() {
             Some(st) if !st.success() => Err(ProcessError::Crashed {
@@ -596,22 +615,13 @@ impl GrantedStdioProcess {
         }
     }
 
-    fn leader_exited_unreaped(&self) -> Option<bool> {
-        let pid = self.child.as_ref().and_then(|c| raw_pgid(c.id()))?;
-        let opts = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-        match waitid(WaitId::Pid(pid), opts) {
-            Ok(Some(_)) | Err(_) => Some(true),
-            Ok(None) => Some(false),
-        }
-    }
-
-    fn wait_leader_unreaped(&self, deadline: Option<Instant>) -> Result<(), ()> {
+    fn wait_leader_unreaped(&self, limit: Limit) -> Result<(), ()> {
         loop {
-            match self.leader_exited_unreaped() {
+            match self.group.leader_exited_unreaped() {
                 None | Some(true) => return Ok(()),
                 Some(false) => {}
             }
-            let rem = remaining_until(deadline);
+            let rem = limit.remaining().unwrap_or(WAIT_POLL_STEP);
             if rem.is_zero() {
                 return Err(());
             }
@@ -619,35 +629,14 @@ impl GrantedStdioProcess {
         }
     }
 
-    fn send_live_group(&self, sig: Signal) {
-        if let Some(pid) = self.child.as_ref().and_then(|c| raw_pgid(c.id())) {
-            match kill_process_group(pid, sig) {
-                Ok(()) | Err(_) => {}
-            }
-        }
-    }
-
-    fn finish_group_shutdown(&mut self) -> Option<ExitStatus> {
-        let pgid = self.child.as_ref()?.id();
-        self.send_live_group(Signal::TERM);
-        let grace_end = Instant::now().checked_add(GROUP_TERM_GRACE);
-        match self.wait_leader_unreaped(grace_end) {
-            Ok(()) | Err(()) => {}
-        }
-        let rem = remaining_until(grace_end);
-        if !rem.is_zero() {
-            wait_step(rem);
-        }
-        self.send_live_group(Signal::KILL);
-        let status = self.child.take().and_then(|mut child| child.wait().ok());
-        self.group_gone = poll_pgid_gone(pgid, GROUP_EXIT_WAIT);
-        status
+    fn finish_group_shutdown(&self) -> Option<ExitStatus> {
+        self.group.reap().1
     }
 
     fn terminate_and_collect(&mut self) -> Option<ExitStatus> {
         self.stdin_tx = None;
         let status = self.finish_group_shutdown();
-        let _ = self.collect_stderr_until(Instant::now().checked_add(TERMINATE_STDERR_WAIT));
+        let _ = self.collect_stderr_until(Limit::within(TERMINATE_STDERR_WAIT));
         status
     }
 }
@@ -711,13 +700,12 @@ fn spawn_verified(
         });
     }
     Ok(GrantedStdioProcess {
-        child: Some(child),
+        group: LiveGroup::new(child),
         stdin_tx,
         stdout_rx,
         stderr_eof_rx: Some(stderr_eof_rx),
         stderr_buf,
         captured_stderr: String::new(),
-        group_gone: false,
     })
 }
 

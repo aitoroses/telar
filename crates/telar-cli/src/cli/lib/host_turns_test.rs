@@ -4,7 +4,7 @@ mod pool {
     use crate::cli::lib::args::Format;
     use crate::cli::lib::home::InstallationHome;
     use crate::cli::lib::host::{
-        HostMode, HostSession, cmd_host, ensure_trail_initialized, load_host_state,
+        HostMode, HostSession, cmd_host, ensure_trail_initialized, hold_host_lock, load_host_state,
     };
     use crate::cli::lib::host_runner_test::unresolved_launch_crash::{
         gated_team, hold_after_group_gone, session_pass, test_cli_env, work_recorded,
@@ -102,6 +102,11 @@ mod pool {
         assert_fatal_pass_ends_turn("host-pass-error-stall-init", "stallInit");
     }
 
+    #[test]
+    fn acp_fatal_pass_error_tears_down_stalled_turn_before_lock_release() {
+        assert_fatal_pass_ends_turn("host-pass-error-stdout-closed", "closeStdout");
+    }
+
     fn assert_fatal_pass_ends_turn(label: &str, behaviour: &str) {
         let root = scratch(label).unwrap();
         let env = test_cli_env(&root);
@@ -123,5 +128,6 @@ mod pool {
         let state = home.read_seat_state("s-000001").unwrap();
         assert!(state.active_pgid.is_none() && !state.launch_unresolved);
         assert_eq!(work_recorded(&home), 1);
+        assert!(hold_host_lock(&home).is_ok());
     }
 }

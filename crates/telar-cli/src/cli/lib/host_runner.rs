@@ -16,7 +16,6 @@ use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
 use super::seat_identity::is_manual_seat;
 use super::turn_pool::{TurnMeta, TurnPool, WorkerDone, WorkerTurn};
-use core::time::Duration;
 use core::{mem, slice};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
