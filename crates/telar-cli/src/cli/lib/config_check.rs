@@ -2,6 +2,7 @@ use super::args::Format;
 use super::case_moves::{
     format_adoption_delta, move_lines, trail_open_failure, verify_displaced_with_module,
 };
+use super::config::parse_seating;
 use super::configuration::{
     ConfigFailure, ScenarioPlugins, admitted_config_with, check_refusal, installation_call,
 };
@@ -25,9 +26,9 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
-use telar_core::case::{AdoptionPlan, Refusal};
+use telar_core::case::Refusal;
 use telar_core::protocol::{
-    CasesSpec, DisplaySectionSpec, InstallationSpec, Namespace, RosterSpec,
+    CasesSpec, DisplaySectionSpec, InstallationSpec, Namespace, RosterSpec, parse_exact_json,
 };
 use telar_js::{JsNetworkBridge, VerifiedModule};
 use telar_powers::process::{CallDeadline, ExitCode};
@@ -339,9 +340,9 @@ fn check_config(
     let scenario_count = run_pack(&admitted.raw_spec, &admitted.config, pack, &plugins)?;
     let (delta_lines, stuck_lines) = check_trail_compatibility(
         (&admitted.name, &admitted.spec, &admitted.module),
+        &admitted.config,
         &plugins.default,
-        options.registered_home,
-        cli_env,
+        (options.registered_home, cli_env),
         err,
     )?;
     let warnings = collect_check_warnings(
@@ -593,9 +594,9 @@ fn validate_section_show(
 
 fn check_trail_compatibility(
     (name, spec, module): (&Namespace, &InstallationSpec, &VerifiedModule),
+    config: &Value,
     plugin_set: &PluginSet,
-    registered_home: Option<&InstallationHome>,
-    cli_env: &CliEnv,
+    (registered_home, cli_env): (Option<&InstallationHome>, &CliEnv),
     err: &mut impl Write,
 ) -> Result<DeltaAndStuckLines, ConfigFailure> {
     let home = match registered_home {
@@ -610,15 +611,15 @@ fn check_trail_compatibility(
         Ok(true) => {}
         Err(msg) => return Err(ConfigFailure::Failed(msg)),
     }
+    let seating = parse_exact_json(&config.to_string())
+        .ok()
+        .and_then(|exact| parse_seating(exact.get("seating")).ok())
+        .unwrap_or_default();
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(plugin_set))));
     let opened = open_trail_with(&home, TrailMode::ReadOnly, plugins, Some(spec))
         .map_err(trail_open_failure)?;
     let plan = opened.engine.plan_adoption(spec);
-    let preflight = if plan.as_ref().is_ok_and(AdoptionPlan::has_changes) {
-        verify_displaced_with_module(module, &home, &opened)
-    } else {
-        Ok(None)
-    };
+    let preflight = verify_displaced_with_module(module, &home, &opened, Some(&seating));
     let observers = verify_open_case_observers(module, &opened);
     let stuck = stuck_cases(&opened.engine, &home.read_gate_faults(err));
     let prepared = prepare_moves(&opened.engine, &opened.plugins, spec.cases());

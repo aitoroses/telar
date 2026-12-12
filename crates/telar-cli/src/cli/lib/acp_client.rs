@@ -1,11 +1,13 @@
 use super::config::ProfileConfig;
 use super::home::{SeatRootPaths, same_dir};
-use super::host_runner::granted_process;
+use super::host_runner::{current_telar_bin, granted_process};
 use super::runner_impl::{RunnerRegistry, now_utc_ms};
 use core::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::env;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use telar_core::case::Engine;
 use telar_core::protocol::{
@@ -98,8 +100,7 @@ pub(super) fn prepare_acp_turn<S: TrailStore, C: Clock>(
         return Err(String::from("runtime:start missing executable"));
     }
     apply_seat_root_env(&mut s.env, seat_root, shared_caches);
-    let sid = format!("{}/{}", seat.installation, seat.seat);
-    s.env.insert(String::from("TELAR_SEAT"), sid);
+    apply_telar_env(&mut s.env, seat)?;
     let cwd = s
         .cwd
         .filter(|x| !x.is_empty())
@@ -113,6 +114,42 @@ pub(super) fn prepare_acp_turn<S: TrailStore, C: Clock>(
         cwd: Some(cwd),
     };
     Ok((pv, req, dl))
+}
+
+fn apply_telar_env(env: &mut BTreeMap<String, String>, seat: &SeatRef) -> Result<(), String> {
+    let telar_bin = current_telar_bin()?;
+    let sid = format!("{}/{}", seat.installation, seat.seat);
+    env.insert(String::from("TELAR_SEAT"), sid);
+    env.insert(String::from("TELAR_BIN"), telar_bin.clone());
+    ensure_telar_on_path(env, Path::new(&telar_bin));
+    Ok(())
+}
+
+fn ensure_telar_on_path(env: &mut BTreeMap<String, String>, telar_bin: &Path) {
+    let custom = match env.get("PATH") {
+        Some(raw) if raw.is_empty() => {
+            env.remove("PATH");
+            None
+        }
+        Some(raw) => Some(OsString::from(raw)),
+        None => None,
+    };
+    let Some(bin_dir) = telar_bin.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    let existing = custom.or_else(|| env::var_os("PATH"));
+    let mut dirs: Vec<PathBuf> = existing
+        .as_deref()
+        .map_or_else(Vec::new, |p| env::split_paths(p).collect());
+    if dirs.iter().any(|d| d == bin_dir) {
+        return;
+    }
+    dirs.insert(0, bin_dir.to_path_buf());
+    if let Ok(joined) = env::join_paths(dirs)
+        && let Ok(text) = joined.into_string()
+    {
+        env.insert(String::from("PATH"), text);
+    }
 }
 
 fn apply_seat_root_env(

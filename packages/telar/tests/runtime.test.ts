@@ -327,6 +327,32 @@ describe("RuntimePlugin SDK and acpRuntime", () => {
       reason: "account quota reached",
     });
 
+    const pricedProfile: Profile<AcpRuntimeCfg> = {
+      runtime: ACP_RUNTIME_ID,
+      account: "acct-1",
+      cfg: { executable: "agy", pricing: { "model-a": { input: 2, output: 10 } } },
+    };
+    const fromStopWithUsage = acpRuntime.outcome({
+      profile: pricedProfile,
+      session: "sess-lim-usage",
+      text: "",
+      currentModel: "model-a",
+      promptResult: {
+        stopReason: "rate_limited",
+        retryAfter: "2026-12-12T04:00:00Z",
+        reason: "account quota reached",
+        usage: { inputTokens: 500, outputTokens: 100 },
+      },
+    });
+    expect(fromStopWithUsage).toEqual({
+      kind: "limited",
+      session: "sess-lim-usage",
+      retryAfter: "2026-12-12T04:00:00Z",
+      reason: "account quota reached",
+      usage: { input: 500, output: 100 },
+      costUsd: 0.002,
+    });
+
     const fromErr = acpRuntime.outcome({
       profile,
       session: "sess-lim-2",
@@ -356,6 +382,55 @@ describe("RuntimePlugin SDK and acpRuntime", () => {
       session: "sess-lim-3",
       retryAfter: "2026-12-12T04:10:00Z",
       reason: "Request failed",
+    });
+
+    const fromStructuredUsage = acpRuntime.dispatch("runtime:outcome", {
+      profile: pricedProfile,
+      session: "sess-lim-4",
+      text: "",
+      currentModel: "model-a",
+      error: "ACP_RPC_ERROR[429]: Too Many Requests",
+      rpcError: {
+        code: 429,
+        message: "Too Many Requests",
+        data: {
+          retryAfter: "2026-12-12T04:15:00Z",
+          usage: { inputTokens: 500, outputTokens: 100 },
+        },
+      },
+    });
+    expect(fromStructuredUsage).toEqual({
+      kind: "limited",
+      session: "sess-lim-4",
+      retryAfter: "2026-12-12T04:15:00Z",
+      reason: "ACP_RPC_ERROR[429]: Too Many Requests",
+      usage: { input: 500, output: 100 },
+      costUsd: 0.002,
+    });
+
+    const fromFlatErrorData = acpRuntime.dispatch("runtime:outcome", {
+      profile: pricedProfile,
+      session: "sess-lim-5",
+      text: "",
+      currentModel: "model-a",
+      error: "ACP_RPC_ERROR[429]: Too Many Requests",
+      rpcError: {
+        code: 429,
+        message: "Too Many Requests",
+        data: {
+          retryAfter: "2026-12-12T04:20:00Z",
+          inputTokens: 500,
+          outputTokens: 100,
+        },
+      },
+    });
+    expect(fromFlatErrorData).toEqual({
+      kind: "limited",
+      session: "sess-lim-5",
+      retryAfter: "2026-12-12T04:20:00Z",
+      reason: "ACP_RPC_ERROR[429]: Too Many Requests",
+      usage: { input: 500, output: 100 },
+      costUsd: 0.002,
     });
   });
 

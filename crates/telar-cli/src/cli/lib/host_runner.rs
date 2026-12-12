@@ -3,7 +3,7 @@ use super::acp_client::{
     prepare_acp_turn, run_acp_turn,
 };
 use super::ask::find_seat_ask_since;
-use super::config::{HostConfig, ProfileConfig, SeatingMode};
+use super::config::{HostConfig, ProfileConfig, SeatingConfig, SeatingMode};
 use super::draft::{OpenedTrail, engine_err};
 use super::home::{
     GateFault, GateFaultMap, InstallationHome, LegacyStuckNotice, RUNNER_ERRORS,
@@ -915,8 +915,116 @@ fn missing_stored_route_refusal(sid: &SeatId, ref_id: &str) -> Refusal {
     )
 }
 
+fn seat_has_legacy_holder(engine: &Engine<SqliteTrailStore, ManualClock>, sid: &SeatId) -> bool {
+    engine.seats().get(sid).is_some_and(|rec| {
+        NonEmptyString::new("runner").is_ok_and(|key| rec.holder().contains_key(&key))
+    })
+}
+
+fn is_manual_in_seating(seating: &SeatingConfig, role: &str) -> bool {
+    seating
+        .roles
+        .get(role)
+        .is_some_and(|r| r.mode == SeatingMode::Manual)
+}
+
+fn seat_has_runtime_provenance(rec: &SeatRecord, state: &SeatRunnerState) -> bool {
+    let get = |k: &str| {
+        NonEmptyString::new(k)
+            .ok()
+            .and_then(|key| rec.holder().get(&key))
+            .map(NonEmptyString::as_str)
+    };
+    if get("runner").is_some() {
+        return false;
+    }
+    if !state.profile_sessions.is_empty() {
+        return true;
+    }
+    get("runtime").is_some_and(|rt| rt.contains("/runtime/")) && get("account").is_some()
+}
+
+fn seat_is_runner_runtime_migrated(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    home: &InstallationHome,
+    seating: &SeatingConfig,
+    routes: &BTreeMap<String, SeatRunnerEntry>,
+    (sid, rec): (&SeatId, &SeatRecord),
+) -> Result<bool, String> {
+    let role = rec.role().as_str();
+    if rec.as_active().is_none() || is_manual_in_seating(seating, role) {
+        return Ok(false);
+    }
+    let configured_is_runtime = !seating.effective_profiles(role).is_empty();
+    if let Some(entry) = routes.get(sid.as_str()) {
+        return Ok(entry.primary.runner.contains("/runtime/") != configured_is_runtime);
+    }
+    let state = read_seat_state(home, sid.as_str())?;
+    let has_ref = recorded_ref(engine, sid).is_some()
+        || state.legacy_ref.is_some()
+        || state.lost_ref.is_some();
+    if !has_ref {
+        return Ok(false);
+    }
+    Ok(seat_has_runtime_provenance(rec, &state) != configured_is_runtime)
+}
+
+pub(super) fn displaced_seat_ids_for_seating(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    seating: &SeatingConfig,
+    home: &InstallationHome,
+) -> Result<Vec<SeatId>, String> {
+    let mut ids: BTreeSet<SeatId> = engine.mismatched_seat_ids().into_iter().collect();
+    let routes = home.read_seat_runners()?;
+    for (sid, rec) in engine.seats() {
+        if seat_is_runner_runtime_migrated(engine, home, seating, &routes, (sid, rec))? {
+            ids.insert(sid.clone());
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+
+pub(super) fn displaced_seat_ids(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    config: &HostConfig,
+    home: &InstallationHome,
+) -> Result<Vec<SeatId>, String> {
+    displaced_seat_ids_for_seating(engine, &config.seating, home)
+}
+
+fn fallback_cleanup_route(
+    ctx: &CleanupCtx<'_>,
+    trail: &OpenedTrail,
+    sid: &SeatId,
+    role: &str,
+) -> Option<SeatRunnerRoute> {
+    if is_manual_role(ctx.config, role) {
+        return None;
+    }
+    if let Some(runner) = ctx.config.seating.effective_runner(role) {
+        return Some(SeatRunnerRoute {
+            runner: runner.to_owned(),
+            options: ctx.config.seating.effective_options(role),
+        });
+    }
+    if seat_has_legacy_holder(&trail.engine, sid)
+        && let Some(runner) = ctx.config.seating.runner.as_deref()
+    {
+        return Some(SeatRunnerRoute {
+            runner: runner.to_owned(),
+            options: ctx.config.seating.options.clone(),
+        });
+    }
+    let runner = seat_runner_id(ctx.config, role)?;
+    Some(SeatRunnerRoute {
+        runner: runner.to_owned(),
+        options: BTreeMap::new(),
+    })
+}
+
 fn resolve_cleanup_route(
     ctx: &CleanupCtx<'_>,
+    trail: &OpenedTrail,
     (sid, role, ref_id): (&SeatId, &str, &str),
     policy: RoutePolicy,
 ) -> Result<SeatRunnerEntry, String> {
@@ -925,13 +1033,9 @@ fn resolve_cleanup_route(
     }
     let path = format!("seating.roles.{role}.runner");
     let route = if matches!(policy, RoutePolicy::AllowCurrentSeating)
-        && !is_manual_role(ctx.config, role)
-        && let Some(runner) = seat_runner_id(ctx.config, role)
+        && let Some(route) = fallback_cleanup_route(ctx, trail, sid, role)
     {
-        SeatRunnerRoute {
-            runner: runner.to_owned(),
-            options: ctx.config.seating.effective_options(role),
-        }
+        route
     } else if matches!(policy, RoutePolicy::RequireStored) {
         return Err(render_refusal(&missing_stored_route_refusal(sid, ref_id)));
     } else {
@@ -943,12 +1047,16 @@ fn resolve_cleanup_route(
 pub(super) fn check_displaced_cleanup_routes<V>(
     home: &InstallationHome,
     trail: &OpenedTrail,
+    seating: Option<&SeatingConfig>,
     mut verify_route: V,
 ) -> Result<Option<Refusal>, String>
 where
     V: FnMut(&str, &SeatRunnerRoute) -> Result<(), String>,
 {
-    let displaced = trail.engine.mismatched_seat_ids();
+    let displaced = match seating {
+        Some(cfg) => displaced_seat_ids_for_seating(&trail.engine, cfg, home)?,
+        None => trail.engine.mismatched_seat_ids(),
+    };
     if displaced.is_empty() {
         return Ok(None);
     }
@@ -1154,7 +1262,7 @@ fn end_live_seat(
     {
         return Ok(false);
     }
-    let mut entry = resolve_cleanup_route(ctx, (sid, &role, ref_id), policy)?;
+    let mut entry = resolve_cleanup_route(ctx, trail, (sid, &role, ref_id), policy)?;
     let target = (sid, role.as_str(), &binding);
     let mut failures = Vec::new();
     for route in mem::take(&mut entry.pending_cleanup) {
@@ -1633,6 +1741,9 @@ fn profile_session_ref(
     let holder = ctx.trail.engine.seats().get(&seat_id)?.holder();
     let get = |k: &str| NonEmptyString::new(k).ok().and_then(|key| holder.get(&key));
     let ref_val = get("ref")?.as_str();
+    if get("runner").is_some() {
+        return None;
+    }
     let rt = get("runtime").map(NonEmptyString::as_str);
     let acct = get("account").map(NonEmptyString::as_str);
     let matches = (rt == Some(profile.runtime.as_str()) && acct == Some(profile.account.as_str()))
@@ -2007,7 +2118,7 @@ fn begin_runtime_turn(
         &ctx.seat.id,
         &SeatRunnerRoute {
             runner: profile.runtime.clone(),
-            options: ctx.options.clone(),
+            options: BTreeMap::new(),
         },
     )?;
     Ok(rec)
@@ -3012,7 +3123,7 @@ fn build_followup_prompt(
     ))
 }
 
-fn current_telar_bin() -> Result<String, String> {
+pub(super) fn current_telar_bin() -> Result<String, String> {
     let exe = env::current_exe()
         .map_err(|e| format!("HOST_ERROR: cannot resolve current telar binary: {e}"))?;
     exe.to_str()

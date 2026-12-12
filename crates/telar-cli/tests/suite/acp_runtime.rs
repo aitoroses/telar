@@ -67,6 +67,8 @@ for raw in sys.stdin:
             "TEMP": os.environ.get("TEMP", ""),
             "TMP": os.environ.get("TMP", ""),
             "XDG_CACHE_HOME": os.environ.get("XDG_CACHE_HOME", ""),
+            "PATH": os.environ.get("PATH", ""),
+            "TELAR_BIN": os.environ.get("TELAR_BIN", ""),
         },
     })
     if method == "initialize":
@@ -138,21 +140,24 @@ for raw in sys.stdin:
         if script.get("writeCacheFile"):
             with open(os.path.join(os.environ["XDG_CACHE_HOME"], script["writeCacheFile"]), "w", encoding="utf-8") as cf:
                 cf.write("fresh")
+        for check_cmd in script.get("runChecks", []):
+            chk = subprocess.run(check_cmd, check=True, capture_output=True, text=True)
+            log({"checkCmd": check_cmd, "stdout": chk.stdout.strip()})
         if script.get("answerCase"):
-            telar_bin = cfg["telarBin"]
+            telar_bin = cfg.get("telarBin", "telar")
             ans_path = cfg["answerFile"]
             with open(ans_path, "w", encoding="utf-8") as af:
                 json.dump(script.get("answerPayload", {}), af)
             subprocess.run([telar_bin, "answer", script["answerCase"], ans_path], check=True)
         elif script.get("answerBySeat") and os.environ.get("TELAR_SEAT", "") in script["answerBySeat"]:
-            telar_bin = cfg["telarBin"]
+            telar_bin = cfg.get("telarBin", "telar")
             ans_path = cfg["answerFile"]
             with open(ans_path, "w", encoding="utf-8") as af:
                 json.dump({}, af)
             subprocess.run([telar_bin, "answer", script["answerBySeat"][os.environ["TELAR_SEAT"]], ans_path], check=True)
         stop_reason = script.get("stopReason", "end_turn")
         if script.get("askQuestion"):
-            telar_bin = cfg["telarBin"]
+            telar_bin = cfg.get("telarBin", "telar")
             ask_out = subprocess.run(
                 [telar_bin, "ask", script["askQuestion"]],
                 check=True,
@@ -2082,6 +2087,529 @@ for raw in sys.stdin:
                 .iter()
                 .any(|wk| wk["work_id"].as_str().is_some_and(|s| s.starts_with("lw-")))
         );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    const MIXED_VERIFIER_TMPL: &str = concat!(
+        "import { answer, contract, defineClass, defineInstallation, defineRunner, fields, installation, protocol, role, RunnerError, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { acpRuntime } from \"telar/std\";\n",
+        "const worker = role(\"worker\", { view: \"all\" });\n",
+        "const verifier = role(\"verifier\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [worker, verifier] });\n",
+        "const empty = contract(\"empty\", {});\n",
+        "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(worker, empty)] })] });\n",
+        "const verify = protocol(\"verify\", { data: fields({ title: t.string({ nonEmpty: true }) }), __V_STEPS__ });\n",
+        "const optSchema: StandardSchema<{ readonly tag: string }> = { \"~standard\": { version: 1, vendor: \"acme\", validate(raw) { if (typeof raw !== \"object\" || raw === null || Array.isArray(raw)) return { issues: [{ path: [], message: \"object\" }] }; const rec = raw as Record<string, unknown>; const unk = Object.keys(rec).find((k) => k !== \"tag\"); if (unk) return { issues: [{ path: [unk], message: \"unknown\" }] }; if (typeof rec[\"tag\"] !== \"string\" || !rec[\"tag\"]) return { issues: [{ path: [\"tag\"], message: \"tag required\" }] }; return { value: { tag: rec[\"tag\"] } }; } } };\n",
+        "const legacy = defineRunner({\n",
+        "  id: \"acme/runner/fake/1\",\n",
+        "  options: optSchema,\n",
+        "  wake({ seat, options }, powers) { const prev = powers.files.read(\"logs\", \"legacy.jsonl\") ?? \"\"; powers.files.write(\"logs\", \"legacy.jsonl\", prev + JSON.stringify({ op: \"wake\", runner: \"fake\", seat: seat.seat, role: seat.role, tag: options.tag }) + \"\\n\"); return { ref: `legacy-${seat.seat}`, state: \"idle\", holder: { runner: \"fake\" }, work: [{ id: `lw-${seat.seat}`, startedAt: \"2026-12-12T00:00:00.000Z\", endedAt: \"2026-12-12T00:00:01.000Z\", evidence: { readingsScope: \"turn\", readings: { usd: 0.1 } } }] }; },\n",
+        "  poll: ({ ref }) => ({ ref, state: \"idle\" }),\n",
+        "  end({ seat, ref, options }, powers) { if (powers.files.read(\"logs\", \"fail-end.flag\")) throw new RunnerError(\"END_FAILED\", \"legacy teardown unavailable\"); const prev = powers.files.read(\"logs\", \"legacy.jsonl\") ?? \"\"; powers.files.write(\"logs\", \"legacy.jsonl\", prev + JSON.stringify({ op: \"end\", runner: \"fake\", seat: seat.seat, role: seat.role, ref, tag: options.tag }) + \"\\n\"); },\n",
+        "});\n",
+        "const legacyAlt = defineRunner({\n",
+        "  id: \"acme/runner/alt/1\",\n",
+        "  options: optSchema,\n",
+        "  wake({ seat, options }, powers) { const prev = powers.files.read(\"logs\", \"legacy.jsonl\") ?? \"\"; powers.files.write(\"logs\", \"legacy.jsonl\", prev + JSON.stringify({ op: \"wake\", runner: \"alt\", seat: seat.seat, role: seat.role, tag: options.tag }) + \"\\n\"); return { ref: `legacy-${seat.seat}`, state: \"idle\", holder: { runner: \"claude-code\", runtime: \"claude-code\" }, work: [{ id: `la-${seat.seat}`, startedAt: \"2026-12-12T00:00:00.000Z\", endedAt: \"2026-12-12T00:00:01.000Z\", evidence: { readingsScope: \"turn\", readings: { usd: 0.1 } } }] }; },\n",
+        "  poll: ({ ref }) => ({ ref, state: \"idle\" }),\n",
+        "  end({ seat, ref, options }, powers) { const prev = powers.files.read(\"logs\", \"legacy.jsonl\") ?? \"\"; powers.files.write(\"logs\", \"legacy.jsonl\", prev + JSON.stringify({ op: \"end\", runner: \"alt\", seat: seat.seat, role: seat.role, ref, tag: options.tag }) + \"\\n\"); },\n",
+        "});\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"files\"], runners: [legacy, legacyAlt], runtimes: [acpRuntime], spec: () => installation({ name: \"acme\", roles: [worker, verifier], classes: [ops], protocols: [work, verify], root: work, roster: { seating: {}, caps: {}, bindings: { worker: { by: \"case\" }, verifier: __V_BIND__ }, grants: { acme: { roots: [{ root: \"logs\" }], files: [{ root: \"logs\", mode: \"read-write\" }] } } } }) });\n",
+        "export const { declare, call } = acme;\n",
+    );
+
+    fn write_mixed_installation(w: &World, binding: &str, steps: Steps) {
+        let v_steps = match steps {
+            Steps::One => {
+                r#"states: ["open", "done"], start: "open", final: ["done"], steps: [step("prove", { from: "open", to: "done", needs: [answer(verifier, empty)] })]"#
+            }
+            Steps::Two => {
+                r#"states: ["open", "checked", "done"], start: "open", final: ["done"], steps: [step("step1", { from: "open", to: "checked", needs: [answer(verifier, empty)] }), step("step2", { from: "checked", to: "done", needs: [answer(verifier, empty)] })]"#
+            }
+        };
+        let inst = MIXED_VERIFIER_TMPL
+            .replace("__V_STEPS__", v_steps)
+            .replace("__V_BIND__", binding);
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+    }
+
+    fn write_mixed_config(w: &World, seating_json: &str) {
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"work\", data: {{ title: \"Sibling legacy work\" }} }}, {{ kind: \"open\", protocol: \"verify\", data: {{ title: \"Verify binary\" }} }}], seating: {seating_json} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+    }
+
+    fn init_mixed_verifier(w: &World, binding: &str, steps: Steps, seating: &Value) {
+        write_mixed_installation(w, binding, steps);
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        write_mixed_config(w, &seating.to_string());
+    }
+
+    fn mixed_seating_with_profiles(tag: &str, profiles: &Value) -> Value {
+        json!({
+            "runner": "acme/runner/fake/1",
+            "options": { "tag": tag },
+            "roles": { "verifier": { "mode": "turn", "profiles": profiles } }
+        })
+    }
+
+    fn read_legacy_log(w: &World) -> Vec<Value> {
+        let p = w.xdg[2].join("telar/acme/roots/logs/legacy.jsonl");
+        read_acp_log(&p)
+    }
+
+    fn assert_case_cost_known(w: &World, case_id: &str, turns: u64, expected_usd: f64) {
+        let out = w
+            .telar()
+            .args(["case", case_id, "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["cost"]["known"], json!(true), "cost={}", doc["cost"]);
+        assert_eq!(doc["cost"]["turns"], json!(turns), "cost={}", doc["cost"]);
+        assert_eq!(doc["cost"]["unknownTurns"], json!(0));
+        let usd = doc["cost"]["usd"].as_f64().unwrap();
+        assert!((usd - expected_usd).abs() < 1e-9, "case_usd={usd}");
+    }
+
+    fn assert_legacy_seat_ended(w: &World, seat: &str, tag: &str) {
+        let expected_ref = format!("legacy-{seat}");
+        let legacy_log = read_legacy_log(w);
+        assert!(
+            legacy_log.iter().any(|e| {
+                e["op"] == "end" && e["seat"] == seat && e["ref"] == expected_ref && e["tag"] == tag
+            }),
+            "legacy_log={legacy_log:?}"
+        );
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|s| s["seat_id"] == json!(seat))
+        );
+    }
+
+    #[test]
+    fn mixed_seating_verifier_acp_failover_check_and_cost_alongside_legacy_runner() {
+        let w = World::new("acp-mixed-verifier");
+        let (log1, log2) = (w.dir.join("v-p1.jsonl"), w.dir.join("v-p2.jsonl"));
+        let (pid1, pid2) = (w.dir.join("v-p1.pid"), w.dir.join("v-p2.pid"));
+        write_exec(
+            &w.bin.join("verify-probe"),
+            "#!/bin/sh\nprintf 'probe-ok:%s\\n' \"$TELAR_SEAT\"\n",
+        );
+        let c1 = json!({
+            "log": log1.display().to_string(), "pidFile": pid1.display().to_string(),
+            "turns": [{ "sessionId": "sess-ver-p1", "currentModelId": "model-a", "stopReason": "rate_limited", "retryAfter": "2099-01-01T00:00:00Z", "usage": { "inputTokens": 500, "outputTokens": 100 } }]
+        });
+        let c2 = json!({
+            "log": log2.display().to_string(), "pidFile": pid2.display().to_string(),
+            "answerFile": w.dir.join("ans.json").display().to_string(),
+            "turns": [{ "sessionId": "sess-ver-p2", "currentModelId": "model-a", "promptChunks": ["verified"], "runChecks": [["verify-probe"], ["telar", "show"], ["telar", "case", "c-000002", "--json"]], "answerCase": "c-000002", "usage": { "inputTokens": 1000, "outputTokens": 200 } }]
+        });
+        let (p1, p2) = (
+            write_named_fake_acp(&w, "vp1", &c1),
+            write_named_fake_acp(&w, "vp2", &c2),
+        );
+        let pricing = json!({ "model-a": { "input": 2, "output": 10 } });
+        let seating = mixed_seating_with_profiles(
+            "global-legacy",
+            &json!([
+                { "runtime": "telar.std/runtime/acp/1", "account": "acct-v1", "cfg": { "executable": p1.0, "args": [p1.1], "pricing": pricing } },
+                { "runtime": "telar.std/runtime/acp/1", "account": "acct-v2", "cfg": { "executable": p2.0, "args": [p2.1], "env": { "PATH": "" }, "pricing": pricing } }
+            ]),
+        );
+        init_mixed_verifier(&w, "{ by: \"case\" }", Steps::One, &seating);
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+        assert_verifier_mixed_results(&w, (&log2, &pid1, &pid2));
+    }
+
+    fn assert_verifier_mixed_results(w: &World, (log2, pid1, pid2): (&Path, &Path, &Path)) {
+        let works = w.payloads("work-recorded");
+        let v_works: Vec<&Value> = works
+            .iter()
+            .filter(|wk| wk["cases"] == json!(["c-000002"]))
+            .collect();
+        assert_eq!(v_works.len(), 2, "v_works={v_works:?}");
+        assert_work_meta(
+            v_works[0],
+            "limited",
+            "telar.std/runtime/acp/1@acct-v1",
+            "sess-ver-p1",
+        );
+        assert_work_meta(
+            v_works[1],
+            "done",
+            "telar.std/runtime/acp/1@acct-v2",
+            "sess-ver-p2",
+        );
+        assert!((v_works[0]["evidence"]["readings"]["usd"].as_f64().unwrap() - 0.002).abs() < 1e-9);
+        assert!((v_works[1]["evidence"]["readings"]["usd"].as_f64().unwrap() - 0.004).abs() < 1e-9);
+        assert_case_cost_known(w, "c-000002", 2, 0.006);
+
+        let rpc2 = read_acp_log(log2);
+        assert!(rpc2.iter().any(|e| {
+            e["checkCmd"] == json!(["verify-probe"])
+                && e["stdout"] == json!("probe-ok:acme/s-000002")
+        }));
+        assert!(
+            rpc2.iter()
+                .any(|e| e["checkCmd"] == json!(["telar", "show"]))
+        );
+        assert!(
+            rpc2.iter()
+                .any(|e| e["env"]["TELAR_BIN"].as_str() == Some(telar_bin_str().as_str()))
+        );
+        let legacy_log = read_legacy_log(w);
+        assert!(
+            legacy_log.iter().any(|e| {
+                e["op"] == "wake" && e["role"] == "worker" && e["tag"] == "global-legacy"
+            }),
+            "legacy_log={legacy_log:?}"
+        );
+        assert_pid_gone(pid1);
+        assert_pid_gone(pid2);
+        assert!(!seat_root_dir(w, "s-000002").exists());
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|s| s["seat_id"] == json!("s-000002"))
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn mixed_seating_verifier_acp_ask_records_cost_and_reaches_inbox() {
+        let w = World::new("acp-mixed-verifier-ask");
+        let (log_path, pid_path) = (w.dir.join("v-ask.jsonl"), w.dir.join("v-ask.pid"));
+        let c1 = json!({
+            "log": log_path.display().to_string(), "pidFile": pid_path.display().to_string(),
+            "turns": [{ "sessionId": "sess-vask-1", "currentModelId": "model-a", "askQuestion": "Confirm verification fixture?", "waitForCancel": true, "usage": { "inputTokens": 500, "outputTokens": 200 } }]
+        });
+        let p1 = write_named_fake_acp(&w, "vask", &c1);
+        let pricing = json!({ "model-a": { "input": 2, "output": 10 } });
+        let seating = mixed_seating_with_profiles(
+            "global-legacy",
+            &json!([{ "runtime": "telar.std/runtime/acp/1", "account": "acct-vask", "cfg": { "executable": p1.0, "args": [p1.1], "pricing": pricing } }]),
+        );
+        init_mixed_verifier(&w, "{ by: \"case\" }", Steps::One, &seating);
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+
+        let v_works: Vec<Value> = w
+            .payloads("work-recorded")
+            .into_iter()
+            .filter(|wk| wk["cases"] == json!(["c-000002"]))
+            .collect();
+        assert_eq!(v_works.len(), 1, "v_works={v_works:?}");
+        assert_work_meta(
+            &v_works[0],
+            "asked",
+            "telar.std/runtime/acp/1@acct-vask",
+            "sess-vask-1",
+        );
+        assert_case_cost_known(&w, "c-000002", 1, 0.003);
+        let inbox = status_json(&w)["instances"][0]["inbox"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            (inbox.len(), &inbox[0]["role"], &inbox[0]["question"]),
+            (
+                1,
+                &json!("verifier"),
+                &json!("Confirm verification fixture?")
+            )
+        );
+        assert_pid_gone(&pid_path);
+        assert!(
+            read_legacy_log(&w)
+                .iter()
+                .any(|e| e["op"] == "wake" && e["role"] == "worker")
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn migrating_role_from_legacy_runner_to_acp_settles_displaced_seat_and_binds_acp() {
+        let w = World::new("acp-migrate-legacy-seat");
+        let log_path = w.dir.join("migrated.jsonl");
+        let fail_flag = w.xdg[2].join("telar/acme/roots/logs/fail-end.flag");
+        init_mixed_verifier(
+            &w,
+            "{ by: \"case\" }",
+            Steps::Two,
+            &json!({ "runner": "acme/runner/fake/1", "options": { "tag": "v1" } }),
+        );
+        w.host_once();
+
+        let p1 = write_named_fake_acp(
+            &w,
+            "mig",
+            &json!({
+                "log": log_path.display().to_string(),
+                "answerFile": w.dir.join("ans.json").display().to_string(),
+                "turns": [{ "sessionId": "sess-migrated-1", "currentModelId": "model-a", "promptChunks": ["step1-acp"], "answerCase": "c-000002", "usage": { "inputTokens": 500, "outputTokens": 100 } }]
+            }),
+        );
+        let seating = mixed_seating_with_profiles(
+            "v1",
+            &json!([{ "runtime": "telar.std/runtime/acp/1", "account": "acct-mig", "cfg": { "executable": p1.0, "args": [p1.1], "pricing": { "model-a": { "input": 2, "output": 10 } } } }]),
+        );
+        write_mixed_config(&w, &seating.to_string());
+        w.telar().arg("check").assert().code(0);
+
+        fs::write(&fail_flag, "1").unwrap();
+        let err_out = w.host_once_stderr();
+        assert!(err_out.contains("legacy teardown unavailable"), "{err_out}");
+        assert!(!log_path.exists());
+
+        fs::remove_file(&fail_flag).unwrap();
+        clear_retry_backoff(&w, "s-000002");
+        w.host_once();
+        assert_migrated_legacy_settlement(&w, &log_path);
+    }
+
+    fn assert_migrated_legacy_settlement(w: &World, log_path: &Path) {
+        assert_legacy_seat_ended(w, "s-000002", "v1");
+        let rpc = read_acp_log(log_path);
+        assert!(
+            rpc.iter()
+                .any(|e| e["method"] == "session/new" && e["seat"] == "acme/s-000003"),
+            "rpc={rpc:?}"
+        );
+        assert!(!rpc.iter().any(|e| e["method"] == "session/load"));
+        let sr_path = w.xdg[1].join("telar/acme/seat-runners.json");
+        let sr: Value = serde_json::from_str(&fs::read_to_string(sr_path).unwrap()).unwrap();
+        assert_eq!(sr["s-000003"]["runner"], json!("telar.std/runtime/acp/1"));
+        assert_eq!(sr["s-000003"]["options"], json!({}));
+        assert!(sr.get("s-000002").is_none());
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn binding_change_displacement_with_runner_to_runtime_migration_admits_and_settles_legacy_seat()
+    {
+        let w = World::new("acp-displaced-binding-mig");
+        let log_path = w.dir.join("displaced.jsonl");
+        init_mixed_verifier(
+            &w,
+            "{ by: \"all\" }",
+            Steps::One,
+            &json!({ "runner": "acme/runner/fake/1", "options": { "tag": "v1" } }),
+        );
+        w.host_once();
+
+        let p1 = write_named_fake_acp(
+            &w,
+            "disp",
+            &json!({
+                "log": log_path.display().to_string(),
+                "answerFile": w.dir.join("ans.json").display().to_string(),
+                "turns": [{ "sessionId": "sess-disp-1", "currentModelId": "model-a", "promptChunks": ["proved"], "answerCase": "c-000002", "usage": { "inputTokens": 1000, "outputTokens": 200 } }]
+            }),
+        );
+        write_mixed_installation(&w, "{ by: \"case\" }", Steps::One);
+        let seating = mixed_seating_with_profiles(
+            "v1",
+            &json!([{ "runtime": "telar.std/runtime/acp/1", "account": "acct-disp", "cfg": { "executable": p1.0, "args": [p1.1], "pricing": { "model-a": { "input": 2, "output": 10 } } } }]),
+        );
+        write_mixed_config(&w, &seating.to_string());
+        w.telar().arg("update").assert().code(0);
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+
+        assert_legacy_seat_ended(&w, "s-000002", "v1");
+        assert!(
+            read_acp_log(&log_path)
+                .iter()
+                .any(|e| e["method"] == "session/new" && e["seat"] == "acme/s-000003")
+        );
+        assert!(!seat_root_dir(&w, "s-000003").exists());
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn assert_missing_route_migration_refused(label: &str, initial_runner: &str) {
+        let w = World::new(label);
+        let log_path = w.dir.join("never-acp.jsonl");
+        init_mixed_verifier(
+            &w,
+            "{ by: \"case\" }",
+            Steps::Two,
+            &json!({ "runner": initial_runner, "options": { "tag": "v1" } }),
+        );
+        w.host_once();
+        fs::remove_file(w.xdg[1].join("telar/acme/seat-runners.json")).unwrap();
+
+        let p1 = write_named_fake_acp(
+            &w,
+            "missing",
+            &json!({
+                "log": log_path.display().to_string(),
+                "turns": [{ "sessionId": "sess-never", "currentModelId": "model-a", "usage": { "inputTokens": 100, "outputTokens": 50 } }]
+            }),
+        );
+        let seating = json!({
+            "runner": initial_runner,
+            "options": { "tag": "v1" },
+            "roles": {
+                "verifier": {
+                    "mode": "turn",
+                    "profiles": [{ "runtime": "telar.std/runtime/acp/1", "account": "acct-missing", "cfg": { "executable": p1.0, "args": [p1.1], "pricing": { "model-a": { "input": 2, "output": 10 } } } }]
+                }
+            }
+        });
+        write_mixed_config(&w, &seating.to_string());
+
+        let checked = w.telar().arg("check").assert().code(1);
+        let check_out = String::from_utf8_lossy(&checked.get_output().stdout);
+        assert!(check_out.contains("ADOPTION_REFUSED"), "{check_out}");
+
+        let hosted = w.telar().args(["host", "--once"]).assert().code(1);
+        let host_out = String::from_utf8_lossy(&hosted.get_output().stdout);
+        assert!(host_out.contains("ADOPTION_REFUSED"), "{host_out}");
+
+        assert!(!log_path.exists());
+        assert!(
+            !w.payloads("seat-closed")
+                .iter()
+                .any(|s| s["seat_id"] == json!("s-000002"))
+        );
+        assert_eq!(w.seat_trail_ref("s-000002"), json!("legacy-s-000002"));
+    }
+
+    #[test]
+    fn migrating_live_legacy_seat_without_saved_route_refuses_and_skips_acp() {
+        assert_missing_route_migration_refused("acp-mig-missing-route", "acme/runner/fake/1");
+        assert_missing_route_migration_refused("acp-mig-missing-claude-like", "acme/runner/alt/1");
+    }
+
+    fn assert_missing_route_role_override_cleanup(
+        label: &str,
+        worker_role_cfg: &Value,
+        expected_runner: &str,
+        expected_tag: &str,
+    ) {
+        let w = World::new(label);
+        let log_path = w.dir.join("v-ok.jsonl");
+        let p1 = write_named_fake_acp(
+            &w,
+            "ok",
+            &json!({ "log": log_path.display().to_string(), "turns": [{ "sessionId": "sess-v-ok", "currentModelId": "model-a", "usage": { "inputTokens": 100, "outputTokens": 50 } }] }),
+        );
+        let seating = json!({
+            "runner": "acme/runner/fake/1",
+            "options": { "tag": "global-legacy" },
+            "roles": {
+                "worker": worker_role_cfg,
+                "verifier": {
+                    "mode": "turn",
+                    "profiles": [{ "runtime": "telar.std/runtime/acp/1", "account": "acct-v", "cfg": { "executable": p1.0, "args": [p1.1], "pricing": { "model-a": { "input": 2, "output": 10 } } } }]
+                }
+            }
+        });
+        init_mixed_verifier(&w, "{ by: \"case\" }", Steps::One, &seating);
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+
+        fs::remove_file(w.xdg[1].join("telar/acme/seat-runners.json")).unwrap();
+        let ans = w.dir.join("worker-ans.json");
+        fs::write(&ans, "{}").unwrap();
+        w.telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["answer", "c-000001", ans.to_str().unwrap()])
+            .assert()
+            .code(0);
+        w.host_once();
+
+        let legacy_log = read_legacy_log(&w);
+        assert!(
+            legacy_log.iter().any(|e| {
+                e["op"] == "end"
+                    && e["runner"] == expected_runner
+                    && e["seat"] == "s-000001"
+                    && e["ref"] == "legacy-s-000001"
+                    && e["tag"] == expected_tag
+            }),
+            "legacy_log={legacy_log:?}"
+        );
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|s| s["seat_id"] == json!("s-000001"))
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn missing_route_cleanup_preserves_unmigrated_role_runner_and_options_override() {
+        assert_missing_route_role_override_cleanup(
+            "acp-missing-route-role-runner",
+            &json!({ "runner": "acme/runner/alt/1", "options": { "tag": "worker-alt" } }),
+            "alt",
+            "worker-alt",
+        );
+        assert_missing_route_role_override_cleanup(
+            "acp-missing-route-role-opts",
+            &json!({ "options": { "tag": "worker-opt" } }),
+            "fake",
+            "worker-opt",
+        );
+    }
+
+    #[test]
+    fn mixed_seating_verifier_acp_structured_429_usage_fails_over_with_complete_cost() {
+        let w = World::new("acp-mixed-429-usage");
+        let (log1, log2) = (w.dir.join("v429-1.jsonl"), w.dir.join("v429-2.jsonl"));
+        let c1 = json!({
+            "log": log1.display().to_string(),
+            "turns": [{ "sessionId": "sess-429-u1", "currentModelId": "model-a", "failCode": 429, "failReason": "Too Many Requests", "failData": { "retryAfter": "2099-01-01T00:00:00Z", "usage": { "inputTokens": 500, "outputTokens": 100 } } }]
+        });
+        let c2 = json!({
+            "log": log2.display().to_string(),
+            "answerFile": w.dir.join("ans.json").display().to_string(),
+            "turns": [{ "sessionId": "sess-429-u2", "currentModelId": "model-a", "promptChunks": ["verified-after-429"], "answerCase": "c-000002", "usage": { "inputTokens": 1000, "outputTokens": 200 } }]
+        });
+        let (p1, p2) = (
+            write_named_fake_acp(&w, "v429p1", &c1),
+            write_named_fake_acp(&w, "v429p2", &c2),
+        );
+        let pricing = json!({ "model-a": { "input": 2, "output": 10 } });
+        let seating = mixed_seating_with_profiles(
+            "global-legacy",
+            &json!([
+                { "runtime": "telar.std/runtime/acp/1", "account": "acct-429-1", "cfg": { "executable": p1.0, "args": [p1.1], "pricing": pricing } },
+                { "runtime": "telar.std/runtime/acp/1", "account": "acct-429-2", "cfg": { "executable": p2.0, "args": [p2.1], "pricing": pricing } }
+            ]),
+        );
+        init_mixed_verifier(&w, "{ by: \"case\" }", Steps::One, &seating);
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+
+        let v_works: Vec<Value> = w
+            .payloads("work-recorded")
+            .into_iter()
+            .filter(|wk| wk["cases"] == json!(["c-000002"]))
+            .collect();
+        assert_eq!(v_works.len(), 2, "v_works={v_works:?}");
+        assert_work_meta(
+            &v_works[0],
+            "limited",
+            "telar.std/runtime/acp/1@acct-429-1",
+            "sess-429-u1",
+        );
+        let r = &v_works[0]["evidence"]["readings"];
+        assert_eq!(
+            (&r["tokens.input"], &r["tokens.output"]),
+            (&json!(500), &json!(100))
+        );
+        assert!((r["usd"].as_f64().unwrap() - 0.002).abs() < 1e-9);
+        assert_case_cost_known(&w, "c-000002", 2, 0.006);
         w.telar().arg("replay").assert().code(0);
     }
 }

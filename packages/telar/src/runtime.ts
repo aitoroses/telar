@@ -30,6 +30,8 @@ export type TurnOutcome =
       readonly session?: SessionRef | undefined;
       readonly retryAfter?: string | undefined;
       readonly reason?: string | undefined;
+      readonly usage?: TokenUsage | undefined;
+      readonly costUsd?: number | undefined;
     }
   | {
       readonly kind: "failed";

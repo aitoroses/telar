@@ -71,6 +71,9 @@ impl Default for SeatingConfig {
 
 impl SeatingConfig {
     pub(super) fn effective_runner(&self, role: &str) -> Option<&str> {
+        if !self.effective_profiles(role).is_empty() {
+            return None;
+        }
         self.roles
             .get(role)
             .and_then(|r| r.runner.as_deref())
@@ -82,6 +85,9 @@ impl SeatingConfig {
     }
 
     pub(super) fn effective_options(&self, role: &str) -> BTreeMap<String, ExactJson> {
+        if !self.effective_profiles(role).is_empty() {
+            return BTreeMap::new();
+        }
         let mut merged = self.options.clone();
         if let Some(rc) = self.roles.get(role) {
             for (k, v) in &rc.options {

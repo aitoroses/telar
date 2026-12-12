@@ -15,8 +15,8 @@ use super::home::{
 };
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
-    ActiveSeatInfo, BackoffPolicy, RoutePolicy, build_seat_work, end_and_settle_seats,
-    observe_check_command, reconcile_gate_stuck_notices, run_seat_turn_pass,
+    ActiveSeatInfo, BackoffPolicy, RoutePolicy, build_seat_work, displaced_seat_ids,
+    end_and_settle_seats, observe_check_command, reconcile_gate_stuck_notices, run_seat_turn_pass,
     sweep_closed_seat_state, sweep_ended_seat_roots_for_engine,
 };
 use super::installation::{CONFIG, LOCK, read_module_in, verify_locked_imports};
@@ -495,7 +495,14 @@ fn execute_opened_pass(
     }
     let (attempted_displaced, displaced_spawns) =
         close_displaced_seats(opened, config, home, clock, &mut *err)?;
-    let Some(seats) = prepare_pass_state(opened, loaded, home, clock, (reports, &mut *err))? else {
+    let Some(seats) = prepare_pass_state(
+        opened,
+        loaded,
+        home,
+        (clock, &attempted_displaced),
+        (reports, &mut *err),
+    )?
+    else {
         return Ok(displaced_spawns);
     };
     let turn_spawns = run_seat_turn_pass(config, home, clock, (opened, &mut *err), &seats)?;
@@ -521,7 +528,7 @@ fn close_displaced_seats(
     clock: &dyn Clock,
     err: &mut impl Write,
 ) -> Result<DisplacedSeats, String> {
-    let displaced = opened.engine.mismatched_seat_ids();
+    let displaced = displaced_seat_ids(&opened.engine, config, home)?;
     if displaced.is_empty() {
         return Ok((BTreeSet::new(), 0));
     }
@@ -530,7 +537,7 @@ fn close_displaced_seats(
         (config, home, clock),
         (&mut *opened, err),
         (&displaced, RoutePolicy::RequireStored, BackoffPolicy::Honor),
-        Engine::mismatched_seat_ids,
+        |engine| displaced_seat_ids(engine, config, home).unwrap_or_default(),
     )?;
     Ok((attempted, spawns))
 }
@@ -556,7 +563,7 @@ fn prepare_pass_state(
     opened: &mut OpenedTrail,
     loaded: &LoadedHost,
     home: &InstallationHome,
-    clock: &dyn Clock,
+    (clock, skip_seats): (&dyn Clock, &BTreeSet<SeatId>),
     (reports, err): (&mut SourceReports, &mut impl Write),
 ) -> Result<Option<Vec<ActiveSeatInfo>>, String> {
     let config = &loaded.config;
@@ -576,7 +583,7 @@ fn prepare_pass_state(
     bind_unseated_debts(opened, config, home, err)?;
     opened.commit_if_writing()?;
     reconcile_gate_stuck_notices(config, home, (opened, err), &faults)?;
-    let seats = collect_active_seat_info(home, &opened.engine, config);
+    let seats = collect_active_seat_info(home, &opened.engine, config, skip_seats);
     Ok(Some(seats))
 }
 
@@ -917,6 +924,7 @@ fn collect_active_seat_info(
     home: &InstallationHome,
     engine: &TrailEngine,
     config: &HostConfig,
+    skip: &BTreeSet<SeatId>,
 ) -> Vec<ActiveSeatInfo> {
     let ended: BTreeSet<SeatId> = ended_seat_ids(engine).into_iter().collect();
     let mut out = Vec::new();
@@ -924,6 +932,7 @@ fn collect_active_seat_info(
         if record.as_active().is_none()
             || !engine.seat_matches_binding(seat_id)
             || ended.contains(seat_id)
+            || skip.contains(seat_id)
             || is_manual_role(config, record.role().as_str())
             || is_manual_seat(home, seat_id.as_str(), record.holder())
         {
