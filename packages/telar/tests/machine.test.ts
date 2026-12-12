@@ -179,6 +179,7 @@ it("records and replays quota without retaining extra provider fields", () => {
           XDG_STATE_HOME: join(dir, "state"),
           XDG_DATA_HOME: join(dir, "data"),
           XDG_CONFIG_HOME: join(dir, "config"),
+          XDG_CACHE_HOME: join(dir, "cache"),
         },
         encoding: "utf8",
         stdio: "pipe",

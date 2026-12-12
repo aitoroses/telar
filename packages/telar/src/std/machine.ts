@@ -1,6 +1,7 @@
 import type { Source, SourcesConfig, DefinedInstallation } from "../spec.js";
 import {
   answer,
+  bound,
   contract,
   decodeSendHookArgs,
   defineInstallation,
@@ -272,6 +273,7 @@ const lease = protocol("lease", {
   }),
   steps: [
     step("renew", {
+      bound: bound({ max: 1000000, onLimit: allocator }),
       from: "granted",
       to: "granted",
       needs: [answer(allocator, leaseAction, ["renew"])],
@@ -413,6 +415,7 @@ function create(readers: Readonly<Record<string, QuotaReader>>): ResourceInstall
   const owner = role("owner", { view: "all" });
   const configure = (cfg: MachineConfig) => ({
     name: cfg.name,
+    seating: { roles: { allocator: { manual: true } } },
     capacity: { turns: cfg.capacity?.turns },
     accounts: Object.fromEntries(
       Object.entries(cfg.accounts ?? {}).map(
