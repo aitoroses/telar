@@ -10,7 +10,7 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 
 | Part | Role | Done-when | State |
 | --- | --- | --- | --- |
-| 2 | reviewer | A real reading completes; its `work-recorded` carries outcome, profile, session and usd; no adapter process and no `activePgid` between turns | blocked: first turn timed out after 60 s (see [Failures](#failures)) |
+| 2 | reviewer | A real reading completes; its `work-recorded` carries outcome, profile, session and usd; no adapter process and no `activePgid` between turns | readings complete with profile, session and usd; the outcome reads `failed` until c-000370 |
 | 3 | reviewer | A limited turn advances to the next profile in the same pass; telar-core names no adapter or account | pending |
 | 4 | reviewer | An ended seat's `seat-roots/<seat>` and worktree are gone; a host restart sweeps the roots of ended seats | pending |
 | 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | pending |
@@ -308,7 +308,14 @@ SELECT seq, case_id,
 FROM facts WHERE kind = 'work-recorded' AND json_extract(payload, '$.seat_id') = 's-000349' ORDER BY seq;"
 ```
 
-Output: pending.
+The host has no `sqlite3` CLI, so the conductor session ran the same query with Python's `sqlite3` module in read-only mode (`mode=ro`). It ran it for both reviewer seats:
+
+| Reading | Outcome | Profile | Session | Started (UTC) | Ended (UTC) | usd | Readings scope |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| c-000367 | `failed` | `guild/runtime/acp/1@sol` | present | 15:04:54 | 15:06:43 | 0.2148 | `turn` |
+| c-000368 | `failed` | `guild/runtime/acp/1@sol` | present | 15:05:52 | 15:14:44 | 0.1819 | `turn` |
+
+Both readings completed and their verdicts landed, so change 2 stays. Each turn carries a profile, a session and a usd reading. The outcome is wrong: a turn the host cancels because its seat answered and ended is recorded as `failed`. The fix is ordered as c-000370: such a turn is recorded as `done`. Part 2's outcome check is repeated after that fix reaches the installation.
 
 ## Part 3: profile failover and a clean core
 
