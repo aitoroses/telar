@@ -1,0 +1,202 @@
+# ACP Runtime Cutover on the Installation (#544 Parts 2-6)
+
+This record proves [telar#544](https://github.com/aitoroses/telar/issues/544) Parts 2, 3, 4, 5, 6a, 6b and 6c on the running installation, after its reviewer, builder, verifier and lead roles move from the bb runner (`guild/runner/bb/1`) to the guild ACP runtime (`guild/runtime/acp/1`, guild v0.49.0, telar 6.26.0). Every output below comes from the running installation, never a scratch installation or a scenario. `$HOME` is normalized to `~`, and no machine or account holder is named.
+
+The installation config lives on the host, outside every repository. Seats never edit it: each change below was applied on the host by the User's conductor session, which ran the host-only checks and returned their output. Seats checked everything else with telar verbs (`telar case`, `telar status --json`, `telar replay`).
+
+The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the table-priced accounting rule used here. [ADR 0071](../adr/0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md) defines the runtime port, and [Runners](../reference/runners.md#runtime-plugins) defines turn lifecycle, profile failover and pricing.
+
+## Status
+
+| Part | Role | Done-when | State |
+| --- | --- | --- | --- |
+| 2 | reviewer | A real reading completes; its `work-recorded` carries outcome, profile, session and usd; no adapter process and no `activePgid` between turns | pending |
+| 3 | reviewer | A limited turn advances to the next profile in the same pass; telar-core names no adapter or account | pending |
+| 4 | reviewer | An ended seat's `seat-roots/<seat>` and worktree are gone; a host restart sweeps the roots of ended seats | pending |
+| 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | pending |
+| 6a | builder | The builder seat rebound on the runtime continues this outcome; its turns carry outcome and usd | pending |
+| 6b | verifier | Verifier turns carry outcome and usd | pending |
+| 6c | lead | Lead turns carry outcome and usd | pending |
+
+## Profiles
+
+Each account has one profile on `guild/runtime/acp/1`. The Claude accounts run `@agentclientprotocol/claude-agent-acp@0.117.1` and the `sol` account runs `@agentclientprotocol/codex-acp@2.14.0`, the versions the Part 0 probe passed, both through `npx` on the host `PATH`. `claude-seedtag` sets its own `CLAUDE_CONFIG_DIR`, `claude-primary` uses the default, and `ANTHROPIC_MODEL` selects the role's model. Prices are USD per million tokens from guild's `MODEL_PRICING` (standard tier, 5-minute cache writes).
+
+| Role | Profiles, in failover order | Model |
+| --- | --- | --- |
+| reviewer | `sol`, `claude-primary`, `claude-seedtag` | `gpt-6.2-sol`, then `sonnet` |
+| builder | `claude-primary`, `claude-seedtag` | `opus` |
+| verifier | `claude-primary`, `claude-seedtag` | `sonnet` |
+| lead | `claude-primary`, `claude-seedtag` | `opus` |
+
+`claude-personal2` stays out. Per-role effort is not set, because `AcpRuntimeCfg` has no effort field.
+
+Both adapters answered `initialize` on the host before the first change:
+
+```sh
+INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}'
+for pkg in @agentclientprotocol/claude-agent-acp@0.117.1 @agentclientprotocol/codex-acp@2.14.0; do
+  echo "== $pkg"; (echo "$INIT"; sleep 25) | timeout 40 npx -y $pkg 2>/dev/null | head -1 | cut -c1-300
+done
+```
+
+```text
+== @agentclientprotocol/claude-agent-acp@0.117.1
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"claudeCode":{"promptQueueing":true},"authStatus":{}},"promptCapabilities":{"image":true,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":true,"acp":true},"auth":{"logout":{},"status":{}},"quota":{},"prov
+== @agentclientprotocol/codex-acp@2.14.0
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"@agentclientprotocol/codex-acp","title":"Codex","version":"2.14.0"},"agentCapabilities":{"auth":{"logout":{},"status":{}},"providers":{},"quota":{},"loadSession":true,"promptCapabilities":{"embeddedContext":true,"image":true}
+```
+
+The inlined cargo target cache entry (`workspaceCacheFiles` `.cargo/config.toml`) stays, because builder and verifier seats on `guild/runtime/acp/1` still compile Rust in guild worktrees that the runtime prepares with `workspaceCacheFiles`.
+
+## Config-change log
+
+Paths are relative to the telar config directory (`~/.config/telar`). Each change is followed by `telar check` on the host.
+
+### Change 1: profiles in `accounts.ts`
+
+Adds `acpProfiles`; no role uses it yet.
+
+```diff
+--- a/accounts.ts
++++ b/accounts.ts
+@@ -120,3 +120,46 @@
+       ],
+     },
+ ] as const;
++
++/** ACP runtime profiles (telar#544): one per account, run on guild/runtime/acp/1. */
++const ACP_RUNTIME = "guild/runtime/acp/1" as const;
++const claudeAcp = ["-y", "@agentclientprotocol/claude-agent-acp@0.117.1"];
++const codexAcp = ["-y", "@agentclientprotocol/codex-acp@2.14.0"];
++const claudeConfigDir: Readonly<Record<string, Readonly<Record<string, string>>>> = {
++  "claude-primary": {},
++  "claude-seedtag": { CLAUDE_CONFIG_DIR: "~/.cc-subscription-switch/accounts/seedtag" },
++};
++/** USD per million tokens, from guild's MODEL_PRICING (standard tier, 5-minute cache writes). */
++const claudePricing = {
++  "claude-opus-5-5": { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
++  "claude-sonnet-5-5": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
++  "claude-haiku-5-5": { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
++  "claude-fable-5-2": { input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10 },
++};
++const solPricing = {
++  "gpt-6.2-sol": { input: 2, output: 10, cacheRead: 0.1 },
++  "gpt-6.1-sol": { input: 2, output: 10, cacheRead: 0.1 },
++};
++const claudeProfile = (account: "claude-primary" | "claude-seedtag", model: "opus" | "sonnet") => ({
++  runtime: ACP_RUNTIME,
++  account,
++  cfg: {
++    executable: "npx",
++    args: claudeAcp,
++    env: { ...claudeConfigDir[account], ANTHROPIC_MODEL: model },
++    model: `claude-${model}-5-5`,
++    pricing: claudePricing,
++  },
++});
++const solProfile = {
++  runtime: ACP_RUNTIME,
++  account: "sol",
++  cfg: { executable: "npx", args: codexAcp, model: "gpt-6.2-sol", pricing: solPricing },
++};
++
++export const acpProfiles = {
++  reviewer: [solProfile, claudeProfile("claude-primary", "sonnet"), claudeProfile("claude-seedtag", "sonnet")],
++  builder: [claudeProfile("claude-primary", "opus"), claudeProfile("claude-seedtag", "opus")],
++  verifier: [claudeProfile("claude-primary", "sonnet"), claudeProfile("claude-seedtag", "sonnet")],
++  lead: [claudeProfile("claude-primary", "opus"), claudeProfile("claude-seedtag", "opus")],
++} as const;
+```
+
+`telar check` on the host: pending.
+
+### Change 2: reviewer on the runtime
+
+Pre-move check: no reviewer, verifier or lead case is open, so no reviewer seat holds a turn or a worktree.
+
+```sh
+for r in reviewer builder verifier lead; do echo "== $r"; telar cases --waiting-on $r --flat --wide; done
+```
+
+```text
+== reviewer
+No matching cases.
+== builder
+CASE      STATE           WAITS ON  TITLE
+c-000312  building 2m28   builder   #544 Parts 2-6 live cutover on the installation
+c-000057  building 24m55  builder   #544 Part 7: attach and release, terminal surface
+== verifier
+No matching cases.
+== lead
+No matching cases.
+```
+
+```diff
+--- a/installations/telar/telar.config.ts
++++ b/installations/telar/telar.config.ts
+@@ -1,7 +1,7 @@
+ import {
+   "guild" as installation,
+ } from "github:aitoroses/telar-guild@v0.49.0";
+-import { personalAccounts, personalRouting, workAccounts } from "../../accounts.ts";
++import { acpProfiles, personalAccounts, personalRouting, workAccounts } from "../../accounts.ts";
+ 
+ export default installation.config({
+   name: "telar",
+@@ -80,9 +80,7 @@
+       verifier: {
+         runner: "guild/runner/bb/1",
+       },
+-      reviewer: {
+-        runner: "guild/runner/bb/1",
+-      },
++      reviewer: { mode: "turn", profiles: acpProfiles.reviewer },
+     },
+   },
+ });
+```
+
+`telar check` on the host: pending.
+
+## Part 2: reviewer turn on the runtime
+
+Pending.
+
+## Part 3: profile failover and a clean core
+
+telar-core names no adapter, account or guild runtime:
+
+```sh
+rg -n -i 'claude-agent-acp|codex-acp|claude-primary|claude-seedtag|claude-personal2|\bsol\b|guild/runtime' crates/telar-core/src; echo "exit=$?"
+```
+
+```text
+exit=1
+```
+
+Failover: pending.
+
+## Part 4: seat roots swept
+
+Pending.
+
+## Part 5: an asked turn
+
+Pending.
+
+## Part 6a: builder
+
+Pending.
+
+## Part 6b: verifier
+
+Pending.
+
+## Part 6c: lead
+
+Pending.
+
+## Failures
+
+None yet.
