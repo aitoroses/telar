@@ -11,9 +11,9 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 | Part | Role | Done-when | State |
 | --- | --- | --- | --- |
 | 2 | reviewer | A real reading completes; its `work-recorded` carries outcome, profile, session and usd; no adapter process and no `activePgid` between turns | proven: after the fix (#623), reviewer turns on the runtime are recorded `done` with usd |
-| 3 | reviewer | A limited turn advances to the next profile in the same pass; telar-core names no adapter or account | pending |
+| 3 | reviewer | A limited turn advances to the next profile in the same pass; telar-core names no adapter or account | proven with the labelled stub: a `limited` turn on `sol` followed by a `done` turn on `claude-primary` on the same seat; telar-core is clean |
 | 4 | reviewer | An ended seat's `seat-roots/<seat>` and worktree are gone; a host restart sweeps the roots of ended seats | an ended seat's root and worktree are gone; the restart listings are pending |
-| 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | the builder asked at 19:01 UTC; its `asked` row and the inbox entry are pending |
+| 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | the builder's turn is recorded `asked`; the inbox entry is pending |
 | 6a | builder | The builder seat rebound on the runtime continues this outcome; its turns carry outcome and usd | proven: the rebound seat's first turn is recorded `done` with profile, session and usd |
 | 6b | verifier | Verifier turns carry outcome and usd | proven: the first verifier turn is recorded `done` with profile, session and usd |
 | 6c | lead | Lead turns carry outcome and usd | proven: five lead turns recorded `done` with one session and usd; no adapter process between turns |
@@ -497,7 +497,7 @@ REPLAY_OK telar, 410 cases, 16401 entries
 
 The chief of staff checked the host files afterwards: line 94 holds the `lead` entry and line 129 holds the 2-hour deadline. From 18:30:18 UTC the reviewer, builder, verifier and lead all run on `guild/runtime/acp/1`; the bb runner serves the chief of staff and the architect.
 
-Neither change tested the stall fix. Change 6 reloaded with no turn in flight, and change 7 went in by a restart, not a live reload. A config reload with turns in flight on 6.31.3 is still unobserved.
+Neither change tested the stall fix. Change 6 reloaded with no turn in flight, and change 7 went in by a restart, not a live reload. A config reload with turns in flight on 6.31.3 was first observed with change 8 (see [Part 3](#part-3-profile-failover-and-a-clean-core)).
 
 ## Part 2: reviewer turn on the runtime
 
@@ -637,6 +637,22 @@ Steps:
 4. Revert with change 9, the reverse of this diff, and run `telar check`. Then delete the stub file.
 5. If this reload runs while turns are in flight, record the host's pass times around it: that is the live check of the stall fix.
 
+The conductor session ran these steps:
+
+1. No real limited turn occurred on the runtime since 15:04 UTC, so the stub was needed.
+2. Change 8 went in at 19:26:05 UTC while a builder turn was in flight. The host kept completing passes every 1 to 3 seconds through the reload. This is the first live reload with a turn in flight on telar 6.31.3, and the host did not stall.
+3. One reviewer seat, s-000395, on the reading c-000417, ran two turns:
+
+   | Row (seq) | Profile | Outcome | UTC | usd |
+   | --- | --- | --- | --- | --- |
+   | 16664 | `guild/runtime/acp/1@sol` (the stub) | `limited`, by the stub's synthetic 429 | 19:43:44.862 to 19:43:44.969 | none recorded |
+   | 16676 | `guild/runtime/acp/1@claude-primary` | `done`, reading answered `ready` | 19:43:48 to 19:44:32 | 0.29 |
+
+   The stub reports no usage, so the limited row carries no usd reading; that is absent, not zero. The next profile's turn started about 3 seconds after the limited turn ended, within the pass cadence above.
+4. Change 9, the reverse of change 8, went in at 19:44:43 UTC. The conductor session checked `accounts.ts` against its checksum from before change 8, and `telar check` passed (`CHECKED`). The first pass after it ran at 19:44:49 UTC, and the stub file was deleted.
+
+The chief of staff checked the checksum, that the stub is gone, `telar check`, and that the reading has one reviewer seat with two turns. A limited turn on the runtime fails over to the next profile on the same seat, so Part 3 holds; the limit came from the labelled stub, not from a real provider.
+
 ## Part 4: seat roots swept
 
 Pending. The Part 2 host checks at 15:07 UTC already showed one ended reviewer seat's `seats/<seat>.json` and `seat-roots/<seat>` gone. The proof needs both halves on the running installation:
@@ -671,7 +687,9 @@ telar ask 'For Part 3, was there a real limited ACP turn followed by failover si
 ASK_RECORDED s-000354 f-016473
 ```
 
-The host woke this seat again at 19:02 UTC with its build debt and no unread message. Its read of the chief of staff's word, recorded just before the ask, changed the seat's work digest, which may be why. The asked turn's `work-recorded` row and the inbox entry are pending from the conductor session.
+The host woke this seat again at 19:02 UTC with its build debt and no unread message. Its read of the chief of staff's word, recorded just before the ask, changed the seat's work digest, which may be why.
+
+The conductor session read the asked turn's row: seq 16474, outcome `asked`, 19:01:35 UTC, usd 0.20. The question's arrival in the User's inbox is pending.
 
 ## Part 6a: builder
 
