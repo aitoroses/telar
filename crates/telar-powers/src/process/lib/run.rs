@@ -4,10 +4,16 @@ use super::{
 };
 use core::sync::atomic::AtomicBool;
 use core::time::Duration;
+use rustix::fs::{Access, access};
+use rustix::io::{FdFlags, fcntl_setfd};
 use signal_hook::consts::{SIGINT, SIGQUIT};
 use signal_hook::flag;
-use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, ErrorKind, PipeWriter, Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::path::{self, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -171,10 +177,7 @@ fn run_verified_with(
     })
 }
 
-fn spawn_inherited(
-    req: &CommandRequest,
-    (stdin, err): (Stdio, Stdio),
-) -> Result<Child, ProcessError> {
+fn spawn_inherited(req: &CommandRequest, stdin: Stdio) -> Result<Child, ProcessError> {
     #[expect(
         clippy::disallowed_methods,
         reason = "ProcessPower is the sole A3 process execution boundary"
@@ -183,7 +186,7 @@ fn spawn_inherited(
     cmd.args(&req.args)
         .stdin(stdin)
         .stdout(Stdio::inherit())
-        .stderr(err);
+        .stderr(Stdio::inherit());
     cmd.envs(req.env.iter().map(|(k, v)| (k, v)));
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);
@@ -193,7 +196,7 @@ fn spawn_inherited(
 }
 
 pub(super) fn pipe_inherited_verified(req: &CommandRequest) -> Result<ExitCode, ProcessError> {
-    let mut child = spawn_inherited(req, (Stdio::piped(), Stdio::inherit()))?;
+    let mut child = spawn_inherited(req, Stdio::piped())?;
     if let (Some(input), Some(mut pipe)) = (req.stdin.as_deref(), child.stdin.take()) {
         drop(pipe.write_all(input.as_bytes()));
     }
@@ -208,19 +211,100 @@ const fn io_error(message: String) -> ProcessError {
 }
 
 fn wait_exit_code(child: &mut Child) -> Result<ExitCode, ProcessError> {
-    let status = child.wait().map_err(|err| io_error(err.to_string()))?;
-    let code = status
-        .code()
-        .and_then(|c| u8::try_from(c).ok())
-        .unwrap_or(1);
-    Ok(if status.success() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(code)
-    })
+    wait_raw_code(child).map(ExitCode::from)
 }
 
-const GATE_SH: &str = "read -r go <&2 && exec \"$@\" 2>&1";
+fn wait_raw_code(child: &mut Child) -> Result<u8, ProcessError> {
+    let status = child.wait().map_err(|err| io_error(err.to_string()))?;
+    Ok(status
+        .code()
+        .and_then(|c| u8::try_from(c).ok())
+        .unwrap_or(1))
+}
+
+const GATE_FD_LIMIT: RawFd = 9;
+const EXEC_FAILED: [u8; 2] = [126, 127];
+
+fn gate_script(fd: RawFd) -> String {
+    format!("read -r go <&{fd} && exec \"$@\" {fd}<&-")
+}
+
+fn launch_error(req: &CommandRequest, kind: ErrorKind) -> ProcessError {
+    let executable = req.executable.clone();
+    if kind == ErrorKind::PermissionDenied {
+        ProcessError::PermissionDenied { executable }
+    } else {
+        ProcessError::NotFound { executable }
+    }
+}
+
+fn runnable(path: &Path) -> Result<(), ErrorKind> {
+    let meta = fs::metadata(path).map_err(|err| err.kind())?;
+    if !meta.is_file() {
+        return Err(ErrorKind::NotFound);
+    }
+    access(path, Access::EXEC_OK).map_err(|err| io::Error::from(err).kind())
+}
+
+fn search_dirs(req: &CommandRequest) -> Vec<PathBuf> {
+    let custom = req.env.iter().rev().find(|(k, _)| k == "PATH");
+    let path = custom.map_or_else(|| env::var_os("PATH"), |(_, v)| Some(OsString::from(v)));
+    path.map_or_else(Vec::new, |p| env::split_paths(&p).collect())
+}
+
+fn resolve_executable(req: &CommandRequest) -> Result<PathBuf, ProcessError> {
+    let name = Path::new(&req.executable);
+    let candidates = if req.executable.contains('/') {
+        vec![name.to_path_buf()]
+    } else {
+        search_dirs(req).into_iter().map(|d| d.join(name)).collect()
+    };
+    let cwd = req.cwd.as_deref().unwrap_or_else(|| Path::new("."));
+    let cwd = path::absolute(cwd).map_err(|err| io_error(err.to_string()))?;
+    let mut denied = false;
+    for found in candidates.into_iter().map(|c| cwd.join(c)) {
+        match runnable(&found) {
+            Ok(()) => return Ok(found),
+            Err(kind) => denied |= kind == ErrorKind::PermissionDenied,
+        }
+    }
+    let kind = if denied {
+        ErrorKind::PermissionDenied
+    } else {
+        ErrorKind::NotFound
+    };
+    Err(launch_error(req, kind))
+}
+
+fn inheritable_gate(gate: OwnedFd) -> Result<OwnedFd, ProcessError> {
+    if gate.as_raw_fd() > GATE_FD_LIMIT {
+        let message = "no descriptor below 10 is free for the attach gate";
+        return Err(io_error(String::from(message)));
+    }
+    fcntl_setfd(&gate, FdFlags::empty()).map_err(|err| io_error(err.to_string()))?;
+    Ok(gate)
+}
+
+fn spawn_gated(req: &CommandRequest, exe: &Path) -> Result<(Child, PipeWriter), ProcessError> {
+    let (gate, release) = io::pipe().map_err(|err| io_error(err.to_string()))?;
+    let gate = inheritable_gate(OwnedFd::from(gate))?;
+    let script = gate_script(gate.as_raw_fd());
+    let head = [
+        "-c",
+        &script,
+        "telar-attach-gate",
+        &exe.display().to_string(),
+    ]
+    .map(String::from);
+    let gated = CommandRequest {
+        executable: String::from("/bin/sh"),
+        args: head.into_iter().chain(req.args.iter().cloned()).collect(),
+        ..req.clone()
+    };
+    let child = spawn_inherited(&gated, Stdio::inherit());
+    drop(gate);
+    Ok((child?, release))
+}
 
 pub(super) fn attach_inherited_verified(
     req: &CommandRequest,
@@ -230,14 +314,8 @@ pub(super) fn attach_inherited_verified(
         flag::register(sig, Arc::new(AtomicBool::new(false)))
             .map_err(|err| io_error(err.to_string()))?;
     }
-    let (gate, mut release) = io::pipe().map_err(|err| io_error(err.to_string()))?;
-    let head = ["-c", GATE_SH, "telar-attach-gate", &req.executable].map(String::from);
-    let gated = CommandRequest {
-        executable: String::from("/bin/sh"),
-        args: head.into_iter().chain(req.args.iter().cloned()).collect(),
-        ..req.clone()
-    };
-    let mut child = spawn_inherited(&gated, (Stdio::inherit(), Stdio::from(gate)))?;
+    let exe = resolve_executable(req)?;
+    let (mut child, mut release) = spawn_gated(req, &exe)?;
     let go =
         on_spawn(child.id()).and_then(|()| release.write_all(b"go\n").map_err(|e| e.to_string()));
     drop(release);
@@ -246,7 +324,13 @@ pub(super) fn attach_inherited_verified(
         drop(child.wait());
         return Err(io_error(message));
     }
-    wait_exit_code(&mut child)
+    let code = wait_raw_code(&mut child)?;
+    if EXEC_FAILED.contains(&code)
+        && let Err(kind) = runnable(&exe)
+    {
+        return Err(launch_error(req, kind));
+    }
+    Ok(ExitCode::from(code))
 }
 
 fn prepare_one_shot(req: &CommandRequest) -> Command {

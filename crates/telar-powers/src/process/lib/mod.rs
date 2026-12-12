@@ -37,6 +37,8 @@ pub enum ProcessError {
     InvalidLine { message: String },
     #[error("executable not found: {executable}")]
     NotFound { executable: String },
+    #[error("executable not permitted to run: {executable}")]
+    PermissionDenied { executable: String },
     #[error("failed to spawn {executable}: {message}")]
     Spawn { executable: String, message: String },
     #[error(

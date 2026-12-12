@@ -29,7 +29,15 @@ def log(entry):
     with open(cfg["log"], "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
 
+def is_open(fd):
+    try:
+        os.fstat(fd)
+        return True
+    except OSError:
+        return False
+
 log({
+    "openFds": [fd for fd in range(3, 64) if is_open(fd)],
     "session": session_id,
     "seat": os.environ.get("TELAR_SEAT", ""),
     "cwd": os.getcwd(),
@@ -37,6 +45,12 @@ log({
     "sigintIgnored": signal.getsignal(signal.SIGINT) == signal.SIG_IGN,
     "sigquitIgnored": signal.getsignal(signal.SIGQUIT) == signal.SIG_IGN,
 })
+
+if cfg.get("speak"):
+    sys.stdout.write("native-out\n")
+    sys.stdout.flush()
+    sys.stderr.write("native-err\n")
+    sys.stderr.flush()
 
 if cfg.get("killParent"):
     os.kill(os.getppid(), signal.SIGKILL)
@@ -223,6 +237,77 @@ if cfg.get("interruptGroup"):
         install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
         w.host_once();
         (w, enter_r, rel_r)
+    }
+
+    fn assert_attach_fails_unlaunched(name: &str, resume: &str, want: &str) {
+        let w = World::new(name);
+        let acp_log = w.dir.join("acp.jsonl");
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-unlaunched-1"));
+        let exe = w.bin.join(resume);
+        if resume == "plain-resume" {
+            fs::write(&exe, FAKE_RESUME_PY).unwrap();
+        }
+        let res = (exe.display().to_string(), String::from("cfg.json"));
+        install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
+        w.host_once();
+        let works = w.payloads("work-recorded").len();
+        let before = read_acp_log(&acp_log).len();
+        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
+        assert!(!out.status.success());
+        let text = combined_out(&out);
+        assert!(
+            text.contains("ATTACH_FAILED") && text.contains(want),
+            "{text}"
+        );
+        assert_eq!(w.payloads("work-recorded").len(), works);
+        assert_eq!(latest_seat_held(&w), None);
+        assert!(!hold_file_path(&w).exists());
+        w.host_once();
+        assert!(read_acp_log(&acp_log).len() > before);
+        assert_replay_ok(&w);
+    }
+
+    #[test]
+    fn attach_with_a_missing_resume_command_fails_and_records_no_work() {
+        assert_attach_fails_unlaunched("attach-missing-exe", "missing-resume", "not found");
+    }
+
+    #[test]
+    fn attach_with_a_non_executable_resume_command_fails_and_records_no_work() {
+        assert_attach_fails_unlaunched("attach-plain-exe", "plain-resume", "not permitted");
+    }
+
+    #[test]
+    fn attach_keeps_native_stderr_off_a_redirected_stdout_and_closes_the_gate() {
+        let w = World::new("attach-split-stdio");
+        let log = w.dir.join("resume.jsonl");
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-split-1"));
+        let res = write_fake_resume(
+            &w,
+            &json!({ "log": log.display().to_string(), "speak": true }),
+        );
+        install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
+        w.host_once();
+        let redirect = w.dir.join("attach.out");
+        let out = assert_cmd::Command::new("/bin/sh")
+            .current_dir(&w.dir)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", w.bin.display()))
+            .env("XDG_CONFIG_HOME", &w.xdg[0])
+            .env("XDG_DATA_HOME", &w.xdg[1])
+            .env("XDG_STATE_HOME", &w.xdg[2])
+            .args(["-c", "out=$1; shift; exec \"$@\" >\"$out\"", "sh"])
+            .arg(&redirect)
+            .args([telar_bin_str().as_str(), "attach", "s-000001"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        let captured = fs::read_to_string(&redirect).unwrap();
+        assert!(captured.contains("native-out"), "{captured}");
+        assert!(!captured.contains("native-err"), "{captured}");
+        assert!(err.contains("native-err"), "{err}");
+        assert_eq!(read_acp_log(&log)[0]["openFds"], json!([]));
     }
 
     #[test]

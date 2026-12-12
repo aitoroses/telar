@@ -2,6 +2,7 @@
 mod tests {
     use core::time::Duration;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::process::ExitCode;
     use std::thread;
     use std::time::Instant;
@@ -357,5 +358,20 @@ mod tests {
         let code = power.attach_to_inherited(&req, &mut publish).unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(marker.exists());
+    }
+
+    #[test]
+    fn attach_fails_when_the_command_is_removed_after_its_check() {
+        let dir = scratch("proc-attach-removed").unwrap();
+        let exe = dir.join("native");
+        fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let name = exe.display().to_string();
+        let power = process_power(vec![AllowedCommand::new(&name, vec![]).unwrap()]);
+        let mut remove = |_pid: u32| fs::remove_file(&exe).map_err(|e| e.to_string());
+        let err = power
+            .attach_to_inherited(&CommandRequest::new(&name, vec![]), &mut remove)
+            .unwrap_err();
+        assert_eq!(err, ProcessError::NotFound { executable: name });
     }
 }
