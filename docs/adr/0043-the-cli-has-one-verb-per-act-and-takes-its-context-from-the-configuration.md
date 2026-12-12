@@ -16,6 +16,7 @@ The context comes from `telar.config.ts` in the working directory, the installat
 | Operator | `telar host [--once]` | Runs the installation, and creates its home on the first run |
 | Operator | `telar retire <instance>` | Ends every seat through the runner's `end`, unregisters the instance into `_archive` and keeps its trail (amended 2026-12-05, [ADR 0055](0055-telar-retire-ends-an-installation-and-keeps-its-trail.md)) |
 | Operator | `telar upgrade <version>` | Installs a telar release after checking and replaying every instance with it; a running host re-executes the new binary (amended 2026-12-05, [ADR 0058](0058-telar-send-and-telar-upgrade-amend-the-verb-set.md)) |
+| Operator | `telar attach <seat> [--now] [--surface <id>]` | Holds an active seat on the trail, attaches interactively through a surface plugin (waiting for an active turn, or cancelling it with `--now`), records the attached work and its cost, and releases automatically on exit (amended 2026-12-12, [ADR 0074](0074-surface-plugins-and-interactive-seats-amend-the-verb-set.md)) |
 | Seat | `telar show` | The seat's debts, cases and messages (`telar.show/1`). With no `TELAR_SEAT`, it shows the host view |
 | Operator | `telar show <query>` | Runs a query the installation declares ([ADR 0038](0038-telar-runs-the-queries-an-installation-declares.md)) read-only on the home's trail and prints its decoded rows. Refused under `TELAR_SEAT`, because a query reads every case |
 | Seat | `telar read <message>` | Prints the message and records the read |
@@ -53,3 +54,5 @@ A terminal gets a rendered view, and a pipe gets JSON (replaced 2026-12-07, [ADR
 2026-12-12, [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md): extends `telar.config.ts` seating with per-role `profile` and `mode` (`turn` default) validated by `telar check` against declared `RuntimePlugin` runtimes alongside legacy runners.
 
 2026-12-12, [ADR 0072](0072-telar-ask-amends-the-verb-set.md): adds Seat verb `telar ask <question>` (or `--file <path>`), recording the question on the trail so the host cancels any active ACP turn as `asked` and surfaces the question in the User's inbox.
+
+2026-12-12, [ADR 0074](0074-surface-plugins-and-interactive-seats-amend-the-verb-set.md): adds Operator verb `telar attach <seat> [--now] [--surface <id>]`, the surface plugin port with the terminal surface as its default, trail-recorded held state with automatic release on exit, and `surfaces` validation in `telar check`.

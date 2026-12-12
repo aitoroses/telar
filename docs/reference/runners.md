@@ -141,7 +141,17 @@ An installation can also declare runtime plugins (`runtimes: [...]`) behind the 
 - **Role-by-role migration alongside `seating.runner`:** an installation may keep top-level `seating.runner` and `seating.options` for unmigrated roles while overriding individual roles with `seating.roles.<role>.profile` or `seating.roles.<role>.profiles`. A role configured with `profile` or `profiles` does not inherit `seating.runner` or `seating.options`. When a role transitions between a legacy runner and a runtime (or a binding change displaces a legacy seat), the host settles the existing seat on its stored route in `seat-runners.json` (calling legacy `runner:end` with its recorded `ref` and options, and retrying on failure without waking the seat on the new runtime) before closing it and binding a fresh seat on the target runtime; if a live migrated seat has no stored cleanup route, both `telar check` and `telar host` refuse with `ADOPTION_REFUSED` without starting the new runtime on that seat. Each ACP turn sets `TELAR_SEAT=<installation>/<seat>` and `TELAR_BIN` to the running `telar` executable and preserves `PATH` (prepending `TELAR_BIN`'s directory when absent, and never letting an empty `cfg.env.PATH` clear it) so seats inside `seat-roots/<seat>/work` can run local checks plus `telar show`, `telar case`, `telar answer`, and `telar ask`.
 - **Persistent multi-case seats:** roles bound with `by: "all"` or `by: "field"` keep one active seat across sequential cases, shared multi-case turns, and unread messages. Each active profile reuses its stored `SessionRef` via `session/load` while holding zero agent processes between turns. After a turn clears all owed debts and unread messages, the next pass records `clear` in `turns/<seat>.json`, and subsequent unchanged idle passes replay zero facts and spawn zero ACP processes. If a turn exits `done` without acting on its owed work, the next pass marks the seat stuck without re-waking in a loop, and new work or an unread message resumes the same `SessionRef`. Each recorded turn computes `work.cases` after the turn completes from every non-standing owed debt case and actionable unread-message case that woke the turn (falling back to standing cases only for standby turns), unioned with every case on which the seat wrote a seat-authored fact during the turn—leaving untouched standing debts out while including any standing case the turn actually answered or acted on—so [`telar case`](cli.md#telar-case) attributes single-case turns 100% to that case and splits shared multi-case turns evenly across their served cases ([Trail](trail.md#work-and-its-cost)).
 - **Pricing:** [`acpRuntime`](#acpruntime) reads `_meta.quota.model_usage` when present and otherwise falls back to `usage` priced at `models.currentModelId` (or `cfg.model`) against `cfg.pricing` (USD per million tokens), preserving token and USD readings on `done`, `asked`, `limited`, and `failed` turns whenever the adapter reports usage in `session/prompt` results or structured JSON-RPC error `data` payloads.
+- **Resume command:** a runtime plugin can provide `resumeCmd(profile, session, workspace)`, returning the native [`RuntimeResumeCommand`](#runtimeresumecommand) that resumes `session` interactively, or `undefined` when it has none. [`acpRuntime`](#acpruntime) builds it from `cfg.resumeCmd`, replacing `{session}` in each element.
 - **Refusal:** an undeclared `profile.runtime` or `profiles[i].runtime` fails at [`telar check`](cli.md#telar-check) with `UNKNOWN_RUNTIME`, duplicate `(runtime, account)` pairs fail with `INVALID_SEATING` at `seating.roles.<role>.profiles[i]`, and an invalid `cfg` or unsupported `mode` fails with `INVALID_SEATING` at `seating.roles.<role>.profiles[i].cfg`.
+
+## Surface plugins
+
+A surface plugin sits behind the [`SurfacePlugin`](#surfaceplugin) port ([ADR 0074](../adr/0074-surface-plugins-and-interactive-seats-amend-the-verb-set.md)). It describes and the host executes: `inbox` projects a `telar.status/2` JSON document into [`SurfaceInboxItem`](#surfaceinboxitem) entries, and `attach` turns a runtime's [`RuntimeResumeCommand`](#runtimeresumecommand) into a [`SurfaceAttachSpec`](#surfaceattachspec). A surface plugin holds no power.
+
+- **Terminal surface (`telar.std/surface/terminal/1`):** [`terminalSurface`](#terminalsurface) from `telar/std`. Every installation has it, even one that declares no surfaces, and a `surface:inbox` or `surface:attach` call with no `surface` argument resolves to it. Its `cfg` is the empty object. It projects `yourTurn` and `stuck` and returns `{ mode: "inherited-tty", command }`, with `command.cwd` defaulting to the seat's workspace.
+- **Declaring:** `defineInstallation({ surfaces: [...] })` takes surfaces whose id starts with `<installation>/surface/` or `telar.std/surface/`. Another namespace or a duplicate id throws [`SurfaceError`](#surfaceerror) (`INVALID_SURFACE`).
+- **Configuring:** `telar.config.ts` takes optional `surfaces: { [<surface id>]: cfg }`.
+- **Refusals:** a `surfaces` key the installation does not declare fails [`telar check`](cli.md#telar-check) with `UNKNOWN_SURFACE`, and a `surfaces` value or entry that is not an object (`null` included), or a `cfg` the surface's schema refuses, fails with `INVALID_SURFACE`. Only an omitted `surfaces` or `cfg` defaults to `{}`. At run time a `surface` argument naming no declared surface answers `UNKNOWN_SURFACE`.
 
 ## API entries
 
@@ -439,11 +449,17 @@ import type { AnyRuntime, RuntimeId, RuntimePlugin } from "telar/spec"; type Eq<
 ```
 Type-erased runtime plugin contract accepted by `defineInstallation({ runtimes })`. See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
 
+### `RuntimeResumeCommand`
+```ts
+import type { RuntimeResumeCommand } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RuntimeResumeCommand, { readonly executable: string; readonly args?: readonly string[] | undefined; readonly env?: Readonly<Record<string, string>> | undefined; readonly cwd?: string | undefined }> = true;
+```
+Native command returned by [`RuntimePlugin`](#runtimeplugin)`.resumeCmd` that resumes a seat's [`SessionRef`](#sessionref) interactively, and passed to [`SurfacePlugin`](#surfaceplugin)`.attach`. See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
+
 ### `RuntimePlugin`
 ```ts
-import type { Profile, RunnerOptionValidation, RunnerSeatRef, RuntimeId, RuntimeMode, RuntimePlugin, RuntimeStartSpec, SessionRef, StandardSchema, TurnOutcome, WorldPowers } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type C = { readonly executable: string }; export const check: Eq<RuntimePlugin<"a/runtime/r/1", C>, { readonly id: "a/runtime/r/1"; readonly modes: readonly [RuntimeMode, ...RuntimeMode[]]; readonly cfg: StandardSchema<C>; readonly start: (input: { readonly session: SessionRef; readonly profile: Profile<C>; readonly workspace: string; readonly prompt: string; readonly seat: RunnerSeatRef }, powers: WorldPowers) => RuntimeStartSpec; readonly outcome: (input: { readonly profile: Profile<C>; readonly session?: SessionRef | undefined; readonly text: string; readonly currentModel?: string | undefined; readonly asked?: string | undefined; readonly promptResult?: unknown; readonly error?: string | undefined; readonly rpcError?: { readonly code?: number | undefined; readonly message?: string | undefined; readonly data?: unknown } | undefined }) => TurnOutcome; end?: (input: { readonly profile: Profile<C>; readonly session?: SessionRef | undefined; readonly workspace: string; readonly seat: RunnerSeatRef }, powers: WorldPowers) => void; readonly transcriptPath?: (profile: Profile<C>, session: SessionRef, workspace: string) => string | undefined; readonly admitCfg: (raw: unknown) => RunnerOptionValidation<C>; readonly dispatch: (point: "runtime:start" | "runtime:outcome" | "runtime:transcript-path" | "runtime:end", args: unknown, powers?: WorldPowers) => unknown }> = true;
+import type { Profile, RunnerOptionValidation, RunnerSeatRef, RuntimeId, RuntimeMode, RuntimePlugin, RuntimeResumeCommand, RuntimeStartSpec, SessionRef, StandardSchema, TurnOutcome, WorldPowers } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type C = { readonly executable: string }; export const check: Eq<RuntimePlugin<"a/runtime/r/1", C>, { readonly id: "a/runtime/r/1"; readonly modes: readonly [RuntimeMode, ...RuntimeMode[]]; readonly cfg: StandardSchema<C>; readonly start: (input: { readonly session: SessionRef; readonly profile: Profile<C>; readonly workspace: string; readonly prompt: string; readonly seat: RunnerSeatRef }, powers: WorldPowers) => RuntimeStartSpec; readonly outcome: (input: { readonly profile: Profile<C>; readonly session?: SessionRef | undefined; readonly text: string; readonly currentModel?: string | undefined; readonly asked?: string | undefined; readonly promptResult?: unknown; readonly error?: string | undefined; readonly rpcError?: { readonly code?: number | undefined; readonly message?: string | undefined; readonly data?: unknown } | undefined }) => TurnOutcome; end?: (input: { readonly profile: Profile<C>; readonly session?: SessionRef | undefined; readonly workspace: string; readonly seat: RunnerSeatRef }, powers: WorldPowers) => void; readonly transcriptPath?: (profile: Profile<C>, session: SessionRef, workspace: string) => string | undefined; readonly resumeCmd?: (p: Profile<C>, s: SessionRef, ws: string) => RuntimeResumeCommand | undefined; readonly admitCfg: (raw: unknown) => RunnerOptionValidation<C>; readonly dispatch: (point: "runtime:start" | "runtime:outcome" | "runtime:transcript-path" | "runtime:resume-cmd" | "runtime:end", args: unknown, powers?: WorldPowers) => unknown }> = true;
 ```
-Typed runtime plugin returned by [`defineRuntime`](#defineruntime) describing ACP process startup (`start(input, powers)`), per-turn outcome and pricing (`outcome`, classifying [`telar ask`](cli.md#telar-ask) turns as `"asked"`), optional seat teardown (`end?(input, powers)`), optional read-only `transcriptPath`, synchronous config admission (`admitCfg`), and host dispatch. See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
+Typed runtime plugin returned by [`defineRuntime`](#defineruntime) describing ACP process startup (`start(input, powers)`), per-turn outcome and pricing (`outcome`, classifying [`telar ask`](cli.md#telar-ask) turns as `"asked"`), optional seat teardown (`end?(input, powers)`), optional read-only `transcriptPath`, optional [`resumeCmd`](#runtimeresumecommand), synchronous config admission (`admitCfg`), and host dispatch. See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
 
 ### `RuntimeError`
 ```ts
@@ -461,7 +477,7 @@ Returns `true` when `id` matches `<namespace>/runtime/<name>/<v>` (lowercase alp
 ```ts
 import { defineRuntime, type RuntimeId, type RuntimePlugin } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof defineRuntime, <const Id extends RuntimeId, C>(input: Omit<RuntimePlugin<Id, C>, "admitCfg" | "dispatch">) => RuntimePlugin<Id, C>> = true;
 ```
-Declares a frozen [`RuntimePlugin`](#runtimeplugin) with synchronous `cfg` validation and dispatch for `runtime:start`, `runtime:outcome`, `runtime:transcript-path`, and `runtime:end` (short-circuiting absent `end` before `cfg` validation); throws [`RuntimeError`](#runtimeerror) (`INVALID_RUNTIME`) on a bad id or async schema. See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
+Declares a frozen [`RuntimePlugin`](#runtimeplugin) with synchronous `cfg` validation and dispatch for `runtime:start`, `runtime:outcome`, `runtime:transcript-path`, `runtime:resume-cmd`, and `runtime:end` (short-circuiting absent `end` before `cfg` validation); throws [`RuntimeError`](#runtimeerror) (`INVALID_RUNTIME`) on a bad id or async schema. See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
 
 ### `ACP_RUNTIME_ID`
 ```ts
@@ -483,9 +499,75 @@ Per-model USD-per-million-tokens pricing entry (`input`, `output`, optional `cac
 
 ### `AcpRuntimeCfg`
 ```ts
-import type { AcpModelPrice, AcpRuntimeCfg } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AcpRuntimeCfg, { readonly executable: string; readonly args?: readonly string[] | undefined; readonly env?: Readonly<Record<string, string>> | undefined; readonly model?: string | undefined; readonly pricing?: Readonly<Record<string, AcpModelPrice>> | undefined; readonly transcriptDir?: string | undefined }> = true;
+import type { AcpModelPrice, AcpRuntimeCfg } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AcpRuntimeCfg, { readonly executable: string; readonly args?: readonly string[] | undefined; readonly env?: Readonly<Record<string, string>> | undefined; readonly model?: string | undefined; readonly pricing?: Readonly<Record<string, AcpModelPrice>> | undefined; readonly transcriptDir?: string | undefined; readonly resumeCmd?: readonly string[] | undefined }> = true;
 ```
-Configuration schema accepted by [`acpRuntime`](#acpruntime): adapter `executable`, optional `args`, `env`, fallback `model`, per-model `pricing` table, and optional `transcriptDir`. See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
+Configuration schema accepted by [`acpRuntime`](#acpruntime): adapter `executable`, optional `args`, `env`, fallback `model`, per-model `pricing` table, optional `transcriptDir`, and optional `resumeCmd` (a non-empty command template whose `{session}` becomes the session id). See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
+
+### `SurfaceId`
+```ts
+import type { SurfaceId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SurfaceId, `${string}/surface/${string}/${number}`> = true;
+```
+Template literal type `<namespace>/surface/<name>/<v>` naming a [`SurfacePlugin`](#surfaceplugin). See [Runner](../learn/04-world-and-powers.md#runner) and [Surface plugins](#surface-plugins).
+
+### `SurfaceInboxItem`
+```ts
+import type { SurfaceInboxItem } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SurfaceInboxItem, { readonly kind: "yourTurn" | "stuck"; readonly case?: string | undefined; readonly instance?: string | undefined; readonly state?: string | undefined; readonly title?: string | undefined; readonly roles: readonly string[]; readonly question?: string | undefined }> = true;
+```
+One inbox entry projected by [`SurfacePlugin`](#surfaceplugin)`.inbox` from a `telar.status/2` `yourTurn` or `stuck` row. See [Runner](../learn/04-world-and-powers.md#runner) and [Surface plugins](#surface-plugins).
+
+### `SurfaceAttachSpec`
+```ts
+import type { RuntimeResumeCommand, SurfaceAttachSpec } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SurfaceAttachSpec, { readonly mode: "inherited-tty"; readonly command: RuntimeResumeCommand }> = true;
+```
+Interactive handoff returned by [`SurfacePlugin`](#surfaceplugin)`.attach`: the host runs `command` with the terminal inherited. See [Runner](../learn/04-world-and-powers.md#runner) and [Surface plugins](#surface-plugins).
+
+### `AnySurface`
+```ts
+import type { AnySurface, SurfaceId, SurfacePlugin } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnySurface, Pick<SurfacePlugin<SurfaceId, unknown>, "id" | "admitCfg" | "dispatch">> = true;
+```
+Type-erased surface plugin accepted by `defineInstallation({ surfaces })`. See [Runner](../learn/04-world-and-powers.md#runner) and [Surface plugins](#surface-plugins).
+
+### `SurfacePlugin`
+```ts
+import type { RunnerOptionValidation, RunnerSeatRef, RuntimeResumeCommand, SessionRef, StandardSchema, SurfaceAttachSpec, SurfaceInboxItem, SurfacePlugin } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type C = Readonly<Record<string, never>>; export const check: Eq<SurfacePlugin<"a/surface/s/1", C>, { readonly id: "a/surface/s/1"; readonly cfg: StandardSchema<C>; readonly inbox: (i: { readonly cfg: C; readonly status: unknown }) => readonly SurfaceInboxItem[]; readonly attach: (i: { readonly cfg: C; readonly seat: RunnerSeatRef; readonly session: SessionRef; readonly workspace: string; readonly resumeCmd: RuntimeResumeCommand }) => SurfaceAttachSpec; readonly notify?: (i: { readonly cfg: C; readonly seat: RunnerSeatRef; readonly text: string }) => void; readonly admitCfg: (raw: unknown) => RunnerOptionValidation<C>; readonly dispatch: (point: "surface:inbox" | "surface:attach", args: unknown) => unknown }> = true;
+```
+Typed surface plugin returned by [`defineSurface`](#definesurface): inbox projection (`inbox`), interactive handoff (`attach`), optional `notify`, synchronous config admission (`admitCfg`), and host dispatch. See [Runner](../learn/04-world-and-powers.md#runner) and [Surface plugins](#surface-plugins).
+
+### `SurfaceError`
+```ts
+import { SurfaceError } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: [Eq<ConstructorParameters<typeof SurfaceError>, [code: string, message: string]>, Eq<Flat<SurfaceError>, Flat<Omit<Error, "name"> & { readonly name: "SurfaceError"; readonly code: string }>>] = [true, true];
+```
+Typed refusal (`name: "SurfaceError"`) with `code` (`INVALID_SURFACE`, `UNKNOWN_SURFACE`, or `INVALID_INPUT`) and `message`. See [Runner](../learn/04-world-and-powers.md#runner) and [Surface plugins](#surface-plugins).
+
+### `isValidSurfaceId`
+```ts
+import { isValidSurfaceId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof isValidSurfaceId, (id: string) => boolean> = true;
+```
+Returns `true` when `id` matches `<namespace>/surface/<name>/<v>` (lowercase alphanumeric/hyphens, dotted namespace, positive integer version). See [Runner](../learn/04-world-and-powers.md#runner) and [Surface plugins](#surface-plugins).
+
+### `defineSurface`
+```ts
+import { defineSurface, type SurfaceId, type SurfacePlugin } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof defineSurface, <const Id extends SurfaceId, C>(input: Omit<SurfacePlugin<Id, C>, "admitCfg" | "dispatch">) => SurfacePlugin<Id, C>> = true;
+```
+Declares a frozen [`SurfacePlugin`](#surfaceplugin) with synchronous `cfg` validation and dispatch for `surface:inbox` and `surface:attach`; throws [`SurfaceError`](#surfaceerror) (`INVALID_SURFACE`) on a bad id or an async schema. See [Runner](../learn/04-world-and-powers.md#runner) and [Surface plugins](#surface-plugins).
+
+### `TERMINAL_SURFACE_ID`
+```ts
+import { TERMINAL_SURFACE_ID } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof TERMINAL_SURFACE_ID, "telar.std/surface/terminal/1"> = true;
+```
+Constant surface id `"telar.std/surface/terminal/1"` of [`terminalSurface`](#terminalsurface). See [Runner](../learn/04-world-and-powers.md#runner) and [Surface plugins](#surface-plugins).
+
+### `terminalSurface`
+```ts
+import { terminalSurface, type TERMINAL_SURFACE_ID, type TerminalSurfaceCfg } from "telar/std"; import type { SurfacePlugin } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof terminalSurface, SurfacePlugin<typeof TERMINAL_SURFACE_ID, TerminalSurfaceCfg>> = true;
+```
+Default terminal [`SurfacePlugin`](#surfaceplugin) exported by `telar/std`, present in every installation. See [Runner](../learn/04-world-and-powers.md#runner) and [Surface plugins](#surface-plugins).
+
+### `TerminalSurfaceCfg`
+```ts
+import type { TerminalSurfaceCfg } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<TerminalSurfaceCfg, Readonly<Record<string, never>>> = true;
+```
+Configuration accepted by [`terminalSurface`](#terminalsurface): the empty object `{}`. See [Runner](../learn/04-world-and-powers.md#runner) and [Surface plugins](#surface-plugins).
 
 ## Reviewing a quiet turn
 

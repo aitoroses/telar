@@ -39,7 +39,11 @@ function demo(upcast: typeof addOwner.upcast) {
 describe("defineInstallation upcasters", () => {
   it("declares each upcaster as a fill point and answers its upcast", () => {
     const acme = demo(addOwner.upcast);
-    expect(acme.declare.fills).toEqual(["upcaster:acme/upcaster/work/1"]);
+    expect(acme.declare.fills).toEqual([
+      "surface:inbox",
+      "surface:attach",
+      "upcaster:acme/upcaster/work/1",
+    ]);
     const reply = acme.call({
       type: "call",
       id: "1",

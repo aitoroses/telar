@@ -51,7 +51,18 @@ export interface RuntimeStartSpec {
   readonly timeoutMs?: number | undefined;
   readonly promptPrefix?: string | undefined;
 }
-type RtPt = "runtime:start" | "runtime:outcome" | "runtime:transcript-path" | "runtime:end";
+export interface RuntimeResumeCommand {
+  readonly executable: string;
+  readonly args?: readonly string[] | undefined;
+  readonly env?: Readonly<Record<string, string>> | undefined;
+  readonly cwd?: string | undefined;
+}
+type RtPt =
+  | "runtime:start"
+  | "runtime:outcome"
+  | "runtime:transcript-path"
+  | "runtime:resume-cmd"
+  | "runtime:end";
 export type AnyRuntime = Pick<
   RuntimePlugin<RuntimeId, unknown>,
   "id" | "modes" | "admitCfg" | "dispatch"
@@ -103,6 +114,11 @@ export interface RuntimePlugin<
     session: SessionRef,
     workspace: string,
   ) => string | undefined;
+  readonly resumeCmd?: (
+    p: Profile<C>,
+    s: SessionRef,
+    ws: string,
+  ) => RuntimeResumeCommand | undefined;
   readonly admitCfg: (raw: unknown) => RunnerOptionValidation<C>;
   readonly dispatch: (point: RtPt, args: unknown, powers?: WorldPowers) => unknown;
 }
@@ -183,6 +199,7 @@ export function defineRuntime<const Id extends RuntimeId, C>(
       });
     }
     if (!session) throw new RuntimeError("INVALID_INPUT", "session required");
+    if (pt === "runtime:resume-cmd") return input.resumeCmd?.(profile, session, ws) ?? null;
     return { path: input.transcriptPath?.(profile, session, ws) ?? null };
   };
   return Object.freeze({ ...input, admitCfg, dispatch });
