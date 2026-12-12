@@ -26,7 +26,7 @@ use super::runner_impl::InstallationWorld;
 use super::seat_identity::{is_manual_seat, manual_holder};
 use super::show::{ended_seat_ids, uncovered_debts};
 use super::sources::{SourceReports, poll_sources};
-use super::turn_pool::TurnPool;
+use super::turn_pool::{CancelReason, TurnPool};
 use super::watch::WatchEnv;
 use super::{Streams, default_evaluators, default_validators};
 use core::fmt;
@@ -970,7 +970,7 @@ fn close_ended_seats(
     let _ = execute_pending_actions(opened, config, home)?;
     let ended: Vec<SeatId> = ended_seat_ids(&opened.engine)
         .into_iter()
-        .filter(|sid| !skip.contains(sid) && !turns.cancel(sid.as_str()))
+        .filter(|sid| !skip.contains(sid) && !turns.cancel(sid.as_str(), CancelReason::SeatEnded))
         .collect();
     if ended.is_empty() {
         sweep_closed_seat_state(&opened.engine, home, turns)?;

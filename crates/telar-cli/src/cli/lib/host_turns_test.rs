@@ -9,10 +9,11 @@ mod pool {
     };
     use crate::cli::lib::host_runner_test::crash_seam::GateAt;
     use crate::cli::lib::host_runner_test::unresolved_launch_crash::{
-        gated_team, hold_after_group_gone, hold_turn_at, session_pass, test_cli_env, work_recorded,
+        gated_team, hold_after_group_gone, hold_turn_at, session_pass, submit_empty_answer,
+        test_cli_env, work_recorded,
     };
     use crate::cli::lib::seat_hold::{SeatHoldFile, claim_seat_hold};
-    use crate::cli::lib::turn_pool::DETACH_WAIT;
+    use crate::cli::lib::turn_pool::{CancelReason, DETACH_WAIT};
     use crate::cli::lib::turn_pool_test::write_gate::{SeatWrite, hold_write};
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use core::time::Duration;
@@ -375,5 +376,46 @@ mod pool {
         assert_ne!(outcomes[0], Some(WorkOutcome::Cancelled));
         let ready = home.read_hold_ready("s-000001").unwrap();
         assert_eq!(ready, Some(current_pid()));
+    }
+
+    fn cancelled_turn_outcomes(
+        name: &str,
+        first: CancelReason,
+        answers: usize,
+    ) -> Vec<Option<WorkOutcome>> {
+        let root = scratch(name).unwrap();
+        let env = test_cli_env(&root);
+        let (team, home, cnt) = gated_team(&root, &env);
+        let acp = json!({ "counter": cnt.display().to_string(), "blockUntilCancel": true });
+        fs::write(team.join("acp.json"), acp.to_string()).unwrap();
+        let mut session = open_session(&team, &home);
+        pass(&mut session, 1_797_069_600_000);
+        assert!(session.turns.cancel("s-000001", first));
+        for _ in 0..answers {
+            submit_empty_answer(&root, &env);
+        }
+        pass(&mut session, 1_797_069_605_000);
+        let mut session = session.join_turns();
+        pass(&mut session, 1_797_069_610_000);
+        work_outcomes(&home)
+    }
+
+    #[test]
+    fn a_deadline_cancel_overtaken_by_the_seat_answering_and_ending_still_records_failed() {
+        let outcomes =
+            cancelled_turn_outcomes("host-deadline-then-ended", CancelReason::Deadline, 2);
+        assert_eq!(outcomes, vec![Some(WorkOutcome::Failed)]);
+    }
+
+    #[test]
+    fn a_seat_ended_cancel_without_the_seats_own_answer_keeps_the_real_outcome() {
+        let outcomes = cancelled_turn_outcomes("host-ended-unanswered", CancelReason::SeatEnded, 0);
+        assert_eq!(outcomes, vec![Some(WorkOutcome::Failed)]);
+    }
+
+    #[test]
+    fn a_seat_ended_cancel_after_the_seats_own_answer_records_done() {
+        let outcomes = cancelled_turn_outcomes("host-ended-answered", CancelReason::SeatEnded, 2);
+        assert_eq!(outcomes, vec![Some(WorkOutcome::Done)]);
     }
 }

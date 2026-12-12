@@ -1,7 +1,7 @@
 use super::draft::{OpenedTrail, engine_err};
 use super::home::{InstallationHome, state_err};
 use super::seat_state::write_seat_state;
-use super::turn_pool::TurnPool;
+use super::turn_pool::{CancelReason, TurnPool};
 use core::slice;
 use serde::{Deserialize, Serialize};
 use telar_core::protocol::CasesSpec;
@@ -153,7 +153,7 @@ pub(super) fn release_seat_hold(
 pub(super) fn sweep_seat_holds(
     t: &mut OpenedTrail,
     (cs, h, settled): (&CasesSpec, &InstallationHome, bool),
-    turns: &mut TurnPool,
+    turns: &TurnPool,
 ) -> Result<(), String> {
     t.sync_from_store(slice::from_ref(cs))?;
     let seats = t.engine.seats().iter();
@@ -163,7 +163,7 @@ pub(super) fn sweep_seat_holds(
     for sid in held {
         let (seat, busy) = (sid.as_str(), turns.contains(sid.as_str()));
         match h.read_seat_hold(seat)?.filter(SeatHoldFile::holder_alive) {
-            Some(f) if busy && f.force => turns.cancel_for_attach(seat),
+            Some(f) if busy && f.force => drop(turns.cancel(seat, CancelReason::Attach)),
             Some(f) if busy || !settled || h.read_hold_ready(seat)? == Some(f.pid) => {}
             _ => with_trail(t, cs, |tr| match live_seat_hold(tr, h, &sid)? {
                 Some(_) => mark_hold_ready(h, seat),

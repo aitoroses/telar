@@ -419,16 +419,19 @@ fn resolve_acp_outcome<'a, S: TrailStore, C: Clock>(
     payload: &'a Value,
 ) -> Result<ResolvedOutcome<'a>, String> {
     let asked = jstr(payload, "/asked");
-    let cancelled = payload.get("cancelled") == Some(&Value::Bool(true));
+    let flag = |key: &str| payload.get(key) == Some(&Value::Bool(true));
+    let (cancelled, settled) = (flag("cancelled"), flag("settled"));
     let val = match reg.call_runtime(eng, seat, "runtime:outcome", payload.clone()) {
         Ok(v) => v,
-        Err(_) if asked.is_some() || cancelled => Value::Null,
+        Err(_) if asked.is_some() || cancelled || settled => Value::Null,
         Err(e) => return Err(e),
     };
     let outcome = if asked.is_some() {
         WorkOutcome::Asked
     } else if cancelled {
         WorkOutcome::Cancelled
+    } else if settled {
+        WorkOutcome::Done
     } else {
         jstr(&val, "/kind")
             .and_then(WorkOutcome::parse)

@@ -610,7 +610,7 @@ export const { declare, call } = acme;
         (notices, closed)
     }
 
-    fn submit_empty_answer(root: &Path, env: &CliEnv) {
+    pub(in super::super) fn submit_empty_answer(root: &Path, env: &CliEnv) {
         let ans_path = root.join("ans.json");
         fs::write(&ans_path, "{}").unwrap();
         let args = SeatAnswerArgs {
