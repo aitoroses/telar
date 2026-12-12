@@ -16,7 +16,7 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 | 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | pending |
 | 6a | builder | The builder seat rebound on the runtime continues this outcome; its turns carry outcome and usd | proven: the rebound seat's first turn is recorded `done` with profile, session and usd |
 | 6b | verifier | Verifier turns carry outcome and usd | proven: the first verifier turn is recorded `done` with profile, session and usd |
-| 6c | lead | Lead turns carry outcome and usd | the installation runs telar 6.31.3; changes 6 and 7 are staged with the conductor session |
+| 6c | lead | Lead turns carry outcome and usd | lead moved (change 6, 18:30 UTC); the first lead turn's row is pending |
 
 ## Profiles
 
@@ -458,7 +458,7 @@ CHECKED telar (3 scenarios, replay ok)
 REPLAY_OK telar, 405 cases, 16113 entries
 ```
 
-The host is ok. The installation now runs every fix the lead move waited on, including the host-pass stall fix. A config reload with turns in flight is expected not to stall the host now; the first such reload is the check, and its pass times are recorded here. Changes 6 and 7 are staged with the conductor session and were not applied with this upgrade; each follows with its own `telar check`.
+The host is ok. The installation now runs every fix the lead move waited on, including the host-pass stall fix. A config reload with turns in flight is expected not to stall the host now; the first such reload is the check, and its pass times are recorded here (changes 6 and 7 did not provide one). Changes 6 and 7 are staged with the conductor session and were not applied with this upgrade; each follows with its own `telar check`.
 
 ### Change 7: the turn deadline back to 2 hours
 
@@ -475,6 +475,29 @@ With the stall fix running, change 3b's stopgap is undone. Derived from the host
  const claudeConfigDir: Readonly<Record<string, Readonly<Record<string, string>>>> = {
    "claude-primary": {},
 ```
+
+### Changes 6 and 7 applied
+
+The conductor session applied both on telar 6.31.3 and guild v0.57.4.
+
+Change 6 went in at 18:30:18 UTC with no runtime turn in flight, adding the `lead` line at line 94 of `installations/telar/telar.config.ts`:
+
+```text
+CHECKED telar (3 scenarios, replay ok)
+```
+
+The host stayed ok on 6.31.3.
+
+Change 7 found no idle window in the nine minutes after change 6. At 18:55:15 UTC the conductor session stopped the host, which cut one runtime turn four seconds old, set `turnTimeoutMs = 7_200_000` at line 129 of `accounts.ts`, and restarted the host. The first pass after the restart ran at 18:55:17 UTC:
+
+```text
+CHECKED telar (3 scenarios, replay ok)
+REPLAY_OK telar, 410 cases, 16401 entries
+```
+
+The chief of staff checked the host files afterwards: line 94 holds the `lead` entry and line 129 holds the 2-hour deadline. From 18:30:18 UTC the reviewer, builder, verifier and lead all run on `guild/runtime/acp/1`; the bb runner serves the chief of staff and the architect.
+
+Neither change tested the stall fix. Change 6 reloaded with no turn in flight, and change 7 went in by a restart, not a live reload. A config reload with turns in flight on 6.31.3 is still unobserved.
 
 ## Part 2: reviewer turn on the runtime
 
