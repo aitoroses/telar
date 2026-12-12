@@ -749,6 +749,12 @@ exit=0
 
 Every builder and verifier seat on the runtime hits this. A test that runs `telar` should clear `TELAR_SEAT`, and socket paths should not depend on the length of `TMPDIR`. Both are test fixes in telar, and they are escalated with the release-cache finding.
 
+Fixed by #626 (telar 6.31.3). On `main` at 5d70fba9, the same builder seat ran `just check` with its runtime environment unchanged (`TELAR_SEAT` set, `TMPDIR` under its seat root), and it passed:
+
+```text
+exit=0
+```
+
 ### The host stopped completing passes during an ACP turn
 
 The host stalled twice after change 5, each time with ACP turns in flight, and the conductor session restarted it both times:
