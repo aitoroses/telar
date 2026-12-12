@@ -138,3 +138,30 @@ Per-reader configuration (`role`, `answerShape`, optional `recordFields`, `verdi
 import type { Contract, OptionalType, RunnableAction, StructContract, TypeDef } from "telar/spec"; import type { StdActions } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<StdActions, { readonly process: RunnableAction<"telar.std/action/process/1", StructContract<string, { readonly executable: TypeDef<string>; readonly args: OptionalType<TypeDef<readonly string[]>>; readonly cwd: OptionalType<TypeDef<string>> }>, StructContract<string, { readonly exitCode: TypeDef<number>; readonly stdout: TypeDef<string>; readonly stderr: TypeDef<string> }>>; readonly gitFetch: RunnableAction<"telar.std/action/git-fetch/1", StructContract<string, { readonly repoDir: TypeDef<string>; readonly remote: OptionalType<TypeDef<string>>; readonly rev: TypeDef<string> }>, StructContract<string, { readonly fetched: TypeDef<string>; readonly stdout: TypeDef<string> }>>; readonly gitGrepCount: RunnableAction<"telar.std/action/git-grep-count/1", StructContract<string, { readonly repoDir: TypeDef<string>; readonly pattern: TypeDef<string>; readonly paths: OptionalType<TypeDef<readonly string[]>> }>, Contract<string, TypeDef<readonly { readonly file: string; readonly count: number }[]>, readonly { readonly file: string; readonly count: number }[]>> }> = true;
 ```
 Type of [`stdActions`](actions.md#stdactions) exposing the built-in `process`, `gitFetch`, and `gitGrepCount` runnable actions; see [Action](../learn/02-protocols-and-needs.md#action).
+
+### `MachineConfig`
+```ts
+import type { MachineConfig } from "telar/std";
+export const capacity: MachineConfig["capacity"] = { turns: 2 };
+```
+
+[Installation](../learn/01-why-telar.md#installation) settings for [shared capacity](std.md#machine). Each account names a provider and a cap in the interval (0, 1]. An optional reserve protects a fraction of the full allowance. The perTurn fraction bounds new commitments. The delegate list grants specific capacity decisions. Each installation lists the accounts it may request. Refresh, freshness and lease intervals use milliseconds. The source receives an account reference. Keep credentials outside configuration.
+
+### `QuotaReader`
+```ts
+import type { QuotaReader } from "telar/std";
+export const sample: QuotaReader = () => ({kind: "unavailable"});
+```
+
+Synchronous [installation](../learn/01-why-telar.md#installation) adapter for [shared capacity](std.md#machine). Receives an account id, UTC milliseconds and granted world powers. Returns a [quota reading](#quotareading). Thrown errors become unavailable so private provider responses stay outside the trail.
+
+### `QuotaReading`
+```ts
+import type { QuotaReading } from "telar/std";
+export const observation: QuotaReading = {
+  kind: "observed", observedAt: 1000,
+  windows: [{id: "period", usedFraction: 0.4, resetsAt: 5000}]
+};
+```
+
+An [installation](../learn/01-why-telar.md#installation) [quota reader](#quotareader) supplies one or more distinct windows at a known instant or reports unavailable. Each usage fraction ranges from zero through one. Times use UTC milliseconds. A passed reset requires another reading before selection.
