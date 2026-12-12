@@ -12,7 +12,7 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 | --- | --- | --- | --- |
 | 2 | reviewer | A real reading completes; its `work-recorded` carries outcome, profile, session and usd; no adapter process and no `activePgid` between turns | proven: after the fix (#623), reviewer turns on the runtime are recorded `done` with usd |
 | 3 | reviewer | A limited turn advances to the next profile in the same pass; telar-core names no adapter or account | proven with the labelled stub: a `limited` turn on `sol` followed by a `done` turn on `claude-primary` on the same seat; telar-core is clean |
-| 4 | reviewer | An ended seat's `seat-roots/<seat>` and worktree are gone; a host restart sweeps the roots of ended seats | an ended seat's root and worktree are gone; the restart listings are pending |
+| 4 | reviewer | An ended seat's `seat-roots/<seat>` and worktree are gone; a host restart sweeps the roots of ended seats | proven: an ended seat leaves no root or worktree, and after a restart only open seats keep roots |
 | 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | the builder's turn is recorded `asked`; the inbox entry is pending |
 | 6a | builder | The builder seat rebound on the runtime continues this outcome; its turns carry outcome and usd | proven: the rebound seat's first turn is recorded `done` with profile, session and usd |
 | 6b | verifier | Verifier turns carry outcome and usd | proven: the first verifier turn is recorded `done` with profile, session and usd |
@@ -667,7 +667,33 @@ ls -1 ~/.local/state/telar/telar/seat-roots/
 ls -ld ~/.local/state/telar/telar/{seat-roots,roots/workspaces}/s-000382
 ```
 
-The listing held only the three seats still open: s-000354, s-000384 and s-000387. Both `ls -ld` paths returned `No such file or directory`. An ended runtime seat leaves no seat root and no worktree. The second half, the listings around a host restart, is pending.
+The listing held only the three seats still open: s-000354, s-000384 and s-000387. Both `ls -ld` paths returned `No such file or directory`. An ended runtime seat leaves no seat root and no worktree.
+
+Second half, from the conductor session's log on the host (`~/.local/state/telar/telar/acp-cutover/part4-restart.log`), which the chief of staff checked:
+
+```text
+## before stop 19:46:28Z
+in flight: s-000354:12s
+s-000354
+s-000387
+s-000391
+s-000392
+s-000394
+host stopped 19:46:28Z
+## after first fresh pass 19:46:31Z
+s-000354
+s-000387
+s-000391
+s-000392
+## open seats per root
+s-000354 seatfile={"lastState":"working","activePgid":4059017} cases=["c-000312"]
+s-000387 seatfile={"lastState":"idle","activePgid":null} cases=null
+s-000391 seatfile={"lastState":"idle","activePgid":null} cases=null
+s-000392 seatfile={"lastState":"idle","activePgid":null} cases=null
+telar · host ok · 6.31.3 · guild v0.57.4 · 0s ago
+```
+
+The stop cut this builder's turn 12 seconds in. The fifth seat, s-000394, a verifier seat (c-000416), closed at 19:46:29.528 UTC, after the host stopped and before the first fresh pass. After that pass its root was gone, and the chief of staff confirmed its seat file and worktree are absent too. Each of the four roots left belongs to an open seat with a seat file: the builder was working again under a new process group, and the other three were idle with `activePgid` null. After a host restart, only open seats keep roots, so Part 4 holds.
 
 ## Part 5: an asked turn
 
