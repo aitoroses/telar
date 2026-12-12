@@ -277,7 +277,38 @@ From 14:59:50 UTC the reviewer runs on `guild/runtime/acp/1`, and the bb runner 
 
 ## Part 2: reviewer turn on the runtime
 
-Pending.
+The first reviewer reading on the runtime is c-000367, the reviewer reading of c-000355. From `telar case c-000367` and `telar case c-000367 --story --all`:
+
+```text
+c-000367 reading reopen since 1m03 ago · opened 2m59 ago under c-000355
+cost         $0.21
+2026-12-12T15:06:41.548Z reviewer s-000349 answered break-reading
+2026-12-12T15:06:41.548Z step reviewer-reopen: reading-reviewer → resolving-reopen
+2026-12-12T15:06:41.548Z closed reopen
+2026-12-12T15:06:44.764Z seat s-000349 closed
+```
+
+`telar case c-000367 --json` gives the cost as known, from one turn: `{"known":true,"usd":0.2147916,"reason":null,"turns":1,"unknownTurns":0,"sharedTurns":0}`.
+
+The conductor session's host checks at 15:07 UTC:
+
+- The turn ran on profile `sol` (`codex-acp` 2.14.0). The seat bound at 15:04, answered at 15:06 and closed at 15:06.
+- The host log has `ACP stopReason: cancelled` at 15:06:44 UTC.
+- Between turns, the seat's `seats/<seat>.json` and `seat-roots/<seat>` are gone. The only runtime adapter alive belongs to the second reviewer reading (c-000368), which was already running, with `activePgid` set and `launchUnresolved` null. The other ACP processes belong to the bb runner.
+
+The cancel is by design. The answer closed the reading and ended its seat, and the host cancels the in-flight turn of a seat that ended (`crates/telar-cli/src/cli/lib/host.rs`: ended seats go through `turns.cancel`). `acpRuntime.outcome` records every stopReason other than `end_turn` (and the rate-limit stops) as `failed`, so this paid turn is probably recorded as `failed` with reason `ACP stopReason: cancelled`. No telar verb prints a turn's outcome, profile or session, so the host reads the `work-recorded` fact read-only:
+
+```sh
+sqlite3 -readonly -header -column ~/.local/share/telar/telar/trail.sqlite "
+SELECT seq, case_id,
+       json_extract(payload, '$.seat_id') AS seat, json_extract(payload, '$.outcome') AS outcome,
+       json_extract(payload, '$.profile') AS profile, json_extract(payload, '$.session') AS session,
+       json_extract(payload, '$.started_at') AS started, json_extract(payload, '$.ended_at') AS ended,
+       json_extract(payload, '$.evidence') AS evidence
+FROM facts WHERE kind = 'work-recorded' AND json_extract(payload, '$.seat_id') = 's-000349' ORDER BY seq;"
+```
+
+Output: pending.
 
 ## Part 3: profile failover and a clean core
 
