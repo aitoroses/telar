@@ -526,6 +526,7 @@ export const { declare, call } = acme;
 
     fn run_pass_under_crash_plan(
         team: &Path,
+        now_ms: i64,
         home: &InstallationHome,
         (adapter, seat_file): (Option<&Path>, &Path),
     ) -> (bool, Option<Value>) {
@@ -536,7 +537,7 @@ export const { declare, call } = acme;
         };
         CRASH_PLAN.with(|c| *c.borrow_mut() = Some(plan));
         let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
-            run_pass(team, home, 1_797_069_605_000);
+            run_pass(team, home, now_ms);
         }))
         .is_err();
         let snapshot = CRASH_PLAN
@@ -545,7 +546,7 @@ export const { declare, call } = acme;
         (crashed, snapshot)
     }
 
-    fn add_machine(root: &Path, env: &CliEnv, team: &Path) -> InstallationHome {
+    fn add_machine(root: &Path, env: &CliEnv, team: &Path) -> (InstallationHome, i64) {
         let dir = root.join("machine");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("installation.ts"),r#"import {machine as std} from "telar/std"
@@ -579,7 +580,20 @@ export default machine.config({
             cmd_update(team, env, &mut streams).unwrap(),
             ExitCode::SUCCESS
         );
-        machine
+        let machine_pass = open_home_trail(&machine, TrailMode::ReadOnly)
+            .unwrap()
+            .engine
+            .store()
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .next_back()
+            .unwrap()
+            .check()
+            .unwrap()
+            .at()
+            .as_i64();
+        (machine, machine_pass.saturating_add(5_000))
     }
 
     #[test]
@@ -587,13 +601,13 @@ export default machine.config({
         let root = scratch("host-lease-return").unwrap();
         let env = test_cli_env(&root);
         let (team, _, home) = setup_unresolved_team(&root, &env);
-        let machine = add_machine(&root, &env, &team);
+        let (machine, request_at) = add_machine(&root, &env, &team);
         let loaded = load_host_state(&team).unwrap();
         let req = Request {
             home: &home,
             machine: "machine",
             seat: "s-000001",
-            now: 1_797_069_605_000,
+            now: request_at,
             profiles: loaded
                 .config
                 .seating
@@ -609,7 +623,13 @@ export default machine.config({
             Ok(Admission::Granted(0))
         ));
         assert!(host_lease::acquire(&req, &mut retry).is_err());
-        host_lease::heartbeat(&home, req.seat, &mut state, 1_797_069_606_000).unwrap();
+        host_lease::heartbeat(
+            &home,
+            req.seat,
+            &mut state,
+            request_at.saturating_add(1_000),
+        )
+        .unwrap();
         let mut after_crash = state.clone();
         host_lease::release(&home, req.seat, &mut state).unwrap();
         host_lease::release(&home, req.seat, &mut after_crash).unwrap();
@@ -631,15 +651,16 @@ export default machine.config({
         let root = scratch("host-unresolved-shared-grant").unwrap();
         let env = test_cli_env(&root);
         let (team, cnt, home) = setup_unresolved_team(&root, &env);
-        let machine = add_machine(&root, &env, &team);
+        let (machine, request_at) = add_machine(&root, &env, &team);
         let exe = team.join("fake-acp");
         fs::remove_file(&exe).unwrap();
         let seat_file = root.join("state/telar/acme/seats/s-000001.json");
-        let (crashed, snapshot) = run_pass_under_crash_plan(&team, &home, (Some(&exe), &seat_file));
+        let (crashed, snapshot) =
+            run_pass_under_crash_plan(&team, request_at, &home, (Some(&exe), &seat_file));
         assert!(crashed);
         assert!(snapshot.unwrap()["lease"]["case"].is_string());
         make_executable(&exe, TURN_ONE_ACP_PY);
-        run_pass(&team, &home, 1_797_069_620_000);
+        run_pass(&team, &home, request_at.saturating_add(15_000));
         assert_eq!(fs::read_to_string(cnt).unwrap().trim(), "1");
         let opened = open_home_trail(&machine, TrailMode::ReadOnly).unwrap();
         let leases: Vec<_> = opened
@@ -661,7 +682,8 @@ export default machine.config({
         let (team, _cnt, home) = setup_unresolved_team(&root, &env);
         fs::remove_file(team.join("fake-acp")).unwrap();
         let seat_file = root.join("state/telar/acme/seats/s-000001.json");
-        let (crashed, snapshot) = run_pass_under_crash_plan(&team, &home, (None, &seat_file));
+        let (crashed, snapshot) =
+            run_pass_under_crash_plan(&team, 1_797_069_605_000, &home, (None, &seat_file));
         assert!(!crashed);
         let at_fail = snapshot.expect("the spawn error did not reach the real hooks");
         assert_eq!(at_fail["launchUnresolved"], json!(true));
@@ -685,7 +707,8 @@ export default machine.config({
         let exe = team.join("fake-acp");
         fs::remove_file(&exe).unwrap();
         let seat_file = root.join("state/telar/acme/seats/s-000001.json");
-        let (crashed, snapshot) = run_pass_under_crash_plan(&team, &home, (Some(&exe), &seat_file));
+        let (crashed, snapshot) =
+            run_pass_under_crash_plan(&team, 1_797_069_605_000, &home, (Some(&exe), &seat_file));
         assert!(crashed, "the pass did not reach the crash point");
         let at_crash = snapshot.expect("the host spawned before the real hooks ran");
         assert_eq!(at_crash["launchUnresolved"], json!(true));
