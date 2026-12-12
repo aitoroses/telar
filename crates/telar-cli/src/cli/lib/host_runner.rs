@@ -1,6 +1,6 @@
 use super::acp_client::{
     AcpRunOut, AcpTurnHooks, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn,
-    prepare_acp_turn, run_acp_turn,
+    prepare_acp_turn,
 };
 use super::ask::find_seat_ask_since;
 use super::config::{HostConfig, ProfileConfig, SeatingConfig, SeatingMode};
@@ -14,6 +14,7 @@ use super::host::{bind_configured_seat, is_manual_role};
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
 use super::seat_identity::is_manual_seat;
+use core::time::Duration;
 use core::{mem, slice};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,7 +32,9 @@ use telar_core::protocol::{
 use telar_core::seat::{SeatHolder, SeatId, SeatKey, SeatLabels, SeatRecord};
 use telar_core::trail::{Entry, Fact, MessageOrigin, Seq, TrailStore, WorkOutcome};
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
-use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower, is_pgid_gone};
+use telar_powers::process::{
+    CommandOutput, CommandRequest, ProcessPower, StdioRequest, is_pgid_gone,
+};
 use telar_scenario::explore::stranded_cases;
 use telar_std::host::{
     RelayRefusal, RunnerOp, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
@@ -2274,6 +2277,26 @@ fn run_runtime_turn(
     fail_all_profiles_limited(ctx, state, (prev, cur_digest.as_str()), last_limited)
 }
 
+type AcpTurnCall<'a> = (&'a Value, &'a StdioRequest, Duration);
+
+#[cfg(not(test))]
+fn drive_runtime_turn(
+    call: AcpTurnCall<'_>,
+    prompt: (Option<&str>, &str),
+    hooks: &mut dyn AcpTurnHooks,
+) -> Result<AcpRunOut, String> {
+    super::acp_client::run_acp_turn(call, prompt, hooks)
+}
+
+#[cfg(test)]
+fn drive_runtime_turn(
+    call: AcpTurnCall<'_>,
+    prompt: (Option<&str>, &str),
+    hooks: &mut dyn AcpTurnHooks,
+) -> Result<AcpRunOut, String> {
+    super::host_runner_test::crash_seam::drive_with_crash_plan(call, prompt, hooks)
+}
+
 fn seat_authored_case(entry: &Entry, seat: &SeatId) -> Option<CaseId> {
     if let Fact::AnswerRecorded {
         case_id, seat_id, ..
@@ -2382,7 +2405,7 @@ fn execute_one_profile_turn(
         profile_key: profile.key(),
         start_seq,
     };
-    let out_res = run_acp_turn((&pv, &req, dl), (sref.as_deref(), &eff_prompt), &mut hooks);
+    let out_res = drive_runtime_turn((&pv, &req, dl), (sref.as_deref(), &eff_prompt), &mut hooks);
     if let Some(guard) = current_unproven_launch(state) {
         mark_turn_exit_unproven(ctx, state, guard)?;
         return Ok(ProfileTurnStep::Done);
