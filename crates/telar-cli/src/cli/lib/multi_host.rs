@@ -67,7 +67,7 @@ impl SupervisedInstance {
 struct Supervisor {
     instances: BTreeMap<String, SupervisedInstance>,
     reported_invalid: BTreeMap<String, String>,
-    mode: HostMode,
+    policy: (HostMode, NewTurns),
 }
 
 impl Supervisor {
@@ -75,7 +75,7 @@ impl Supervisor {
         Self {
             instances: BTreeMap::new(),
             reported_invalid: BTreeMap::new(),
-            mode,
+            policy: (mode, NewTurns::Start),
         }
     }
 
@@ -83,12 +83,8 @@ impl Supervisor {
         self.instances.values().any(SupervisedInstance::has_turns)
     }
 
-    fn hold_turns(&mut self, new_turns: NewTurns) {
-        let sessions = self
-            .instances
-            .values_mut()
-            .filter_map(|i| i.session.as_mut());
-        sessions.for_each(|session| session.hold_turns(new_turns));
+    const fn hold_turns(&mut self, new_turns: NewTurns) {
+        self.policy.1 = new_turns;
     }
 
     fn sync_registered(&mut self, cli_env: &CliEnv, clock: &ClockPower) -> Result<(), String> {
@@ -171,7 +167,7 @@ impl Supervisor {
                 if inst.draining {
                     drain_instance(inst, clock);
                 } else {
-                    tick_instance(inst, clock, self.mode);
+                    tick_instance(inst, clock, self.policy);
                 }
             }
             _ if inst.has_turns() => drain_instance(inst, clock),
@@ -256,12 +252,12 @@ fn drain_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
     inst.next_due_ms = now.saturating_add(inst.last_poll_ms);
 }
 
-fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower, mode: HostMode) {
+fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower, policy: (HostMode, NewTurns)) {
     if !acquire_lock(inst, clock) {
         return;
     }
     let mut log = StampedLines::new(clock);
-    let result = run_instance_pass(inst, &mut log, mode);
+    let result = run_instance_pass(inst, &mut log, policy);
     if !log.buf.is_empty() {
         let text = String::from_utf8_lossy(&log.buf);
         drop(inst.home.append_host_log(&text));
@@ -355,7 +351,7 @@ fn acquire_lock(inst: &mut SupervisedInstance, clock: &ClockPower) -> bool {
 fn run_instance_pass(
     inst: &mut SupervisedInstance,
     log: &mut impl Write,
-    mode: HostMode,
+    policy: (HostMode, NewTurns),
 ) -> Result<u64, String> {
     if inst.session.is_none() {
         let loaded = load_host_state(&inst.config_dir)?;
@@ -383,7 +379,7 @@ fn run_instance_pass(
     let Some(session) = inst.session.as_mut() else {
         return Err(String::from("HOST_ERROR: host state failed to load"));
     };
-    session.set_turn_mode(mode);
+    session.apply_policy(policy);
     let _ = session.run_pass(log)?;
     Ok(session.poll_interval_ms())
 }

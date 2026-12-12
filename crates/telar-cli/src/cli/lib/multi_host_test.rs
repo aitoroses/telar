@@ -9,8 +9,9 @@ mod supervisor {
     use crate::cli::lib::host::{HostMode, HostSession, mint_clock_power};
     use crate::cli::lib::host_runner_test::crash_seam::{GroupGoneGate, set_gate};
     use crate::cli::lib::host_runner_test::unresolved_launch_crash::{
-        work_recorded, write_two_step_custom_end_team,
+        work_recorded, write_named_team,
     };
+    use crate::cli::lib::turn_pool::NewTurns;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
@@ -25,9 +26,13 @@ mod supervisor {
     }
 
     fn register_gated_team(root: &Path, env: &CliEnv) -> (InstallationHome, PathBuf) {
-        let team = root.join("team");
+        register_team(root, env, "acme")
+    }
+
+    fn register_team(root: &Path, env: &CliEnv, name: &str) -> (InstallationHome, PathBuf) {
+        let team = root.join(name);
         fs::create_dir_all(&team).unwrap();
-        let cnt = write_two_step_custom_end_team(&team);
+        let cnt = write_named_team(&team, name);
         let mut streams = Streams {
             out: &mut Vec::new(),
             err: &mut Vec::new(),
@@ -37,7 +42,7 @@ mod supervisor {
             cmd_update(&team, env, &mut streams).unwrap(),
             ExitCode::SUCCESS
         );
-        let home = InstallationHome::resolve("acme", env).unwrap();
+        let home = InstallationHome::resolve(name, env).unwrap();
         home.ensure_created(&team).unwrap();
         home.set_paused(PauseState::Active).unwrap();
         (home, cnt)
@@ -76,5 +81,37 @@ mod supervisor {
         tick_due(&mut sup, "acme");
         assert_eq!(work_recorded(&home), 1);
         assert_eq!(fs::read_to_string(&cnt).unwrap().trim(), "1");
+    }
+
+    #[test]
+    fn an_instance_resumed_while_turns_are_held_starts_no_turn() {
+        let root = scratch("multi-host-resume-during-hold").unwrap();
+        let env = test_env(&root);
+        let (_home_a, _cnt_a) = register_team(&root, &env, "acme");
+        let (home_b, cnt_b) = register_team(&root, &env, "bravo");
+        home_b.set_paused(PauseState::Paused).unwrap();
+        let (reached, gone) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        set_gate(GroupGoneGate {
+            reached,
+            release: held,
+        });
+        let mut sup = Supervisor::new(HostMode::Loop);
+        sup.sync_registered(&env, &mint_clock_power().unwrap())
+            .unwrap();
+        tick_due(&mut sup, "acme");
+        gone.recv().unwrap();
+
+        sup.hold_turns(NewTurns::Hold);
+        home_b.set_paused(PauseState::Active).unwrap();
+        sup.sync_registered(&env, &mint_clock_power().unwrap())
+            .unwrap();
+        tick_due(&mut sup, "bravo");
+        assert!(sup.instances.contains_key("bravo"));
+        assert!(
+            !cnt_b.exists(),
+            "a resumed instance started a turn during the hold"
+        );
+        release.send(()).unwrap();
     }
 }

@@ -461,7 +461,6 @@ pub(super) mod unresolved_launch_crash {
     use std::panic;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
-    use std::thread;
     use telar_core::seat::SeatId;
     use telar_core::trail::{Fact, TrailStore};
     use telar_core::world::{ManualClock, TimestampMs};
@@ -469,7 +468,7 @@ pub(super) mod unresolved_launch_crash {
     use telar_scratch::scratch;
     use telar_std::host::{StuckReason, TurnPhase};
 
-    fn test_cli_env(root: &Path) -> CliEnv {
+    pub(in super::super) fn test_cli_env(root: &Path) -> CliEnv {
         CliEnv {
             xdg_config_home: Some(root.join("config").to_str().unwrap().to_owned()),
             xdg_data_home: Some(root.join("data").to_str().unwrap().to_owned()),
@@ -496,6 +495,7 @@ cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 cnt_path = cfg["counter"]
 idx = int(open(cnt_path).read().strip()) if os.path.exists(cnt_path) else 0
 open(cnt_path, "w").write(str(idx + 1))
+pending = None
 for raw in sys.stdin:
     raw = raw.strip()
     if not raw:
@@ -508,12 +508,20 @@ for raw in sys.stdin:
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-u1"}}) + "\n")
     elif m == "session/load":
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": msg["params"]["sessionId"]}}) + "\n")
+    elif m == "session/prompt" and cfg.get("blockUntilCancel"):
+        pending = mid
+    elif m == "session/cancel":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": pending, "result": {"stopReason": "cancelled"}}) + "\n")
     elif m == "session/prompt":
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}) + "\n")
     sys.stdout.flush()
 "#;
 
     pub(in super::super) fn write_two_step_custom_end_team(team: &Path) -> PathBuf {
+        write_named_team(team, "acme")
+    }
+
+    pub(in super::super) fn write_named_team(team: &Path, name: &str) -> PathBuf {
         let exe = team.join("fake-acp");
         make_executable(&exe, TURN_ONE_ACP_PY);
         let cnt = team.join("cnt.txt");
@@ -540,8 +548,8 @@ export const { declare, call } = acme;
             exe = exe.display().to_string(),
             cfg_file = cfg_file.display().to_string(),
         );
-        fs::write(team.join("installation.ts"), inst).unwrap();
-        fs::write(team.join("telar.config.ts"), cfg).unwrap();
+        fs::write(team.join("installation.ts"), inst.replace("acme", name)).unwrap();
+        fs::write(team.join("telar.config.ts"), cfg.replace("acme", name)).unwrap();
         cnt
     }
 
@@ -782,7 +790,7 @@ export default machine.config({
             .count()
     }
 
-    fn session_pass(session: &mut HostSession, now_ms: i64) {
+    pub(in super::super) fn session_pass(session: &mut HostSession, now_ms: i64) {
         let clock = ManualClock::new(TimestampMs::new(now_ms));
         session
             .run_loaded_pass_with_clock(&clock, &mut Vec::new())
@@ -796,7 +804,10 @@ export default machine.config({
         release: mpsc::Sender<()>,
     }
 
-    fn gated_team(root: &Path, env: &CliEnv) -> (PathBuf, InstallationHome, PathBuf) {
+    pub(in super::super) fn gated_team(
+        root: &Path,
+        env: &CliEnv,
+    ) -> (PathBuf, InstallationHome, PathBuf) {
         let team = root.join("team");
         fs::create_dir_all(&team).unwrap();
         let cnt = write_two_step_custom_end_team(&team);
@@ -814,7 +825,7 @@ export default machine.config({
         (team, home, cnt)
     }
 
-    fn hold_after_group_gone() -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    pub(in super::super) fn hold_after_group_gone() -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (reached, gone) = mpsc::channel();
         let (release, held) = mpsc::channel();
         set_gate(GroupGoneGate {
@@ -841,29 +852,25 @@ export default machine.config({
     }
 
     #[test]
-    fn a_pass_error_collects_the_running_turn_before_the_host_exits() {
-        let root = scratch("host-pass-error-mid-turn").unwrap();
+    fn a_failing_pass_cancels_a_blocked_turn_and_joins_it_before_the_host_exits() {
+        let root = scratch("host-pass-error-blocked-turn").unwrap();
         let env = test_cli_env(&root);
         let (team, home, cnt) = gated_team(&root, &env);
+        let acp = json!({ "counter": cnt.display().to_string(), "blockUntilCancel": true });
+        fs::write(team.join("acp.json"), acp.to_string()).unwrap();
         fs::create_dir_all(root.join("state/telar/acme/last-pass.json/blocked")).unwrap();
-        let (gone, release) = hold_after_group_gone();
         let mut out = Vec::new();
-        let code = thread::scope(|scope| {
-            let host = scope.spawn(|| {
-                let mut streams = Streams {
-                    out: &mut out,
-                    err: &mut Vec::new(),
-                    format: Format::Text,
-                };
-                cmd_host(HostMode::Loop, &team, &env, &mut streams).unwrap()
-            });
-            gone.recv().unwrap();
-            release.send(()).unwrap();
-            host.join().unwrap()
-        });
+        let mut streams = Streams {
+            out: &mut out,
+            err: &mut Vec::new(),
+            format: Format::Text,
+        };
+        let code = cmd_host(HostMode::Loop, &team, &env, &mut streams).unwrap();
         assert_eq!(code, ExitCode::from(1));
         assert!(String::from_utf8(out).unwrap().contains("STATE_ERROR"));
         assert_eq!(fs::read_to_string(&cnt).unwrap().trim(), "1");
+        let state = home.read_seat_state("s-000001").unwrap();
+        assert!(state.active_pgid.is_none() && !state.launch_unresolved);
         assert_eq!(work_recorded(&home), 1);
     }
 

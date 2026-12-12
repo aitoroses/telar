@@ -1,6 +1,10 @@
 use super::super::turn_pool::NewTurns;
 use super::{Clock, HostMode, HostSession, PassStats, Write, io, run_seat_turn_pass};
 
+#[cfg(test)]
+#[path = "host_turns_test.rs"]
+mod tests;
+
 #[expect(
     clippy::multiple_inherent_impl,
     reason = "the file-size ratchet keeps the session's turn-pool half in its own file"
@@ -11,12 +15,13 @@ impl HostSession {
         clock: &dyn Clock,
         err: &mut impl Write,
     ) -> Result<PassStats, String> {
-        if self.has_turns() && !self.loaded.fingerprint_matches() {
+        if !self.has_turns() {
+            let _ = self.reload_if_changed(err)?;
+        } else if !self.loaded.fingerprint_matches() {
             return self
                 .collect_turns(clock, err, self.turns.mode())
                 .map(|()| PassStats::default());
         }
-        let _ = self.reload_if_changed(err)?;
         self.run_loaded_pass_with_clock(clock, err)
     }
 
@@ -34,8 +39,8 @@ impl HostSession {
         let _held = self.turns.hold(new_turns);
     }
 
-    pub(in super::super) const fn set_turn_mode(&mut self, mode: HostMode) {
-        let _mode = self.turns.set_mode(mode);
+    pub(in super::super) const fn apply_policy(&mut self, (mode, held): (HostMode, NewTurns)) {
+        let _policy = (self.turns.set_mode(mode), self.turns.hold(held));
     }
 
     pub(super) fn end_after_error(
@@ -43,9 +48,10 @@ impl HostSession {
         clock: &dyn Clock,
         err: &mut impl Write,
     ) -> io::Result<()> {
-        if let Err(lost) = self.collect_turns(clock, err, HostMode::Once) {
-            writeln!(err, "{lost}")?;
-        }
+        self.turns.cancel_all();
+        let lost = self.collect_turns(clock, err, HostMode::Once).err();
+        self.turns.join_all();
+        lost.map_or(Ok(()), |lost| writeln!(err, "{lost}"))?;
         self.close(err)
     }
 
