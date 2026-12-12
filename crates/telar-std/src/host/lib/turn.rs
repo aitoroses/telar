@@ -140,9 +140,18 @@ impl Turn {
 pub enum StuckReason {
     EndedIdleWithoutActing,
     WakeFailed(String),
-    GateBroken { check: String, detail: String },
-    RunnerFailed { operation: String, detail: String },
-    TurnExitUnproven { pgid: u32 },
+    GateBroken {
+        check: String,
+        detail: String,
+    },
+    RunnerFailed {
+        operation: String,
+        detail: String,
+    },
+    TurnExitUnproven {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pgid: Option<u32>,
+    },
 }
 
 impl StuckReason {
@@ -155,8 +164,11 @@ impl StuckReason {
             Self::RunnerFailed { operation, detail } => {
                 format!("runner failed ({operation}): {detail}")
             }
-            Self::TurnExitUnproven { pgid } => format!(
+            Self::TurnExitUnproven { pgid: Some(pgid) } => format!(
                 "previous turn exit unproven (pgid {pgid} still present); stop any leftover process before resuming"
+            ),
+            Self::TurnExitUnproven { pgid: None } => String::from(
+                "previous turn exit unproven (launch interrupted before process group id was recorded); verify no leftover process is running before resuming",
             ),
         }
     }

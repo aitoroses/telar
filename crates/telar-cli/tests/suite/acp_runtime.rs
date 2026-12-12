@@ -28,6 +28,13 @@ if pid_path:
     with open(pid_path, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
 
+seat_state_path = cfg.get("seatStateFile")
+if seat_state_path and os.path.exists(seat_state_path):
+    with open(seat_state_path, "r", encoding="utf-8") as f:
+        snap = json.load(f)
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"seatStateAtStart": snap, "adapterPid": os.getpid()}) + "\n")
+
 def log(entry):
     with open(log_path, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
@@ -100,6 +107,27 @@ for raw in sys.stdin:
             res["models"] = {"currentModelId": script["currentModelId"]}
         send({"jsonrpc": "2.0", "id": mid, "result": res})
     elif method == "session/prompt":
+        zf = script.get("zombieFifos")
+        if zf:
+            helper = (
+                "import os, sys\n"
+                "c = os.fork()\n"
+                "if c == 0:\n"
+                "    os.pause()\n"
+                "os.setpgid(0, 0)\n"
+                "with open(sys.argv[1], 'w') as f: pass\n"
+                "with open(sys.argv[2], 'r') as f: f.read()\n"
+                "os.waitpid(c, 0)\n"
+                "with open(sys.argv[3], 'w') as f: pass\n"
+            )
+            subprocess.Popen(
+                [sys.executable, "-c", helper, zf["ready"], zf["release"], zf["reaped"]],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            with open(zf["ready"], "r", encoding="utf-8") as rf:
+                rf.read()
         if script.get("requestPermission"):
             send({"jsonrpc": "2.0", "id": 99, "method": "session/request_permission", "params": {
                 "options": [{"optionId": "allow-1", "kind": "allow_once"}]
@@ -3481,6 +3509,279 @@ for raw in sys.stdin:
             w.payloads("seat-closed")
                 .iter()
                 .any(|s| s["seat_id"] == json!("s-000001"))
+        );
+    }
+
+    fn mkfifo_via_power(path: &Path) {
+        let args = vec![path.display().to_string()];
+        let kind = PowerKind::Process {
+            allowed_execs: vec![AllowedCommand::new("mkfifo", args.clone()).unwrap()],
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let power = ProcessPower::from_grant(grant).unwrap();
+        let proc_handle = power.spawn_stdio("mkfifo", &args).unwrap();
+        let out = proc_handle
+            .close_stdin_and_wait_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(out.exit_code(), 0);
+    }
+
+    struct ZombieFifoGuard {
+        ready: PathBuf,
+        release: PathBuf,
+        reaped: PathBuf,
+        released: bool,
+    }
+
+    impl ZombieFifoGuard {
+        fn new(dir: &Path) -> Self {
+            let ready = dir.join("zombie-ready.fifo");
+            let release = dir.join("zombie-release.fifo");
+            let reaped = dir.join("zombie-reaped.fifo");
+            mkfifo_via_power(&ready);
+            mkfifo_via_power(&release);
+            mkfifo_via_power(&reaped);
+            Self {
+                ready,
+                release,
+                reaped,
+                released: false,
+            }
+        }
+
+        fn config_json(&self) -> Value {
+            json!({
+                "ready": self.ready.display().to_string(),
+                "release": self.release.display().to_string(),
+                "reaped": self.reaped.display().to_string(),
+            })
+        }
+
+        fn release_and_wait(&mut self) {
+            if self.released {
+                return;
+            }
+            self.released = true;
+            drop(fs::write(&self.release, "go"));
+            drop(fs::read(&self.reaped));
+        }
+    }
+
+    impl Drop for ZombieFifoGuard {
+        fn drop(&mut self) {
+            self.release_and_wait();
+        }
+    }
+
+    fn write_limited_unproven_failover_world(
+        w: &World,
+        zf: &ZombieFifoGuard,
+    ) -> (PathBuf, PathBuf) {
+        let (log1, log2) = (w.dir.join("p1.jsonl"), w.dir.join("p2.jsonl"));
+        let p1 = write_named_fake_acp(
+            w,
+            "p1",
+            &json!({
+                "log": log1.display().to_string(),
+                "pidFile": w.dir.join("p1.pid").display().to_string(),
+                "turns": [{
+                    "sessionId": "sess-a",
+                    "zombieFifos": zf.config_json(),
+                    "failCode": 429,
+                    "failReason": "rate limit exceeded",
+                    "failData": { "retryAfter": "2099-01-01T00:00:00Z" }
+                }]
+            }),
+        );
+        let p2 = write_named_fake_acp(
+            w,
+            "p2",
+            &json!({
+                "log": log2.display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("ans.json").display().to_string(),
+                "turns": [{ "sessionId": "sess-b", "answerCase": "c-000001" }]
+            }),
+        );
+        write_end_and_prefix_runtime_inst(w, CustomEndMode::WithEnd);
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let profiles = json!([
+            { "runtime": "acme/runtime/custom/1", "account": "acct-a", "cfg": { "executable": p1.0, "args": [p1.1] } },
+            { "runtime": "acme/runtime/custom/1", "account": "acct-b", "cfg": { "executable": p2.0, "args": [p2.1] } }
+        ]);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Limited unproven\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profiles: {profiles} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+        (log1, log2)
+    }
+
+    fn answer_case_n_times(w: &World, seat: &str, case_id: &str, count: usize) {
+        let ans_path = w.dir.join("manual-ans.json");
+        fs::write(&ans_path, "{}").unwrap();
+        for _ in 0..count {
+            w.telar()
+                .env("TELAR_SEAT", seat)
+                .args(["answer", case_id, ans_path.to_str().unwrap()])
+                .assert()
+                .code(0);
+        }
+    }
+
+    fn assert_stuck_unproven_exit(w: &World, seat: &str, keep: &Path) {
+        assert_eq!(read_turn_json(w, seat)["phase"], json!("stuck"));
+        assert_eq!(
+            read_turn_json(w, seat)["reason"]["kind"],
+            json!("turn-exit-unproven")
+        );
+        assert_eq!(stuck_notice_count(w), 1);
+        assert!(keep.exists());
+    }
+
+    #[test]
+    fn limited_turn_with_unproven_group_exit_stops_failover_and_keeps_seat_stuck() {
+        let w = World::new("acp-limited-unproven-exit");
+        let mut zf = ZombieFifoGuard::new(&w.dir);
+        let (_log1, log2) = write_limited_unproven_failover_world(&w, &zf);
+        let keep = w.xdg[2].join("telar/acme/seat-roots/s-000001/work/keep.txt");
+        fs::create_dir_all(keep.parent().unwrap()).unwrap();
+        fs::write(&keep, "do-not-delete").unwrap();
+
+        w.host_once();
+        let pgid1: u32 = fs::read_to_string(w.dir.join("p1.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(!log2.exists());
+        assert_eq!(
+            read_seat_state_json(&w, "s-000001")["activePgid"],
+            json!(pgid1)
+        );
+        assert_stuck_unproven_exit(&w, "s-000001", &keep);
+
+        answer_case_n_times(&w, "acme/s-000001", "c-000001", 2);
+        w.host_once();
+        assert!(keep.exists());
+        assert!(
+            !w.xdg[2]
+                .join("telar/acme/roots/logs/runtime-end.jsonl")
+                .exists()
+        );
+
+        zf.release_and_wait();
+        assert!(is_pgid_gone(pgid1));
+        w.host_once();
+        assert!(!w.xdg[2].join("telar/acme/seat-roots/s-000001").exists());
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|s| s["seat_id"] == json!("s-000001"))
+        );
+    }
+
+    fn setup_unresolved_launch_world(w: &World) -> (PathBuf, PathBuf) {
+        let log_path = w.dir.join("acp.jsonl");
+        let seat_state = w.xdg[2].join("telar/acme/seats/s-000001.json");
+        let p = write_named_fake_acp(
+            w,
+            "ok",
+            &json!({
+                "log": log_path.display().to_string(),
+                "seatStateFile": seat_state.display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("ans.json").display().to_string(),
+                "turns": [{ "sessionId": "sess-u1", "answerCase": "c-000001" }]
+            }),
+        );
+        write_end_and_prefix_runtime_inst(w, CustomEndMode::WithEnd);
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cfg = json!({ "executable": p.0, "args": [p.1] });
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Unresolved\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profile: {{ runtime: \"acme/runtime/custom/1\", account: \"acct-u\", cfg: {cfg} }} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+        w.host_once();
+        (log_path, seat_state)
+    }
+
+    fn write_unresolved_launch_crash_state(seat_state: &Path) {
+        let mut st: SeatRunnerState =
+            serde_json::from_str(&fs::read_to_string(seat_state).unwrap()).unwrap();
+        st.last_state = RunnerState::Working;
+        st.active_pgid = None;
+        st.launch_unresolved = true;
+        fs::write(seat_state, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn post_restart_unresolved_launch_marker_fails_closed_for_relaunch_and_cleanup() {
+        let w = World::new("acp-unresolved-launch");
+        let (log_path, seat_state) = setup_unresolved_launch_world(&w);
+        let start_ev = read_acp_log(&log_path)
+            .into_iter()
+            .find(|e| e.get("seatStateAtStart").is_some())
+            .expect("adapter should observe pre-spawn or active marker on disk");
+        let snap = &start_ev["seatStateAtStart"];
+        assert!(
+            snap.get("launchUnresolved") == Some(&json!(true))
+                || snap.get("activePgid") == start_ev.get("adapterPid")
+        );
+        assert!(
+            read_seat_state_json(&w, "s-000001")
+                .get("launchUnresolved")
+                .is_none()
+        );
+
+        let keep = w.xdg[2].join("telar/acme/seat-roots/s-000001/work/keep.txt");
+        fs::create_dir_all(keep.parent().unwrap()).unwrap();
+        fs::write(&keep, "keep").unwrap();
+        write_unresolved_launch_crash_state(&seat_state);
+
+        w.host_once();
+        w.host_once();
+        assert_eq!(prompt_count(&log_path), 1);
+        assert_eq!(
+            read_seat_state_json(&w, "s-000001")["launchUnresolved"],
+            json!(true)
+        );
+        assert_stuck_unproven_exit(&w, "s-000001", &keep);
+
+        answer_case_n_times(&w, "acme/s-000001", "c-000001", 1);
+        w.host_once();
+        w.host_once();
+        assert!(keep.exists());
+        assert!(
+            !w.xdg[2]
+                .join("telar/acme/roots/logs/runtime-end.jsonl")
+                .exists()
+        );
+        assert!(
+            !w.payloads("seat-closed")
+                .iter()
+                .any(|s| s["seat_id"] == json!("s-000001"))
+        );
+        assert_eq!(stuck_notice_count(&w), 1);
+    }
+
+    #[test]
+    fn acp_spawn_error_clears_unresolved_launch_marker() {
+        let w = World::new("acp-spawn-error-clears-unresolved");
+        let cfg = json!({ "executable": w.dir.join("missing-acp-bin").display().to_string(), "args": [] });
+        install_owner_and_acp_reviewer(&w, Steps::One, &cfg.to_string());
+        w.host_once();
+        let st = read_seat_state_json(&w, "s-000001");
+        assert!(st.get("launchUnresolved").is_none());
+        assert!(st.get("activePgid").is_none());
+        assert_ne!(
+            read_turn_json(&w, "s-000001")["reason"]["kind"],
+            json!("turn-exit-unproven")
         );
     }
 }

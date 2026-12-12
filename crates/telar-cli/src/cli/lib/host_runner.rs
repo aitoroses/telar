@@ -861,7 +861,8 @@ fn is_seat_ended_in_trail(engine: &Engine<SqliteTrailStore, ManualClock>, seat: 
 }
 
 fn can_delete_seat_root(home: &InstallationHome, seat: &str) -> bool {
-    read_seat_state(home, seat).is_ok_and(|state| state.active_pgid.is_none_or(is_pgid_gone))
+    read_seat_state(home, seat)
+        .is_ok_and(|state| !state.launch_unresolved && state.active_pgid.is_none_or(is_pgid_gone))
 }
 
 pub(super) fn sweep_ended_seat_roots_for_engine(
@@ -1443,8 +1444,36 @@ fn record_end_failure(
     Ok(())
 }
 
-fn unproven_exit_episode(seat: &str, pgid: u32) -> String {
-    format!("unproven-exit:{seat}:{pgid}")
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveLaunchGuard {
+    Unresolved,
+    LivePgid(u32),
+}
+
+impl ActiveLaunchGuard {
+    const fn pgid(self) -> Option<u32> {
+        match self {
+            Self::Unresolved => None,
+            Self::LivePgid(pgid) => Some(pgid),
+        }
+    }
+}
+
+const fn current_unproven_launch(state: &SeatRunnerState) -> Option<ActiveLaunchGuard> {
+    if state.launch_unresolved {
+        Some(ActiveLaunchGuard::Unresolved)
+    } else if let Some(pgid) = state.active_pgid {
+        Some(ActiveLaunchGuard::LivePgid(pgid))
+    } else {
+        None
+    }
+}
+
+fn unproven_exit_episode(seat: &str, guard: ActiveLaunchGuard) -> String {
+    match guard {
+        ActiveLaunchGuard::LivePgid(pgid) => format!("unproven-exit:{seat}:{pgid}"),
+        ActiveLaunchGuard::Unresolved => format!("unproven-exit:{seat}:unresolved"),
+    }
 }
 
 fn clear_unproven_exit_turn(home: &InstallationHome, seat: &str) -> Result<(), String> {
@@ -1458,11 +1487,14 @@ fn clear_unproven_exit_turn(home: &InstallationHome, seat: &str) -> Result<(), S
     Ok(())
 }
 
-fn reconcile_active_pgid(
+fn reconcile_active_launch(
     home: &InstallationHome,
     seat: &str,
     state: &mut SeatRunnerState,
-) -> Result<Option<u32>, String> {
+) -> Result<Option<ActiveLaunchGuard>, String> {
+    if state.launch_unresolved {
+        return Ok(Some(ActiveLaunchGuard::Unresolved));
+    }
     let Some(pgid) = state.active_pgid else {
         return Ok(None);
     };
@@ -1472,22 +1504,22 @@ fn reconcile_active_pgid(
         clear_unproven_exit_turn(home, seat)?;
         return Ok(None);
     }
-    Ok(Some(pgid))
+    Ok(Some(ActiveLaunchGuard::LivePgid(pgid)))
 }
 
 type UnprovenWork<'a> = (Vec<String>, Option<String>, Option<&'a SeatWork>);
 
 fn record_unproven_exit_stuck(
     home: &InstallationHome,
-    (seat, role, state, pgid): (&str, &str, &SeatRunnerState, u32),
+    (seat, role, state, guard): (&str, &str, &SeatRunnerState, ActiveLaunchGuard),
     (cases, digest, work): UnprovenWork<'_>,
 ) -> Result<Option<PendingStuckNotice>, String> {
-    let episode = unproven_exit_episode(seat, pgid);
+    let episode = unproven_exit_episode(seat, guard);
     let prev = home.read_turn(seat)?;
     let already = prev.as_ref().is_some_and(|p| {
         p.phase == TurnPhase::Stuck && p.notified_episode.as_deref() == Some(episode.as_str())
     }) || has_delivered_stuck_notice(home, seat, &episode)?;
-    let reason = StuckReason::TurnExitUnproven { pgid };
+    let reason = StuckReason::TurnExitUnproven { pgid: guard.pgid() };
     let record = TurnRecord {
         seat: seat.to_owned(),
         thread: prev.as_ref().map_or_default(|p| p.thread.clone()),
@@ -1545,11 +1577,11 @@ where
     let role = record.role().as_str().to_owned();
     let binding = record.binding().clone();
     let mut state = read_seat_state(ctx.home, sid.as_str())?;
-    if let Some(pgid) = reconcile_active_pgid(ctx.home, sid.as_str(), &mut state)? {
+    if let Some(guard) = reconcile_active_launch(ctx.home, sid.as_str(), &mut state)? {
         let cases = seat_case_strings(&trail.engine.seat_cases(sid));
         let notice = record_unproven_exit_stuck(
             ctx.home,
-            (sid.as_str(), &role, &state, pgid),
+            (sid.as_str(), &role, &state, guard),
             (cases, None, None),
         )?;
         if let Some(item) = notice {
@@ -1912,7 +1944,7 @@ fn runtime_idle_snapshot(ctx: &SeatPassCtx<'_>, id: &str, completed_turns: u64) 
 fn mark_turn_exit_unproven(
     ctx: &mut SeatPassCtx<'_>,
     state: &SeatRunnerState,
-    pgid: u32,
+    guard: ActiveLaunchGuard,
 ) -> Result<(), SeatPassError> {
     let _ = sync_and_refresh_seat(ctx)?;
     let cases = if ctx.seat.cases.is_empty() {
@@ -1927,7 +1959,7 @@ fn mark_turn_exit_unproven(
     let digest = ctx.seat.work.digest().ok();
     let notice = record_unproven_exit_stuck(
         ctx.home,
-        (&ctx.seat.id, &ctx.seat.role, state, pgid),
+        (&ctx.seat.id, &ctx.seat.role, state, guard),
         (cases, digest, Some(&ctx.seat.work)),
     )?;
     ctx.pending_notices.extend(notice);
@@ -1936,8 +1968,8 @@ fn mark_turn_exit_unproven(
 
 fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let mut state = read_seat_state(ctx.home, &ctx.seat.id)?;
-    if let Some(pgid) = reconcile_active_pgid(ctx.home, &ctx.seat.id, &mut state)? {
-        return mark_turn_exit_unproven(ctx, &state, pgid);
+    if let Some(guard) = reconcile_active_launch(ctx.home, &ctx.seat.id, &mut state)? {
+        return mark_turn_exit_unproven(ctx, &state, guard);
     }
     let sref = seat_ref(ctx, &mut state)?;
     let now = ctx.clock.now_utc_ms();
@@ -2090,14 +2122,50 @@ struct RuntimeTurnHooks<'a, 'b> {
 }
 
 impl AcpTurnHooks for RuntimeTurnHooks<'_, '_> {
+    fn on_before_spawn(&mut self) -> Result<(), String> {
+        if self.state.launch_unresolved || self.state.active_pgid.is_some() {
+            return Err(String::from(
+                "ACP_LAUNCH_BLOCKED: previous turn exit is unproven",
+            ));
+        }
+        self.state.launch_unresolved = true;
+        if let Err(err) = write_seat_state(self.ctx.home, &self.ctx.seat.id, self.state) {
+            self.state.launch_unresolved = false;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn on_spawn_failed(&mut self) -> Result<(), String> {
+        self.state.launch_unresolved = false;
+        if let Err(err) = write_seat_state(self.ctx.home, &self.ctx.seat.id, self.state) {
+            self.state.launch_unresolved = true;
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn on_spawn(&mut self, pgid: u32) -> Result<(), String> {
         self.state.active_pgid = Some(pgid);
-        write_seat_state(self.ctx.home, &self.ctx.seat.id, self.state)
+        self.state.launch_unresolved = false;
+        if let Err(err) = write_seat_state(self.ctx.home, &self.ctx.seat.id, self.state) {
+            self.state.launch_unresolved = true;
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn on_group_gone(&mut self) -> Result<(), String> {
+        let prev_pgid = self.state.active_pgid;
+        let prev_unresolved = self.state.launch_unresolved;
         self.state.active_pgid = None;
-        write_seat_state(self.ctx.home, &self.ctx.seat.id, self.state)
+        self.state.launch_unresolved = false;
+        if let Err(err) = write_seat_state(self.ctx.home, &self.ctx.seat.id, self.state) {
+            self.state.active_pgid = prev_pgid;
+            self.state.launch_unresolved = prev_unresolved;
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn on_session(&mut self, sid: &str) -> Result<(), String> {
@@ -2171,6 +2239,10 @@ fn run_runtime_turn(
     let mut cur_kind = kind;
     let mut cur_digest = digest.to_owned();
     for offset in 0..len {
+        if let Some(guard) = current_unproven_launch(state) {
+            mark_turn_exit_unproven(ctx, state, guard)?;
+            return Ok(());
+        }
         let idx = start.saturating_add(offset).checked_rem(len).unwrap_or(0);
         let Some(profile) = ctx.profiles.get(idx) else {
             break;
@@ -2310,7 +2382,12 @@ fn execute_one_profile_turn(
         profile_key: profile.key(),
         start_seq,
     };
-    let out = run_acp_turn((&pv, &req, dl), (sref.as_deref(), &eff_prompt), &mut hooks)?;
+    let out_res = run_acp_turn((&pv, &req, dl), (sref.as_deref(), &eff_prompt), &mut hooks);
+    if let Some(guard) = current_unproven_launch(state) {
+        mark_turn_exit_unproven(ctx, state, guard)?;
+        return Ok(ProfileTurnStep::Done);
+    }
+    let out = out_res?;
     finish_profile_turn(
         ctx,
         profile,

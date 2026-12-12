@@ -34,6 +34,8 @@ pub(super) enum AcpTurnOutcome {
 }
 
 pub(super) trait AcpTurnHooks {
+    fn on_before_spawn(&mut self) -> Result<(), String>;
+    fn on_spawn_failed(&mut self) -> Result<(), String>;
     fn on_spawn(&mut self, pgid: u32) -> Result<(), String>;
     fn on_group_gone(&mut self) -> Result<(), String>;
     fn on_session(&mut self, sid: &str) -> Result<(), String>;
@@ -234,25 +236,32 @@ fn drive_acp(
     hooks: &mut dyn AcpTurnHooks,
 ) -> Result<Value, AcpFailure> {
     let pw = granted_process(&req.executable, &req.args).map_err(AcpFailure::msg)?;
-    let mut p = pw
-        .spawn_stdio_with(req)
-        .map_err(|e| AcpFailure::msg(format!("ACP_SPAWN_ERROR: {e}")))?;
-    if let Some(pgid) = p.pgid() {
-        hooks.on_spawn(pgid).map_err(AcpFailure::msg)?;
-    }
-    let res = drive_acp_session(&mut p, (req, timeout, prompt), st, hooks);
+    hooks.on_before_spawn().map_err(AcpFailure::msg)?;
+    let mut p = match pw.spawn_stdio_with(req) {
+        Ok(p) => p,
+        Err(e) => {
+            drop(hooks.on_spawn_failed());
+            return Err(AcpFailure::msg(format!("ACP_SPAWN_ERROR: {e}")));
+        }
+    };
+    let spawn_err = p.pgid().map_or_else(
+        || Some(String::from("ACP_SPAWN_ERROR: missing child group id")),
+        |pgid| hooks.on_spawn(pgid).err(),
+    );
+    let res = spawn_err.map_or_else(
+        || drive_acp_session(&mut p, (req, timeout, prompt), st, hooks),
+        |err| Err(AcpFailure::msg(err)),
+    );
     let group_gone = p.shutdown_group(Duration::from_secs(5));
     if group_gone {
         if let Err(err) = hooks.on_group_gone() {
-            return res.and_then(|_| Err(AcpFailure::msg(err)));
+            return Err(AcpFailure::msg(err));
         }
         return res;
     }
-    res.and_then(|_| {
-        Err(AcpFailure::msg(String::from(
-            "ACP_GROUP_ALIVE: live shutdown did not confirm group exit",
-        )))
-    })
+    Err(AcpFailure::msg(String::from(
+        "ACP_GROUP_ALIVE: live shutdown did not confirm group exit",
+    )))
 }
 
 fn drive_acp_session(
