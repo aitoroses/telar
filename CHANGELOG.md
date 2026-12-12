@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.31.2](https://github.com/aitoroses/telar/compare/v6.31.1...v6.31.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **host:** an ACP turn cancelled after its seat answered is recorded as done ([#623](https://github.com/aitoroses/telar/issues/623)) ([6f40cc2](https://github.com/aitoroses/telar/commit/6f40cc2fae3586a0d411d71c24e36014444a6053)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.31.1](https://github.com/aitoroses/telar/compare/v6.31.0...v6.31.1) (2026-12-12)
 
 
