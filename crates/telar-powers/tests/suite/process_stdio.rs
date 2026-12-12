@@ -3,6 +3,7 @@ mod tests {
     use core::time::Duration;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use std::process::ExitCode;
     use std::thread;
     use std::time::Instant;
@@ -360,18 +361,26 @@ mod tests {
         assert!(marker.exists());
     }
 
+    fn native(path: &Path, body: &str) -> (ProcessPower, CommandRequest) {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        let exe = path.display().to_string();
+        let power = process_power(vec![AllowedCommand::new(&exe, vec![]).unwrap()]);
+        (power, CommandRequest::new(&exe, vec![]))
+    }
+
     #[test]
-    fn attach_fails_when_the_command_is_removed_after_its_check() {
-        let dir = scratch("proc-attach-removed").unwrap();
-        let exe = dir.join("native");
-        fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
-        let name = exe.display().to_string();
-        let power = process_power(vec![AllowedCommand::new(&name, vec![]).unwrap()]);
-        let mut remove = |_pid: u32| fs::remove_file(&exe).map_err(|e| e.to_string());
-        let err = power
-            .attach_to_inherited(&CommandRequest::new(&name, vec![]), &mut remove)
-            .unwrap_err();
-        assert_eq!(err, ProcessError::NotFound { executable: name });
+    fn attach_tells_a_failed_exec_from_a_started_command_exiting_127() {
+        let dir = scratch("proc-attach-exec").unwrap();
+        let mut publish = |_pid: u32| Ok(());
+        let (power, req) = native(&dir.join("a"), "#!/nonexistent/interpreter\n");
+        let missing = power.attach_to_inherited(&req, &mut publish);
+        assert!(
+            matches!(missing, Err(ProcessError::NotFound { .. })),
+            "{missing:?}"
+        );
+        let (power, req) = native(&dir.join("b"), "#!/bin/sh\nexit 127\n");
+        let started = power.attach_to_inherited(&req, &mut publish);
+        assert_eq!(started, Ok(ExitCode::from(127)));
     }
 }

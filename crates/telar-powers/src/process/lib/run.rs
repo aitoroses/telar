@@ -4,16 +4,13 @@ use super::{
 };
 use core::sync::atomic::AtomicBool;
 use core::time::Duration;
-use rustix::fs::{Access, access};
 use rustix::io::{FdFlags, fcntl_setfd};
 use signal_hook::consts::{SIGINT, SIGQUIT};
 use signal_hook::flag;
-use std::env;
-use std::ffi::OsString;
-use std::fs;
-use std::io::{self, ErrorKind, PipeWriter, Read, Write};
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::path::{self, Path, PathBuf};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -223,79 +220,44 @@ fn wait_raw_code(child: &mut Child) -> Result<u8, ProcessError> {
 }
 
 const GATE_FD_LIMIT: RawFd = 9;
-const EXEC_FAILED: [u8; 2] = [126, 127];
+const PERMISSION_DENIED_EXIT: u8 = 126;
 
 fn gate_script(fd: RawFd) -> String {
-    format!("read -r go <&{fd} && exec \"$@\" {fd}<&-")
+    format!(
+        "read -r go <&{fd} || exit; trap 'printf x >&{fd}' EXIT; \
+         {{ shopt -s execfail; }} 2>/dev/null; {{ exec \"$@\"; }} {fd}<&-; exit"
+    )
 }
 
-fn launch_error(req: &CommandRequest, kind: ErrorKind) -> ProcessError {
+fn launch_error(req: &CommandRequest, code: u8) -> ProcessError {
     let executable = req.executable.clone();
-    if kind == ErrorKind::PermissionDenied {
+    if code == PERMISSION_DENIED_EXIT {
         ProcessError::PermissionDenied { executable }
     } else {
         ProcessError::NotFound { executable }
     }
 }
 
-fn runnable(path: &Path) -> Result<(), ErrorKind> {
-    let meta = fs::metadata(path).map_err(|err| err.kind())?;
-    if !meta.is_file() {
-        return Err(ErrorKind::NotFound);
-    }
-    access(path, Access::EXEC_OK).map_err(|err| io::Error::from(err).kind())
-}
-
-fn search_dirs(req: &CommandRequest) -> Vec<PathBuf> {
-    let custom = req.env.iter().rev().find(|(k, _)| k == "PATH");
-    let path = custom.map_or_else(|| env::var_os("PATH"), |(_, v)| Some(OsString::from(v)));
-    path.map_or_else(Vec::new, |p| env::split_paths(&p).collect())
-}
-
-fn resolve_executable(req: &CommandRequest) -> Result<PathBuf, ProcessError> {
-    let name = Path::new(&req.executable);
-    let candidates = if req.executable.contains('/') {
-        vec![name.to_path_buf()]
+fn split_gate() -> Result<(OwnedFd, UnixStream), ProcessError> {
+    let (a, b) = UnixStream::pair().map_err(|err| io_error(err.to_string()))?;
+    let (gate, parent) = if a.as_raw_fd() < b.as_raw_fd() {
+        (a, b)
     } else {
-        search_dirs(req).into_iter().map(|d| d.join(name)).collect()
+        (b, a)
     };
-    let cwd = req.cwd.as_deref().unwrap_or_else(|| Path::new("."));
-    let cwd = path::absolute(cwd).map_err(|err| io_error(err.to_string()))?;
-    let mut denied = false;
-    for found in candidates.into_iter().map(|c| cwd.join(c)) {
-        match runnable(&found) {
-            Ok(()) => return Ok(found),
-            Err(kind) => denied |= kind == ErrorKind::PermissionDenied,
-        }
-    }
-    let kind = if denied {
-        ErrorKind::PermissionDenied
-    } else {
-        ErrorKind::NotFound
-    };
-    Err(launch_error(req, kind))
-}
-
-fn inheritable_gate(gate: OwnedFd) -> Result<OwnedFd, ProcessError> {
+    let gate = OwnedFd::from(gate);
     if gate.as_raw_fd() > GATE_FD_LIMIT {
         let message = "no descriptor below 10 is free for the attach gate";
         return Err(io_error(String::from(message)));
     }
     fcntl_setfd(&gate, FdFlags::empty()).map_err(|err| io_error(err.to_string()))?;
-    Ok(gate)
+    Ok((gate, parent))
 }
 
-fn spawn_gated(req: &CommandRequest, exe: &Path) -> Result<(Child, PipeWriter), ProcessError> {
-    let (gate, release) = io::pipe().map_err(|err| io_error(err.to_string()))?;
-    let gate = inheritable_gate(OwnedFd::from(gate))?;
+fn spawn_gated(req: &CommandRequest) -> Result<(Child, UnixStream), ProcessError> {
+    let (gate, parent) = split_gate()?;
     let script = gate_script(gate.as_raw_fd());
-    let head = [
-        "-c",
-        &script,
-        "telar-attach-gate",
-        &exe.display().to_string(),
-    ]
-    .map(String::from);
+    let head = ["-c", &script, "telar-attach-gate", &req.executable].map(String::from);
     let gated = CommandRequest {
         executable: String::from("/bin/sh"),
         args: head.into_iter().chain(req.args.iter().cloned()).collect(),
@@ -303,7 +265,7 @@ fn spawn_gated(req: &CommandRequest, exe: &Path) -> Result<(Child, PipeWriter), 
     };
     let child = spawn_inherited(&gated, Stdio::inherit());
     drop(gate);
-    Ok((child?, release))
+    Ok((child?, parent))
 }
 
 pub(super) fn attach_inherited_verified(
@@ -314,23 +276,24 @@ pub(super) fn attach_inherited_verified(
         flag::register(sig, Arc::new(AtomicBool::new(false)))
             .map_err(|err| io_error(err.to_string()))?;
     }
-    let exe = resolve_executable(req)?;
-    let (mut child, mut release) = spawn_gated(req, &exe)?;
-    let go =
-        on_spawn(child.id()).and_then(|()| release.write_all(b"go\n").map_err(|e| e.to_string()));
-    drop(release);
+    let (mut child, mut gate) = spawn_gated(req)?;
+    let go = on_spawn(child.id()).and_then(|()| gate.write_all(b"go\n").map_err(|e| e.to_string()));
     if let Err(message) = go {
+        drop(gate);
         drop(child.kill());
         drop(child.wait());
         return Err(io_error(message));
     }
+    let mut exec_failed = Vec::new();
+    let read = gate.read_to_end(&mut exec_failed);
+    drop(gate);
     let code = wait_raw_code(&mut child)?;
-    if EXEC_FAILED.contains(&code)
-        && let Err(kind) = runnable(&exe)
-    {
-        return Err(launch_error(req, kind));
+    read.map_err(|err| io_error(err.to_string()))?;
+    if exec_failed.is_empty() {
+        Ok(ExitCode::from(code))
+    } else {
+        Err(launch_error(req, code))
     }
-    Ok(ExitCode::from(code))
 }
 
 fn prepare_one_shot(req: &CommandRequest) -> Command {

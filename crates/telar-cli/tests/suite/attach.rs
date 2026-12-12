@@ -85,6 +85,8 @@ if cfg.get("interruptGroup"):
         log({"got": "SIGINT"})
     os.killpg(os.getpgrp(), signal.SIGQUIT)
     signal.pause()
+
+sys.exit(cfg.get("exitCode", 0))
 "#;
 
     const PGRUN_PY: &str = "#!/usr/bin/env python3\nimport os, sys\nos.setpgid(0, 0)\nos.execv(sys.argv[1], sys.argv[1:])\n";
@@ -239,13 +241,15 @@ if cfg.get("interruptGroup"):
         (w, enter_r, rel_r)
     }
 
-    fn assert_attach_fails_unlaunched(name: &str, resume: &str, want: &str) {
+    fn assert_attach_fails_unlaunched(name: &str, resume: Option<(&str, bool)>, want: &str) {
         let w = World::new(name);
         let acp_log = w.dir.join("acp.jsonl");
         let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-unlaunched-1"));
-        let exe = w.bin.join(resume);
-        if resume == "plain-resume" {
-            fs::write(&exe, FAKE_RESUME_PY).unwrap();
+        let exe = w.bin.join("resume");
+        match resume {
+            Some((body, true)) => write_exec(&exe, body),
+            Some((body, false)) => fs::write(&exe, body).unwrap(),
+            None => {}
         }
         let res = (exe.display().to_string(), String::from("cfg.json"));
         install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
@@ -269,12 +273,36 @@ if cfg.get("interruptGroup"):
 
     #[test]
     fn attach_with_a_missing_resume_command_fails_and_records_no_work() {
-        assert_attach_fails_unlaunched("attach-missing-exe", "missing-resume", "not found");
+        assert_attach_fails_unlaunched("attach-missing-exe", None, "not found");
     }
 
     #[test]
     fn attach_with_a_non_executable_resume_command_fails_and_records_no_work() {
-        assert_attach_fails_unlaunched("attach-plain-exe", "plain-resume", "not permitted");
+        let plain = Some((FAKE_RESUME_PY, false));
+        assert_attach_fails_unlaunched("attach-plain-exe", plain, "not permitted");
+    }
+
+    #[test]
+    fn attach_with_a_missing_interpreter_fails_and_records_no_work() {
+        let orphan = Some(("#!/nonexistent/interpreter\n", true));
+        assert_attach_fails_unlaunched("attach-missing-interp", orphan, "not found");
+    }
+
+    #[test]
+    fn attach_records_a_started_command_that_exits_127() {
+        let w = World::new("attach-native-127");
+        let log = w.dir.join("resume.jsonl");
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-127-1"));
+        let cfg = json!({ "log": log.display().to_string(), "exitCode": 127 });
+        let res = write_fake_resume(&w, &cfg);
+        install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
+        w.host_once();
+        let works = w.payloads("work-recorded").len();
+        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
+        assert!(out.status.success(), "{}", combined_out(&out));
+        assert_eq!(read_acp_log(&log).len(), 1);
+        assert_eq!(w.payloads("work-recorded").len(), works + 1);
+        assert_eq!(latest_seat_held(&w), None);
     }
 
     #[test]
