@@ -64,7 +64,14 @@ A bundle that still declares a `check:<ns>.<name>` fill is refused when telar lo
 
 ## Validators are not a seam yet
 
-Validators (`telar.std/prose/1`, `telar.std/brief/1`, `telar.std/brief/2`, `telar.std/iso-utc/1`) are core vocabulary too. Replay runs them again on every answer and message payload, and core rendering uses `brief/2` to render text. Making them fillable needs a change to a core trait and a prototype. That waits for an installation that needs its own validator.
+The standard validators run on every answer and message payload, including during replay. A [schema](../learn/02-protocols-and-needs.md#schema) names a validator by id. Installations can select a registered validator. Adding a plugin seam for custom validators would require a change to the core trait.
+
+The text validators are `telar.std/prose/1`, `telar.std/brief/1`, `telar.std/brief/2` and `telar.std/iso-utc/1`. The core also uses `brief/2` to render text.
+
+| Work reference validator | Accepted strings |
+| --- | --- |
+| `telar.std/issue-ref/1` | `owner/repo#number`, such as `example/project#1`. The owner uses ASCII letters, digits and interior hyphens. The repository uses ASCII letters, digits, hyphens, dots and underscores, except for `.` and `..` alone. The issue number is a positive decimal integer without leading zeros. |
+| `telar.std/work-target/1` | `group:` followed by a qualified issue reference, or `case:` followed by a valid case id, such as `group:example/project#1` or `case:c-000009`. |
 
 ## API entries
 
