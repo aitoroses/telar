@@ -165,6 +165,104 @@ No matching cases.
 
 `telar check` on the host passed with the same output. The first reviewer turn on the runtime failed (see [Failures](#failures)), and the conductor session reverted change 2 at 09:35:40 UTC the same day, so the reviewer is back on `guild/runner/bb/1`. Change 1 stays.
 
+### Engine fixes before the next move
+
+The first reviewer turn showed that a whole ACP turn was bounded by the wake budget and ran inside the host pass (see [Failures](#failures)). Two telar outcomes fixed this, and the cutover waited on both:
+
+- ACP turns run off the host pass with an optional per-profile turn deadline, `AcpRuntimeCfg.timeoutMs` (#612, telar 6.29.0).
+- The host pass tears down a stalled ACP turn after the cancel grace (#616, telar 6.30.0).
+
+At 14:52 UTC the conductor session reported that the installation runs telar 6.30.0 and guild v0.57.1:
+
+```text
+CHECKED telar (3 scenarios, replay ok)
+REPLAY_OK telar, 364 cases, 14094 entries
+```
+
+### Change 3: a turn deadline on every profile
+
+Without `timeoutMs`, a turn is still bounded by `seating.wakeTimeoutMs` (60 s). Every profile gets 2 h. A stalled adapter is torn down after the cancel grace, so the long deadline holds no seat on a hung turn.
+
+```diff
+--- a/accounts.ts
++++ b/accounts.ts
+@@ -125,6 +125,8 @@
+ const ACP_RUNTIME = "guild/runtime/acp/1" as const;
+ const claudeAcp = ["-y", "@agentclientprotocol/claude-agent-acp@0.117.1"];
+ const codexAcp = ["-y", "@agentclientprotocol/codex-acp@2.14.0"];
++/** Turn deadline: a whole reading or build must fit; the host tears down a stalled turn after its cancel grace. */
++const turnTimeoutMs = 7_200_000;
+ const claudeConfigDir: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+   "claude-primary": {},
+   "claude-seedtag": { CLAUDE_CONFIG_DIR: "~/.cc-subscription-switch/accounts/seedtag" },
+@@ -149,12 +151,13 @@
+     env: { ...claudeConfigDir[account], ANTHROPIC_MODEL: model },
+     model: `claude-${model}-5-5`,
+     pricing: claudePricing,
++    timeoutMs: turnTimeoutMs,
+   },
+ });
+ const solProfile = {
+   runtime: ACP_RUNTIME,
+   account: "sol",
+-  cfg: { executable: "npx", args: codexAcp, model: "gpt-6.2-sol", pricing: solPricing },
++  cfg: { executable: "npx", args: codexAcp, model: "gpt-6.2-sol", pricing: solPricing, timeoutMs: turnTimeoutMs },
+ };
+ 
+ export const acpProfiles = {
+```
+
+`telar check` on the host: pending.
+
+### Change 2, again: reviewer on the runtime
+
+Re-derived from the current host files, which now import guild v0.57.1:
+
+```diff
+--- a/installations/telar/telar.config.ts
++++ b/installations/telar/telar.config.ts
+@@ -1,7 +1,7 @@
+ import {
+   "guild" as installation,
+ } from "github:aitoroses/telar-guild@v0.57.1";
+-import { personalAccounts, personalRouting, workAccounts } from "../../accounts.ts";
++import { acpProfiles, personalAccounts, personalRouting, workAccounts } from "../../accounts.ts";
+ 
+ export default installation.config({
+   name: "telar",
+@@ -80,9 +80,7 @@
+       verifier: {
+         runner: "guild/runner/bb/1",
+       },
+-      reviewer: {
+-        runner: "guild/runner/bb/1",
+-      },
++      reviewer: { mode: "turn", profiles: acpProfiles.reviewer },
+     },
+   },
+ });
+```
+
+Both changes dry-applied cleanly to the host files, and together they passed `telar check` on a scratch copy under another instance name, which was then retired and removed.
+
+Pre-move check at 14:52:56 UTC. A reviewer reading is open, so change 2 waits until no reviewer case is open:
+
+```text
+== reviewer
+CASE      STATE                  WAITS ON  TITLE
+c-000364  reading-reviewer 5m13  reviewer  reviewer reading of c-000355 · #544: fatal drain detach does not wait on the hook mutex
+== builder
+CASE      STATE           WAITS ON  TITLE
+c-000362  building 16m42  builder   #544 Part 7b follow-up: attach fails on a missing executable, keeps stderr
+c-000312  building 40s    builder   #544 Parts 2-6 live cutover on the installation
+== verifier
+No matching cases.
+== lead
+No matching cases.
+```
+
+`telar check` on the host after change 2: pending.
+
 ## Part 2: reviewer turn on the runtime
 
 Pending.
