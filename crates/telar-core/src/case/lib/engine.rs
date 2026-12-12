@@ -684,7 +684,21 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     #[must_use]
     pub fn next_deadline(&self) -> Option<TimestampMs> {
         let receipts = self.open_receipts();
-        receipts.iter().filter_map(OpenReceipt::deadline_at).min()
+        receipts
+            .iter()
+            .filter_map(OpenReceipt::deadline_at)
+            .chain(super::ordering::next_expiry(self.reducer.table()))
+            .min()
+    }
+
+    #[must_use]
+    pub fn clock_due(&self, at: TimestampMs) -> bool {
+        super::ordering::next_expiry(self.reducer.table()).is_some_and(|expires| expires <= at)
+            || self
+                .open_receipts()
+                .iter()
+                .filter_map(OpenReceipt::deadline_at)
+                .any(|due| due < at)
     }
 
     #[must_use]

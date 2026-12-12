@@ -10,9 +10,9 @@ pub use self::lib::{
     NeedStatus, NextNeed, NextStep, OpenCaseRequest, OpenDebt, OpenReceipt, OpenedCase,
     OptionalStep, PendingAction, PinnedCase, ReadScope, ReadSnapshot, ReceiptKind,
     RecordNoticeRequest, Refusal, ReplayError, ReplayedWorld, RoleAvailability, SeatBrief,
-    SeatDelivery, SeatDoc, SeatFilter, SeatMessage, SendMessageRequest, UnreadCaseMessage,
-    UpcastProblem, answer_instructions, answer_instructions_for_variant, replay_from_store,
-    replay_from_store_with, replay_view_from_store_with, seat_is_actionable,
+    SeatDelivery, SeatDoc, SeatFilter, SeatMessage, SendMessageRequest, SlotEntry, SlotReason,
+    UnreadCaseMessage, UpcastProblem, answer_instructions, answer_instructions_for_variant,
+    replay_from_store, replay_from_store_with, replay_view_from_store_with, seat_is_actionable,
 };
 pub use self::lib::{
     ActiveProjectionHead, ActiveProjectionInputs, CHECKPOINT_FORMAT_VERSION, CaseGateContext,

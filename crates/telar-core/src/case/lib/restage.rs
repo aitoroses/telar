@@ -615,7 +615,8 @@ pub(super) fn restage_batch(
         first.fact(),
         Fact::ClockAdvanced { .. } | Fact::MessageRead { .. } | Fact::MessageAcked { .. }
     );
-    if !opens && due_misses(artifacts, table, first.at()).is_empty() {
+    let expires = super::ordering::next_expiry(table).is_some_and(|at| at <= first.at());
+    if !opens && !expires && due_misses(artifacts, table, first.at()).is_empty() {
         return Ok(None);
     }
     let active_hash = reducer

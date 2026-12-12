@@ -14,6 +14,12 @@ Decoded row returned by [`judgmentAccuracy`](std.md#judgmentaccuracy) grouped by
 import type { WaivedFindingRow } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<WaivedFindingRow, { readonly case: string; readonly child: string; readonly waiverFact: string; readonly title: string; readonly reason: string; readonly detail: string }> = true;
 ```
 Decoded row returned by [`waivedFindings`](std.md#waivedfindings) listing each waived child finding (`case`, `child`, `waiverFact`, `title`, `detail`) with its waiver `reason`; see [Reading](../learn/06-std-patterns.md#reading).
+### `WorkQueueRow`
+```ts
+import type { WorkQueueRow } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<WorkQueueRow, { readonly slot: string; readonly caseId: string; readonly reason: string; readonly position: number | null; readonly ranked: number; readonly expiresAt: number | null; readonly ageMs: number; readonly capacity: number | null; readonly reserved: number; readonly used: number | null; readonly idleReserved: number | null; }> = true;
+```
+One visible slot candidate from [workViews](std.md#workviews). `ageMs` measures time in the current state. [Query](../learn/05-versions-and-queries.md#query) reads occupancy, priority and the [reason for waiting](queries.md#the-read-model) from the engine.
+
 ### `HostCostRow`
 ```ts
 import type { HostCostRow } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<HostCostRow, { readonly window: string; readonly at: number; readonly passes: number; readonly idlePasses: number; readonly factsReplayed: number; readonly runnerSpawns: number; readonly totalDurationMs: number; readonly avgDurationMs: number; readonly maxDurationMs: number }> = true;

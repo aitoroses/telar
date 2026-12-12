@@ -404,7 +404,10 @@ pub(super) fn apply_entry_to_table(
     Ok(())
 }
 
-fn case_slots(a: &BTreeMap<CasesHash, CasesSpec>, r: Option<&CaseRecord>) -> BTreeSet<SlotName> {
+pub(super) fn case_slots(
+    a: &BTreeMap<CasesHash, CasesSpec>,
+    r: Option<&CaseRecord>,
+) -> BTreeSet<SlotName> {
     let mut out = BTreeSet::new();
     let Some(r) = r else { return out };
     let open = r.snapshot.phase == CasePhase::Open;
