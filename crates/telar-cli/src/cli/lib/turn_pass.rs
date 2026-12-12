@@ -1,13 +1,15 @@
+use super::super::config::ProfileConfig;
 use super::super::seat_hold::sweep_seat_holds;
-use super::super::turn_pool::{CancelReason, POLL_STEP, TurnEnd};
+use super::super::turn_pool::{CancelReason, POLL_STEP, TurnEnd, TurnLaunch, WorkerTurn};
 use super::{
     AcpRunOut, ActiveLaunchGuard, ActiveSeatInfo, BTreeSet, Clock, Fact, HostConfig,
     InstallationHome, OpenedTrail, PendingStuckNotice, RunnerRegistry, SeatId, SeatPassCtx,
-    SeatPassError, SeatRunnerState, Seq, TrailStore, TurnMeta, TurnPool, Value, Write,
-    collect_runtime_turn, find_seat_ask_since, finish_seat_pass, hold_ref_on_trail, host_lease,
-    pass_seat, read_seat_state, record_unproven_exit_stuck, render_refusal, report_seat_failure,
-    seat_case_strings, seat_runner_id, sync_and_refresh_seat,
+    SeatPassError, SeatRunnerState, Seq, TrailStore, TurnMeta, TurnPool, TurnRecord, Value, Write,
+    collect_runtime_turn, fail_runtime_turn, find_seat_ask_since, finish_seat_pass,
+    hold_ref_on_trail, host_lease, pass_seat, read_seat_state, record_unproven_exit_stuck,
+    render_refusal, report_seat_failure, seat_case_strings, seat_runner_id, sync_and_refresh_seat,
 };
+use telar_powers::process::StdioRequest;
 
 pub(super) struct PassEnv<'a> {
     pub(super) config: &'a HostConfig,
@@ -26,7 +28,11 @@ pub(super) fn run_one_seat(
     pending_notices: &mut Vec<PendingStuckNotice>,
 ) -> Result<Option<String>, String> {
     let config = env.config;
-    let Some(runner_id) = seat_runner_id(config, &seat.role) else {
+    let started = collected
+        .as_ref()
+        .map(|(meta, _)| meta.profile.runtime.clone());
+    let declared = seat_runner_id(config, &seat.role);
+    let Some(runner_id) = declared.or(started.as_deref()) else {
         let field = format!("seating.roles.{}.runner", seat.role);
         return Ok(Some(render_refusal(&env.registry.missing_runner(&field))));
     };
@@ -181,4 +187,30 @@ fn seat_answered_since(ctx: &SeatPassCtx<'_>, start_seq: u64) -> Result<bool, St
     Ok(stored.into_iter().filter_map(|raw| raw.check().ok()).any(|entry| {
         matches!(entry.fact(), Fact::AnswerRecorded { seat_id, .. } if seat_id.as_str() == ctx.seat.id)
     }))
+}
+
+pub(super) fn pin_lease_account(
+    req: &mut StdioRequest,
+    state: &SeatRunnerState,
+    profile: &ProfileConfig,
+) {
+    if state.lease.is_some() {
+        req.env.retain(|(key, _)| key != "TELAR_ACCOUNT");
+        req.env
+            .push((String::from("TELAR_ACCOUNT"), profile.account.clone()));
+    }
+}
+
+pub(super) fn launch_runtime_turn(
+    ctx: &mut SeatPassCtx<'_>,
+    state: &mut SeatRunnerState,
+    (prev, digest, tb): (Option<&TurnRecord>, &str, u64),
+    (meta, worker, launch): (TurnMeta, WorkerTurn, TurnLaunch),
+) -> Result<(), SeatPassError> {
+    let sref = meta.sref.clone();
+    if let Err(e) = ctx.turns.start(meta, worker, launch) {
+        return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e).map(drop);
+    }
+    ctx.registry.record_spawn();
+    Ok(())
 }

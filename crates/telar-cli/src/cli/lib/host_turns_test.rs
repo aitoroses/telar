@@ -43,36 +43,6 @@ mod pool {
     }
 
     #[test]
-    fn a_config_saved_after_the_defer_check_is_not_loaded_while_a_turn_runs() {
-        let root = scratch("host-reload-window").unwrap();
-        let env = test_cli_env(&root);
-        let (team, home, _cnt) = gated_team(&root, &env);
-        let (gone, release) = hold_after_group_gone();
-        let mut session = open_session(&team, &home);
-        session_pass(&mut session, 1_797_069_600_000);
-        gone.recv().unwrap();
-        let seen = root.join("seen");
-        fs::create_dir_all(&seen).unwrap();
-        for entry in fs::read_dir(&team).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_file() {
-                fs::copy(&path, seen.join(path.file_name().unwrap())).unwrap();
-            }
-        }
-        session.loaded.config.checkout_dir = seen;
-        let cfg = fs::read_to_string(team.join("telar.config.ts")).unwrap();
-        let (head, _) = cfg.split_once("worker: {").unwrap();
-        let manual = format!("{head}worker: {{ manual: true }} }} }} }} as never);\n");
-        fs::write(team.join("telar.config.ts"), manual).unwrap();
-
-        pass(&mut session, 1_797_069_605_000);
-        release.send(()).unwrap();
-        let mut session = session.join_turns();
-        pass(&mut session, 1_797_069_610_000);
-        assert_eq!(work_recorded(&home), 1);
-    }
-
-    #[test]
     fn a_fatal_error_joins_a_cancelled_turn_even_when_the_trail_cannot_sync() {
         let root = scratch("host-fatal-join").unwrap();
         let env = test_cli_env(&root);

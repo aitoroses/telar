@@ -1,5 +1,6 @@
 use self::turn_pass::{
-    PassEnv, adopt_collected_turn, collect_turns, join_turns, mark_turn_exit_unproven, run_one_seat,
+    PassEnv, adopt_collected_turn, collect_turns, join_turns, launch_runtime_turn,
+    mark_turn_exit_unproven, pin_lease_account, run_one_seat,
 };
 use super::acp_client::{
     AcpRunOut, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn, prepare_acp_turn,
@@ -2396,6 +2397,9 @@ fn execute_one_profile_turn(
     (prev, kind, digest): RuntimeWakeMeta<'_>,
     (attempted, rec_opt): (BTreeSet<String>, Option<TurnRecord>),
 ) -> Result<(), SeatPassError> {
+    if !ctx.turns.admits(&ctx.seat.id) {
+        return Ok(());
+    }
     let tb = state.completed_turns;
     let woken = normalize_case_ids(&ctx.seat.work_cases);
     let sref = profile_session_ref(ctx, state, profile);
@@ -2413,17 +2417,12 @@ fn execute_one_profile_turn(
                     .map(drop);
             }
         };
-    if state.lease.is_some() {
-        req.env.retain(|(key, _)| key != "TELAR_ACCOUNT");
-        req.env
-            .push(("TELAR_ACCOUNT".to_owned(), profile.account.clone()));
-    }
+    pin_lease_account(&mut req, state, profile);
     let start_seq = trail_head_seq(&ctx.trail.engine)?;
     let begun = begin_runtime_turn(ctx, state, (sref.as_deref(), digest, tb), (&woken, rec_opt));
     let Some(rec) = begun? else {
         return Ok(());
     };
-    ctx.registry.record_spawn();
     let worker = WorkerTurn {
         home: ctx.home.clone(),
         seat: ctx.seat.id.clone(),
@@ -2444,7 +2443,7 @@ fn execute_one_profile_turn(
         lease: state.lease.clone(),
     };
     let launch = (pv, req, dl, sref, eff_prompt);
-    Ok(ctx.turns.start(meta, worker, launch)?)
+    launch_runtime_turn(ctx, state, (prev, digest, tb), (meta, worker, launch))
 }
 
 fn finish_collected_turn(

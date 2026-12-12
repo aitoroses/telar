@@ -228,9 +228,6 @@ impl HostSession {
         err: &mut impl Write,
     ) -> Result<PassStats, String> {
         let started_ms = clock.now_utc_ms().as_i64();
-        if !self.loaded.fingerprint_matches() {
-            return Ok(PassStats::default());
-        }
         let replayed_before = match self.sync_or_open(err) {
             Ok(before) => before,
             Err(msg) => {

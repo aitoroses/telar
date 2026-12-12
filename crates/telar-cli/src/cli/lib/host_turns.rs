@@ -16,12 +16,7 @@ impl HostSession {
         clock: &dyn Clock,
         err: &mut impl Write,
     ) -> Result<PassStats, String> {
-        if !self.has_turns() {
-            let _ = self.reload_if_changed(err)?;
-        } else if !self.loaded.fingerprint_matches() {
-            self.collect_turns(clock, err, self.turns.mode())?;
-            return Ok(PassStats::default());
-        }
+        let _ = self.reload_if_changed(err)?;
         self.run_loaded_pass_with_clock(clock, err)
     }
 

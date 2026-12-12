@@ -200,6 +200,10 @@ impl TurnPool {
         self.turns.contains_key(seat) || self.detached.contains(seat)
     }
 
+    pub(super) fn admits(&self, seat: &str) -> bool {
+        !self.is_holding() && !self.contains(seat)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.turns.is_empty()
     }
