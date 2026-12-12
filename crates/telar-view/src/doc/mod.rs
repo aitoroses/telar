@@ -14,8 +14,8 @@ pub use self::show::{
 };
 pub use self::status::{
     DiskUsageDoc, StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc,
-    StatusErrorDoc, StatusIdleDoc, StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc,
-    StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc,
+    StatusErrorDoc, StatusIdleDoc, StatusInboxItemDoc, StatusInstanceDoc, StatusPinnedDoc,
+    StatusRotatedDoc, StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc,
     StatusUnobservableDoc, StatusWaitingDoc, StatusYourTurnDoc,
 };
 pub use self::view::{

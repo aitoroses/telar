@@ -296,6 +296,42 @@ describe("RuntimePlugin SDK and acpRuntime", () => {
     });
     expect(tp).toEqual({ type: "answer", id: "4", value: { path: "/t/s-1.jsonl" } });
 
+    const askedOutcome = inst.call({
+      type: "call",
+      id: "5",
+      point: "runtime:outcome",
+      args: {
+        runtime: ACP_RUNTIME_ID,
+        profile: {
+          runtime: ACP_RUNTIME_ID,
+          account: "a1",
+          cfg: {
+            executable: "agy",
+            model: "m1",
+            pricing: { m1: { input: 2, output: 10 } },
+          },
+        },
+        session: "s-1",
+        text: "partial",
+        asked: "Which target branch?",
+        promptResult: {
+          stopReason: "cancelled",
+          usage: { inputTokens: 1000, outputTokens: 200 },
+        },
+      },
+    });
+    expect(askedOutcome).toEqual({
+      type: "answer",
+      id: "5",
+      value: {
+        kind: "asked",
+        session: "s-1",
+        question: "Which target branch?",
+        usage: { input: 1000, output: 200 },
+        costUsd: 0.004,
+      },
+    });
+
     const schema: StandardSchema<Record<string, never>> = {
       "~standard": { version: 1, vendor: "other", validate: () => ({ value: {} }) },
     };

@@ -163,6 +163,7 @@ impl StuckReason {
 pub enum TurnPhase {
     Clear,
     Woken,
+    Asked,
     WakeFailed,
     Stuck,
 }
@@ -704,6 +705,7 @@ fn decide_same_digest(
     now_ms: TimestampMs,
 ) -> TurnOutcome {
     match prior.phase {
+        TurnPhase::Asked => TurnOutcome::NoOp,
         TurnPhase::Stuck if !prior.is_wake_failure() => TurnOutcome::NoOp,
         TurnPhase::Clear | TurnPhase::WakeFailed | TurnPhase::Stuck => {
             let record = make_record(

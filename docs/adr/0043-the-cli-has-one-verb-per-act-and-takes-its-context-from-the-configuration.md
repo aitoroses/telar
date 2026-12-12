@@ -23,6 +23,7 @@ The context comes from `telar.config.ts` in the working directory, the installat
 | Seat | `telar send <case> <file>` | Sends the file's message to a role on the case. With no seat, `--as <role>` names a manual role. `--dry-run` writes nothing (amended 2026-12-05, [ADR 0058](0058-telar-send-and-telar-upgrade-amend-the-verb-set.md)) |
 | Seat | `telar wait <case> [--on <case>...] [--check <id> --args <json>]` | Declares that an open case waits on open cases or observed checks, rejecting cycles and clearing automatically when settled (amended 2026-12-09, [ADR 0068](0068-telar-wait-and-telar-withdraw-amend-the-verb-set.md)) |
 | Seat | `telar withdraw <case> [--reason <text>]` | Withdraws an open case under the protocol's `withdraw` rule, running declared cleanup effects and cancelling open descendants (amended 2026-12-09, [ADR 0068](0068-telar-wait-and-telar-withdraw-amend-the-verb-set.md)) |
+| Seat | `telar ask <question> [--file <path>] [--json]` | Records a question from the active seat on the trail, ends its active runtime turn as `asked`, and surfaces the question in the User's inbox (amended 2026-12-12, [ADR 0072](0072-telar-ask-amends-the-verb-set.md)) |
 | Author | `telar build <module.mjs> <types.d.mts> [--out <dir>]` | Packs and verifies the installation into `<name>.telar.json` (`telar.bundle/1`, [docs/design/telar.bundle.v1.schema.json](../design/telar.bundle.v1.schema.json)). It embeds no bundler: the npm package `telar` makes the module |
 | Author, debug | `telar test`, `telar replay`, `telar explore` | Scenarios, replay and exploration |
 
@@ -50,3 +51,5 @@ A terminal gets a rendered view, and a pipe gets JSON (replaced 2026-12-07, [ADR
 2026-12-09, [ADR 0068](0068-telar-wait-and-telar-withdraw-amend-the-verb-set.md): adds Seat verbs `telar wait` (engine-native wait-for with cycle rejection and auto-clear) and `telar withdraw` (protocol-level withdraw with cleanup effects and descendant cancellation).
 
 2026-12-12, [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md): extends `telar.config.ts` seating with per-role `profile` and `mode` (`turn` default) validated by `telar check` against declared `RuntimePlugin` runtimes alongside legacy runners.
+
+2026-12-12, [ADR 0072](0072-telar-ask-amends-the-verb-set.md): adds Seat verb `telar ask <question>` (or `--file <path>`), recording the question on the trail so the host cancels any active ACP turn as `asked` and surfaces the question in the User's inbox.

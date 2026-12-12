@@ -1,6 +1,7 @@
 mod acp_client;
 mod actions;
 mod args;
+mod ask;
 mod build;
 mod case_moves;
 mod case_view;
@@ -62,6 +63,7 @@ mod watch;
 mod your_turn;
 
 use self::args::{Cli, CompletionShell, Format, Verb};
+use self::ask::{AskArgs, cmd_ask};
 use self::build::{BuildArgs, cmd_build};
 pub use self::case_view::watch_case_with_source;
 use self::case_view::{CaseCmd, CaseMode, PagerMode, cmd_case, qualifier_conflict};
@@ -148,6 +150,7 @@ enum Command {
     Send(SendArgs),
     Wait(WaitArgs),
     Withdraw(WithdrawArgs),
+    Ask(AskArgs),
     Show(ShowArgs),
     Status(StatusCmd),
     CheckAll { format: Format },
@@ -248,6 +251,7 @@ const fn format_of(command: &Command) -> Format {
         Command::Status(cmd) => cmd.format,
         Command::Case(cmd) => cmd.format,
         Command::Cases(cmd) => cmd.format,
+        Command::Ask(args) => args.format(),
         Command::QueryAll(args) | Command::InConfig(ConfigVerb::Query(args)) => args.format(),
         Command::Home
         | Command::Init(_)
@@ -305,6 +309,7 @@ fn into_command(verb: Option<Verb>) -> Command {
         | Verb::Send(_)
         | Verb::Wait(_)
         | Verb::Withdraw(_)
+        | Verb::Ask(_)
         | Verb::Build(_)
         | Verb::Test
         | Verb::Replay
@@ -331,6 +336,7 @@ fn into_act_command(verb: Verb) -> Command {
         Verb::Send(args) => Command::Send(args),
         Verb::Wait(args) => Command::Wait(args),
         Verb::Withdraw(args) => Command::Withdraw(args),
+        Verb::Ask(args) => Command::Ask(args),
         Verb::Build(args) => Command::Build(args),
         Verb::Test => Command::InConfig(ConfigVerb::Test),
         Verb::Replay => Command::Replay,
@@ -501,6 +507,7 @@ fn dispatch<O: Write, E: Write>(
         Command::Send(send_args) => cmd_send(&send_args, cli_env, streams),
         Command::Wait(wait_args) => cmd_wait(&wait_args, cli_env, streams),
         Command::Withdraw(withdraw_args) => cmd_withdraw(&withdraw_args, cli_env, streams),
+        Command::Ask(ask_args) => cmd_ask(&ask_args, cli_env, streams),
         Command::Show(show_args) => cmd_show(&show_args, cli_env, streams),
         Command::Status(status_cmd) => cmd_status(&status_cmd, cli_env, streams),
         Command::CheckAll { format } => cmd_check_all(format, cli_env, streams),
@@ -661,6 +668,7 @@ fn validate_instance_flag_target(command: &Command, instance: &str) -> Result<()
         | Command::Send(_)
         | Command::Wait(_)
         | Command::Withdraw(_)
+        | Command::Ask(_)
         | Command::Status(StatusCmd {
             scope: StatusScope::Single,
             ..

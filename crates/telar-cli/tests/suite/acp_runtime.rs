@@ -7,6 +7,7 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
     use std::time::UNIX_EPOCH;
+    use telar_core::protocol::{parse_exact_json, validate_json_schema};
     use telar_scratch::scratch;
     use telar_std::host::{RunnerState, SeatRunnerState};
 
@@ -145,7 +146,27 @@ for raw in sys.stdin:
             with open(ans_path, "w", encoding="utf-8") as af:
                 json.dump({}, af)
             subprocess.run([telar_bin, "answer", script["answerBySeat"][os.environ["TELAR_SEAT"]], ans_path], check=True)
-        res = {"stopReason": script.get("stopReason", "end_turn")}
+        stop_reason = script.get("stopReason", "end_turn")
+        if script.get("askQuestion"):
+            telar_bin = cfg["telarBin"]
+            ask_out = subprocess.run(
+                [telar_bin, "ask", script["askQuestion"]],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            log({"askStdout": ask_out.stdout.strip()})
+            if script.get("waitForCancel"):
+                while True:
+                    cancel_raw = sys.stdin.readline()
+                    if not cancel_raw:
+                        break
+                    cancel_msg = json.loads(cancel_raw.strip())
+                    log({"method": cancel_msg.get("method"), "params": cancel_msg.get("params", {})})
+                    if cancel_msg.get("method") == "session/cancel":
+                        stop_reason = "cancelled"
+                        break
+        res = {"stopReason": stop_reason}
         if "usage" in script:
             res["usage"] = script["usage"]
         if "meta" in script:
@@ -1116,5 +1137,331 @@ for raw in sys.stdin:
         assert!(!undeclared_cache.join("cache-file.txt").exists());
         assert!(root.join("tmp/tmp-file.txt").is_file());
         assert!(root.join("cache/cache-file.txt").is_file());
+    }
+
+    const STATUS_V2_SCHEMA: &str =
+        include_str!("../../../../docs/design/telar.status.v2.schema.json");
+
+    fn status_json(w: &World) -> Value {
+        let out = w.telar().args(["status", "--json"]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "status --json failed: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        let schema = parse_exact_json(STATUS_V2_SCHEMA).unwrap();
+        let parsed = parse_exact_json(&text).unwrap();
+        let errs = validate_json_schema(&schema, &[], &parsed);
+        assert!(errs.is_empty(), "status schema errors: {errs:?}\n{text}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn status_text(w: &World) -> String {
+        let out = w.telar().arg("status").output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn install_acp_with_withdraw(w: &World, cfg_json: &str) {
+        let inst = concat!(
+            "import { ack, answer, contract, defineClass, defineInstallation, fields, guide, installation, message, protocol, role, step, t } from \"telar/spec\";\n",
+            "import { acpRuntime } from \"telar/std\";\n",
+            "const reviewer = role(\"reviewer\", { view: \"all\" });\n",
+            "const owner = role(\"owner\", { view: \"all\" });\n",
+            "const ops = defineClass(\"ops\", { authorized: [reviewer, owner] });\n",
+            "const empty = contract(\"empty\", {});\n",
+            "const note = message(\"note\", { payload: contract(\"note-p\", { text: t.string({ nonEmpty: true }) }), template: (p) => guide`Note: ${p.text}`, ack: ack.none() });\n",
+            "const review = protocol(\"review\", {\n",
+            "  data: fields({ title: t.string({ nonEmpty: true }) }),\n",
+            "  states: [\"open\", \"done\"],\n",
+            "  start: \"open\",\n",
+            "  final: [\"done\"],\n",
+            "  steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(reviewer, empty)] })],\n",
+            "  withdraw: { roles: [owner], then: [] },\n",
+            "});\n",
+            "export const acme = defineInstallation({\n",
+            "  name: \"acme\",\n",
+            "  runtimes: [acpRuntime],\n",
+            "  spec: () => installation({\n",
+            "    name: \"acme\",\n",
+            "    roles: [reviewer, owner],\n",
+            "    classes: [ops],\n",
+            "    protocols: [review],\n",
+            "    messages: [note],\n",
+            "    root: review,\n",
+            "    roster: { seating: {}, caps: {}, bindings: { reviewer: { by: \"case\" } } },\n",
+            "  }),\n",
+            "});\n",
+            "export const { declare, call } = acme;\n",
+        );
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Review PR\" }} }}], seating: {{ roles: {{ owner: {{ manual: true }}, reviewer: {{ mode: \"turn\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-rev\", cfg: {cfg_json} }} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+    }
+
+    fn assert_asked_work_and_cancel(w: &World, log_path: &Path, pid_path: &Path) {
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 1, "works={works:?}");
+        assert_eq!(works[0]["outcome"], json!("asked"));
+        assert_eq!(works[0]["session"], json!("sess-ask-1"));
+        assert_eq!(
+            works[0]["profile"],
+            json!("telar.std/runtime/acp/1@acct-rev")
+        );
+        assert_eq!(
+            works[0]["evidence"]["readings"]["tokens.input"],
+            json!(1000)
+        );
+        assert_eq!(
+            works[0]["evidence"]["readings"]["tokens.output"],
+            json!(400)
+        );
+        let usd = works[0]["evidence"]["readings"]["usd"].as_f64().unwrap();
+        assert!((usd - 0.006).abs() < 1e-9, "usd={usd}");
+        let rpc = read_acp_log(log_path);
+        assert!(rpc.iter().any(|e| {
+            e["method"] == "session/cancel" && e["params"]["sessionId"] == "sess-ask-1"
+        }));
+        assert!(rpc.iter().any(|e| {
+            e["askStdout"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("ASK_RECORDED s-000001 "))
+        }));
+        let pid: u32 = fs::read_to_string(pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "pid {pid} alive"
+        );
+        assert_eq!(
+            read_seat_state_json(w, "s-000001")["lastState"],
+            json!("idle")
+        );
+    }
+
+    #[test]
+    fn acp_ask_ends_turn_as_asked_and_reaches_user_inbox() {
+        let w = World::new("acp-ask-inbox");
+        let (log_path, pid_path, counter_path) = (
+            w.dir.join("acp.jsonl"),
+            w.dir.join("agent.pid"),
+            w.dir.join("turn.count"),
+        );
+        let (exe, cfg_path) = write_fake_acp(
+            &w,
+            &json!({
+                "log": log_path.display().to_string(),
+                "pidFile": pid_path.display().to_string(),
+                "counterFile": counter_path.display().to_string(),
+                "telarBin": telar_bin_str(),
+                "turns": [{ "sessionId": "sess-ask-1", "currentModelId": "model-a", "promptChunks": ["need clarification"], "askQuestion": "Which target branch?", "waitForCancel": true, "usage": { "inputTokens": 1000, "outputTokens": 400 } }]
+            }),
+        );
+        let cfg = json!({ "executable": exe, "args": [cfg_path], "pricing": { "model-a": { "input": 2, "output": 10 } } });
+        install_acp_reviewer(&w, Steps::One, &cfg.to_string());
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+
+        assert_asked_work_and_cancel(&w, &log_path, &pid_path);
+        let inbox = status_json(&w)["instances"][0]["inbox"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(inbox.len(), 1, "inbox={inbox:?}");
+        assert_eq!(inbox[0]["seat"], json!("s-000001"));
+        assert_eq!(inbox[0]["role"], json!("reviewer"));
+        assert_eq!(inbox[0]["cases"], json!(["c-000001"]));
+        assert_eq!(inbox[0]["question"], json!("Which target branch?"));
+        let st_text = status_text(&w);
+        assert!(st_text.contains("inbox") && st_text.contains("Which target branch?"));
+        w.telar().arg("replay").assert().code(0);
+
+        w.host_once();
+        assert_eq!(fs::read_to_string(&counter_path).unwrap().trim(), "1");
+        assert_eq!(w.payloads("work-recorded").len(), 1);
+        assert_eq!(
+            status_json(&w)["instances"][0]["inbox"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    fn assert_blank_ask_refused(w: &World) {
+        let blank = w
+            .telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["ask", "   "])
+            .output()
+            .unwrap();
+        assert_eq!(blank.status.code(), Some(1));
+        let blank_out = String::from_utf8(blank.stdout).unwrap();
+        assert!(blank_out.contains("(EMPTY_QUESTION)") && !blank_out.contains("ASK_RECORDED"));
+
+        let blank_json = w
+            .telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["ask", "--json", ""])
+            .output()
+            .unwrap();
+        assert_eq!(blank_json.status.code(), Some(1));
+        let parsed: Value = serde_json::from_slice(&blank_json.stdout).unwrap();
+        assert_eq!(parsed["error"]["code"], json!("EMPTY_QUESTION"));
+
+        let blank_file = w.dir.join("blank.txt");
+        fs::write(&blank_file, " \n\t ").unwrap();
+        let blank_file_out = w
+            .telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["ask", "--file", blank_file.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(blank_file_out.status.code(), Some(1));
+        assert!(
+            String::from_utf8(blank_file_out.stdout)
+                .unwrap()
+                .contains("(EMPTY_QUESTION)")
+        );
+    }
+
+    #[test]
+    fn acp_ask_without_seat_or_with_blank_question_is_refused() {
+        let w = World::new("acp-ask-refuse");
+        let log_path = w.dir.join("acp.jsonl");
+        let (exe, cfg_path) = write_fake_acp(
+            &w,
+            &json!({
+                "log": log_path.display().to_string(),
+                "turns": [{ "sessionId": "sess-refuse", "promptChunks": ["ok"], "usage": { "inputTokens": 10, "outputTokens": 5 } }]
+            }),
+        );
+        let cfg = json!({ "executable": exe, "args": [cfg_path] });
+        install_acp_reviewer(&w, Steps::One, &cfg.to_string());
+        w.host_once();
+        let before_replay =
+            String::from_utf8(w.telar().arg("replay").output().unwrap().stdout).unwrap();
+
+        let no_seat = w
+            .telar()
+            .env_remove("TELAR_SEAT")
+            .args(["ask", "Which target branch?"])
+            .output()
+            .unwrap();
+        assert_eq!(no_seat.status.code(), Some(1));
+        let no_seat_out = String::from_utf8(no_seat.stdout).unwrap();
+        assert!(no_seat_out.contains("(NO_SEAT)") && no_seat_out.contains("  try:"));
+
+        assert_blank_ask_refused(&w);
+        let after_replay =
+            String::from_utf8(w.telar().arg("replay").output().unwrap().stdout).unwrap();
+        assert_eq!(after_replay, before_replay);
+        assert_eq!(w.payloads("extension-observed"), Vec::<Value>::new());
+        assert!(status_json(&w)["instances"][0].get("inbox").is_none());
+    }
+
+    fn send_owner_note(w: &World, text: &str) {
+        let msg_file = w.dir.join("msg.json");
+        fs::write(
+            &msg_file,
+            json!({ "to": "reviewer", "kind": "note", "payload": { "text": text } }).to_string(),
+        )
+        .unwrap();
+        w.telar()
+            .args([
+                "send",
+                "c-000001",
+                msg_file.to_str().unwrap(),
+                "--as",
+                "owner",
+            ])
+            .assert()
+            .code(0);
+    }
+
+    fn setup_ask_close_world(w: &World, log_path: &Path, counter_path: &Path) {
+        let (exe, cfg_path) = write_fake_acp(
+            w,
+            &json!({
+                "log": log_path.display().to_string(),
+                "counterFile": counter_path.display().to_string(),
+                "telarBin": telar_bin_str(),
+                "turns": [
+                    { "sessionId": "sess-ask-close", "currentModelId": "model-a", "askQuestion": "First question?", "waitForCancel": true, "usage": { "inputTokens": 200, "outputTokens": 100 } },
+                    { "sessionId": "sess-ask-close", "currentModelId": "model-a", "askQuestion": "Follow-up question?", "waitForCancel": true, "usage": { "inputTokens": 300, "outputTokens": 100 } }
+                ]
+            }),
+        );
+        let cfg = json!({
+            "executable": exe,
+            "args": [cfg_path],
+            "pricing": { "model-a": { "input": 2, "output": 10 } }
+        });
+        install_acp_with_withdraw(w, &cfg.to_string());
+        w.telar().arg("check").assert().code(0);
+    }
+
+    #[test]
+    fn acp_ask_inbox_entry_is_removed_when_seat_closes() {
+        let w = World::new("acp-ask-rewake-close");
+        let (log_path, counter_path) = (w.dir.join("acp.jsonl"), w.dir.join("turn.count"));
+        setup_ask_close_world(&w, &log_path, &counter_path);
+        w.host_once();
+        assert_eq!(fs::read_to_string(&counter_path).unwrap().trim(), "1");
+        assert_eq!(
+            status_json(&w)["instances"][0]["inbox"][0]["question"],
+            json!("First question?")
+        );
+
+        w.host_once();
+        assert_eq!(fs::read_to_string(&counter_path).unwrap().trim(), "1");
+
+        send_owner_note(&w, "use main");
+        w.host_once();
+        assert_eq!(fs::read_to_string(&counter_path).unwrap().trim(), "2");
+        let rpc = read_acp_log(&log_path);
+        assert!(rpc.iter().any(|e| {
+            e["method"] == "session/load" && e["params"]["sessionId"] == "sess-ask-close"
+        }));
+        let inbox_after = status_json(&w)["instances"][0]["inbox"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            inbox_after
+                .iter()
+                .any(|item| item["question"] == json!("Follow-up question?"))
+        );
+
+        w.telar()
+            .args([
+                "withdraw",
+                "c-000001",
+                "--reason",
+                "superseded",
+                "--as",
+                "owner",
+            ])
+            .assert()
+            .code(0);
+        w.host_once();
+
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|s| s["seat_id"] == json!("s-000001"))
+        );
+        assert!(status_json(&w)["instances"][0].get("inbox").is_none());
+        w.telar().arg("replay").assert().code(0);
     }
 }

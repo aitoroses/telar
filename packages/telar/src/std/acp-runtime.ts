@@ -112,9 +112,12 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
   start({ profile: { cfg: c }, workspace: cwd }) {
     return { transport: "acp", executable: c.executable, args: c.args, env: c.env, cwd };
   },
-  outcome({ profile, session, text, currentModel, promptResult, error }) {
-    if (error !== undefined) return { kind: "failed", session, reason: error };
+  outcome({ profile, session, text, currentModel, asked, promptResult, error }) {
     const { usage, costUsd, hasUsage } = priceTurn(promptResult, currentModel, profile.cfg);
+    if (asked !== undefined) {
+      return { kind: "asked", session: session ?? "", question: asked, usage, costUsd };
+    }
+    if (error !== undefined) return { kind: "failed", session, reason: error };
     const sr = isRec(promptResult) ? promptResult["stopReason"] : undefined;
     if (typeof sr === "string" && sr !== "end_turn") {
       const reason = `ACP stopReason: ${sr}`;

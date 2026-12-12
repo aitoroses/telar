@@ -1,3 +1,4 @@
+use super::ask::AskArgs;
 use super::build::BuildArgs;
 use super::completion::{self, CaseCompleter};
 use super::draft::{SeatAnswerArgs, SeatAnswerMode};
@@ -388,6 +389,11 @@ pub(super) enum Verb {
         after_help = "Examples:\n  telar withdraw c-000002 --reason \"no longer needed\"\n  telar withdraw c-000002 --as user --dry-run"
     )]
     Withdraw(WithdrawArgs),
+    #[command(
+        about = "Ask the User a question from the active seat",
+        after_help = "Examples:\n  telar ask 'Which target branch?'\n  telar ask --file question.txt\n  telar ask --json 'Which target branch?'"
+    )]
+    Ask(AskArgs),
     #[command(
         about = "Pack and verify the installation into <name>.telar.json",
         after_help = "Examples:\n  telar build dist/index.mjs dist/index.d.mts\n  telar build dist/index.mjs dist/index.d.mts --out release"

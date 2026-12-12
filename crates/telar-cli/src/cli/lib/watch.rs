@@ -771,6 +771,7 @@ mod tests {
                 rotated_seats: Vec::new(),
                 checks: Some(vec![disk_check]),
                 disk,
+                inbox: Vec::new(),
             }],
             your_turn: Vec::new(),
             stuck: Vec::new(),

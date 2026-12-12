@@ -168,6 +168,25 @@
               "budgetBytes": { "type": "integer", "minimum": 1 },
               "overBudget": { "type": "boolean" }
             }
+          },
+          "inbox": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "seat", "role", "question", "askedAtMs"],
+              "properties": {
+                "id": { "$ref": "#/$defs/nonEmptyString" },
+                "seat": { "$ref": "#/$defs/nonEmptyString" },
+                "role": { "$ref": "#/$defs/nonEmptyString" },
+                "cases": {
+                  "type": "array",
+                  "items": { "$ref": "#/$defs/nonEmptyString" }
+                },
+                "question": { "$ref": "#/$defs/nonEmptyString" },
+                "askedAtMs": { "type": "integer" }
+              }
+            }
           }
         }
       }

@@ -1,5 +1,6 @@
 use super::Streams;
 use super::args::Format;
+use super::ask::open_inbox_from_trail;
 use super::case_moves::pinned_rows;
 use super::case_view::{emit, layout, now};
 use super::context::{Context, authorize_cross_instance};
@@ -42,8 +43,9 @@ use telar_view::build::{
     StatusSinceInput, case_title_with_spec, format_missing_need_with, parse_since, status,
 };
 use telar_view::doc::{
-    StatusCheckDoc, StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusPinnedDoc,
-    StatusRotatedDoc, StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusUnobservableDoc,
+    StatusCheckDoc, StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusInboxItemDoc,
+    StatusPinnedDoc, StatusRotatedDoc, StatusRunnerErrorDoc, StatusSeatKeyErrorDoc,
+    StatusUnobservableDoc,
 };
 use telar_view::render::{self, format_bytes};
 
@@ -110,6 +112,7 @@ struct TrailInspect {
     runner_errors: Vec<StatusRunnerErrorDoc>,
     pinned: Vec<StatusPinnedDoc>,
     rotated_seats: Vec<StatusRotatedDoc>,
+    inbox: Vec<StatusInboxItemDoc>,
     has_waiting_work: bool,
 }
 
@@ -463,6 +466,7 @@ fn inspect_invalid(
         rotated_seats: Vec::new(),
         checks,
         disk: None,
+        inbox: Vec::new(),
         cases: Vec::new(),
     }
 }
@@ -515,6 +519,7 @@ fn inspect_instance(
         rotated_seats: data.rotated_seats,
         checks,
         disk: disk_inspect.into_usage(),
+        inbox: data.inbox,
         cases: data.cases,
     }
 }
@@ -675,6 +680,7 @@ const fn empty_trail_inspect() -> TrailInspect {
         runner_errors: Vec::new(),
         pinned: Vec::new(),
         rotated_seats: Vec::new(),
+        inbox: Vec::new(),
         has_waiting_work: false,
     }
 }
@@ -805,6 +811,7 @@ fn inspect_engine(
         runner_errors: &runner_err_map,
     };
     let cases = collect_cases(home, engine, &maps);
+    let inbox = build_inbox_docs(engine)?;
     let has_waiting_work = cases
         .iter()
         .any(|c| !matches!(c.kind, StatusCaseKind::Idle))
@@ -820,8 +827,24 @@ fn inspect_engine(
         runner_errors: build_runner_error_docs(&active_ids, &runner_err_map),
         pinned: build_pinned_docs(engine, &pins),
         rotated_seats: build_rotated_docs(home, engine),
+        inbox,
         has_waiting_work,
     })
+}
+
+fn build_inbox_docs(engine: &TrailEngine) -> Result<Vec<StatusInboxItemDoc>, StatusErrorDoc> {
+    let asks = open_inbox_from_trail(engine).map_err(|msg| status_err("TRAIL_ERROR", msg))?;
+    Ok(asks
+        .into_iter()
+        .map(|ask| StatusInboxItemDoc {
+            id: ask.id,
+            seat: ask.seat,
+            role: ask.role,
+            cases: ask.cases,
+            question: ask.question,
+            asked_at_ms: ask.asked_at_ms,
+        })
+        .collect())
 }
 
 fn active_seat_ids(engine: &TrailEngine) -> BTreeSet<String> {

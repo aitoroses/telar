@@ -1,8 +1,8 @@
 use super::lib::{CaseAgeInput, case_age, iso};
 use crate::doc::{
     CasesScope, DiskUsageDoc, StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc,
-    StatusErrorDoc, StatusIdleDoc, StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc,
-    StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc,
+    StatusErrorDoc, StatusIdleDoc, StatusInboxItemDoc, StatusInstanceDoc, StatusPinnedDoc,
+    StatusRotatedDoc, StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc,
     StatusUnobservableDoc, StatusWaitingDoc, StatusYourTurnDoc,
 };
 use std::collections::BTreeSet;
@@ -74,6 +74,7 @@ pub struct StatusInstanceInput {
     pub rotated_seats: Vec<StatusRotatedDoc>,
     pub checks: Option<Vec<StatusCheckDoc>>,
     pub disk: Option<DiskUsageInput>,
+    pub inbox: Vec<StatusInboxItemDoc>,
     pub cases: Vec<StatusCaseInput>,
 }
 
@@ -350,6 +351,7 @@ fn build_instance_doc(inst: &StatusInstanceInput, now: TimestampMs) -> StatusIns
             budget_bytes: d.budget_bytes,
             over_budget: d.over_budget,
         }),
+        inbox: inst.inbox.clone(),
     }
 }
 
