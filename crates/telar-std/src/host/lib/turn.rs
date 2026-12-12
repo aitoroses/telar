@@ -206,6 +206,8 @@ pub struct TurnRecord {
     pub notified_episode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior: Option<Box<Self>>,
 }
 
 impl TurnRecord {
@@ -493,6 +495,7 @@ pub fn initial_turn_record(
         reason: None,
         notified_episode: None,
         started_at_ms: Some(now_ms.as_i64()),
+        prior: None,
     })
 }
 
@@ -507,6 +510,18 @@ pub fn runner_failure_episode(seat: &str, fingerprint: &str) -> String {
     format!("runner:{seat}:{}", short_digest(fingerprint))
 }
 
+fn is_same_wake_error(prev: &TurnRecord, digest: &str, fingerprint: &str) -> bool {
+    prev.digest == digest
+        && prev.reason.as_ref().is_some_and(|prev_reason| {
+            matches!(
+                prev_reason,
+                StuckReason::WakeFailed(prev_err)
+                    if normalize_runner_failure(RunnerOp::Wake, prev_err).fingerprint
+                        == fingerprint
+            )
+        })
+}
+
 pub fn record_turn_wake_failure(
     prev: Option<&TurnRecord>,
     work: &SeatWork,
@@ -518,17 +533,7 @@ pub fn record_turn_wake_failure(
     let reason = StuckReason::WakeFailed(error.to_owned());
     let fingerprint = normalize_runner_failure(RunnerOp::Wake, error).fingerprint;
     let episode = runner_failure_episode(&work.seat, &fingerprint);
-    let same_error = prev.is_some_and(|p| {
-        p.digest == digest
-            && p.reason.as_ref().is_some_and(|prev_reason| {
-                matches!(
-                    prev_reason,
-                    StuckReason::WakeFailed(prev_err)
-                        if normalize_runner_failure(RunnerOp::Wake, prev_err).fingerprint
-                            == fingerprint
-                )
-            })
-    });
+    let same_error = prev.is_some_and(|p| is_same_wake_error(p, &digest, &fingerprint));
     let already_stuck = same_error && prev.is_some_and(|p| p.phase == TurnPhase::Stuck);
     let repeated_failure = same_error && prev.is_some_and(|p| p.phase == TurnPhase::WakeFailed);
     let (phase, notice, notified_episode) = if already_stuck {
@@ -562,6 +567,7 @@ pub fn record_turn_wake_failure(
         reason: Some(reason),
         notified_episode,
         started_at_ms: None,
+        prior: None,
     };
     Ok(WakeFailure { record, notice })
 }
@@ -776,5 +782,6 @@ fn make_record(
         reason: None,
         notified_episode: None,
         started_at_ms,
+        prior: None,
     }
 }

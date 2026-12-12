@@ -3766,12 +3766,10 @@ pub(crate) mod tests {
             reason: Some(StuckReason::EndedIdleWithoutActing),
             notified_episode: None,
             started_at_ms: None,
+            prior: None,
         };
-        fs::write(
-            turns_dir.join(format!("{seat}.json")),
-            serde_json::to_string_pretty(&rec).unwrap(),
-        )
-        .unwrap();
+        let path = turns_dir.join(format!("{seat}.json"));
+        fs::write(path, serde_json::to_string_pretty(&rec).unwrap()).unwrap();
     }
 
     fn seed_long_thread_world(w: &World, layout: ParityLayout, long_thread: &str) {

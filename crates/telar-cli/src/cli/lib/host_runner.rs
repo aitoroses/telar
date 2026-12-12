@@ -2,7 +2,7 @@
 pub(super) use self::turn_identity::SEAT_WORK_READS;
 pub(super) use self::turn_identity::{TurnGuard, hold_seat_recovery};
 use self::turn_identity::{
-    blocks_settlement, launch_guard, profile_session_ref, recover_crashed_launch,
+    blocks_settlement, carried_prior, cleanup_safe, launch_guard, profile_session_ref,
     recover_dispatched_turn, seat_has_runtime_provenance,
 };
 pub(super) use self::turn_pass::run_seat_turn_pass;
@@ -850,15 +850,6 @@ pub(super) fn sweep_ended_seat_roots_for_engine(
     })
 }
 
-fn cleanup_safe(home: &InstallationHome, seat: &str) -> Result<bool, String> {
-    let mut state = read_seat_state(home, seat)?;
-    if state.completion_conflict.is_some() || state.lease.is_none() {
-        return Ok(state.completion_conflict.is_none());
-    }
-    let free = prove_launch_exit(home, (seat, None), &mut state)?.is_none();
-    Ok(free && host_lease::release(home, seat, &mut state).map(|()| true)?)
-}
-
 pub(super) fn sweep_closed_seat_state(
     engine: &Engine<SqliteTrailStore, ManualClock>,
     home: &InstallationHome,
@@ -868,7 +859,7 @@ pub(super) fn sweep_closed_seat_state(
     for seat in home.tracked_seat_state_ids()? {
         if !turns.contains(&seat)
             && is_seat_ended_in_trail(engine, &seat)
-            && cleanup_safe(home, &seat)?
+            && cleanup_safe(engine, home, &seat)?
             && can_delete_seat_root(home, &seat)
             && let Err(err) = home.clean_seat_private_state(&seat)
             && !is_seat_busy(&err)
@@ -1449,11 +1440,14 @@ fn unproven_exit_episode(seat: &str, guard: ActiveLaunchGuard) -> String {
 }
 
 fn clear_unproven_exit_turn(home: &InstallationHome, seat: &str) -> Result<(), String> {
-    if home
-        .read_turn(seat)?
-        .is_some_and(|rec| matches!(rec.reason, Some(StuckReason::TurnExitUnproven { .. })))
-    {
-        home.remove_turn(seat)?;
+    let Some(rec) = home.read_turn(seat)? else {
+        return Ok(());
+    };
+    if matches!(rec.reason, Some(StuckReason::TurnExitUnproven { .. })) {
+        match rec.prior {
+            Some(prior) => home.write_turn(&prior)?,
+            None => home.remove_turn(seat)?,
+        }
         home.clear_stuck_notice(seat)?;
     }
     Ok(())
@@ -1521,6 +1515,7 @@ fn record_unproven_exit_stuck(
         reason: Some(reason.clone()),
         notified_episode: Some(episode.clone()),
         started_at_ms: None,
+        prior: carried_prior(prev),
     };
     home.write_turn(&record)?;
     Ok((!already).then(|| PendingStuckNotice {
@@ -1928,7 +1923,6 @@ fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let mut state = read_seat_state(ctx.home, &ctx.seat.id)?;
     let seat = (ctx.seat.id.as_str(), ctx.turns.idle_pgid(&ctx.seat.id));
     if let Some(guard) = prove_launch_exit(ctx.home, seat, &mut state)? {
-        recover_crashed_launch(ctx, &mut state)?;
         return mark_turn_exit_unproven(ctx, &state, guard);
     }
     recover_dispatched_turn(ctx, &mut state)?;

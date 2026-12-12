@@ -998,11 +998,10 @@ export function call(frame) {
             reason: Some(StuckReason::EndedIdleWithoutActing),
             notified_episode: None,
             started_at_ms: None,
+            prior: None,
         };
-        write_atomic(
-            &turns_dir.join(format!("{seat}.json")),
-            &serde_json::to_string(&rec).unwrap(),
-        );
+        let path = turns_dir.join(format!("{seat}.json"));
+        write_atomic(&path, &serde_json::to_string(&rec).unwrap());
     }
 
     #[test]

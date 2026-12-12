@@ -16,8 +16,9 @@ mod tests {
     use telar_core::protocol::NonEmptyString;
     use telar_core::seat::SeatId;
     use telar_core::trail::{Fact, TrailStore as _, Work, WorkOutcome};
+    use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
     use telar_core::world::{ManualClock, TimestampMs};
-    use telar_powers::process::{ExitCode, current_pid, is_pgid_gone};
+    use telar_powers::process::{ExitCode, GrantedStdioProcess, ProcessPower, is_pgid_gone};
     use telar_scratch::{Scratch, scratch};
     use telar_std::host::{RunnerState, TurnPhase, format_utc_iso};
 
@@ -433,6 +434,11 @@ for raw in sys.stdin:
         (t, state, launch)
     }
 
+    fn told(t: &Team) -> (TurnPhase, String) {
+        let turn = t.home.read_turn(SEAT).unwrap().unwrap();
+        (turn.phase, turn.told_turn)
+    }
+
     fn assert_repaired_a3(t: &Team, state: &Value) {
         let repaired = t.home.read_seat_state(SEAT).unwrap();
         assert_eq!(repaired.last_state, RunnerState::Idle);
@@ -445,12 +451,8 @@ for raw in sys.stdin:
             read_json(&state_file(t, "seats"))["profileRetryAfterMs"],
             state["profileRetryAfterMs"]
         );
-        let turn = t.home.read_turn(SEAT).unwrap().unwrap();
-        assert_eq!(
-            (turn.phase, turn.told_turn.as_str()),
-            (TurnPhase::WakeFailed, "turn:2")
-        );
-        assert_eq!(turn.thread, "sess-a");
+        assert_eq!(told(t), (TurnPhase::WakeFailed, String::from("turn:2")));
+        assert_eq!(t.home.read_turn(SEAT).unwrap().unwrap().thread, "sess-a");
         assert_eq!(ids(t).len(), 3);
         assert_eq!([prompts(t, "a").len(), prompts(t, "b").len()], [2, 1]);
     }
@@ -521,11 +523,7 @@ for raw in sys.stdin:
         let launch = launch_record(&t, 2);
         seed_working(&t, 2, &launch, 0);
         passes(&t, &[T0 + 70_000, TB + 10_000]);
-        let turn = t.home.read_turn(SEAT).unwrap().unwrap();
-        assert_eq!(
-            (turn.phase, turn.told_turn.as_str()),
-            (TurnPhase::Asked, "turn:3")
-        );
+        assert_eq!(told(&t), (TurnPhase::Asked, String::from("turn:3")));
         assert_eq!(t.home.read_seat_state(SEAT).unwrap().completed_turns, 3);
         assert_eq!([prompts(&t, "a").len(), prompts(&t, "b").len()], [1, 1]);
         assert_eq!(ids(&t).len(), 3);
@@ -798,16 +796,6 @@ for raw in sys.stdin:
     }
 
     #[test]
-    fn a_crashed_adapter_still_running_is_recovered_before_its_record_is_marked_stuck() {
-        assert!(!is_pgid_gone(current_pid()));
-        let (t, before) = live_limited_a3(current_pid());
-        let err = passes(&t, &[TA, TA + 10_000]);
-        let detail = "sess-a:turn-3 was limited and its cooldown was not saved";
-        assert_blocked(&t, &before, &err, detail);
-        assert_eq!([prompts(&t, "a").len(), prompts(&t, "b").len()], [2, 1]);
-    }
-
-    #[test]
     fn a_busy_seat_lock_keeps_recovery_pending_into_the_next_pass() {
         let t = stale_idle_a3("sess-other");
         let before = files(&t);
@@ -863,5 +851,150 @@ for raw in sys.stdin:
         passes(&t, &[T0 + 70_000]);
         assert!(read_json(&errors).get(SEAT).is_none());
         assert_eq!(ids(&t).len(), 2);
+    }
+
+    fn spawn_live_group() -> (GrantedStdioProcess, u32) {
+        let args = vec![String::from("-c"), String::from("echo ready; sleep 60")];
+        let allowed = AllowedCommand::new("/bin/sh", args.clone()).unwrap();
+        let kind = PowerKind::Process {
+            allowed_execs: vec![allowed],
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let power = ProcessPower::from_grant(grant).unwrap();
+        let mut group = power.spawn_stdio("/bin/sh", &args).unwrap();
+        assert_eq!(group.read_line().unwrap().as_deref(), Some("ready"));
+        let pgid = group.pgid().unwrap();
+        assert!(!is_pgid_gone(pgid));
+        (group, pgid)
+    }
+
+    fn end_group(mut group: GrantedStdioProcess, pgid: u32) {
+        assert!(group.terminate_group());
+        assert!(is_pgid_gone(pgid));
+    }
+
+    fn own_prompts(t: &Team) -> usize {
+        let all = calls(t, "a", "session/prompt");
+        all.iter()
+            .filter(|c| c["seat"].as_str().unwrap().ends_with(SEAT))
+            .count()
+    }
+
+    fn assert_stuck_over(t: &Team, launch: &Value) {
+        let turn = read_json(&state_file(t, "turns"));
+        assert_eq!(turn["reason"]["kind"], "turn-exit-unproven", "{turn}");
+        assert_eq!(&turn["prior"], launch);
+    }
+
+    #[test]
+    fn a_crashed_live_adapter_keeps_a_committed_ask_through_its_exit() {
+        let t = a_then_b();
+        passes(&t, &[T0]);
+        let asked = (PROFILE_A, "sess-a", WorkOutcome::Asked);
+        record(&t, SEAT, "sess-a:turn-3", Some(asked));
+        seed_working(&t, 2, &launch_record(&t, 2), 0);
+        edit_config(&t, "mode: \"turn\"", "mode: \"live\"");
+        let (group, pgid) = spawn_live_group();
+        edit_json(&state_file(&t, "seats"), |s| s["activePgid"] = json!(pgid));
+        let before = files(&t);
+        passes(&t, &[T0 + 70_000]);
+        assert_eq!(files(&t)[0], before[0]);
+        assert_stuck_over(&t, &before[1]);
+        end_group(group, pgid);
+        passes(&t, &[TB + 10_000, TB + 20_000]);
+        assert_eq!(told(&t), (TurnPhase::Asked, String::from("turn:3")));
+        assert_eq!([prompts(&t, "a").len(), prompts(&t, "b").len()], [1, 1]);
+        assert_eq!(ids(&t).len(), 3);
+    }
+
+    #[test]
+    fn a_crashed_live_adapter_after_a_done_turn_prompts_nothing_on_unchanged_work() {
+        let t = team("live-done", &[ended("end_turn", 100)], None, 1);
+        edit_config(&t, "mode: \"turn\"", "mode: \"live\"");
+        passes(&t, &[T0]);
+        assert_eq!(ids(&t), ["sess-a:turn-1"]);
+        let (group, pgid) = spawn_live_group();
+        edit_json(&state_file(&t, "seats"), |s| s["activePgid"] = json!(pgid));
+        let turn = read_json(&state_file(&t, "turns"));
+        passes(&t, &[T0 + 10_000, T0 + 15_000]);
+        assert_stuck_over(&t, &turn);
+        end_group(group, pgid);
+        passes(&t, &[T0 + 20_000, T0 + 30_000]);
+        assert_eq!(prompts(&t, "a").len(), 1);
+        assert_eq!(ids(&t), ["sess-a:turn-1"]);
+    }
+
+    const UNSAVED: &str = "sess-a:turn-3 was limited and its cooldown was not saved";
+
+    fn kept_through_exit(t: &Team, (group, pgid): (GrantedStdioProcess, u32)) -> [String; 2] {
+        let mut before = files(t);
+        let live = passes(t, &[TA]);
+        let [state, turn] = files(t);
+        assert_eq!(state, before[0]);
+        assert_eq!(turn.get("prior").unwrap_or(&turn), &before[1]);
+        end_group(group, pgid);
+        before[0].as_object_mut().unwrap().remove("activePgid");
+        let gone = passes(t, &[TA + 10_000, TA + 20_000]);
+        let [mut state, turn] = files(t);
+        let marked = state.as_object_mut().unwrap().remove("completionConflict");
+        assert!(marked.unwrap().as_str().unwrap().contains(UNSAVED));
+        assert_eq!([state, turn], before);
+        assert_eq!(own_prompts(t), 2);
+        [live, gone]
+    }
+
+    #[test]
+    fn displacement_keeps_a_crashed_live_launch_until_its_missing_cooldown_blocks() {
+        let (group, pgid) = spawn_live_group();
+        let (t, _) = live_limited_a3(pgid);
+        edit_installation(&t, "by: \"case\"", "by: \"all\"");
+        let [live, gone] = kept_through_exit(&t, (group, pgid));
+        assert!(!live.contains(UNSAVED), "{live}");
+        assert!(gone.contains(UNSAVED), "{gone}");
+    }
+
+    #[test]
+    fn ended_seat_cleanup_keeps_a_crashed_live_launch_until_its_missing_cooldown_blocks() {
+        let (group, pgid) = spawn_live_group();
+        let (t, _) = live_limited_a3(pgid);
+        let loaded = load_host_state(&t.dir).unwrap();
+        let mut opened = open_home_trail(&t.home, TrailMode::ReadWriteLazy).unwrap();
+        let sid = SeatId::new(SEAT).unwrap();
+        with_trail(&mut opened, loaded.config.spec.cases(), |tr| {
+            tr.engine
+                .close_seat(&sid)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        drop(opened);
+        let [_, gone] = kept_through_exit(&t, (group, pgid));
+        assert!(!gone.contains("ERROR"), "{gone}");
+    }
+
+    #[test]
+    fn a_repaired_done_turn_keeps_a_later_end_failure_and_its_backoff() {
+        let t = team("end-backoff", &[ended("end_turn", 100)], None, 1);
+        passes(&t, &[T0]);
+        let failing = "const ending: typeof acpRuntime = { ...acpRuntime, dispatch: (pt, a, w) => { if (pt === \"runtime:end\") throw new Error(\"end failed\"); return acpRuntime.dispatch(pt, a, w); } };\nexport const acme";
+        edit_installation(&t, "export const acme", failing);
+        edit_installation(&t, "runtimes: [acpRuntime]", "runtimes: [ending]");
+        edit_installation(&t, "by: \"case\"", "by: \"all\"");
+        let loaded = load_host_state(&t.dir).unwrap();
+        let mut session =
+            HostSession::from_loaded(t.dir.clone(), loaded, t.home.clone(), None).join_turns();
+        let mut err = Vec::new();
+        let errors = t.home.state_dir.join("runner-errors.json");
+        session_pass(&mut session, T0 + 10_000, &mut err);
+        let failed = read_json(&errors)[SEAT].clone();
+        assert_eq!(failed["operation"], "end", "{failed}");
+        session_pass(&mut session, T0 + 10_001, &mut err);
+        assert_eq!(read_json(&errors)[SEAT], failed);
+        let due: i64 = serde_json::from_value(failed["nextRetryAtMs"].clone()).unwrap();
+        session_pass(&mut session, due, &mut err);
+        drop(session.close(&mut err));
+        let again = &read_json(&errors)[SEAT];
+        assert_eq!(again["consecutiveFailures"], 2, "{again}");
+        assert_eq!(again["firstFailedAtMs"], failed["firstFailedAtMs"]);
     }
 }
