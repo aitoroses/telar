@@ -12,8 +12,8 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 | --- | --- | --- | --- |
 | 2 | reviewer | A real reading completes; its `work-recorded` carries outcome, profile, session and usd; no adapter process and no `activePgid` between turns | proven: after the fix (#623), reviewer turns on the runtime are recorded `done` with usd |
 | 3 | reviewer | A limited turn advances to the next profile in the same pass; telar-core names no adapter or account | pending |
-| 4 | reviewer | An ended seat's `seat-roots/<seat>` and worktree are gone; a host restart sweeps the roots of ended seats | pending |
-| 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | pending |
+| 4 | reviewer | An ended seat's `seat-roots/<seat>` and worktree are gone; a host restart sweeps the roots of ended seats | an ended seat's root and worktree are gone; the restart listings are pending |
+| 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | the builder asked at 19:01 UTC; its `asked` row and the inbox entry are pending |
 | 6a | builder | The builder seat rebound on the runtime continues this outcome; its turns carry outcome and usd | proven: the rebound seat's first turn is recorded `done` with profile, session and usd |
 | 6b | verifier | Verifier turns carry outcome and usd | proven: the first verifier turn is recorded `done` with profile, session and usd |
 | 6c | lead | Lead turns carry outcome and usd | lead moved (change 6, 18:30 UTC); the first lead turn's row is pending |
@@ -644,6 +644,15 @@ Pending. The Part 2 host checks at 15:07 UTC already showed one ended reviewer s
 1. After a runtime seat ends, `ls ~/.local/state/telar/telar/seat-roots/` no longer lists it, and its worktree under `roots/workspaces/<seat>` is gone.
 2. Around a host restart, `ls ~/.local/state/telar/telar/seat-roots/` before the stop and after the first pass shows that every root left is a seat that is still open.
 
+First half, from the conductor session at 19:00:58 UTC. The reviewer seat of the Part 8 reading (c-000402), s-000382, closed at 17:46:33 UTC (`telar case c-000402 --story --all`). Afterwards:
+
+```sh
+ls -1 ~/.local/state/telar/telar/seat-roots/
+ls -ld ~/.local/state/telar/telar/{seat-roots,roots/workspaces}/s-000382
+```
+
+The listing held only the three seats still open: s-000354, s-000384 and s-000387. Both `ls -ld` paths returned `No such file or directory`. An ended runtime seat leaves no seat root and no worktree. The second half, the listings around a host restart, is pending.
+
 ## Part 5: an asked turn
 
 Pending. The builder of this outcome runs on the runtime, so it can give the proof itself:
@@ -651,6 +660,18 @@ Pending. The builder of this outcome runs on the runtime, so it can give the pro
 1. The chief of staff sends the builder on this case a word through `telar send`, asking it to run `telar ask` with a stated question.
 2. The builder runs `telar ask '<question>'` in its turn.
 3. The conductor session records that turn's `work-recorded` row (outcome `asked`, usage, usd) and the question in the User's inbox.
+
+The chief of staff's word asking for it reached this seat at 19:01 UTC. In that turn the builder ran:
+
+```sh
+telar ask 'For Part 3, was there a real limited ACP turn followed by failover since 15:04 UTC?'
+```
+
+```text
+ASK_RECORDED s-000354 f-016473
+```
+
+The host woke this seat again at 19:02 UTC with its build debt and no unread message. Its read of the chief of staff's word, recorded just before the ask, changed the seat's work digest, which may be why. The asked turn's `work-recorded` row and the inbox entry are pending from the conductor session.
 
 ## Part 6a: builder
 
