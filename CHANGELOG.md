@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.31.3](https://github.com/aitoroses/telar/compare/v6.31.2...v6.31.3) (2026-12-12)
+
+
+### Bug Fixes
+
+* **acp:** a runtime seat reads the installation release from the host's cache ([#625](https://github.com/aitoroses/telar/issues/625)) ([59196ff](https://github.com/aitoroses/telar/commit/59196ff1a9e78b7640861b13f256668ab30c9efe)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+* **host:** a host pass never blocks on a running ACP turn ([#627](https://github.com/aitoroses/telar/issues/627)) ([517757e](https://github.com/aitoroses/telar/commit/517757e1a80ca8ee79d9935fc3c84daee16c1de9))
+
 ## [6.31.2](https://github.com/aitoroses/telar/compare/v6.31.1...v6.31.2) (2026-12-12)
 
 
