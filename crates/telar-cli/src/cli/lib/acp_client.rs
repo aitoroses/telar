@@ -24,6 +24,7 @@ const ASK_POLL_STEP: Duration = Duration::from_millis(25);
 pub(super) enum AcpTurnOutcome {
     Done,
     Asked,
+    Cancelled,
     Limited {
         retry_after_ms: Option<i64>,
         reason: String,
@@ -40,6 +41,7 @@ pub(super) trait AcpTurnHooks {
     fn on_group_gone(&mut self) -> Result<(), String>;
     fn on_session(&mut self, sid: &str) -> Result<(), String>;
     fn poll_ask(&mut self) -> Result<Option<String>, String>;
+    fn poll_cancel(&mut self) -> Result<bool, String>;
 }
 
 struct AcpState {
@@ -47,6 +49,7 @@ struct AcpState {
     model: Option<String>,
     text: String,
     asked: Option<String>,
+    cancelled: bool,
 }
 
 struct AcpFailure {
@@ -204,6 +207,7 @@ pub(super) fn run_acp_turn(
         model: None,
         text: String::new(),
         asked: None,
+        cancelled: false,
     };
     let res = drive_acp(req, timeout, prompt, &mut st, hooks);
     if st.asked.is_none()
@@ -221,6 +225,7 @@ pub(super) fn run_acp_turn(
         "text": st.text,
         "currentModel": st.model,
         "asked": st.asked,
+        "cancelled": st.cancelled,
         "promptResult": res.as_ref().ok(),
         "error": err_msg,
         "rpcError": rpc_err,
@@ -301,6 +306,7 @@ fn drive_acp_session(
         session_id: sid,
         text: &mut st.text,
         asked: &mut st.asked,
+        cancelled: &mut st.cancelled,
         hooks,
         cancel_sent: false,
     };
@@ -311,11 +317,12 @@ struct PromptWatch<'a> {
     session_id: &'a str,
     text: &'a mut String,
     asked: &'a mut Option<String>,
+    cancelled: &'a mut bool,
     hooks: &'a mut dyn AcpTurnHooks,
     cancel_sent: bool,
 }
 
-fn maybe_cancel_on_ask(
+fn maybe_cancel_turn(
     p: &mut GrantedStdioProcess,
     dl: CallDeadline,
     watch: &mut PromptWatch<'_>,
@@ -323,8 +330,11 @@ fn maybe_cancel_on_ask(
     if watch.cancel_sent {
         return Ok(());
     }
-    if let Some(q) = watch.hooks.poll_ask()? {
-        *watch.asked = Some(q);
+    let asked = watch.hooks.poll_ask()?;
+    let cancelled = asked.is_none() && watch.hooks.poll_cancel()?;
+    if asked.is_some() || cancelled {
+        *watch.asked = asked;
+        *watch.cancelled = cancelled;
         let note = json!({
             "jsonrpc": "2.0",
             "method": "session/cancel",
@@ -348,7 +358,7 @@ fn next_rpc_line(
         return p.read_line_before(dl).map_err(io);
     };
     loop {
-        maybe_cancel_on_ask(p, dl, w)?;
+        maybe_cancel_turn(p, dl, w)?;
         match p.poll_line_before(ASK_POLL_STEP, dl).map_err(io)? {
             LinePoll::Line(line) => return Ok(Some(line)),
             LinePoll::Eof => return Ok(None),
@@ -445,13 +455,16 @@ fn resolve_acp_outcome<'a, S: TrailStore, C: Clock>(
     payload: &'a Value,
 ) -> Result<ResolvedOutcome<'a>, String> {
     let asked = jstr(payload, "/asked");
+    let cancelled = payload.get("cancelled") == Some(&Value::Bool(true));
     let val = match reg.call_runtime(eng, seat, "runtime:outcome", payload.clone()) {
         Ok(v) => v,
-        Err(_) if asked.is_some() => Value::Null,
+        Err(_) if asked.is_some() || cancelled => Value::Null,
         Err(e) => return Err(e),
     };
     let outcome = if asked.is_some() {
         WorkOutcome::Asked
+    } else if cancelled {
+        WorkOutcome::Cancelled
     } else {
         jstr(&val, "/kind")
             .and_then(WorkOutcome::parse)
@@ -468,6 +481,7 @@ fn parse_turn_outcome(val: &Value, outcome: WorkOutcome) -> AcpTurnOutcome {
     match outcome {
         WorkOutcome::Done => AcpTurnOutcome::Done,
         WorkOutcome::Asked => AcpTurnOutcome::Asked,
+        WorkOutcome::Cancelled => AcpTurnOutcome::Cancelled,
         WorkOutcome::Limited => AcpTurnOutcome::Limited {
             retry_after_ms: jstr(val, "/retryAfter")
                 .and_then(|raw| TimestampMs::parse_iso_utc(raw).ok())
@@ -529,7 +543,7 @@ pub(super) fn finish_acp_turn<S: TrailStore, C: Clock>(
     Ok((rep, turn_outcome))
 }
 
-fn build_evidence(val: &Value) -> Option<WorkEvidence> {
+pub(super) fn build_evidence(val: &Value) -> Option<WorkEvidence> {
     let ex = parse_exact_json(&val.to_string()).ok()?;
     let mut readings = BTreeMap::new();
     let u = ex.get("usage");

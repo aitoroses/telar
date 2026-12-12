@@ -27,9 +27,9 @@ mod tests {
     use telar_view::doc::{
         CaseDoc, CaseStatusDoc, CasesDoc, CasesScope, ColumnRole, CostDoc, Link, ScalarColumnRole,
         ShowBriefFieldDoc, ShowDoc, ShowOptionalStepDoc, ShowWaitingDoc, StateTime, StatusCheckDoc,
-        StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusInboxItemDoc, StatusPinnedDoc,
-        StatusRotatedDoc, StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusUnobservableDoc,
-        StoryDoc, ViewArgMeta, ViewDoc, ViewMeta,
+        StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusHeldDoc, StatusInboxItemDoc,
+        StatusPinnedDoc, StatusRotatedDoc, StatusRunnerErrorDoc, StatusSeatKeyErrorDoc,
+        StatusUnobservableDoc, StoryDoc, ViewArgMeta, ViewDoc, ViewMeta,
     };
     use telar_view::layout::{Layout, Toggle};
     use telar_view::render::{
@@ -3261,11 +3261,20 @@ mod tests {
                 case: Some(String::from("c-000002")),
                 rotations: 3,
             }],
+            held_seats: sample_held(),
             checks: Some(sample_status_checks()),
             disk: Some(sample_disk_usage()),
             inbox: Vec::new(),
             cases: sample_status_cases(now),
         }
+    }
+
+    fn sample_held() -> Vec<StatusHeldDoc> {
+        vec![StatusHeldDoc {
+            role: String::from("reviewer"),
+            case: Some(String::from("c-000003")),
+            surface: String::from("telar.std/surface/terminal/1"),
+        }]
     }
 
     fn sample_status_inputs(now: TimestampMs) -> StatusInputs {
@@ -4344,6 +4353,7 @@ mod tests {
                 runner_errors: Vec::new(),
                 pinned: Vec::new(),
                 rotated_seats: Vec::new(),
+                held_seats: Vec::new(),
                 checks: None,
                 disk: None,
                 inbox: Vec::new(),

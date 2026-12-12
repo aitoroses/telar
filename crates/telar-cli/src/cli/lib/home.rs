@@ -358,6 +358,20 @@ pub(super) enum RegisteredEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct SeatHoldFile {
+    pub pid: u32,
+    pub force: bool,
+    pub requested_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_pid: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct LastPassRecord {
     pub last_pass_at: i64,
     #[serde(default)]
@@ -1168,6 +1182,7 @@ impl InstallationHome {
         [
             rm,
             self.remove_turn(seat),
+            self.remove_seat_hold(seat),
             self.clear_stuck_notice(seat),
             self.clear_runner_failure(seat),
             self.remove_seat_runner(seat),
@@ -1178,10 +1193,37 @@ impl InstallationHome {
         .map_or(Ok(()), Err)
     }
 
+    pub(super) fn read_seat_hold(&self, seat: &str) -> Result<Option<SeatHoldFile>, String> {
+        match self
+            .state_files()?
+            .read_to_string(&format!("holds/{seat}.json"))
+        {
+            Ok(raw) => serde_json::from_str(&raw)
+                .map(Some)
+                .map_err(|e| format!("STATE_ERROR: {e}")),
+            Err(FilesError::NotFound { .. }) => Ok(None),
+            Err(err) => Err(state_err(err)),
+        }
+    }
+
+    pub(super) fn write_seat_hold(&self, seat: &str, hold: &SeatHoldFile) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(hold).map_err(|e| e.to_string())?;
+        self.state_files()?
+            .replace_string(&format!("holds/{seat}.json"), &format!("{text}\n"))
+            .map_err(state_err)
+    }
+
+    pub(super) fn remove_seat_hold(&self, seat: &str) -> Result<(), String> {
+        self.state_files()?
+            .remove_file(&format!("holds/{seat}.json"))
+            .map(drop)
+            .map_err(state_err)
+    }
+
     pub(super) fn tracked_seat_state_ids(&self) -> Result<BTreeSet<String>, String> {
         let mut ids = BTreeSet::new();
         let state = self.state_files()?;
-        for dir in ["seats", "turns"] {
+        for dir in ["seats", "turns", "holds"] {
             if state.probe_exists(dir).map_err(state_err)? {
                 let files = state.list_files(dir).map_err(state_err)?;
                 ids.extend(

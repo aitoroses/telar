@@ -1,9 +1,9 @@
 use super::lib::{CaseAgeInput, case_age, iso};
 use crate::doc::{
     CasesScope, DiskUsageDoc, StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc,
-    StatusErrorDoc, StatusIdleDoc, StatusInboxItemDoc, StatusInstanceDoc, StatusPinnedDoc,
-    StatusRotatedDoc, StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc,
-    StatusUnobservableDoc, StatusWaitingDoc, StatusYourTurnDoc,
+    StatusErrorDoc, StatusHeldDoc, StatusIdleDoc, StatusInboxItemDoc, StatusInstanceDoc,
+    StatusPinnedDoc, StatusRotatedDoc, StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusSinceDoc,
+    StatusStuckDoc, StatusUnobservableDoc, StatusWaitingDoc, StatusYourTurnDoc,
 };
 use std::collections::BTreeSet;
 use telar_core::case::{CasePhase, CaseSnapshot, MissingNeed, ReplayedWorld};
@@ -72,6 +72,7 @@ pub struct StatusInstanceInput {
     pub runner_errors: Vec<StatusRunnerErrorDoc>,
     pub pinned: Vec<StatusPinnedDoc>,
     pub rotated_seats: Vec<StatusRotatedDoc>,
+    pub held_seats: Vec<StatusHeldDoc>,
     pub checks: Option<Vec<StatusCheckDoc>>,
     pub disk: Option<DiskUsageInput>,
     pub inbox: Vec<StatusInboxItemDoc>,
@@ -344,6 +345,7 @@ fn build_instance_doc(inst: &StatusInstanceInput, now: TimestampMs) -> StatusIns
         runner_errors: inst.runner_errors.clone(),
         pinned: inst.pinned.clone(),
         rotated_seats: inst.rotated_seats.clone(),
+        held_seats: inst.held_seats.clone(),
         checks: inst.checks.clone(),
         disk: inst.disk.as_ref().map(|d| DiskUsageDoc {
             total_bytes: d.total_bytes,

@@ -1,5 +1,9 @@
 #[cfg(test)]
-mod tests {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
+)]
+pub(crate) mod tests {
     use crate::host_runners::tests::World;
     use core::time::Duration;
     use serde_json::{Value, json};
@@ -100,6 +104,12 @@ for raw in sys.stdin:
             res["models"] = {"currentModelId": script["currentModelId"]}
         send({"jsonrpc": "2.0", "id": mid, "result": res})
     elif method == "session/prompt":
+        if script.get("enterFifo"):
+            with open(script["enterFifo"], "w", encoding="utf-8") as ef:
+                ef.write("entered\n")
+        if script.get("releaseFifo"):
+            with open(script["releaseFifo"], "r", encoding="utf-8") as rf:
+                rf.read()
         zf = script.get("zombieFifos")
         if zf:
             helper = (
@@ -203,16 +213,16 @@ for raw in sys.stdin:
                 text=True,
             )
             log({"askStdout": ask_out.stdout.strip()})
-            if script.get("waitForCancel"):
-                while True:
-                    cancel_raw = sys.stdin.readline()
-                    if not cancel_raw:
-                        break
-                    cancel_msg = json.loads(cancel_raw.strip())
-                    log({"method": cancel_msg.get("method"), "params": cancel_msg.get("params", {})})
-                    if cancel_msg.get("method") == "session/cancel":
-                        stop_reason = "cancelled"
-                        break
+        if script.get("waitForCancel"):
+            while True:
+                cancel_raw = sys.stdin.readline()
+                if not cancel_raw:
+                    break
+                cancel_msg = json.loads(cancel_raw.strip())
+                log({"method": cancel_msg.get("method"), "params": cancel_msg.get("params", {})})
+                if cancel_msg.get("method") == "session/cancel":
+                    stop_reason = "cancelled"
+                    break
         res = {"stopReason": stop_reason}
         if "usage" in script:
             res["usage"] = script["usage"]
@@ -225,14 +235,14 @@ for raw in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": res})
 "#;
 
-    fn write_exec(path: &Path, body: &str) {
+    pub(crate) fn write_exec(path: &Path, body: &str) {
         fs::write(path, body).unwrap();
         let mut perms = fs::metadata(path).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(path, perms).unwrap();
     }
 
-    fn write_fake_acp(w: &World, script_cfg: &Value) -> (String, String) {
+    pub(crate) fn write_fake_acp(w: &World, script_cfg: &Value) -> (String, String) {
         let exe = w.bin.join("fake-acp");
         write_exec(&exe, FAKE_ACP_PY);
         let cfg_path = w.dir.join("fake-acp-cfg.json");
@@ -241,12 +251,12 @@ for raw in sys.stdin:
     }
 
     #[derive(Clone, Copy)]
-    enum Steps {
+    pub(crate) enum Steps {
         One,
         Two,
     }
 
-    fn install_acp_reviewer(w: &World, steps_kind: Steps, cfg_json: &str) {
+    pub(crate) fn install_acp_reviewer(w: &World, steps_kind: Steps, cfg_json: &str) {
         let steps = match steps_kind {
             Steps::Two => {
                 r#"states: ["open", "mid", "done"], start: "open", final: ["done"], steps: [step("step1", { from: "open", to: "mid", needs: [answer(reviewer, empty)] }), step("step2", { from: "mid", to: "done", needs: [answer(reviewer, empty)] })]"#
@@ -269,7 +279,7 @@ for raw in sys.stdin:
         fs::write(w.dir.join("telar.config.ts"), config).unwrap();
     }
 
-    fn read_acp_log(path: &Path) -> Vec<Value> {
+    pub(crate) fn read_acp_log(path: &Path) -> Vec<Value> {
         fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
@@ -278,16 +288,16 @@ for raw in sys.stdin:
             .collect()
     }
 
-    fn read_seat_state_json(w: &World, seat: &str) -> Value {
+    pub(crate) fn read_seat_state_json(w: &World, seat: &str) -> Value {
         let p = w.xdg[2].join(format!("telar/acme/seats/{seat}.json"));
         serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
     }
 
-    fn telar_bin_str() -> String {
+    pub(crate) fn telar_bin_str() -> String {
         assert_cmd::cargo::cargo_bin!("telar").display().to_string()
     }
 
-    fn assert_case_usd(w: &World, expected: f64) {
+    pub(crate) fn assert_case_usd(w: &World, expected: f64) {
         let out = w
             .telar()
             .args(["case", "c-000001", "--json"])
@@ -1193,7 +1203,7 @@ for raw in sys.stdin:
     const STATUS_V2_SCHEMA: &str =
         include_str!("../../../../docs/design/telar.status.v2.schema.json");
 
-    fn status_json(w: &World) -> Value {
+    pub(crate) fn status_json(w: &World) -> Value {
         let out = w.telar().args(["status", "--json"]).output().unwrap();
         assert!(
             out.status.success(),

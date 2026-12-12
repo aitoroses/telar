@@ -2,7 +2,10 @@ use super::{
     CallDeadline, DEFAULT_CALL_TIMEOUT, ExitCode, ProcessError, WAIT_POLL_STEP,
     read_bounded_stderr, remaining_until, spawn_error, timeout_ms,
 };
+use core::sync::atomic::AtomicBool;
 use core::time::Duration;
+use signal_hook::consts::{SIGINT, SIGQUIT};
+use signal_hook::flag;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -192,6 +195,51 @@ pub(super) fn pipe_inherited_verified(req: &CommandRequest) -> Result<ExitCode, 
         message: err.to_string(),
         stderr: String::new(),
     })?;
+    let code = status
+        .code()
+        .and_then(|c| u8::try_from(c).ok())
+        .unwrap_or(1);
+    Ok(if status.success() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(code)
+    })
+}
+
+pub(super) fn attach_inherited_verified(
+    req: &CommandRequest,
+    on_spawn: &mut dyn FnMut(u32) -> Result<(), String>,
+) -> Result<ExitCode, ProcessError> {
+    let io_err = |message: String| ProcessError::Io {
+        message,
+        stderr: String::new(),
+    };
+    for sig in [SIGINT, SIGQUIT] {
+        flag::register(sig, Arc::new(AtomicBool::new(false)))
+            .map_err(|err| io_err(err.to_string()))?;
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ProcessPower is the sole A3 process execution boundary"
+    )]
+    let mut cmd = Command::new(&req.executable);
+    cmd.args(&req.args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    cmd.envs(req.env.iter().map(|(k, v)| (k, v)));
+    if let Some(cwd) = &req.cwd {
+        cmd.current_dir(cwd);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| spawn_error(&req.executable, &err))?;
+    if let Err(message) = on_spawn(child.id()) {
+        drop(child.kill());
+        drop(child.wait());
+        return Err(io_err(message));
+    }
+    let status = child.wait().map_err(|err| io_err(err.to_string()))?;
     let code = status
         .code()
         .and_then(|c| u8::try_from(c).ok())

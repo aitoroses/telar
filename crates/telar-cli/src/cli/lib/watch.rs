@@ -191,7 +191,7 @@ struct PendingState {
     kind: PendingKind,
 }
 
-const STATE_WATCH_SUBDIRS: &[&str] = &["turns", "seats"];
+const STATE_WATCH_SUBDIRS: &[&str] = &["turns", "seats", "holds"];
 
 pub(super) fn open_context_watcher(
     cli_env: &CliEnv,
@@ -769,6 +769,7 @@ mod tests {
                 runner_errors: Vec::new(),
                 pinned: Vec::new(),
                 rotated_seats: Vec::new(),
+                held_seats: Vec::new(),
                 checks: Some(vec![disk_check]),
                 disk,
                 inbox: Vec::new(),

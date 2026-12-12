@@ -401,6 +401,7 @@ mod tests {
                 "retire",
                 "update",
                 "check",
+                "attach",
                 "host",
                 "status",
                 "query",

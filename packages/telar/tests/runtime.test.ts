@@ -17,21 +17,30 @@ import {
   defineRuntime,
   fakeFiles,
   fakeRead,
+  defineSurface,
   fields,
   installation,
   isValidRuntimeId,
+  isValidSurfaceId,
   mergeSeating,
   protocol,
   role,
   RuntimeError,
   step,
+  SurfaceError,
   t,
   type Profile,
   type Seating,
   type StandardSchema,
   type WorldPowers,
 } from "../src/spec.js";
-import { ACP_RUNTIME_ID, acpRuntime, type AcpRuntimeCfg } from "../src/std.js";
+import {
+  ACP_RUNTIME_ID,
+  TERMINAL_SURFACE_ID,
+  acpRuntime,
+  terminalSurface,
+  type AcpRuntimeCfg,
+} from "../src/std.js";
 import { PACKAGE_ROOT, telarBinary, withScratchDir } from "./telar-bin.js";
 
 describe("RuntimePlugin SDK and acpRuntime", () => {
@@ -552,6 +561,36 @@ describe("RuntimePlugin SDK and acpRuntime", () => {
         costUsd: 0.004,
       },
     });
+    const cancelledOutcome = inst.call({
+      type: "call",
+      id: "6",
+      point: "runtime:outcome",
+      args: {
+        runtime: ACP_RUNTIME_ID,
+        profile: {
+          runtime: ACP_RUNTIME_ID,
+          account: "a1",
+          cfg: { executable: "agy", model: "m1", pricing: { m1: { input: 2, output: 10 } } },
+        },
+        session: "s-1",
+        text: "partial",
+        cancelled: true,
+        promptResult: {
+          stopReason: "cancelled",
+          usage: { inputTokens: 1000, outputTokens: 200 },
+        },
+      },
+    });
+    expect(cancelledOutcome).toEqual({
+      type: "answer",
+      id: "6",
+      value: {
+        kind: "cancelled",
+        session: "s-1",
+        usage: { input: 1000, output: 200 },
+        costUsd: 0.004,
+      },
+    });
 
     const schema: StandardSchema<Record<string, never>> = {
       "~standard": { version: 1, vendor: "other", validate: () => ({ value: {} }) },
@@ -1067,5 +1106,255 @@ export default acme.config({
       expect(existsSync(seatRootDir)).toBe(false);
       execFileSync(bin, ["replay"], { cwd: teamDir, env, stdio: "pipe" });
     });
+  });
+
+  it("resolves acpRuntime resumeCmd and prices transcript entries via since", () => {
+    expect(acpRuntime.admitCfg({ executable: "x", resumeCmd: [] }).ok).toBe(false);
+    expect(
+      acpRuntime.admitCfg({ executable: "x", resumeCmd: ["cli", "--resume", "{session}"] }).ok,
+    ).toBe(true);
+
+    const profile: Profile<AcpRuntimeCfg> = {
+      runtime: ACP_RUNTIME_ID,
+      account: "acct-1",
+      cfg: {
+        executable: "x",
+        env: { FOO: "bar" },
+        resumeCmd: ["cli", "--resume", "{session}"],
+        pricing: { "model-a": { input: 2, output: 10, cacheRead: 0.5 } },
+      },
+    };
+    expect(acpRuntime.resumeCmd?.(profile, "sess-42", "/ws")).toEqual({
+      executable: "cli",
+      args: ["--resume", "sess-42"],
+      env: { FOO: "bar" },
+      cwd: "/ws",
+    });
+
+    const transcript = [
+      JSON.stringify({
+        timestamp: "2026-01-01T00:00:01.000Z",
+        model: "model-a",
+        usage: { input_tokens: 9999, output_tokens: 9999 },
+      }),
+      "not-json",
+      JSON.stringify({
+        timestamp: "2026-01-01T00:00:10.000Z",
+        message: {
+          model: "model-a",
+          content: "attached answer",
+          usage: { input_tokens: 1000, output_tokens: 200, cache_read_input_tokens: 400 },
+        },
+      }),
+    ].join("\n");
+
+    const since = acpRuntime.since?.(profile, "sess-42", "/ws", 1_767_225_605_000, transcript);
+    expect(since?.text).toBe("attached answer");
+    expect(since?.usage).toEqual({ input: 1000, output: 200, cacheRead: 400 });
+    expect(since?.costUsd).toBeCloseTo(0.0042, 10);
+  });
+});
+
+describe("SurfacePlugin SDK and terminalSurface", () => {
+  it("validates surface ids, projects inbox, and builds inherited-tty attach spec", () => {
+    expect(isValidSurfaceId(TERMINAL_SURFACE_ID)).toBe(true);
+    expect(isValidSurfaceId("acme/surface/custom/1")).toBe(true);
+    expect(isValidSurfaceId("acme/runtime/acp/1")).toBe(false);
+    expect(terminalSurface.admitCfg({}).ok).toBe(true);
+    expect(terminalSurface.admitCfg({ extra: 1 }).ok).toBe(false);
+
+    const items = terminalSurface.inbox({
+      cfg: {},
+      status: {
+        yourTurn: [
+          { case: "c-000001", instance: "acme", state: "open", title: "Review", roles: ["lead"] },
+        ],
+        stuck: [
+          { case: "c-000002", instance: "acme", state: "open", title: "Fix", role: "builder" },
+        ],
+        instances: [
+          {
+            name: "acme",
+            heldSeats: [{ role: "reviewer", case: "c-000003", surface: TERMINAL_SURFACE_ID }],
+          },
+        ],
+      },
+    });
+    expect(items).toHaveLength(3);
+    expect(items[0]).toMatchObject({ kind: "yourTurn", case: "c-000001", roles: ["lead"] });
+    expect(items[1]).toMatchObject({ kind: "stuck", case: "c-000002", roles: ["builder"] });
+    expect(items[2]).toMatchObject({
+      kind: "held",
+      case: "c-000003",
+      instance: "acme",
+      roles: ["reviewer"],
+      surface: TERMINAL_SURFACE_ID,
+    });
+
+    const spec = terminalSurface.attach({
+      cfg: {},
+      seat: {
+        installation: "acme",
+        seat: "s-000001",
+        role: "reviewer",
+        binding: { kind: "case", case_id: "c-000001" },
+      },
+      session: "sess-1",
+      workspace: "/ws",
+      resumeCmd: { executable: "cli", args: ["--resume", "sess-1"] },
+    });
+    expect(spec).toEqual({
+      mode: "inherited-tty",
+      command: { executable: "cli", args: ["--resume", "sess-1"], cwd: "/ws" },
+    });
+  });
+
+  it("registers terminalSurface when an installation declares no surfaces", () => {
+    const reviewer = role("reviewer", { view: "all" });
+    const review = protocol("review", {
+      data: fields({ title: t.string({ nonEmpty: true }) }),
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      steps: [
+        step("finish", {
+          from: "open",
+          to: "done",
+          needs: [answer(reviewer, contract("empty", {}))],
+        }),
+      ],
+    });
+    const inst = defineInstallation({
+      name: "acme",
+      runtimes: [acpRuntime],
+      spec: () =>
+        installation({
+          name: "acme",
+          roles: [reviewer],
+          classes: [defineClass("ops", { authorized: [reviewer] })],
+          protocols: [review],
+          root: review,
+          roster: { seating: {}, caps: {} },
+        }),
+    });
+    expect(inst.call({ type: "call", id: "1", point: "install:surfaces", args: {} })).toEqual({
+      type: "answer",
+      id: "1",
+      value: [TERMINAL_SURFACE_ID],
+    });
+  });
+
+  it("wires surfaces and runtime attach hooks through defineInstallation", () => {
+    const reviewer = role("reviewer", { view: "all" });
+    const ops = defineClass("ops", { authorized: [reviewer] });
+    const empty = contract("empty", {});
+    const review = protocol("review", {
+      data: fields({ title: t.string({ nonEmpty: true }) }),
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      steps: [step("finish", { from: "open", to: "done", needs: [answer(reviewer, empty)] })],
+    });
+    const inst = defineInstallation({
+      name: "acme",
+      runtimes: [acpRuntime],
+      surfaces: [terminalSurface],
+      spec: () =>
+        installation({
+          name: "acme",
+          roles: [reviewer],
+          classes: [ops],
+          protocols: [review],
+          root: review,
+          roster: { seating: {}, caps: {} },
+        }),
+    });
+
+    expect(inst.call({ type: "call", id: "1", point: "install:surfaces", args: {} })).toEqual({
+      type: "answer",
+      id: "1",
+      value: [TERMINAL_SURFACE_ID],
+    });
+    expect(
+      inst.call({
+        type: "call",
+        id: "2",
+        point: "install:surface-admit",
+        args: { surface: TERMINAL_SURFACE_ID, cfg: {} },
+      }),
+    ).toEqual({ type: "answer", id: "2", value: { ok: true } });
+
+    const rc = inst.call({
+      type: "call",
+      id: "3",
+      point: "runtime:resume-cmd",
+      args: {
+        runtime: ACP_RUNTIME_ID,
+        profile: {
+          runtime: ACP_RUNTIME_ID,
+          account: "a1",
+          cfg: { executable: "x", resumeCmd: ["cli", "{session}"] },
+        },
+        session: "sess-9",
+        workspace: "/ws",
+      },
+    });
+    expect(rc).toEqual({
+      type: "answer",
+      id: "3",
+      value: { executable: "cli", args: ["sess-9"], env: undefined, cwd: "/ws" },
+    });
+
+    const att = inst.call({
+      type: "call",
+      id: "4",
+      point: "surface:attach",
+      args: {
+        surface: TERMINAL_SURFACE_ID,
+        cfg: {},
+        seat: {
+          installation: "acme",
+          seat: "s-000001",
+          role: "reviewer",
+          binding: { kind: "case", case_id: "c-000001" },
+        },
+        session: "sess-9",
+        workspace: "/ws",
+        resumeCmd: { executable: "cli", args: ["sess-9"] },
+      },
+    });
+    expect(att).toEqual({
+      type: "answer",
+      id: "4",
+      value: {
+        mode: "inherited-tty",
+        command: { executable: "cli", args: ["sess-9"], env: undefined, cwd: "/ws" },
+      },
+    });
+
+    const schema: StandardSchema<Record<string, never>> = {
+      "~standard": { version: 1, vendor: "other", validate: () => ({ value: {} }) },
+    };
+    const foreign = defineSurface({
+      id: "other/surface/bad/1",
+      cfg: schema,
+      inbox: () => [],
+      attach: ({ resumeCmd }) => ({ mode: "inherited-tty", command: resumeCmd }),
+    });
+    expect(() =>
+      defineInstallation({
+        name: "acme",
+        surfaces: [foreign],
+        spec: () =>
+          installation({
+            name: "acme",
+            roles: [reviewer],
+            classes: [ops],
+            protocols: [review],
+            root: review,
+            roster: { seating: {}, caps: {} },
+          }),
+      }),
+    ).toThrow(SurfaceError);
   });
 });

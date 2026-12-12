@@ -1,3 +1,4 @@
+import { parseIsoUtc } from "../iso.js";
 import { defineRuntime, type RuntimePlugin, type TokenUsage } from "../runtime.js";
 import type { StandardSchema } from "../standard-schema.js";
 
@@ -15,6 +16,7 @@ export interface AcpRuntimeCfg {
   readonly model?: string | undefined;
   readonly pricing?: Readonly<Record<string, AcpModelPrice>> | undefined;
   readonly transcriptDir?: string | undefined;
+  readonly resumeCmd?: readonly string[] | undefined;
 }
 
 type Rec = Readonly<Record<string, unknown>>;
@@ -22,7 +24,15 @@ const isRec = (v: unknown): v is Rec => typeof v === "object" && v !== null && !
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const isStr = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
 const num = (o: Rec, ...ks: string[]): number => ks.map((k) => o[k]).find(isNum) ?? 0;
-const KEYS = new Set(["executable", "args", "env", "model", "pricing", "transcriptDir"]);
+const KEYS = new Set([
+  "executable",
+  "args",
+  "env",
+  "model",
+  "pricing",
+  "transcriptDir",
+  "resumeCmd",
+]);
 const bad = (path: string[], message: string) => ({ issues: [{ path, message }] });
 const strVal = (v: unknown) => (typeof v === "string" ? v : undefined);
 
@@ -57,6 +67,9 @@ const acpCfgSchema: StandardSchema<AcpRuntimeCfg> = {
       if (!isStr(ex)) return bad(["executable"], "string");
       const okA = Array.isArray(a) && a.every((x): x is string => typeof x === "string");
       if (a !== undefined && !okA) return bad(["args"], "string[]");
+      const rc = raw["resumeCmd"];
+      const okR = Array.isArray(rc) && rc.length > 0 && rc.every((x): x is string => isStr(x));
+      if (rc !== undefined && !okR) return bad(["resumeCmd"], "non-empty string[]");
       const env = re === undefined ? undefined : checkMap(re, "env", strVal);
       if (env && "issues" in env) return env;
       const pr = rp === undefined ? undefined : checkMap(rp, "pricing", parsePrice);
@@ -65,7 +78,8 @@ const acpCfgSchema: StandardSchema<AcpRuntimeCfg> = {
       if (td !== undefined && !isStr(td)) return bad(["transcriptDir"], "string");
       const [args, model] = [okA ? a : undefined, isStr(m) ? m : undefined];
       const transcriptDir = isStr(td) ? td : undefined;
-      return { value: { executable: ex, args, env: env?.v, pricing: pr?.v, model, transcriptDir } };
+      const value = { executable: ex, args, env: env?.v, pricing: pr?.v, model, transcriptDir };
+      return { value: okR ? { ...value, resumeCmd: rc } : value };
     },
   },
 };
@@ -107,10 +121,10 @@ function priceTurn(raw: unknown, currentModel: string | undefined, cfg: AcpRunti
   const t = [0, 0, 0, 0, 0];
   let [cost, ok] = [0, rows.length > 0];
   for (const [model, r] of rows) {
-    const [i, o] = [num(r, "inputTokens"), num(r, "outputTokens")];
-    const cr = num(r, "cachedReadTokens", "cachedInputTokens");
-    const cw = num(r, "cachedWriteTokens", "cacheWriteInputTokens");
-    const th = num(r, "thoughtTokens", "reasoningOutputTokens");
+    const [i, o] = [num(r, "inputTokens", "input_tokens"), num(r, "outputTokens", "output_tokens")];
+    const cr = num(r, "cachedReadTokens", "cachedInputTokens", "cache_read_input_tokens");
+    const cw = num(r, "cachedWriteTokens", "cacheWriteInputTokens", "cache_creation_input_tokens");
+    const th = num(r, "thoughtTokens", "reasoningOutputTokens", "thinking_tokens");
     [i, o, cr, cw, th].forEach((n, k) => (t[k] = (t[k] ?? 0) + n));
     const b = model?.split("[")[0] ?? "";
     const p = model && cfg.pricing ? (cfg.pricing[model] ?? cfg.pricing[b]) : undefined;
@@ -197,6 +211,32 @@ function readErrorRetryAfter(
   );
 }
 
+function parseSince(tr: string | undefined, afterMs: number, cfg: AcpRuntimeCfg) {
+  if (!tr) return undefined;
+  const rows: { model: string; token_count: Rec }[] = [];
+  let text: string | undefined;
+  for (const line of tr.split(/\r?\n/)) {
+    let e: unknown;
+    try {
+      e = line.trim() ? JSON.parse(line) : undefined;
+    } catch {
+      continue;
+    }
+    if (!isRec(e)) continue;
+    const rawAt = e["atMs"] ?? e["timestamp"] ?? e["ts"] ?? e["at"];
+    const at = isNum(rawAt) ? rawAt : typeof rawAt === "string" ? parseIsoUtc(rawAt) : undefined;
+    if (at === undefined || at < afterMs) continue;
+    const msg = isRec(e["message"]) ? e["message"] : e;
+    const m =
+      (isStr(msg["model"]) && msg["model"]) || (isStr(e["model"]) && e["model"]) || cfg.model || "";
+    if (isRec(msg["usage"])) rows.push({ model: m, token_count: msg["usage"] });
+    text = isStr(e["text"]) ? e["text"] : isStr(msg["content"]) ? msg["content"] : text;
+  }
+  if (!rows.length && !text) return undefined;
+  const p = priceTurn({ _meta: { quota: { model_usage: rows } } }, undefined, cfg);
+  return { usage: p.hasUsage ? p.usage : undefined, costUsd: p.costUsd, text };
+}
+
 export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = defineRuntime({
   id: ACP_RUNTIME_ID,
   modes: ["turn"],
@@ -204,7 +244,17 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
   start({ profile: { cfg: c }, workspace: cwd }) {
     return { transport: "acp", executable: c.executable, args: c.args, env: c.env, cwd };
   },
-  outcome({ profile, session, text, currentModel, asked, promptResult, error, rpcError }) {
+  outcome({
+    profile,
+    session,
+    text,
+    currentModel,
+    asked,
+    cancelled,
+    promptResult,
+    error,
+    rpcError,
+  }) {
     const { usage, costUsd, hasUsage } = priceTurn(
       usagePayload(promptResult, rpcError),
       currentModel,
@@ -212,6 +262,9 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
     );
     if (asked !== undefined) {
       return { kind: "asked", session: session ?? "", question: asked, usage, costUsd };
+    }
+    if (cancelled === true) {
+      return { kind: "cancelled", session, ...(hasUsage ? { usage, costUsd } : {}) };
     }
     if (error !== undefined || rpcError !== undefined) {
       const reason = error ?? rpcError?.message ?? "ACP RPC error";
@@ -253,4 +306,10 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
   },
   transcriptPath: ({ cfg }, session) =>
     cfg.transcriptDir ? `${cfg.transcriptDir.replace(/\/+$/, "")}/${session}.jsonl` : undefined,
+  resumeCmd({ cfg }, session, workspace) {
+    if (!cfg.resumeCmd?.length) return undefined;
+    const [executable, ...args] = cfg.resumeCmd.map((p) => p.replaceAll("{session}", session));
+    return executable ? { executable, args, env: cfg.env, cwd: workspace } : undefined;
+  },
+  since: ({ cfg }, _s, _w, afterMs, transcript) => parseSince(transcript, afterMs, cfg),
 });

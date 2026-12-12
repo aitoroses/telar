@@ -21,7 +21,7 @@ pub use self::runner::{
     SpillDelta, TRAIL_HOLDER_KEYS, TRAIL_HOLDER_VALUE_MAX_BYTES, cap_last_reply, fit_trail_seat,
     format_utc_iso, hold_ref, holder_rotations, is_trail_holder_key, merge_seat_holder,
     normalize_runner_failure, parse_runner_report, partition_holder, record_report, recorded_ref,
-    report_changes_trail_seat, runner_backoff_ms,
+    report_changes_trail_seat, runner_backoff_ms, seat_held_surface, set_seat_held,
 };
 pub use self::seat::{
     SeatAddress, SeatCli, TELAR_SEAT_ENV, start_prompt, stuck_notice_rendered, turn_prompt,

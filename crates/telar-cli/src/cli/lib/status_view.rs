@@ -34,7 +34,7 @@ use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_std::host::{
     CaseSeatStatus, CaseStatus, RunnerState, StuckReason, TurnRecord, classify_case_status,
-    holder_rotations,
+    holder_rotations, seat_held_surface,
 };
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{
@@ -42,9 +42,9 @@ use telar_view::build::{
     StatusSinceInput, case_title_with_spec, format_missing_need_with, parse_since, status,
 };
 use telar_view::doc::{
-    StatusCheckDoc, StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusInboxItemDoc,
-    StatusPinnedDoc, StatusRotatedDoc, StatusRunnerErrorDoc, StatusSeatKeyErrorDoc,
-    StatusUnobservableDoc,
+    StatusCheckDoc, StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusHeldDoc,
+    StatusInboxItemDoc, StatusPinnedDoc, StatusRotatedDoc, StatusRunnerErrorDoc,
+    StatusSeatKeyErrorDoc, StatusUnobservableDoc,
 };
 use telar_view::render::{self, format_bytes};
 
@@ -112,6 +112,7 @@ struct TrailInspect {
     pinned: Vec<StatusPinnedDoc>,
     rotated_seats: Vec<StatusRotatedDoc>,
     inbox: Vec<StatusInboxItemDoc>,
+    held_seats: Vec<StatusHeldDoc>,
     has_waiting_work: bool,
 }
 
@@ -463,6 +464,7 @@ fn inspect_invalid(
         runner_errors: Vec::new(),
         pinned: Vec::new(),
         rotated_seats: Vec::new(),
+        held_seats: Vec::new(),
         checks,
         disk: None,
         inbox: Vec::new(),
@@ -516,6 +518,7 @@ fn inspect_instance(
         runner_errors: data.runner_errors,
         pinned: data.pinned,
         rotated_seats: data.rotated_seats,
+        held_seats: data.held_seats,
         checks,
         disk: disk_inspect.into_usage(),
         inbox: data.inbox,
@@ -680,6 +683,7 @@ const fn empty_trail_inspect() -> TrailInspect {
         pinned: Vec::new(),
         rotated_seats: Vec::new(),
         inbox: Vec::new(),
+        held_seats: Vec::new(),
         has_waiting_work: false,
     }
 }
@@ -827,6 +831,7 @@ fn inspect_engine(
         pinned: build_pinned_docs(engine, &pins),
         rotated_seats: build_rotated_docs(home, engine),
         inbox,
+        held_seats: build_held_docs(engine),
         has_waiting_work,
     })
 }
@@ -1268,6 +1273,22 @@ fn build_rotated_docs(home: &InstallationHome, engine: &TrailEngine) -> Vec<Stat
                 role: rec.role().as_str().to_owned(),
                 case: seat_case_id(rec),
                 rotations,
+            })
+        })
+        .collect()
+}
+
+fn build_held_docs(engine: &TrailEngine) -> Vec<StatusHeldDoc> {
+    engine
+        .seats()
+        .values()
+        .filter(|r| r.as_active().is_some())
+        .filter_map(|r| {
+            let surface = seat_held_surface(r)?.to_owned();
+            Some(StatusHeldDoc {
+                role: r.role().as_str().to_owned(),
+                case: seat_case_id(r),
+                surface,
             })
         })
         .collect()

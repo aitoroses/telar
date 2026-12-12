@@ -12,6 +12,7 @@ pub enum WorkOutcome {
     Asked,
     Limited,
     Failed,
+    Cancelled,
 }
 
 impl WorkOutcome {
@@ -22,6 +23,7 @@ impl WorkOutcome {
             Self::Asked => "asked",
             Self::Limited => "limited",
             Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -32,6 +34,7 @@ impl WorkOutcome {
             "asked" => Some(Self::Asked),
             "limited" => Some(Self::Limited),
             "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
             _ => None,
         }
     }

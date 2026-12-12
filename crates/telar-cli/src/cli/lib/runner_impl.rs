@@ -1,5 +1,6 @@
 use super::config::{
     HostConfig, ProfileConfig, RoleSeatingConfig, SeatingConfig, SeatingMode, parse_seating,
+    parse_surfaces,
 };
 use super::files_bridge::GrantedJsFilesBridge;
 use super::home::{InstallationHome, files_for_dir};
@@ -289,7 +290,34 @@ pub(super) fn validate_seating_with_installation(
     } else if !seating.options.is_empty() {
         return Err(missing_runner_refusal("seating.runner", &declared.ids));
     }
-    check_role_seating(transport, &seating, spec, &declared, &runtimes)
+    check_role_seating(transport, &seating, spec, &declared, &runtimes)?;
+    validate_surfaces(transport, &exact)
+}
+
+fn validate_surfaces(t: &mut JsTransport, exact: &ExactJson) -> Result<(), Refusal> {
+    let surfaces = parse_surfaces(exact.get("surfaces")).map_err(|m| {
+        let msg = m.strip_prefix("INVALID_SURFACE: ").unwrap_or(&m);
+        cli_refusal("INVALID_SURFACE", msg, "Fix surfaces in telar.config.ts.")
+    })?;
+    if surfaces.is_empty() {
+        return Ok(());
+    }
+    let declared = query_ids(t, "install:surfaces");
+    for (id, cfg) in &surfaces {
+        if !declared.iter().any(|s| s == id) {
+            let fix = format!("Declare {id:?} in defineInstallation({{ surfaces }}).");
+            return Err(cli_refusal(
+                "UNKNOWN_SURFACE",
+                format!("surfaces.{id}: unknown {id:?}"),
+                fix,
+            ));
+        }
+        let args = json!({ "surface": id, "cfg": data_map_to_value(cfg) });
+        let where_in = format!("surfaces.{id}");
+        admit_js_call(t, "install:surface-admit", args, &where_in, id)
+            .map_err(|r| cli_refusal("INVALID_SURFACE", r.message(), r.fix()))?;
+    }
+    Ok(())
 }
 
 fn inspect_runners(transport: &mut JsTransport) -> Result<DeclaredRunners, Refusal> {

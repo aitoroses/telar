@@ -531,6 +531,7 @@ const SPILL_ORDER: &[&str] = &[
 
 const RUNNER_REF_KEY: &str = "ref";
 const RELAY_REFUSED_KEY: &str = "relayRefused";
+const HELD_KEY: &str = "held";
 const ROTATIONS_KEY: &str = "rotations";
 
 #[must_use]
@@ -543,11 +544,12 @@ fn is_trail_holder_entry(key: &str, value: &str) -> bool {
 }
 
 fn is_retained_trail_key(key: &str) -> bool {
-    key == RUNNER_REF_KEY || key == RELAY_REFUSED_KEY || is_trail_holder_key(key)
+    key == RUNNER_REF_KEY || key == RELAY_REFUSED_KEY || key == HELD_KEY || is_trail_holder_key(key)
 }
 
 fn is_retained_trail_entry(key: &str, value: &str) -> bool {
-    key == RUNNER_REF_KEY || key == RELAY_REFUSED_KEY || is_trail_holder_entry(key, value)
+    matches!(key, RUNNER_REF_KEY | RELAY_REFUSED_KEY | HELD_KEY)
+        || is_trail_holder_entry(key, value)
 }
 
 #[must_use]
@@ -692,6 +694,30 @@ pub fn hold_ref<S: TrailStore, C: Clock>(
     seat_id: &SeatId,
     runner_ref: Option<&str>,
 ) -> Result<HeldRef, EngineError> {
+    set_reserved_key(engine, seat_id, RUNNER_REF_KEY, runner_ref)
+}
+
+#[must_use]
+pub fn seat_held_surface(seat: &SeatRecord) -> Option<&str> {
+    seat.holder()
+        .iter()
+        .find_map(|(k, v)| (k.as_str() == HELD_KEY).then_some(v.as_str()))
+}
+
+pub fn set_seat_held<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    seat_id: &SeatId,
+    surface: Option<&str>,
+) -> Result<HeldRef, EngineError> {
+    set_reserved_key(engine, seat_id, HELD_KEY, surface)
+}
+
+fn set_reserved_key<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    seat_id: &SeatId,
+    key_name: &str,
+    val: Option<&str>,
+) -> Result<HeldRef, EngineError> {
     let Some(seat) = engine.seats().get(seat_id) else {
         return Err(EngineError::UnknownSeat {
             seat_id: seat_id.as_str().to_owned(),
@@ -703,15 +729,14 @@ pub fn hold_ref<S: TrailStore, C: Clock>(
         .filter(|(k, v)| is_retained_trail_entry(k.as_str(), v.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let identity = seat.identity().cloned();
-    let Ok(key) = NonEmptyString::new(RUNNER_REF_KEY) else {
+    let Ok(key) = NonEmptyString::new(key_name) else {
         return Ok(HeldRef::default());
     };
-    match runner_ref.and_then(|r| NonEmptyString::new(r).ok()) {
-        Some(value) => holder.insert(key, value),
+    match val.and_then(|r| NonEmptyString::new(r).ok()) {
+        Some(v) => holder.insert(key, v),
         None => holder.remove(&key),
     };
-    let fitted = fit_holder_to_budget(seat, holder, identity)
+    let fitted = fit_holder_to_budget(seat, holder, seat.identity().cloned())
         .map_err(|reason| EngineError::InvalidSeatBinding { reason })?;
     let entries = engine.hold_seat(seat_id, fitted.holder, fitted.identity)?;
     Ok(HeldRef {
@@ -871,6 +896,11 @@ fn check_holder(holder: &BTreeMap<String, String>) -> Result<(), String> {
     if holder.contains_key(RELAY_REFUSED_KEY) {
         return Err(format!(
             "report.holder.{RELAY_REFUSED_KEY} is reserved: telar records refused report.answers there"
+        ));
+    }
+    if holder.contains_key(HELD_KEY) {
+        return Err(format!(
+            "report.holder.{HELD_KEY} is reserved for surface holds"
         ));
     }
     match holder.get(ROTATIONS_KEY) {

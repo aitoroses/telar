@@ -67,6 +67,10 @@ export {
 export { RuntimeError, defineRuntime, isValidRuntimeId } from "./runtime.js";
 export type { AnyRuntime, Profile, RuntimeId, RuntimeMode, RuntimePlugin } from "./runtime.js";
 export type { RuntimeStartSpec, SessionRef, TokenUsage, TurnOutcome } from "./runtime.js";
+export type { RuntimeResumeCommand, RuntimeSinceResult } from "./runtime.js";
+export { SurfaceError, defineSurface, isValidSurfaceId } from "./surface.js";
+export type { AnySurface, SurfaceAttachSpec, SurfaceId, SurfacePlugin } from "./surface.js";
+export type { SurfaceInboxItem } from "./surface.js";
 export type {
   StandardSchema,
   StandardSchemaIssue,
