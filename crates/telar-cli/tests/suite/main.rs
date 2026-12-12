@@ -1,3 +1,4 @@
+mod acp_idle;
 mod acp_live;
 mod acp_release_cache;
 mod acp_runtime;
@@ -33,6 +34,7 @@ mod host_runners;
 mod host_sources;
 mod multi_instance_cli;
 mod no_instance_cli;
+mod polled_read_retry;
 mod query_cache_host_cost;
 mod query_cli;
 mod read_power;

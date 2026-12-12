@@ -1,7 +1,8 @@
 pub(super) use self::turn_pass::run_seat_turn_pass;
 use self::turn_pass::{
-    adopt_collected_turn, launch_runtime_turn, mark_turn_exit_unproven, pin_lease_account,
-    prepare_fresh_turn, reopen_live_seat,
+    adopt_collected_turn, drained_inbox_prior, is_interrupted_launch, is_read_retry_held,
+    launch_runtime_turn, mark_turn_exit_unproven, pin_lease_account, prepare_fresh_turn,
+    reopen_live_seat,
 };
 use super::acp_client::{AcpRunOut, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn};
 use super::ask::find_seat_ask_since;
@@ -1938,41 +1939,33 @@ fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     }
     let prev = ctx.home.read_turn(&ctx.seat.id)?;
     let relaunch = state.last_state == RunnerState::Working;
-    if !relaunch && let Some(id) = sref {
-        if !has_error
-            && can_skip_idle_poll(
-                &state,
-                prev.as_ref(),
-                &ctx.seat,
-                (&id, &ctx.config.name, now),
-            )?
-        {
-            return Ok(());
-        }
-        let snap = runtime_idle_snapshot(ctx, &id, state.completed_turns);
-        return apply_pass_outcome(ctx, &id, &mut state, prev.as_ref(), &snap);
-    }
     if relaunch {
         (state.last_state, state.in_flight_cases) = (RunnerState::Idle, Vec::new());
         write_seat_state(ctx.home, &ctx.seat.id, &state)?;
     }
-    if !ctx.seat.work.has_work() {
-        if let Some(id) = sref {
-            let snap = runtime_idle_snapshot(ctx, &id, state.completed_turns);
-            return apply_pass_outcome(ctx, &id, &mut state, prev.as_ref(), &snap);
-        }
+    let has_work = ctx.seat.work.has_work();
+    if !has_work && sref.is_none() {
         return Ok(clear_initial_empty_work(ctx, prev.as_ref())?);
     }
-    let digest = ctx
-        .seat
-        .work
-        .digest()
-        .map_err(|e| format!("HOST_ERROR: {e}"))?;
-    if !relaunch && initial_wake_skipped(ctx, prev.as_ref(), &digest)? {
+    if relaunch && has_work && is_interrupted_launch(prev.as_ref(), state.completed_turns) {
+        let work = &ctx.seat.work;
+        let digest = work.digest().map_err(|e| format!("HOST_ERROR: {e}"))?;
+        let kind = initial_wake_kind(work);
+        return run_runtime_turn(ctx, &mut state, (prev.as_ref(), kind, &digest), None);
+    }
+    let id = sref.or_else(|| prev.as_ref().map(|p| p.thread.clone()));
+    let id = id.unwrap_or_default();
+    let named = (id.as_str(), ctx.config.name.as_str(), now);
+    if !has_error && can_skip_idle_poll(&state, prev.as_ref(), &ctx.seat, named)? {
         return Ok(());
     }
-    let kind = initial_wake_kind(&ctx.seat.work);
-    run_runtime_turn(ctx, &mut state, (prev.as_ref(), kind, &digest), None)
+    if has_error && is_read_retry_held(ctx, prev.as_ref(), now.as_i64())? {
+        return Ok(());
+    }
+    let drained = drained_inbox_prior(prev.as_ref(), &ctx.seat.work, state.completed_turns)?;
+    let snap = runtime_idle_snapshot(ctx, &id, state.completed_turns);
+    let prior = drained.as_ref().or(prev.as_ref());
+    apply_pass_outcome(ctx, &id, &mut state, prior, &snap)
 }
 
 type WakeMeta<'a> = (Option<&'a TurnRecord>, Option<&'a str>, &'a str);
