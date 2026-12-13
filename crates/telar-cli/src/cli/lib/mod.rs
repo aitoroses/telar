@@ -3,6 +3,8 @@ mod actions;
 mod args;
 mod ask;
 mod attach;
+#[cfg(test)]
+mod attach_clock_test;
 mod build;
 mod case_moves;
 mod case_view;

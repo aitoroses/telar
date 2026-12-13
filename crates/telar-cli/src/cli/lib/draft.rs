@@ -142,16 +142,17 @@ impl OpenedTrail {
             })
             .map_err(|err| open_engine_err(&err))?;
         self.facts_replayed = self.engine.facts_replayed();
-        latest.map_or(Ok(()), |last_at| self.advance_to_wall(Some(last_at)))
+        if let Some(last_at) = latest {
+            self.advance_to_wall(&live_clock(None)?, Some(last_at));
+        }
+        Ok(())
     }
 
-    pub(super) fn advance_to_wall(&mut self, floor: Option<TimestampMs>) -> Result<(), String> {
-        let current = self.engine.clock_mut().now_utc_ms();
-        let next = live_clock(Some(floor.unwrap_or(current).as_i64()))?.now_utc_ms();
-        self.engine
-            .clock_mut()
-            .set(TimestampMs::new(next.as_i64().max(current.as_i64())));
-        Ok(())
+    pub(super) fn advance_to_wall(&mut self, wall: &dyn Clock, floor: Option<TimestampMs>) {
+        let current = self.engine.clock_mut().now_utc_ms().as_i64();
+        let floor = floor.map_or(current, TimestampMs::as_i64).saturating_add(1);
+        let next = wall.now_utc_ms().as_i64().max(floor).max(current);
+        self.engine.clock_mut().set(TimestampMs::new(next));
     }
 }
 

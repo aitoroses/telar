@@ -24,7 +24,7 @@ pub(crate) mod tests {
     const TERMINAL: &str = "telar.std/surface/terminal/1";
 
     const FAKE_RESUME_PY: &str = r#"#!/usr/bin/env python3
-import json, os, signal, sys, time
+import json, os, signal, sys
 
 cfg_path, session_id = sys.argv[1], sys.argv[2]
 with open(cfg_path, "r", encoding="utf-8") as f:
@@ -70,8 +70,8 @@ if cfg.get("enterFifo"):
 if cfg.get("releaseFifo"):
     with open(cfg["releaseFifo"], "r", encoding="utf-8") as rf:
         rf.read()
-    if cfg.get("logExit"):
-        log({"exitedAtMs": time.time_ns() // 1_000_000})
+
+exit_fifo = open(cfg["exitFifo"], "w", encoding="utf-8") if cfg.get("exitFifo") else None
 
 entry = cfg.get("transcriptEntry")
 if entry and cfg.get("transcriptDir"):
@@ -98,7 +98,7 @@ sys.exit(cfg.get("exitCode", 0))
 
     const PGRUN_PY: &str = "#!/usr/bin/env python3\nimport os, sys\nos.setpgid(0, 0)\nos.execv(sys.argv[1], sys.argv[1:])\n";
 
-    fn mkfifo(path: &Path) {
+    pub(crate) fn mkfifo(path: &Path) {
         assert_cmd::Command::new("mkfifo")
             .arg(path)
             .assert()
@@ -128,7 +128,7 @@ sys.exit(cfg.get("exitCode", 0))
         (exe.display().to_string(), cfg_path.display().to_string())
     }
 
-    pub(crate) fn set_resume_flag(w: &World, key: &str) {
+    fn set_resume_flag(w: &World, key: &str) {
         let cfg_path = w.dir.join("fake-resume-cfg.json");
         let mut rcfg: Value =
             serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();

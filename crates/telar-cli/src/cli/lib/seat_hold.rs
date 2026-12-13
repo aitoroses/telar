@@ -6,6 +6,7 @@ use core::slice;
 use serde::{Deserialize, Serialize};
 use telar_core::protocol::CasesSpec;
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
+use telar_core::world::Clock;
 use telar_powers::files::FilesError;
 use telar_powers::process::{is_pgid_gone, is_pid_alive};
 use telar_std::host::{RunnerState, SeatRunnerState, TurnRecord, seat_held_surface, set_seat_held};
@@ -141,7 +142,7 @@ pub(super) fn claim_seat_hold(
 pub(super) fn release_seat_hold(
     t: &mut OpenedTrail,
     (cs, h, sid): (&CasesSpec, &InstallationHome, &SeatId),
-    owner_pid: u32,
+    (owner_pid, wall): (u32, &dyn Clock),
 ) -> Result<(), String> {
     let owns = || {
         Ok::<_, String>(
@@ -152,7 +153,7 @@ pub(super) fn release_seat_hold(
     let released = with_trail(t, cs, |tr| {
         let owned = owns()?;
         if owned {
-            tr.advance_to_wall(None)?;
+            tr.advance_to_wall(wall, None);
             set_seat_held(&mut tr.engine, sid, None).map_err(|e| engine_err(&e))?;
         }
         Ok(owned)

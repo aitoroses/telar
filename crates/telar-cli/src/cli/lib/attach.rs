@@ -3,12 +3,13 @@ use super::config::{HostConfig, ProfileConfig};
 use super::context::{Context, seat_address};
 use super::draft::{OpenedTrail, TrailMode, close_plugins, engine_err, open_trail_with};
 use super::home::{CliEnv, InstallationHome, files_for_dir};
+use super::host::{load_host_state, mint_clock_power};
 use super::host_runner::{attach_ok, granted_process};
 use super::refusal::render_refusal;
-use super::runner_impl::{RunnerRegistry, now_utc_ms};
+use super::runner_impl::RunnerRegistry;
 use super::seat_hold::{SeatHoldFile, claim_seat_hold, release_seat_hold, with_trail};
 use super::seat_state::{SeatGuard, guard_seat, is_seat_busy};
-use super::{Streams, completion, host::load_host_state};
+use super::{Streams, completion};
 use clap::Args;
 use clap_complete::engine::ArgValueCandidates;
 use core::cell::RefCell;
@@ -19,9 +20,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use telar_core::protocol::{CaseId, NonEmptyString, data_map_to_value};
+use telar_core::protocol::{CaseId, CasesSpec, NonEmptyString, data_map_to_value};
 use telar_core::seat::{SeatId, SeatKey, SeatPhase, SeatRecord};
 use telar_core::trail::{Work, WorkOutcome};
+use telar_core::world::Clock;
 use telar_powers::files::FilesError;
 use telar_powers::process::{CommandRequest, ExitCode, current_pid};
 use telar_scenario::plugin::PluginHost;
@@ -51,6 +53,7 @@ struct AttachCtx<'a> {
     cfg: &'a HostConfig,
     home: &'a InstallationHome,
     sid: &'a SeatId,
+    wall: &'a dyn Clock,
 }
 
 impl AttachCtx<'_> {
@@ -172,12 +175,16 @@ fn run_attach<E: Write>(args: &AttachArgs, env: &CliEnv, err: &mut E) -> Result<
     let loaded = load_host_state(&dir)?;
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(&loaded.plugins))));
     let mut trail = open_trail_with(&home, TrailMode::ReadWriteLazy, plugins, None)?;
-    let reg = RunnerRegistry::new(&loaded.config, &home);
+    let (reg, wall) = (
+        RunnerRegistry::new(&loaded.config, &home),
+        mint_clock_power()?,
+    );
     let ac = AttachCtx {
         reg: &reg,
         cfg: &loaded.config,
         home: &home,
         sid: &sid,
+        wall: &wall,
     };
     let res = attach_held(&ac, &mut trail, args);
     close_plugins(&trail.plugins, err).map_err(|e| e.to_string())?;
@@ -195,13 +202,13 @@ fn attach_held(
     let mut hold = SeatHoldFile {
         pid,
         force: args.now,
-        requested_at_ms: now_utc_ms()?,
+        requested_at_ms: ac.wall.now_utc_ms().as_i64(),
         attached_at_ms: None,
         child_pid: None,
     };
     claim_seat_hold(trail, hold_key, (&hold, &surface))?;
     let res = run_held(ac, trail, (&sref, &surface), &mut hold);
-    let rel = release_seat_hold(trail, hold_key, pid);
+    let rel = release_seat_hold(trail, hold_key, (pid, ac.wall));
     res.and_then(|()| rel.map(|()| ExitCode::SUCCESS))
 }
 
@@ -213,7 +220,7 @@ fn run_held(
 ) -> Result<(), String> {
     drop(authorized(ac, t, hold.pid)?);
     let (p, sess) = pick_session(ac, t, &at.0.role)?;
-    let after = now_utc_ms()?;
+    let after = ac.wall.now_utc_ms().as_i64();
     hold.attached_at_ms = Some(after);
     let pv =
         json!({ "runtime": p.runtime, "account": p.account, "cfg": data_map_to_value(&p.cfg) });
@@ -222,7 +229,8 @@ fn run_held(
     let base = json!({ "runtime": p.runtime, "profile": pv, "session": sess, "workspace": ws });
     exec_attach(ac, t, at, (&base, hold))?;
     let _locked = authorized(ac, t, hold.pid)?;
-    record_attach_work(ac, t, (&p, &sess), (&base, after, now_utc_ms()?))
+    let ended = ac.wall.now_utc_ms().as_i64();
+    record_attach_work(ac, t, (&p, &sess), (&base, after, ended))
 }
 
 fn authorized(ac: &AttachCtx<'_>, t: &mut OpenedTrail, pid: u32) -> Result<SeatGuard, String> {
@@ -309,23 +317,32 @@ fn record_attach_work(
     let args = json!({ "runtime": prof.runtime, "profile": base.get("profile"), "session": sess, "workspace": base.get("workspace"), "afterMs": after, "transcript": tr });
     let sv = ac.call(trail, "runtime:since", args)?;
     let ne = |s: &str| NonEmptyString::new(s).map_err(|err| format!("ATTACH_FAILED: {err}"));
-    with_trail(trail, ac.cfg.spec.cases(), |tr| {
-        tr.advance_to_wall(None)?;
-        let work = Work {
-            id: ne(&format!("{sess}:attach-{after}"))?,
-            started_at: ne(&format_utc_iso(after))?,
-            ended_at: ne(&format_utc_iso(ended.max(after)))?,
-            evidence: build_evidence(&sv),
-            cases: attach_cases(tr, ac.sid),
-            outcome: Some(WorkOutcome::Done),
-            profile: Some(ne(&prof.key())?),
-            session: Some(ne(sess)?),
-        };
-        let recorded = tr.engine.record_work(ac.sid, work);
-        recorded.map_err(|e| engine_err(&e))
-    })?;
+    let work = Work {
+        id: ne(&format!("{sess}:attach-{after}"))?,
+        started_at: ne(&format_utc_iso(after))?,
+        ended_at: ne(&format_utc_iso(ended.max(after)))?,
+        evidence: build_evidence(&sv),
+        cases: Vec::new(),
+        outcome: Some(WorkOutcome::Done),
+        profile: Some(ne(&prof.key())?),
+        session: Some(ne(sess)?),
+    };
+    write_attach_work(trail, (ac.cfg.spec.cases(), ac.sid, ac.wall), work)?;
     let seat = ac.sid.as_str();
     ac.home.remove_turn(seat)?;
     ac.home.clear_runner_failure(seat)?;
     ac.home.clear_stuck_notice(seat)
+}
+
+pub(super) fn write_attach_work(
+    t: &mut OpenedTrail,
+    (cs, sid, wall): (&CasesSpec, &SeatId, &dyn Clock),
+    work: Work,
+) -> Result<(), String> {
+    with_trail(t, cs, |tr| {
+        tr.advance_to_wall(wall, None);
+        let cases = attach_cases(tr, sid);
+        let recorded = tr.engine.record_work(sid, Work { cases, ..work });
+        recorded.map(drop).map_err(|e| engine_err(&e))
+    })
 }

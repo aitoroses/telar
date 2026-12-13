@@ -5,7 +5,7 @@ mod tests {
     };
     use crate::attach::tests::{
         FifoGuard, attach_cfg, blocking_resume_world, combined_out, files_at, hold_file_path,
-        install, latest_seat_held, read_fifo_signal, set_resume_flag, two_answering_turns,
+        install, latest_seat_held, mkfifo, read_fifo_signal, two_answering_turns,
         wait_for_trail_hold, write_fake_resume,
     };
     use crate::host_runners::tests::World;
@@ -17,7 +17,8 @@ mod tests {
     use std::process::Output;
     use std::thread;
     use telar_cli::cli::HostSession;
-    use telar_core::world::{ManualClock, TimestampMs};
+    use telar_core::world::{Clock as _, GrantIssuer, ManualClock, PowerKind, TimestampMs};
+    use telar_powers::clock::ClockPower;
     use telar_powers::process::is_pgid_gone;
 
     fn answered_world(name: &str) -> (World, PathBuf) {
@@ -173,21 +174,48 @@ mod tests {
         })
     }
 
+    fn wall_now() -> i64 {
+        let grant = GrantIssuer::new(vec![PowerKind::Clock]).issue(PowerKind::Clock);
+        ClockPower::from_grant(grant.unwrap())
+            .unwrap()
+            .now_utc_ms()
+            .as_i64()
+    }
+
     #[test]
     fn attach_stamps_its_hold_release_and_work_after_the_native_exit() {
         let (w, enter, release) = blocking_resume_world("attach-exit-time", "sess-exit-1");
-        set_resume_flag(&w, "logExit");
-        let out = attach_released_by(&w, &enter, release, || {});
+        let exit = w.dir.join("exit-r.fifo");
+        mkfifo(&exit);
+        let cfg_path = w.dir.join("fake-resume-cfg.json");
+        let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        cfg["exitFifo"] = json!(exit.display().to_string());
+        fs::write(&cfg_path, cfg.to_string()).unwrap();
+        let state = files_at(&w.xdg[2].join("telar/acme"));
+        let host = state.try_lock("host.lock").unwrap().unwrap();
+        let (out, boundary) = thread::scope(|s| {
+            let attach = s.spawn(|| w.telar().args(["attach", "s-000001"]).output().unwrap());
+            wait_for_trail_hold(&w);
+            let hold: Value =
+                serde_json::from_str(&fs::read_to_string(hold_file_path(&w)).unwrap()).unwrap();
+            let ready = hold_file_path(&w).with_extension("ready");
+            fs::write(ready, hold["pid"].to_string()).unwrap();
+            read_fifo_signal(&enter);
+            let seat = state.try_lock("seats/s-000001.lock").unwrap().unwrap();
+            drop(FifoGuard(release));
+            read_fifo_signal(&exit);
+            let boundary = wall_now();
+            drop(seat);
+            (attach.join().unwrap(), boundary)
+        });
+        drop(host);
         assert!(out.status.success(), "{}", combined_out(&out));
-        let log = read_acp_log(&w.dir.join("resume.jsonl"));
-        let exited: i64 =
-            serde_json::from_value(log.last().unwrap()["exitedAtMs"].clone()).unwrap();
         let held = |p: &Value| p["holder"]["held"].is_string();
         let claim = *fact_at(&w, "seat-bound", held).last().unwrap();
         let release = *fact_at(&w, "seat-bound", |p| !held(p)).last().unwrap();
         let work = *fact_at(&w, "work-recorded", |_| true).last().unwrap();
         assert!(claim < work && work < release, "{claim} {work} {release}");
-        assert!(exited <= work, "exit {exited} work {work}");
+        assert!(boundary <= work, "exit boundary {boundary} work {work}");
         assert_eq!(latest_seat_held(&w), None);
     }
 
