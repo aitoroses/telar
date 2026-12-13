@@ -471,7 +471,8 @@ mod tests {
 
         let files = files_power_for(&dir);
         assert_eq!(files.dir_size_bytes("").unwrap(), 83);
-        assert_eq!(files.dir_size_bytes(".").unwrap(), 83);
+        fs::hard_link(dir.join("top.bin"), dir.join("linked.bin")).unwrap();
+        assert_eq!(files.dir_size_bytes(".").unwrap(), 94);
         assert_eq!(files.dir_size_bytes("a").unwrap(), 72);
         assert_eq!(files.dir_size_bytes("a/b/deep.bin").unwrap(), 43);
         assert_eq!(files.dir_size_bytes("missing/dir").unwrap(), 0);
