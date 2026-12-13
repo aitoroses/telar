@@ -1039,7 +1039,7 @@ error: s-000475 is held by guild/surface/bb/1 (SEAT_HELD)
 exit 1
 ```
 
-`instances[0].heldSeats` read `[{"role":"chief-of-staff","surface":"guild/surface/bb/1"}]`. Meanwhile other seats kept working: the c-000517 builder's turn was recorded at seq 19813. No chief turn ran during the hold.
+`instances[0].heldSeats` read `[{"role":"chief-of-staff","surface":"guild/surface/bb/1"}]`. Meanwhile other seats kept working: the c-000517 builder's turn was recorded at seq 19813. Turn 8 had started before the hold, and no chief turn started during it.
 
 In the native session the operator typed a fresh marker that had never been on the trail and asked for an acknowledgement. The session answered `ACK <marker>`. The operator exited the native program normally. `telar attach` printed nothing more and exited `0` at 04:14:08 UTC. Afterwards `heldSeats` was `null`, the watch had no `held` row, and the transcript was 443 lines long. The hold's release is on the trail:
 
