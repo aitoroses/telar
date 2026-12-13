@@ -481,13 +481,11 @@ mod tests {
     fn start_debts(log: &Path) -> Vec<String> {
         let rpc = read_acp_log(log);
         let prompts = rpc.iter().filter(|e| e["method"] == "session/prompt");
-        let mut seen: Vec<String> = prompts
+        prompts
             .filter_map(|e| e["params"]["prompt"][0]["text"].as_str())
             .filter_map(|text| text.lines().next())
             .map(str::to_owned)
-            .collect();
-        seen.sort();
-        seen
+            .collect()
     }
 
     #[test]
@@ -525,6 +523,6 @@ mod tests {
             .code(0);
         w.host_once_stderr();
         let owed = r#"debts=[{"case":"c-000001","role":"builder","shape":"empty"}]"#;
-        assert_eq!(start_debts(&log), ["debts=[]", owed]);
+        assert_eq!(start_debts(&log), [owed, "debts=[]"]);
     }
 }
