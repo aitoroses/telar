@@ -379,6 +379,20 @@ fn finish_grant(
     Ok(Admission::Granted(*idx))
 }
 
+pub(super) fn returned(
+    home: &InstallationHome,
+    seat: &str,
+    lease: &ActiveLease,
+) -> Result<bool, String> {
+    let trail = open_home_trail(&home.sibling(&lease.machine)?, TrailMode::ReadOnly)?;
+    let id = CaseId::new(lease.case.as_str()).map_err(|e| e.to_string())?;
+    Ok(trail.engine.snapshot(&id).is_some_and(|s| {
+        s.protocol().as_str() == "lease"
+            && owned(s.data(), home, seat, &lease.turn)
+            && s.phase() == CasePhase::Closed
+    }))
+}
+
 fn lease_gone(seat: &str, lease: &ActiveLease, renew: Option<i64>) -> String {
     if renew.is_some() {
         return String::from("CAPACITY_INVALID: lease identity changed");

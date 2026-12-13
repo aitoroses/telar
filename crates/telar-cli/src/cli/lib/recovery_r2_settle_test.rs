@@ -24,7 +24,8 @@ mod settle {
     use telar_core::trail::{Fact, TrailStore as _, Work, WorkOutcome};
     use telar_core::world::{ManualClock, TimestampMs};
     use telar_std::host::{
-        RunnerOp, StuckReason, TurnPhase, TurnRecord, format_utc_iso, runner_failure_episode,
+        RunnerOp, StuckNotice, StuckReason, StuckTarget, TurnPhase, TurnRecord, format_utc_iso,
+        runner_failure_episode,
     };
 
     const SESSION: &str = "sess-a-s-000001";
@@ -165,6 +166,7 @@ mod settle {
         turn: Value,
         failure: Option<Value>,
         notices: usize,
+        stuck: Value,
         staged: Option<String>,
         prompts: usize,
     }
@@ -177,6 +179,12 @@ mod settle {
             Value::Null
         };
         let prompts = adapter_logs(t).matches("session/prompt").count();
+        let stuck = t.home.state_dir.join("stuck-notices.json");
+        let stuck = if stuck.exists() {
+            read_json(&stuck)
+        } else {
+            Value::Null
+        };
         let mut charges = charges(t);
         let later = charges.split_off(1);
         Outcome {
@@ -186,6 +194,7 @@ mod settle {
             turn: read_json(&state_file(t, "turns", SEAT)),
             failure: errors.get(SEAT).cloned(),
             notices: notices(t),
+            stuck,
             staged: staged_text(t, SEAT),
             prompts,
         }
@@ -309,6 +318,77 @@ mod settle {
         }
     }
 
+    fn clearing(case: &mut Launched) {
+        failed(case, 1);
+        if let Effects::Failed(failure) = &mut case.ready.effects {
+            (failure.clears, failure.notices) = (true, Vec::new());
+        }
+        let old = StuckNotice {
+            episode: String::from("old"),
+            seat: SEAT.to_owned(),
+            role: String::from("reviewer"),
+            cases: Vec::new(),
+            reason: StuckReason::WakeFailed(String::from("ACP_FAILED: earlier")),
+            last_reply: None,
+            target: StuckTarget::Role {
+                role: String::from("user"),
+            },
+        };
+        for key in [SEAT.to_owned(), format!("runner:{SEAT}")] {
+            case.t.home.record_stuck_notice_at(&key, &old).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_clearing_failure_clears_earlier_notices_after_a_stop_at_every_step() {
+        let mut base_case = launched("r2-clears-base");
+        clearing(&mut base_case);
+        let base = settled_after(&base_case, None);
+        assert_once(&base, &base_case.ready);
+        assert_eq!(base.stuck.get(SEAT), None);
+        assert_eq!(base.stuck.get(format!("runner:{SEAT}")), None);
+        for step in [
+            "append", "state", "turn", "failure", "cleared", "lease", "remove",
+        ] {
+            let mut case = launched(&format!("r2-clears-{step}"));
+            clearing(&mut case);
+            assert_eq!(settled_after(&case, Some(step)), base, "{step}");
+        }
+    }
+
+    #[test]
+    fn a_notice_committed_before_its_local_mark_is_delivered_once() {
+        let mut base_case = launched("r2-notice-base");
+        failed(&mut base_case, 3);
+        let base = settled_after(&base_case, None);
+        assert_eq!(base.notices, 1);
+        let mut case = launched("r2-notice-mark");
+        failed(&mut case, 3);
+        let t = &case.t;
+        stage(t, SEAT, &Staged::Ready(Box::new(case.ready.clone())));
+        stop_at(SEAT, "lease");
+        let err = try_passes(t, &[T0 + 120_000]);
+        go_on();
+        assert!(err.contains("CRASH_SEAM"), "{err}");
+        let stuck_file = t.home.state_dir.join("stuck-notices.json");
+        let mut stuck = read_json(&stuck_file);
+        stuck.as_object_mut().unwrap().remove(SEAT).unwrap();
+        fs::write(&stuck_file, stuck.to_string()).unwrap();
+        let errors_file = t.home.state_dir.join("runner-errors.json");
+        let mut errors = read_json(&errors_file);
+        let failure = errors[SEAT].as_object_mut().unwrap();
+        failure.remove("notifiedEpisode").unwrap();
+        fs::write(&errors_file, errors.to_string()).unwrap();
+        for at in [T0 + 130_000, T0 + 140_000] {
+            let err = try_passes(t, &[at]);
+            assert!(
+                !err.contains("PASS_FAILED") && !err.contains("CONFLICT"),
+                "{err}"
+            );
+        }
+        assert_eq!(outcome(t), base);
+    }
+
     fn limited(case: &mut Launched) {
         case.ready.work.outcome = String::from(WorkOutcome::Limited.as_str());
         case.ready.effects = Effects::Limited {
@@ -385,6 +465,30 @@ mod settle {
         let case = launched("r2-later");
         record(&case.t, charge(3, 300).to_work().unwrap());
         assert_conflict_keeps_ready(&case, "turn 3 is committed as");
+    }
+
+    #[test]
+    fn a_later_turn_keeps_ready_when_turn_n_is_already_committed() {
+        let case = launched("r2-later-n");
+        record(&case.t, case.ready.work.to_work().unwrap());
+        record(&case.t, charge(3, 300).to_work().unwrap());
+        assert_conflict_keeps_ready(&case, "turn 3 is committed as");
+        let held = case.t.home.read_seat_state(SEAT).unwrap();
+        assert_eq!(held.completed_turns, 1);
+    }
+
+    #[test]
+    fn a_turn_record_from_neither_its_launch_nor_its_result_keeps_ready() {
+        let case = launched("r2-turn-other");
+        let turn_file = state_file(&case.t, "turns", SEAT);
+        let other = TurnRecord {
+            told_turn: String::from("turn:7"),
+            ..case.ready.launch.woken.clone()
+        };
+        fs::write(&turn_file, serde_json::to_string(&other).unwrap()).unwrap();
+        let detail = "its turn record is neither its launch nor its staged result";
+        assert_conflict_keeps_ready(&case, detail);
+        assert_eq!(read_json(&turn_file), serde_json::to_value(&other).unwrap());
     }
 
     #[test]
@@ -618,5 +722,35 @@ mod settle {
         let kept = t.home.read_seat_state(SEAT).unwrap().lease.unwrap();
         assert_eq!(kept.case, "c-999999");
         assert_eq!(staged_text(&t, SEAT), None);
+    }
+
+    #[test]
+    fn an_absent_local_lease_settles_only_once_its_grant_is_returned() {
+        let leased = leased("r2-grant-absent");
+        let t = &leased.case.t;
+        let case = leased.case.ready.launch.grant.clone().unwrap().case;
+        let seat_file = state_file(t, "seats", SEAT);
+        let mut state = read_json(&seat_file);
+        let held = state.as_object_mut().unwrap().remove("lease").unwrap();
+        fs::write(&seat_file, state.to_string()).unwrap();
+        stage(t, SEAT, &Staged::Ready(Box::new(leased.case.ready.clone())));
+        let before = charges(t);
+        let err = try_passes(t, &[leased.at.saturating_add(8_000)]);
+        let detail = "its lease is not the grant its turn was staged with";
+        assert!(err.contains(detail), "{err}");
+        assert_eq!(charges(t), before);
+        assert!(staged_text(t, SEAT).is_some());
+        assert_eq!(lease_phase(&leased.machine, &case), "granted");
+        let mut state = t.home.read_seat_state(SEAT).unwrap();
+        (state.lease, state.active_pgid) = (serde_json::from_value(held).unwrap(), None);
+        host_lease::release(&t.home, SEAT, &mut state).unwrap();
+        let err = try_passes(t, &[leased.at.saturating_add(9_000)]);
+        assert!(
+            !err.contains("CONFLICT") && !err.contains("PASS_FAILED"),
+            "{err}"
+        );
+        assert_eq!(staged_text(t, SEAT), None);
+        assert_eq!(returns(&leased.machine, &case), 1);
+        assert_eq!(charges(t).len(), before.len().saturating_add(1));
     }
 }
