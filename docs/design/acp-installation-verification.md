@@ -942,7 +942,6 @@ The operator applied step 2a at 03:29:51 UTC and step 3a at 03:30:29 UTC. Both p
 | 19448 | 03:30:31.244 | `rules-adopted` `c8f4a278` |
 | 19449-19450 | 03:30:31.244 | chief-of-staff seat s-000001 closed, last bound to `runner: "bb"`, `astra` |
 | 19451 | 03:30:37.591 | chief-of-staff seat s-000475 bound, `binding.kind` `all` |
-| 19486 | 03:31:11.414 | `spec-adopted`, roster `217d2433`, cases unchanged |
 | 19491 | 03:31:18.106 | s-000475 holder: `guild/runtime/acp/1`, `claude-primary`, `claude-opus-5-5`, session C1 |
 
 Neither move cut work. The last bb turn of the old chief seat ended at 03:28:43 UTC, before step 3a, and the last architect turn ended at 03:12:01 UTC. No architect seat has been bound since step 2a, so the architect's design turn on the runtime is still to come.
@@ -957,7 +956,7 @@ The new chief seat's first three prompts ran on one adapter:
 
 The host's seat file at 03:33:53 UTC read `{"completedTurns":3,"lastState":"idle","activePgid":3437823}` with session C1. `kill -0 -- -3437823` succeeded, and `ps` listed that group's `claude-agent-acp` and `claude` processes, all started at 03:30:37 UTC. The prompts do not overlap: each starts after the previous one ended. Between prompts, one adapter process group stays open with its `activePgid`, and C1 is the session `transcriptDir` names. The transcript is in the Claude project directory for the roots home.
 
-### Step 4: the dormant roles (staged)
+### Step 4: the dormant roles
 
 D1 moves every uncovered automated role. The step-4 patch seats `area`, `area-architect` and `topic` on the two `opus` profiles in turn mode and removes `runner: "guild/runner/bb/1"` from `seating`. It applies after step 3, and `telar check` passes. `gardener` and `retro` stay out. Guild refuses both in `seating.roles`:
 
@@ -967,6 +966,8 @@ seating.roles.gardener: Investigation requires isolation from credentials, netwo
 ```
 
 Neither role has been seated on this installation, and its retro and garden settings are not configured.
+
+The operator applied step 4a at 03:31:09 UTC. Its output was `CHECKED`, the host was ok, and `seating` had no `runner` line. The trail adopted it at 03:31:11.414 UTC as `spec-adopted` (seq 19486), with roster `217d2433` and the cases hash unchanged. No area, area-architect or topic seat has been bound since then.
 
 ## Failures
 
