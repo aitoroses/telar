@@ -610,14 +610,11 @@ describe("RuntimePlugin SDK and acpRuntime", () => {
         workspace: "/ws",
         prompt: "go",
         seat: { installation: "acme", seat: "s-000001", role: "worker", binding: { kind: "all" } },
+        debts: [],
       },
       fakePowers,
     );
-    expect(startSpec).toEqual({
-      transport: "acp",
-      executable: "agy",
-      promptPrefix: "roots=0",
-    });
+    expect(startSpec).toEqual({ transport: "acp", executable: "agy", promptPrefix: "roots=0" });
 
     withEnd.dispatch(
       "runtime:end",

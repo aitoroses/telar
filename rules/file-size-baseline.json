@@ -44,5 +44,5 @@
   "packages/telar/tests/git-workspace.test.ts": 1014,
   "packages/telar/tests/guild-conversation.test.ts": 1031,
   "packages/telar/tests/observe-http.test.ts": 2261,
-  "packages/telar/tests/runtime.test.ts": 1004
+  "packages/telar/tests/runtime.test.ts": 1001
 }
