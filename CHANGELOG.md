@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.42.1](https://github.com/aitoroses/telar/compare/v6.42.0...v6.42.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **attach:** price Claude attaches beside null detail objects and synthetic zero messages ([#682](https://github.com/aitoroses/telar/issues/682)) ([c8a1e75](https://github.com/aitoroses/telar/commit/c8a1e75471d9db6eafbf6f3f2598542d313bfed0)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.42.0](https://github.com/aitoroses/telar/compare/v6.41.2...v6.42.0) (2026-12-13)
 
 
