@@ -1017,7 +1017,68 @@ The unit runs `telar host --all`. SIGTERM killed it (`ExecMainStatus=15`, exit b
 
 After `systemctl --user start telar-host`, the new host found the group gone, cleared the marker and reopened the chief on a new adapter group, 3659596, started at 03:53:54 UTC. The session was the same, C1. The host was ok on telar 6.35.1 and guild v0.58.0, and replay printed `REPLAY_OK` with 515 cases. No turn was in flight, so no work was cut. This is not the orderly restart that D2 requires. See [`telar host --all` dies on SIGTERM](#telar-host---all-dies-on-sigterm).
 
-The lead kept the chief on the runtime, because it recovered on the same session with no lost work, and recorded that decision on c-000455. Until a telar release fixes the stop, the operator does not stop or restart the host. Step 3 (the orderly restart) and step 5 (the bb-unavailable window, which needs two restarts) are pending that release, and the proof is not complete without them. Step 6 needs no restart and runs now.
+The lead kept the chief on the runtime, because it recovered on the same session with no lost work, and recorded that decision on c-000455. Until a telar release fixed the stop, the operator did not stop or restart the host, and steps 3 and 5 waited. Step 6 needs no restart, so it ran first.
+
+### Upgrade to telar 6.35.3 and guild v0.58.2 (05:32 UTC)
+
+telar 6.35.3 (#648) makes `telar host --all` stop in order on SIGTERM. It also carries 6.35.2's legacy recovery (#642). guild v0.58.2 pins it. The operator upgraded at 05:32:39 UTC:
+
+```text
+CHECKED telar
+host ok 6.35.3 v0.58.2
+REPLAY_OK 528 cases
+```
+
+The trail has no `spec-adopted` or `rules-adopted` entry after the step-4a adoption, so v0.58.2 changes no protocol and no roster. The `KillMode=mixed` drop-in stays.
+
+### Step 3, rerun: an orderly restart (05:33 UTC)
+
+At 05:33:22 UTC every seat was idle and the chief was parked on adapter group 213373 with session C1. The operator ran `systemctl --user stop telar-host` and the checks from the steps file (`p4-step3-rerun.log`):
+
+```text
+ExecMainCode=1
+ExecMainStatus=0
+ActiveState=inactive
+kill: (-213373) - No such process
+kill-0 exit 1
+{"lastState":"idle","activePgid":null,"completedTurns":17,"profileSessions":{"guild/runtime/acp/1@claude-primary":"<C1>"}}
+host.lock free
+```
+
+The host exited `0` after parking the chief's adapter. The group was gone and the seat file had cleared `activePgid` before the host was replaced. After `systemctl --user start telar-host`, the host reopened the chief on a new group, 213981, started at 05:33:22 UTC, on session C1. Its first pass was pass 14661 at 05:33:22.969 UTC, which spawned one process: the chief's adapter. The previous pass ran at 05:33:21.138 UTC.
+
+```text
+{"lastState":"idle","activePgid":213981,"completedTurns":17,"profileSessions":{"guild/runtime/acp/1@claude-primary":"<C1>"}}
+{"host":"ok","telarVersion":"6.35.3","installVersion":"v0.58.2"}
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 528 cases, 20410 entries
+```
+
+The step-5 stop at 05:34:18 UTC repeated this orderly restart with the same results: exit `0`, group 213981 gone, `activePgid` null, session C1 kept and `host.lock` free. The chief's next prompt after both restarts is C1 turn 18 (below). It continued the same conversation and was priced. D2's orderly restart holds on 6.35.3.
+
+### Step 5: bb unavailable to the host (05:34 UTC)
+
+The operator restarted the host in order with a `p4-nobb.conf` drop-in, whose run script puts a shadow `bb` first on `PATH` and sets no `BB_` variables. The host is the only process affected; the User's terminals keep bb. Checked against the running host (`p4-step5.log`), its main pid is 214610:
+
+```text
+window start 2026-12-13T05:34:19Z
+~/.local/state/telar/telar/acp-cutover/nobb/bin/bb
+bb unavailable to the telar host (P4 window)
+bb exit 69
+0
+{"host":"ok","telarVersion":"6.35.3","installVersion":"v0.58.2"}
+```
+
+The window starts at trail seq 20411, the first entry at or after 05:34:19 UTC. From then to 05:35:18 UTC:
+
+| Check | Result |
+| --- | --- |
+| Host passes | 20, from 05:34:19.767 to 05:35:18.386, the longest 554 ms |
+| `seat-bound` with `runner: "bb"` | 0 |
+| `host.log` lines | 0 |
+| Host children | only `npm exec @agentclientprotocol/claude-agent-acp@0.117.1` adapter groups |
+| Priced runtime work | C1 turn 18 (seq 20420): started 05:34:25.909, recorded 05:34:53.500, `done`, `guild/runtime/acp/1@claude-primary`, 0.1765 USD |
+
+The installation kept working with bb unreachable from the host. No role tried the bb runner.
 
 ### Step 6: a User exchange from bb (D3)
 
