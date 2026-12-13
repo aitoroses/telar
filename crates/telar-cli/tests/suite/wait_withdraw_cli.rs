@@ -293,10 +293,9 @@ export default installation.config({{
         let under = ["cases", "--all", "--under", "c-000001"];
         text_has(&w, &under, |l| {
             let cell = l.split_once(" cancelled ").map(|(_, rest)| rest);
-            l.contains("c-000002 ")
-                && cell.is_some_and(|c| c.contains(" ago (was open) "))
-                && l.ends_with(" (obsolete)")
+            l.contains("c-000002 ") && cell.is_some_and(|c| c.contains(" ago (was open) "))
         });
+        text_has(&w, &under, |l| l.trim() == "reason: obsolete");
         let doc = json(&w, &[&under[..], &["--json"]].concat());
         let rows = doc["rows"].as_array().unwrap();
         let row = rows.iter().find(|r| r["case"] == "c-000002").unwrap();

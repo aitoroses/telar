@@ -1,5 +1,9 @@
+#![expect(
+    clippy::redundant_pub_crate,
+    reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
+)]
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::status_samples::{
         sample_disk_usage, sample_held, sample_pinned, sample_runner_errors, sample_status_checks,
     };
@@ -52,7 +56,7 @@ mod tests {
     const STATUS_V2_SCHEMA: &str =
         include_str!("../../../../docs/design/telar.status.v2.schema.json");
 
-    fn world(name: &str) -> (ReplayedWorld, TimestampMs) {
+    pub(crate) fn world(name: &str) -> (ReplayedWorld, TimestampMs) {
         let dir = telar_scratch::scratch(name).unwrap();
         let dir_of = if name == "loop" { OWN } else { SHOW };
         let scenario = format!("{dir_of}/{name}.scenario.json");
@@ -1328,7 +1332,7 @@ mod tests {
         Ok(())
     }
 
-    fn both_ways_cases(
+    pub(crate) fn both_ways_cases(
         doc: &CasesDoc,
         lines: &[Line],
         now: TimestampMs,
@@ -1411,7 +1415,11 @@ mod tests {
         }
     }
 
-    fn cases_doc_for(world: &ReplayedWorld, now: TimestampMs, filter: &CasesFilter) -> CasesDoc {
+    pub(crate) fn cases_doc_for(
+        world: &ReplayedWorld,
+        now: TimestampMs,
+        filter: &CasesFilter,
+    ) -> CasesDoc {
         let cw = cases_world_from(world, now);
         let inputs = CasesInputs {
             instances: vec![instance_cases_for("acme", &cw)],
@@ -1536,12 +1544,8 @@ mod tests {
         let (w, now) = world("checked");
         let doc = cases_doc_for(&w, now, &CasesFilter::default());
         let fields = vec![String::from("case"), String::from("title")];
-        let lay = Layout {
-            width: None,
-            color: Toggle::Off,
-            links: Toggle::Off,
-            now,
-        };
+        let mut lay = layout_80(now);
+        lay.width = None;
         let rendered = render::cases(&doc, &fields, Toggle::Off, &lay).unwrap();
         let hidden = [
             "/rows/*/state",
@@ -1631,12 +1635,8 @@ mod tests {
         let mut doc = cases_doc_for(&w, now, &CasesFilter::default());
         let long = "x".repeat(120);
         doc.rows[0].title = long.clone();
-        let lay = Layout {
-            width: None,
-            color: Toggle::Off,
-            links: Toggle::Off,
-            now,
-        };
+        let mut lay = layout_80(now);
+        lay.width = None;
         let rendered = render::cases(&doc, &[], Toggle::Off, &lay).unwrap();
         let text = render::plain(&rendered);
         assert!(text.contains(&long), "{text}");
@@ -2601,7 +2601,7 @@ mod tests {
         }
     }
 
-    const fn layout_80(now: TimestampMs) -> Layout {
+    pub(crate) const fn layout_80(now: TimestampMs) -> Layout {
         Layout {
             width: Some(80),
             color: Toggle::Off,

@@ -340,6 +340,7 @@ impl CasesDoc {
         "last step",
         "ago",
         "was",
+        "reason:",
         "├",
         "└",
         "│",
