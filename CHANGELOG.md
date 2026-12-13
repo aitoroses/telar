@@ -1,5 +1,24 @@
 # Changelog
 
+## [6.41.0](https://github.com/aitoroses/telar/compare/v6.40.0...v6.41.0) (2026-12-13)
+
+
+### Features
+
+* **core:** childrenEndedIn counts a cancelled part replaced by a closed outcome ([#671](https://github.com/aitoroses/telar/issues/671)) ([279919c](https://github.com/aitoroses/telar/commit/279919c1b0d58de0f28b21bfb8a29db2f39a4790)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
+
+### Bug Fixes
+
+* **attach:** report failed launches on macOS ([#669](https://github.com/aitoroses/telar/issues/669)) ([fac1717](https://github.com/aitoroses/telar/commit/fac1717e84d25afc3b602e1e19328e16c4ac8a20)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+* **release:** refactor commits cut a release ([#666](https://github.com/aitoroses/telar/issues/666)) ([c3acb36](https://github.com/aitoroses/telar/commit/c3acb3662fa8e4bc37417397bcf1cfdc9e196985)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+* **view:** show a withdrawn or cancelled case as cancelled ([#668](https://github.com/aitoroses/telar/issues/668)) ([e41303b](https://github.com/aitoroses/telar/commit/e41303bfb268a9757666533c4c52e93dba73d761)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
+
+### Performance Improvements
+
+* **files:** bound concurrent directory scans for status ([#670](https://github.com/aitoroses/telar/issues/670)) ([e16aab8](https://github.com/aitoroses/telar/commit/e16aab88bd83e6e3a0888bcba81e5c8aa6bc7e26))
+
 ## [6.40.0](https://github.com/aitoroses/telar/compare/v6.39.0...v6.40.0) (2026-12-13)
 
 
