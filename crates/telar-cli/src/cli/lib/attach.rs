@@ -211,10 +211,7 @@ fn run_held(
     at: (&SeatRef, &str),
     hold: &mut SeatHoldFile,
 ) -> Result<(), String> {
-    let locked = wait_until_ready(ac.home, ac.sid, hold.pid)?;
-    t.sync_from_store(slice::from_ref(ac.cfg.spec.cases()))?;
-    attach_ok(&t.engine, ac.home, ac.sid)?;
-    drop(locked);
+    drop(authorized(ac, t, hold.pid)?);
     let (p, sess) = pick_session(ac, t, &at.0.role)?;
     let after = now_utc_ms()?;
     hold.attached_at_ms = Some(after);
@@ -224,8 +221,14 @@ fn run_held(
     let ws = ws.display().to_string();
     let base = json!({ "runtime": p.runtime, "profile": pv, "session": sess, "workspace": ws });
     exec_attach(ac, t, at, (&base, hold))?;
-    let _locked = wait_until_ready(ac.home, ac.sid, hold.pid)?;
+    let _locked = authorized(ac, t, hold.pid)?;
     record_attach_work(ac, t, (&p, &sess), (&base, after, now_utc_ms()?))
+}
+
+fn authorized(ac: &AttachCtx<'_>, t: &mut OpenedTrail, pid: u32) -> Result<SeatGuard, String> {
+    let locked = wait_until_ready(ac.home, ac.sid, pid)?;
+    t.sync_from_store(slice::from_ref(ac.cfg.spec.cases()))?;
+    attach_ok(&t.engine, ac.home, ac.sid).map(|()| locked)
 }
 
 fn exec_attach(

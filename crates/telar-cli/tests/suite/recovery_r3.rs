@@ -1,12 +1,14 @@
 #[cfg(test)]
 mod tests {
+    use crate::attach::tests::{combined_out, wait_for_trail_hold};
     use crate::recovery_fixture::tests::{
-        SEAT, T0, Team, assert_blocked, close_seat, committed_a3, ended, files, ids, passes,
-        prompts, read_json, restarts, seat_prompts, seed_working, state_file, state_files, team,
-        told, works,
+        SEAT, T0, Team, assert_blocked, close, close_seat, committed_a3, edit_file, ended, files,
+        ids, pass, passes, prompts, read_json, restarts, seat_prompts, seed_working, session,
+        state_file, state_files, team, told, works,
     };
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use serde_json::{Value, json};
-    use std::fs::{self, OpenOptions};
+    use std::fs::{self, File, OpenOptions};
     use std::io::Write as _;
     use std::path::PathBuf;
     use std::thread;
@@ -68,6 +70,107 @@ mod tests {
         );
         assert!(!root_sentinel(&t, SEAT).exists());
         assert!(!seat_file.exists());
+    }
+
+    fn fresh_fifo(path: &PathBuf, keep: &PathBuf) {
+        let staged = path.with_extension("fifo");
+        mkfifo(&staged);
+        fs::hard_link(&staged, keep).unwrap();
+        fs::rename(&staged, path).unwrap();
+    }
+
+    struct FifoReads<'a> {
+        t: &'a Team,
+        content: String,
+        stop: AtomicBool,
+        current: AtomicUsize,
+    }
+
+    impl FifoReads<'_> {
+        fn path(&self) -> PathBuf {
+            self.t.w.xdg[2].join("telar/acme/stuck-notices.json")
+        }
+
+        fn keep(&self, at: usize) -> PathBuf {
+            self.t.w.dir.join(format!("notices-{at}.fifo"))
+        }
+
+        fn next_reader(&self) -> Option<File> {
+            let at = self.current.load(Ordering::SeqCst);
+            let reader = OpenOptions::new().write(true).open(self.keep(at)).unwrap();
+            if self.stop.load(Ordering::SeqCst) {
+                return None;
+            }
+            let next = at.checked_add(1)?;
+            fresh_fifo(&self.path(), &self.keep(next));
+            self.current.store(next, Ordering::SeqCst);
+            Some(reader)
+        }
+
+        fn serve(&self, exposed_now: impl Fn() -> bool) -> bool {
+            let mut exposed = false;
+            while let Some(mut reader) = self.next_reader() {
+                exposed |= exposed_now();
+                reader.write_all(self.content.as_bytes()).unwrap();
+            }
+            exposed
+        }
+
+        fn finish(&self) {
+            self.stop.store(true, Ordering::SeqCst);
+            drop(fs::read(self.keep(self.current.load(Ordering::SeqCst))).unwrap());
+        }
+    }
+
+    fn assert_removal_holds_the_seat(t: &Team, run: impl FnOnce()) {
+        fs::write(root_sentinel(t, SEAT), SEAT).unwrap();
+        let notices = t.w.xdg[2].join("telar/acme/stuck-notices.json");
+        let reads = FifoReads {
+            t,
+            content: fs::read_to_string(&notices).unwrap_or_else(|_| String::from("{}")),
+            stop: AtomicBool::new(false),
+            current: AtomicUsize::new(0),
+        };
+        drop(fs::remove_file(&notices));
+        fresh_fifo(&reads.path(), &reads.keep(0));
+        let seat_file = state_file(t, "seats", SEAT);
+        let exposed_now = || {
+            let free = seat_lock(t).is_some();
+            free && !seat_file.exists() && root_sentinel(t, SEAT).exists()
+        };
+        let exposed = thread::scope(|s| {
+            let server = s.spawn(|| reads.serve(exposed_now));
+            run();
+            reads.finish();
+            server.join().unwrap()
+        });
+        assert!(reads.current.into_inner() > 0);
+        let removing = "a writer took the seat lock while the root was still being removed";
+        assert!(!exposed, "{removing}");
+        assert!(!root_sentinel(t, SEAT).exists() && !seat_file.exists());
+    }
+
+    #[test]
+    fn a_writer_arriving_during_closed_seat_removal_finds_the_seat_held() {
+        let t = team("r3-sweep-removal", &[ended("end_turn", 100)], None, 1);
+        passes(&t, &[T0]);
+        let mut warm = session(&t);
+        let mut err = Vec::new();
+        pass(&t, (&mut warm, T0 + 1_000), &mut err);
+        close_seat(&t, SEAT);
+        assert_removal_holds_the_seat(&t, || pass(&t, (&mut warm, T0 + 10_000), &mut err));
+        let stderr = close(&t, warm, &mut err);
+        assert!(!stderr.contains("CONFLICT"), "{stderr}");
+    }
+
+    #[test]
+    fn a_writer_arriving_during_displaced_seat_settlement_finds_the_seat_held() {
+        let t = team("r3-settle-removal", &[ended("end_turn", 100)], None, 1);
+        passes(&t, &[T0]);
+        edit_file(&t, "installation.ts", ("by: \"case\"", "by: \"all\""));
+        let mut stderr = String::new();
+        assert_removal_holds_the_seat(&t, || stderr = passes(&t, &[T0 + 10_000]));
+        assert!(!stderr.contains("CONFLICT"), "{stderr}");
     }
 
     #[test]
@@ -164,5 +267,32 @@ mod tests {
         let err = passes(&t, &[T0 + 50_000]);
         assert!(!err.contains("STATE_ERROR"), "{err}");
         assert!(!seat_file.exists());
+    }
+
+    #[test]
+    fn a_held_seat_with_unsupported_state_is_refused_while_its_peer_advances() {
+        let turns = [ended("max_tokens", 100), ended("end_turn", 200)];
+        let t = team("r3-held-unsupported", &turns, None, 2);
+        let (seat_file, text) = unsupported(&t);
+        assert_local(&t, &[T0], (&seat_file, &text));
+        assert_eq!((seat_prompts(&t, SEAT), seat_prompts(&t, SEAT_2)), (0, 1));
+        let mut warm = session(&t);
+        let mut err = Vec::new();
+        let out = thread::scope(|s| {
+            let attach = s.spawn(|| t.w.telar().args(["attach", SEAT]).output().unwrap());
+            wait_for_trail_hold(&t.w);
+            for at in [T0 + 10_000, T0 + 20_000] {
+                pass(&t, (&mut warm, at), &mut err);
+            }
+            attach.join().unwrap()
+        });
+        let text_out = combined_out(&out);
+        assert!(!out.status.success(), "{text_out}");
+        let refused =
+            text_out.contains("ATTACH_BLOCKED") && text_out.contains("invalid seat state");
+        assert!(refused, "{text_out}");
+        assert_eq!(fs::read_to_string(&seat_file).unwrap(), text);
+        assert_eq!((seat_prompts(&t, SEAT), seat_prompts(&t, SEAT_2)), (0, 2));
+        close(&t, warm, &mut err);
     }
 }

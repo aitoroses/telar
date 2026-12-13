@@ -7,7 +7,8 @@ mod tests {
     use super::super::draft::{TrailMode, open_home_trail};
     use super::super::home::{CliEnv, InstallationHome, Terminal};
     use super::super::host::{HostSession, ensure_trail_initialized, load_host_state};
-    use super::super::host_runner_test::unresolved_launch_crash::add_machine;
+    use super::super::host_lease::{Admission, Request, acquire};
+    use super::super::host_runner_test::unresolved_launch_crash::{add_machine, run_pass};
     use super::super::seat_hold::with_trail;
     use serde_json::{Value, json};
     use std::fs;
@@ -816,6 +817,32 @@ for raw in sys.stdin:
         assert_eq!(again["firstFailedAtMs"], failed["firstFailedAtMs"]);
     }
 
+    fn outstanding_lease(t: &Team, machine: &InstallationHome, now: i64) -> Value {
+        run_pass(&t.dir.parent().unwrap().join("machine"), machine, now);
+        let loaded = load_host_state(&t.dir).unwrap();
+        let profiles = loaded.config.seating.effective_profiles("reviewer");
+        let req = Request {
+            home: &t.home,
+            machine: "machine",
+            seat: "s-000001",
+            now,
+            profiles: profiles.iter().enumerate().collect(),
+        };
+        let mut state = t.home.read_seat_state("s-000001").unwrap();
+        assert!(matches!(
+            acquire(&req, &mut state),
+            Ok(Admission::Granted(0))
+        ));
+        serde_json::to_value(state.lease).unwrap()
+    }
+
+    fn lease_phase(machine: &InstallationHome, case: &str) -> String {
+        let opened = open_home_trail(machine, TrailMode::ReadOnly).unwrap();
+        let mut leases = opened.engine.case_snapshots();
+        let lease = leases.find(|s| s.id().as_str() == case).unwrap();
+        lease.state().as_str().to_owned()
+    }
+
     #[test]
     fn a_limited_launch_whose_lease_deadline_differs_blocks_and_keeps_the_lease() {
         let t = team(
@@ -824,7 +851,7 @@ for raw in sys.stdin:
             None,
             1,
         );
-        let (_machine, at) = add_machine(t.dir.parent().unwrap(), &t.env, &t.dir);
+        let (machine, at) = add_machine(t.dir.parent().unwrap(), &t.env, &t.dir);
         edit_config(
             &t,
             "reviewer: { mode:",
@@ -853,13 +880,18 @@ for raw in sys.stdin:
         let saved = &state["profileRetryAfterMs"]["telar.std/runtime/acp/1@acct-u"];
         let saved: i64 = serde_json::from_value(saved.clone()).unwrap();
         seed_working(&t, 0, &launch_record(&t, 0), 0);
+        let lease = outstanding_lease(&t, &machine, at + 6_000);
+        let case = lease["case"].as_str().unwrap().to_owned();
         edit_json(&state_file(&t, "seats"), |s| {
-            s["lease"] = held;
+            s["lease"] = lease;
             s["lease"]["limitedUntil"] = json!(saved + 1);
         });
         let before = files(&t);
+        assert_eq!(lease_phase(&machine, &case), "granted");
         let unsaved = "sess-a:turn-1 was limited and its cooldown was not saved";
-        for err in [at + 10_000, at + 20_000].map(|at| passes(&t, &[at])) {
+        for at in [at + 10_000, at + 20_000] {
+            let err = passes(&t, &[at]);
+            assert_eq!(lease_phase(&machine, &case), "granted");
             assert_blocked(&t, &before, &err, unsaved);
         }
         assert_eq!(ids(&t).len(), 1);

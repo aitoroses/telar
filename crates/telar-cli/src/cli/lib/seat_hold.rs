@@ -1,13 +1,13 @@
 use super::draft::{OpenedTrail, engine_err};
 use super::home::{InstallationHome, state_err};
-use super::seat_state::write_seat_state;
+use super::seat_state::{is_seat_local, write_seat_state};
 use super::turn_pool::{CancelReason, TurnPool};
 use core::slice;
 use serde::{Deserialize, Serialize};
 use telar_core::protocol::CasesSpec;
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_powers::files::FilesError;
-use telar_powers::process::is_pid_alive;
+use telar_powers::process::{is_pgid_gone, is_pid_alive};
 use telar_std::host::{RunnerState, SeatRunnerState, TurnRecord, seat_held_surface, set_seat_held};
 use telar_view::doc::StatusHeldDoc;
 
@@ -184,8 +184,11 @@ pub(super) fn sweep_seat_holds(
 }
 
 fn launch_unproven(h: &InstallationHome, seat: &str) -> Result<bool, String> {
-    let state = h.read_seat_state(seat)?;
-    Ok(state.launch_unresolved || state.active_pgid.is_some())
+    let state = match h.read_seat_state(seat) {
+        Err(e) if is_seat_local(&e) => return Ok(false),
+        state => state?,
+    };
+    Ok(state.launch_unresolved || state.active_pgid.is_some_and(|g| !is_pgid_gone(g)))
 }
 
 fn mark_hold_ready(h: &InstallationHome, seat: &str) -> Result<(), String> {

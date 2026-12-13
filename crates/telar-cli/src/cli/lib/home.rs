@@ -1150,7 +1150,6 @@ impl InstallationHome {
     }
 
     pub(super) fn clean_seat_private_state(&self, seat: &str) -> Result<(), String> {
-        remove_seat_state(self, seat)?;
         [
             self.remove_turn(seat),
             self.remove_seat_hold(seat),
@@ -1161,7 +1160,7 @@ impl InstallationHome {
         ]
         .into_iter()
         .find_map(Result::err)
-        .map_or(Ok(()), Err)
+        .map_or_else(|| remove_seat_state(self, seat), Err)
     }
 
     pub(super) fn tracked_seat_state_ids(&self) -> Result<BTreeSet<String>, String> {

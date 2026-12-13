@@ -103,7 +103,7 @@ sys.exit(cfg.get("exitCode", 0))
             .success();
     }
 
-    fn read_fifo_signal(path: &Path) {
+    pub(crate) fn read_fifo_signal(path: &Path) {
         let mut buf = String::new();
         fs::File::open(path)
             .unwrap()
@@ -111,7 +111,7 @@ sys.exit(cfg.get("exitCode", 0))
             .unwrap();
     }
 
-    struct FifoGuard(PathBuf);
+    pub(crate) struct FifoGuard(pub(crate) PathBuf);
     impl Drop for FifoGuard {
         fn drop(&mut self) {
             drop(OpenOptions::new().write(true).open(&self.0).unwrap());
@@ -239,7 +239,7 @@ sys.exit(cfg.get("exitCode", 0))
             .any(|e| e["method"] == "session/load" && e["params"]["sessionId"] == sid)
     }
 
-    fn blocking_resume_world(name: &str, session_id: &str) -> (World, PathBuf, PathBuf) {
+    pub(crate) fn blocking_resume_world(name: &str, session_id: &str) -> (World, PathBuf, PathBuf) {
         let w = World::new(name);
         let (enter_r, rel_r) = (w.dir.join("enter-r.fifo"), w.dir.join("rel-r.fifo"));
         mkfifo(&enter_r);
