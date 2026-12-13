@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.35.0](https://github.com/aitoroses/telar/compare/v6.34.0...v6.35.0) (2026-12-13)
+
+
+### Features
+
+* **sdk,cli:** runtime:resume-cmd gets the held seat and a read+roots context ([#544](https://github.com/aitoroses/telar/issues/544) Part 9 P2) ([#643](https://github.com/aitoroses/telar/issues/643)) ([3954dd3](https://github.com/aitoroses/telar/commit/3954dd30cddf123eb0c8212ed65db221c1a51cfd))
+
 ## [6.34.0](https://github.com/aitoroses/telar/compare/v6.33.0...v6.34.0) (2026-12-13)
 
 
