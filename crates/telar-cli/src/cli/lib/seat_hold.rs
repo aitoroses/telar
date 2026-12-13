@@ -114,13 +114,9 @@ pub(super) fn mark_working_unless_held(
     let sid = SeatId::new(seat).map_err(|e| format!("HOST_ERROR: {e}"))?;
     with_trail(t, cs, |tr| {
         let free = live_seat_hold(tr, h, &sid)?.is_none();
-        (state.last_state, state.in_flight_cases) = if free {
-            (RunnerState::Working, cases)
-        } else {
-            (RunnerState::Idle, Vec::new())
-        };
-        write_seat_state(h, seat, state)?;
         if free {
+            (state.last_state, state.in_flight_cases) = (RunnerState::Working, cases);
+            write_seat_state(h, seat, state)?;
             h.write_turn(rec)?;
         }
         Ok(free)
@@ -189,7 +185,9 @@ pub(super) fn sweep_seat_holds(
 
 fn launch_unproven(h: &InstallationHome, seat: &str) -> Result<bool, String> {
     let state = h.read_seat_state(seat)?;
-    Ok(state.launch_unresolved || state.active_pgid.is_some())
+    Ok(state.launch_unresolved
+        || state.active_pgid.is_some()
+        || state.completion_conflict.is_some())
 }
 
 fn mark_hold_ready(h: &InstallationHome, seat: &str) -> Result<(), String> {

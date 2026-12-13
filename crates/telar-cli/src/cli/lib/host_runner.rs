@@ -1,3 +1,8 @@
+use self::turn_identity::{
+    Gate, carried_prior, checked_slot, launch_guard, profile_session_ref, recover_dispatched_turn,
+    seat_has_runtime_provenance, settle_gate,
+};
+pub(super) use self::turn_identity::{TurnGuard, hold_seat_recovery, sweep_ended_seats};
 pub(super) use self::turn_pass::run_seat_turn_pass;
 use self::turn_pass::{
     adopt_collected_turn, drained_inbox_prior, is_interrupted_launch, is_read_retry_held,
@@ -50,6 +55,8 @@ use telar_std::host::{
 use telar_std::observe::{ObserverAnswer, parse_observer_answer};
 use telar_store::sqlite::SqliteTrailStore;
 
+#[path = "turn_identity.rs"]
+mod turn_identity;
 #[path = "turn_pass.rs"]
 mod turn_pass;
 
@@ -821,54 +828,6 @@ fn is_seat_ended_in_trail(engine: &Engine<SqliteTrailStore, ManualClock>, seat: 
         .is_some_and(|rec| rec.as_active().is_none())
 }
 
-fn can_delete_seat_root(home: &InstallationHome, seat: &str) -> bool {
-    read_seat_state(home, seat).is_ok_and(|state| {
-        state.lease.is_none()
-            && !state.launch_unresolved
-            && state.active_pgid.is_none_or(is_pgid_gone)
-    })
-}
-
-pub(super) fn sweep_ended_seat_roots_for_engine(
-    engine: &Engine<SqliteTrailStore, ManualClock>,
-    home: &InstallationHome,
-    turns: &TurnPool,
-) -> Result<(), String> {
-    home.sweep_ended_seat_roots(|seat| {
-        !turns.contains(seat)
-            && is_seat_ended_in_trail(engine, seat)
-            && can_delete_seat_root(home, seat)
-    })
-}
-
-fn cleanup_safe(home: &InstallationHome, seat: &str) -> Result<bool, String> {
-    let mut state = read_seat_state(home, seat)?;
-    Ok(state.lease.is_none() || reconcile_active_launch(home, (seat, None), &mut state)?.is_none())
-}
-
-pub(super) fn sweep_closed_seat_state(
-    engine: &Engine<SqliteTrailStore, ManualClock>,
-    home: &InstallationHome,
-    turns: &TurnPool,
-) -> Result<(), String> {
-    let mut first_err = None;
-    for seat in home.tracked_seat_state_ids()? {
-        if !turns.contains(&seat)
-            && is_seat_ended_in_trail(engine, &seat)
-            && cleanup_safe(home, &seat)?
-            && can_delete_seat_root(home, &seat)
-            && let Err(err) = home.clean_seat_private_state(&seat)
-            && !is_seat_busy(&err)
-        {
-            first_err.get_or_insert(err);
-        }
-    }
-    if let Err(err) = sweep_ended_seat_roots_for_engine(engine, home, turns) {
-        first_err.get_or_insert(err);
-    }
-    first_err.map_or(Ok(()), Err)
-}
-
 struct CleanupCtx<'a> {
     config: &'a HostConfig,
     home: &'a InstallationHome,
@@ -912,22 +871,6 @@ fn is_manual_in_seating(seating: &SeatingConfig, role: &str) -> bool {
         .roles
         .get(role)
         .is_some_and(|r| r.mode == SeatingMode::Manual)
-}
-
-fn seat_has_runtime_provenance(rec: &SeatRecord, state: &SeatRunnerState) -> bool {
-    let get = |k: &str| {
-        NonEmptyString::new(k)
-            .ok()
-            .and_then(|key| rec.holder().get(&key))
-            .map(NonEmptyString::as_str)
-    };
-    if get("runner").is_some() {
-        return false;
-    }
-    if !state.profile_sessions.is_empty() {
-        return true;
-    }
-    get("runtime").is_some_and(|rt| rt.contains("/runtime/")) && get("account").is_some()
 }
 
 fn seat_is_runner_runtime_migrated(
@@ -1451,39 +1394,6 @@ fn unproven_exit_episode(seat: &str, guard: ActiveLaunchGuard) -> String {
     }
 }
 
-fn clear_unproven_exit_turn(home: &InstallationHome, seat: &str) -> Result<(), String> {
-    if home
-        .read_turn(seat)?
-        .is_some_and(|rec| matches!(rec.reason, Some(StuckReason::TurnExitUnproven { .. })))
-    {
-        home.remove_turn(seat)?;
-        home.clear_stuck_notice(seat)?;
-    }
-    Ok(())
-}
-
-fn reconcile_active_launch(
-    home: &InstallationHome,
-    (seat, owned): (&str, Option<u32>),
-    state: &mut SeatRunnerState,
-) -> Result<Option<ActiveLaunchGuard>, String> {
-    if state.launch_unresolved {
-        return Ok(Some(ActiveLaunchGuard::Unresolved));
-    }
-    let Some(pgid) = state.active_pgid.filter(|pgid| owned != Some(*pgid)) else {
-        host_lease::release(home, seat, state)?;
-        return Ok(None);
-    };
-    if is_pgid_gone(pgid) {
-        state.active_pgid = None;
-        write_seat_state(home, seat, state)?;
-        host_lease::release(home, seat, state)?;
-        clear_unproven_exit_turn(home, seat)?;
-        return Ok(None);
-    }
-    Ok(Some(ActiveLaunchGuard::LivePgid(pgid)))
-}
-
 type UnprovenWork<'a> = (
     Vec<String>,
     Option<String>,
@@ -1497,7 +1407,7 @@ fn record_unproven_exit_stuck(
     (cases, digest, work, session): UnprovenWork<'_>,
 ) -> Result<Option<PendingStuckNotice>, String> {
     let episode = unproven_exit_episode(seat, guard);
-    let prev = home.read_turn(seat)?;
+    let prev = checked_slot(home, seat)?;
     let already = prev.as_ref().is_some_and(|p| {
         p.phase == TurnPhase::Stuck && p.notified_episode.as_deref() == Some(episode.as_str())
     }) || has_delivered_stuck_notice(home, seat, &episode)?;
@@ -1527,6 +1437,7 @@ fn record_unproven_exit_stuck(
         reason: Some(reason.clone()),
         notified_episode: Some(episode.clone()),
         started_at_ms: None,
+        prior: carried_prior(prev),
     };
     home.write_turn(&record)?;
     Ok((!already).then(|| PendingStuckNotice {
@@ -1559,7 +1470,13 @@ where
     let role = record.role().as_str().to_owned();
     let binding = record.binding().clone();
     let mut state = read_seat_state(ctx.home, sid.as_str())?;
-    if let Some(guard) = reconcile_active_launch(ctx.home, (sid.as_str(), None), &mut state)? {
+    let stores = (trail.engine.store(), ctx.home);
+    let guard = match settle_gate(stores, (sid, record), (&mut state, &mut *err))? {
+        Gate::Proceed => None,
+        Gate::Unproven(guard) => Some(guard),
+        Gate::Blocked => return Ok(()),
+    };
+    if let Some(guard) = guard {
         let cases = seat_case_strings(&trail.engine.seat_cases(sid));
         let notice = record_unproven_exit_stuck(
             ctx.home,
@@ -1572,6 +1489,7 @@ where
         }
         return Ok(());
     }
+    host_lease::release(ctx.home, sid.as_str(), &mut state)?;
     let cleanup = if let Some((ref_id, cleanup)) = ending_ref(ctx.home, trail, sid)? {
         if !end_live_seat(ctx, (trail, err), (sid, role, binding), (&ref_id, policy))? {
             return Ok(());
@@ -1927,10 +1845,10 @@ fn runtime_idle_snapshot(ctx: &SeatPassCtx<'_>, id: &str, completed_turns: u64) 
 
 fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let mut state = read_seat_state(ctx.home, &ctx.seat.id)?;
-    let seat = (ctx.seat.id.as_str(), ctx.turns.idle_pgid(&ctx.seat.id));
-    if let Some(guard) = reconcile_active_launch(ctx.home, seat, &mut state)? {
+    if let Some(guard) = recover_dispatched_turn(ctx, &mut state)? {
         return mark_turn_exit_unproven(ctx, &state, guard);
     }
+    host_lease::release(ctx.home, &ctx.seat.id, &mut state)?;
     let sref = seat_ref(ctx, &mut state)?;
     let now = ctx.clock.now_utc_ms();
     let (backed_off, has_error) = seat_backoff_status(ctx, now.as_i64())?;
@@ -1978,31 +1896,6 @@ enum ProfileTurnStep {
         reason: String,
         runner_ref: String,
     },
-}
-
-fn profile_session_ref(
-    ctx: &SeatPassCtx<'_>,
-    state: &SeatRunnerState,
-    profile: &ProfileConfig,
-) -> Option<String> {
-    if let Some(found) = state.profile_sessions.get(&profile.key()) {
-        return Some(found.clone());
-    }
-    if !state.profile_sessions.is_empty() {
-        return None;
-    }
-    let seat_id = SeatId::new(ctx.seat.id.as_str()).ok()?;
-    let holder = ctx.trail.engine.seats().get(&seat_id)?.holder();
-    let get = |k: &str| NonEmptyString::new(k).ok().and_then(|key| holder.get(&key));
-    let ref_val = get("ref")?.as_str();
-    if get("runner").is_some() {
-        return None;
-    }
-    let rt = get("runtime").map(NonEmptyString::as_str);
-    let acct = get("account").map(NonEmptyString::as_str);
-    let matches = (rt == Some(profile.runtime.as_str()) && acct == Some(profile.account.as_str()))
-        || (rt.is_none() && acct.is_none() && ctx.profiles.len() == 1);
-    matches.then(|| ref_val.to_owned())
 }
 
 fn is_profile_cooled_down(state: &SeatRunnerState, profile: &ProfileConfig, now_ms: i64) -> bool {
@@ -2233,6 +2126,7 @@ fn start_next_profile(
 ) -> Result<(), SeatPassError> {
     let len = ctx.profiles.len();
     let start = state.active_profile_index.checked_rem(len).unwrap_or(0);
+    launch_guard(ctx, state)?;
     for offset in 0..len {
         if let Some(guard) = current_unproven_launch(state, ctx.turns.idle_pgid(&ctx.seat.id)) {
             return mark_turn_exit_unproven(ctx, state, guard);
@@ -2365,6 +2259,7 @@ fn execute_one_profile_turn(
         }
     };
     pin_lease_account(&mut req, state, profile);
+    let guard = Some(launch_guard(ctx, state)?);
     let start_seq = trail_head_seq(&ctx.trail.engine)?;
     let begun = begin_runtime_turn(ctx, state, (sref.as_deref(), digest, tb), (&woken, rec_opt));
     let Some(rec) = begun? else {
@@ -2376,6 +2271,7 @@ fn execute_one_profile_turn(
         profile_key: profile.key(),
         state: state.clone(),
         live: ctx.config.seating.is_live(&ctx.seat.role),
+        guard,
     };
     let meta = TurnMeta {
         seat: ctx.seat.clone(),
@@ -2416,6 +2312,10 @@ fn collect_runtime_turn(
     (state.lease, meta.rec.thread) = (meta.lease.take(), done.created.unwrap_or(meta.rec.thread));
     if let Some(guard) = current_unproven_launch(&state, owned) {
         return mark_turn_exit_unproven(ctx, &state, guard);
+    }
+    if let Some(refused) = done.refused {
+        host_lease::release(ctx.home, &ctx.seat.id, &mut state)?;
+        return Err(SeatPassError::Runner(refused));
     }
     let held = (&mut state, done.cancelled);
     let step = finish_collected_turn(ctx, &meta, held, (meta.rec.clone(), done.out));

@@ -6,7 +6,7 @@ use super::config::{ProfileConfig, SeatingConfig};
 use super::crash_seam_test::crash_seam::drive_with_crash_plan as drive_runtime_turn;
 use super::home::InstallationHome;
 use super::host::HostMode;
-use super::host_runner::ActiveSeatInfo;
+use super::host_runner::{ActiveSeatInfo, TurnGuard};
 use super::seat_state::{write_seat_state, write_seat_state_while};
 #[cfg(test)]
 use super::turn_pool_test::write_gate::stall_write;
@@ -47,6 +47,7 @@ pub(super) struct WorkerTurn {
     pub profile_key: String,
     pub state: SeatRunnerState,
     pub live: bool,
+    pub guard: Option<TurnGuard>,
 }
 
 pub(super) struct TurnMeta {
@@ -69,6 +70,7 @@ pub(super) struct WorkerDone {
     pub out: Result<AcpRunOut, String>,
     pub cancelled: Option<CancelReason>,
     pub adapter: Option<IdleAdapter>,
+    pub refused: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +208,7 @@ pub(super) struct TurnPool {
     idle: BTreeMap<String, IdleAdapter>,
     open_failed: BTreeSet<String>,
     detached: BTreeSet<String>,
+    recovery_pending: BTreeSet<String>,
     done_tx: Sender<()>,
     done_rx: Receiver<()>,
     new_turns: NewTurns,
@@ -221,6 +224,7 @@ impl Default for TurnPool {
             idle: BTreeMap::new(),
             open_failed: BTreeSet::new(),
             detached: BTreeSet::new(),
+            recovery_pending: BTreeSet::new(),
             done_tx,
             done_rx,
             new_turns: NewTurns::Start,
@@ -268,6 +272,7 @@ impl TurnPool {
             created: None,
             open,
             kept: None,
+            refused: None,
         };
         let handle = thread::Builder::new()
             .name(format!("telar-turn-{seat}"))
@@ -351,6 +356,18 @@ impl TurnPool {
             }
         }
         first_err.map_or(Ok(()), Err)
+    }
+
+    pub(super) fn hold_recovery(&mut self, seat: &str) {
+        self.recovery_pending.insert(seat.to_owned());
+    }
+
+    pub(super) fn is_recovery_pending(&self, seat: &str) -> bool {
+        self.recovery_pending.contains(seat)
+    }
+
+    pub(super) fn settle_recovery(&mut self, seat: &str) {
+        self.recovery_pending.remove(seat);
     }
 
     pub(super) fn contains(&self, seat: &str) -> bool {
@@ -521,6 +538,7 @@ struct WorkerHooks {
     created: Option<String>,
     open: Option<OpenAdapter>,
     kept: Option<OpenAdapter>,
+    refused: Option<String>,
 }
 
 impl WorkerHooks {
@@ -544,6 +562,7 @@ impl WorkerHooks {
             out,
             cancelled: self.sent,
             adapter,
+            refused: self.refused,
         }
     }
 
@@ -593,6 +612,15 @@ impl AcpTurnHooks for WorkerHooks {
         self.save(|s| drop(s.profile_sessions.insert(key, sid.to_owned())))?;
         self.created = Some(sid.to_owned());
         Ok(())
+    }
+
+    fn before_prompt(&mut self, session: &str) -> Result<(), String> {
+        let Some(guard) = &self.turn.guard else {
+            return Ok(());
+        };
+        let checked = guard.check(&self.turn.seat, session);
+        self.refused = checked.as_ref().err().cloned();
+        checked
     }
 
     fn cancel_requested(&self) -> bool {

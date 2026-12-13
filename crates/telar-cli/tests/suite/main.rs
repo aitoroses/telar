@@ -40,6 +40,8 @@ mod query_cache_host_cost;
 mod query_cli;
 mod read_power;
 mod readme_walk;
+mod recovery_fixture;
+mod recovery_r1;
 mod replay_explore_cli;
 mod retire_cli;
 mod scenario_network;

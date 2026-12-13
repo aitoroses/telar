@@ -15,8 +15,8 @@ use super::home::{
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
     ActiveSeatInfo, BackoffPolicy, RoutePolicy, build_seat_work, displaced_seat_ids,
-    end_and_settle_seats, observe_check_command, reconcile_gate_stuck_notices, run_seat_turn_pass,
-    sweep_closed_seat_state, sweep_ended_seat_roots_for_engine,
+    end_and_settle_seats, hold_seat_recovery, observe_check_command, reconcile_gate_stuck_notices,
+    run_seat_turn_pass, sweep_ended_seats,
 };
 use super::installation::{CONFIG, LOCK, read_module_in, verify_locked_imports};
 use super::observers::observe_in_installation;
@@ -278,13 +278,10 @@ impl HostSession {
             return Ok(before);
         }
         let plugins = Rc::new(RefCell::new(PluginHost::new(Some(&self.loaded.plugins))));
-        let opened = open_trail_with(
-            &self.home,
-            TrailMode::ReadWriteLazy,
-            plugins,
-            Some(&self.loaded.config.spec),
-        )?;
-        sweep_ended_seat_roots_for_engine(&opened.engine, &self.home, &self.turns)?;
+        let spec = Some(&self.loaded.config.spec);
+        let opened = open_trail_with(&self.home, TrailMode::ReadWriteLazy, plugins, spec)?;
+        hold_seat_recovery(&opened.engine, (&self.loaded.config, &mut self.turns));
+        sweep_ended_seats(&opened.engine, &self.home, (&self.turns, false, err))?;
         self.last_watch = Some(opened.watch_state()?);
         self.opened = Some(opened);
         Ok(0)
@@ -937,7 +934,7 @@ fn close_ended_seats(
         .filter(|sid| !skip.contains(sid) && !turns.cancel(sid.as_str(), CancelReason::SeatEnded))
         .collect();
     if ended.is_empty() {
-        sweep_closed_seat_state(&opened.engine, home, turns)?;
+        sweep_ended_seats(&opened.engine, home, (turns, true, err))?;
         return Ok(0);
     }
     let spawns = end_and_settle_seats(
@@ -950,7 +947,7 @@ fn close_ended_seats(
         ),
         ended_seat_ids,
     )?;
-    sweep_closed_seat_state(&opened.engine, home, turns)?;
+    sweep_ended_seats(&opened.engine, home, (turns, true, err))?;
     Ok(spawns)
 }
 

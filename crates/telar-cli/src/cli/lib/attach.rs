@@ -157,6 +157,9 @@ fn wait_until_ready(h: &InstallationHome, sid: &SeatId, pid: u32) -> Result<(), 
     let st = h.read_seat_state(sid.as_str())?;
     let unproven = st.launch_unresolved || st.active_pgid.is_some_and(|g| !is_pgid_gone(g));
     let err = format!("ATTACH_BLOCKED: the last turn of {sid} has not proven its exit");
+    if let Some(blocked) = st.completion_conflict {
+        return Err(format!("ATTACH_BLOCKED: {blocked}"));
+    }
     if unproven { Err(err) } else { Ok(()) }
 }
 
