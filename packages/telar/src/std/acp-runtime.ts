@@ -1,6 +1,8 @@
 import { parseIsoUtc } from "../iso.js";
 import { defineRuntime, type RuntimePlugin, type TokenUsage } from "../runtime.js";
 import type { StandardSchema } from "../standard-schema.js";
+import { LAYOUT_ROOT_ENV, type TranscriptLayout, isLayout } from "./acp-transcripts.js";
+import { intervalRows, layoutSelector } from "./acp-transcripts.js";
 
 export const ACP_RUNTIME_ID = "telar.std/runtime/acp/1";
 export interface AcpModelPrice {
@@ -17,6 +19,7 @@ export interface AcpRuntimeCfg {
   readonly model?: string | undefined;
   readonly pricing?: Readonly<Record<string, AcpModelPrice>> | undefined;
   readonly transcriptDir?: string | undefined;
+  readonly transcriptLayout?: "claude-project" | "codex-rollout" | undefined;
   readonly resumeCmd?: readonly string[] | undefined;
   readonly timeoutMs?: number | undefined;
 }
@@ -33,6 +36,7 @@ const KEYS = new Set([
   "model",
   "pricing",
   "transcriptDir",
+  "transcriptLayout",
   "resumeCmd",
   "timeoutMs",
 ]);
@@ -52,6 +56,14 @@ function checkMap<T>(raw: unknown, k: string, fn: (v: unknown) => T | undefined)
     v[ek] = val;
   }
   return { v };
+}
+
+function checkLayout(tl: unknown, td: unknown, env: Readonly<Record<string, string>> | undefined) {
+  if (tl === undefined) return undefined;
+  if (!isLayout(tl)) return bad(["transcriptLayout"], '"claude-project" or "codex-rollout"');
+  if (td !== undefined) return bad(["transcriptLayout"], "not with transcriptDir");
+  const rootEnv = LAYOUT_ROOT_ENV[tl];
+  return env?.[rootEnv]?.startsWith("/") ? undefined : bad(["env", rootEnv], "absolute path");
 }
 
 const optNum = (v: unknown): v is number | undefined => v === undefined || isNum(v);
@@ -85,13 +97,17 @@ const acpCfgSchema: StandardSchema<AcpRuntimeCfg> = {
       if (pr && "issues" in pr) return pr;
       if (m !== undefined && !isStr(m)) return bad(["model"], "string");
       if (td !== undefined && !isStr(td)) return bad(["transcriptDir"], "string");
+      const tl = raw["transcriptLayout"];
+      const layoutBad = checkLayout(tl, td, env?.v);
+      if (layoutBad) return layoutBad;
       if (tm !== undefined && !isTimeoutMs(tm))
         return bad(["timeoutMs"], `integer from ${MIN_TIMEOUT_MS} to ${MAX_TIMEOUT_MS}`);
       const [args, model] = [okA ? a : undefined, isStr(m) ? m : undefined];
       const transcriptDir = isStr(td) ? td : undefined;
       const timeoutMs = isTimeoutMs(tm) ? tm : undefined;
       const value = { executable: ex, args, env: env?.v, pricing: pr?.v, model, transcriptDir };
-      return { value: { ...value, timeoutMs, ...(okR ? { resumeCmd: rc } : {}) } };
+      const layout = isLayout(tl) ? { transcriptLayout: tl } : {};
+      return { value: { ...value, ...layout, timeoutMs, ...(okR ? { resumeCmd: rc } : {}) } };
     },
   },
 };
@@ -236,6 +252,14 @@ function readErrorRetryAfter(
   );
 }
 
+function priceRows(
+  rows: readonly { model: string | undefined; token_count: Rec }[],
+  cfg: AcpRuntimeCfg,
+) {
+  const p = priceTurn({ _meta: { quota: { model_usage: rows } } }, undefined, cfg);
+  return { usage: p.hasUsage ? p.usage : undefined, costUsd: p.costUsd };
+}
+
 function parseSince(tr: string | undefined, afterMs: number, cfg: AcpRuntimeCfg) {
   if (!tr) return undefined;
   const rows: { model: string; token_count: Rec }[] = [];
@@ -254,9 +278,7 @@ function parseSince(tr: string | undefined, afterMs: number, cfg: AcpRuntimeCfg)
     const m = (isStr(msg["model"]) && msg["model"]) || cfg.model || "";
     if (isRec(msg["usage"])) rows.push({ model: m, token_count: msg["usage"] });
   }
-  if (!rows.length) return undefined;
-  const p = priceTurn({ _meta: { quota: { model_usage: rows } } }, undefined, cfg);
-  return { usage: p.hasUsage ? p.usage : undefined, costUsd: p.costUsd };
+  return rows.length ? priceRows(rows, cfg) : undefined;
 }
 
 export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = defineRuntime({
@@ -314,8 +336,13 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
     }
     return { kind: "done", session: session ?? "", text, usage, costUsd };
   },
-  transcriptPath: ({ cfg }, session) =>
-    cfg.transcriptDir ? `${cfg.transcriptDir.replace(/\/+$/, "")}/${session}.jsonl` : undefined,
+  transcriptPath({ cfg }, session, _ws, context) {
+    const layout: TranscriptLayout | undefined = cfg.transcriptLayout;
+    if (layout) return context && layoutSelector(layout, cfg.env, session, context.cwd);
+    return cfg.transcriptDir
+      ? `${cfg.transcriptDir.replace(/\/+$/, "")}/${session}.jsonl`
+      : undefined;
+  },
   resumeCmd({ cfg }, session, workspace) {
     if (!cfg.resumeCmd?.length) return undefined;
     const [executable, ...args] = cfg.resumeCmd.map((p) =>
@@ -323,5 +350,23 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
     );
     return executable ? { executable, args, env: cfg.env, cwd: workspace } : undefined;
   },
-  since: ({ cfg }, _s, _w, afterMs, transcript) => parseSince(transcript, afterMs, cfg),
+  since({ cfg }, session, _w, afterMs, transcript, context) {
+    if (!cfg.transcriptLayout) return parseSince(transcript, afterMs, cfg);
+    if (!context || transcript === undefined) return undefined;
+    const rows = intervalRows(
+      cfg.transcriptLayout,
+      transcript,
+      session,
+      afterMs,
+      context,
+      cfg.model,
+    );
+    return (
+      rows &&
+      priceRows(
+        rows.map((r) => ({ ...r, model: r.model ?? cfg.model })),
+        cfg,
+      )
+    );
+  },
 });

@@ -66,3 +66,5 @@ Under [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-def
 ## Amended
 
 2026-12-13, [ADR 0079](0079-telar-status-surface-prints-one-instance-inbox-through-a-surface-plugin.md): `SurfaceInboxItem` gains an `ask` variant and `terminalSurface` lists every open question after its other rows. `telar status --surface <id> [--watch]` calls `surface:inbox` for one instance.
+
+2026-12-13, [ADR 0085](0085-an-attach-prices-one-proven-transcript-interval-for-dynamic-layouts.md): `telar attach` resolves the surface command and the transcript boundary before launch, and `since` takes an optional `{ cwd, throughMs, priorLines }` so an attach prices only the interval it proves.
