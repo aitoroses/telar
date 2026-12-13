@@ -1,5 +1,6 @@
 pub(in super::super) use self::turn_settle::displaced_after_settling;
 use self::turn_settle::{Settle, settle_saving};
+pub(super) use self::turn_stage::stage_collected;
 use super::super::acp_client::turn_work_id;
 use super::super::seat_state::{guard_seat, is_seat_local, read_held};
 use super::super::turn_completion::{Ready, Staged, completion_conflict as conflict, load};
@@ -535,12 +536,12 @@ pub(in super::super) fn attach_ok(
     Err(refuse(blocked))
 }
 
-fn settle_dispatched(
+pub(super) fn settle_dispatched(
     ctx: &mut SeatPassCtx<'_>,
-    sid: &SeatId,
     state: &mut SeatRunnerState,
     ready: &Ready,
 ) -> Result<(), SeatPassError> {
+    let sid = &SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
     let (config, home) = (ctx.config, ctx.home);
     let mut cx = Settle {
         config,
@@ -570,7 +571,7 @@ pub(super) fn recover_dispatched_turn(
         Some(Held::Unproven(guard)) => {
             return mark_turn_exit_unproven(ctx, &state, guard).map(|()| None);
         }
-        Some(Held::Staged(ready)) => settle_dispatched(ctx, &sid, &mut state, &ready)?,
+        Some(Held::Staged(ready)) => settle_dispatched(ctx, &mut state, &ready)?,
         None => {}
     }
     if full {
@@ -607,6 +608,9 @@ pub(super) fn withholds_hold_ready(home: &InstallationHome, seat: &str) -> Resul
 
 #[path = "turn_settle.rs"]
 mod turn_settle;
+
+#[path = "turn_stage.rs"]
+mod turn_stage;
 
 #[cfg(test)]
 #[path = "recovery_r2_barrier_test.rs"]

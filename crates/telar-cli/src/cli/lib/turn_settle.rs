@@ -13,14 +13,14 @@ use telar_core::trail::Work;
 use telar_std::host::{ActiveLease, TurnRecord};
 
 #[cfg(test)]
-use super::super::super::recovery_r2_test::recovery_r2::seam::hit;
+pub(super) use super::super::super::recovery_r2_test::recovery_r2::seam::hit;
 
 #[cfg(not(test))]
 #[expect(
     clippy::unnecessary_wraps,
     reason = "tests stop settlement at each step through the same call"
 )]
-const fn hit(_: &str, _: &str) -> Result<(), String> {
+pub(super) const fn hit(_: &str, _: &str) -> Result<(), String> {
     Ok(())
 }
 

@@ -233,7 +233,7 @@ pub(super) fn launch_runtime_turn(
 ) -> Result<(), SeatPassError> {
     let sref = meta.sref.clone();
     if let Err(e) = ctx.turns.start(meta, worker, launch) {
-        return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e).map(drop);
+        return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e);
     }
     ctx.registry.record_spawn();
     Ok(())

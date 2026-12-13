@@ -43,7 +43,7 @@ pub(super) mod recovery_r2 {
         use std::path::{Path, PathBuf};
         use telar_core::protocol::{canonicalize_json, sha256_hex};
         use telar_core::seat::SeatId;
-        use telar_core::trail::WorkOutcome;
+        use telar_core::trail::{Entry, Fact, TrailStore as _, Work, WorkOutcome};
         use telar_core::world::{ManualClock, TimestampMs};
         use telar_powers::process::ExitCode;
         use telar_scratch::{Scratch, scratch};
@@ -82,6 +82,8 @@ for raw in sys.stdin:
     elif m == "session/prompt":
         open(cnt_path + ".tmp", "w").write(str(idx + 1))
         os.replace(cnt_path + ".tmp", cnt_path)
+        if "jam" in turn:
+            os.makedirs(turn["jam"], exist_ok=True)
         res = {"stopReason": turn.get("stopReason", "end_turn"), "usage": turn["usage"]}
         if "retryAfter" in turn:
             res["retryAfter"] = turn["retryAfter"]
@@ -92,7 +94,7 @@ for raw in sys.stdin:
     sys.stdout.flush()
 "#;
 
-        const INSTALLATION: &str = "import { answer, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from \"telar/spec\";\nimport { acpRuntime } from \"telar/std\";\nconst reviewer = role(\"reviewer\", { view: \"all\" });\nconst ops = defineClass(\"ops\", { authorized: [reviewer] });\nconst empty = contract(\"empty\", {});\nconst review = protocol(\"review\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(reviewer, empty)] })] });\nexport const acme = defineInstallation({ name: \"acme\", runtimes: [acpRuntime], spec: () => installation({ name: \"acme\", roles: [reviewer], classes: [ops], protocols: [review], root: review, roster: { seating: {}, caps: {}, bindings: { reviewer: { by: \"case\" } } } }) });\nexport const { declare, call } = acme;\n";
+        const INSTALLATION: &str = "import { answer, contract, defineClass, defineInstallation, defineRuntime, fields, installation, protocol, role, RuntimeError, step, t, type StandardSchema } from \"telar/spec\";\nimport { acpRuntime } from \"telar/std\";\ntype Cfg = { readonly executable: string; readonly args: readonly string[] };\nconst cfg: StandardSchema<Cfg> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: raw as Cfg }) } };\nconst faulty = defineRuntime({ id: \"acme/runtime/faulty/1\", modes: [\"turn\"], cfg, start({ profile }) { return { transport: \"acp\", executable: profile.cfg.executable, args: [...profile.cfg.args] }; }, outcome() { throw new RuntimeError(\"BOOM\", \"outcome failed\"); } });\nconst reviewer = role(\"reviewer\", { view: \"all\" });\nconst ops = defineClass(\"ops\", { authorized: [reviewer] });\nconst empty = contract(\"empty\", {});\nconst review = protocol(\"review\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(reviewer, empty)] })] });\nexport const acme = defineInstallation({ name: \"acme\", runtimes: [acpRuntime, faulty], spec: () => installation({ name: \"acme\", roles: [reviewer], classes: [ops], protocols: [review], root: review, roster: { seating: {}, caps: {}, bindings: { reviewer: { by: \"case\" } } } }) });\nexport const { declare, call } = acme;\n";
 
         type Turns<'a> = (&'a [Value], Option<&'a [Value]>);
 
@@ -341,6 +343,42 @@ for raw in sys.stdin:
                 reply: None,
                 effects: Effects::Settled { record },
             }))
+        }
+
+        fn seat_work(e: &Entry) -> Option<Work> {
+            let Fact::WorkRecorded { seat_id, work } = e.fact() else {
+                return None;
+            };
+            (seat_id.as_str() == SEAT).then(|| work.clone())
+        }
+
+        pub(in super::super::super) fn charges(t: &Team) -> Vec<Work> {
+            let opened = open_home_trail(&t.home, TrailMode::ReadOnly).unwrap();
+            let entries = opened.engine.store().read_all().unwrap();
+            let checked = entries.into_iter().filter_map(|raw| raw.check().ok());
+            checked.filter_map(|e| seat_work(&e)).collect()
+        }
+
+        pub(in super::super::super) fn notices(t: &Team) -> usize {
+            let opened = open_home_trail(&t.home, TrailMode::ReadOnly).unwrap();
+            let entries = opened.engine.store().read_all().unwrap();
+            let checked = entries.into_iter().filter_map(|raw| raw.check().ok());
+            checked
+                .filter(|e| {
+                    matches!(e.fact(), Fact::MessageRecorded { message_kind, .. } if message_kind.as_str() == "stuck-notice")
+                })
+                .count()
+        }
+
+        pub(in super::super::super) fn try_passes(t: &Team, at_ms: &[i64]) -> String {
+            let (mut session, mut err) = (session(t), Vec::new());
+            for at in at_ms {
+                let clock = ManualClock::new(TimestampMs::new(*at));
+                let passed = session.run_loaded_pass_with_clock(&clock, &mut err);
+                let failed = passed.err().map(|e| format!("PASS_FAILED: {e}\n"));
+                err.extend(failed.unwrap_or_default().into_bytes());
+            }
+            close(t, session, &mut err)
         }
     }
 }
