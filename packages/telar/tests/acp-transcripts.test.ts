@@ -29,9 +29,15 @@ const OLD = "2026-01-02T03:04:05.000Z";
 const IN = "2026-12-13T10:00:01.000Z";
 const LATE = "2026-12-13T11:00:00.000Z";
 const ctx = (priorLines: number) => ({ cwd: TREE, throughMs: AFTER + 60_000, priorLines });
-const jsonl = (rows: readonly object[]) => rows.map((r) => `${JSON.stringify(r)}\n`).join("");
+const jsonl = (rows: readonly (object | string)[]) =>
+  rows.map((r) => `${typeof r === "string" ? r : JSON.stringify(r)}\n`).join("");
 
-const since = (cfg: AcpRuntimeCfg, session: string, prior: object[], fresh: object[]) =>
+const since = (
+  cfg: AcpRuntimeCfg,
+  session: string,
+  prior: (object | string)[],
+  fresh: (object | string)[],
+) =>
   acpRuntime.since?.(
     profile(cfg),
     session,
@@ -50,7 +56,8 @@ const assistant = (id: string, at: string, usage: object, extra: object = {}) =>
   message: { id, model: "model-a", usage },
   ...extra,
 });
-const claude = (prior: object[], fresh: object[]) => since(claudeCfg, "sess-1", prior, fresh);
+const claude = (prior: (object | string)[], fresh: (object | string)[]) =>
+  since(claudeCfg, "sess-1", prior, fresh);
 
 const SID = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
 type Four = readonly [number, number, number, number, number?];
@@ -81,7 +88,8 @@ const turn = (at: string, model = "model-a", cwd = TREE) => ({
 });
 const BASE: Four = [1000, 200, 100, 20];
 const HISTORY = [meta(), turn(OLD), count(OLD, BASE, BASE)];
-const codex = (fresh: object[], prior: object[] = HISTORY) => since(codexCfg, SID, prior, fresh);
+const codex = (fresh: (object | string)[], prior: (object | string)[] = HISTORY) =>
+  since(codexCfg, SID, prior, fresh);
 
 const admit = (cfg: object) => acpRuntime.admitCfg({ executable: "x", ...cfg });
 const path = (cfg: AcpRuntimeCfg, session: string, cwd?: string) =>
@@ -227,19 +235,6 @@ describe("acpRuntime Claude interval pricing", () => {
     expect(mixed).toEqual({ usage: { input: 20, output: 20 }, costUsd: undefined });
   });
 
-  it("prices nothing on a conflicting session or cwd, malformed counts or a malformed line", () => {
-    const ok = assistant("m-1", IN, u(10, 10));
-    expect(claude([], [ok, { ...ok, sessionId: "sess-2", uuid: "x" }])).toBeUndefined();
-    expect(claude([], [ok, { ...ok, cwd: "/elsewhere", uuid: "y" }])).toBeUndefined();
-    expect(claude([], [assistant("m-1", IN, u(-1, 10))])).toBeUndefined();
-    expect(claude([], [assistant("m-1", IN, u(1.5, 10))])).toBeUndefined();
-    const raw = `${jsonl([ok])}{"type":`;
-    expect(
-      acpRuntime.since?.(profile(claudeCfg), "sess-1", "/ws", AFTER, raw, ctx(0)),
-    ).toBeUndefined();
-    expect(claude([{ broken: true }], [])).toBeUndefined();
-  });
-
   it("prices nothing without the interval context or without new usage", () => {
     const tr = jsonl([assistant("m-1", IN, u(10, 10))]);
     expect(acpRuntime.since?.(profile(claudeCfg), "sess-1", "/ws", AFTER, tr)).toBeUndefined();
@@ -259,22 +254,6 @@ describe("acpRuntime Codex interval pricing", () => {
     ]);
     expect(r?.usage).toEqual({ input: 1000, output: 160, cacheRead: 200, thought: 20 });
     expect(r?.costUsd).toBeCloseTo((1000 * 2 + 160 * 10 + 200 * 0.5) / 1e6, 12);
-  });
-
-  it("prices nothing on a reset, a disagreeing last usage, a moved cwd or a foreign session", () => {
-    expect(codex([count(IN, [10, 0, 1, 0])])).toBeUndefined();
-    expect(codex([count(IN, [1600, 300, 180, 30], [1, 0, 1, 0])])).toBeUndefined();
-    expect(
-      codex([turn(IN, "model-a", "/elsewhere"), count(IN, [1600, 300, 180, 30])]),
-    ).toBeUndefined();
-    expect(
-      codex([count(IN, [1600, 300, 180, 30])], [meta("other"), count(OLD, BASE)]),
-    ).toBeUndefined();
-    expect(codex([count(IN, [1600, 300, 180, 30])], [meta(SID, "/elsewhere")])).toBeUndefined();
-    expect(codex([count(IN, [1600, 300, 180, 30])], [])).toBeUndefined();
-    expect(
-      codex([count(IN, [1600, 300, 100, 30])], [meta(), count(OLD, [1600, 400, 100, 30])]),
-    ).toBeUndefined();
   });
 
   it("without a baseline counts only a verified zero origin or a fresh turn's last usage", () => {
@@ -344,14 +323,6 @@ describe("acpRuntime interval pricing withholds USD unless every counted row is 
     expect(claude([], [a, streamed])?.costUsd).toBeCloseTo(290 / 1e6, 12);
   });
 
-  it("requires the exact cwd on session_meta and on every new turn_context", () => {
-    const step = [count(IN, [1100, 200, 110, 20])];
-    const noCwd = { timestamp: OLD, type: "session_meta", payload: { id: SID } };
-    expect(codex(step, [noCwd, turn(OLD), count(OLD, BASE, BASE)])).toBeUndefined();
-    const freshNoCwd = { timestamp: IN, type: "turn_context", payload: { model: "model-a" } };
-    expect(codex([freshNoCwd, ...step])).toBeUndefined();
-  });
-
   it("resets the model at each turn_context to its own or cfg.model, else leaves USD unknown", () => {
     const bare = { timestamp: IN, type: "turn_context", payload: { cwd: TREE } };
     const step = count(IN, [1100, 200, 110, 20]);
@@ -381,23 +352,129 @@ describe("acpRuntime interval pricing withholds USD unless every counted row is 
     const unrated = priced(codexCfg, { "model-a": NO_CACHE_RATES });
     expect(since(unrated, SID, zero, [first])?.costUsd).toBeUndefined();
   });
+});
 
-  it("refuses missing counters, a last usage beyond its total and a bad advance hidden by a later one", () => {
-    const empty = {
-      timestamp: IN,
-      type: "event_msg",
-      payload: { type: "token_count", info: { total_token_usage: {}, last_token_usage: {} } },
-    };
-    expect(codex([turn(IN), empty], [meta()])).toBeUndefined();
-    const partial = { input_tokens: 5, output_tokens: 1 };
-    const noWrites = {
-      ...empty,
-      payload: { ...empty.payload, info: { total_token_usage: partial } },
-    };
-    expect(codex([noWrites])).toBeUndefined();
+const VALID = assistant("v", IN, u(100, 1));
+const usageLine = (body: unknown, extra: object = {}) => ({
+  ...assistant("m", IN, {}),
+  message: { id: "m", model: "model-a", usage: body },
+  ...extra,
+});
+const CLAUDE_MUTATIONS: readonly (readonly [string, object | string])[] = [
+  ["another session", usageLine(u(5, 5), { sessionId: "sess-2" })],
+  ["another cwd", usageLine(u(5, 5), { cwd: "/elsewhere" })],
+  ["an unparsable line", '{"type":"assistant"'],
+  [
+    "usage without an id or uuid",
+    { type: "assistant", timestamp: IN, message: { model: "model-a", usage: u(5, 5) } },
+  ],
+  ["usage that is a number", usageLine(15)],
+  ["usage that is an array", usageLine([])],
+  ["an empty usage", usageLine({})],
+  ["a string counter", usageLine({ input_tokens: "5", output_tokens: 1 })],
+  ["a negative counter", usageLine(u(-5, 1))],
+  ["a fractional counter", usageLine(u(1.5, 1))],
+  ["a missing output counter", usageLine({ input_tokens: 5 })],
+  ["cache_creation that is not an object", usageLine(u(5, 1, { cache_creation: 3 }))],
+  [
+    "cache-write subsets above their stated total",
+    usageLine(
+      u(5, 1, {
+        cache_creation_input_tokens: 10,
+        cache_creation: { ephemeral_5m_input_tokens: 5, ephemeral_1h_input_tokens: 100 },
+      }),
+    ),
+  ],
+  [
+    "thinking tokens above output",
+    usageLine(u(5, 1, { output_tokens_details: { thinking_tokens: 2 } })),
+  ],
+  [
+    "the same id naming another model without usage",
+    { ...VALID, uuid: "u-b", message: { id: "v", model: "model-b" } },
+  ],
+];
+
+describe("acpRuntime Claude line invariants", () => {
+  it("prices the valid row alone", () => {
+    expect(claude([], [VALID])).toEqual({ usage: { input: 100, output: 1 }, costUsd: 210 / 1e6 });
+  });
+
+  it.each(CLAUDE_MUTATIONS)("keeps verified tokens and withholds USD beside %s", (_, line) => {
+    expect(claude([], [VALID, line])).toEqual({
+      usage: { input: 100, output: 1 },
+      costUsd: undefined,
+    });
+  });
+
+  it("normalizes nested thinking tokens into thought, priced once inside output", () => {
+    const row = assistant("t", IN, u(100, 80, { output_tokens_details: { thinking_tokens: 76 } }));
+    const r = claude([], [row]);
+    expect(r?.usage).toEqual({ input: 100, output: 80, thought: 76 });
+    expect(r?.costUsd).toBeCloseTo((100 * 2 + 80 * 10) / 1e6, 12);
+  });
+});
+
+const ADVANCE = [turn(IN), count(IN, [1100, 200, 110, 20], [100, 0, 10, 0])];
+const snap = (info: unknown) => ({
+  timestamp: IN,
+  type: "event_msg",
+  payload: { type: "token_count", info },
+});
+const CODEX_MUTATIONS: readonly (readonly [string, object | string])[] = [
+  ["a turn_context in another cwd", turn(IN, "model-a", "/elsewhere")],
+  [
+    "a turn_context without cwd",
+    { timestamp: IN, type: "turn_context", payload: { model: "model-a" } },
+  ],
+  ["an unparsable line", '{"type":"event_msg"'],
+  ["info that is not an object", snap(5)],
+  ["a missing counter", snap({ total_token_usage: { input_tokens: 1200, output_tokens: 120 } })],
+  [
+    "a non-numeric counter",
+    snap({ total_token_usage: { ...usage([1200, 200, 120, 20]), output_tokens: "120" } }),
+  ],
+  ["a total with more cached than input", count(IN, [1100, 1200, 110, 20])],
+  ["a total that decreases", count(IN, [1000, 200, 100, 20])],
+  ["a last usage that disagrees with its advance", count(IN, [1200, 200, 120, 20], [1, 0, 1, 0])],
+  [
+    "a repeated total whose last input exceeds it",
+    count(IN, [1100, 200, 110, 20], [2000, 0, 0, 0]),
+  ],
+  [
+    "a repeated total whose last claims cache writes",
+    count(IN, [1100, 200, 110, 20], [100, 0, 0, 0, 100]),
+  ],
+  ["an advance with more cached than input", count(IN, [1101, 210, 110, 20])],
+  ["an advance with more cache writes than input", count(IN, [1101, 200, 110, 20, 10])],
+  ["an advance with more reasoning than output", count(IN, [1100, 200, 111, 70])],
+];
+
+describe("acpRuntime Codex line invariants", () => {
+  it("prices the valid advance alone", () => {
+    expect(codex(ADVANCE)).toEqual({ usage: { input: 100, output: 10 }, costUsd: 300 / 1e6 });
+  });
+
+  it.each(CODEX_MUTATIONS)("keeps verified tokens and withholds USD beside %s", (_, line) => {
+    expect(codex([...ADVANCE, line])).toEqual({
+      usage: { input: 100, output: 10 },
+      costUsd: undefined,
+    });
+  });
+
+  it("withholds USD after a contradictory baseline and refuses an impossible first step", () => {
+    const bad = [meta(), turn(OLD), count(OLD, [1000, 1200, 100, 20])];
+    const first = [turn(IN), count(IN, [100, 0, 10, 0], [100, 0, 10, 0])];
+    expect(codex(first, bad)).toEqual({ usage: { input: 100, output: 10 }, costUsd: undefined });
+    expect(codex([turn(IN), count(IN, [100, 90, 1, 0], [50, 0, 1, 0])], [meta()])).toBeUndefined();
     expect(codex([turn(IN), count(IN, [1, 0, 0, 0], [100, 0, 0, 0])], [meta()])).toBeUndefined();
-    const bad = count(IN, [1001, 210, 100, 20]);
-    const good = count(IN, [1101, 210, 100, 20]);
-    expect(codex([bad, good])).toBeUndefined();
+  });
+
+  it("reads nothing from a file whose session_meta does not name the session and cwd", () => {
+    const noCwd = { timestamp: OLD, type: "session_meta", payload: { id: SID } };
+    expect(codex(ADVANCE, [noCwd, turn(OLD), count(OLD, BASE, BASE)])).toBeUndefined();
+    expect(codex(ADVANCE, [meta("other"), turn(OLD), count(OLD, BASE, BASE)])).toBeUndefined();
+    expect(codex(ADVANCE, [meta(SID, "/elsewhere"), count(OLD, BASE, BASE)])).toBeUndefined();
+    expect(codex(ADVANCE, [turn(OLD), count(OLD, BASE, BASE)])).toBeUndefined();
   });
 });

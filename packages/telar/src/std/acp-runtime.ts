@@ -360,20 +360,13 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
   since({ cfg }, session, _w, afterMs, transcript, context) {
     if (!cfg.transcriptLayout) return parseSince(transcript, afterMs, cfg);
     if (!context || transcript === undefined) return undefined;
-    const rows = intervalRows(
-      cfg.transcriptLayout,
-      transcript,
-      session,
-      afterMs,
-      context,
-      cfg.model,
-    );
-    if (!rows) return undefined;
-    const { usage, costUsd } = sumRows(
-      rows.map((r) => [r.model, r.token_count]),
+    const iv = intervalRows(cfg.transcriptLayout, transcript, session, afterMs, context, cfg.model);
+    if (!iv || iv.rows.length === 0) return undefined;
+    const priced = sumRows(
+      iv.rows.map((r) => [r.model, r.token_count]),
       cfg,
       true,
     );
-    return { usage, costUsd };
+    return { usage: priced.usage, costUsd: iv.tainted ? undefined : priced.costUsd };
   },
 });
