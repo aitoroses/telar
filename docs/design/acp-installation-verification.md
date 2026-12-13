@@ -1,12 +1,14 @@
-# ACP Runtime Cutover on the Installation (#544 Parts 2-6)
+# ACP Runtime Cutover on the Installation (#544 Parts 2-6 and Part 9 P4)
 
-This record proves [telar#544](https://github.com/aitoroses/telar/issues/544) Parts 2, 3, 4, 5, 6a, 6b and 6c on the running installation, after its reviewer, builder, verifier and lead roles move from the bb runner (`guild/runner/bb/1`) to the guild ACP runtime (`guild/runtime/acp/1`). The cutover started on guild v0.49.0 and telar 6.26.0 and ended on guild v0.57.4 and telar 6.31.3, after the engine fixes it found. Every output below comes from the running installation, never a scratch installation or a scenario. `$HOME` is normalized to `~`, and no machine or account holder is named.
+This record proves [telar#544](https://github.com/aitoroses/telar/issues/544) Parts 2, 3, 4, 5, 6a, 6b and 6c on the running installation, after its reviewer, builder, verifier and lead roles move from the bb runner (`guild/runner/bb/1`) to the guild ACP runtime (`guild/runtime/acp/1`). The cutover started on guild v0.49.0 and telar 6.26.0 and ended on guild v0.57.4 and telar 6.31.3, after the engine fixes it found. [Part 9 P4](#part-9-p4-every-automated-role-on-the-runtime-2026-12-13) then moved the architect and the chief of staff, and seated the dormant roles, on guild v0.58.0 to v0.58.2 and telar 6.35.1 to 6.35.3. It proves the bb surface with a real User exchange and attach. Every output below comes from the running installation, never a scenario. The one exception is P4's staged config patches, which were checked on scratch copies before the operator applied them. `$HOME` is normalized to `~`, and no machine or account holder is named.
 
-The installation config lives on the host, outside every repository. Seats never edit it: each change below was applied on the host by the User's conductor session, which ran the host-only checks and returned their output. Seats checked everything else with telar verbs (`telar case`, `telar status --json`, `telar replay`). Two exceptions are named where they happen: the rebound builder seat ran `telar check` once to fill its empty release cache, and it read two evidence logs the conductor session wrote on the host.
+The installation config lives on the host, outside every repository. Seats never edit it: each change below was applied on the host by the User's conductor session, which ran the host-only checks and returned their output. Seats checked everything else with telar verbs (`telar case`, `telar status --json`, `telar replay`). Two exceptions are named where they happen: the rebound builder seat ran `telar check` once to fill its empty release cache, and it read two evidence logs the conductor session wrote on the host. In P4 the builder also read the trail, the host's pass log, seat files and native transcripts read-only, and the operator's logs.
 
 The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the table-priced accounting rule used here. [ADR 0071](../adr/0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md) defines the runtime port, and [Runners](../reference/runners.md#runtime-plugins) defines turn lifecycle, profile failover and pricing.
 
 ## Status
+
+The table below is the status of Parts 2-6 as of guild v0.57.4 and telar 6.31.3. Part 9 P4 has [its own verdict](#p4-verdict).
 
 | Part | Role | Done-when | State |
 | --- | --- | --- | --- |
@@ -18,12 +20,12 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 | 6b | verifier | Verifier turns carry outcome and usd | proven: the first verifier turn is recorded `done` with profile, session and usd |
 | 6c | lead | Lead turns carry outcome and usd | proven: five lead turns recorded `done` with one session and usd; no adapter process between turns |
 
-Every role this outcome names runs on `guild/runtime/acp/1`; the bb runner serves the chief of staff and the architect. The inlined cargo target cache entry stays (see [Profiles](#profiles)).
+At the end of Parts 2-6, every role they named ran on `guild/runtime/acp/1`, and the bb runner served the chief of staff and the architect. Since P4 every automated role is on the runtime. The inlined cargo target cache entry stays (see [Profiles](#profiles)).
 
 Findings the cutover surfaced, each in [Failures](#failures):
 
 - Fixed during the cutover: the 60 s turn bound and turns inside the host pass (#612, #616), a cancelled-after-answer turn recorded as `failed` (#623), a seat's empty release cache (#625), `just check` failing in a runtime seat (#626), and the host stalling on a config reload (#627).
-- Open: an unanswered question leaves the User's inbox when the asking seat's next turn ends.
+- Open at the end of Parts 2-6: an unanswered question leaves the User's inbox when the asking seat's next turn ends. On telar 6.35.1 the P4 question stayed open across two later turns of the asking seat until the User replied ([Step 6](#step-6-a-user-exchange-from-bb-d3)).
 
 ## Profiles
 
@@ -1162,6 +1164,23 @@ P4-ATTACH-94914aad
 | 19928 | C1 turn 9 | 04:14:10.153 | 04:17:31.494 | `done` | `guild/runtime/acp/1@claude-primary` | c-000464, c-000520 | 0.7036 |
 
 After the attach, the background prompt continued the same session and recalled what the User typed natively without being given it. D3 holds, with the three gaps above recorded as decided.
+
+### P4 verdict
+
+| Check | Design | Result |
+| --- | --- | --- |
+| Roster inventoried, rollback copy saved before each move | D1 | done: [Step 0](#step-0-baseline-0312-utc), operator snapshots |
+| Architect on the runtime: a design turn, then a duty continuing on its session | D1, D2 | proven: A2 turns 1-3, three `Design` answers |
+| Chief of staff live on `guild/surface/bb/1`: one adapter across prompts | D1, D2 | proven: C1 turns 1-3 on group 3437823 |
+| Dormant roles covered (area, area-architect, topic); gardener and retro refused outside isolation | D1 | configured by step 4a; no duty arose |
+| Reviewer, builder, verifier and lead rechecked with priced duties | D2 | proven: [work since the upgrade](#every-automated-role-on-the-runtime-work-since-the-upgrade) |
+| Orderly restart: exit `0`, adapter group gone, `activePgid` cleared, same session after start | D2 | failed on 6.35.1 ([`telar host --all` dies on SIGTERM](#telar-host---all-dies-on-sigterm)), proven on 6.35.3 |
+| Priced runtime work while bb is unavailable to the host, with no bb runner activity | D2 | proven: C1 turn 18 inside the window |
+| User question and reply across the bb watch, the inbox and the asking seat | D3 | proven: question and reply matched in all three views |
+| Attach: hold on the trail, competing attach refused, automatic release, one priced attach row | D3 | proven, with three gaps decided on c-000455: no linked case (accepted); release dated at attach start and no 1-hour cache-write rate (escalated, not blocking) |
+| Next background prompt recalls the marker on the same session | D3 | proven: C1 turn 9 |
+
+Known gaps that stay open: astra-first routing is deferred, because a codex session's transcript cannot price an attach. The step-1 stop cut a lead turn that was never recorded (0.0633 USD), under the old `KillMode=control-group`. telar#544 stays open; this record cites it and does not close it.
 
 ## Failures
 
