@@ -48,11 +48,11 @@ use telar_scenario::explore::stranded_cases;
 use telar_std::host::{
     RelayRefusal, RunnerOp, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
     SeatRunnerState, SeatWork, SpillDelta, StuckNotice, StuckNoticeToken, StuckReason, StuckTarget,
-    ThreadSnapshot, ThreadStatus, Turn, TurnOutcome, TurnPhase, TurnRecord, WakeFailure, WakeKind,
-    decide_turn, fit_trail_seat, hold_ref, initial_turn_record, initial_wake_kind,
-    normalize_runner_failure, partition_holder, record_report, record_turn_wake_failure,
-    recorded_ref, resolve_stuck_role, runner_backoff_ms, runner_failure_episode, short_digest,
-    start_prompt, stuck_notice_rendered, turn_prompt,
+    ThreadSnapshot, ThreadStatus, Turn, TurnIdentity, TurnOutcome, TurnPhase, TurnRecord,
+    WakeFailure, WakeKind, decide_turn, fit_trail_seat, hold_ref, initial_turn_record,
+    initial_wake_kind, normalize_runner_failure, partition_holder, record_report,
+    record_turn_wake_failure, recorded_ref, resolve_stuck_role, runner_backoff_ms,
+    runner_failure_episode, short_digest, start_prompt, stuck_notice_rendered, turn_prompt,
 };
 use telar_std::observe::{ObserverAnswer, parse_observer_answer};
 use telar_store::sqlite::SqliteTrailStore;
@@ -2486,9 +2486,10 @@ fn handle_wake_failure(
     (digest, error, min_retry_at_ms): (&str, &str, Option<i64>),
 ) -> Result<(), SeatPassError> {
     let cases = seat_case_strings(&ctx.seat.cases);
+    let id = TurnIdentity::of_work(&ctx.seat.work, cases)
+        .map_err(|e| SeatPassError::Host(format!("HOST_ERROR: {e}")))?;
     let WakeFailure { record, notice } =
-        record_turn_wake_failure(prev, &ctx.seat.work, cases, (thread, told_turn), error)
-            .map_err(|e| SeatPassError::Host(format!("HOST_ERROR: {e}")))?;
+        record_turn_wake_failure(prev, id, (thread, told_turn), error);
     let phase = record.phase;
     ctx.home.write_turn(&record)?;
     let norm = normalize_runner_failure(RunnerOp::Wake, error);

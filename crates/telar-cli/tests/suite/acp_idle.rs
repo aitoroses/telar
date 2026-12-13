@@ -198,11 +198,20 @@ export const { declare, call } = acme;
         }
     }
 
-    fn held_turn_with_arrival(w: &World, clock: &mut ManualClock, hold: &UnixListener) {
+    fn note_mid_turn(w: &World) {
+        send_note(w, "c-000001", "arrived mid-turn");
+    }
+
+    fn held_turn_with_arrival(
+        w: &World,
+        clock: &mut ManualClock,
+        hold: &UnixListener,
+        arrive: impl FnOnce(&World),
+    ) {
         let mut session = HostSession::open(world_watch_env(w)).unwrap();
         run_session_pass(&mut session, clock, 10_000);
         let (prompted, _) = hold.accept().unwrap();
-        send_note(w, "c-000001", "arrived mid-turn");
+        arrive(w);
         drop(prompted);
         let mut session = session.join_turns();
         run_session_pass(&mut session, clock, 10_500);
@@ -237,7 +246,7 @@ export const { declare, call } = acme;
         let mut clock = ManualClock::new(TimestampMs::new(1_000));
         assert_eq!(host_passes(&w, &mut clock, &[1_000, 2_000]), 1);
         send_note(&w, "c-000001", "fresh evidence");
-        held_turn_with_arrival(&w, &mut clock, &listener);
+        held_turn_with_arrival(&w, &mut clock, &listener, note_mid_turn);
         assert_eq!(prompt_count(&log), 2);
         assert_eq!(host_passes(&w, &mut clock, &[11_000, 12_000]), 1);
         assert_idle_stop(&w, &mut clock, [13_000, 14_000, 15_000, 16_000], [3, 2]);
@@ -409,11 +418,36 @@ export const { declare, call } = acme;
         let mut clock = ManualClock::new(TimestampMs::new(1_000));
         assert_eq!(host_passes(&w, &mut clock, &[1_000, 2_000]), 1);
         send_note(&w, "c-000001", "fresh evidence");
-        held_turn_with_arrival(&w, &mut clock, &listener);
+        held_turn_with_arrival(&w, &mut clock, &listener, note_mid_turn);
         assert_eq!(next_retry(&w), json!(15_500));
         assert_eq!(host_passes(&w, &mut clock, &[11_000]), 1);
         assert_eq!(prompt_count(&log), 3);
         assert_built_and_settled(&w, "mid-turn");
+    }
+
+    #[test]
+    fn new_debt_that_arrives_during_a_failed_turn_retries_as_a_fresh_failure() {
+        let sockets = socket_dir("hold").unwrap();
+        let hold = sockets.join("debt.sock");
+        let failing = |read: &str| json!({ "currentModelId": "model-a", read: true, "stopReason": "max_tokens", "usage": usage() });
+        let mut paused = failing("readUnreadFirst");
+        paused["holdSocket"] = json!(hold.display().to_string());
+        let turns = json!([
+            { "sessionId": "sess-build", "currentModelId": "model-a", "usage": usage() },
+            paused,
+            failing("readUnread")
+        ]);
+        let (w, log) = by_case("acp-read-deadline-mid-turn-debt", &turns);
+        let listener = UnixListener::bind(&hold).unwrap();
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        assert_eq!(host_passes(&w, &mut clock, &[1_000, 2_000]), 1);
+        send_note(&w, "c-000001", "fresh evidence");
+        held_turn_with_arrival(&w, &mut clock, &listener, |w| lead_answers(w, "c-000001"));
+        assert_eq!(next_retry(&w), json!(15_500));
+        assert_eq!(host_passes(&w, &mut clock, &[11_000]), 1);
+        assert_eq!(prompt_count(&log), 3);
+        assert_eq!(phase(&w), json!("wake-failed"));
+        w.telar().arg("replay").assert().code(0);
     }
 
     fn fake_profile(w: &World, name: &str, turns: &Value) -> Value {

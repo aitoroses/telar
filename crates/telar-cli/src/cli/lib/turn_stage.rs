@@ -4,11 +4,11 @@ use super::super::super::turn_completion::{
 use super::super::{
     AcpRunOut, AcpTurnOutcome, BTreeMap, CancelReason, CaseId, PendingStuckNotice, RUNNER_ERRORS,
     RunnerErrorRecord, RunnerFailureInput, RunnerOp, RunnerReport, SeatId, SeatPassCtx,
-    SeatPassError, SeatRunnerState, SpillDelta, TurnMeta, TurnPhase, Value, WakeFailure,
-    adopt_collected_turn, attribute_report_work, existing_spilled_from_holder, finish_acp_turn,
-    fit_trail_seat, is_outage_notice_delivered, next_runner_failure, normalize_runner_failure,
-    record_turn_wake_failure, runner_failure_episode, seat_case_strings, served_runtime_turn_cases,
-    write_seat_state,
+    SeatPassError, SeatRunnerState, SpillDelta, TurnIdentity, TurnMeta, TurnPhase, Value,
+    WakeFailure, adopt_collected_turn, attribute_report_work, existing_spilled_from_holder,
+    finish_acp_turn, fit_trail_seat, is_outage_notice_delivered, next_runner_failure,
+    normalize_runner_failure, record_turn_wake_failure, runner_failure_episode, seat_case_strings,
+    served_runtime_turn_cases, write_seat_state,
 };
 use super::turn_settle::hit;
 
@@ -175,29 +175,17 @@ fn staged(p: PendingStuckNotice) -> StagedNotice {
     }
 }
 
-fn wake_failure(
-    ctx: &SeatPassCtx<'_>,
-    meta: &TurnMeta,
-    rep: &RunnerReport,
-    reason: &str,
-) -> Result<WakeFailure, SeatPassError> {
-    let mark = (
-        rep.runner_ref.clone(),
-        format!("turn:{}", meta.turns_before),
-    );
-    let cases = seat_case_strings(&ctx.seat.cases);
-    record_turn_wake_failure(meta.prev.as_ref(), &ctx.seat.work, cases, mark, reason)
-        .map_err(|e| SeatPassError::Host(format!("HOST_ERROR: {e}")))
-}
-
 fn frozen_failure(
     ctx: &SeatPassCtx<'_>,
     meta: &TurnMeta,
     rep: &RunnerReport,
     (last_reply, reason, now_ms): (Option<String>, &str, i64),
 ) -> Result<Failure, SeatPassError> {
-    let (seat, cases) = (ctx.seat.id.as_str(), seat_case_strings(&ctx.seat.cases));
-    let WakeFailure { record, notice } = wake_failure(ctx, meta, rep, reason)?;
+    let (seat, cases) = (ctx.seat.id.as_str(), meta.rec.cases.clone());
+    let (id, told) = (TurnIdentity::of_record(&meta.rec), meta.turns_before);
+    let mark = (rep.runner_ref.clone(), format!("turn:{told}"));
+    let WakeFailure { record, notice } =
+        record_turn_wake_failure(meta.prev.as_ref(), id, mark, reason);
     let fingerprint = normalize_runner_failure(RunnerOp::Wake, reason).fingerprint;
     let ep = runner_failure_episode(seat, &fingerprint);
     let map: BTreeMap<String, RunnerErrorRecord> = ctx.home.read_state_map(RUNNER_ERRORS)?;

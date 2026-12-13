@@ -522,18 +522,52 @@ fn is_same_wake_error(prev: &TurnRecord, digest: &str, fingerprint: &str) -> boo
         })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnIdentity {
+    pub seat: String,
+    pub digest: String,
+    pub cases: Vec<String>,
+    pub debt_digests: Vec<String>,
+    pub standing_only: bool,
+    pub standing_digests: Vec<String>,
+}
+
+impl TurnIdentity {
+    pub fn of_work(work: &SeatWork, cases: Vec<String>) -> Result<Self, HostStdError> {
+        Ok(Self {
+            seat: work.seat.clone(),
+            digest: work.digest()?,
+            cases,
+            debt_digests: work.debt_digests()?,
+            standing_only: work.standing_only,
+            standing_digests: work.standing_digests()?,
+        })
+    }
+
+    #[must_use]
+    pub fn of_record(record: &TurnRecord) -> Self {
+        Self {
+            seat: record.seat.clone(),
+            digest: record.digest.clone(),
+            cases: record.cases.clone(),
+            debt_digests: record.debt_digests.clone(),
+            standing_only: record.standing_only,
+            standing_digests: record.standing_digests.clone(),
+        }
+    }
+}
+
+#[must_use]
 pub fn record_turn_wake_failure(
     prev: Option<&TurnRecord>,
-    work: &SeatWork,
-    cases: Vec<String>,
+    id: TurnIdentity,
     (thread, told_turn): (String, String),
     error: &str,
-) -> Result<WakeFailure, HostStdError> {
-    let digest = work.digest()?;
+) -> WakeFailure {
     let reason = StuckReason::WakeFailed(error.to_owned());
     let fingerprint = normalize_runner_failure(RunnerOp::Wake, error).fingerprint;
-    let episode = runner_failure_episode(&work.seat, &fingerprint);
-    let same_error = prev.is_some_and(|p| is_same_wake_error(p, &digest, &fingerprint));
+    let episode = runner_failure_episode(&id.seat, &fingerprint);
+    let same_error = prev.is_some_and(|p| is_same_wake_error(p, &id.digest, &fingerprint));
     let already_stuck = same_error && prev.is_some_and(|p| p.phase == TurnPhase::Stuck);
     let repeated_failure = same_error && prev.is_some_and(|p| p.phase == TurnPhase::WakeFailed);
     let (phase, notice, notified_episode) = if already_stuck {
@@ -546,8 +580,8 @@ pub fn record_turn_wake_failure(
     } else if repeated_failure {
         let token = StuckNoticeToken {
             episode: episode.clone(),
-            seat: work.seat.clone(),
-            cases: cases.clone(),
+            seat: id.seat.clone(),
+            cases: id.cases.clone(),
             reason: reason.clone(),
         };
         (TurnPhase::Stuck, Some(token), Some(episode))
@@ -555,21 +589,21 @@ pub fn record_turn_wake_failure(
         (TurnPhase::WakeFailed, None, None)
     };
     let record = TurnRecord {
-        seat: work.seat.clone(),
+        seat: id.seat,
         thread,
-        digest,
+        digest: id.digest,
         told_turn,
         phase,
-        cases,
-        debt_digests: work.debt_digests()?,
-        standing_only: work.standing_only,
-        standing_digests: work.standing_digests()?,
+        cases: id.cases,
+        debt_digests: id.debt_digests,
+        standing_only: id.standing_only,
+        standing_digests: id.standing_digests,
         reason: Some(reason),
         notified_episode,
         started_at_ms: None,
         prior: None,
     };
-    Ok(WakeFailure { record, notice })
+    WakeFailure { record, notice }
 }
 
 fn decide_clear(
