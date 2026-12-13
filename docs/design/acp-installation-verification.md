@@ -45,6 +45,13 @@ REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 666 cases, 26435 entr
 
 `main` has one later production change, 25283b14 (#675, c-000657, a live seat's profile switch). It is not released, and this record tracks it separately from #544.
 
+**Second window: telar 6.42.0 and guild v0.63.3.** The installation was upgraded during the run to the release that prices Claude terminal attaches (c-000687). Everything above the [Part 7 rerun](#part-7-rerun-on-telar-6420) comes from the first window. The rerun is the only evidence from the second window. The builder checked the new versions at 2026-12-13T20:17:29Z, with `TELAR_SEAT` unset:
+
+```text
+telar 6.42.0
+{"name":"telar","host":"ok","telarVersion":"6.42.0","installName":"guild","installVersion":"v0.63.3"}
+```
+
 ### Checklist
 
 | Part | Clause | Evidence | Verdict |
@@ -71,7 +78,7 @@ REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 666 cases, 26435 entr
 | 7 | The User attaches from the terminal surface, waiting | Installation: [Part 7](#part-7-on-the-installation-terminal-attach-waiting-and---now), seqs 26631 to 26634 | met after the `resumeCmd` config fix |
 | 7 | The User attaches from the terminal surface with `--now` | Installation: [Part 7](#part-7-on-the-installation-terminal-attach-waiting-and---now), seqs 26662 to 26665 | met |
 | 7 | The User talks to the seat and closes it | Installation: [Part 7](#part-7-on-the-installation-terminal-attach-waiting-and---now), both markers, both exits 0 | met |
-| 7 | The trail shows the attached turn with its cost | Installation: seqs 26633 and 26664 have no readings | **open**: both attach rows are unpriced; both modes rerun after c-000687 is rolled out |
+| 7 | The trail shows the attached turn with its cost | Installation: seqs 26633, 26664 and 27604 have no readings | **open**: every attach row is unpriced (6.42.0: a decoder bug, see [Part 7 rerun](#part-7-rerun-on-telar-6420)); both modes rerun on the fix release |
 | 7 | The seat continues on the same session | Installation: seqs 26645 and 26673 on B1, both markers recalled | met |
 | 8 | The chief runs in `live` mode on its configured surface | Installation: [Part 8](#part-8-on-the-installation-the-chiefs-orderly-restart), config and seat file | met |
 | 8 | The chief survives a host restart | Installation: [Part 8](#part-8-on-the-installation-the-chiefs-orderly-restart); Historical: [P11 S1](#s1-guild-v0622-to-v0624-with-the-chiefs-orderly-restart-1322-utc) | met; the post-restart rows are shown through the seat file |
@@ -342,9 +349,21 @@ The trail for s-000622 over both runs (`work-recorded` and `seat-bound` rows, th
 
 Every row is on session B1. In W, the hold came first. The running turn 8 then ended `done`, and only after that did the attach row start. In N, the hold came first and turn 10 was recorded `cancelled`, with the attach row starting 3 s later. After each release the seat continued on B1. Turn 9 came from the operator's continue word, 2 minutes 22 s after the release. Turn 11 started 1.7 s after the release, on a word sent before the run. In each, this seat named the marker from session memory in a word to the lead (seqs 26638 and 26666), and the operator compared it with the marker typed: both matched. This seat read no transcript and no log before naming them.
 
-The two attach rows carry no readings and so no `usd`. telar reads an attach's cost from the transcript at `cfg.transcriptDir`. A Claude turn seat's transcript lives under its own worktree path, which a profile cannot name, so the host has no transcript to price. Outcome c-000668 set out to price these attaches ([#679](https://github.com/aitoroses/telar/pull/679)). It was stopped unmerged: its readings reproduced charges priced from ambiguous evidence, which its contract forbids. Its successor, c-000687 (Claude transcripts only; Codex dated sessions deferred), is in flight. After its release and rollout, one operator session repeats both attaches on a turn seat, and this section adds each priced row next to its transcript.
+The two attach rows carry no readings and so no `usd`. telar reads an attach's cost from the transcript at `cfg.transcriptDir`. A Claude turn seat's transcript lives under its own worktree path, which a profile cannot name, so the host has no transcript to price. Outcome c-000668 set out to price these attaches ([#679](https://github.com/aitoroses/telar/pull/679)). It was stopped unmerged: its readings reproduced charges priced from ambiguous evidence, which its contract forbids. Its successor, c-000687, prices Claude transcripts only (Codex dated sessions are deferred). It shipped in telar 6.42.0. The rerun below repeats W on that release.
 
 Deviation: on the first resume in the seat worktree, Claude showed its folder-trust prompt, and the User answered it before typing. The background turns never showed this prompt.
+
+#### Part 7 rerun on telar 6.42.0
+
+The operator applied the rollout's profile change for both Claude accounts: `transcriptLayout: "claude-project"`, an absolute `env.CLAUDE_CONFIG_DIR` (including the primary account), and no `transcriptDir`. The operator then repeated W on this builder seat.
+
+**W, waiting.** The hold took the seat, and the native session resumed on B1. It showed Claude's first-run setup and folder trust again, because the resume command now carries the explicit config directory. So the attach ran with the new profile config. The User typed a fresh marker. This seat answered `ACK <MW2>`, and the seat was then released. Afterwards, this seat named the marker from session memory in a word to the lead, without reading any transcript or log. The attach row is seq 27604, on session B1, from 20:10:43 to 20:14:26 UTC, and it carries no readings.
+
+**Why the row has no readings.** The session file is `<CLAUDE_CONFIG_DIR>/projects/<encoded worktree>/<B1>.jsonl`. Every `sessionId` and `cwd` in it matches. Three assistant records in it are Claude's own `<synthetic>` messages, written before the attach at 16:03, 16:24 and 16:45 UTC. Their usage counters are all zero, and each has `"output_tokens_details": null`. In 6.42.0, `decodeUsage` (`packages/telar/src/std/claude-transcript.ts`) reads `output_tokens_details` only as an object, so a present `null` fails decoding. Because `since` decodes the whole file before it counts anything, the whole interval reads nothing. That is the contract's fail-closed rule working on a record shape the decoder did not expect. The pricing interval itself was right: the lead ran the released module on the same file and interval with only the three `null` fields removed, and it returned one `claude-opus-5-5` reading for the marker exchange (2 input, 13 output, 101038 cache-write tokens). That is the lead's calculation, not a trail reading.
+
+So W on 6.42.0 meets every part of the clause except cost. A fix release must read a `null` `output_tokens_details` as absent and decide how a `<synthetic>` record inside an attach window prices. After it rolls out, W and N run again, and each needs a priced row.
+
+Deviation: the 6.42.0 W attach is unpriced because of this decoder bug (seq 27604).
 
 ### Part 8 on the installation: the chief's orderly restart
 
@@ -447,9 +466,9 @@ telar -i telar case c-000671 --json | jq -c '{title, protocol, state, parent, co
 
 ### Verdict
 
-Not passed. Of the 29 clauses, 27 are met. Two stay open, and one operator session closes both after c-000687's release and rollout:
+Not passed. Of the 29 clauses, 27 are met. Two stay open, and one operator session closes both after the decoder fix is released and rolled out:
 
-- **Part 7, the attached turn's cost:** both attach rows are recorded on the right session with no `usd`. A Claude turn seat's transcript lives under its own worktree, which no profile `cfg.transcriptDir` can name. The first attempt to price it, outcome c-000668 ([#679](https://github.com/aitoroses/telar/pull/679), unmerged), was stopped by escalation because its readings kept finding paths that priced malformed or ambiguous transcripts: unusable Claude identities, contradictory Codex repeats, null counters priced as zero, skipped blank records, and a charge doubled by an unidentified usage row. Its successor, c-000687, prices Claude transcripts only and is in flight. The clause closes when the waiting and the `--now` attach each record a priced row that matches its transcript.
+- **Part 7, the attached turn's cost:** every attach row is recorded on the right session with no `usd`. On 6.41.0 (seqs 26633 and 26664), no profile `cfg.transcriptDir` could name a Claude turn seat's transcript under its worktree. The first attempt to price it, outcome c-000668 ([#679](https://github.com/aitoroses/telar/pull/679), unmerged), was stopped by escalation because its readings kept finding paths that priced malformed or ambiguous transcripts: unusable Claude identities, contradictory Codex repeats, null counters priced as zero, skipped blank records, and a charge doubled by an unidentified usage row. Its successor, c-000687, shipped in 6.42.0. On 6.42.0, W again held, exchanged a marker and released, but its row (seq 27604) is unpriced. The cause is three `<synthetic>` records with `"output_tokens_details": null`, which the 6.42.0 decoder refuses ([Part 7 rerun](#part-7-rerun-on-telar-6420)). The clause closes when the waiting and the `--now` attach each record a priced row that matches its transcript, on the fix release.
 - **Part 9, bb attach on the current release:** the launch gate changed in 6.41.0, and no attach selected `guild/surface/bb/1` on this release. The clause closes with one bb attach (hold, exchange, release) in the same operator session.
 
 Deviations, none of which fails a clause:
@@ -457,7 +476,8 @@ Deviations, none of which fails a clause:
 - Part 1's "modules the bb runner calls" is historical. Part 9 removed the caller by design (guild ADRs 0128 and 0129).
 - Part 0's agy result is the probe's, on the same version. The User ruled out its account.
 - Two worktrees from seats that ended under the bb runner are still on disk (Part 4).
-- The first attach on the seat worktree showed Claude's folder-trust prompt (Part 7).
+- The first attach on the seat worktree showed Claude's folder-trust prompt (Part 7). The 6.42.0 rerun showed it again, with first-run setup, because the attach ran under the explicit config directory.
+- The 6.42.0 W attach (seq 27604) is unpriced. The decoder refuses three `<synthetic>` records with `"output_tokens_details": null` that were written before the attach. A fix release is pending (Part 7 rerun).
 - The Part 8 restart cut two turns younger than 180 s, by P11's young-turn rule.
 
 Tracked separately from #544: c-000657's live profile switch (#675, not released), and the fresh-seat first-prompt check on the next reopened outcome. telar#544 stays open; the chief decides its closure from this record.
