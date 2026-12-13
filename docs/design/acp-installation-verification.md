@@ -4,7 +4,424 @@ This record proves [telar#544](https://github.com/aitoroses/telar/issues/544) Pa
 
 The installation config lives on the host, outside every repository. Seats never edit it: each change below was applied on the host by the User's conductor session, which ran the host-only checks and returned their output. Seats checked everything else with telar verbs (`telar case`, `telar status --json`, `telar replay`). Two exceptions are named where they happen: the rebound builder seat ran `telar check` once to fill its empty release cache, and it read two evidence logs the conductor session wrote on the host. In P4 the builder also read the trail, the host's pass log, seat files and native transcripts read-only, and the operator's logs.
 
+The [final verification](#final-verification-544-parts-0-9-2026-12-13) checks every original Part 0 to 9 on telar 6.41.0 and guild v0.63.0, one clause at a time, and states which clauses stay open.
+
 The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the table-priced accounting rule used here. [ADR 0071](../adr/0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md) defines the runtime port, and [Runners](../reference/runners.md#runtime-plugins) defines turn lifecycle, profile failover and pricing.
+
+## Final verification: #544 Parts 0-9 (2026-12-13)
+
+This section checks every original Part of [telar#544](https://github.com/aitoroses/telar/issues/544) against its done-when, on telar 6.41.0 and guild v0.63.0, for outcome c-000665. The operator confirmed that this pair is the release to cover. Each clause has its own row, and each row says what kind of evidence backs it:
+
+- **Installation**: observed on the running installation in this window, by the builder seat with telar verbs or by the operator on the host.
+- **Scenario**: a `telar-cli` test run at a named commit, with the fake ACP agent.
+- **Historical**: an earlier section of this record or of the [Part 0 probe](acp-adapter-probe.md), with the reason it still applies to 6.41.0 and v0.63.0.
+
+The builder ran the seat-side checks. Every host-only or User check went to the lead as one operator script, which the lead reviewed before relaying it. Session ids are aliased: B1 is this builder seat's session, R1 and L1 are the reviewer's and the lead's, and CA and CC are the chief's sessions on its `astra` and `claude-primary` profiles.
+
+### Window and versions
+
+The builder's baseline, at 2026-12-13T15:55:48Z, with `TELAR_SEAT` unset (every verb here is read-only):
+
+```sh
+telar --version
+telar status --json | jq -c '.instances[] | {name,host,telarVersion,installName,installVersion,lastPassAgeMs}'
+telar check --all
+telar replay -i telar
+```
+
+```text
+telar 6.41.0
+{"name":"telar","host":"ok","telarVersion":"6.41.0","installName":"guild","installVersion":"v0.63.0","lastPassAgeMs":2140}
+INSTANCE  STATUS  ERROR
+telar     ok      -
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 666 cases, 26435 entries
+```
+
+`telar.lock` imports `github:aitoroses/telar-guild@v0.63.0` with sha256 `ed051749…`, and the cached installation module the host loads has the same sha256. Since P11 (telar 6.40.0, guild v0.62.4):
+
+- telar 6.40.0 to 6.41.0 changes no `telar-cli` source. Its one change on the process path is the launch gate in `crates/telar-powers/src/process/lib/run.rs` (#669), which every runtime start and every attach command passes through. So the P11 results that launch a process are rechecked here on 6.41.0, not reused.
+- guild v0.62.4 to v0.63.0 (8 commits) changes protocols, queries and the telar pin, and nothing under `modules/world` (runtime, surface, workspace, findings) or `modules/config`.
+- The installation config moved the chief of staff and the architect to the `astra` profile (`guild/runtime/acp/1` with `codex-acp`) first, ahead of `claude-primary` and `claude-seedtag`. The other roles keep the P11 profiles.
+
+`main` has one later production change, 25283b14 (#675, c-000657, a live seat's profile switch). It is not released, and this record tracks it separately from #544.
+
+### Checklist
+
+| Part | Clause | Evidence | Verdict |
+| --- | --- | --- | --- |
+| 0 | Claude and Codex: a session created over ACP loads in a new process | Installation: [Part 0](#part-0-the-adapters-at-todays-versions) | met |
+| 0 | Claude and Codex: usage or cost per turn, or in the native transcript | Installation: [Part 0](#part-0-the-adapters-at-todays-versions) | met |
+| 0 | Claude and Codex: the native CLI resumes the same session | Installation: [Part 0](#part-0-the-adapters-at-todays-versions) | met |
+| 0 | agy: the three questions | Historical: [probe §5](acp-adapter-probe.md#5-agy-agy-acp-1529--agy-1529), same `agy` 1.5.29, unused, account ruled out by the User | met, historical |
+| 1 | Routing, pricing, pending findings and workspace preparation are modules | Historical: telar-guild#208; Installation: [Part 1](#part-1-subtract-first-guild) | met; "the bb runner calls" superseded by Part 9 |
+| 1 | The cargo cache preset is gone | Installation: [Part 1](#part-1-subtract-first-guild) | met |
+| 1 | Every existing scenario passes unchanged | Historical: telar-guild#208 (269 scenarios, 15 trail proofs) | met at #208 |
+| 2 | A scenario proves session, outcome, usage and cost of a reviewer turn | Scenario: [Parts 2 to 5](#parts-2-to-5-scenarios-on-the-installed-release) | met |
+| 2 | The reviewer runs on the ACP runtime and a real reading completes with its cost | Installation: [Parts 2 and 6](#parts-2-and-6-on-the-installation-priced-turns-since-the-upgrade), seq 26361 | met |
+| 2 | No agent process for the seat between turns | Installation: [Parts 2 and 6](#parts-2-and-6-on-the-installation-priced-turns-since-the-upgrade) | met |
+| 3 | A scenario proves `limited` on the first profile runs the turn on the second | Scenario: [Parts 2 to 5](#parts-2-to-5-scenarios-on-the-installed-release) | met |
+| 3 | The core's types name no tool | Installation: [Parts 2 to 5](#parts-2-to-5-scenarios-on-the-installed-release), `git grep` at `v6.41.0` | met |
+| 4 | A scenario proves ending a seat leaves nothing under its root | Scenario: [Parts 2 to 5](#parts-2-to-5-scenarios-on-the-installed-release); Installation: [Part 4](#part-4-on-the-installation-seat-roots), s-000615 | met |
+| 4 | A scenario proves host start removes roots of ended seats | Scenario: [Parts 2 to 5](#parts-2-to-5-scenarios-on-the-installed-release); Installation: [Part 4](#part-4-on-the-installation-seat-roots) | met, with two bb-era worktrees left (deviation) |
+| 5 | A scenario proves `telar ask` ends the turn as `asked` | Scenario: [Parts 2 to 5](#parts-2-to-5-scenarios-on-the-installed-release); Installation: [Part 5](#part-5-on-the-installation-an-ask-correlated-by-id), seq 26459 | met |
+| 5 | The question reaches the User's inbox | Installation: [Part 5](#part-5-on-the-installation-an-ask-correlated-by-id), `f-026456` in status, bb and terminal inboxes, replied | met |
+| 6 | The builder runs on the ACP runtime and its turns carry cost | Installation: [Parts 2 and 6](#parts-2-and-6-on-the-installation-priced-turns-since-the-upgrade), seq 26483 | met |
+| 6 | The verifier runs on the ACP runtime and its turns carry cost | Installation: none in the window | **open**: no verifier turn since the upgrade |
+| 6 | The lead runs on the ACP runtime and its turns carry cost | Installation: [Parts 2 and 6](#parts-2-and-6-on-the-installation-priced-turns-since-the-upgrade), seq 26472 | met |
+| 7 | The User attaches from the terminal surface, waiting | Installation: [Part 7](#part-7-on-the-installation-terminal-attach-waiting-and---now), seqs 26631 to 26634 | met after the `resumeCmd` config fix |
+| 7 | The User attaches from the terminal surface with `--now` | Installation: [Part 7](#part-7-on-the-installation-terminal-attach-waiting-and---now), seqs 26662 to 26665 | met |
+| 7 | The User talks to the seat and closes it | Installation: [Part 7](#part-7-on-the-installation-terminal-attach-waiting-and---now), both markers, both exits 0 | met |
+| 7 | The trail shows the attached turn with its cost | Installation: seqs 26633 and 26664 have no readings | **open**: attach rows are unpriced until c-000668 ships |
+| 7 | The seat continues on the same session | Installation: seqs 26645 and 26673 on B1, both markers recalled | met |
+| 8 | The chief runs in `live` mode on its configured surface | Installation: [Part 8](#part-8-on-the-installation-the-chiefs-orderly-restart), config and seat file | met |
+| 8 | The chief survives a host restart | Installation: [Part 8](#part-8-on-the-installation-the-chiefs-orderly-restart); Historical: [P11 S1](#s1-guild-v0622-to-v0624-with-the-chiefs-orderly-restart-1322-utc) | met; the post-restart rows are shown through the seat file |
+| 9 | bb shows the inbox through the surface port | Installation: [Part 5](#part-5-on-the-installation-an-ask-correlated-by-id) and [Part 9](#part-9-on-the-installation-the-runner-code-is-gone) | met |
+| 9 | bb attaches through the surface port | Historical: [P11 S5](#s5-a-user-exchange-and-attach-from-bb-d5); bb's attach is the terminal surface's, proven in Part 7 on 6.41.0 | met |
+| 9 | The bb runner's code is gone | Installation: [Part 9](#part-9-on-the-installation-the-runner-code-is-gone); Historical: telar-guild#316 | met |
+
+### Part 0: the adapters at today's versions
+
+Done-when: for the Claude, Codex and agy adapters, a session created over ACP loads again in a new process (`session/load`), a turn reports usage or cost or the native transcript has it, and the native CLI's resume opens the same session.
+
+The installed CLIs had moved since the [probe](acp-adapter-probe.md): `claude` 2.1.346 (probed 2.1.345) and `codex` 0.177.1 (probed 0.174.0). The adapters were unchanged: `claude-agent-acp` 0.117.1 and `codex-acp` 2.14.0. The operator reran the probe for Claude and Codex at 16:16 UTC, in a fresh scratch workspace outside every repository and trail, with the probe's own helper (§2) and fresh markers. Steps: process 1 `--mode new` asked the agent to remember the marker; process 2, a new process, ran `--mode load` on process 1's session and asked for the marker back; then the native CLI resumed the same id non-interactively (`claude --resume <id> -p … --output-format json`, `codex exec resume <id> --json …`). Output (`c665-o0.log`), abridged to the probe's fields:
+
+```text
+## versions
+2.1.346 (Claude Code)
+codex-cli 0.177.1
+0.117.1
+@agentclientprotocol/codex-acp 2.14.0
+## claude marker CANARY-CLAUDE-c21332
+p1 exit 0
+{"agentVersion":"0.117.1","loadSession":true,"sessionId":"d570e834-…","agentText":"OK","usage":{"inputTokens":2,"outputTokens":80,"cachedReadTokens":0,"cachedWriteTokens":30274,"totalTokens":30356},"quota":[{"model":"claude-haiku-5-5",…}, …]}
+p2 exit 0
+{"agentVersion":"0.117.1","loadSession":true,"sessionId":"d570e834-…","agentText":"OKCANARY-CLAUDE-c21332","usage":{"inputTokens":4,"outputTokens":17,"cachedReadTokens":30274,"cachedWriteTokens":105,"totalTokens":30400},"quota":[{"model":"claude-opus-5-5",…}]}
+native resume:
+{"session_id":"d570e834-…","result":"CANARY-CLAUDE-c21332","usage":{"input_tokens":2,"output_tokens":17,"cache_read_input_tokens":0},"total_cost_usd":0.5547185}
+transcript: ~/.claude/projects/<encoded scratch ws>/d570e834-….jsonl lines 70
+## codex marker CANARY-CODEX-c63a9d
+p1 exit 0
+{"agentVersion":"2.14.0","loadSession":true,"sessionId":"01a27031-…","agentText":"OK","usage":{"totalTokens":15688,"inputTokens":6083,"cachedReadTokens":9600,"cachedWriteTokens":0,"outputTokens":5,"thoughtTokens":0},"quota":[{"model":"gpt-6.3-astra",…}]}
+p2 exit 0
+{"agentVersion":"2.14.0","loadSession":true,"sessionId":"01a27031-…","agentText":"OKCANARY-CODEX-c63a9d","usage":{"totalTokens":15723,"inputTokens":93,"cachedReadTokens":15616,"cachedWriteTokens":0,"outputTokens":14,"thoughtTokens":0},"quota":[{"model":"gpt-6.3-astra",…}]}
+native resume:
+{"type":"thread.started","thread_id":"01a27031-…"}
+{"type":"item.completed","text":"CANARY-CODEX-c63a9d"}
+{"type":"turn.completed","usage":{"input_tokens":55450,"cached_input_tokens":40832,"cache_write_input_tokens":0,"output_tokens":33,"reasoning_output_tokens":0}}
+transcript: ~/.codex/sessions/2026/12/13/rollout-<time>-01a27031-….jsonl lines 44
+## agy: skipped by the User's rule (no Antigravity account use)
+```
+
+Each adapter kept one session id through creation, the load in a new process, and the native resume, and each resume returned its marker. Process 2's text starts with process 1's `OK` because the adapters replay history during `session/load`, as the probe's implementation note 1 says. Both report usage on the wire, and Claude's native resume also reports `total_cost_usd`.
+
+agy is historical: the probe's three passes on `agy` 1.5.29 stand, the installed `agy` is still 1.5.29, no seat or profile uses it, and the User ruled out its account today. The lead accepted this on the case.
+
+### Part 1: subtract first (guild)
+
+Done-when: account routing, pricing, pending findings and workspace preparation are modules the bb runner calls, the cargo cache preset is gone, and every existing scenario passes unchanged.
+
+Historical: [telar-guild#208](https://github.com/aitoroses/telar-guild/pull/208) (merged 2026-12-11, `a6ede7a2096c620ec12046af9a168b37fb3e1296`) added `modules/world/routing`, `pricing`, `findings` and `workspace`, which the bb runner called, and deleted `modules/config/lib/cache-presets.ts` (14 lines, the `cargoTargetCache` preset). Its body records `just test-ci scenarios`: `TESTED guild (269 scenarios, 15 trail proofs)`, with no scenario file in its diff.
+
+Part 1's caller is gone by design. Part 9 removed the bb runner in the steps of guild [ADR 0128](https://github.com/aitoroses/telar-guild/blob/main/docs/adr/0128-the-bb-runner-is-retired-in-steps.md) and [ADR 0129](https://github.com/aitoroses/telar-guild/blob/main/docs/adr/0129-the-bb-runner-is-unregistered-and-bb-stays-a-surface.md), ending with [telar-guild#316](https://github.com/aitoroses/telar-guild/pull/316) (merged 2026-12-13, `0491f3f0`), which deleted the last `runners/bb-*` modules. The clause "modules the bb runner calls" is therefore historical. Installation: in the v0.63.0 tree, each concern has one home that the ACP runtime uses:
+
+```sh
+gh api 'repos/aitoroses/telar-guild/git/trees/v0.63.0?recursive=1' --jq '.tree[].path' \
+  | grep -E '^modules/(world|config)/' | grep -vE '/tests/' | grep -E 'routing|pricing|findings|workspace|runtime|surface|runners|cache-presets|retired' | grep '\.ts$'
+```
+
+```text
+modules/config/lib/retired-runner.ts
+modules/config/lib/routing.ts
+modules/world/findings/index.ts
+modules/world/runners-doc.ts
+modules/world/runtime/acp.ts
+modules/world/surface/bb.ts
+modules/world/workspace/index.ts
+```
+
+- Routing: `routing[]` orders a role's `guild/runtime/acp/1` profiles through `hook:guild.profiles` (ADR 0128), and the runtime fails over on `limited` (Part 3).
+- Pricing: the table moved out of guild. telar/std's `acpRuntime` prices each turn from the profile's `cfg.pricing`, and `modules/world/runtime/acp.ts` says "Transport, outcome, transcripts and pricing stay acpRuntime's".
+- Pending findings: `guildAcpRuntime.start` puts `pendingFindingsBlock` from `modules/world/findings` in a new session's first prompt.
+- Workspace: `prepareSeatEnvironment`, `existingSeatEnvironment` and `removeSeatEnvironment` from `modules/world/workspace` prepare the seat's worktree, resume an attach in it and remove it at the seat's end.
+- The preset stays gone: no `cache-presets` file in the tree, and `cargoTargetCache` does not occur in the installed module. The telar project declares its cargo target as an inline `workspaceCacheFiles` entry instead ([Profiles](#profiles)).
+
+Verdict: met, with the bb-runner caller clause superseded by Part 9.
+
+### Parts 2 to 5: scenarios on the installed release
+
+The six `acp_runtime` scenarios that carry Parts 2 to 5, at `main` (25283b14) and again with the installed release's production sources. `git diff --stat v6.41.0 HEAD -- crates packages` names three production files, `host_runner.rs`, `turn_pass.rs` and `turn_pool.rs`, all c-000657's live-switch fix. The second run restored those three files from `v6.41.0`, so `git diff v6.41.0 -- crates/telar-cli/src` was empty, ran the scenarios, and put `main`'s files back:
+
+```sh
+cargo nextest run -p telar-cli --locked -E 'test(acp_reviewer_turn_records_session_outcome_profile_usage_and_cost) | test(seat_end_leaves_nothing_under_its_seat_root) | test(host_start_removes_roots_of_ended_seats_by_trail_not_age) | test(acp_ask_ends_turn_as_asked_and_reaches_user_inbox) | test(acp_limited_first_profile_fails_over_to_second_profile) | test(acp_failover_records_limited_turn_then_second_profile_session_usage_and_cost)'
+```
+
+```text
+PASS acp_runtime::tests::acp_reviewer_turn_records_session_outcome_profile_usage_and_cost
+PASS acp_runtime::tests::seat_end_leaves_nothing_under_its_seat_root
+PASS acp_runtime::tests::host_start_removes_roots_of_ended_seats_by_trail_not_age
+PASS acp_runtime::tests::acp_ask_ends_turn_as_asked_and_reaches_user_inbox
+PASS acp_runtime::tests::acp_limited_first_profile_fails_over_to_second_profile
+PASS acp_runtime::tests::acp_failover_records_limited_turn_then_second_profile_session_usage_and_cost
+Summary 6 tests run: 6 passed, 895 skipped
+```
+
+Output abridged to the result lines; both runs printed the same six `PASS` lines. Part 3's second clause, from the same tree at `v6.41.0` and at `main`:
+
+```sh
+git grep -n -i -E '\b(claude|codex|agy|anthropic|openai|gemini|npx|bb)\b|claude-agent-acp|codex-acp' v6.41.0 -- crates/telar-core/src | wc -l
+```
+
+```text
+0
+```
+
+### Parts 2 and 6 on the installation: priced turns since the upgrade
+
+The window starts at the host restart that loaded telar 6.41.0 with guild v0.63.0. The upgrade log shows the host stopped at 15:38:01Z and a fresh pass at 15:38:09Z, so the window starts at seq 26167 (15:38:20 UTC). The operator read `work-recorded` per role from there with the [P11 query](#s2-every-automated-role-on-the-runtime), at the start of this window (16:15 UTC):
+
+```text
+role            rows  done  outcomes    profiles                             unpriced
+architect       1     1     done        guild/runtime/acp/1@astra            0
+builder         6     5     done,asked  guild/runtime/acp/1@claude-primary   0
+chief-of-staff  7     7     done        guild/runtime/acp/1@astra            0
+lead            6     6     done        guild/runtime/acp/1@claude-primary   0
+reviewer        4     4     done        guild/runtime/acp/1@sol              0
+```
+
+Every row names a runtime profile and a session and has a numeric usd. The builder's `asked` row is this seat's Part 5 ask. The last priced `done` row per role:
+
+| Role | Seq | Seat | Profile | Session | Started, ended (UTC) | usd |
+| --- | --- | --- | --- | --- | --- | --- |
+| reviewer | 26361 | s-000621 | `guild/runtime/acp/1@sol` | R1 | 15:45:00.489, 15:45:27.546 | 0.0506 |
+| builder | 26483 | s-000622 | `guild/runtime/acp/1@claude-primary` | B1 | 16:10:35.352, 16:11:08.853 | 0.3304 |
+| lead | 26472 | s-000387 | `guild/runtime/acp/1@claude-primary` | L1 | 16:03:43.200, 16:04:28.712 | 0.4069 |
+| verifier | none in the window | | | | | |
+
+No adapter between turns, at 16:15:30 UTC with the reviewer seat closed and every turn seat idle: each idle turn seat's `activePgid` was `null`, and the only ACP processes were one `codex-acp` group, the live chief's:
+
+```text
+s-000387 {"lastState":"idle","activePgid":null}
+s-000475 {"lastState":"idle","activePgid":2562697}
+s-000479 {"lastState":"idle","activePgid":null}
+s-000487 {"lastState":"idle","activePgid":null}
+s-000489 {"lastState":"idle","activePgid":null}
+s-000622 {"lastState":"idle","activePgid":null}
+2562697 2562697 37:21 @agentclientprotocol/codex-acp@2.14.0
+2562764 2562697 37:21 'codex-acp'
+2562765 2562697 37:21 …/node_modules/.bin/codex-acp
+```
+
+### Part 4 on the installation: seat roots
+
+At 16:00 UTC, every seat root belonged to a seat with a live seat file, and to no other:
+
+```sh
+ls ~/.local/state/telar/telar/seat-roots
+ls ~/.local/state/telar/telar/seats | sed 's/\..*//' | sort -u
+```
+
+```text
+s-000387 s-000475 s-000479 s-000487 s-000489 s-000615 s-000622
+s-000387 s-000475 s-000479 s-000487 s-000489 s-000615 s-000622
+```
+
+s-000615 had a seat root and a worktree at 16:00 UTC. By 16:15 UTC, after it closed, both were gone.
+
+The workspaces directory also holds worktrees for `s-000117` and `s-000145`, which have no seat root. The trail closed both seats on 2026-12-11, before the runtime cutover, when the bb runner ran them (`c665a.log`):
+
+```text
+seq   kind         seat      role      at
+5580  seat-closed  s-000145            2026-12-11 20:01:22
+6681  seat-closed  s-000117            2026-12-11 23:23:56
+```
+
+Both worktrees were still there after the orderly host restart at 16:23:28 UTC ([Part 8](#part-8-on-the-installation-the-chiefs-orderly-restart)). Seat roots before and after the restart: `s-000387 s-000475 s-000479 s-000487 s-000489 s-000622`, the same list as the seat files.
+
+Deviation: these two worktrees belong to seats that ended under the bb runner, and the host start did not remove them. s-000615, which ended on the runtime, left nothing. The two stay on disk until someone removes them.
+
+### Part 5 on the installation: an ask, correlated by id
+
+This builder seat asked during its own turn:
+
+```sh
+telar ask 'Part 5 check for the ports verification (c-000665): is this question in your inbox, in telar status and in the bb watch (status --surface guild/surface/bb/1)? Reply with telar reply and the words: P5 reply: seen in the inbox.'
+```
+
+```text
+ASK_RECORDED s-000622 f-026456
+```
+
+At 16:03:46 UTC, in the seat's next turn, the same id was in the instance's inbox and in both surfaces' inboxes:
+
+```sh
+telar -i telar status --json | jq -c '.instances[0].inbox'
+telar -i telar status --surface guild/surface/bb/1
+telar -i telar status --surface telar.std/surface/terminal/1
+```
+
+```text
+[{"id":"f-026456","seat":"s-000622","role":"builder","cases":["c-000665"],"question":"Part 5 check for the ports verification (c-000665): ...","askedAtMs":1797177790266}]
+telar inbox · guild/surface/bb/1
+  f-026456  ask  builder  telar/s-000622  Part 5 check for the ports verification (c-000665): ...  asked 2026-12-13T16:03:10.266Z  cases c-000665
+telar inbox · telar.std/surface/terminal/1
+  f-026456  ask  builder  telar/s-000622  Part 5 check for the ports verification (c-000665): ...  asked 2026-12-13T16:03:10.266Z  cases c-000665
+```
+
+The User replied through the operator. At 16:05:12 UTC this seat's `telar show --json` held the reply, and reading it emptied both `replies` and the bb inbox:
+
+```text
+{"replies":[{"id":"f-026465","askId":"f-026456","answer":"P5 reply: seen in the inbox"}]}
+READ_RECORDED f-026456 s-000622 f-026465 (1 entries)
+{"replies":null,"unread":0}
+telar inbox · guild/surface/bb/1
+  Inbox empty
+```
+
+The operator read the ask's rows by its fact id (`c665a.log`):
+
+```text
+26456  16:03:10  extension-observed  input:telar.ask  {"telar.ask":{"askedAtMs":1797177790266,"cases":["c-000665"],"question":"Part 5 check ...","role":"builder","seat":"s-000622"}}
+26459  16:03:15  work-recorded       outcome asked, profile guild/runtime/acp/1@claude-primary, session B1, started 15:55:24.310, ended 16:03:12.380, usd 3.2098747
+```
+
+The operator's bb watch at 16:03:52 UTC showed `f-026456  ask  builder  telar/s-000622  Part 5 check …`. The reply at 16:04:05 UTC printed `REPLY_RECORDED f-026456 f-026465`, and the watch had no rows at 16:04:10 UTC.
+
+### Part 7 on the installation: terminal attach, waiting and `--now`
+
+Done-when: from the terminal surface, the User attaches to a seat (waiting, and with `--now`), talks to it, and closes it. The trail then shows the attached turn with its cost and the seat continuing on the same session.
+
+Both runs attached to this builder seat, s-000622, on session B1 (`guild/runtime/acp/1@claude-primary`), with `telar attach telar/s-000622 [--now] --surface telar.std/surface/terminal/1`. Each started on a word that woke the seat, and each used a fresh marker that this seat was not given.
+
+**First attempt: no resume command.** At 16:22:49 UTC the hold was on the trail, and a competing attach was refused with `error: s-000622 is held by telar.std/surface/terminal/1 (SEAT_HELD)`. At 16:22:51 UTC the waiting attach then failed with `error: the runtime has no resume command (ATTACH_UNSUPPORTED)` (exit 1) and released the seat. The cause was the host config: the Claude profiles that every turn role uses set no `resumeCmd`, so no turn seat on Claude could be attached. Only the chief's profiles set one. The operator added `resumeCmd` to those profiles, and both runs below ran on that config.
+
+**W, waiting.** The operator's log (`c665-o7.log`) and this seat's own poll:
+
+```text
+## W2 builder working 2026-12-13T16:33:59Z {"lastState":"working","activePgid":2646081}
+W3 START 16:33:59
+## W4 2026-12-13T16:34:05Z
+error: s-000622 is held by telar.std/surface/terminal/1 (SEAT_HELD)
+exit 1
+[{"role":"builder","case":"c-000665","surface":"telar.std/surface/terminal/1"}]
+## W5 2026-12-13T16:34:29Z native session opened with Claude's folder trust prompt for the seat worktree; answered Yes
+W3 EXIT 0 16:34:55
+## W6 2026-12-13T16:34:58Z
+null
+{"lastState":"idle","activePgid":null}
+```
+
+This seat saw the hold in `heldSeats` at 16:34:06 UTC and ended its turn (turn 8). The native session then opened. The User typed `P7W marker: <MW>. Reply only with ACK <MW>.` at 16:34:44.491 UTC, and the session answered `ACK <MW>` at 16:34:45.824 UTC (B1's transcript).
+
+**N, `--now`.** This seat held a foreground command and did not end its turn (turn 10). The operator attached with `--now`:
+
+```text
+## N2 builder working 2026-12-13T16:45:07Z {"lastState":"working","activePgid":2650563}
+## N4 typed at 2026-12-13T16:45:23Z
+## N4 ACK seen 2026-12-13T16:45:29Z
+N3 EXIT 0 16:45:31
+## N5 2026-12-13T16:45:33Z
+null
+```
+
+The User typed `P7N marker: <MN>. Reply only with ACK <MN>.` at 16:45:24.768 UTC, and the session answered at 16:45:25.587 UTC.
+
+The trail for s-000622 over both runs (`work-recorded` and `seat-bound` rows, the `held` column from `holder.held`):
+
+| Seq | at (UTC) | Fact | Work | Outcome | Started, ended (UTC) | usd |
+| --- | --- | --- | --- | --- | --- | --- |
+| 26631 | 16:33:59 | `seat-bound`, held `telar.std/surface/terminal/1` | | | | |
+| 26632 | 16:34:11 | `work-recorded` | B1:turn-8 | `done` | 16:26:58.826, 16:34:10.322 | 0.2481 |
+| 26633 | 16:34:55 | `work-recorded` | B1:attach-1797179651593 | `done` | 16:34:11.593, 16:34:55.413 | none |
+| 26634 | 16:34:55 | `seat-bound`, no `held` | | | | |
+| 26645 | 16:37:41 | `work-recorded` | B1:turn-9 | `done` | 16:37:17.331, 16:37:39.351 | 0.3382 |
+| 26662 | 16:45:07 | `seat-bound`, held `telar.std/surface/terminal/1` | | | | |
+| 26663 | 16:45:14 | `work-recorded` | B1:turn-10 | `cancelled` | 16:37:48.290, 16:45:11.032 | 0.1448 |
+| 26664 | 16:45:31 | `work-recorded` | B1:attach-1797180314201 | `done` | 16:45:14.201, 16:45:30.994 | none |
+| 26665 | 16:45:31 | `seat-bound`, no `held` | | | | |
+| 26673 | 16:46:06 | `work-recorded` | B1:turn-11 | `done` | 16:45:32.682, 16:46:05.969 | 0.5021 |
+
+Every row is on session B1. In W, the hold came first. The running turn 8 then ended `done`, and only after that did the attach row start. In N, the hold came first and turn 10 was recorded `cancelled`, with the attach row starting 3 s later. After each release the seat continued on B1. Turn 9 came from the operator's continue word, 2 minutes 22 s after the release. Turn 11 started 1.7 s after the release, on a word sent before the run. In each, this seat named the marker from session memory in a word to the lead (seqs 26638 and 26666), and the operator compared it with the marker typed: both matched. This seat read no transcript and no log before naming them.
+
+The two attach rows carry no readings and so no `usd`. telar reads an attach's cost from the transcript at `cfg.transcriptDir`. A Claude turn seat's transcript lives under its own worktree path, which a profile cannot name, so the host has no transcript to price. Pricing these attaches is outcome c-000668.
+
+Deviation: on the first resume in the seat worktree, Claude showed its folder-trust prompt, and the User answered it before typing. The background turns never showed this prompt.
+
+### Part 8 on the installation: the chief's orderly restart
+
+At 16:23:25 UTC the operator stopped the host in order, under P11's young-turn rule: the lead and this builder had turns younger than 180 s. The chief's seat file (`c665-o8.log`):
+
+```text
+2026-12-13T16:23:25Z
+{"lastState":"idle","activePgid":2562697,"completedTurns":105,"profileSessions":{"guild/runtime/acp/1@astra":"<CA>","guild/runtime/acp/1@claude-primary":"<CC>"}}
+2026-12-13T16:23:28Z
+ExecMainCode=1
+ExecMainStatus=0
+ActiveState=inactive
+host.lock free
+started 2026-12-13T16:23:28Z
+2026-12-13T16:23:38Z
+{"lastState":"idle","activePgid":2643376,"completedTurns":105,"profileSessions":{"guild/runtime/acp/1@astra":"<CA>","guild/runtime/acp/1@claude-primary":"<CC>"}}
+{"host":"ok","telarVersion":"6.41.0","installVersion":"v0.63.0"}
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 666 cases, 26530 entries
+```
+
+The live chief got a new adapter group on the same sessions. The installation config seats it `mode: "live"` with `surface: "guild/surface/bb/1"`. After the restart, the chief answered the operator's prompt on this case (`conversation-answered`: "The chief received the operator's prompt after the 16:23:28 UTC host restart."). At 16:48 UTC its seat file showed `completedTurns` 109 on the same adapter group and the same sessions:
+
+```text
+{"lastState":"idle","activePgid":2643376,"completedTurns":109,"profileSessions":{"guild/runtime/acp/1@astra":"<CA>","guild/runtime/acp/1@claude-primary":"<CC>"}}
+```
+
+The returned outputs do not include the `work-recorded` rows of those four prompts, so this section shows their session through the seat file, not through the trail.
+
+The stop cut two turns younger than 180 s, this builder's and the lead's. This seat's next turn continued on B1: turn 7 (seq 26574, 16:24:48.238 to 16:26:52.758 UTC, `done`, 1.0507 USD).
+
+### Part 9 on the installation: the runner code is gone
+
+The installed module (the release cache entry whose sha256 is the lock's `ed051749…`) names the old runner id only where admission refuses it, in the check and in its message:
+
+```sh
+grep -o '.\{0,20\}guild/runner/bb/1.\{0,20\}' installation.mjs
+grep -c 'cargoTargetCache\|BB_THREAD_ID' installation.mjs
+```
+
+```text
+RED_RUNNER: runner "guild/runner/bb/1" was removed`,ng=`S
+.get(e,`runner`)===`guild/runner/bb/1`;function ag(e){let
+0
+```
+
+`modules/world/surface/bb.ts` at v0.63.0 defines `guild/surface/bb/1` as `terminalSurface`'s inbox and attach with a bb-only cfg check, and states that choosing it "changes no wake". At 16:02:26 UTC, with nothing open, `telar -i telar status --surface guild/surface/bb/1` printed `telar inbox · guild/surface/bb/1` and `Inbox empty` (exit 0). The Part 5 ask above then showed in it.
+
+### Closing window
+
+The operator's last block, at 2026-12-13T16:46:08Z:
+
+```text
+telar 6.41.0
+{"name":"telar","host":"ok","telarVersion":"6.41.0","installVersion":"v0.63.0","heldSeats":null}
+telar-guild@v0.63.0
+telar     ok      -
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 669 cases, 26676 entries
+```
+
+The window ran from 15:55 to 16:46 UTC on telar 6.41.0 and guild v0.63.0, with no upgrade, so it is one evidence window. Its only config change was the `resumeCmd` the operator added for Part 7.
+
+### Verdict
+
+Not passed. Of the 29 clauses, 27 are met. Two stay open:
+
+- **Part 6, verifier:** no verifier turn ran on telar 6.41.0 and guild v0.63.0 in the window. The clause closes with the first priced verifier row on that release.
+- **Part 7, the attached turn's cost:** both attach rows are recorded on the right session with no `usd`. A Claude turn seat's transcript lives under its own worktree, which no profile `cfg.transcriptDir` can name. Outcome c-000668 prices terminal attaches for Claude worktrees and Codex dated sessions. The clause closes with one priced attach after that release is rolled out.
+
+Deviations, none of which fails a clause:
+
+- Part 1's "modules the bb runner calls" is historical. Part 9 removed the caller by design (guild ADRs 0128 and 0129).
+- Part 0's agy result is the probe's, on the same version. The User ruled out its account.
+- Two worktrees from seats that ended under the bb runner are still on disk (Part 4).
+- The first attach on the seat worktree showed Claude's folder-trust prompt (Part 7).
+- The Part 8 restart cut two turns younger than 180 s, by P11's young-turn rule.
+
+Tracked separately from #544: c-000657's live profile switch (#675, not released), and the fresh-seat first-prompt check on the next reopened outcome. telar#544 stays open; the chief decides its closure from this record.
 
 ## Status
 
@@ -1621,7 +2038,7 @@ adoptions  runner_holders  manual_or_dormant_bindings
 | The session recalls the marker typed natively | D5 | proven: C1 turn 86 (seq 25370), two turns after the first attach; the chief's word at seq 25367 is the first trail entry holding the marker |
 | A fresh seat on an outcome with recorded findings lists them in its first prompt | doneWhen | proven: [S6](#s6-a-fresh-seat-lists-its-pending-findings), s-000591 matches the trail byte for byte |
 
-Gaps recorded and not escalated: the cut turns' `failed` rows are stamped 3 to 5 s before their own turn end, the operator's group check used `kill --`, which dash refuses, and the evidence of S1 lacks the chief's seat file and `host.lock` at the stop, which both S4 restarts supply. telar#544 stays open; this record cites it and does not close it. The final Parts 0-9 verification, c-000456, waits for Part 9 (c-000455), this proof and the User's confirmation.
+Gaps recorded and not escalated: the cut turns' `failed` rows are stamped 3 to 5 s before their own turn end, the operator's group check used `kill --`, which dash refuses, and the evidence of S1 lacks the chief's seat file and `host.lock` at the stop, which both S4 restarts supply. telar#544 stays open; this record cites it and does not close it. The final Parts 0-9 verification, c-000456, waits for Part 9 (c-000455), this proof and the User's confirmation. c-000665 superseded c-000456 and ran that verification: see [Final verification](#final-verification-544-parts-0-9-2026-12-13).
 
 ## Failures
 
