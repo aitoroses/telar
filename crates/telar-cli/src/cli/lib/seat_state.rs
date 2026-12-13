@@ -13,7 +13,9 @@ pub(super) fn is_seat_busy(err: &str) -> bool {
 }
 
 pub(super) fn is_seat_local(err: &str) -> bool {
-    is_seat_busy(err) || err.starts_with("STATE_ERROR: invalid seat state")
+    is_seat_busy(err)
+        || err.starts_with("STATE_ERROR: invalid seat state")
+        || err.starts_with("COMPLETION_CONFLICT")
 }
 
 pub(super) fn deferred(err: &mut impl Write, seat: &str, e: &str) -> Result<(), String> {

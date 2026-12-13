@@ -179,10 +179,11 @@ mod barrier {
     #[test]
     fn a_ready_defers_dispatch_live_reopen_and_retry() {
         let t = team("r2-live", (&[ended("end_turn", 100)], None), ("live", 1));
-        stage(&t, SEAT, &ready(SEAT, 1));
+        stage(&t, SEAT, &ready(SEAT, 3));
         let staged = staged_text(&t, SEAT);
         let err = passes(&t, &[T0, T0 + 10_000, T0 + 600_000]);
-        assert!(!err.contains("CONFLICT"), "{err}");
+        let detail = "the seat counts 0 but its staged turn is 3";
+        assert!(err.contains(&conflict(SEAT, detail)), "{err}");
         let log = fs::read_to_string(t.dir.join("acp-a.jsonl")).unwrap_or_default();
         assert!(!log.contains(SEAT), "{log}");
         assert_eq!(staged_text(&t, SEAT), staged);

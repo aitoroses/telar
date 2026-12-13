@@ -1,5 +1,32 @@
 #[cfg(test)]
 pub(super) mod recovery_r2 {
+    pub(in super::super) mod seam {
+        use std::sync::{Mutex, PoisonError};
+
+        type Stop = Option<(String, String)>;
+
+        static STOP: Mutex<Stop> = Mutex::new(None);
+
+        pub(in super::super::super) fn stop_at(seat: &str, step: &str) {
+            let mut held = STOP.lock().unwrap_or_else(PoisonError::into_inner);
+            *held = Some((seat.to_owned(), step.to_owned()));
+        }
+
+        pub(in super::super::super) fn go_on() {
+            *STOP.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+
+        pub(in super::super::super) fn hit(seat: &str, step: &str) -> Result<(), String> {
+            let held = STOP.lock().unwrap_or_else(PoisonError::into_inner);
+            match held.as_ref() {
+                Some((s, at)) if s == seat && at == step => Err(format!(
+                    "CRASH_SEAM: settlement of {seat} stopped at {step}"
+                )),
+                Some(_) | None => Ok(()),
+            }
+        }
+    }
+
     pub(in super::super) mod fixture {
         use super::super::super::Streams;
         use super::super::super::args::Format;
@@ -310,9 +337,7 @@ for raw in sys.stdin:
                 served: Vec::new(),
                 observed_ms: T0,
                 holder: BTreeMap::new(),
-                spilled: BTreeMap::new(),
-                cleared: Vec::new(),
-                displaced: BTreeMap::new(),
+                runtime: BTreeMap::new(),
                 reply: None,
                 effects: Effects::Settled { record },
             }))

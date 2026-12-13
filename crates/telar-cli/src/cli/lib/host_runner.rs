@@ -1,7 +1,9 @@
 use self::turn_identity::{
     Gate, carried_prior, checked_slot, launch_guard, recover_dispatched_turn, settle_gate,
 };
-pub(super) use self::turn_identity::{TurnGuard, attach_ok, hold_seat_recovery, sweep_ended_seats};
+pub(super) use self::turn_identity::{
+    TurnGuard, attach_ok, displaced_after_settling, hold_seat_recovery, sweep_ended_seats,
+};
 pub(super) use self::turn_pass::run_seat_turn_pass;
 use self::turn_pass::{
     adopt_collected_turn, drained_inbox_prior, is_interrupted_launch, is_read_retry_held,
@@ -337,15 +339,15 @@ fn has_committed_stuck_notice(
     seat: &str,
     episode: &str,
     after_seq: u64,
-) -> Result<bool, String> {
+) -> Result<Option<String>, String> {
     let Some(after) = Seq::new(after_seq) else {
-        return Ok(false);
+        return Ok(None);
     };
     let entries = engine
         .store()
         .read_since(after)
         .map_err(|e| format!("TRAIL_ERROR: {e}"))?;
-    let mut recorded = BTreeSet::new();
+    let mut recorded = BTreeMap::new();
     for stored in entries {
         if stored.kind != "message-recorded" && stored.kind != "message-delivered" {
             continue;
@@ -356,6 +358,7 @@ fn has_committed_stuck_notice(
         if let Fact::MessageRecorded {
             message_kind,
             payload,
+            to_role,
             ..
         } = entry.fact()
         {
@@ -363,15 +366,15 @@ fn has_committed_stuck_notice(
                 && payload.get("seat") == Some(&ExactJson::String(seat.to_owned()))
                 && payload.get("episode") == Some(&ExactJson::String(episode.to_owned()))
             {
-                recorded.insert(entry.id().clone());
+                recorded.insert(entry.id().clone(), to_role.as_str().to_owned());
             }
         } else if let Fact::MessageDelivered(delivery) = entry.fact()
-            && recorded.contains(delivery.message())
+            && let Some(role) = recorded.remove(delivery.message())
         {
-            return Ok(true);
+            return Ok(Some(role));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn is_outage_notice_delivered(
@@ -380,14 +383,12 @@ fn is_outage_notice_delivered(
     same_rec: Option<&RunnerErrorRecord>,
     after_seq: Option<u64>,
 ) -> Result<bool, String> {
-    if same_rec.is_some_and(|rec| rec.notified_episode.as_deref() == Some(episode))
-        || has_delivered_stuck_notice(home, seat, episode)?
-    {
+    let notified = same_rec.is_some_and(|rec| rec.notified_episode.as_deref() == Some(episode));
+    if notified || has_delivered_stuck_notice(home, seat, episode)? {
         return Ok(true);
     }
-    after_seq.map_or(Ok(false), |seq| {
-        has_committed_stuck_notice(engine, seat, episode, seq)
-    })
+    let found = after_seq.map(|seq| has_committed_stuck_notice(engine, seat, episode, seq));
+    Ok(found.transpose()?.flatten().is_some())
 }
 
 fn build_runner_stuck_notice(
@@ -929,14 +930,6 @@ pub(super) fn displaced_seat_ids_for_seating(
         }
     }
     Ok(ids.into_iter().collect())
-}
-
-pub(super) fn displaced_seat_ids(
-    engine: &Engine<SqliteTrailStore, ManualClock>,
-    config: &HostConfig,
-    home: &InstallationHome,
-) -> Result<Vec<SeatId>, String> {
-    displaced_seat_ids_for_seating(engine, &config.seating, home)
 }
 
 fn fallback_cleanup_route(
