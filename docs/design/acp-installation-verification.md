@@ -1,12 +1,14 @@
-# ACP Runtime Cutover on the Installation (#544 Parts 2-6)
+# ACP Runtime Cutover on the Installation (#544 Parts 2-6 and Part 9 P4)
 
-This record proves [telar#544](https://github.com/aitoroses/telar/issues/544) Parts 2, 3, 4, 5, 6a, 6b and 6c on the running installation, after its reviewer, builder, verifier and lead roles move from the bb runner (`guild/runner/bb/1`) to the guild ACP runtime (`guild/runtime/acp/1`). The cutover started on guild v0.49.0 and telar 6.26.0 and ended on guild v0.57.4 and telar 6.31.3, after the engine fixes it found. Every output below comes from the running installation, never a scratch installation or a scenario. `$HOME` is normalized to `~`, and no machine or account holder is named.
+This record proves [telar#544](https://github.com/aitoroses/telar/issues/544) Parts 2, 3, 4, 5, 6a, 6b and 6c on the running installation, after its reviewer, builder, verifier and lead roles move from the bb runner (`guild/runner/bb/1`) to the guild ACP runtime (`guild/runtime/acp/1`). The cutover started on guild v0.49.0 and telar 6.26.0 and ended on guild v0.57.4 and telar 6.31.3, after the engine fixes it found. [Part 9 P4](#part-9-p4-every-automated-role-on-the-runtime-2026-12-13) then moved the architect and the chief of staff, and seated the dormant roles, on guild v0.58.0 to v0.58.2 and telar 6.35.1 to 6.35.3. It proves the bb surface with a real User exchange and attach. Every output below comes from the running installation, never a scenario. The one exception is P4's staged config patches, which were checked on scratch copies before the operator applied them. `$HOME` is normalized to `~`, and no machine or account holder is named.
 
-The installation config lives on the host, outside every repository. Seats never edit it: each change below was applied on the host by the User's conductor session, which ran the host-only checks and returned their output. Seats checked everything else with telar verbs (`telar case`, `telar status --json`, `telar replay`). Two exceptions are named where they happen: the rebound builder seat ran `telar check` once to fill its empty release cache, and it read two evidence logs the conductor session wrote on the host.
+The installation config lives on the host, outside every repository. Seats never edit it: each change below was applied on the host by the User's conductor session, which ran the host-only checks and returned their output. Seats checked everything else with telar verbs (`telar case`, `telar status --json`, `telar replay`). Two exceptions are named where they happen: the rebound builder seat ran `telar check` once to fill its empty release cache, and it read two evidence logs the conductor session wrote on the host. In P4 the builder also read the trail, the host's pass log, seat files and native transcripts read-only, and the operator's logs.
 
 The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the table-priced accounting rule used here. [ADR 0071](../adr/0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md) defines the runtime port, and [Runners](../reference/runners.md#runtime-plugins) defines turn lifecycle, profile failover and pricing.
 
 ## Status
+
+The table below is the status of Parts 2-6 as of guild v0.57.4 and telar 6.31.3. Part 9 P4 has [its own verdict](#p4-verdict).
 
 | Part | Role | Done-when | State |
 | --- | --- | --- | --- |
@@ -18,12 +20,12 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 | 6b | verifier | Verifier turns carry outcome and usd | proven: the first verifier turn is recorded `done` with profile, session and usd |
 | 6c | lead | Lead turns carry outcome and usd | proven: five lead turns recorded `done` with one session and usd; no adapter process between turns |
 
-Every role this outcome names runs on `guild/runtime/acp/1`; the bb runner serves the chief of staff and the architect. The inlined cargo target cache entry stays (see [Profiles](#profiles)).
+At the end of Parts 2-6, every role they named ran on `guild/runtime/acp/1`, and the bb runner served the chief of staff and the architect. Since P4 every automated role is on the runtime. The inlined cargo target cache entry stays (see [Profiles](#profiles)).
 
 Findings the cutover surfaced, each in [Failures](#failures):
 
 - Fixed during the cutover: the 60 s turn bound and turns inside the host pass (#612, #616), a cancelled-after-answer turn recorded as `failed` (#623), a seat's empty release cache (#625), `just check` failing in a runtime seat (#626), and the host stalling on a config reload (#627).
-- Open: an unanswered question leaves the User's inbox when the asking seat's next turn ends.
+- Open at the end of Parts 2-6: an unanswered question leaves the User's inbox when the asking seat's next turn ends. On telar 6.35.1 the P4 question stayed open across two later turns of the asking seat until the User replied ([Step 6](#step-6-a-user-exchange-from-bb-d3)).
 
 ## Profiles
 
@@ -844,6 +846,416 @@ All five turns carry the same session. Between turns, the seat's `seats/<seat>.j
 
 The chief of staff checked the lead's answers on the trail with `telar case <case> --story --all`: the same lead seat answered on c-000406 at 18:31:12 UTC, and authorized `go` on c-000414 at 19:13:47 UTC. The lead answers on the runtime, and its turns carry outcome, profile, session and usd. Part 6c holds.
 
+## Part 9 P4: every automated role on the runtime (2026-12-13)
+
+This part records the operator cutover that c-000455 D4 and D5 make the gate for removing the bb runner (outcome c-000464). The host operator changes the live installation; seats only read it. Each step lists its UTC time, versions, command, observed output, trail sequence and verdict. Sessions are named by alias: L1 is the lead seat's session.
+
+### Step 0: baseline (03:12 UTC)
+
+Before the window, `telar -i telar status --json` and `telar -i telar replay` from a seat with `TELAR_SEAT` unset:
+
+```text
+{"name":"telar","host":"ok","telarVersion":"6.33.0","installName":"guild","installVersion":"v0.57.8"}
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 507 cases, 19293 entries
+```
+
+The guild spec on the trail (`0b06328357d4`) declares twelve roles. Their effective seating from the host's `telar.config.ts`:
+
+| Role | Seating | Runs on | Seated since the 12-12 spec adoption |
+| --- | --- | --- | --- |
+| user | `manual: true` | the User | no |
+| builder, verifier, reviewer, lead | `mode: "turn"`, `profiles` | `guild/runtime/acp/1` | yes |
+| architect | default `seating.runner` | `guild/runner/bb/1`, routed to `astra` | yes |
+| chief-of-staff | default `seating.runner` | `guild/runner/bb/1`, routed to `astra` | yes, one seat for the whole installation |
+| area, area-architect, topic | default `seating.runner` | `guild/runner/bb/1` | never seated on this installation |
+| gardener, retro | none | guild refuses a host seat (see [Step 4](#step-4-the-dormant-roles)) | never seated on this installation |
+
+The `seat-bound` counts per role come from a read-only query on the trail. `astra` is a `codex` account with no ACP profile and no price table.
+
+### Step 1: telar 6.35.1 and guild v0.58.0 (03:23 UTC)
+
+The operator stopped the host at 03:23:00 UTC, upgraded telar from 6.33.0 to 6.35.1, changed the guild import from v0.57.8 to v0.58.0 and updated the lock, and started the host again. The operator's report:
+
+```text
+UPGRADED 6.33.0 -> 6.35.1; guild v0.57.8 -> v0.58.0
+CHECKED telar (3 scenarios, replay ok)
+host ok 6.35.1 guild v0.58.0
+REPLAY_OK 510 cases, 19377 entries
+```
+
+The host's pass log (`host-passes.sqlite`, read-only) brackets the stop:
+
+| Pass | UTC | Runner spawns | Trail head |
+| --- | --- | --- | --- |
+| 12538, the last on 6.33.0 | 03:22:55.690 | 1 | 19376 |
+| 12539, the first on 6.35.1 | 03:23:08.740 | 2 | 19377 |
+
+The trail has no `spec-adopted` or `rules-adopted` entry at the upgrade. Its spec hash is still `0b06328357d4`, which was adopted at seq 15936 on 2026-12-12, so v0.58.0 changes no protocol and no roster. A check from a seat after the restart agreed:
+
+```text
+{"telarVersion":"6.35.1","installName":"guild","installVersion":"v0.58.0","host":"ok"}
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 511 cases, 19424 entries
+```
+
+The stop cut one lead turn. Pass 12538 started it on session L1 one second before the stop. In L1's native transcript, the prompt arrives at 03:22:56.881 UTC and the turn's one model call returns at 03:22:59.740 UTC with a tool call. After the restart, at 03:23:09.495 UTC, the adapter wrote that tool call's result as `Tool call interrupted: the session ended before this call's result was recorded`. The trail has no `work-recorded` row for the cut turn. The next lead turn picked up the same debts on the same session:
+
+| Row (seq) | Work | Started (UTC) | Ended (UTC) | Outcome | Profile | Cases | usd |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 19307 | L1 turn 41 | 03:13:25.692 | 03:13:49.698 | `done` | `guild/runtime/acp/1@claude-primary` | c-000464 | 0.3015 |
+| none | cut turn | 03:22:56 | 03:23:00 | not recorded | | | |
+| 19393 | L1 turn 42 | 03:23:08.475 | 03:24:37.555 | `done` | `guild/runtime/acp/1@claude-primary` | c-000464, c-000492 | 0.6702 |
+
+Turn 42 is the first turn after the upgrade. It ran on the same session as turn 41, and its first `telar show` listed the lead debt that was still open on c-000455. The cut turn's single model call used 2 input, 2,594 cache-write, 218,840 cache-read and 327 output tokens. At the configured `claude-opus-5-5` rates (4, 5, 0.2 and 20 USD per million tokens) that is 0.0633 USD, and no row records it. See [A turn cut by a host stop is not recorded](#a-turn-cut-by-a-host-stop-is-not-recorded).
+
+Verdict: the installation runs telar 6.35.1 and guild v0.58.0, replay is clean, and the lead's debts survived the stop. The cut turn is open as a failure.
+
+### Steps 2 and 3: architect, then chief-of-staff
+
+The builder drafted each step as a patch against the host's config directory. Each patch is checked by `telar check` on a copy of the host files whose config, state and data homes are scratch directories, so nothing registers against the live installation. Step 2 adds an `architect` list to `acpProfiles` in `accounts.ts` and exports `claudeProfile`. Step 3 seats the chief of staff in `installations/telar/telar.config.ts`:
+
+```ts
+surfaces: { "guild/surface/bb/1": {} },
+"chief-of-staff": {
+  mode: "live",
+  surface: "guild/surface/bb/1",
+  profiles: [chiefProfile("claude-primary"), chiefProfile("claude-seedtag")],
+},
+```
+
+`chiefProfile` is the account's `opus` profile with `resumeCmd: ["claude", "--resume", "{session}"]`, plus a `transcriptDir`. The chief's seat is bound to the whole installation (`binding.kind` `all`), so its turns and `telar attach` run in the roots home. The `transcriptDir` is that account's Claude project directory for the roots home. `resumeCmd` inherits the profile's `env`, so the seedtag profile resumes with its own `CLAUDE_CONFIG_DIR`.
+
+Each step has two routing variants:
+
+| Variant | Architect | Chief of staff | `telar check` |
+| --- | --- | --- | --- |
+| opus first | `claude-primary` then `claude-seedtag`, both `opus` | the same | `CHECKED telar (3 scenarios, replay ok)` |
+| astra first | `astra`, then the two `opus` profiles | the same | refused with `CONFIG_TYPES` until the provider's three published astra rates are filled in; with placeholder rates, `CHECKED` |
+
+The astra-first chief cannot pass D3. `codex-acp` writes a session's transcript as `sessions/<yyyy>/<mm>/<dd>/rollout-<time>-<session>.jsonl`, and `acpRuntime` reads `<transcriptDir>/<session>.jsonl`, so an attach on an astra session has no transcript to price. The chief needs a Claude profile for the attach proof.
+
+The chief of staff later posted the published `gpt-6.3-astra` Standard rates: 8, 40, 0.40 and 10 USD per million tokens for input, output, cache reads and 30-minute cache writes. A request over 272,000 input tokens costs 16, 60, 0.80 and 20 for the whole request, and Fast doubles Standard. A profile holds one flat table, so an astra profile could price only Standard requests under the threshold. The operator applied the opus-first variants. Astra-first stays deferred as a known gap: a codex session cannot price an attach.
+
+The operator applied step 2a at 03:29:51 UTC and step 3a at 03:30:29 UTC. Both passed `telar check`, and the host stayed ok on telar 6.35.1 and guild v0.58.0. The trail:
+
+| Seq | UTC | Fact |
+| --- | --- | --- |
+| 19443 | 03:29:54.053 | `rules-adopted` `11bebda2` |
+| 19444-19447 | 03:29:54.053 | architect seats s-000003 (project telar) and s-000018 (project telar-guild) closed, each last bound to `runner: "bb"`, `astra` |
+| 19448 | 03:30:31.244 | `rules-adopted` `c8f4a278` |
+| 19449-19450 | 03:30:31.244 | chief-of-staff seat s-000001 closed, last bound to `runner: "bb"`, `astra` |
+| 19451 | 03:30:37.591 | chief-of-staff seat s-000475 bound, `binding.kind` `all` |
+| 19491 | 03:31:18.106 | s-000475 holder: `guild/runtime/acp/1`, `claude-primary`, `claude-opus-5-5`, session C1 |
+
+Neither move cut work. The last bb turn of the old chief seat ended at 03:28:43 UTC, before step 3a, and the last architect turn ended at 03:12:01 UTC. The first architect seat after step 2a was bound at 03:45:16 UTC.
+
+The new chief seat's first three prompts ran on one adapter:
+
+| Row (seq) | Work | Started (UTC) | Ended (UTC) | Outcome | Profile | Cases | usd |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 19492 | C1 turn 1 | 03:30:37.729 | 03:31:15.691 | `done` | `guild/runtime/acp/1@claude-primary` | c-000001, c-000045, c-000464 | 0.4137 |
+| 19501 | C1 turn 2 | 03:31:21.427 | 03:31:28.376 | `done` | `guild/runtime/acp/1@claude-primary` | c-000464 | 0.0520 |
+| 19508 | C1 turn 3 | 03:31:49.266 | 03:31:55.628 | `done` | `guild/runtime/acp/1@claude-primary` | c-000464 | 0.0503 |
+
+The host's seat file at 03:33:53 UTC read `{"completedTurns":3,"lastState":"idle","activePgid":3437823}` with session C1. `kill -0 -- -3437823` succeeded, and `ps` listed that group's `claude-agent-acp` and `claude` processes, all started at 03:30:37 UTC. The prompts do not overlap: each starts after the previous one ended. Between prompts, one adapter process group stays open with its `activePgid`, and C1 is the session `transcriptDir` names. The transcript is in the Claude project directory for the roots home.
+
+The first architect duties on the runtime:
+
+| Row (seq) | Seat, binding | Work | Started (UTC) | Ended (UTC) | Outcome | Profile | Answer | usd |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 19607 | s-000476, case c-000512 | A1 turn 1 | 03:45:19.186 | 03:51:48.296 | `done` | `guild/runtime/acp/1@claude-primary` | `Ready` on the architect reading c-000512 at 03:51:45.976 (seq 19600) | 1.2447 |
+| 19750 | s-000479, project telar | A2 turn 1 | 03:57:55.763 | 03:59:45.055 | `done` | `guild/runtime/acp/1@claude-primary` | `Design` on c-000517 at 03:59:36.819 (seq 19731), the host `--all` stop fix | 0.8329 |
+
+Each answer is recorded inside its turn's window, and each seat's holder names `claude-opus-5-5` with the turn's session. The architect's design turn on the runtime is proven.
+
+The project seat's session A2 then took two more designs:
+
+| Row (seq) | Work | Started (UTC) | Ended (UTC) | Outcome | Answer | usd |
+| --- | --- | --- | --- | --- | --- | --- |
+| 19964 | A2 turn 2 | 04:16:09 | 04:20:05 | `done` | `Design` on c-000493 at 04:19:49.870 (seq 19947) | 1.6163 |
+| 19981 | A2 turn 3 | 04:20:12 | 04:22:48 | `done` | `Design` on c-000521 at 04:22:40.335 (seq 19965) | 1.3539 |
+
+Later architect duties continue on the same recorded session.
+
+### Step 4: the dormant roles
+
+D1 moves every uncovered automated role. The step-4 patch seats `area`, `area-architect` and `topic` on the two `opus` profiles in turn mode and removes `runner: "guild/runner/bb/1"` from `seating`. It applies after step 3, and `telar check` passes. `gardener` and `retro` stay out. Guild refuses both in `seating.roles`:
+
+```text
+error: seating.roles.retro: Investigation requires isolation from credentials, network and host workspaces. (Remove the role from machine.roles and seating.roles, or use a manual seat.)
+seating.roles.gardener: Investigation requires isolation from credentials, network and host workspaces. (Remove the role from machine.roles and seating.roles, or use a manual seat.) (CHECK_FAILED)
+```
+
+Neither role has been seated on this installation, and its retro and garden settings are not configured.
+
+The operator applied step 4a at 03:31:09 UTC. Its output was `CHECKED`, the host was ok, and `seating` had no `runner` line. The trail adopted it at 03:31:11.414 UTC as `spec-adopted` (seq 19486), with roster `217d2433` and the cases hash unchanged. No area, area-architect or topic seat has been bound since then.
+
+To give these roles a genuine duty, the chief of staff asked the User, and the operator answered for the User: one daily status ritual for the telar area, kept short and closable at any time. The chief of staff opened it at 06:31:16 UTC as ritual topic c-000544, under the area case c-000001. `telar case` on both shows that every debt they offer is owed by `chief-of-staff`: `talking-answer` on the topic, and `area-answer` for `open-topic` and `begin-close` on the area. guild v0.58.3 explains why:
+
+- **area:** the area protocol gives `area-answer` to the `area` role only when the configuration has more than one area. This installation has one, `telar`.
+- **area-architect:** no protocol step names the role.
+- **topic:** every `talking-answer` and `waiting-on-you-answer` in the conversation protocol is owed by the chief of staff, and guild's own scenario refuses a `topic` seat's `talking-answer` with `WRONG_ROLE`.
+
+On this installation, the chief of staff does the work of all three roles on its runtime seat, so none of them can be seated by a genuine duty. The lead recorded the decision on the Part 9 design case c-000455 (06:33:44 UTC): "area, area-architect and topic have no reachable duty on this single-area installation, so they are recorded as configured on ACP with no duty, and P4 no longer needs a priced duty from them. Their work runs on the chief of staff seat, whose priced ACP duties are proven. Adding a second area reopens the question: the first area-role duty must then be proven before it is relied on."
+
+### Every automated role on the runtime: work since the upgrade
+
+Each `work-recorded` row after seq 19377 (the first pass on telar 6.35.1, 03:23:08 UTC) up to seq 19988 (04:32 UTC), grouped by the role that bound its seat:
+
+| Role | Rows | `done` | Other outcomes | Profiles | Rows without session or usd | usd |
+| --- | --- | --- | --- | --- | --- | --- |
+| architect | 4 | 4 | | `guild/runtime/acp/1@claude-primary` | 0 | 5.0478 |
+| builder | 11 | 10 | 1 `asked` (the D3 question) | `guild/runtime/acp/1@claude-primary` | 0 | 17.2536 |
+| chief-of-staff | 13 | 11 | 2 bb-runner rows of the old seat s-000001, before step 3a | `guild/runtime/acp/1@claude-primary` | 2 (those bb rows) | 3.1188 |
+| lead | 15 | 15 | | `guild/runtime/acp/1@claude-primary` | 0 | 5.8485 |
+| reviewer | 3 | 3 | | `guild/runtime/acp/1@sol` | 0 | 0.4244 |
+| verifier | 1 | 1 | | `guild/runtime/acp/1@claude-primary` | 0 | 0.1724 |
+
+After step 3a, every row names a runtime profile, a session and a numeric usd. The reviewer, builder, verifier and lead are rechecked on the bridge with real duties. The chief's 11 `done` rows include the attach. No area, area-architect or topic seat has been bound.
+
+### Step 3, first attempt: the host does not stop in order (03:53 UTC)
+
+Before the stop, the operator set a drop-in with `KillMode=mixed` on the host unit, so that a stop signals only the host process. `systemctl --user show telar-host -p KillMode` printed `KillMode=mixed`. At 03:53:52 UTC no seat was working and the chief was idle with `activePgid` 3437823. Its last prompt, C1 turn 5, had ended `done` at 03:53:26 UTC. The operator ran `systemctl --user stop telar-host`:
+
+```text
+ExecMainCode=2 ExecMainStatus=15
+telar-host.service: Killing process 3437823 (npm exec @agent) with signal SIGKILL.
+telar-host.service: Killing process 3437891 (claude) with signal SIGKILL.
+Stopped telar-host.service - telar host (all registered instances).
+```
+
+The unit runs `telar host --all`. SIGTERM killed it (`ExecMainStatus=15`, exit by signal) instead of making it park the chief's adapter and exit `0`. Because the host was gone, `KillMode=mixed` then SIGKILLed the adapter group, 7 ms later by the journal. The seat file kept `activePgid` 3437823. `host.lock` was free.
+
+After `systemctl --user start telar-host`, the new host found the group gone, cleared the marker and reopened the chief on a new adapter group, 3659596, started at 03:53:54 UTC. The session was the same, C1. The host was ok on telar 6.35.1 and guild v0.58.0, and replay printed `REPLAY_OK` with 515 cases. No turn was in flight, so no work was cut. This is not the orderly restart that D2 requires. See [`telar host --all` dies on SIGTERM](#telar-host---all-dies-on-sigterm).
+
+The lead kept the chief on the runtime, because it recovered on the same session with no lost work, and recorded that decision on c-000455. Until a telar release fixed the stop, the operator did not stop or restart the host, and steps 3 and 5 waited. Step 6 needs no restart, so it ran first.
+
+### Upgrade to telar 6.35.3 and guild v0.58.2 (05:32 UTC)
+
+telar 6.35.3 (#648) makes `telar host --all` stop in order on SIGTERM. It also carries 6.35.2's legacy recovery (#642). guild v0.58.2 pins it. The operator upgraded at 05:32:39 UTC:
+
+```text
+CHECKED telar
+host ok 6.35.3 v0.58.2
+REPLAY_OK 528 cases
+```
+
+The trail has no `spec-adopted` or `rules-adopted` entry after the step-4a adoption, so v0.58.2 changes no protocol and no roster. The `KillMode=mixed` drop-in stays.
+
+### Step 3, rerun: an orderly restart (05:33 UTC)
+
+At 05:33:22 UTC every seat was idle and the chief was parked on adapter group 213373 with session C1. The operator ran `systemctl --user stop telar-host` and the checks from the steps file (`p4-step3-rerun.log`):
+
+```text
+ExecMainCode=1
+ExecMainStatus=0
+ActiveState=inactive
+kill: (-213373) - No such process
+kill-0 exit 1
+{"lastState":"idle","activePgid":null,"completedTurns":17,"profileSessions":{"guild/runtime/acp/1@claude-primary":"<C1>"}}
+host.lock free
+```
+
+The host exited `0` after parking the chief's adapter. The group was gone and the seat file had cleared `activePgid` before the host was replaced. After `systemctl --user start telar-host`, the host reopened the chief on a new group, 213981, started at 05:33:22 UTC, on session C1. Its first pass was pass 14661 at 05:33:22.969 UTC, which spawned one process: the chief's adapter. The previous pass ran at 05:33:21.138 UTC.
+
+```text
+{"lastState":"idle","activePgid":213981,"completedTurns":17,"profileSessions":{"guild/runtime/acp/1@claude-primary":"<C1>"}}
+{"host":"ok","telarVersion":"6.35.3","installVersion":"v0.58.2"}
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 528 cases, 20410 entries
+```
+
+The step-5 stop at 05:34:18 UTC repeated this orderly restart with the same results: exit `0`, group 213981 gone, `activePgid` null, session C1 kept and `host.lock` free. The chief's next prompt after both restarts is C1 turn 18 (below). It continued the same conversation and was priced. D2's orderly restart holds on 6.35.3.
+
+### Step 5: bb unavailable to the host (05:34 UTC)
+
+The operator restarted the host in order with a `p4-nobb.conf` drop-in, whose run script puts a shadow `bb` first on `PATH` and sets no `BB_` variables. The host is the only process affected; the User's terminals keep bb. Checked against the running host (`p4-step5.log`), its main pid is 214610:
+
+```text
+window start 2026-12-13T05:34:19Z
+~/.local/state/telar/telar/acp-cutover/nobb/bin/bb
+bb unavailable to the telar host (P4 window)
+bb exit 69
+0
+{"host":"ok","telarVersion":"6.35.3","installVersion":"v0.58.2"}
+```
+
+The window ran from 05:34:19 UTC to the operator's close at 05:45:33 UTC, trail seqs 20411 to 20491:
+
+| Check | Result |
+| --- | --- |
+| Host passes | 218, the longest 2,044 ms, with 12 spawns, all ACP adapters |
+| `seat-bound` with `runner: "bb"` | 0 |
+| `host.log` | one line, a stuck notice for this builder seat; no bb lines (the operator's count: `0`) |
+| Host children at close | `no bb children` |
+| Priced runtime work | 9 `done` rows: architect 1 (1.2458 USD), builder 2 (2.7936), chief of staff 3 (0.3742), lead 3 (0.7632), all `guild/runtime/acp/1@claude-primary` with numeric usd |
+
+The first of these, C1 turn 18 (seq 20420), started at 05:34:25.909 UTC, was recorded at 05:34:53.500 UTC and cost 0.1765 USD. At 05:45:33 UTC the operator removed `p4-nobb.conf` and ran `systemctl --user daemon-reload`. `ExecStart` is back on the normal run script (`p4-step5-close.log`).
+
+The operator restarted the host in order at 06:19:17 UTC to give it bb again. The chief was idle on group 214614 with session C1 (`p4-step5-close.log`):
+
+```text
+ExecMainCode=1
+ExecMainStatus=0
+ActiveState=inactive
+kill: (-214614) - No such process
+kill-0 exit 1
+{"lastState":"idle","activePgid":null,"completedTurns":27,"profileSessions":{"guild/runtime/acp/1@claude-primary":"<C1>"}}
+host.lock free
+{"lastState":"idle","activePgid":1228628,"completedTurns":27,"profileSessions":{"guild/runtime/acp/1@claude-primary":"<C1>"}}
+~/.local/bin/bb
+0.52.0
+bb exit 0
+{"host":"ok","telarVersion":"6.35.3","installVersion":"v0.58.2"}
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 538 cases, 20906 entries
+```
+
+The host started again at 06:19:18 UTC. Its `PATH` resolves the normal `bb` again, and the chief reopened on session C1. This was the third orderly restart on 6.35.3, and its results match the other two.
+
+The installation kept working with bb unreachable from the host. No role tried the bb runner.
+
+### Step 6: a User exchange from bb (D3)
+
+The question came from this builder seat, which runs on the runtime, during its own build turn:
+
+```sh
+telar ask 'P4 D3: is this question visible in your bb watch (status --surface guild/surface/bb/1)? Reply with telar reply and the words: seen in the bb watch.'
+```
+
+```text
+ASK_RECORDED s-000471 f-019515
+```
+
+The trail recorded it at 03:34:57.351 UTC as `input:telar.ask` (seq 19515). That turn was recorded at seq 19516 with outcome `asked` and 1.6710 USD. At 03:35 UTC, `telar -i telar status --json` listed it in `instances[0].inbox` as `{"id":"f-019515","seat":"s-000471","role":"builder","cases":["c-000464"]}`. It was still listed in two later turns of this seat, which ran after its turns 4 and 5 had ended `done` (03:35:46 and 03:56:49 UTC, seqs 19529 and 19660). Between the ask and the reply, the trail recorded 20 `work-recorded` rows from other seats and this one.
+
+The User answered at 03:59:45.094 UTC (seq 19747, `input:telar.reply`, `askId` `f-019515`). Before it was read, this seat's `telar show --json` held exactly that reply:
+
+```text
+{"replies":[{"id":"f-019747","askId":"f-019515","question":"P4 D3: is this question visible in your bb watch ...","answer":"P4 D3 reply: seen in the bb watch"}]}
+```
+
+`telar read f-019747` printed `READ_RECORDED f-019515 s-000471 f-019747 (1 entries)` (seq 19758, `input:telar.reply-read`). The inbox was then empty, and `replies` was `null`. The operator's bb watch (`telar -i telar status --surface guild/surface/bb/1 --watch`) at 03:59:04 UTC showed the question as its own row:
+
+```text
+telar inbox · guild/surface/bb/1
+  f-019515  ask  builder  telar/s-000471  P4 D3: is this question visible in your bb watch (status --surface guild/surface/bb/1)? Reply with telar reply and the words: seen in the bb watch.  asked 2026-12-13T03:34:57.351Z  cases c-000464
+```
+
+`instances[0].inbox` held the same question at 03:59:12 and 03:59:43 UTC. At 03:59:44 UTC, `telar -i telar reply f-019515 'P4 D3 reply: seen in the bb watch'` printed `REPLY_RECORDED f-019515 f-019747`. At 03:59:50 UTC the row was gone from the watch and the inbox was `null`. Only that question cleared: the watch's other rows, stuck cases, stayed.
+
+#### Attach on the live chief
+
+The operator ran `telar attach telar/s-000475` in a bb terminal at 04:00:13 UTC, with no `--surface`, so the chief's `guild/surface/bb/1` applied. The baseline at that time: the chief was working on turn 8, `activePgid` 3659596, session C1, and the transcript was 357 lines long. The trail took the hold at once:
+
+```text
+19761 04:00:13.825 seat-bound s-000475 holder {"account":"claude-primary","held":"guild/surface/bb/1","model":"claude-opus-5-5","ref":"<C1>","runtime":"guild/runtime/acp/1"}
+```
+
+Attach waited for turn 8. That turn ended `done` at 04:12:22.214 UTC (seq 19814, 0.3005 USD). The host then parked the adapter, and the native session opened at 04:12:24.314 UTC. At 04:12:41 UTC, from a second bb terminal, the chief's seat file read `{"lastState":"idle","activePgid":null}`, and a second attach refused:
+
+```text
+error: s-000475 is held by guild/surface/bb/1 (SEAT_HELD)
+exit 1
+```
+
+`instances[0].heldSeats` read `[{"role":"chief-of-staff","surface":"guild/surface/bb/1"}]`. Meanwhile other seats kept working: the c-000517 builder's turn was recorded at seq 19813. Turn 8 had started before the hold, and no chief turn started during it.
+
+In the native session the operator typed a fresh marker that had never been on the trail and asked for an acknowledgement. The session answered `ACK <marker>`. The operator exited the native program normally. `telar attach` printed nothing more and exited `0` at 04:14:08 UTC. Afterwards `heldSeats` was `null`, the watch had no `held` row, and the transcript was 443 lines long. The hold's release is on the trail:
+
+| Seq | at_ms (UTC) | Fact |
+| --- | --- | --- |
+| 19815 | 04:12:24.314 | `work-recorded` `<C1>:attach-1797135144314`, outcome `done`, profile `guild/runtime/acp/1@claude-primary`, session C1, started 04:12:24.314, ended 04:14:07.636, readings `{"tokens.input":2,"tokens.output":18,"tokens.cacheWrite":113595,"usd":0.568343}`, no `cases` |
+| 19816 | 04:12:24.314 | `seat-bound` s-000475 with no `held` |
+
+It is the only `:attach-` row on the trail. In C1's transcript, the rows at or after `afterMs` (1797135144314, 04:12:24.314 UTC) and before the exit hold one model call. It is at 04:13:06.800 UTC: `claude-opus-5-5`, 2 input, 18 output, 0 cache-read and 113,595 cache-write tokens. The cache writes are all `ephemeral_1h`. At the profile's rates (4, 20 and 5 USD per million tokens) the call costs 0.000008 + 0.000360 + 0.567975 = 0.568343 USD, which equals the row. Turn 8's last call (04:12:22.205) is before `afterMs` and is not counted. The background prompt after the exit (04:14:11) is after it and is not counted either.
+
+At 04:14:17 UTC the host had reopened the chief on a new adapter group, 3846864, on session C1, and the chief was working on its next prompt. That prompt appends to the same transcript file, from line 444.
+
+Three gaps against D3:
+
+- The attach row names no case. `attach_cases` in `crates/telar-cli/src/cli/lib/attach.rs` takes the seat's current debts and its case binding. The chief's seat is bound to the whole installation and owed nothing at 04:14:08, so the list is empty. D3's "linked cases" and the allocated-cost comparison cannot be met for an attach on an idle chief.
+- Both facts carry `at_ms` 04:12:24.314, the attach start, though they were committed after the exit at 04:14:08. Seq order is right: they come after 19814 and before 19817 at 04:14:18. On the trail the release looks 1 m 43 s earlier than it happened, and earlier than the `SEAT_HELD` refusal at 04:12:41.
+- The price uses the 5-minute cache-write rate, but the Claude adapter writes 1-hour cache entries. At twice the input rate (8 USD per million tokens) the same call costs 0.909128 USD. A profile holds one cache-write rate, so it cannot represent the 1-hour writes that every Claude turn here makes.
+
+The lead decided all three on c-000455. The attach row with no case is accepted and recorded as it stands. The misdated release and the missing 1-hour cache-write rate are escalated as their own outcome, and neither blocks P4.
+
+#### Step 7: the next background prompt recalls the marker
+
+The chief's next prompt, C1 turn 9, started at 04:14:10.153 UTC, two seconds after the exit, on the reopened adapter and session C1. At 04:14:57 UTC the lead sent the chief a word on this case (seq 19828). It asked for the marker typed in the attached session, to be answered from session memory only, and it did not contain the marker. Until the chief answered, the marker was on no trail entry. In the same prompt, at 04:16:47 UTC, the chief answered the lead (seq 19893, from seat s-000475). It said it had seen the line `P4 attach marker: <marker>. Reply only with ACK <marker>.` and had replied with that ACK line. It gave the marker as a typed evidence ref, because the send hook refuses hex strings in prose: `P4-ATTACH-94914aad`.
+
+The marker the operator typed, from C1's transcript at 04:13:06 UTC, inside the attach window:
+
+```text
+P4-ATTACH-94914aad
+```
+
+`od -c` of the two values is identical byte for byte. Between 04:14:10 and the answer, turn 9's tool calls were `telar show`, `telar read`, `gh` release checks and the `telar send` itself. None of them read a transcript or a file holding the marker. The turn was recorded as:
+
+| Row (seq) | Work | Started (UTC) | Ended (UTC) | Outcome | Profile | Cases | usd |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 19928 | C1 turn 9 | 04:14:10.153 | 04:17:31.494 | `done` | `guild/runtime/acp/1@claude-primary` | c-000464, c-000520 | 0.7036 |
+
+After the attach, the background prompt continued the same session and recalled what the User typed natively without being given it. D3 holds, with the three gaps above recorded as decided.
+
+### Upgrade to telar 6.35.4 and guild v0.58.3 (06:19 UTC)
+
+Right after the bb restore restart, the operator upgraded the pin at a quiet point. telar 6.35.4 stamps the attach release when the attach exits and prices 1-hour cache writes (#650). guild v0.58.3 pins it and makes a wake return a seat worktree to its branch, which adds grants to the runtime's seat processes and a line to the builder's instructions. The operator's report (`upgrade-6.35.4.log`):
+
+```text
+backup <operator backup>
+host stopped 06:19:36Z
+ExecMainStatus=0
+UPGRADED 6.35.3 -> 6.35.4; no host is running
+CHECKED telar (3 scenarios, replay ok, cases 0b06328357d4…)
+fresh pass 06:19:44Z
+{"host":"ok","telarVersion":"6.35.4","installVersion":"v0.58.3"}
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 538 cases, 20907 entries
+```
+
+The trail adopted the new bundle at 06:19:42 UTC as `spec-adopted` (seq 20907): the cases hash is unchanged and the roster hash moved from `217d2433` to `b6416269`. Under I4, the roles already proven ran priced work again on the new pin:
+
+| Row (seq) | Role | Seat | Started (UTC) | Ended (UTC) | Outcome | Profile | usd |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 20916 | chief-of-staff | s-000475 | 06:20:11.936 | 06:20:23.815 | `done` | `guild/runtime/acp/1@claude-primary` | 0.1330 |
+| 20941 | builder | s-000471 | 06:19:53.484 | 06:21:55.187 | `done` | `guild/runtime/acp/1@claude-primary` | 1.0761 |
+| 20953 | reviewer | s-000503 | 06:21:52.656 | 06:23:11.384 | `done` | `guild/runtime/acp/1@sol` | 0.2019 |
+| 20962 | lead | s-000387 | 06:23:09.345 | 06:24:02.246 | `done` | `guild/runtime/acp/1@claude-primary` | 0.3210 |
+| 20992 | builder | s-000485 | 06:19:44.271 | 06:26:09.385 | `done` | `guild/runtime/acp/1@claude-primary` | 1.8185 |
+
+The chief's row continues session C1 on the same seat. The architect and the verifier had no duty on 6.35.4 yet. The attach and the 1-hour cache-write price that #650 changes were proven on 6.35.3 only.
+
+### P4 verdict
+
+| Check | Design | Result |
+| --- | --- | --- |
+| Roster inventoried, rollback copy saved before each move | D1 | done: [Step 0](#step-0-baseline-0312-utc), operator snapshots |
+| One role at a time, each proven before the next moves | D1 | deviation, accepted by a lead decision: see [Ordering deviation](#ordering-deviation-steps-2a-3a-and-4a) |
+| Architect on the runtime: a design turn, then a duty continuing on its session | D1, D2 | proven: A2 turns 1-3, three `Design` answers |
+| Chief of staff live on `guild/surface/bb/1`: one adapter across prompts | D1, D2 | proven: C1 turns 1-3 on group 3437823 |
+| Every other automated role moved, each with check, status, replay and a priced duty | D1 | decided: area, area-architect and topic are configured on the runtime by step 4a and checked, with no reachable duty on one area; their work runs on the chief's proven seat ([Step 4](#step-4-the-dormant-roles), lead decision on c-000455). Gardener and retro are refused outside isolation |
+| Reviewer, builder, verifier and lead rechecked with priced duties | D2 | proven: [work since the upgrade](#every-automated-role-on-the-runtime-work-since-the-upgrade) |
+| Orderly restart: exit `0`, adapter group gone, `activePgid` cleared, same session after start | D2 | failed on 6.35.1 ([`telar host --all` dies on SIGTERM](#telar-host---all-dies-on-sigterm)), proven on 6.35.3 |
+| Priced runtime work while bb is unavailable to the host, with no bb runner activity | D2 | proven: C1 turn 18 inside the window |
+| User question and reply across the bb watch, the inbox and the asking seat | D3 | proven: question and reply matched in all three views |
+| Attach: hold on the trail, competing attach refused, automatic release, one priced attach row | D3 | proven, with three gaps decided on c-000455: no linked case (accepted); release dated at attach start and no 1-hour cache-write rate (escalated, not blocking) |
+| Next background prompt recalls the marker on the same session | D3 | proven: C1 turn 9 |
+
+#### Ordering deviation: steps 2a, 3a and 4a
+
+D1 moves one role at a time and proves each before the next. The operator applied step 2a (architect) at 03:29:51 UTC, step 3a (chief of staff) 38 s later at 03:30:29 UTC, and step 4a (area, area-architect, topic) at 03:31:09 UTC. The first architect seat on the runtime bound at 03:45:16 UTC, so the architect moved before any architect duty had run on it. At 03:31:46 UTC the lead stopped further configuration changes until each moved role proved priced work.
+
+What was in force at each move:
+
+| Move (UTC) | `telar check` | Status | Replay | Adopted on the trail | Pin and rollback in force |
+| --- | --- | --- | --- | --- | --- |
+| 2a, 03:29:51 | `CHECKED` (operator's report) | host pass 12638 at 03:30:03.780 completed, 4 spawns, head 19447 | `telar check` replays the trail; clean | `rules-adopted` `11bebda2` (seq 19443) | pin telar 6.35.1, guild v0.58.0 (step 1); the operator's backups of `accounts.ts` and `telar.config.ts`; for a full revert, the step-1 backup of the telar 6.33.0 binary and the pre-upgrade config (03:22:57) |
+| 3a, 03:30:29 | `CHECKED`, with the chief seat idle | host ok 6.35.1 guild v0.58.0; pass 12647 at 03:30:37.730 completed, head 19465 | as 2a | `rules-adopted` `c8f4a278` (seq 19448) | as 2a, plus the 2a patch, reversible with `patch -R` |
+| 4a, 03:31:09 | `CHECKED telar (3 scenarios, replay ok)` | host ok 6.35.1 guild v0.58.0; pass 12658 at 03:31:12.027, head 19486 | as 2a | `spec-adopted`, roster `217d2433` (seq 19486) | as 3a, plus the 3a patch |
+
+Every fact from those moves replays: `REPLAY_OK` on 538 cases and 20907 entries after the 6.35.4 upgrade. Nothing failed in the window. The architect was idle: its last bb turn ended at 03:12:01 UTC, and it had no duty until 03:45. The chief ran priced runtime work from 03:30:37 UTC (C1 turns 1-3). The architect later proved a design turn and its continuation (A1, A2).
+
+The lead recorded the decision with its reopen of this outcome (06:23:54 UTC): "the architect-then-chief ordering deviation (both moved at 03:29-03:30 before the first ACP architect seat at 03:45) satisfies the one-at-a-time gate as a recorded deviation; no staged retest. The verdict records it with the per-role check, status, replay and rollback evidence." The reason given: the gate keeps failures from stacking so a failing role can be restored the same day, and here no role failed. This decision covers the architect and the chief of staff only, not step 4a. The later decision on the dormant roles (06:33:44 UTC, [Step 4](#step-4-the-dormant-roles)) resolves step 4a for the current configuration, and a second area reopens it.
+
+Known gaps that stay open: a second area makes area, area-architect and topic reachable, and the first duty of each must then be proven before it is relied on. Astra-first routing is deferred, because a codex session's transcript cannot price an attach. The step-1 stop cut a lead turn that was never recorded (0.0633 USD), under the old `KillMode=control-group`. telar#544 stays open; this record cites it and does not close it. The evidence ran on guild v0.58.0 to v0.58.3 and telar 6.35.1 to 6.35.4. If the pin, roster or configuration changes before the bb runner is removed, the affected rows are proven again (I4).
+
 ## Failures
 
 ### Reviewer turn timed out after 60 s (change 2 reverted)
@@ -927,3 +1339,13 @@ Two things combine:
 2. When that next turn ended, the question left the inbox, although the User had not answered it.
 
 An agent that asks the User after reading the word that prompted it, which is the normal order, therefore loses its question within one turn. This needs an engine change: a question stays in the inbox until it is answered or withdrawn, and a read recorded before the ask does not re-wake the seat. It is escalated, not fixed in this record.
+
+### A turn cut by a host stop is not recorded
+
+At the step-1 stop of [Part 9 P4](#part-9-p4-every-automated-role-on-the-runtime-2026-12-13), the 6.33.0 host stopped one second into a lead turn. The trail has no `work-recorded` row for that turn, and its model call (0.0633 USD at the configured rates) is not charged anywhere. The next turn on the same session did the work, so no debt was lost. Two earlier stops also cut a runtime turn ([Upgrade to telar 6.31.3 and guild v0.57.4](#upgrade-to-telar-6313-and-guild-v0574), [Changes 6 and 7 applied](#changes-6-and-7-applied)). Each later step records whether it stops the host with a turn in flight.
+
+The likely cause is the host's supervisor, not telar. The host runs as a systemd user unit with `KillMode=control-group`. On `systemctl --user stop` or `restart`, systemd sends SIGTERM to every process in the unit at once, including each ACP adapter's process group, instead of only to `telar host`. The adapter dies beside the host, so the host cannot cancel, collect and record the turn ([Live-mode runtime seats](../reference/host.md#live-mode-runtime-seats)). The operator's P4 stops use `KillMode=mixed`, which sends SIGTERM to the host alone.
+
+### `telar host --all` dies on SIGTERM
+
+[Live-mode runtime seats](../reference/host.md#live-mode-runtime-seats) says that SIGTERM or SIGINT to `telar host` cancels in-flight turns, collects them, parks every open adapter and exits `0`, and that with `--all` the host holds every `host.lock` it took. Only the single-instance loop does this. `run_loop` in `crates/telar-cli/src/cli/lib/host_turns.rs` registers `StopRequest::on_signals()` and exits through `session.stop` when it is set. The `HostMode::Loop` branch of `cmd_host_all` in `crates/telar-cli/src/cli/lib/multi_host.rs` is a bare `loop` with no stop flag, so SIGTERM ends the process by its default action. The code is the same on `origin/main` after #642. On the installation, which runs `telar host --all` under systemd, a stop kills the host and leaves its live adapters to the supervisor. Every orderly restart in P4 (steps 3 and 5) waits on a fix to telar.
