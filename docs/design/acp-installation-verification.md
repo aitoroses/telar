@@ -1187,14 +1187,42 @@ P4-ATTACH-94914aad
 
 After the attach, the background prompt continued the same session and recalled what the User typed natively without being given it. D3 holds, with the three gaps above recorded as decided.
 
+### Upgrade to telar 6.35.4 and guild v0.58.3 (06:19 UTC)
+
+Right after the bb restore restart, the operator upgraded the pin at a quiet point. telar 6.35.4 stamps the attach release when the attach exits and prices 1-hour cache writes (#650). guild v0.58.3 pins it and makes a wake return a seat worktree to its branch, which adds grants to the runtime's seat processes and a line to the builder's instructions. The operator's report (`upgrade-6.35.4.log`):
+
+```text
+backup <operator backup>
+host stopped 06:19:36Z
+ExecMainStatus=0
+UPGRADED 6.35.3 -> 6.35.4; no host is running
+CHECKED telar (3 scenarios, replay ok, cases 0b06328357d4…)
+fresh pass 06:19:44Z
+{"host":"ok","telarVersion":"6.35.4","installVersion":"v0.58.3"}
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 538 cases, 20907 entries
+```
+
+The trail adopted the new bundle at 06:19:42 UTC as `spec-adopted` (seq 20907): the cases hash is unchanged and the roster hash moved from `217d2433` to `b6416269`. Under I4, the roles already proven ran priced work again on the new pin:
+
+| Row (seq) | Role | Seat | Started (UTC) | Ended (UTC) | Outcome | Profile | usd |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 20916 | chief-of-staff | s-000475 | 06:20:11.936 | 06:20:23.815 | `done` | `guild/runtime/acp/1@claude-primary` | 0.1330 |
+| 20941 | builder | s-000471 | 06:19:53.484 | 06:21:55.187 | `done` | `guild/runtime/acp/1@claude-primary` | 1.0761 |
+| 20953 | reviewer | s-000503 | 06:21:52.656 | 06:23:11.384 | `done` | `guild/runtime/acp/1@sol` | 0.2019 |
+| 20962 | lead | s-000387 | 06:23:09.345 | 06:24:02.246 | `done` | `guild/runtime/acp/1@claude-primary` | 0.3210 |
+| 20992 | builder | s-000485 | 06:19:44.271 | 06:26:09.385 | `done` | `guild/runtime/acp/1@claude-primary` | 1.8185 |
+
+The chief's row continues session C1 on the same seat. The architect and the verifier had no duty on 6.35.4 yet. The attach and the 1-hour cache-write price that #650 changes were proven on 6.35.3 only.
+
 ### P4 verdict
 
 | Check | Design | Result |
 | --- | --- | --- |
 | Roster inventoried, rollback copy saved before each move | D1 | done: [Step 0](#step-0-baseline-0312-utc), operator snapshots |
+| One role at a time, each proven before the next moves | D1 | deviation, accepted by a lead decision: see [Ordering deviation](#ordering-deviation-steps-2a-3a-and-4a) |
 | Architect on the runtime: a design turn, then a duty continuing on its session | D1, D2 | proven: A2 turns 1-3, three `Design` answers |
 | Chief of staff live on `guild/surface/bb/1`: one adapter across prompts | D1, D2 | proven: C1 turns 1-3 on group 3437823 |
-| Dormant roles covered (area, area-architect, topic); gardener and retro refused outside isolation | D1 | configured by step 4a; no duty arose |
+| Every other automated role moved, each with check, status, replay and a priced duty | D1 | open: area, area-architect and topic are configured by step 4a and checked, but have never been seated, so no priced duty exists; gardener and retro are refused outside isolation |
 | Reviewer, builder, verifier and lead rechecked with priced duties | D2 | proven: [work since the upgrade](#every-automated-role-on-the-runtime-work-since-the-upgrade) |
 | Orderly restart: exit `0`, adapter group gone, `activePgid` cleared, same session after start | D2 | failed on 6.35.1 ([`telar host --all` dies on SIGTERM](#telar-host---all-dies-on-sigterm)), proven on 6.35.3 |
 | Priced runtime work while bb is unavailable to the host, with no bb runner activity | D2 | proven: C1 turn 18 inside the window |
@@ -1202,7 +1230,23 @@ After the attach, the background prompt continued the same session and recalled 
 | Attach: hold on the trail, competing attach refused, automatic release, one priced attach row | D3 | proven, with three gaps decided on c-000455: no linked case (accepted); release dated at attach start and no 1-hour cache-write rate (escalated, not blocking) |
 | Next background prompt recalls the marker on the same session | D3 | proven: C1 turn 9 |
 
-Known gaps that stay open: astra-first routing is deferred, because a codex session's transcript cannot price an attach. The step-1 stop cut a lead turn that was never recorded (0.0633 USD), under the old `KillMode=control-group`. telar#544 stays open; this record cites it and does not close it. The evidence ran on guild v0.58.0 to v0.58.2 and telar 6.35.1 to 6.35.3. If the pin, roster or configuration changes before the bb runner is removed, the affected rows are proven again (I4).
+#### Ordering deviation: steps 2a, 3a and 4a
+
+D1 moves one role at a time and proves each before the next. The operator applied step 2a (architect) at 03:29:51 UTC, step 3a (chief of staff) 38 s later at 03:30:29 UTC, and step 4a (area, area-architect, topic) at 03:31:09 UTC. The first architect seat on the runtime bound at 03:45:16 UTC, so the architect moved before any architect duty had run on it. At 03:31:46 UTC the lead stopped further configuration changes until each moved role proved priced work.
+
+What was in force at each move:
+
+| Move (UTC) | `telar check` | Status | Replay | Adopted on the trail | Pin and rollback in force |
+| --- | --- | --- | --- | --- | --- |
+| 2a, 03:29:51 | `CHECKED` (operator's report) | host pass 12638 at 03:30:03.780 completed, 4 spawns, head 19447 | `telar check` replays the trail; clean | `rules-adopted` `11bebda2` (seq 19443) | pin telar 6.35.1, guild v0.58.0 (step 1); the operator's backups of `accounts.ts` and `telar.config.ts`; for a full revert, the step-1 backup of the telar 6.33.0 binary and the pre-upgrade config (03:22:57) |
+| 3a, 03:30:29 | `CHECKED`, with the chief seat idle | host ok 6.35.1 guild v0.58.0; pass 12647 at 03:30:37.730 completed, head 19465 | as 2a | `rules-adopted` `c8f4a278` (seq 19448) | as 2a, plus the 2a patch, reversible with `patch -R` |
+| 4a, 03:31:09 | `CHECKED telar (3 scenarios, replay ok)` | host ok 6.35.1 guild v0.58.0; pass 12658 at 03:31:12.027, head 19486 | as 2a | `spec-adopted`, roster `217d2433` (seq 19486) | as 3a, plus the 3a patch |
+
+Every fact from those moves replays: `REPLAY_OK` on 538 cases and 20907 entries after the 6.35.4 upgrade. Nothing failed in the window. The architect was idle: its last bb turn ended at 03:12:01 UTC, and it had no duty until 03:45. The chief ran priced runtime work from 03:30:37 UTC (C1 turns 1-3). The architect later proved a design turn and its continuation (A1, A2).
+
+The lead recorded the decision with its reopen of this outcome (06:23:54 UTC): "the architect-then-chief ordering deviation (both moved at 03:29-03:30 before the first ACP architect seat at 03:45) satisfies the one-at-a-time gate as a recorded deviation; no staged retest. The verdict records it with the per-role check, status, replay and rollback evidence." The reason given: the gate keeps failures from stacking so a failing role can be restored the same day, and here no role failed. The deviation does not cover step 4a's roles, which still owe a priced duty.
+
+Known gaps that stay open: astra-first routing is deferred, because a codex session's transcript cannot price an attach. The step-1 stop cut a lead turn that was never recorded (0.0633 USD), under the old `KillMode=control-group`. telar#544 stays open; this record cites it and does not close it. The evidence ran on guild v0.58.0 to v0.58.3 and telar 6.35.1 to 6.35.4. If the pin, roster or configuration changes before the bb runner is removed, the affected rows are proven again (I4).
 
 ## Failures
 
