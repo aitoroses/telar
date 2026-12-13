@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.37.0](https://github.com/aitoroses/telar/compare/v6.36.0...v6.37.0) (2026-12-13)
+
+
+### Features
+
+* **host:** settle staged ACP results exactly once ([#544](https://github.com/aitoroses/telar/issues/544) R2b) ([#654](https://github.com/aitoroses/telar/issues/654)) ([c431e42](https://github.com/aitoroses/telar/commit/c431e42508b162ee63e306d8065d1e47edb9e0d8))
+
 ## [6.36.0](https://github.com/aitoroses/telar/compare/v6.35.4...v6.36.0) (2026-12-13)
 
 
