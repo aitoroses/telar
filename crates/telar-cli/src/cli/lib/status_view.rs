@@ -19,6 +19,7 @@ use super::show::{
     StuckDetail, append_missing_note, stranded_map_with_detail, transient_retry_note,
     waiting_check_note,
 };
+use super::status_surface::status_needs_host;
 use super::watch::{
     StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, WatchTarget, open_watcher,
     run_loop, run_loop_with, status_key,
@@ -77,6 +78,7 @@ pub(super) struct StatusCmd {
 }
 
 type ParsedSince = (String, TimestampMs);
+type Entries = Vec<RegisteredEntry>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LockState {
@@ -91,7 +93,7 @@ enum TrailHealth {
 }
 
 #[derive(Default)]
-struct SinceCounts {
+pub(super) struct SinceCounts {
     opened: usize,
     closed: usize,
     cancelled: usize,
@@ -121,17 +123,8 @@ pub(super) fn cmd_bare<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    match Context::resolve(cli_env) {
-        Ok(_) => {
-            let cmd = StatusCmd {
-                scope: StatusScope::Single,
-                since_raw: None,
-                check: CheckMode::Normal,
-                watch: WatchMode::Once,
-                format: Format::Text,
-            };
-            cmd_status(&cmd, cli_env, streams)
-        }
+    let scope = match Context::resolve(cli_env) {
+        Ok(_) => StatusScope::Single,
         Err(refusal) if refusal.code() == "NO_INSTANCE" => {
             let entries = match InstallationHome::list_registered(cli_env) {
                 Ok(entries) => entries,
@@ -147,17 +140,18 @@ pub(super) fn cmd_bare<O: Write, E: Write>(
                 writeln!(streams.out, "{ONBOARDING_LINE}")?;
                 return Ok(ExitCode::SUCCESS);
             }
-            let cmd = StatusCmd {
-                scope: StatusScope::All,
-                since_raw: None,
-                check: CheckMode::Normal,
-                watch: WatchMode::Once,
-                format: Format::Text,
-            };
-            cmd_status(&cmd, cli_env, streams)
+            StatusScope::All
         }
-        Err(refusal) => streams.refused(&refusal),
-    }
+        Err(refusal) => return streams.refused(&refusal),
+    };
+    let cmd = StatusCmd {
+        scope,
+        since_raw: None,
+        check: CheckMode::Normal,
+        watch: WatchMode::Once,
+        format: Format::Text,
+    };
+    cmd_status(&cmd, cli_env, streams)
 }
 
 pub(super) fn cmd_status<O: Write, E: Write>(
@@ -279,10 +273,11 @@ fn parse_since_opt(raw: Option<&str>, now: TimestampMs) -> Result<Option<ParsedS
 }
 
 #[derive(Clone, Copy)]
-struct InspectOpts {
-    cutoff: Option<TimestampMs>,
-    check_mode: CheckMode,
-    now: TimestampMs,
+pub(super) struct InspectOpts {
+    pub cutoff: Option<TimestampMs>,
+    pub check_mode: CheckMode,
+    pub now: TimestampMs,
+    pub require_trail: bool,
 }
 
 fn build_status_doc(
@@ -296,6 +291,7 @@ fn build_status_doc(
         cutoff: since_opt.as_ref().map(|(_, ts)| *ts),
         check_mode,
         now,
+        require_trail: false,
     };
     let mut counts = SinceCounts::default();
     let entries = resolve_entries(scope, cli_env)?;
@@ -318,7 +314,7 @@ fn build_status_doc(
     }))
 }
 
-fn resolve_entries(scope: StatusScope, cli_env: &CliEnv) -> Result<Vec<RegisteredEntry>, Refusal> {
+pub(super) fn resolve_entries(scope: StatusScope, cli_env: &CliEnv) -> Result<Entries, Refusal> {
     if scope == StatusScope::All {
         authorize_cross_instance(cli_env)?;
         return InstallationHome::list_registered(cli_env)
@@ -326,11 +322,7 @@ fn resolve_entries(scope: StatusScope, cli_env: &CliEnv) -> Result<Vec<Registere
     }
     let context = Context::resolve(cli_env)?;
     if context.seat().is_some() {
-        return Err(cli_refusal(
-            "STATUS_NEEDS_HOST",
-            "the host view shows every case, and a seat sees only its own view",
-            "Run telar show for this seat's view, or telar status without TELAR_SEAT.",
-        ));
+        return Err(status_needs_host());
     }
     if let Context::Config(dir) = &context {
         return resolve_status_config_dir(dir, cli_env);
@@ -473,7 +465,7 @@ fn inspect_invalid(
     }
 }
 
-fn inspect_instance(
+pub(super) fn inspect_instance(
     reg: &RegisteredInstance,
     opts: InspectOpts,
     counts: &mut SinceCounts,
@@ -485,7 +477,7 @@ fn inspect_instance(
         .map(|s| s.strip_prefix("github:").unwrap_or(&s).to_owned())
         .collect();
     let install_version = first_install_version(&imports);
-    let trail = inspect_trail(reg, opts.cutoff, counts, err);
+    let trail = inspect_trail(reg, opts, counts, err);
     let (disk_inspect, disk_err) = inspect_disk(&reg.home, budget);
     let live_err = trail.as_ref().err().cloned().or(disk_err);
     let probe = probe_host(reg, live_err, opts.now);
@@ -760,7 +752,7 @@ const fn classify_host_state(
 
 fn inspect_trail(
     reg: &RegisteredInstance,
-    cutoff: Option<TimestampMs>,
+    opts: InspectOpts,
     counts: &mut SinceCounts,
     err: &mut impl Write,
 ) -> Result<TrailInspect, StatusErrorDoc> {
@@ -768,12 +760,18 @@ fn inspect_trail(
         .home
         .probe_trail()
         .map_err(|msg| status_err("TRAIL_ERROR", msg))?;
+    if !has_trail && opts.require_trail {
+        return Err(status_err(
+            "NO_TRAIL",
+            String::from("the instance has no trail"),
+        ));
+    }
     if !has_trail {
         return Ok(empty_trail_inspect());
     }
     let opened = open_trail_from(&reg.home, TrailMode::Inspect, InstallationSource::None)
         .map_err(|raw| split_error_code(&raw))?;
-    let res = inspect_engine(&opened.engine, &reg.home, cutoff, counts, err);
+    let res = inspect_engine(&opened.engine, &reg.home, opts.cutoff, counts, err);
     close_plugins(&opened.plugins, err).map_err(|e| status_err("TRAIL_ERROR", e.to_string()))?;
     res
 }

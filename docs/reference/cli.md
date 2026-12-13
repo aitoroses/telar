@@ -56,7 +56,7 @@ Every context-aware verb resolves its instance by the first match of:
 
 Resolving by `telar.config.ts` (rule 3, and the check that a `TELAR_SEAT` instance matches the nearest one) evaluates the configuration. A configuration without a `name` refuses with `INVALID_CONFIG`; any other evaluation failure refuses with its own code, such as `INSTALLATION_RELEASE_UNCACHED` for a seat whose host has not cached the installation's release.
 
-When nothing resolves and at least one instance is registered, `status`, `query <name>` and `check` run as their `--all` form. Stdout and the exit code are those of `--all`, and stderr gets one line:
+When nothing resolves and at least one instance is registered, `status` (except [`status --surface`](#telar-status---surface)), `query <name>` and `check` run as their `--all` form. Stdout and the exit code are those of `--all`, and stderr gets one line:
 
 ```text
 no instance chosen; showing all 2 (home, telar). Pick one with telar use <instance>.
@@ -205,9 +205,10 @@ Runs one installation continuously or one pass with `--once`, after it registers
 
 ```sh
 telar status [--all] [--since <dur|date>] [--check] [--watch] [--json]
+telar [-i <instance>] status --surface <id> [--watch]
 ```
 
-Opens each trail read-only at most once from the [engine checkpoint](host.md#engine-checkpoint) (replaying zero trail facts when warm, including `--since` counts and active [`telar ask`](#telar-ask) inbox items; writing no locks, cache files, or trails) and evaluates the installation's locked configuration read-only to read its [disk budget](host.md#disk-budget), then renders the case-centred `telar.status/2` view ([schema](../design/telar.status.v2.schema.json)), both as text and with `--json`. With `--all`, it inspects every registered instance read-only. Open questions recorded by active seats via [`telar ask`](#telar-ask) appear under each instance's `inbox` list (`instances[].inbox` in JSON, omitted when empty). Each text `inbox` line starts with the question's fact id, which [`telar reply`](#telar-reply) takes. A question stays listed with its original id and text until the User replies to it or its seat closes. Seat and thread identifiers never appear in text `telar status`; inspect one case with [`telar case <id>`](#telar-case) to see seat and thread details. See [Liveness in telar status](host.md#liveness-in-telar-status) for host liveness fields.
+Opens each trail read-only at most once from the [engine checkpoint](host.md#engine-checkpoint) (replaying zero trail facts when warm, including `--since` counts and active [`telar ask`](#telar-ask) inbox items; writing no locks, cache files, or trails) and evaluates the installation's locked configuration read-only to read its [disk budget](host.md#disk-budget), then renders the case-centred `telar.status/2` view ([schema](../design/telar.status.v2.schema.json)), both as text and with `--json`. With `--all`, it inspects every registered instance read-only. Open questions recorded by active seats via [`telar ask`](#telar-ask) appear under each instance's `inbox` list (`instances[].inbox` in JSON, omitted when empty). Each text `inbox` line starts with the question's fact id, which [`telar reply`](#telar-reply) takes. A question stays listed with its original id and text until the User replies to it or its seat closes. Seat and thread identifiers never appear in text `telar status`, except that an ask row of [`telar status --surface`](#telar-status---surface) names the asking `<instance>/<seat>`; inspect one case with [`telar case <id>`](#telar-case) to see seat and thread details. See [Liveness in telar status](host.md#liveness-in-telar-status) for host liveness fields.
 
 ```text
 acme · host ok · 5.0.0 · team-kit v0.24.0 · 12s ago
@@ -239,6 +240,24 @@ Each status document carries:
 - `--check`: populates per-instance health `checks` (`trail`, `host`, `stuck`, `unobservable`, `runner`, `disk`) and exits `1` when any case is stuck or any check fails, including when an installation exceeds its [disk budget](host.md#disk-budget) or its configured budget cannot be verified (`0` when healthy). Nothing is pruned automatically.
 - `--watch`: watches each inspected instance's trail (including SQLite WAL updates) and measured share and state directory trees with no polling loop, redrawing on a TTY or emitting one NDJSON line per change with `--json` (quiet when idle; ordinary byte-count changes within the same `budgetBytes` and `overBudget` state are suppressed, while crossing the budget wakes and emits immediately).
 - `next`: follow-up command (`telar case <id>`).
+
+#### `telar status --surface`
+
+`--surface <id>` prints one instance's inbox as the installation's [surface plugin](runners.md#surface-plugins) `<id>` projects it ([ADR 0079](../adr/0079-telar-status-surface-prints-one-instance-inbox-through-a-surface-plugin.md)). It is an Operator mode:
+
+- It resolves exactly one instance by the normal rules and keeps it for the whole command. It never falls back to `--all`: with no instance chosen it refuses with `NO_INSTANCE`, and its fix never suggests `--all`: an unregistered or ambiguous configuration directory gets `Pass -i <instance>, run telar use <instance>, or register this directory's instance with telar check.` It cannot be combined with `--all`, `--json`, `--since` or `--check` (a usage error, exit `2`), and any `TELAR_SEAT` refuses with `STATUS_NEEDS_HOST`, even with `-i` or a `view: "all"` seat.
+- It builds the instance's `telar.status/2` document, loads the locked installation read-only (no lock, cache, release download or trail write), admits the surface with its `surfaces` cfg from `telar.config.ts` (or `{}`), and calls `surface:inbox` once with `{ surface, cfg, status }`. The surface gets no seat, no powers and no other instance's data. Every installation has `telar.std/surface/terminal/1`.
+- It prints a heading line, then one row per item in the order the surface returns them, or `Inbox empty`. An open question row starts with its fact id, which [`telar reply`](#telar-reply) takes. Control characters (CR, LF, ESC, DEL, C1) in any field, and in any refusal this mode prints, appear as visible escapes such as `\u{1b}`.
+- `--watch` redraws on the same trail and state changes as `telar status --watch`, only when the projected items change. A refresh that fails prints the refusal and exits `1`.
+
+```text
+acme inbox · telar.std/surface/terminal/1
+  yourTurn  worker  c-000003  open  Review  Approve the review?
+  stuck  bot  c-000002  open  Build
+  f-000015  ask  bot  acme/s-000001  Which branch?  asked 2026-12-13T09:00:00Z  cases c-000001
+```
+
+It refuses rather than print an empty inbox when anything fails: `NO_TRAIL` (the instance has no trail on this machine, also when `--watch` starts), `INSTANCE_ERROR` (the instance's status carries an error, such as an unreadable trail), `UNKNOWN_SURFACE` (the installation declares no such surface), `INVALID_SURFACE` (a cfg the surface refuses, or an item that is not a valid `SurfaceInboxItem` for this instance, including an explicit `null` in an optional field), `LOCK_STALE` (`telar.lock` does not pin the installation imports as [`telar check`](#telar-check) requires), or `INSTALLATION_ERROR` (the installation cannot load, its configuration names another instance, or the surface throws).
 
 Refuses with `STATUS_NEEDS_HOST` (single-instance under `TELAR_SEAT`), `SEAT_VIEW_REFUSED`, `INVALID_SINCE`, `INVALID_CONFIG`, `NO_INSTANCE`, `NO_CONFIG`, or `HOME_ERROR`. See [Debt](../learn/03-roles-seats-and-views.md#debt), [Seat](../learn/03-roles-seats-and-views.md#seat), and [View](../learn/03-roles-seats-and-views.md#view).
 

@@ -29,3 +29,5 @@ On 2026-12-07 the User ran `telar status` through a pipe and got about 20 KB of 
 2026-12-07, [ADR 0066](0066-each-noun-has-a-list-a-describe-and-a-story-rendered-from-one-versioned-document.md): `telar status --json` prints `telar.status/2` instead of the `telar.show/1` host view, and the text view is rendered from that document. §1's text-by-default and §3–§5 stand.
 
 2026-12-08, outcome c-000632 ([PR #452](https://github.com/aitoroses/telar/pull/452)): the text view adds a `rotated seats` section after `working now`, with one row per active seat whose holder records `rotations` (role, seat, count), and no section when none does. `rotations` is the second holder field the text view shows, after a stuck seat's thread. The `telar.show/1` seat entries of `telar status --json` gain `rotations` as a number, only when it is recorded.
+
+2026-12-13, [ADR 0079](0079-telar-status-surface-prints-one-instance-inbox-through-a-surface-plugin.md): `telar status --surface <id>` prints a surface's inbox frame instead of the status view. It conflicts with `--json`, `--all`, `--since` and `--check`, and stays read-only under §5.

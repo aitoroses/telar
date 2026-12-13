@@ -114,6 +114,33 @@ describe("SurfacePlugin SDK and terminalSurface", () => {
     });
   });
 
+  it("projects every open question after the case rows, keeping its id, text and time", () => {
+    const ask = { seat: "s-000003", role: "lead", question: "Which branch?", askedAtMs: 7 };
+    const items = terminalSurface.inbox({
+      cfg: {},
+      status: {
+        yourTurn: [{ case: "c-000001", state: "open", title: "Review", roles: ["lead"] }],
+        instances: [
+          {
+            name: "acme",
+            heldSeats: [{ role: "lead", case: "c-000001", surface: TERMINAL_SURFACE_ID }],
+            inbox: [
+              { ...ask, id: "f-000010", cases: ["c-000001"] },
+              { ...ask, id: "f-000011" },
+            ],
+          },
+          { name: "beta" },
+        ],
+      },
+    });
+    const asked = { kind: "ask", instance: "acme", seat: "s-000003", roles: ["lead"] };
+    expect(items.map((i) => i.kind)).toEqual(["yourTurn", "held", "ask", "ask"]);
+    expect(items.slice(2)).toEqual([
+      { ...asked, id: "f-000010", question: "Which branch?", askedAtMs: 7, cases: ["c-000001"] },
+      { ...asked, id: "f-000011", question: "Which branch?", askedAtMs: 7 },
+    ]);
+  });
+
   it("gives every installation the terminal surface and resolves an absent surface to it", () => {
     const inst = acme();
     expect(call(inst, "install:surfaces", {})).toMatchObject({ value: [TERMINAL_SURFACE_ID] });

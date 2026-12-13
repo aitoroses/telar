@@ -51,6 +51,7 @@ struct LockedModule {
 
 type InstallationPlugin = (Namespace, Arc<JsFactory>);
 type VerifiedInstallation = (String, VerifiedModule);
+type LoadedConfig = (String, LockFile, Vec<LockedModule>);
 
 pub(super) fn load_installation_in(dir: &Path) -> Result<Option<InstallationPlugin>, Refusal> {
     let Some((source, module)) = verified_installation_in(dir)? else {
@@ -79,8 +80,12 @@ pub(super) fn verified_installation_in_with(
     };
     let lock = read_lock(&files)?;
     let modules = load_locked_modules(dir, &config, &lock, cache)?;
+    select_installation(&modules)
+}
+
+fn select_installation(modules: &[LockedModule]) -> Result<Option<VerifiedInstallation>, Refusal> {
     let mut plugins = modules
-        .into_iter()
+        .iter()
         .filter(|module| exports_declare(module.verified.source()));
     let Some(first) = plugins.next() else {
         return Ok(None);
@@ -90,8 +95,9 @@ pub(super) fn verified_installation_in_with(
             "configuration imports more than one installation",
         )));
     }
-    let prepared = prepare_module(&first.source, first.verified).map_err(installation_error)?;
-    Ok(Some((first.source, prepared)))
+    let prepared =
+        prepare_module(&first.source, first.verified.clone()).map_err(installation_error)?;
+    Ok(Some((first.source.clone(), prepared)))
 }
 
 pub(super) fn verified_locked_installation_in_with(
@@ -125,6 +131,35 @@ fn evaluate_locked_config_in_with(
     dir: &Path,
     cache: CachePolicy,
 ) -> Result<EvaluatedConfig, Refusal> {
+    let (config, _, loaded) = load_locked_config(dir, cache)?;
+    evaluate_loaded(&config, loaded, cache)
+}
+
+pub(super) fn evaluate_locked_installation_in(
+    dir: &Path,
+    cache: CachePolicy,
+) -> Result<(EvaluatedConfig, VerifiedInstallation), Refusal> {
+    let (config, lock, loaded) = load_locked_config(dir, cache)?;
+    let installation = select_installation(&loaded)?
+        .ok_or_else(|| installation_error(format!("{CONFIG} imports no installation")))?;
+    let pins: BTreeMap<String, String> = loaded
+        .iter()
+        .filter(|module| exports_declare(module.verified.source()))
+        .map(|m| (m.source.clone(), m.verified.sha256().as_str().to_owned()))
+        .collect();
+    let evaluated = evaluate_loaded(&config, loaded, cache)?;
+    let wanted = evaluated.loaded_imports.iter().filter_map(|source| {
+        let sha256 = pins.get(source)?.clone();
+        Some(LockedImport {
+            source: source.clone(),
+            sha256,
+        })
+    });
+    require_lock_pins(&lock, &wanted.collect::<Vec<_>>())?;
+    Ok((evaluated, installation))
+}
+
+fn load_locked_config(dir: &Path, cache: CachePolicy) -> Result<LoadedConfig, Refusal> {
     let files = files_for_dir(dir).map_err(installation_error)?;
     let config = match files.read_to_string(CONFIG) {
         Ok(config) => config,
@@ -139,15 +174,23 @@ fn evaluate_locked_config_in_with(
     };
     let lock = read_lock(&files)?;
     let loaded = load_locked_modules(dir, &config, &lock, cache)?;
+    Ok((config, lock, loaded))
+}
+
+fn evaluate_loaded(
+    config: &str,
+    loaded: Vec<LockedModule>,
+    cache: CachePolicy,
+) -> Result<EvaluatedConfig, Refusal> {
     let loaded_keys: BTreeSet<String> = loaded.iter().map(|m| m.source.clone()).collect();
     let runtime_hashes: BTreeMap<String, String> = loaded
         .iter()
         .map(|m| (m.source.clone(), m.verified.sha256().as_str().to_owned()))
         .collect();
-    let eval_key = config_eval_key(&config, &runtime_hashes);
+    let eval_key = config_eval_key(config, &runtime_hashes);
     let evaluated = match read_cached_config_eval(&eval_key) {
         Some(cached) => cached,
-        None => eval_and_cache_locked_config(&config, loaded, &eval_key, cache)?,
+        None => eval_and_cache_locked_config(config, loaded, &eval_key, cache)?,
     };
     for imported in &evaluated.loaded_imports {
         if !is_sdk_module_key(imported) && !loaded_keys.contains(imported) {
@@ -240,7 +283,7 @@ fn enqueue_runtime_imports(
     Ok(())
 }
 
-fn installation_error(message: String) -> Refusal {
+pub(super) fn installation_error(message: String) -> Refusal {
     uncached_refusal(&message).unwrap_or_else(|| {
         cli_refusal(
             "INSTALLATION_ERROR",
@@ -358,7 +401,11 @@ pub(super) fn require_current_lock(dir: &Path, candidate: &str) -> Result<(), Re
     let current = read_lock(&files)?;
     let wanted: LockFile =
         serde_json::from_str(candidate).map_err(|err| invalid_lock(err.to_string()))?;
-    if current.imports == wanted.imports {
+    require_lock_pins(&current, &wanted.imports)
+}
+
+fn require_lock_pins(current: &LockFile, wanted: &[LockedImport]) -> Result<(), Refusal> {
+    if current.imports == wanted {
         return Ok(());
     }
     Err(cli_refusal(

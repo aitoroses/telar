@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. 2026-12-12. Amends [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md).
+Accepted. 2026-12-12. Amended 2026-12-13 by [ADR 0079](0079-telar-status-surface-prints-one-instance-inbox-through-a-surface-plugin.md). Amends [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md).
 
 ## Context
 
@@ -62,3 +62,7 @@ Under [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-def
 - Operators attach directly from the terminal to any runtime-backed seat, waiting for an active turn or interrupting it cleanly with `--now`, and every attached turn's cost lands in the trail alongside background turns.
 - `telar-core` remains tool-free. `telar.trail/1` gains the `cancelled` work outcome; trails without it replay unchanged.
 - Future live-mode seats (Part 8) and external UI surfaces such as `bb` (Part 9) reuse the same `SurfacePlugin` port, trail hold state, and auto-release lifecycle.
+
+## Amended
+
+2026-12-13, [ADR 0079](0079-telar-status-surface-prints-one-instance-inbox-through-a-surface-plugin.md): `SurfaceInboxItem` gains an `ask` variant and `terminalSurface` lists every open question after its other rows. `telar status --surface <id> [--watch]` calls `surface:inbox` for one instance.
