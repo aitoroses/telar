@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.39.0](https://github.com/aitoroses/telar/compare/v6.38.1...v6.39.0) (2026-12-13)
+
+
+### Features
+
+* **host:** one host retry for an idle ACP seat that owes a debt, then its stuck notice ([#660](https://github.com/aitoroses/telar/issues/660)) ([e87cabb](https://github.com/aitoroses/telar/commit/e87cabbf77e0db807cefd166898dac21325efe67)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.38.1](https://github.com/aitoroses/telar/compare/v6.38.0...v6.38.1) (2026-12-13)
 
 
