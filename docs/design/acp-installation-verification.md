@@ -455,7 +455,7 @@ The running turn 28 was recorded `cancelled`, and the attach row started 3 s aft
 - A `<synthetic>` record at 21:43:50.579 UTC, with every counter zero. It was written 3 s after turn 28 ended `cancelled`. 6.42.1 prices beside synthetic zero records ([#682](https://github.com/aitoroses/telar/pull/682)), and the row below shows it did here.
 - The `claude-opus-5-5` reply at 21:44:01.590 UTC, answering the marker typed at 21:44:00.873 UTC. Its usage is `input_tokens` 2, `output_tokens` 15, `cache_read_input_tokens` 14206, and `cache_creation_input_tokens` 173909, all of it one-hour.
 
-At the profile's rates, 2 × 4 + 15 × 20 + 14206 × 0.2 + 173909 × 8 = 1394421.2 µUSD = 1.3944212 USD. That equals the row's `usd`. This seat named the marker from session memory in a word to the lead (f-027954), after the release and before reading the operator's log or the session file.
+At the profile's rates, 2 × 4 + 15 × 20 + 14206 × 0.2 + 173909 × 8 = 1394421.2 µUSD = 1.3944212 USD. That equals the row's `usd`. This seat named the marker from session memory in a word to the lead (f-027954), after the release and before reading the operator's log or the session file. The lead compared it with the marker the operator's log shows typed at 21:43:59 UTC, and it matched. The seat was released at 21:44:07 UTC.
 
 ### Part 8 on the installation: the chief's orderly restart
 
