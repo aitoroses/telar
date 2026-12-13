@@ -989,6 +989,14 @@ Neither role has been seated on this installation, and its retro and garden sett
 
 The operator applied step 4a at 03:31:09 UTC. Its output was `CHECKED`, the host was ok, and `seating` had no `runner` line. The trail adopted it at 03:31:11.414 UTC as `spec-adopted` (seq 19486), with roster `217d2433` and the cases hash unchanged. No area, area-architect or topic seat has been bound since then.
 
+To give these roles a genuine duty, the chief of staff asked the User, and the operator answered for the User: one daily status ritual for the telar area, kept short and closable at any time. The chief of staff opened it at 06:31:16 UTC as ritual topic c-000544, under the area case c-000001. `telar case` on both shows that every debt they offer is owed by `chief-of-staff`: `talking-answer` on the topic, and `area-answer` for `open-topic` and `begin-close` on the area. guild v0.58.3 explains why:
+
+- **area:** the area protocol gives `area-answer` to the `area` role only when the configuration has more than one area. This installation has one, `telar`.
+- **area-architect:** no protocol step names the role.
+- **topic:** guild's own scenario refuses a `topic` seat's `talking-answer` with `WRONG_ROLE`.
+
+On this installation, the chief of staff does the work of all three roles on its runtime seat, so none of them can be seated by a genuine duty.
+
 ### Every automated role on the runtime: work since the upgrade
 
 Each `work-recorded` row after seq 19377 (the first pass on telar 6.35.1, 03:23:08 UTC) up to seq 19988 (04:32 UTC), grouped by the role that bound its seat:
