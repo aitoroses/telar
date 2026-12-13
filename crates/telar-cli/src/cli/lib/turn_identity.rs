@@ -400,7 +400,6 @@ fn open_gate(
     if let Some(guard) = prove_exit(stores.1, (seat, owned), (state, slot.as_ref()))? {
         return Ok(Some(Held::Unproven(guard)));
     }
-    restore_wrapped(stores, (sid, state.completed_turns), slot)?;
     match load(stores.1, seat).map_err(SeatPassError::Runner)? {
         Some(Staged::Ready(_)) => return Ok(Some(Held::Staged)),
         Some(Staged::Resolving(_)) => {
@@ -409,6 +408,7 @@ fn open_gate(
         }
         None => {}
     }
+    restore_wrapped(stores, (sid, state.completed_turns), slot)?;
     if let Some(rec) = rec {
         recover_turn(stores, (sid, rec), state)?;
     }

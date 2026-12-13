@@ -1,6 +1,7 @@
 use super::draft::{OpenedTrail, engine_err};
 use super::home::{InstallationHome, state_err};
 use super::seat_state::{is_seat_local, write_seat_state};
+use super::turn_completion::has_slot;
 use super::turn_pool::{CancelReason, TurnPool};
 use core::slice;
 use serde::{Deserialize, Serialize};
@@ -205,6 +206,7 @@ fn sweep_seat_hold(
         Some(f) if busy && f.force => drop(turns.cancel(seat, CancelReason::Attach)),
         Some(f) if busy || !settled || h.read_hold_ready(seat)? == Some(f.pid) => {}
         Some(_) if withheld(seat)? => {}
+        None if has_slot(h, seat).unwrap_or(true) => {}
         _ => with_trail(t, cs, |tr| match live_seat_hold(tr, h, sid)? {
             Some(_) => mark_hold_ready(h, seat),
             None => Ok(()),

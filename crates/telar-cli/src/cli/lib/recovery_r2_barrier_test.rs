@@ -12,13 +12,14 @@ mod barrier {
     use super::super::super::super::turn_completion::Staged;
     use super::super::super::super::turn_pool::TurnPool;
     use super::super::{attach_ok, sweep_ended_seats, withholds_hold_ready};
-    use crate::cli::lib::host::load_host_state;
+    use crate::cli::lib::host::{HostSession, load_host_state};
     use serde_json::json;
     use std::fs;
     use std::process;
     use telar_core::seat::SeatId;
-    use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
+    use telar_core::world::{AllowedCommand, GrantIssuer, ManualClock, PowerKind, TimestampMs};
     use telar_powers::process::{ExitCode, GrantedStdioProcess, ProcessPower, is_pgid_gone};
+    use telar_std::host::{StuckNotice, StuckReason, StuckTarget, seat_held_surface};
 
     fn conflict(seat: &str, detail: &str) -> String {
         format!("seat {seat}: COMPLETION_CONFLICT: seat {seat}: {detail}")
@@ -158,10 +159,14 @@ mod barrier {
     }
 
     fn hold(t: &Team, seat: &str) {
+        hold_by(t, seat, process::id());
+    }
+
+    fn hold_by(t: &Team, seat: &str, pid: u32) {
         let loaded = load_host_state(&t.dir).unwrap();
         let sid = SeatId::new(seat).unwrap();
         let file = SeatHoldFile {
-            pid: process::id(),
+            pid,
             force: false,
             requested_at_ms: T0,
             attached_at_ms: None,
@@ -267,5 +272,116 @@ mod barrier {
         let shutdown = proc.close_stdin_and_wait().unwrap();
         assert!(shutdown.group_gone() && is_pgid_gone(pgid));
         assert!(!withholds_hold_ready(&t.home, SEAT).unwrap());
+    }
+
+    fn ended_group() -> u32 {
+        let (proc, pgid) = live_group();
+        let shutdown = proc.close_stdin_and_wait().unwrap();
+        assert!(shutdown.group_gone() && is_pgid_gone(pgid));
+        pgid
+    }
+
+    #[test]
+    fn a_staged_record_keeps_a_wrapper_over_an_exited_group_untouched() {
+        let t = team("r2-wrapped", (&[ended("end_turn", 100)], None), ("turn", 1));
+        passes(&t, &[T0]);
+        let turn_file = state_file(&t, "turns", SEAT);
+        let prior = read_json(&turn_file);
+        let wrapper = json!({
+            "seat": SEAT, "thread": prior["thread"], "digest": prior["digest"],
+            "toldTurn": prior["toldTurn"], "phase": "stuck",
+            "reason": { "kind": "turn-exit-unproven", "error": { "pgid": ended_group() } },
+            "prior": prior,
+        });
+        fs::write(&turn_file, wrapper.to_string()).unwrap();
+        let notice = StuckNotice {
+            episode: String::from("wrapped"),
+            seat: SEAT.to_owned(),
+            role: String::from("reviewer"),
+            cases: Vec::new(),
+            reason: StuckReason::RunnerFailed {
+                operation: String::from("wake"),
+                detail: String::from("exit unproven"),
+            },
+            last_reply: None,
+            target: StuckTarget::Role {
+                role: String::from("reviewer"),
+            },
+        };
+        t.home.record_stuck_notice(&notice).unwrap();
+        stage(&t, SEAT, &Staged::Resolving(Box::new(launch(SEAT, 2))));
+        let notices = || fs::read_to_string(t.home.state_dir.join("stuck-notices.json"));
+        let before = (fs::read_to_string(&turn_file).unwrap(), notices().unwrap());
+        passes(&t, &[T0 + 10_000, T0 + 600_000]);
+        let after = (fs::read_to_string(&turn_file).unwrap(), notices().unwrap());
+        assert_eq!(after, before);
+        assert_eq!(seat_prompts(&t, SEAT), 1);
+    }
+
+    #[test]
+    fn a_dead_holder_keeps_its_hold_while_a_completion_is_staged() {
+        let t = team(
+            "r2-dead-hold",
+            (&[ended("end_turn", 100)], None),
+            ("live", 2),
+        );
+        passes(&t, &[T0]);
+        hold_by(&t, SEAT, ended_group());
+        stage(&t, SEAT, &Staged::Resolving(Box::new(launch(SEAT, 2))));
+        passes(&t, &[T0 + 10_000, T0 + 20_000]);
+        let sid = SeatId::new(SEAT).unwrap();
+        let held = opened(&t)
+            .engine
+            .seats()
+            .get(&sid)
+            .and_then(|r| seat_held_surface(r).map(str::to_owned));
+        assert_eq!(held.as_deref(), Some("tty"));
+        assert!(t.home.read_seat_hold(SEAT).unwrap().is_some());
+        assert_eq!(t.home.read_hold_ready(SEAT).unwrap(), None);
+        assert_eq!(seat_prompts(&t, SEAT_2), 1);
+    }
+
+    #[test]
+    fn removing_the_last_route_keeps_a_staged_seat_and_reaches_its_peer() {
+        let t = team(
+            "r2-no-runner",
+            (&[ended("end_turn", 100)], None),
+            ("turn", 2),
+        );
+        passes(&t, &[T0]);
+        stage(&t, SEAT, &Staged::Resolving(Box::new(launch(SEAT, 2))));
+        let path = t.dir.join("telar.config.ts");
+        let live = fs::read_to_string(&path).unwrap();
+        let mut routeless = live.clone();
+        let routes = routeless.find(", profiles: [").unwrap()..routeless.rfind("] }").unwrap() + 1;
+        routeless.replace_range(routes, "");
+        fs::write(&path, routeless).unwrap();
+        let refused = load_host_state(&t.dir).err().unwrap();
+        assert!(refused.contains("UNKNOWN_RUNNER"), "{refused}");
+        fs::write(&path, live).unwrap();
+        let mut loaded = load_host_state(&t.dir).unwrap();
+        let role = loaded.config.seating.roles.get_mut("reviewer").unwrap();
+        (role.profiles, role.runner) = (Vec::new(), None);
+        let mut session =
+            HostSession::from_loaded(t.dir.clone(), loaded, t.home.clone(), None).join_turns();
+        let (clock, mut err) = (ManualClock::new(TimestampMs::new(T0 + 10_000)), Vec::new());
+        let refused = session
+            .run_loaded_pass_with_clock(&clock, &mut err)
+            .err()
+            .unwrap();
+        let err = close(&t, session, &mut err);
+        let detail = "its paid result is still resolving";
+        assert!(err.contains(&conflict(SEAT, detail)), "{err}");
+        assert!(refused.contains("UNKNOWN_RUNNER"), "{refused}");
+        assert!(staged_text(&t, SEAT).is_some());
+        let active = |seat: &str| {
+            let sid = SeatId::new(seat).unwrap();
+            opened(&t)
+                .engine
+                .seats()
+                .get(&sid)
+                .is_some_and(|r| r.as_active().is_some())
+        };
+        assert_eq!((active(SEAT), active(SEAT_2)), (true, false));
     }
 }
