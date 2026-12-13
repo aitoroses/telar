@@ -412,6 +412,36 @@ sys.exit(cfg.get("exitCode", 0))
     }
 
     #[test]
+    fn attach_holds_and_records_on_an_installation_with_a_send_hook() {
+        let w = World::new("attach-send-hook");
+        let log = w.dir.join("resume.jsonl");
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-hook-1"));
+        let res = write_fake_resume(&w, &json!({ "log": log.display().to_string() }));
+        install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
+        let inst = w.dir.join("installation.ts");
+        let hooked = fs::read_to_string(&inst)
+            .unwrap()
+            .replace(
+                "roles: [reviewer], ",
+                "roles: [reviewer], hooks: { send: \"acme.send\" }, ",
+            )
+            .replace(
+                "runtimes: [acpRuntime], ",
+                "runtimes: [acpRuntime], fills: { \"hook:acme.send\": () => ({ allow: true }) }, ",
+            );
+        fs::write(&inst, hooked).unwrap();
+        w.telar().args(["update"]).assert().code(0);
+        w.host_once();
+        let works = w.payloads("work-recorded").len();
+        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
+        assert!(out.status.success(), "{}", combined_out(&out));
+        assert_eq!(read_acp_log(&log)[0]["session"], json!("sess-hook-1"));
+        assert_eq!(w.payloads("work-recorded").len(), works + 1);
+        assert_eq!(latest_seat_held(&w), None);
+        assert_replay_ok(&w);
+    }
+
+    #[test]
     fn attach_records_a_started_command_that_exits_127() {
         let w = World::new("attach-native-127");
         let log = w.dir.join("resume.jsonl");
