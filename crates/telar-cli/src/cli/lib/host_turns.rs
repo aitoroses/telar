@@ -13,10 +13,7 @@ pub(super) fn run_loop<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let (clock, stop) = match mint_clock_power().and_then(|c| {
-        let stop = StopRequest::on_signals().map_err(|e| format!("HOST_ERROR: {e}"))?;
-        Ok((c, stop))
-    }) {
+    let (clock, stop) = match mint_loop_powers() {
         Ok(ready) => ready,
         Err(msg) => return streams.failed(&msg),
     };
@@ -34,6 +31,27 @@ pub(super) fn run_loop<O: Write, E: Write>(
     }
     session.stop(&clock, streams.err)?;
     Ok(ExitCode::SUCCESS)
+}
+
+pub(in super::super) fn mint_loop_powers() -> Result<(ClockPower, StopRequest), String> {
+    let clock = mint_clock_power()?;
+    let stop = StopRequest::on_signals().map_err(|e| format!("HOST_ERROR: {e}"))?;
+    Ok((clock, stop))
+}
+
+pub(in super::super) fn wait_or_stop(
+    clock: &ClockPower,
+    stop: &StopRequest,
+    total: Duration,
+    mut tend: impl FnMut() -> Option<Duration>,
+) {
+    let pass = CallDeadline::start(total);
+    let mut due = tend();
+    while !pass.is_expired() && !stop.requested() {
+        let rest = pass.remaining().min(STOP_POLL);
+        clock.wait_interval(due.map_or(rest, |due| due.min(rest)));
+        due = tend();
+    }
 }
 
 pub(super) fn run_once<O: Write, E: Write>(
@@ -88,15 +106,11 @@ impl HostSession {
     }
 
     fn wait_next_pass(&mut self, clock: &ClockPower, stop: &StopRequest) {
-        let pass = CallDeadline::start(Duration::from_millis(self.poll_interval_ms()));
-        loop {
-            let rest = pass.remaining().min(STOP_POLL);
-            clock.wait_interval(self.turns_due().map_or(rest, |due| due.min(rest)));
+        let total = Duration::from_millis(self.poll_interval_ms());
+        wait_or_stop(clock, stop, total, || {
             self.turns.enforce();
-            if pass.is_expired() || stop.requested() {
-                return;
-            }
-        }
+            self.turns_due()
+        });
     }
 
     pub(in super::super) fn park_for_exec(&mut self) -> bool {

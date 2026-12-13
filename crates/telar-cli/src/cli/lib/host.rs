@@ -51,7 +51,7 @@ use telar_std::observe::ObserverAnswer;
 use telar_store::sqlite::{HostPassRecord, SqliteTrailStore};
 
 #[path = "host_turns.rs"]
-mod turns;
+pub(super) mod turns;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
 

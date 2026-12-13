@@ -5,6 +5,7 @@ use super::home::{
     CliEnv, HostLastError, InstallationHome, PauseState, RegisteredEntry, RegisteredInstance,
     try_lock_host_with_retry,
 };
+use super::host::turns::{mint_loop_powers, wait_or_stop};
 use super::host::{
     HostMode, HostSession, ensure_trail_initialized, load_host_state, mint_clock_power,
 };
@@ -156,11 +157,16 @@ impl Supervisor {
         }
     }
 
-    fn tick(&mut self, cli_env: &CliEnv, clock: &ClockPower) -> Result<(), String> {
+    fn tick(
+        &mut self,
+        cli_env: &CliEnv,
+        clock: &ClockPower,
+        stopped: impl Fn() -> bool,
+    ) -> Result<(), String> {
         self.sync_registered(cli_env, clock)?;
         let names: Vec<String> = self.instances.keys().cloned().collect();
-        for name in names {
-            self.tick_named(&name, clock);
+        for name in names.iter().take_while(|_| !stopped()) {
+            self.tick_named(name, clock);
         }
         Ok(())
     }
@@ -228,37 +234,52 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
     if let Err(refusal) = refuse_seat_host(cli_env, "host") {
         return streams.refused(&refusal);
     }
-    let clock = match mint_clock_power() {
-        Ok(clock) => clock,
-        Err(msg) => return streams.failed(&msg),
-    };
     let mut supervisor = Supervisor::new();
     supervisor.policy.0 = mode;
     match mode {
         HostMode::Once => {
-            let ticked = supervisor.tick(cli_env, &clock);
+            let clock = match mint_clock_power() {
+                Ok(clock) => clock,
+                Err(msg) => return streams.failed(&msg),
+            };
+            let ticked = supervisor.tick(cli_env, &clock, || false);
             supervisor.stop(&clock, streams.err)?;
             match ticked {
                 Ok(()) => Ok(ExitCode::SUCCESS),
                 Err(msg) => streams.failed(&msg),
             }
         }
-        HostMode::Loop => {
-            let mut watch = ExeWatch::start(&cli_env.argv);
-            loop {
-                if let Some(watch) = watch.as_mut() {
-                    supervisor.policy.1 =
-                        watch.reexec_if_replaced(streams.err, || supervisor.park_for_exec())?;
-                }
-                supervisor.enforce_turns();
-                if let Err(msg) = supervisor.tick(cli_env, &clock) {
-                    writeln!(streams.err, "{msg}")?;
-                }
-                let wait_ms = supervisor.next_wait_ms(clock.now_utc_ms().as_i64());
-                clock.wait_interval(Duration::from_millis(wait_ms));
-            }
-        }
+        HostMode::Loop => run_all_loop(supervisor, cli_env, streams),
     }
+}
+
+fn run_all_loop<O: Write, E: Write>(
+    mut supervisor: Supervisor,
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let (clock, stop) = match mint_loop_powers() {
+        Ok(ready) => ready,
+        Err(msg) => return streams.failed(&msg),
+    };
+    let mut watch = ExeWatch::start(&cli_env.argv);
+    while !stop.requested() {
+        if let Some(watch) = watch.as_mut() {
+            supervisor.policy.1 =
+                watch.reexec_if_replaced(streams.err, || supervisor.park_for_exec())?;
+        }
+        supervisor.enforce_turns();
+        if let Err(msg) = supervisor.tick(cli_env, &clock, || stop.requested()) {
+            writeln!(streams.err, "{msg}")?;
+        }
+        let wait_ms = supervisor.next_wait_ms(clock.now_utc_ms().as_i64());
+        wait_or_stop(&clock, &stop, Duration::from_millis(wait_ms), || {
+            supervisor.enforce_turns();
+            None
+        });
+    }
+    supervisor.stop(&clock, streams.err)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn drain_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
