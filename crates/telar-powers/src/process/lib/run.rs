@@ -222,6 +222,7 @@ fn wait_raw_code(child: &mut Child) -> Result<u8, ProcessError> {
 const GATE_FD_LIMIT: RawFd = 9;
 const PERMISSION_DENIED_EXIT: u8 = 126;
 
+#[cfg(not(target_os = "macos"))]
 fn gate_script(fd: RawFd) -> String {
     format!(
         "read -r go <&{fd} || exit; trap 'printf x >&{fd}' EXIT; \
@@ -255,12 +256,42 @@ fn split_gate() -> Result<(OwnedFd, File), ProcessError> {
     Ok((gate, File::from(OwnedFd::from(parent))))
 }
 
+#[cfg(target_os = "macos")]
+fn gate_command(fd: RawFd, executable: &str) -> (String, Vec<String>) {
+    let script = r#"use Fcntl qw(F_SETFD FD_CLOEXEC);
+open my $gate, "+<&=", shift or die $!;
+fcntl($gate, F_SETFD, FD_CLOEXEC) or die $!;
+exit 1 unless <$gate> eq "go\n";
+exec {$ARGV[0]} @ARGV or do {
+    my $code = $!{ENOENT} ? 127 : 126;
+    syswrite($gate, "x");
+    exit $code;
+};"#;
+    (
+        String::from("/usr/bin/perl"),
+        vec![
+            String::from("-f"),
+            String::from("-e"),
+            String::from(script),
+            String::from("--"),
+            fd.to_string(),
+            executable.to_owned(),
+        ],
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn gate_command(fd: RawFd, executable: &str) -> (String, Vec<String>) {
+    let script = gate_script(fd);
+    let args = ["-c", &script, "telar-attach-gate", executable].map(String::from);
+    (String::from("/bin/sh"), args.into())
+}
+
 fn spawn_gated(req: &CommandRequest) -> Result<(Child, File), ProcessError> {
     let (gate, parent) = split_gate()?;
-    let script = gate_script(gate.as_raw_fd());
-    let head = ["-c", &script, "telar-attach-gate", &req.executable].map(String::from);
+    let (executable, head) = gate_command(gate.as_raw_fd(), &req.executable);
     let gated = CommandRequest {
-        executable: String::from("/bin/sh"),
+        executable,
         args: head.into_iter().chain(req.args.iter().cloned()).collect(),
         ..req.clone()
     };
