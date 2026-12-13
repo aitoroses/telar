@@ -245,7 +245,7 @@ function readSeatKey(raw: unknown): SeatKey {
   throw new RunnerError("INVALID_INPUT", `unknown seat.binding kind ${JSON.stringify(kind)}`);
 }
 
-function readDebt(raw: unknown): RunnerDebt {
+function readDebt(raw: unknown, point: string): RunnerDebt {
   if (
     !isRec(raw) ||
     typeof raw["case"] !== "string" ||
@@ -253,7 +253,7 @@ function readDebt(raw: unknown): RunnerDebt {
     typeof raw["shape"] !== "string" ||
     (raw["message"] !== undefined && typeof raw["message"] !== "string")
   ) {
-    throw new RunnerError("INVALID_INPUT", "runner:wake requires a debts array");
+    throw new RunnerError("INVALID_INPUT", `${point} requires a debts array`);
   }
   const message = raw["message"];
   return {
@@ -264,11 +264,11 @@ function readDebt(raw: unknown): RunnerDebt {
   };
 }
 
-function readDebts(raw: unknown): readonly RunnerDebt[] {
+export function readDebts(raw: unknown, point: string): readonly RunnerDebt[] {
   if (!Array.isArray(raw)) {
-    throw new RunnerError("INVALID_INPUT", "runner:wake requires a debts array");
+    throw new RunnerError("INVALID_INPUT", `${point} requires a debts array`);
   }
-  return raw.map(readDebt);
+  return raw.map((debt) => readDebt(debt, point));
 }
 
 export function readSeatRef(raw: unknown): RunnerSeatRef {
@@ -370,7 +370,7 @@ export function defineRunner<const Id extends RunnerId, Options>(
         {
           seat: readSeatRef(args["seat"]),
           prompt: args["prompt"],
-          debts: readDebts(args["debts"]),
+          debts: readDebts(args["debts"], point),
           ...(ref !== undefined ? { ref } : {}),
           continuing,
           options: validated.value,

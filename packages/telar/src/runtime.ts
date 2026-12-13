@@ -1,6 +1,6 @@
 import { hostWorldPowers, type WorldPowers } from "./powers.js";
-import { readSeatRef, validateStandard } from "./runner.js";
-import type { RunnerOptionValidation, RunnerSeatRef } from "./runner.js";
+import { RunnerError, readDebts, readSeatRef, validateStandard } from "./runner.js";
+import type { RunnerDebt, RunnerOptionValidation, RunnerSeatRef } from "./runner.js";
 import type { StandardSchema } from "./standard-schema.js";
 
 export type RuntimeId = `${string}/runtime/${string}/${number}`;
@@ -87,6 +87,8 @@ export interface RuntimePlugin<
       readonly workspace: string;
       readonly prompt: string;
       readonly seat: RunnerSeatRef;
+      /** The seat's waiting debts at this pass, the same set the prompt names; `[]` when none. */
+      readonly debts: readonly RunnerDebt[];
     },
     powers: WorldPowers,
   ) => RuntimeStartSpec;
@@ -154,6 +156,14 @@ const isRec = (v: unknown): v is Readonly<Record<string, unknown>> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const str = (o: Readonly<Record<string, unknown>>, k: string): string | undefined =>
   typeof o[k] === "string" && o[k].length > 0 ? o[k] : undefined;
+const startDebts = (raw: unknown): readonly RunnerDebt[] => {
+  try {
+    return readDebts(raw, "runtime:start");
+  } catch (e) {
+    if (e instanceof RunnerError) throw new RuntimeError(e.code, e.message);
+    throw e;
+  }
+};
 
 export function defineRuntime<const Id extends RuntimeId, C>(
   input: Omit<RuntimePlugin<Id, C>, "admitCfg" | "dispatch">,
@@ -177,8 +187,10 @@ export function defineRuntime<const Id extends RuntimeId, C>(
     if (pt === "runtime:start") {
       const prompt = a["prompt"];
       if (!session || typeof prompt !== "string") throw new RuntimeError("INVALID_INPUT", "prompt");
+      const seat = readSeatRef(a["seat"]);
+      const debts = startDebts(a["debts"]);
       return input.start(
-        { session, profile, workspace: ws, prompt, seat: readSeatRef(a["seat"]) },
+        { session, profile, workspace: ws, prompt, seat, debts },
         powers ?? hostWorldPowers(),
       );
     }

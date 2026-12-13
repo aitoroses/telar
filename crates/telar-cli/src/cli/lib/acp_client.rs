@@ -130,12 +130,13 @@ fn jstr<'a>(v: &'a Value, p: &str) -> Option<&'a str> {
 
 pub(super) fn prepare_acp_turn<S: TrailStore, C: Clock>(
     (reg, eng): (&RunnerRegistry<'_>, &Engine<S, C>),
-    (seat, prof): (&SeatRef, &ProfileConfig),
+    (seat, prof, debts): (&SeatRef, &ProfileConfig, &[ExactJson]),
     (sref, prompt, seat_root, shared_caches, timeout_ms): StartInputs<'_>,
 ) -> Result<PreparedTurn, String> {
     let pv = json!({ "runtime": prof.runtime, "account": prof.account, "cfg": data_map_to_value(&prof.cfg) });
     let ws = seat_root.work.as_path();
-    let args = json!({ "runtime": prof.runtime, "session": sref.unwrap_or("new"), "profile": pv, "workspace": ws.display().to_string(), "prompt": prompt, "seat": seat });
+    let debts = Value::Array(debts.iter().map(ExactJson::to_value).collect());
+    let args = json!({ "runtime": prof.runtime, "session": sref.unwrap_or("new"), "profile": pv, "workspace": ws.display().to_string(), "prompt": prompt, "seat": seat, "debts": debts });
     let raw = reg.call_runtime(eng, &seat.seat, "runtime:start", args)?;
     let mut s: StartSpec = serde_json::from_value(raw).map_err(|e| format!("start: {e}"))?;
     if s.executable.is_empty() {

@@ -462,4 +462,69 @@ mod tests {
                 .any(|s| s.starts_with("ASK_RECORDED s-000001 "))
         );
     }
+
+    const DEBTS_INSTALLATION: &str = concat!(
+        "import { ack, answer, contract, defineClass, defineInstallation, defineRuntime, fields, guide, installation, message, protocol, role, step, t } from \"telar/spec\";\n",
+        "import { acpRuntime } from \"telar/std\";\n",
+        "const builder = role(\"builder\", { view: \"all\" });\n",
+        "const lead = role(\"lead\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [builder, lead] });\n",
+        "const empty = contract(\"empty\", {});\n",
+        "const titled = fields({ title: t.string({ nonEmpty: true }) });\n",
+        "const note = message(\"note\", { payload: contract(\"note-p\", { text: t.string({ nonEmpty: true }) }), template: (p) => guide`Note: ${p.text}`, ack: ack.none() });\n",
+        "const task = protocol(\"task\", { data: titled, states: [\"open\", \"built\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"build\", { from: \"open\", to: \"built\", needs: [answer(builder, empty)] }), step(\"close\", { from: \"built\", to: \"done\", needs: [answer(lead, empty)] })] });\n",
+        "const echo = defineRuntime({ ...acpRuntime, id: \"acme/runtime/echo-debts/1\", start: (i, p) => ({ ...acpRuntime.start(i, p), promptPrefix: `debts=${JSON.stringify(i.debts)}` }) });\n",
+        "export const acme = defineInstallation({ name: \"acme\", runtimes: [echo], spec: () => installation({ name: \"acme\", roles: [builder, lead], classes: [ops], protocols: [task], messages: [note], root: task, roster: { seating: {}, caps: {}, bindings: { builder: { by: \"case\" } } } }) });\n",
+        "export const { declare, call } = acme;\n",
+    );
+
+    fn start_debts(log: &Path) -> Vec<String> {
+        let rpc = read_acp_log(log);
+        let prompts = rpc.iter().filter(|e| e["method"] == "session/prompt");
+        let mut seen: Vec<String> = prompts
+            .filter_map(|e| e["params"]["prompt"][0]["text"].as_str())
+            .filter_map(|text| text.lines().next())
+            .map(str::to_owned)
+            .collect();
+        seen.sort();
+        seen
+    }
+
+    #[test]
+    fn runtime_start_receives_the_seat_debts_and_an_empty_set_without_one() {
+        let w = World::new("acp-start-debts");
+        let log = w.dir.join("acp.jsonl");
+        let (exe, cfg_path) = write_fake_acp(
+            &w,
+            &json!({
+                "log": log.display().to_string(),
+                "counterFile": w.dir.join("turns").display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("ans.json").display().to_string(),
+                "turns": [{ "sessionId": "sess-a", "answerCase": "c-000001" }, { "sessionId": "sess-b" }],
+            }),
+        );
+        let cfg = json!({ "executable": exe, "args": [cfg_path], "env": world_xdg_env_json(&w) });
+        fs::write(w.dir.join("installation.ts"), DEBTS_INSTALLATION).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"task\", data: {{ title: \"Owed\" }} }}], seating: {{ roles: {{ lead: {{ manual: true }}, builder: {{ mode: \"turn\", profile: {{ runtime: \"acme/runtime/echo-debts/1\", account: \"acct\", cfg: {cfg} }} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+        w.telar().arg("check").assert().code(0);
+        w.host_once_stderr();
+        let msg = w.dir.join("note.json");
+        let body = json!({ "to": "builder", "kind": "note", "payload": { "text": "fyi" } });
+        fs::write(&msg, body.to_string()).unwrap();
+        w.telar()
+            .args(["send", "c-000001", msg.to_str().unwrap(), "--as", "lead"])
+            .assert()
+            .code(0);
+        w.host_once_stderr();
+        let owed = r#"debts=[{"case":"c-000001","role":"builder","shape":"empty"}]"#;
+        assert_eq!(start_debts(&log), ["debts=[]", owed]);
+    }
 }

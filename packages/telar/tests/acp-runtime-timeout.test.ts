@@ -26,6 +26,7 @@ describe("acpRuntime turn deadline", () => {
           workspace: "/ws",
           prompt: "go",
           seat,
+          debts: [],
         },
         hostWorldPowers(),
       );

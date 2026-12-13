@@ -292,7 +292,8 @@ pub(super) fn prepare_fresh_turn(
     (seat, profile): (&SeatRef, &ProfileConfig),
     inp: StartInputs<'_>,
 ) -> Result<FreshTurn, SeatPassError> {
-    let prepared = prepare_acp_turn((ctx.registry, &ctx.trail.engine), (seat, profile), inp);
+    let owed = (seat, profile, ctx.seat.wake_debts.as_slice());
+    let prepared = prepare_acp_turn((ctx.registry, &ctx.trail.engine), owed, inp);
     if !(ctx.current)() {
         return Ok(None);
     }
