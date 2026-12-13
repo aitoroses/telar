@@ -1536,7 +1536,7 @@ In the native session, at 14:29:53.942 UTC, the operator typed `P11 attach marke
 
 Both facts are now stamped after the exit, not at the attach start: P4's misdated release is fixed (#650). The row names a case, and its readings carry `tokens.cacheWrite1h`. It is the only attach row of this attach; the trail's only other one is P4's. It has no `usd`: the host's Claude price table had no `cacheWrite1h` rate, and telar records 1-hour writes as unpriced rather than charge them at the 5-minute rate ([Runtime plugins](../reference/runners.md#runtime-plugins), "Work since attach"). At twice the input rate, 8 USD per million tokens, the row costs 0.000008 + 0.000380 + 3.071912 = 3.0723 USD.
 
-#### The next background prompt recalls the marker
+#### The session continues, and a later turn recalls the marker
 
 The chief's next prompt after the first attach, C1 turn 84, started at 14:34:10.460 UTC, one second after the exit, on session C1 (seq 25344, `done`, 0.4491 USD). That turn proves the session continued; the marker recall came two turns later, in turn 86. At 14:36:27 UTC the lead sent the chief a word on this case (seq 25361) asking for the marker typed in the attached session, from session memory only, without containing it. In C1 turn 86 (seq 25370, 14:36:31.809 to 14:36:59.060 UTC, `done`, 0.3787 USD) the chief answered the lead at 14:36:52 UTC (seq 25367), giving the marker as a typed evidence ref:
 
@@ -1560,7 +1560,7 @@ C1's transcript holds one model call in that window, at 14:45:05.954 UTC: `claud
 
 The chief had no work after that release until a builder word on this case at 14:56 UTC (seq 25588), sent so that a background prompt would follow the priced attach. That prompt is C1 turn 89 (seq 25592): started 14:56:45.093 UTC, ended 14:56:54.724 UTC, `done`, `guild/runtime/acp/1@claude-primary`, session C1, 0.3095 USD. It ran on the adapter group the host had reopened after the exit (`p11-stepB.log` at 14:45:33 UTC), so the session continued across the second attach too.
 
-Verdict: the question and reply match in the bb watch, the inbox and the asking seat; the attach holds, refuses a competing attach, releases on exit and is stamped at the exit; and the next background prompt continues the same session and recalls what the User typed natively.
+Verdict: the question and reply match in the bb watch, the inbox and the asking seat; the attach holds, refuses a competing attach, releases on exit and is stamped at the exit; and the next background prompt continues the same session, and two turns later the chief recalls the marker the User typed natively.
 
 ### S6: a fresh seat lists its pending findings
 
