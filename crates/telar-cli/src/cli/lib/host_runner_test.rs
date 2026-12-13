@@ -39,6 +39,7 @@ fn turn_record(seat: &ActiveSeatInfo, phase: TurnPhase, reason: Option<StuckReas
         notified_episode: None,
         started_at_ms: None,
         prior: None,
+        idle_retry: None,
     }
 }
 

@@ -1,4 +1,4 @@
-use super::{HostStdError, StuckNotice, StuckReason, WakeKind, short_digest};
+use super::{HostStdError, IDLE_RETRY_LINE, StuckNotice, StuckReason, WakeKind, short_digest};
 
 pub const TELAR_SEAT_ENV: &str = "TELAR_SEAT";
 
@@ -95,6 +95,7 @@ pub fn turn_prompt(
         WakeKind::Standby => format!(
             "telar {tag}: you are seated and standing by (no immediate action needed until a person messages you or new work arrives)."
         ),
+        WakeKind::IdleRetry => format!("telar {tag}: {IDLE_RETRY_LINE}"),
     };
     let mut lines = vec![head];
     lines.extend(debt_lines.iter().cloned());

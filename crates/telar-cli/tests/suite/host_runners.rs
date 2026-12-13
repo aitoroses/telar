@@ -3750,24 +3750,9 @@ pub(crate) mod tests {
     }
 
     fn write_stuck_turn_without_thread(w: &World, seat: &str, case: &str) {
-        use telar_std::host::{StuckReason, TurnPhase, TurnRecord};
         let turns_dir = w.xdg[2].join("telar/acme/turns");
         fs::create_dir_all(&turns_dir).unwrap();
-        let rec = TurnRecord {
-            seat: seat.to_owned(),
-            thread: String::new(),
-            digest: String::from("d-1"),
-            told_turn: String::from("turn:1"),
-            phase: TurnPhase::Stuck,
-            cases: vec![case.to_owned()],
-            debt_digests: Vec::new(),
-            standing_only: false,
-            standing_digests: Vec::new(),
-            reason: Some(StuckReason::EndedIdleWithoutActing),
-            notified_episode: None,
-            started_at_ms: None,
-            prior: None,
-        };
+        let rec = json!({ "seat": seat, "thread": "", "digest": "d-1", "toldTurn": "turn:1", "phase": "stuck", "cases": [case], "reason": { "kind": "ended-idle-without-acting" } });
         let path = turns_dir.join(format!("{seat}.json"));
         fs::write(path, serde_json::to_string_pretty(&rec).unwrap()).unwrap();
     }

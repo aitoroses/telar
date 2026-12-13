@@ -160,13 +160,20 @@ mod settle {
             counted: charges.len().saturating_add(later.len()),
             charges: later,
             seat: read_json(&state_file(t, "seats", SEAT)),
-            turn: read_json(&state_file(t, "turns", SEAT)),
+            turn: without_retry_time(read_json(&state_file(t, "turns", SEAT))),
             failure: errors.get(SEAT).cloned(),
             notices: notices(t),
             stuck,
             staged: staged_text(t, SEAT),
             prompts,
         }
+    }
+
+    fn without_retry_time(mut turn: Value) -> Value {
+        if let Some(retry) = turn.get_mut("idleRetry").and_then(Value::as_object_mut) {
+            retry.remove("atMs");
+        }
+        turn
     }
 
     fn settled_after(case: &Launched, stop: Option<&str>) -> Outcome {
@@ -217,6 +224,10 @@ mod settle {
         let base = settled_after(&base_case, None);
         assert_once(&base, &base_case.ready);
         assert_eq!(base.turn["thread"], SESSION);
+        assert_eq!(
+            base.turn["idleRetry"],
+            serde_json::json!({ "kind": "pending" })
+        );
         for step in STEPS {
             let case = launched(&format!("r2-settle-{step}"));
             assert_eq!(settled_after(&case, Some(step)), base, "{step}");

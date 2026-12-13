@@ -1,6 +1,7 @@
 mod answer;
 mod granted;
 mod held;
+mod idle_retry;
 mod process;
 mod runner;
 mod seat;
@@ -12,6 +13,9 @@ pub use self::granted::{
     Granted, GrantedBridge, NamedBridge, PieceId, PieceKind, exchange_granted,
 };
 pub use self::held::{seat_held_surface, set_seat_held};
+pub use self::idle_retry::{
+    IDLE_RETRY_DELAY_MS, IDLE_RETRY_LINE, IdleRetry, fresh_session_kind, idle_retry, relaunch_wake,
+};
 pub use self::process::{
     ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, GrantedProcess, GrantedRequest, ProcessExecutor,
     ProcessFailure, ProcessRequest, ProcessRun, WorldProcess, WorldRoots, grant_refused,
