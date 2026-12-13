@@ -5,6 +5,7 @@ use super::home::{CliEnv, InstallationHome};
 use super::installation::verify_locked_imports;
 use super::js_transport::HostBridges;
 use super::refusal::render_refusal;
+use super::turn_completion::completion_conflict;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -378,6 +379,14 @@ fn finish_grant(
     Ok(Admission::Granted(*idx))
 }
 
+fn lease_gone(seat: &str, lease: &ActiveLease, renew: Option<i64>) -> String {
+    if renew.is_some() {
+        return String::from("CAPACITY_INVALID: lease identity changed");
+    }
+    let gone = format!("its lease {} is missing or owned by another", lease.case);
+    completion_conflict(seat, &gone)
+}
+
 fn answer(
     home: &InstallationHome,
     seat: &str,
@@ -390,12 +399,13 @@ fn answer(
         .engine
         .snapshot(&id)
         .filter(|s| s.protocol().as_str() == "lease" && owned(s.data(), home, seat, &lease.turn));
-    if renew.is_none() && case.is_none_or(|s| s.phase() == CasePhase::Closed) {
+    let Some(case) = case else {
+        trail.rollback();
+        return Err(lease_gone(seat, lease, renew));
+    };
+    if renew.is_none() && case.phase() == CasePhase::Closed {
         trail.rollback();
         return Ok(());
-    }
-    if case.is_none() {
-        return Err(String::from("CAPACITY_INVALID: lease identity changed"));
     }
     let actor = trail
         .engine
@@ -421,11 +431,7 @@ fn answer(
         .engine
         .submit_answer(&actor, admitted)
         .map_err(|e| engine_err(&e))?;
-    let expected = if renew.is_some() {
-        CasePhase::Open
-    } else {
-        CasePhase::Closed
-    };
+    let expected = renew.map_or(CasePhase::Closed, |_| CasePhase::Open);
     if !trail
         .engine
         .snapshot(&id)
