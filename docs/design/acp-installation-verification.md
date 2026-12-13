@@ -1007,7 +1007,7 @@ telar ask 'P4 D3: is this question visible in your bb watch (status --surface gu
 ASK_RECORDED s-000471 f-019515
 ```
 
-The trail recorded it at 03:34:57.351 UTC as `input:telar.ask` (seq 19515). That turn was recorded at seq 19516 with outcome `asked` and 1.6710 USD. At 03:35 UTC, `telar -i telar status --json` listed it in `instances[0].inbox` as `{"id":"f-019515","seat":"s-000471","role":"builder","cases":["c-000464"]}`. It was still there after two more turns of this seat ended `done` at 03:55 and 03:58 UTC. Between the ask and the reply, the trail recorded 20 `work-recorded` rows from other seats and this one.
+The trail recorded it at 03:34:57.351 UTC as `input:telar.ask` (seq 19515). That turn was recorded at seq 19516 with outcome `asked` and 1.6710 USD. At 03:35 UTC, `telar -i telar status --json` listed it in `instances[0].inbox` as `{"id":"f-019515","seat":"s-000471","role":"builder","cases":["c-000464"]}`. It was still listed in two later turns of this seat, which ran after its turns 4 and 5 had ended `done` (03:35:46 and 03:56:49 UTC, seqs 19529 and 19660). Between the ask and the reply, the trail recorded 20 `work-recorded` rows from other seats and this one.
 
 The User answered at 03:59:45.094 UTC (seq 19747, `input:telar.reply`, `askId` `f-019515`). Before it was read, this seat's `telar show --json` held exactly that reply:
 
