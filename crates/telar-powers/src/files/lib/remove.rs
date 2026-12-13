@@ -8,7 +8,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 
-const NOFOLLOW_DIR: OFlags = OFlags::RDONLY
+pub(super) const NOFOLLOW_DIR: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
@@ -20,7 +20,7 @@ struct DirFrame {
 }
 
 #[derive(Clone, Copy)]
-enum StepKind {
+pub(super) enum StepKind {
     Root,
     Child,
 }
@@ -84,16 +84,21 @@ fn open_frame(fd: OwnedFd, name: OsString) -> Result<DirFrame, FilesError> {
     if !mode.contains(Mode::RWXU) {
         fchmod(&fd, mode | Mode::RWXU).map_err(io_errno)?;
     }
-    let mut dir = Dir::read_from(&fd).map_err(io_errno)?;
+    let pending = dir_names(&fd).map_err(io_errno)?;
+    Ok(DirFrame { fd, name, pending })
+}
+
+pub(super) fn dir_names(fd: &OwnedFd) -> Result<Vec<OsString>, Errno> {
+    let mut dir = Dir::read_from(fd)?;
     dir.rewind();
-    let mut pending = Vec::new();
+    let mut names = Vec::new();
     for entry in dir {
-        let bytes = entry.map_err(io_errno)?.file_name().to_bytes().to_vec();
+        let bytes = entry?.file_name().to_bytes().to_vec();
         if bytes != b"." && bytes != b".." {
-            pending.push(OsStr::from_bytes(&bytes).to_owned());
+            names.push(OsStr::from_bytes(&bytes).to_owned());
         }
     }
-    Ok(DirFrame { fd, name, pending })
+    Ok(names)
 }
 
 fn pop_finished(stack: &mut Vec<DirFrame>, parent: &OwnedFd) -> Result<(), FilesError> {
@@ -155,7 +160,7 @@ fn parse_prefix_parts(prefix: &str) -> Result<Vec<&OsStr>, FilesError> {
     Ok(parts)
 }
 
-fn open_root_no_follow(root: &Path) -> Result<Option<OwnedFd>, FilesError> {
+pub(super) fn open_root_no_follow(root: &Path) -> Result<Option<OwnedFd>, FilesError> {
     let raw = root.as_os_str().as_bytes();
     let display = root.display().to_string();
     let bad = |msg: &str| FilesError::InvalidRoot {
@@ -206,7 +211,7 @@ fn walk_chain(
     Ok(Some(fd))
 }
 
-fn open_step(
+pub(super) fn open_step(
     parent: &OwnedFd,
     name: &OsStr,
     display: &str,
