@@ -45,7 +45,7 @@ REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 666 cases, 26435 entr
 
 `main` has one later production change, 25283b14 (#675, c-000657, a live seat's profile switch). It is not released, and this record tracks it separately from #544.
 
-The installation was upgraded twice during the run, so the evidence falls into three windows. Each observation belongs to the window in which it was made, even when it reads an earlier fact. Anything not listed below comes from the first window, 15:55 to 16:46 UTC on telar 6.41.0 and guild v0.63.0.
+The installation was upgraded twice during the run, so the evidence falls into three windows. Each observation belongs to the window in which it was made, even when it reads an earlier fact. Anything not listed below comes from the first window, on telar 6.41.0 and guild v0.63.0. That window runs from the baseline at 15:55 UTC until the host stopped for the 6.42.0 upgrade at 19:49:38 UTC. Operator session 1 ran inside it, from 15:55 to 16:46 UTC, and closed with block S at 16:46:08 UTC. The first window also holds three later observations on the same release: the chief's seat-file read at 16:48:00 UTC (Part 8), the verifier turn recorded at 17:04 UTC (seq 26753), and the builder's verifier-cost check at 17:17 UTC ([Closing window](#closing-window)).
 
 **Second window: telar 6.42.0 and guild v0.63.3**, from the upgrade to the release that prices Claude terminal attaches (c-000687) until the next upgrade at 21:29 UTC. The upgrade log shows the host stopped at 19:49:38Z, `UPGRADED 6.41.0 -> 6.42.0`, and a fresh pass at 19:49:51Z. Observed in this window:
 
@@ -584,7 +584,7 @@ The hold on the bb surface came first, at 21:46:50 UTC. The running turn 30 then
 
 ### Closing window
 
-The operator's last block, at 2026-12-13T16:46:08Z, is block S of the script, run from the installation's config directory:
+Operator session 1 closed at 2026-12-13T16:46:08Z with block S of the script, run from the installation's config directory:
 
 ```sh
 date -u +%FT%TZ; telar --version
@@ -604,7 +604,7 @@ telar     ok      -
 REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 669 cases, 26676 entries
 ```
 
-The window ran from 15:55 to 16:46 UTC on telar 6.41.0 and guild v0.63.0, with no upgrade, so it is one evidence window. Its only config change was the `resumeCmd` the operator added for Part 7.
+Operator session 1 ran from 15:55 to 16:46 UTC. The first window did not end there. It went on, on telar 6.41.0 and guild v0.63.0, until the host stopped for the 6.42.0 upgrade at 19:49:38 UTC (`upgrade-6.42.0.log`). There was no upgrade before that, so it is one evidence window. Its only config change was the `resumeCmd` the operator added for Part 7. The seat-file read at 16:48:00 UTC, the verifier turn at 17:04 UTC and the cost check at 17:17 UTC below all fall in it.
 
 The 6.42.1 window closed at 2026-12-13T21:49:32Z with block S2 of the second operator script (`c665b.sh end`, output in `c665b-end.log`). Block S2 is block S plus a read-only read of the trail head, through the script's helper `q`:
 
@@ -638,7 +638,7 @@ head
 
 The third window ran from the upgrade's fresh pass at 21:29:12 UTC to this block at 21:49:32 UTC, with no upgrade and no config change. The head, 27977, is the bb attach's release row, so nothing was recorded after the last attach.
 
-The Part 6 verifier row came later on the same release. The operator read seq 26753 from the trail after the window closed, and the lead relayed its fields. The operator's second session reran the [P11 work-row query](#s2-every-automated-role-on-the-runtime) for that seq, read-only, at 19:59 UTC (block V, `c665b-start.log`; tabs aligned and the session aliased here):
+The Part 6 verifier row came after operator session 1, inside the first window. The operator read seq 26753 from the trail after session 1 closed, and the lead relayed its fields. The operator's second session reran the [P11 work-row query](#s2-every-automated-role-on-the-runtime) for that seq, read-only, at 19:59 UTC (block V, `c665b-start.log`; tabs aligned and the session aliased here):
 
 ```sh
 q "SELECT seq, datetime(at_ms/1000,'unixepoch') AS at, case_id, json_extract(payload,'\$.seat_id') AS seat, json_extract(payload,'\$.outcome') AS outcome, json_extract(payload,'\$.profile') AS profile, substr(json_extract(payload,'\$.session'),1,8) AS session8, json_extract(payload,'\$.started_at') AS started, json_extract(payload,'\$.ended_at') AS ended, printf('%.4f', json_extract(payload,'\$.evidence.readings.usd')) AS usd FROM facts WHERE seq = 26753"
