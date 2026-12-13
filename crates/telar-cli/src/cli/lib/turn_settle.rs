@@ -73,7 +73,16 @@ fn staged_turn(home: &InstallationHome, seat: &str, ready: &Ready) -> Result<boo
     }))
 }
 
-fn check_slot(
+fn failure_unchanged(home: &InstallationHome, seat: &str, ready: &Ready) -> Result<bool, String> {
+    let Effects::Failed(failure) = &ready.effects else {
+        return Ok(true);
+    };
+    let map: BTreeMap<String, RunnerErrorRecord> = home.read_state_map(RUNNER_ERRORS)?;
+    let held = map.get(seat);
+    Ok(held.is_some_and(|h| same_failure(h, &failure.error)) || held == failure.prior.as_ref())
+}
+
+fn preflight(
     home: &InstallationHome,
     seat: &str,
     (state, ready): (&SeatRunnerState, &Ready),
@@ -88,6 +97,8 @@ fn check_slot(
         String::from("its turn record is neither its launch nor its staged result")
     } else if let Some(problem) = grant_problem(home, seat, grant)? {
         problem
+    } else if !failure_unchanged(home, seat, ready).map_err(|e| blocked(seat, &e))? {
+        String::from("its runner failure changed after its result was staged")
     } else if saved.is_some_and(|s| launch.session.as_ref() != Some(s)) {
         format!("another session is saved for {}", launch.profile)
     } else {
@@ -232,12 +243,6 @@ fn record_failure(
     if held.is_some_and(|h| same_failure(h, &failure.error)) {
         return Ok(());
     }
-    if held != failure.prior.as_ref() {
-        return Err(blocked(
-            seat,
-            "its runner failure changed after its result was staged",
-        ));
-    }
     if failure.clears {
         home.clear_stuck_notice(&runner_notice_key(seat))?;
         home.clear_stuck_notice(seat)?;
@@ -316,7 +321,7 @@ pub(super) fn settle(
     ready: &Ready,
 ) -> Result<(), SeatPassError> {
     let seat = sid.as_str();
-    check_slot(cx.home, seat, (state, ready))?;
+    preflight(cx.home, seat, (state, ready))?;
     let work = ready.work.to_work().map_err(|e| blocked(seat, &e))?;
     commit_or_verify(cx, (sid, state.completed_turns), (ready, &work))?;
     hit(seat, "state")?;

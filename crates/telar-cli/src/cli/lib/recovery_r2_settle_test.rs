@@ -878,4 +878,32 @@ mod settle {
         assert_eq!(returns(&leased.machine, &case), 1);
         assert_eq!(charges(t).len(), before.len().saturating_add(1));
     }
+
+    #[test]
+    fn a_changed_runner_failure_keeps_ready_before_any_write() {
+        let mut case = launched("r2-failure-changed");
+        failed(&mut case, 3);
+        let t = &case.t;
+        let Effects::Failed(failure) = &case.ready.effects else {
+            panic!("a failed turn");
+        };
+        let other = RunnerErrorRecord {
+            fingerprint: String::from("other"),
+            consecutive_failures: 9,
+            ..failure.error.clone()
+        };
+        let errors_file = t.home.state_dir.join("runner-errors.json");
+        fs::write(&errors_file, json!({ SEAT: other }).to_string()).unwrap();
+        stage(t, SEAT, &Staged::Ready(Box::new(case.ready.clone())));
+        open_review(t);
+        let before = (kept(t), read_json(&errors_file), notices(t));
+        let err = try_passes(t, &[T0 + 120_000]);
+        let detail = "its runner failure changed after its result was staged";
+        assert!(err.contains(detail), "{err}");
+        assert_eq!((kept(t), read_json(&errors_file), notices(t)), before);
+        assert!(staged_text(t, SEAT).is_some());
+        let saved = t.home.read_seat_state(SEAT).unwrap().completion_conflict;
+        assert!(saved.is_some_and(|c| c.contains(detail)));
+        assert_eq!(seat_prompts(t, SEAT_2), 1);
+    }
 }
