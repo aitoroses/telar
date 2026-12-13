@@ -72,6 +72,13 @@ expect fail "a merge step in a disabled job" "release-pr.yml:.jobs.release.if = 
 expect fail "an auto/ PR with its dispatch and no release caller" "release.yml:$(printf "$pr_step" 'gh pr create --head auto/x; gh workflow run ci.yml --ref auto/x' | sed 's/jobs.release/jobs.build/') | del(.jobs.release)" "no workflow calls"
 expect fail "no bump-minor-pre-major" 'release-please-config.json:del(.["bump-minor-pre-major"])' '"bump-minor-pre-major": true'
 expect fail "bump-minor-pre-major off" 'release-please-config.json:.["bump-minor-pre-major"] = false' '"bump-minor-pre-major": true'
+sections='(.["changelog-sections"][] | select(.type == "%s"))'
+expect fail "no changelog-sections, so refactor is hidden" 'release-please-config.json:del(.["changelog-sections"])' 'releasable types: refactor'
+expect fail "refactor hidden" "release-please-config.json:$(printf "$sections" refactor).hidden = true" 'releasable types: refactor'
+expect fail "refactor under another section" "release-please-config.json:$(printf "$sections" refactor).section = \"Code Refactoring\"" 'releasable types: refactor'
+expect fail "refactor dropped" 'release-please-config.json:del(.["changelog-sections"][] | select(.type == "refactor"))' 'releasable types: refactor'
+expect fail "docs visible" "release-please-config.json:$(printf "$sections" docs) |= del(.hidden)" 'releasable types: refactor'
+expect fail "fix dropped" 'release-please-config.json:del(.["changelog-sections"][] | select(.type == "fix"))' 'releasable types: refactor'
 expect fail "no major_compat input on release-pr.yml" 'release-pr.yml:del(.on.workflow_call.inputs.major_compat)' 'guard major release PRs and cuts'
 expect fail "no major_compat_sha input on release-pr.yml" 'release-pr.yml:del(.on.workflow_call.inputs.major_compat_sha)' 'guard major release PRs and cuts'
 expect fail "no MAJOR_COMPAT guard in steps.merge" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "merge")).run = "gh pr merge"' 'guard major release PRs and cuts'
@@ -149,4 +156,4 @@ done
 if [ "$failed" -ne 0 ]; then
   exit 1
 fi
-echo "ci-lint-test: the release lint passes main's workflows, guild-like repos without check-guild, and a workflow PR under auto/ with its CI, and refuses 5 release-race mutants, a caller outside the release group, release-please outside release-pr.yml, an App token, another secret, a workflow PR with no CI or no merge, a ci.yml with no workflow_dispatch, a workflow PR whose merge step or release caller is gone, a merge step disabled by its if or its job's, a release-please config without bump-minor-pre-major, missing major_compat guards, Search-backed gh pr list calls in release workflows, removing or weakening check-guild or its workflow_dispatch commit status in ci.yml, omitting --event workflow_dispatch or fail-closed pr-title commit status in steps.merge, and callers not granting statuses: write"
+echo "ci-lint-test: the release lint passes main's workflows, guild-like repos without check-guild, and a workflow PR under auto/ with its CI, and refuses 5 release-race mutants, a caller outside the release group, release-please outside release-pr.yml, an App token, another secret, a workflow PR with no CI or no merge, a ci.yml with no workflow_dispatch, a workflow PR whose merge step or release caller is gone, a merge step disabled by its if or its job's, a release-please config without bump-minor-pre-major or whose releasable commit types are not feat, fix, perf, revert and refactor, missing major_compat guards, Search-backed gh pr list calls in release workflows, removing or weakening check-guild or its workflow_dispatch commit status in ci.yml, omitting --event workflow_dispatch or fail-closed pr-title commit status in steps.merge, and callers not granting statuses: write"
