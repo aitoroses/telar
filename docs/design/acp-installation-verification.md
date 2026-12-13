@@ -1,6 +1,6 @@
-# ACP Runtime Cutover on the Installation (#544 Parts 2-6 and Part 9 P4)
+# ACP Runtime Cutover on the Installation (#544 Parts 2-6, Part 9 P4 and P11)
 
-This record proves [telar#544](https://github.com/aitoroses/telar/issues/544) Parts 2, 3, 4, 5, 6a, 6b and 6c on the running installation, after its reviewer, builder, verifier and lead roles move from the bb runner (`guild/runner/bb/1`) to the guild ACP runtime (`guild/runtime/acp/1`). The cutover started on guild v0.49.0 and telar 6.26.0 and ended on guild v0.57.4 and telar 6.31.3, after the engine fixes it found. [Part 9 P4](#part-9-p4-every-automated-role-on-the-runtime-2026-12-13) then moved the architect and the chief of staff, and seated the dormant roles, on guild v0.58.0 to v0.58.2 and telar 6.35.1 to 6.35.3. It proves the bb surface with a real User exchange and attach. Every output below comes from the running installation, never a scenario. The one exception is P4's staged config patches, which were checked on scratch copies before the operator applied them. `$HOME` is normalized to `~`, and no machine or account holder is named.
+This record proves [telar#544](https://github.com/aitoroses/telar/issues/544) Parts 2, 3, 4, 5, 6a, 6b and 6c on the running installation, after its reviewer, builder, verifier and lead roles move from the bb runner (`guild/runner/bb/1`) to the guild ACP runtime (`guild/runtime/acp/1`). The cutover started on guild v0.49.0 and telar 6.26.0 and ended on guild v0.57.4 and telar 6.31.3, after the engine fixes it found. [Part 9 P4](#part-9-p4-every-automated-role-on-the-runtime-2026-12-13) then moved the architect and the chief of staff, and seated the dormant roles, on guild v0.58.0 to v0.58.2 and telar 6.35.1 to 6.35.3. It proves the bb surface with a real User exchange and attach. [Part 9 P11](#part-9-p11-the-installation-without-the-bb-runner-telar-6400-guild-v0624) repeats those proofs on guild v0.62.4 and telar 6.40.0, the first release with no bb runner. Every output below comes from the running installation, never a scenario. The one exception is P4's staged config patches, which were checked on scratch copies before the operator applied them. `$HOME` is normalized to `~`, and no machine or account holder is named.
 
 The installation config lives on the host, outside every repository. Seats never edit it: each change below was applied on the host by the User's conductor session, which ran the host-only checks and returned their output. Seats checked everything else with telar verbs (`telar case`, `telar status --json`, `telar replay`). Two exceptions are named where they happen: the rebound builder seat ran `telar check` once to fill its empty release cache, and it read two evidence logs the conductor session wrote on the host. In P4 the builder also read the trail, the host's pass log, seat files and native transcripts read-only, and the operator's logs.
 
@@ -8,7 +8,7 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 
 ## Status
 
-The table below is the status of Parts 2-6 as of guild v0.57.4 and telar 6.31.3. Part 9 P4 has [its own verdict](#p4-verdict).
+The table below is the status of Parts 2-6 as of guild v0.57.4 and telar 6.31.3. Part 9 P4 and P11 each have their own verdict: [P4](#p4-verdict) and [P11](#p11-verdict).
 
 | Part | Role | Done-when | State |
 | --- | --- | --- | --- |
@@ -20,12 +20,12 @@ The table below is the status of Parts 2-6 as of guild v0.57.4 and telar 6.31.3.
 | 6b | verifier | Verifier turns carry outcome and usd | proven: the first verifier turn is recorded `done` with profile, session and usd |
 | 6c | lead | Lead turns carry outcome and usd | proven: five lead turns recorded `done` with one session and usd; no adapter process between turns |
 
-At the end of Parts 2-6, every role they named ran on `guild/runtime/acp/1`, and the bb runner served the chief of staff and the architect. Since P4 every automated role is on the runtime. The inlined cargo target cache entry stays (see [Profiles](#profiles)).
+At the end of Parts 2-6, every role they named ran on `guild/runtime/acp/1`, and the bb runner served the chief of staff and the architect. Since P4 every automated role is on the runtime. Since P11 the installation runs a guild release with no bb runner, and bb is only the User's surface. The inlined cargo target cache entry stays (see [Profiles](#profiles)).
 
 Findings the cutover surfaced, each in [Failures](#failures):
 
 - Fixed during the cutover: the 60 s turn bound and turns inside the host pass (#612, #616), a cancelled-after-answer turn recorded as `failed` (#623), a seat's empty release cache (#625), `just check` failing in a runtime seat (#626), and the host stalling on a config reload (#627).
-- Open at the end of Parts 2-6: an unanswered question leaves the User's inbox when the asking seat's next turn ends. On telar 6.35.1 the P4 question stayed open across two later turns of the asking seat until the User replied ([Step 6](#step-6-a-user-exchange-from-bb-d3)).
+- Open at the end of Parts 2-6: an unanswered question leaves the User's inbox when the asking seat's next turn ends. On telar 6.35.1 the P4 question stayed open across two later turns of the asking seat until the User replied ([Step 6](#step-6-a-user-exchange-from-bb-d3)). On telar 6.40.0 the P11 question stayed open for an hour, across two host restarts and later turns of the asking seat ([S5](#s5-a-user-exchange-and-attach-from-bb-d5)).
 
 ## Profiles
 
@@ -848,7 +848,7 @@ The chief of staff checked the lead's answers on the trail with `telar case <cas
 
 ## Part 9 P4: every automated role on the runtime (2026-12-13)
 
-This part records the operator cutover that c-000455 D4 and D5 make the gate for removing the bb runner (outcome c-000464). The host operator changes the live installation; seats only read it. Each step lists its UTC time, versions, command, observed output, trail sequence and verdict. Sessions are named by alias: L1 is the lead seat's session.
+Versions: telar 6.35.1 to 6.35.4 and guild v0.58.0 to v0.58.3. This part records the operator cutover that c-000455 D4 and D5 make the gate for removing the bb runner (outcome c-000464). The host operator changes the live installation; seats only read it. Each step lists its UTC time, versions, command, observed output, trail sequence and verdict. Sessions are named by alias: L1 is the lead seat's session.
 
 ### Step 0: baseline (03:12 UTC)
 
@@ -1255,6 +1255,373 @@ Every fact from those moves replays: `REPLAY_OK` on 538 cases and 20907 entries 
 The lead recorded the decision with its reopen of this outcome (06:23:54 UTC): "the architect-then-chief ordering deviation (both moved at 03:29-03:30 before the first ACP architect seat at 03:45) satisfies the one-at-a-time gate as a recorded deviation; no staged retest. The verdict records it with the per-role check, status, replay and rollback evidence." The reason given: the gate keeps failures from stacking so a failing role can be restored the same day, and here no role failed. This decision covers the architect and the chief of staff only, not step 4a. The later decision on the dormant roles (06:33:44 UTC, [Step 4](#step-4-the-dormant-roles)) resolves step 4a for the current configuration, and a second area reopens it.
 
 Known gaps that stay open: a second area makes area, area-architect and topic reachable, and the first duty of each must then be proven before it is relied on. Astra-first routing is deferred, because a codex session's transcript cannot price an attach. The step-1 stop cut a lead turn that was never recorded (0.0633 USD), under the old `KillMode=control-group`. telar#544 stays open; this record cites it and does not close it. The evidence ran on guild v0.58.0 to v0.58.3 and telar 6.35.1 to 6.35.4. If the pin, roster or configuration changes before the bb runner is removed, the affected rows are proven again (I4).
+
+## Part 9 P11: the installation without the bb runner (telar 6.40.0, guild v0.62.4)
+
+Versions: telar 6.40.0 and guild v0.62.4, 2026-12-13. P11 repeats the P4 proofs on the first guild release with no bb runner, outcome c-000628 under the Part 9 design case c-000455. guild v0.62.4 (merged head `9b6fa7fb`, release note "delete the last bb runner modules", #316) pins telar 6.40.0 (merged head `ab12da43`); bb stays in guild only as the `guild/surface/bb/1` surface. As in P4, the host operator alone changed the host, and the builder seat read the trail, status, replay, seat files, the pass log, the operator's logs and native transcripts read-only. Sessions are named by alias: C1 is the chief of staff's session, the same one P4 used. Evidence from older pins is not P11 proof.
+
+### S0: baseline (13:20 UTC)
+
+From the builder seat, with `TELAR_SEAT` unset for the host verbs:
+
+```text
+{"host":"ok","telarVersion":"6.40.0","installVersion":"v0.62.2"}
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 628 cases, 24722 entries
+```
+
+`telar.lock` pinned `github:aitoroses/telar-guild@v0.62.2`. The effective seating from the host's `telar.config.ts`:
+
+| Role | Seating | Runs on |
+| --- | --- | --- |
+| user | `manual: true` | the User |
+| builder, verifier, reviewer, lead, architect | `mode: "turn"`, `profiles` | `guild/runtime/acp/1` |
+| chief-of-staff | `mode: "live"`, `surface: "guild/surface/bb/1"`, two Claude profiles | `guild/runtime/acp/1` |
+| area, area-architect, topic | `mode: "turn"`, the architect's profiles | `guild/runtime/acp/1`, no reachable duty on one area (P4 decision on c-000455) |
+| gardener, retro | not in `seating` | never seated |
+
+`seating` has no `runner` line. The trail's `seat-bound` rows from the guild v0.62.0 upgrade (12:05:47 UTC, `at_ms` 1797163547000) up to the baseline head, seq 24722, read with `sqlite3 -readonly ~/.local/share/telar/telar/trail.sqlite`:
+
+```sql
+SELECT json_extract(payload,'$.role') AS role, count(*) AS bindings, sum(json_extract(payload,'$.holder.runner') IS NOT NULL) AS runner_holder
+FROM facts WHERE kind='seat-bound' AND at_ms >= 1797163547000 AND seq <= 24722 GROUP BY role ORDER BY role;
+```
+
+```text
+  role    bindings  runner_holder
+--------  --------  -------------
+builder         27              0
+reviewer        40              0
+```
+
+None of the 67 rows names a runner holder. The chief, seat s-000475, was idle on session C1 after 75 completed turns. The host unit kept P4's `KillMode=mixed` drop-in.
+
+### S1: guild v0.62.2 to v0.62.4, with the chief's orderly restart (13:22 UTC)
+
+The operator ran the upgrade from their own script at a point where no seat was working, before the builder's steps arrived, and reported it on the case (`upgrade-guild-0.62.4.log`):
+
+```text
+backup <operator backup>
+host stopped 13:22:09Z
+ExecMainStatus=0
+3:} from "github:aitoroses/telar-guild@v0.62.4";
+CHECKED telar (3 scenarios, replay ok, cases b7c3edebbe3b…)
+fresh pass 13:22:13Z
+{"host":"ok","telarVersion":"6.40.0","installVersion":"v0.62.4"}
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 628 cases, 24745 entries
+```
+
+The new `telar.lock` names `github:aitoroses/telar-guild@v0.62.4` with the same sha256 as the v0.62.2 entry (`85ef32c8…`), so the installation module the lock pins is byte-identical across the upgrade. The trail has no `spec-adopted` or `rules-adopted` entry after the upgrade, so it changed no protocol and no roster.
+
+The stop was also the chief's orderly restart. The pass log brackets it:
+
+| Pass | UTC | Runner spawns | Trail head |
+| --- | --- | --- | --- |
+| 22191, the last before the stop | 13:22:08.544 | 0 | 24745 |
+| 22192, the first after it | 13:22:13.742 | 1, the chief's adapter | 24745 |
+
+The chief's last prompt before the stop, seq 24745, ended `done` at 13:22:08.052 UTC, so no turn was in flight. Its old adapter group had no processes afterwards, and its new group started at 13:22:13 UTC on session C1. Its next prompt continued C1:
+
+| Row (seq) | Work | Started (UTC) | Ended (UTC) | Outcome | Profile | usd |
+| --- | --- | --- | --- | --- | --- | --- |
+| 24745 | C1, the last prompt before the stop | 13:21:55.106 | 13:22:08.052 | `done` | `guild/runtime/acp/1@claude-primary` | 0.2299 |
+| 24766 | C1, the first prompt after it | 13:22:40.200 | 13:23:27.135 | `done` | `guild/runtime/acp/1@claude-primary` | 0.4576 |
+
+The operator's script did not print the chief's seat file or `host.lock` at the stop. Both S4 restarts below print them.
+
+Verdict: the installation runs telar 6.40.0 and guild v0.62.4, replay is clean, and the chief kept its session across the stop.
+
+### S2: every automated role on the runtime
+
+Every query below in S2, S3 and S7 runs with `sqlite3 -readonly ~/.local/share/telar/telar/trail.sqlite` over the same fixed range: after seq 24745, the last fact before the S1 restart (13:22:13 UTC), up to seq 25456, the head at S7 (14:46 UTC). Each `work-recorded` row, grouped by the role that bound its seat:
+
+```sql
+WITH roles AS (SELECT DISTINCT json_extract(payload,'$.seat_id') AS seat, json_extract(payload,'$.role') AS role FROM facts WHERE kind='seat-bound'),
+w AS (SELECT f.seq, r.role, json_extract(f.payload,'$.outcome') AS outcome, json_extract(f.payload,'$.profile') AS profile,
+             json_extract(f.payload,'$.session') AS session, json_extract(f.payload,'$.evidence.readings.usd') AS usd
+      FROM facts f JOIN roles r ON r.seat = json_extract(f.payload,'$.seat_id')
+      WHERE f.kind='work-recorded' AND f.seq > 24745 AND f.seq <= 25456)
+SELECT role, count(*) AS rows, sum(outcome='done') AS done, sum(outcome<>'done') AS other,
+       group_concat(DISTINCT profile) AS profiles, sum(session IS NULL OR usd IS NULL) AS unpriced, printf('%.4f', total(usd)) AS usd
+FROM w GROUP BY role ORDER BY role;
+```
+
+```text
+     role       rows  done  other               profiles               unpriced    usd
+--------------  ----  ----  -----  ----------------------------------  --------  -------
+architect          8     7      1  guild/runtime/acp/1@claude-primary         0  9.7725
+builder           16    15      1  guild/runtime/acp/1@claude-primary         0  26.4353
+chief-of-staff    14    14      0  guild/runtime/acp/1@claude-primary         1  7.0306
+lead              22    22      0  guild/runtime/acp/1@claude-primary         0  10.3643
+reviewer           6     5      1  guild/runtime/acp/1@sol                    0  1.1297
+verifier           5     4      1  guild/runtime/acp/1@claude-primary         0  0.9586
+```
+
+Every row names a runtime profile and a session. Every row has a numeric usd except one: the chief's first P11 attach, seq 25321, whose 1-hour cache writes had no rate ([S5](#s5-a-user-exchange-and-attach-from-bb-d5)); the second attach, seq 25451, is priced. The four rows that are not `done` are the builder's `asked` turn (seq 24777) and the three turns the S4 open restart cut, each recovered ([S4](#s4-bb-unavailable-to-the-host-1414-to-1424-utc)). The first priced `done` row of each role in the range:
+
+```sql
+WITH roles AS (SELECT DISTINCT json_extract(payload,'$.seat_id') AS seat, json_extract(payload,'$.role') AS role FROM facts WHERE kind='seat-bound'),
+w AS (SELECT f.seq, r.role, json_extract(f.payload,'$.seat_id') AS seat, substr(json_extract(f.payload,'$.started_at'),12,8) AS started,
+             substr(json_extract(f.payload,'$.ended_at'),12,8) AS ended, json_extract(f.payload,'$.profile') AS profile,
+             printf('%.4f', json_extract(f.payload,'$.evidence.readings.usd')) AS usd
+      FROM facts f JOIN roles r ON r.seat = json_extract(f.payload,'$.seat_id')
+      WHERE f.kind='work-recorded' AND f.seq > 24745 AND f.seq <= 25456
+        AND json_extract(f.payload,'$.outcome')='done' AND json_extract(f.payload,'$.evidence.readings.usd') IS NOT NULL)
+SELECT role, min(seq) AS seq, seat, started, ended, profile, usd FROM w GROUP BY role ORDER BY role;
+```
+
+```text
+     role        seq     seat    started    ended                 profile                 usd
+--------------  -----  --------  --------  --------  ----------------------------------  ------
+architect       24802  s-000479  13:23:06  13:25:53  guild/runtime/acp/1@claude-primary  1.6170
+builder         24781  s-000586  13:24:56  13:25:26  guild/runtime/acp/1@claude-primary  0.2386
+chief-of-staff  24766  s-000475  13:22:40  13:23:27  guild/runtime/acp/1@claude-primary  0.4576
+lead            24774  s-000387  13:23:19  13:23:52  guild/runtime/acp/1@claude-primary  0.3731
+reviewer        24942  s-000590  13:42:16  13:42:57  guild/runtime/acp/1@sol             0.1004
+verifier        24903  s-000588  13:31:49  13:32:30  guild/runtime/acp/1@claude-primary  0.2460
+```
+
+area, area-architect and topic keep the P4 decision: no reachable duty on one area.
+
+### S3: manual roles stay manual
+
+The `seat-bound` rows in the S2 range, by role and holder:
+
+```sql
+SELECT json_extract(payload,'$.role') AS role, count(*) AS bindings,
+       sum(json_extract(payload,'$.holder.runtime')='guild/runtime/acp/1') AS acp_holder,
+       sum(json_extract(payload,'$.holder.runner') IS NOT NULL) AS runner_holder
+FROM facts WHERE kind='seat-bound' AND seq > 24745 AND seq <= 25456 GROUP BY role ORDER BY role;
+```
+
+```text
+     role       bindings  acp_holder  runner_holder
+--------------  --------  ----------  -------------
+architect              8           4              0
+builder               11           5              0
+chief-of-staff         4           4              0
+reviewer              20          10              0
+verifier              15           7              0
+```
+
+No row names user, retro, gardener, area, area-architect or topic, so the host bound and spawned nothing for them. Each row has a `guild/runtime/acp/1` holder or none yet (the bind before its first turn), and no row names a runner. The User's question reached the inbox ([S5](#s5-a-user-exchange-and-attach-from-bb-d5)).
+
+### S4: bb unavailable to the host (14:14 to 14:24 UTC)
+
+The operator ran the builder's `p11-host.sh` (as `p11-host-b.sh`, below). It rebuilt P4's `p11-nobb.conf` drop-in from the current run script, so the host's `PATH` starts with a shadow `bb` that exits 69 and no `BB_` variable is set. It then restarted the host in order to open the window and again to close it, and logged every check to `p11-host.log`.
+
+**Deviation: the quiet point.** The design lets the operator stop only when no seat is working. The first run waited 49 minutes and found no such point. The operator stopped that run at 14:13:56 UTC, removed the drop-in, and reran a copy whose quiet point allows turns younger than 180 s, the rule used for every upgrade that day. The open restart then cut three turns about 70 s old. The design accepts a cut turn only if it is recovered and recorded once ([ADR 0080](../adr/0080-a-paid-acp-turn-is-identified-by-seat-and-ordinal-and-recovered-exactly-once.md)), and each was:
+
+| Seat, role, case | Cut turn (seq) | Started, ended (UTC) | Outcome | usd | Next turn on the same session |
+| --- | --- | --- | --- | --- | --- |
+| s-000596, architect, c-000639 | 25173 | 14:13:11.440, 14:14:24.197 | `failed` | 0.3749 | seq 25200, `done` 14:14:29.946 to 14:20:12.923, 0.5646 USD; `Ready` at seq 25192 |
+| s-000597, verifier, c-000640 | 25176 | 14:13:12.283, 14:14:24.197 | `failed` | 0.1542 | seq 25209, `done` 14:14:29.975 to 14:20:36.048, 0.0887 USD; `Ready` at seq 25203 |
+| s-000598, reviewer, c-000641 | 25179 | 14:13:13.161, 14:14:26.033 | `failed` | 0.1612 | seq 25189, `done` 14:14:30.003 to 14:17:30.284, 0.3667 USD; `Ready` at seq 25180 |
+
+Each cut turn has exactly one row, with its seat's turn ordinal, and each reading was answered by the next turn on its session. The lead accepted the young-turn rule as a recorded deviation on this evidence. Two gaps:
+
+- The three `failed` rows carry `at_ms` 14:14:20.767, 3.4 to 5.3 s before their own `ended_at`. `at_ms` is the engine clock of the pass that recorded them, read before the stop collected the turns. ADR 0080 promises one row per ordinal, not a stamp, so this is recorded and not escalated.
+- The script's check that the chief's old adapter group is gone, `kill -0 -- -<pgid>`, failed under `/bin/sh` with `Illegal number: -`, because dash's `kill` takes no `--`. The builder read the group afterwards instead: it had no processes, and the operator found no SIGKILL for it in the journal.
+
+Opening the window (`p11-host.log`):
+
+```text
+## S4 open: bb unavailable: quiet 2026-12-13T14:14:21Z
+s-000475 {"lastState":"idle","activePgid":<pgid 1>}
+2026-12-13T14:14:21Z
+2026-12-13T14:14:26Z
+ExecMainCode=1
+ExecMainStatus=0
+ActiveState=inactive
+{"lastState":"idle","activePgid":null,"completedTurns":81,"profileSessions":{"guild/runtime/acp/1@claude-primary":"<C1>"}}
+host.lock free
+started 2026-12-13T14:14:26Z
+{"lastState":"idle","activePgid":<pgid 2>,"completedTurns":81,"profileSessions":{"guild/runtime/acp/1@claude-primary":"<C1>"}}
+{"host":"ok","telarVersion":"6.40.0","installVersion":"v0.62.4"}
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 641 cases, 25179 entries
+~/.local/state/telar/telar/acp-cutover/nobb/bin/bb
+bb unavailable to the telar host (P11 window)
+bb exit 69
+BB_ vars 0
+window start 2026-12-13T14:14:54Z
+```
+
+The window ran from 14:14:54 to 14:24:55 UTC. Priced runtime work started and ended inside it:
+
+| Row (seq) | Role | Started (UTC) | Ended (UTC) | Outcome | Profile | usd |
+| --- | --- | --- | --- | --- | --- | --- |
+| 25229 | builder | 14:20:18.765 | 14:21:25.967 | `done` | `guild/runtime/acp/1@claude-primary` | 0.5036 |
+| 25230 | lead | 14:20:35.961 | 14:21:46.172 | `done` | `guild/runtime/acp/1@claude-primary` | 0.5178 |
+| 25235 | lead | 14:21:54.020 | 14:22:23.413 | `done` | `guild/runtime/acp/1@claude-primary` | 0.4319 |
+| 25237 | builder | 14:22:24.686 | 14:22:47.659 | `done` | `guild/runtime/acp/1@claude-primary` | 0.3147 |
+
+The three recovered turns above, seqs 25189 (reviewer on `sol`), 25200 (architect) and 25209 (verifier), started just before the window and ended inside it. Closing it:
+
+```text
+## S4 close 2026-12-13T14:24:55Z
+host.log bb lines in window: 0
+host.log lines in window: 0
+no bb descendants of the host
+ExecStart={ path=~/.local/bin/telar-host-run ; …
+## S4 close: bb restored: quiet 2026-12-13T14:24:56Z
+{"lastState":"idle","activePgid":<pgid 2>,"completedTurns":81,"profileSessions":{"guild/runtime/acp/1@claude-primary":"<C1>"}}
+ExecMainCode=1
+ExecMainStatus=0
+ActiveState=inactive
+{"lastState":"idle","activePgid":null,"completedTurns":81,"profileSessions":{"guild/runtime/acp/1@claude-primary":"<C1>"}}
+host.lock free
+started 2026-12-13T14:24:56Z
+{"lastState":"idle","activePgid":<pgid 3>,"completedTurns":81,"profileSessions":{"guild/runtime/acp/1@claude-primary":"<C1>"}}
+{"host":"ok","telarVersion":"6.40.0","installVersion":"v0.62.4"}
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 641 cases, 25237 entries
+~/.local/bin/bb
+0.52.0
+bb exit 0
+BB_ vars 3
+```
+
+Both restarts were orderly: exit `0`, the chief parked with `activePgid` null and its session kept, `host.lock` free, and the chief reopened on C1. The close restart's group check failed the same way, and the old group was empty when the builder read it. The chief's next prompt after both restarts, C1 turn 82 (seq 25245, 14:26:00.515 to 14:26:41.925 UTC, `done`, 0.5351 USD), continued the same session. No `seat-bound` row since S1 names a bb runner, and the host had no bb process in the window.
+
+Verdict: the installation works with bb unreachable from the host, and no role reaches for it.
+
+### S5: a User exchange and attach from bb (D5)
+
+This repeats P4's [Step 6](#step-6-a-user-exchange-from-bb-d3) on v0.62.4, per c-000455 D5. The question came from this builder seat, on the runtime, during its own turn:
+
+```sh
+telar ask 'P11 D5: is this question visible in your bb watch (status --surface guild/surface/bb/1)? Reply with telar reply and the words: P11 D5 reply: seen in the bb watch.'
+```
+
+```text
+ASK_RECORDED s-000586 f-024776
+```
+
+The trail recorded it at 13:24:42.928 UTC as `input:telar.ask` (seq 24776), and the turn at seq 24777 with outcome `asked` and 0.4619 USD. The question then stayed in `instances[0].inbox` for an hour, across the S4 open and close restarts: the builder read it there at 13:25 and 14:21 UTC, and the operator at 14:25:46 and 14:28:17 UTC. The operator's bb watch (`telar -i telar status --surface guild/surface/bb/1 --watch`, `p11-stepB.log`) at 14:25:37 UTC:
+
+```text
+telar inbox · guild/surface/bb/1
+  f-024776  ask  builder  telar/s-000586  P11 D5: is this question visible in your bb watch (status --surface guild/surface/bb/1)? Reply with telar reply and the words: P11 D5 reply: seen in the bb watch.  asked 2026-12-13T13:24:42.928Z  cases c-000628
+```
+
+At 14:28:19 UTC the operator ran `telar -i telar reply f-024776 'P11 D5 reply: seen in the bb watch'`, which printed `REPLY_RECORDED f-024776 f-025246` (seq 25246, `input:telar.reply`). At 14:28:25 UTC the watch had no rows. Before it was read, this seat's `telar show --json` held exactly that reply:
+
+```text
+{"replies":[{"id":"f-025246","askId":"f-024776","question":"P11 D5: is this question visible in your bb watch ...","answer":"P11 D5 reply: seen in the bb watch"}]}
+```
+
+`telar read f-025246` printed `READ_RECORDED f-024776 s-000586 f-025246 (1 entries)` (seq 25288, `input:telar.reply-read`), and `replies` was then `null`.
+
+#### Attach on the live chief
+
+At 14:28:33 UTC the chief was idle on session C1 after 82 turns. The operator ran `telar attach telar/s-000475` in a bb terminal at 14:29:03 UTC, with no `--surface`. The trail took the hold at once:
+
+```text
+25250 14:29:03.474 seat-bound s-000475 holder {"account":"claude-primary","held":"guild/surface/bb/1","model":"claude-opus-5-5","ref":"<C1>","runtime":"guild/runtime/acp/1"}
+```
+
+Attach waited for the chief's running prompt, turn 83, which ended `done` at 14:29:28.952 UTC (seq 25262, 0.3389 USD). From a second bb terminal at 14:29:45 UTC:
+
+```text
+{"lastState":"idle","activePgid":null,"completedTurns":83,"profileSessions":{"guild/runtime/acp/1@claude-primary":"<C1>"}}
+[{"role":"chief-of-staff","surface":"guild/surface/bb/1"}]
+error: s-000475 is held by guild/surface/bb/1 (SEAT_HELD)
+exit 1
+```
+
+In the native session, at 14:29:53.942 UTC, the operator typed `P11 attach marker: <marker>. Reply only with ACK <marker>.` with a fresh marker, and the session answered `ACK <marker>` at 14:29:55.391 UTC. The operator exited normally. `telar attach` exited `0` at 14:34:09 UTC, `heldSeats` was `null`, and the watch had no `held` row. The trail:
+
+| Seq | at_ms (UTC) | Fact |
+| --- | --- | --- |
+| 25321 | 14:34:09.752 | `work-recorded` `<C1>:attach-1797172171340`, outcome `done`, profile `guild/runtime/acp/1@claude-primary`, session C1, started 14:29:31.340, ended 14:34:09.298, cases c-000644, readings `{"tokens.input":2,"tokens.output":19,"tokens.cacheWrite":383989,"tokens.cacheWrite1h":383989}` |
+| 25322 | 14:34:09.832 | `seat-bound` s-000475 with no `held` |
+
+Both facts are now stamped after the exit, not at the attach start: P4's misdated release is fixed (#650). The row names a case, and its readings carry `tokens.cacheWrite1h`. It is the only attach row of this attach; the trail's only other one is P4's. It has no `usd`: the host's Claude price table had no `cacheWrite1h` rate, and telar records 1-hour writes as unpriced rather than charge them at the 5-minute rate ([Runtime plugins](../reference/runners.md#runtime-plugins), "Work since attach"). At twice the input rate, 8 USD per million tokens, the row costs 0.000008 + 0.000380 + 3.071912 = 3.0723 USD.
+
+#### The session continues, and a later turn recalls the marker
+
+The chief's next prompt after the first attach, C1 turn 84, started at 14:34:10.460 UTC, one second after the exit, on session C1 (seq 25344, `done`, 0.4491 USD). That turn proves the session continued; the marker recall came two turns later, in turn 86. At 14:36:27 UTC the lead sent the chief a word on this case (seq 25361) asking for the marker typed in the attached session, from session memory only, without containing it. In C1 turn 86 (seq 25370, 14:36:31.809 to 14:36:59.060 UTC, `done`, 0.3787 USD) the chief answered the lead at 14:36:52 UTC (seq 25367), giving the marker as a typed evidence ref:
+
+```text
+P11-ATTACH-1b535f05
+```
+
+The line the operator typed, from C1's transcript at 14:29:53.942 UTC, holds the same marker byte for byte, and the session's answer was `ACK P11-ATTACH-1b535f05`. No trail entry held the marker before seq 25367. Turn 86's tool calls were `telar show`, a search of the host's price table, and `telar read` with the `telar send`; none read a transcript.
+
+#### A priced attach
+
+The lead decided to price 1-hour writes and attach once more. The operator added `cacheWrite1h` at twice each input rate to the host's Claude price table (opus 8, sonnet 4, haiku 0.2 and fable 16 USD per million tokens) at 14:44:35 UTC, after the patch had passed `telar check` on a scratch copy of the host config. On the host, `telar check` printed `CHECKED telar (3 scenarios, replay ok)`. The trail has no `rules-adopted` or `spec-adopted` entry for the change. The operator then attached the chief again from bb at 14:44:47 UTC, typed `Reply only with OK.`, and exited. `telar attach` exited `0` at 14:45:24 UTC:
+
+| Seq | at_ms (UTC) | Fact |
+| --- | --- | --- |
+| 25450 | 14:44:47.570 | `seat-bound` s-000475, `held` `guild/surface/bb/1`, session C1 |
+| 25451 | 14:45:24.054 | `work-recorded` `<C1>:attach-1797173089775`, outcome `done`, started 14:44:49.775, ended 14:45:23.607, no `cases`, readings `{"tokens.input":2,"tokens.output":4,"tokens.cacheRead":14222,"tokens.cacheWrite":395814,"tokens.cacheWrite1h":395814,"usd":3.1694444}` |
+| 25452 | 14:45:24.132 | `seat-bound` s-000475 with no `held` |
+
+C1's transcript holds one model call in that window, at 14:45:05.954 UTC: `claude-opus-5-5`, 2 input, 4 output, 14,222 cache-read and 395,814 cache-write tokens, all `ephemeral_1h`, answering `OK`. At the profile's rates that is 0.000008 + 0.000080 + 0.0028444 + 3.166512 = 3.1694444 USD, which equals the row. This attach is idle, so its row names no case, as P4 accepted. The trail now has three attach rows: P4's, the unpriced first P11 attach and this priced one.
+
+The chief had no work after that release until a builder word on this case at 14:56 UTC (seq 25588), sent so that a background prompt would follow the priced attach. That prompt is C1 turn 89 (seq 25592): started 14:56:45.093 UTC, ended 14:56:54.724 UTC, `done`, `guild/runtime/acp/1@claude-primary`, session C1, 0.3095 USD. It ran on the adapter group the host had reopened after the exit (`p11-stepB.log` at 14:45:33 UTC), so the session continued across the second attach too.
+
+Verdict: the question and reply match in the bb watch, the inbox and the asking seat; the attach holds, refuses a competing attach, releases on exit and is stamped at the exit; and the next background prompt continues the same session, and two turns later the chief recalls the marker the User typed natively.
+
+### S6: a fresh seat lists its pending findings
+
+guild #311 (v0.62.2) appends a block to the first prompt of a new ACP session: `Pending findings on your debts:`, then one line per finding from guild's `pending-findings` query on each debt's case. For every seat bound after S1, the builder ran that query, copied from guild v0.62.4's `modules/world/findings/index.ts`, on a read-only copy of the trail cut at the seat's first prompt, and compared its rows with the block in the seat's native transcript.
+
+The first fresh seat after S1 whose case had pending findings was s-000591, a reviewer on the `sol` profile bound to reading c-000634 at 13:52:56 UTC. Its outcome, c-000630 ("#544: telar case shows a withdrawn case as cancelled"), had been reopened, and its `priorFindings` were set at seq 24948 (13:43:13.711 UTC). The reading opened with that finding at seq 24973. The first prompt in the seat's codex transcript, at 13:53:00.035 UTC, after the worktree line:
+
+```text
+Pending findings on your debts:
+- c-000634 priorFindings: telar cases shows a cancelled case as cancelled but not when or why — The doneWhen requires telar case, telar cases and status to show a cancelled case with when and why. At 9d677dcd, crates/telar-view/src/render/cases.rs picks the phase cell for a cancelled row (line 432) but never renders cancelled.reason, and the age beside it is ageMs, which for an ended case is ended_at minus opened_at, the total lifetime, not when it was cancelled. Render the cancellation time and the reason in the case list text, using the cancelled {at, reason} already on the JSON row, and extend a_withdrawn_child_shows_as_cancelled_with_when_and_why to assert both in the list text; today it checks only the case id and the word cancelled.
+```
+
+The block equals the query's rows, byte for byte. The turn was recorded `done` at seq 24989 (13:52:56.164 to 13:53:56.724 UTC, `guild/runtime/acp/1@sol`, 0.1594 USD), and it answered `Reopen` at seq 24978.
+
+Across all twelve fresh seats since S1, the block appears exactly when the query has rows: s-000591, s-000595, s-000596, s-000597 and s-000598 (one or three findings each, on both the Claude and the codex adapter) list them, and the seven seats with none (s-000587 to s-000590, s-000592 to s-000594) get no block.
+
+### S7: final check, status and replay (14:46 UTC)
+
+From the builder seat, with `TELAR_SEAT` unset (`check --all` is read-only):
+
+```text
+INSTANCE  STATUS  ERROR
+telar     ok      -
+{"host":"ok","telarVersion":"6.40.0","installVersion":"v0.62.4","inbox":0,"heldSeats":null}
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 644 cases, 25456 entries
+```
+
+`telar.lock` names `github:aitoroses/telar-guild@v0.62.4`. Over the S2 range:
+
+```sql
+SELECT
+  (SELECT count(*) FROM facts WHERE seq > 24745 AND seq <= 25456 AND kind IN ('spec-adopted','rules-adopted')) AS adoptions,
+  (SELECT count(*) FROM facts WHERE seq > 24745 AND seq <= 25456 AND kind='seat-bound' AND json_extract(payload,'$.holder.runner') IS NOT NULL) AS runner_holders,
+  (SELECT count(*) FROM facts WHERE seq > 24745 AND seq <= 25456 AND kind='seat-bound' AND json_extract(payload,'$.role') IN ('user','retro','gardener','area','area-architect','topic')) AS manual_or_dormant_bindings;
+```
+
+```text
+adoptions  runner_holders  manual_or_dormant_bindings
+---------  --------------  --------------------------
+        0               0                           0
+```
+
+### P11 verdict
+
+| Check | Source | Result |
+| --- | --- | --- |
+| The operator upgrades to the released telar and guild without the bb runner, with versions, merged heads, check, status and replay | doneWhen | proven: [S1](#s1-guild-v0622-to-v0624-with-the-chiefs-orderly-restart-1322-utc), telar 6.40.0 (`ab12da43`) and guild v0.62.4 (`9b6fa7fb`) |
+| Real ACP work for every automated role | doneWhen | proven: [S2](#s2-every-automated-role-on-the-runtime); area, area-architect and topic keep the P4 decision |
+| The live chief keeps one session across an orderly restart | doneWhen | proven: S1 and both S4 restarts, each followed by a priced prompt on C1 |
+| Manual User isolation continues | doneWhen | proven: [S3](#s3-manual-roles-stay-manual) |
+| ACP work with bb unavailable | doneWhen | proven: [S4](#s4-bb-unavailable-to-the-host-1414-to-1424-utc), four priced turns in the window, no bb process and no bb log line; the quiet-point rule is a recorded deviation with three cut turns each recovered once |
+| An ask appears in status and in the bb watch | D5 | proven: [S5](#s5-a-user-exchange-and-attach-from-bb-d5) |
+| The reply reaches the seat and is read | D5 | proven: S5 |
+| Attach holds the existing session; a competing attach is refused | D5 | proven: hold at seq 25250 on C1, `SEAT_HELD` |
+| Exit releases automatically | D5 | proven: release stamped after the exit (seqs 25322 and 25452) |
+| Exactly one priced attach record | D5 | proven after the price fix: the first attach's single row had no `usd` because the host's price table had no 1-hour rate; with the rate added, the second attach's single row is priced and matches its transcript |
+| The next background prompt continues the same session | D5 | proven for both attaches: C1 turn 84 (seq 25344) one second after the first exit, and C1 turn 89 (seq 25592) after the priced attach's release (seq 25452) |
+| The session recalls the marker typed natively | D5 | proven: C1 turn 86 (seq 25370), two turns after the first attach; the chief's word at seq 25367 is the first trail entry holding the marker |
+| A fresh seat on an outcome with recorded findings lists them in its first prompt | doneWhen | proven: [S6](#s6-a-fresh-seat-lists-its-pending-findings), s-000591 matches the trail byte for byte |
+
+Gaps recorded and not escalated: the cut turns' `failed` rows are stamped 3 to 5 s before their own turn end, the operator's group check used `kill --`, which dash refuses, and the evidence of S1 lacks the chief's seat file and `host.lock` at the stop, which both S4 restarts supply. telar#544 stays open; this record cites it and does not close it. The final Parts 0-9 verification, c-000456, waits for Part 9 (c-000455), this proof and the User's confirmation.
 
 ## Failures
 
