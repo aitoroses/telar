@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.41.1](https://github.com/aitoroses/telar/compare/v6.41.0...v6.41.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **release:** merge the release PR when its CI completes green ([#672](https://github.com/aitoroses/telar/issues/672)) ([0b5fa63](https://github.com/aitoroses/telar/commit/0b5fa6397774f1e1567634a6e27bd1f7751cd934)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.41.0](https://github.com/aitoroses/telar/compare/v6.40.0...v6.41.0) (2026-12-13)
 
 
