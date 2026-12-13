@@ -94,8 +94,7 @@ const str = (o: Rec, k: string) => (isStr(o[k]) && o[k].length > 0 ? o[k] : unde
 const attachTerminal = <C>(input: TerminalSurfaceInput<SurfaceId, C>, cfg: C, a: Rec) => {
   const [session, rc, ws] = [str(a, "session"), a["resumeCmd"], str(a, "workspace") ?? ""];
   const ex = isRec(rc) ? str(rc, "executable") : undefined;
-  if (!session || !isRec(rc) || !ex || "binding" in a)
-    throw new SurfaceError("INVALID_INPUT", "bad attach");
+  if (!session || !isRec(rc) || !ex) throw new SurfaceError("INVALID_INPUT", "bad attach");
   const env = isRec(rc["env"])
     ? Object.fromEntries(
         Object.entries(rc["env"]).filter((e): e is [string, string] => isStr(e[1])),
@@ -133,6 +132,13 @@ const attachConversation = <C>(
       `${input.id} attach must return { mode: "conversation" }`,
     );
   return { mode: "conversation" };
+};
+
+export const routeSurface = (s: AnySurface, point: SurfPt, args: unknown): unknown => {
+  const mode: unknown = s.mode;
+  if (point === "surface:attach" && mode !== "conversation" && isRec(args) && "binding" in args)
+    throw new SurfaceError("INVALID_INPUT", `${s.id} is not a conversation surface`);
+  return s.dispatch(point, args);
 };
 
 type TerminalSurfaceInput<Id extends SurfaceId, C> = Omit<

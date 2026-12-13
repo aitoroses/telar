@@ -46,7 +46,7 @@ import {
 } from "./powers.js";
 import { RunnerError, type AnyRunner, type RunnerPoint } from "./runner.js";
 import { RuntimeError, type AnyRuntime } from "./runtime.js";
-import { SurfaceError, type AnySurface } from "./surface.js";
+import { SurfaceError, routeSurface, type AnySurface } from "./surface.js";
 import { terminalSurface } from "./std/terminal-surface.js";
 import { SourceError, type AnySource, type SourcesConfig } from "./source.js";
 import type { TelarScenarioV1 } from "./scenario/types.js";
@@ -1060,7 +1060,7 @@ export function defineInstallation(
         return { type: "answer", id, value: rt.dispatch(point, args, powers) };
       }
       if (point === "surface:inbox" || point === "surface:attach")
-        return { type: "answer", id, value: getSurface(surfaces, args).dispatch(point, args) };
+        return { type: "answer", id, value: routeSurface(getSurface(surfaces, args), point, args) };
       if (point.startsWith(EVALUATOR_POINT)) {
         return { type: "answer", id, value: callEvaluator(evaluators, point, args) };
       }

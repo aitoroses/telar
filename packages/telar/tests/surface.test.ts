@@ -457,6 +457,10 @@ function projecting(value: unknown): () => readonly ConversationItem[];
 function projecting(value: unknown) {
   return () => value;
 }
+function legacySurface(value: unknown): AnySurface;
+function legacySurface(value: unknown) {
+  return value;
+}
 function surfaceInput(value: unknown): Parameters<typeof defineSurface>[0];
 function surfaceInput(value: unknown) {
   return value;
@@ -580,6 +584,32 @@ describe("surface mode is chosen at declaration", () => {
     expect(call(inst, "surface:attach", v1)).toMatchObject({ code: "INVALID_INPUT" });
   });
 
+  it("refuses a binding before dispatching to an unmarked plugin from an older SDK", () => {
+    const calls: unknown[] = [];
+    const old = legacySurface({
+      id: "acme/surface/old/1",
+      admitCfg: terminalSurface.admitCfg,
+      dispatch: (_point: string, args: unknown) => {
+        calls.push(args);
+        return { mode: "inherited-tty", command: { ...resume, cwd: "/ws" } };
+      },
+    });
+    const inst = acme({ surfaces: [old] });
+    const admitted = call(inst, "install:surface-admit", { surface: old.id, cfg: {} });
+    expect(admitted).toEqual({ type: "answer", id: "1", value: { ok: true, surface: old.id } });
+    const v1 = { ...terminalArgs, surface: old.id, binding: { ...binding, surface: old.id } };
+    expect(call(inst, "surface:attach", v1)).toMatchObject({
+      type: "error",
+      code: "INVALID_INPUT",
+    });
+    expect(calls).toEqual([]);
+    expect(call(inst, "surface:attach", { ...terminalArgs, surface: old.id })).toMatchObject({
+      type: "answer",
+      value: { mode: "inherited-tty", command: { executable: "cli", cwd: "/ws" } },
+    });
+    expect(calls).toHaveLength(1);
+  });
+
   it("refuses a conversation callback result that is not exactly a focus intent", () => {
     for (const res of [
       { mode: "inherited-tty", command: resume },
@@ -620,8 +650,11 @@ const toClient: readonly Record<string, unknown>[] = [
   { kind: "status", requestId: "r-2", state: "indeterminate" },
   { kind: "status", requestId: "r-2", state: "settled", workId: "w-1" },
   { kind: "inbox", questions: [{ id: "f-000010", question: "Which branch?" }] },
+];
+const bothWays: readonly Record<string, unknown>[] = [
   { kind: "error", code: "STALE_BINDING" },
   { kind: "error", code: "REFUSED", requestId: "r-1" },
+  { kind: "error", code: "CAPABILITY_UNAVAILABLE" },
 ];
 const toHost: readonly Record<string, unknown>[] = [
   { kind: "register", requestId: "r-1" },
@@ -648,6 +681,9 @@ const refused = (f: unknown, code: string, b?: ConversationBinding) => {
   expect(JSON.stringify(res)).not.toContain("secret-text");
 };
 
+const wire = (offset: string, order = "0", revision = "1") =>
+  `{"format":"${CONVERSATION_FORMAT}","kind":"upsert","instance":"acme","surface":"acme/surface/chat/1","seat":"s-000001","generation":"g-1","cursor":{"epoch":"e","offset":${offset}},"item":{"id":"m","order":${order},"revision":${revision},"role":"user","text":"v1.5 -3 2e9 {\\"a\\":1}"}}`;
+
 describe("telar.conversation/1 frames", () => {
   it("decodes every frame kind in its own direction and refuses the other", () => {
     for (const [frames, dir, other] of [
@@ -661,7 +697,12 @@ describe("telar.conversation/1 frames", () => {
         expect(decode({ ...head, ...f }, other)).toMatchObject({ code: "WRONG_DIRECTION" });
       }
     }
-    const kinds = new Set([...toClient, ...toHost].map((f) => f["kind"]));
+    for (const f of bothWays) {
+      for (const dir of ["host-to-client", "client-to-host"] as const) {
+        expect(decode({ ...head, ...f }, dir)).toEqual({ ok: true, frame: { ...head, ...f } });
+      }
+    }
+    const kinds = new Set([...toClient, ...toHost, ...bothWays].map((f) => f["kind"]));
     expect(kinds.size).toBe(13);
   });
 
@@ -703,7 +744,9 @@ describe("telar.conversation/1 frames", () => {
     refused({ ...submit, extra: 1 }, "INVALID_FRAME");
     refused({ ...submit, requestId: " " }, "INVALID_FRAME");
     refused({ ...submit, text: "" }, "INVALID_FRAME");
-    refused({ ...submit, seat: undefined }, "INVALID_FRAME");
+    refused({ ...submit, seat: undefined }, "STALE_BINDING");
+    refused({ ...head, kind: "register", requestId: "r", generation: undefined }, "STALE_BINDING");
+    refused({ ...head, kind: "register", requestId: "r", generation: 1 }, "STALE_BINDING");
     refused({ ...submit, generation: "g-0" }, "STALE_BINDING");
     refused({ ...submit, instance: "beta" }, "STALE_BINDING");
     refused({ ...submit, surface: "acme/surface/other/1" }, "STALE_BINDING");
@@ -723,6 +766,26 @@ describe("telar.conversation/1 frames", () => {
     );
     refused({ ...head, kind: "register", requestId: "r", cursor: null }, "INVALID_FRAME");
     refused({ ...head, kind: "interrupt", requestId: "r" }, "INVALID_FRAME");
+  });
+
+  it("refuses counter tokens that are not plain integers before they can round", () => {
+    expect(decode(wire("9007199254740991"))).toMatchObject({ ok: true });
+    for (const [offset, order, revision] of [
+      ["1.00000000000000001"],
+      ["9007199254740991.1"],
+      ["9007199254740992"],
+      ["1e2"],
+      ["1.0"],
+      ["-0"],
+      ["01"],
+      ["1", "0.0"],
+      ["1", "0", "2E0"],
+    ]) {
+      expect(decode(wire(offset ?? "", order, revision))).toMatchObject({
+        ok: false,
+        code: "INVALID_FRAME",
+      });
+    }
   });
 
   it("refuses inconsistent host frames and unordered or invalid items", () => {
@@ -753,6 +816,14 @@ describe("telar.conversation/1 frames", () => {
   });
 });
 
+const holes = (length: number, xs: readonly unknown[], gap = 0) => {
+  const out: unknown[] = [];
+  out.length = length;
+  xs.forEach((x, i) => {
+    if (i !== gap) out[i] = x;
+  });
+  return out;
+};
 type HistoryHook = NonNullable<
   RuntimePlugin<"acme/runtime/hist/1", Record<string, never>>["history"]
 >;
@@ -848,6 +919,10 @@ describe("runtime:history", () => {
       [{ ...good, path: "/secret" }],
       [{ ...good, role: "tool" }],
       [good, { ...good, id: "m-0", order: 0 }],
+      holes(1, []),
+      holes(3, [good, undefined, { ...good, id: "m-2", order: 2 }], 1),
+      [{ ...good, text: `a${String.fromCharCode(0xd800)}` }],
+      [{ ...good, id: String.fromCharCode(0xdc00) }],
       { items: [] },
     ]) {
       const bad = acme({ runtimes: [historyRuntime(projecting(res))] });

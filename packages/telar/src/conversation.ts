@@ -67,8 +67,20 @@ type Rec = Readonly<Record<string, unknown>>;
 type Check = (v: unknown) => boolean;
 type Shape = Readonly<Record<string, Check>>;
 const isRec = (v: unknown): v is Rec => typeof v === "object" && v !== null && !Array.isArray(v);
-const id: Check = (v) => typeof v === "string" && v.trim().length > 0;
-const text: Check = (v) => typeof v === "string";
+const utf8Bytes = (s: string): number | undefined => {
+  let n = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    const hi = c >= 0xd800 && c <= 0xdbff;
+    const lo = (j: number) => s.charCodeAt(j) >= 0xdc00 && s.charCodeAt(j) <= 0xdfff;
+    if (hi && lo(i + 1)) i += 1;
+    else if (hi || (c >= 0xdc00 && c <= 0xdfff)) return undefined;
+    n += hi ? 4 : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+  }
+  return n;
+};
+const text: Check = (v) => typeof v === "string" && utf8Bytes(v) !== undefined;
+const id: Check = (v) => text(v) && String(v).trim().length > 0;
 const count: Check = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const oneOf =
   (...vs: readonly string[]): Check =>
@@ -84,11 +96,13 @@ const shape =
     isRec(v) && fits(v, req, opt);
 const cursor = shape({ epoch: id, offset: count });
 const item = shape({ id, order: count, revision: count, role: oneOf("user", "assistant"), text });
+const orderOf = (x: unknown) => (isRec(x) ? Number(x["order"]) : Number.NaN);
 const ordered = (v: unknown): v is readonly ConversationItem[] => {
-  if (!Array.isArray(v) || !v.every(item)) return false;
-  const xs: readonly Rec[] = v;
-  const rising = xs.every((x, i) => i === 0 || Number(xs[i - 1]?.["order"]) < Number(x["order"]));
-  return rising && new Set(xs.map((x) => x["id"])).size === xs.length;
+  if (!Array.isArray(v)) return false;
+  const xs: readonly unknown[] = Array.from(v);
+  if (!xs.every(item)) return false;
+  const rising = xs.every((x, i) => i === 0 || orderOf(xs[i - 1]) < orderOf(x));
+  return rising && new Set(xs.map((x) => isRec(x) && x["id"])).size === xs.length;
 };
 const question = shape({ id, question: text });
 const bindingShape: Shape = { instance: id, surface: id, seat: id, generation: id };
@@ -101,9 +115,11 @@ const ERRORS = [
   "CONFLICT",
   "REFUSED",
 ] as const;
-const H: ConversationDirection = "host-to-client";
-const C: ConversationDirection = "client-to-host";
-const KINDS: Readonly<Record<string, readonly [ConversationDirection, ...[Shape, Shape?][]]>> = {
+type Ways = readonly ConversationDirection[];
+const H: Ways = ["host-to-client"];
+const C: Ways = ["client-to-host"];
+const B: Ways = [...H, ...C];
+const KINDS: Readonly<Record<string, readonly [Ways, ...[Shape, Shape?][]]>> = {
   focus: [H, [{ requestId: id }]],
   snapshot: [
     H,
@@ -117,7 +133,7 @@ const KINDS: Readonly<Record<string, readonly [ConversationDirection, ...[Shape,
     [{ requestId: id, state: oneOf("settled"), workId: id }],
   ],
   inbox: [H, [{ questions: (v) => Array.isArray(v) && v.every(question) }]],
-  error: [H, [{ code: oneOf(...ERRORS) }, { requestId: id }]],
+  error: [B, [{ code: oneOf(...ERRORS) }, { requestId: id }]],
   register: [C, [{ requestId: id }, { cursor }]],
   ack: [C, [{ requestId: id, cursor }]],
   submit: [C, [{ requestId: id, text: id }]],
@@ -145,33 +161,16 @@ export const readConversationBinding = (v: unknown): ConversationBinding | undef
       })
     : undefined;
 
-const utf8Bytes = (s: string): number | undefined => {
-  let n = 0;
-  for (let i = 0; i < s.length; i += 1) {
-    const c = s.charCodeAt(i);
-    const hi = c >= 0xd800 && c <= 0xdbff;
-    const lo = (j: number) => s.charCodeAt(j) >= 0xdc00 && s.charCodeAt(j) <= 0xdfff;
-    if (hi && lo(i + 1)) i += 1;
-    else if (hi || (c >= 0xdc00 && c <= 0xdfff)) return undefined;
-    n += hi ? 4 : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
-  }
-  return n;
-};
-
 const head: Shape = { format: text, kind: text, ...bindingShape };
 const isFrame = (raw: unknown, bodies: readonly [Shape, Shape?][]): raw is ConversationFrame =>
   isRec(raw) && bodies.some(([req, opt]) => fits(raw, { ...head, ...req }, opt));
 
-const wellFormed = (v: unknown): boolean =>
-  typeof v === "string"
-    ? utf8Bytes(v) !== undefined
-    : Array.isArray(v)
-      ? v.every(wellFormed)
-      : !isRec(v) || Object.entries(v).every(([k, x]) => wellFormed(k) && wellFormed(x));
-const hasDuplicateKey = (line: string): boolean => {
+const lexicallyAmbiguous = (line: string): boolean => {
   const open: Set<unknown>[] = [];
-  for (const [t] of line.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]/g)) {
-    if (t === "{") open.push(new Set());
+  for (const [t] of line.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]|-?[0-9][0-9.eE+-]*/g)) {
+    if (/^[-0-9]/.test(t)) {
+      if (!/^(0|[1-9][0-9]*)$/.test(t)) return true;
+    } else if (t === "{") open.push(new Set());
     else if (t === "}") open.pop();
     else if (t.endsWith(":")) {
       const key: unknown = JSON.parse(t.slice(0, -1).trimEnd());
@@ -205,8 +204,11 @@ export function decodeConversationFrame(
   } catch {
     return refuse("INVALID_FRAME", "a frame is one JSON object");
   }
-  if (!isRec(raw) || hasDuplicateKey(line) || !wellFormed(raw))
-    return refuse("INVALID_FRAME", "a frame is one JSON object of UTF-8 strings and distinct keys");
+  if (!isRec(raw) || lexicallyAmbiguous(line))
+    return refuse(
+      "INVALID_FRAME",
+      "a frame is one JSON object with distinct keys and integer counts",
+    );
   const format = raw["format"];
   if (format !== CONVERSATION_FORMAT)
     return typeof format === "string" && /^telar\.conversation\/[0-9]+$/.test(format)
@@ -216,12 +218,12 @@ export function decodeConversationFrame(
   const spec = typeof kind === "string" && Object.hasOwn(KINDS, kind) ? KINDS[kind] : undefined;
   if (!spec) return refuse("INVALID_FRAME", "kind is not a telar.conversation/1 kind");
   const [direction, ...bodies] = spec;
-  if (direction !== expected.direction)
-    return refuse("WRONG_DIRECTION", `${String(kind)} travels ${direction}`);
-  if (!isFrame(raw, bodies)) return refuse("INVALID_FRAME", `${String(kind)} fields are invalid`);
+  if (!direction.includes(expected.direction))
+    return refuse("WRONG_DIRECTION", `${String(kind)} travels ${direction.join(" or ")}`);
   const want = readConversationBinding(expected.binding);
   const keys = ["instance", "surface", "seat", "generation"] as const;
   const same = want && keys.every((k) => raw[k] === want[k]);
   if (!same) return refuse("STALE_BINDING", "the frame is not for the current binding");
+  if (!isFrame(raw, bodies)) return refuse("INVALID_FRAME", `${String(kind)} fields are invalid`);
   return { ok: true, frame: deepFreeze(raw) };
 }
