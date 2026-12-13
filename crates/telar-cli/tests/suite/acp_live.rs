@@ -744,26 +744,42 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         assert!(term.success());
     }
 
-    #[test]
-    fn live_mode_sigterm_to_the_host_loop_parks_the_adapter_and_exits_cleanly() {
-        let probe = World::new("live-sigterm-fifo");
+    fn sigterm_parks_the_adapter_and_exits_cleanly(tag: &str, args: &[&str]) {
+        let probe = World::new(&format!("{tag}-fifo"));
         let spawned = probe.dir.join("spawn.fifo");
         mkfifo_via_power(&spawned);
         let script = json!({ "prompts": [{ "answer": "c-000001" }], "spawnFifo": spawned.display().to_string() });
-        let l = live_world("live-sigterm", &["note"], &script, &json!({}));
-        let mut host = spawn_host(&l.w, telar_bin(), &["host"]);
+        let l = live_world(tag, &["note"], &script, &json!({}));
+        if args.contains(&"--all") {
+            l.w.telar().args(["resume", "acme"]).assert().code(0);
+        }
+        let mut host = spawn_host(&l.w, telar_bin(), args);
         assert_eq!(fs::read(&spawned).unwrap(), b"");
         wait_for_trail(&l.w, |w| !w.payloads("work-recorded").is_empty());
         let adapter = l.adapter();
         assert!(!is_pgid_gone(adapter));
         term(&host.0);
-        assert!(host.0.wait().unwrap().success());
+        let status = host.0.wait().unwrap();
+        assert!(status.success(), "{args:?} ended with {status}");
         assert!(is_pgid_gone(adapter), "SIGTERM left adapter {adapter}");
         assert!(
             read_seat_state_json(&l.w, "s-000001")
                 .get("activePgid")
                 .is_none()
         );
+        assert_eq!(l.w.payloads("work-recorded").len(), 1);
+        assert!(!host_locked(&l.w));
+        l.w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn live_mode_sigterm_to_the_host_loop_parks_the_adapter_and_exits_cleanly() {
+        sigterm_parks_the_adapter_and_exits_cleanly("live-sigterm", &["host"]);
+    }
+
+    #[test]
+    fn live_mode_sigterm_to_the_host_all_loop_parks_the_adapter_and_exits_cleanly() {
+        sigterm_parks_the_adapter_and_exits_cleanly("live-all-sigterm", &["host", "--all"]);
     }
 
     #[test]
