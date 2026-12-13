@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.34.0](https://github.com/aitoroses/telar/compare/v6.33.0...v6.34.0) (2026-12-13)
+
+
+### Features
+
+* **cli,sdk:** telar status --surface prints one instance's inbox ([#544](https://github.com/aitoroses/telar/issues/544) Part 9 P1) ([#640](https://github.com/aitoroses/telar/issues/640)) ([9cba8d4](https://github.com/aitoroses/telar/commit/9cba8d4dab2f3c828e189ab7fc5ac8279d21dcd0))
+
 ## [6.33.0](https://github.com/aitoroses/telar/compare/v6.32.2...v6.33.0) (2026-12-12)
 
 
