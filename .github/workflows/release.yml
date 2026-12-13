@@ -11,6 +11,10 @@ on:
       - scripts/check-installation-compat.sh
   schedule:
     - cron: "*/10 * * * *"
+  workflow_run: # zizmor: ignore[dangerous-triggers] the release jobs read only the GitHub API and check out nothing from the triggering run
+    workflows: [ci]
+    types: [completed]
+    branches: [main, release-please--branches--main--components--telar]
   workflow_dispatch:
     inputs:
       tag:
@@ -27,7 +31,7 @@ concurrency:
 jobs:
   check-guild:
     name: release-check-guild
-    if: ${{ !inputs.tag }}
+    if: ${{ !inputs.tag && (github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -172,7 +176,7 @@ jobs:
 
   release:
     needs: check-guild
-    if: ${{ always() && !cancelled() && needs.check-guild.result != 'cancelled' && (github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.tag)) }}
+    if: ${{ always() && !cancelled() && needs.check-guild.result != 'cancelled' && (github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_run' && github.event.workflow_run.head_repository.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && !inputs.tag)) }}
     permissions:
       actions: write
       contents: write
@@ -185,7 +189,7 @@ jobs:
 
   build:
     needs: release
-    if: ${{ !cancelled() && !inputs.tag && github.event_name != 'schedule' && (github.event_name != 'push' || needs.release.outputs.release_created == 'true') }}
+    if: ${{ !cancelled() && !inputs.tag && github.event_name != 'schedule' && github.event_name != 'workflow_run' && (github.event_name != 'push' || needs.release.outputs.release_created == 'true') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -236,7 +240,7 @@ jobs:
 
   sdk:
     needs: release
-    if: ${{ !cancelled() && !inputs.tag && github.event_name != 'schedule' && (github.event_name != 'push' || needs.release.outputs.release_created == 'true') }}
+    if: ${{ !cancelled() && !inputs.tag && github.event_name != 'schedule' && github.event_name != 'workflow_run' && (github.event_name != 'push' || needs.release.outputs.release_created == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
