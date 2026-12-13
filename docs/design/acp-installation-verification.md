@@ -10,7 +10,7 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 
 ## Final verification: #544 Parts 0-9 (2026-12-13)
 
-This section checks every original Part of [telar#544](https://github.com/aitoroses/telar/issues/544) against its done-when, on telar 6.41.0 and guild v0.63.0, for outcome c-000665. The operator confirmed that this pair is the release to cover. Each clause has its own row, and each row says what kind of evidence backs it:
+This section checks every original Part of [telar#544](https://github.com/aitoroses/telar/issues/544) against its done-when, on telar 6.41.0 and guild v0.63.0, for outcome c-000665. The operator confirmed that this pair is the release to cover. Part 7's attach cost was finished on telar 6.42.1 and guild v0.63.4, in its own window (see [Window and versions](#window-and-versions)). Each clause has its own row, and each row says what kind of evidence backs it:
 
 - **Installation**: observed on the running installation in this window, by the builder seat with telar verbs or by the operator on the host.
 - **Scenario**: a `telar-cli` test run at a named commit, with the fake ACP agent.
@@ -78,7 +78,7 @@ telar 6.42.0
 | 7 | The User attaches from the terminal surface, waiting | Installation: [Part 7](#part-7-on-the-installation-terminal-attach-waiting-and---now), seqs 26631 to 26634 | met after the `resumeCmd` config fix |
 | 7 | The User attaches from the terminal surface with `--now` | Installation: [Part 7](#part-7-on-the-installation-terminal-attach-waiting-and---now), seqs 26662 to 26665 | met |
 | 7 | The User talks to the seat and closes it | Installation: [Part 7](#part-7-on-the-installation-terminal-attach-waiting-and---now), both markers, both exits 0 | met |
-| 7 | The trail shows the attached turn with its cost | Installation: seq 27912 priced on 6.42.1; seqs 26633, 26664 and 27604 have no readings | **open**: waiting is priced on 6.42.1 (seq 27912, matches its transcript); `--now` still needs a priced row on 6.42.1. Earlier rows are unpriced ([Part 7 rerun](#part-7-rerun-on-telar-6420)) |
+| 7 | The trail shows the attached turn with its cost | Installation: seqs 27912 and 27951 priced on 6.42.1; seqs 26633, 26664 and 27604 have no readings | met on 6.42.1: waiting (seq 27912) and `--now` (seq 27951) each record a priced row that matches its transcript ([Part 7 on telar 6.42.1](#part-7-on-telar-6421)). Earlier rows are unpriced ([Part 7 rerun](#part-7-rerun-on-telar-6420)) |
 | 7 | The seat continues on the same session | Installation: seqs 26645 and 26673 on B1, both markers recalled | met |
 | 8 | The chief runs in `live` mode on its configured surface | Installation: [Part 8](#part-8-on-the-installation-the-chiefs-orderly-restart), config and seat file | met |
 | 8 | The chief survives a host restart | Installation: [Part 8](#part-8-on-the-installation-the-chiefs-orderly-restart); Historical: [P11 S1](#s1-guild-v0622-to-v0624-with-the-chiefs-orderly-restart-1322-utc) | met; the post-restart rows are shown through the seat file |
@@ -388,7 +388,21 @@ fresh pass 21:29:12Z
 REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 702 cases, 27809 entries
 ```
 
-**Scope of the profile change, by the chief's ruling.** The two Claude profiles share one profile builder, so `transcriptLayout: "claude-project"` applies to both. `claude-seedtag` already set `env.CLAUDE_CONFIG_DIR`, so the explicit config directory is new only on `claude-primary`. The chief's fixed `transcriptDir` is gone. On 6.42.1 the operator reported three priced `claude-primary` background rows: seqs 27844, 27845 and 27877. `claude-seedtag` ran no turn after the change, so it stays an untested fallback. The attaches below run on `claude-primary`.
+**Scope of the profile change, by the chief's ruling.** The two Claude profiles share one profile builder, so `transcriptLayout: "claude-project"` applies to both. `claude-seedtag` already set `env.CLAUDE_CONFIG_DIR`, so the explicit config directory is new only on `claude-primary`. The chief's fixed `transcriptDir` is gone. `claude-seedtag` ran no turn after the change, so it stays an untested fallback. The attaches below run on `claude-primary`.
+
+**Background turns first.** Before the attaches, the lead read the trail read-only for priced `claude-primary` background rows after the upgrade (`r-primary-rows-6.42.1.md`, 21:42:58 UTC):
+
+```sh
+sqlite3 -readonly -header -column <trail.sqlite> "SELECT seq, datetime(at_ms/1000,'unixepoch') AS at, json_extract(payload,'$.seat_id') AS seat, json_extract(payload,'$.profile') AS profile, json_extract(payload,'$.work_id') AS work, json_extract(payload,'$.outcome') AS outcome, json_extract(payload,'$.started_at') AS started, json_extract(payload,'$.ended_at') AS ended, json_extract(payload,'$.evidence.readings.usd') AS usd FROM facts WHERE seq IN (27844,27845,27877) ORDER BY seq"
+```
+
+| Seq | at (UTC) | Seat | Profile | Work | Outcome | Started, ended (UTC) | usd |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 27844 | 21:30:18 | s-000387 (lead) | `guild/runtime/acp/1@claude-primary` | L1:turn-167 | `done` | 21:29:55.729, 21:30:17.895 | 0.217755 |
+| 27845 | 21:30:18 | s-000651 | `guild/runtime/acp/1@claude-primary` | turn-4 | `done` | 21:29:09.737, 21:30:15.431 | 0.2956808 |
+| 27877 | 21:31:56 | s-000489 | `guild/runtime/acp/1@claude-primary` | turn-64 | `done` | 21:31:31.516, 21:31:56.445 | 0.3449488 |
+
+Rows 27844 and 27877 started after the upgrade's fresh pass at 21:29:12 UTC, so they prove priced background turns on 6.42.1. Row 27845 started at 21:29:09.737 UTC, before the fresh pass that the log confirms, so it is not counted as 6.42.1 evidence.
 
 **W, waiting, on 6.42.1.** The operator's log (`c665-p7c.log`):
 
@@ -413,9 +427,35 @@ This seat saw the hold at 21:38:27 UTC and ended its turn. The two rows that fol
 | 27911 | 21:38:30 | B1:turn-26 | `done` | 21:29:40, 21:38:28 | input 10, output 1479, cacheRead 706862, cacheWrite 4745, usd 0.1947 |
 | 27912 | 21:39:00 | B1:attach-1797197910748 | `done` | 21:38:30, 21:39:00 | input 2, output 15, cacheRead 0, cacheWrite 153390, cacheWrite1h 153390, thought 0, usd 1.227428 |
 
-The hold came first, the running turn ended `done`, and only then did the attach row start. The session file holds one assistant record inside the attach interval. The record is model `claude-opus-5-5`, at 21:38:55.171 UTC, answering the marker typed at 21:38:54.272 UTC. Its usage is `input_tokens` 2, `output_tokens` 15, `cache_read_input_tokens` 0, and `cache_creation_input_tokens` 153390, all of it `ephemeral_1h_input_tokens`. At the profile's `claude-opus-5-5` rates (USD per million tokens: input 4, output 20, cacheWrite1h 8), the cost is 2 × 4 + 15 × 20 + 153390 × 8 = 1227428 µUSD = 1.227428 USD. That equals the row's `usd`. This seat named the marker from session memory in a word to the lead (f-027915), after the release and before reading the operator's log or the session file.
+The hold came first, the running turn ended `done`, and only then did the attach row start. The session file holds one assistant record inside the attach interval. The record is model `claude-opus-5-5`, at 21:38:55.171 UTC, answering the marker typed at 21:38:54.272 UTC. Its usage is `input_tokens` 2, `output_tokens` 15, `cache_read_input_tokens` 0, and `cache_creation_input_tokens` 153390, all of it `ephemeral_1h_input_tokens`. At the profile's `claude-opus-5-5` rates (USD per million tokens: input 4, output 20, cacheWrite1h 8), the cost is 2 × 4 + 15 × 20 + 153390 × 8 = 1227428 µUSD = 1.227428 USD. That equals the row's `usd`. This seat named the marker from session memory in a word to the lead (f-027915), after the release and before reading the operator's log or the session file. The operator's log records the comparison: `## W recall: builder word 27915 at 21:39:19Z states the marker: match`.
 
 Deviation: Claude offered to make auto mode the default on this resume, and the User declined it before typing.
+
+**N, `--now`, on 6.42.1.** This seat held a foreground command and did not end its turn. The operator attached with `--now` (`c665-p7c.log`):
+
+```text
+## N working check 2026-12-13T21:43:44Z {"lastState":"working","activePgid":496043}
+## N typed 2026-12-13T21:43:59Z marker <MN3>
+## N ACK seen 2026-12-13T21:44:05Z
+N EXIT 0 21:44:07
+## N after 2026-12-13T21:44:09Z
+null
+```
+
+The rows on session B1:
+
+| Seq | at (UTC) | Work | Outcome | Started, ended (UTC) | Readings |
+| --- | --- | --- | --- | --- | --- |
+| 27933 | 21:42:57 | B1:turn-27 | `done` | 21:39:01, 21:42:57 | input 34, output 11283, cacheRead 2786777, cacheWrite 29505, usd 0.9307 |
+| 27946 | 21:43:50 | B1:turn-28 | `cancelled` | 21:43:00, 21:43:47 | input 6, output 1043, cacheRead 524945, cacheWrite 4699, usd 0.1494 |
+| 27951 | 21:44:07 | B1:attach-1797198230320 | `done` | 21:43:50, 21:44:07 | input 2, output 15, cacheRead 14206, cacheWrite 173909, cacheWrite1h 173909, thought 0, usd 1.3944212 |
+
+The running turn 28 was recorded `cancelled`, and the attach row started 3 s after it ended. The session file holds two assistant records inside the attach interval:
+
+- A `<synthetic>` record at 21:43:50.579 UTC, with every counter zero. It was written 3 s after turn 28 ended `cancelled`. 6.42.1 prices beside synthetic zero records ([#682](https://github.com/aitoroses/telar/pull/682)), and the row below shows it did here.
+- The `claude-opus-5-5` reply at 21:44:01.590 UTC, answering the marker typed at 21:44:00.873 UTC. Its usage is `input_tokens` 2, `output_tokens` 15, `cache_read_input_tokens` 14206, and `cache_creation_input_tokens` 173909, all of it one-hour.
+
+At the profile's rates, 2 × 4 + 15 × 20 + 14206 × 0.2 + 173909 × 8 = 1394421.2 µUSD = 1.3944212 USD. That equals the row's `usd`. This seat named the marker from session memory in a word to the lead (f-027954), after the release and before reading the operator's log or the session file.
 
 ### Part 8 on the installation: the chief's orderly restart
 
@@ -518,10 +558,10 @@ telar -i telar case c-000671 --json | jq -c '{title, protocol, state, parent, co
 
 ### Verdict
 
-Not passed. Of the 29 clauses, 27 are met. Two stay open, and the rest of the 6.42.1 operator session closes both:
+Not passed. Of the 29 clauses, 28 are met. One stays open, and the bb attach in the rest of the 6.42.1 operator session closes it. Part 7's cost clause, open until now, is met on 6.42.1:
 
-- **Part 7, the attached turn's cost:** every attach row is on the right session, and every row before 6.42.1 has no `usd`. On 6.41.0 (seqs 26633 and 26664), no profile `cfg.transcriptDir` could name a Claude turn seat's transcript under its worktree. The first attempt to price it, outcome c-000668 ([#679](https://github.com/aitoroses/telar/pull/679), unmerged), was stopped by escalation because its readings kept finding paths that priced malformed or ambiguous transcripts: unusable Claude identities, contradictory Codex repeats, null counters priced as zero, skipped blank records, and a charge doubled by an unidentified usage row. Its successor, c-000687, shipped in 6.42.0. On 6.42.0, W again held, exchanged a marker and released, but its row (seq 27604) is unpriced. The cause is three `<synthetic>` records with `"output_tokens_details": null`, which the 6.42.0 decoder refuses ([Part 7 rerun](#part-7-rerun-on-telar-6420)). On 6.42.1 (guild v0.63.4), the waiting attach's row (seq 27912) is priced at 1.227428 USD, matching its transcript ([Part 7 on telar 6.42.1](#part-7-on-telar-6421)). The clause closes when the `--now` attach also records a priced row that matches its transcript.
-- **Part 9, bb attach on the current release:** the launch gate changed in 6.41.0, and no attach selected `guild/surface/bb/1` on this release. The clause closes with one bb attach (hold, exchange, release) in the same operator session.
+- **Part 7, the attached turn's cost (met on 6.42.1):** every attach row is on the right session, and every row before 6.42.1 has no `usd`. On 6.41.0 (seqs 26633 and 26664), no profile `cfg.transcriptDir` could name a Claude turn seat's transcript under its worktree. The first attempt to price it, outcome c-000668 ([#679](https://github.com/aitoroses/telar/pull/679), unmerged), was stopped by escalation because its readings kept finding paths that priced malformed or ambiguous transcripts: unusable Claude identities, contradictory Codex repeats, null counters priced as zero, skipped blank records, and a charge doubled by an unidentified usage row. Its successor, c-000687, shipped in 6.42.0. On 6.42.0, W again held, exchanged a marker and released, but its row (seq 27604) is unpriced. The cause is three `<synthetic>` records with `"output_tokens_details": null`, which the 6.42.0 decoder refuses ([Part 7 rerun](#part-7-rerun-on-telar-6420)). On 6.42.1 (guild v0.63.4), the waiting attach (seq 27912, 1.227428 USD) and the `--now` attach (seq 27951, 1.3944212 USD) each record a priced row that matches its transcript to the micro-dollar ([Part 7 on telar 6.42.1](#part-7-on-telar-6421)). Each marker was named from session memory and matched the operator's log.
+- **Part 9, bb attach on the current release (open):** the launch gate changed in 6.41.0, and no attach has selected `guild/surface/bb/1` since. The clause closes with one bb attach (hold, exchange, release) on 6.42.1.
 
 Deviations, none of which fails a clause:
 
