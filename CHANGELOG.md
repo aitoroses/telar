@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.38.0](https://github.com/aitoroses/telar/compare/v6.37.0...v6.38.0) (2026-12-13)
+
+
+### Features
+
+* **host:** stage collected ACP results before resolving them ([#544](https://github.com/aitoroses/telar/issues/544) R2c) ([#655](https://github.com/aitoroses/telar/issues/655)) ([8a483a5](https://github.com/aitoroses/telar/commit/8a483a5a28eadc3975e3c0c6ed7c0ab986d241c3))
+
 ## [6.37.0](https://github.com/aitoroses/telar/compare/v6.36.0...v6.37.0) (2026-12-13)
 
 
