@@ -71,7 +71,7 @@ REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 666 cases, 26435 entr
 | 7 | The User attaches from the terminal surface, waiting | Installation: [Part 7](#part-7-on-the-installation-terminal-attach-waiting-and---now), seqs 26631 to 26634 | met after the `resumeCmd` config fix |
 | 7 | The User attaches from the terminal surface with `--now` | Installation: [Part 7](#part-7-on-the-installation-terminal-attach-waiting-and---now), seqs 26662 to 26665 | met |
 | 7 | The User talks to the seat and closes it | Installation: [Part 7](#part-7-on-the-installation-terminal-attach-waiting-and---now), both markers, both exits 0 | met |
-| 7 | The trail shows the attached turn with its cost | Installation: seqs 26633 and 26664 have no readings | **open**: attach rows are unpriced until c-000668 ships |
+| 7 | The trail shows the attached turn with its cost | Installation: seqs 26633 and 26664 have no readings | **open**: attach rows are unpriced, and no pricing change is in flight |
 | 7 | The seat continues on the same session | Installation: seqs 26645 and 26673 on B1, both markers recalled | met |
 | 8 | The chief runs in `live` mode on its configured surface | Installation: [Part 8](#part-8-on-the-installation-the-chiefs-orderly-restart), config and seat file | met |
 | 8 | The chief survives a host restart | Installation: [Part 8](#part-8-on-the-installation-the-chiefs-orderly-restart); Historical: [P11 S1](#s1-guild-v0622-to-v0624-with-the-chiefs-orderly-restart-1322-utc) | met; the post-restart rows are shown through the seat file |
@@ -342,7 +342,7 @@ The trail for s-000622 over both runs (`work-recorded` and `seat-bound` rows, th
 
 Every row is on session B1. In W, the hold came first. The running turn 8 then ended `done`, and only after that did the attach row start. In N, the hold came first and turn 10 was recorded `cancelled`, with the attach row starting 3 s later. After each release the seat continued on B1. Turn 9 came from the operator's continue word, 2 minutes 22 s after the release. Turn 11 started 1.7 s after the release, on a word sent before the run. In each, this seat named the marker from session memory in a word to the lead (seqs 26638 and 26666), and the operator compared it with the marker typed: both matched. This seat read no transcript and no log before naming them.
 
-The two attach rows carry no readings and so no `usd`. telar reads an attach's cost from the transcript at `cfg.transcriptDir`. A Claude turn seat's transcript lives under its own worktree path, which a profile cannot name, so the host has no transcript to price. Pricing these attaches is outcome c-000668.
+The two attach rows carry no readings and so no `usd`. telar reads an attach's cost from the transcript at `cfg.transcriptDir`. A Claude turn seat's transcript lives under its own worktree path, which a profile cannot name, so the host has no transcript to price. Outcome c-000668 set out to price these attaches ([#679](https://github.com/aitoroses/telar/pull/679)). It was stopped unmerged: its readings reproduced charges priced from ambiguous evidence, which its contract forbids.
 
 Deviation: on the first resume in the seat worktree, Claude showed its folder-trust prompt, and the User answered it before typing. The background turns never showed this prompt.
 
@@ -410,7 +410,7 @@ The window ran from 15:55 to 16:46 UTC on telar 6.41.0 and guild v0.63.0, with n
 
 Not passed. Of the 29 clauses, 28 are met. One stays open:
 
-- **Part 7, the attached turn's cost:** both attach rows are recorded on the right session with no `usd`. A Claude turn seat's transcript lives under its own worktree, which no profile `cfg.transcriptDir` can name. Outcome c-000668 prices terminal attaches for Claude worktrees and Codex dated sessions. The clause closes with one priced attach after that release is rolled out.
+- **Part 7, the attached turn's cost:** both attach rows are recorded on the right session with no `usd`. A Claude turn seat's transcript lives under its own worktree, which no profile `cfg.transcriptDir` can name. Outcome c-000668, which was to price terminal attaches for Claude worktrees and Codex dated sessions, was stopped unmerged, with #679 still open. The clause stays open until a pricing change is released, rolled out and shown by one priced attach.
 
 Deviations, none of which fails a clause:
 
