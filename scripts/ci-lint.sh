@@ -655,6 +655,18 @@ if (cfg["bump-minor-pre-major"] !== true) {
     'set "bump-minor-pre-major": true, so a breaking commit on 0.x proposes a minor',
   );
 }
+const rpDefaultSections = ["feat", "fix", "perf", "revert"]
+  .map((type) => ({ type }))
+  .concat(["chore", "docs", "style", "refactor", "test", "build", "ci"].map((type) => ({ type, hidden: true })));
+const sections = cfg["changelog-sections"] ?? rpDefaultSections;
+const visible = (Array.isArray(sections) ? sections : []).filter((s) => isPlainObj(s) && !s.hidden);
+const releasable = visible.map((s) => s.type).sort().join(",");
+if (releasable !== "feat,fix,perf,refactor,revert" || !visible.some((s) => s.type === "refactor" && s.section === "Refactoring")) {
+  fail(
+    "release-please-config.json",
+    `keep the releasable types: refactor visible as section Refactoring beside feat, fix, perf and revert, and chore, docs, style, test, build and ci hidden in changelog-sections, so a refactor releases as a patch and docs or chore never release alone (now visible: ${releasable || "none"})`,
+  );
+}
 
 if (failed !== 0) process.exit(1);
 console.log(`ci-lint: ${wfFiles.length} workflows hold the CI shape`);
