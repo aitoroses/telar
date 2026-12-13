@@ -1,8 +1,12 @@
 #[cfg(test)]
-mod tests {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
+)]
+pub(crate) mod tests {
     use crate::acp_runtime::tests::{
-        Steps, assert_case_usd, install_acp_reviewer, read_acp_log, run_session_pass, status_json,
-        telar_bin_str, world_watch_env, write_exec, write_fake_acp,
+        Steps, assert_case_usd, install_acp_reviewer, read_acp_log, status_json, telar_bin_str,
+        write_exec, write_fake_acp,
     };
     use crate::host_runners::tests::World;
     use serde_json::{Value, json};
@@ -12,8 +16,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{self, Output};
     use std::thread;
-    use telar_cli::cli::HostSession;
-    use telar_core::world::{GrantIssuer, ManualClock, PowerKind, TimestampMs};
+    use telar_core::world::{GrantIssuer, PowerKind};
     use telar_powers::files::FilesPower;
     use telar_powers::process::is_pid_alive;
     use telar_scratch::socket_dir;
@@ -115,7 +118,7 @@ sys.exit(cfg.get("exitCode", 0))
         }
     }
 
-    fn write_fake_resume(w: &World, cfg: &Value) -> (String, String) {
+    pub(crate) fn write_fake_resume(w: &World, cfg: &Value) -> (String, String) {
         let exe = w.bin.join("fake-resume");
         write_exec(&exe, FAKE_RESUME_PY);
         let cfg_path = w.dir.join("fake-resume-cfg.json");
@@ -131,11 +134,11 @@ sys.exit(cfg.get("exitCode", 0))
         fs::write(&cfg_path, rcfg.to_string()).unwrap();
     }
 
-    fn install(w: &World, steps: Steps, cfg: &Value) {
+    pub(crate) fn install(w: &World, steps: Steps, cfg: &Value) {
         install_acp_reviewer(w, steps, &cfg.to_string());
     }
 
-    fn hold_file_path(w: &World) -> PathBuf {
+    pub(crate) fn hold_file_path(w: &World) -> PathBuf {
         w.xdg[2].join("telar/acme/holds/s-000001.json")
     }
 
@@ -147,14 +150,14 @@ sys.exit(cfg.get("exitCode", 0))
         text.lines().skip(1).map(ToOwned::to_owned).collect()
     }
 
-    fn latest_seat_held(w: &World) -> Option<String> {
+    pub(crate) fn latest_seat_held(w: &World) -> Option<String> {
         w.payloads("seat-bound")
             .last()
             .and_then(|s| s["holder"]["held"].as_str())
             .map(ToOwned::to_owned)
     }
 
-    fn files_at(dir: &Path) -> FilesPower {
+    pub(crate) fn files_at(dir: &Path) -> FilesPower {
         let kind = PowerKind::Files {
             root: dir.display().to_string(),
         };
@@ -162,7 +165,7 @@ sys.exit(cfg.get("exitCode", 0))
         FilesPower::from_grant(grant).unwrap()
     }
 
-    fn wait_for_trail_hold(w: &World) {
+    pub(crate) fn wait_for_trail_hold(w: &World) {
         let files = files_at(&w.xdg[1].join("telar/acme"));
         let mut watcher = files.watch("trail.sqlite").unwrap();
         drop(watcher.add_dir_json(&files, ".", &[]));
@@ -171,7 +174,7 @@ sys.exit(cfg.get("exitCode", 0))
         }
     }
 
-    fn combined_out(out: &Output) -> String {
+    pub(crate) fn combined_out(out: &Output) -> String {
         format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -179,7 +182,11 @@ sys.exit(cfg.get("exitCode", 0))
         )
     }
 
-    fn attach_cfg(acp: &(String, String), res: &(String, String), tdir: Option<&Path>) -> Value {
+    pub(crate) fn attach_cfg(
+        acp: &(String, String),
+        res: &(String, String),
+        tdir: Option<&Path>,
+    ) -> Value {
         let mut cfg = json!({
             "executable": acp.0, "args": [acp.1],
             "resumeCmd": [res.0, res.1, "{session}"],
@@ -213,7 +220,7 @@ sys.exit(cfg.get("exitCode", 0))
         })
     }
 
-    fn two_answering_turns(w: &World, session_id: &str) -> Value {
+    pub(crate) fn two_answering_turns(w: &World, session_id: &str) -> Value {
         let turn = json!({ "sessionId": session_id, "answerCase": "c-000001", "usage": { "inputTokens": 10, "outputTokens": 5 } });
         acp_turns(w, &json!([turn, turn]))
     }
@@ -281,6 +288,120 @@ sys.exit(cfg.get("exitCode", 0))
         assert_replay_ok(&w);
     }
 
+    const CTX_INST: &str = concat!(
+        "import { answer, contract, defineClass, defineInstallation, defineRuntime, fields, installation, protocol, role, step, t, type RunnerSeatRef, type WorldPowers } from \"telar/spec\";\n",
+        "import { acpRuntime } from \"telar/std\";\n",
+        "const reviewer = role(\"reviewer\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [reviewer] });\n",
+        "const empty = contract(\"empty\", {});\n",
+        "const review = protocol(\"review\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"mid\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"step1\", { from: \"open\", to: \"mid\", needs: [answer(reviewer, empty)] }), step(\"step2\", { from: \"mid\", to: \"done\", needs: [answer(reviewer, empty)] })] });\n",
+        "const pick = (seat: RunnerSeatRef, powers: Pick<WorldPowers, \"read\" | \"roots\">): string => {\n",
+        "  const c = seat.binding.kind === \"case\" ? powers.read.case(seat.binding.case_id) : undefined;\n",
+        "  if (c === undefined) throw new Error(\"bound case not visible\");\n",
+        "  return `${powers.roots[\"work\"] ?? \"\"}/${c.id}`;\n",
+        "};\n",
+        "const { id: _id, admitCfg: _a, dispatch: _d, resumeCmd, ...acp } = acpRuntime;\n",
+        "const ctx = defineRuntime({ ...acp, id: \"acme/runtime/ctx/1\", start: (i, p) => ({ ...acp.start(i, p), cwd: pick(i.seat, p) }), resumeCmd: (p, s, ws, c) => { const cmd = resumeCmd?.(p, s, ws); return cmd && c ? { ...cmd, cwd: pick(c.seat, c.powers) } : cmd; } });\n",
+        "const bare = defineRuntime({ ...acp, id: \"acme/runtime/bare/1\" });\n",
+        "const lookup = defineRuntime({ ...acp, id: \"acme/runtime/lookup/1\", resumeCmd: ctx.resumeCmd });\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\", \"read\"], runtimes: [acpRuntime, ctx, bare, lookup], spec: () => installation({ name: \"acme\", roles: [reviewer], classes: [ops], protocols: [review], root: review, roster: { seating: {}, caps: {}, bindings: { reviewer: { by: \"case\" } }, grants: { acme: GRANTS } } }) });\n",
+        "export const { declare, call } = acme;\n",
+    );
+
+    fn install_ctx(w: &World, grants: &str, runtime: &str, cfg: &Value) {
+        let inst = format!("const GRANTS = {grants};\n{CTX_INST}");
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Review PR\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profile: {{ runtime: \"{runtime}\", account: \"acct-rev\", cfg: {cfg} }} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+    }
+
+    fn ctx_world(name: &str, grants: &str, runtime: &str, strip: &[&str]) -> (World, PathBuf) {
+        let w = World::new(name);
+        let chosen = w.xdg[2].join("telar/acme/roots/work/c-000001");
+        fs::create_dir_all(&chosen).unwrap();
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-ctx-1"));
+        let log = w.dir.join("resume.jsonl");
+        let res = write_fake_resume(&w, &json!({ "log": log.display().to_string() }));
+        let mut cfg = attach_cfg(&acp, &res, None);
+        for key in strip {
+            cfg.as_object_mut().unwrap().remove(*key);
+        }
+        install_ctx(&w, grants, runtime, &cfg);
+        w.host_once();
+        (w, chosen)
+    }
+
+    fn assert_attach_refused_unlaunched(w: &World, want: &str) {
+        let works = w.payloads("work-recorded").len();
+        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
+        assert!(!out.status.success());
+        let text = combined_out(&out);
+        assert!(text.contains(want), "{text}");
+        assert!(!w.dir.join("resume.jsonl").exists());
+        assert_eq!(w.payloads("work-recorded").len(), works);
+        assert_eq!(latest_seat_held(w), None);
+        assert!(!hold_file_path(w).exists());
+        assert_replay_ok(w);
+    }
+
+    const READ_ROOTS: &str = r#"{ read: true, roots: [{ root: "work" }] }"#;
+
+    #[test]
+    fn resume_context_runtime_attaches_in_the_held_seats_directory() {
+        let (w, chosen) = ctx_world("ctx-dir", READ_ROOTS, "acme/runtime/ctx/1", &[]);
+        let chosen = chosen.display().to_string();
+        let fallback = w.xdg[2].join("telar/acme/seat-roots/s-000001/work");
+        assert_eq!(
+            read_acp_log(&w.dir.join("acp.jsonl"))[0]["cwd"],
+            json!(chosen)
+        );
+        let works = w.payloads("work-recorded").len();
+        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
+        assert!(out.status.success(), "{}", combined_out(&out));
+        let rlog = read_acp_log(&w.dir.join("resume.jsonl"));
+        assert_eq!(rlog.len(), 1);
+        assert_eq!(rlog[0]["cwd"], json!(chosen));
+        assert_ne!(rlog[0]["cwd"], json!(fallback.display().to_string()));
+        assert_eq!(rlog[0]["session"], json!("sess-ctx-1"));
+        assert_eq!(rlog[0]["seat"], json!("acme/s-000001"));
+        assert_eq!(w.payloads("work-recorded").len(), works + 1);
+        assert_eq!(latest_seat_held(&w), None);
+        assert!(!hold_file_path(&w).exists());
+        w.host_once();
+        assert!(loaded_session(&w, "sess-ctx-1"));
+        assert_replay_ok(&w);
+    }
+
+    #[test]
+    fn resume_context_without_a_resume_command_is_attach_unsupported() {
+        let three = ctx_world(
+            "ctx-three-arg",
+            READ_ROOTS,
+            "telar.std/runtime/acp/1",
+            &["resumeCmd"],
+        );
+        assert_attach_refused_unlaunched(&three.0, "ATTACH_UNSUPPORTED");
+        let bare = ctx_world("ctx-no-hook", READ_ROOTS, "acme/runtime/bare/1", &[]);
+        assert_attach_refused_unlaunched(&bare.0, "ATTACH_UNSUPPORTED");
+    }
+
+    #[test]
+    fn resume_context_with_a_denied_read_fails_without_launching() {
+        let (w, _) = ctx_world(
+            "ctx-denied",
+            r#"{ roots: [{ root: "work" }] }"#,
+            "acme/runtime/lookup/1",
+            &[],
+        );
+        assert_attach_refused_unlaunched(&w, "GRANT_REFUSED");
+    }
+
     #[test]
     fn attach_with_a_missing_resume_command_fails_and_records_no_work() {
         assert_attach_fails_unlaunched("attach-missing-exe", None, "not found");
@@ -296,6 +417,36 @@ sys.exit(cfg.get("exitCode", 0))
     fn attach_with_a_missing_interpreter_fails_and_records_no_work() {
         let orphan = Some(("#!/nonexistent/interpreter\n", true));
         assert_attach_fails_unlaunched("attach-missing-interp", orphan, "not found");
+    }
+
+    #[test]
+    fn attach_holds_and_records_on_an_installation_with_a_send_hook() {
+        let w = World::new("attach-send-hook");
+        let log = w.dir.join("resume.jsonl");
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-hook-1"));
+        let res = write_fake_resume(&w, &json!({ "log": log.display().to_string() }));
+        install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
+        let inst = w.dir.join("installation.ts");
+        let hooked = fs::read_to_string(&inst)
+            .unwrap()
+            .replace(
+                "roles: [reviewer], ",
+                "roles: [reviewer], hooks: { send: \"acme.send\" }, ",
+            )
+            .replace(
+                "runtimes: [acpRuntime], ",
+                "runtimes: [acpRuntime], fills: { \"hook:acme.send\": () => ({ allow: true }) }, ",
+            );
+        fs::write(&inst, hooked).unwrap();
+        w.telar().args(["update"]).assert().code(0);
+        w.host_once();
+        let works = w.payloads("work-recorded").len();
+        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
+        assert!(out.status.success(), "{}", combined_out(&out));
+        assert_eq!(read_acp_log(&log)[0]["session"], json!("sess-hook-1"));
+        assert_eq!(w.payloads("work-recorded").len(), works + 1);
+        assert_eq!(latest_seat_held(&w), None);
+        assert_replay_ok(&w);
     }
 
     #[test]
@@ -819,107 +970,5 @@ sys.exit(cfg.get("exitCode", 0))
                 .unwrap_or_default()
                 .contains("s-000001")
         );
-    }
-
-    fn answered_world(name: &str) -> (World, PathBuf) {
-        let w = World::new(name);
-        let resume_log = w.dir.join("resume.jsonl");
-        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-r3-1"));
-        let res = write_fake_resume(&w, &json!({ "log": resume_log.display().to_string() }));
-        install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
-        w.host_once();
-        (w, resume_log)
-    }
-
-    fn seat_files(w: &World) -> [String; 3] {
-        [
-            "seats/s-000001.json",
-            "turns/s-000001.json",
-            "stuck-notices.json",
-        ]
-        .map(|f| fs::read_to_string(w.xdg[2].join("telar/acme").join(f)).unwrap_or_default())
-    }
-
-    fn edit_seat_file(w: &World, change: impl FnOnce(&mut Value)) {
-        let path = w.xdg[2].join("telar/acme/seats/s-000001.json");
-        let mut seat: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        change(&mut seat);
-        fs::write(&path, seat.to_string()).unwrap();
-    }
-
-    fn assert_refused_untouched(w: &World, (out, want): (&Output, &str), before: &[String; 3]) {
-        let text = combined_out(out);
-        let refused = text.contains("ATTACH_BLOCKED") && text.contains(want);
-        assert!(!out.status.success() && refused, "{text}");
-        assert!(!w.dir.join("resume.jsonl").exists());
-        let [seat, kept @ ..] = seat_files(w);
-        assert_eq!(kept, before[1..]);
-        let saved = serde_json::from_str::<Value>(&seat).unwrap()["completionConflict"].clone();
-        assert!(
-            seat == before[0] || saved.as_str().unwrap().contains(want),
-            "{seat}"
-        );
-        assert_eq!(w.payloads("work-recorded").len(), 1);
-        assert_eq!(latest_seat_held(w), None);
-        assert!(!hold_file_path(w).exists());
-    }
-
-    #[test]
-    fn online_attach_refuses_a_saved_conflict_while_the_host_runs() {
-        let (w, _) = answered_world("attach-online-conflict");
-        let turn_file = w.xdg[2].join("telar/acme/turns/s-000001.json");
-        let mut turn: Value =
-            serde_json::from_str(&fs::read_to_string(&turn_file).unwrap()).unwrap();
-        turn["seat"] = json!("s-000002");
-        fs::write(&turn_file, turn.to_string()).unwrap();
-        let before = seat_files(&w);
-        let mut session = HostSession::open(world_watch_env(&w)).unwrap().join_turns();
-        let mut clock = ManualClock::new(TimestampMs::new(1_000));
-        run_session_pass(&mut session, &mut clock, 1_500);
-        let saved = seat_files(&w)[0].clone();
-        assert!(
-            saved.contains("its turn record names seat s-000002"),
-            "{saved}"
-        );
-        let out = thread::scope(|s| {
-            let attach = s.spawn(|| w.telar().args(["attach", "s-000001"]).output().unwrap());
-            wait_for_trail_hold(&w);
-            run_session_pass(&mut session, &mut clock, 2_000);
-            attach.join().unwrap()
-        });
-        let named = "its turn record names seat s-000002";
-        assert_refused_untouched(&w, (&out, named), &before);
-        assert_ne!(seat_files(&w)[0], before[0]);
-        session.stop(&clock, &mut Vec::new()).unwrap();
-    }
-
-    #[test]
-    fn attach_defers_on_a_busy_seat_lock_and_proceeds_after_it() {
-        let (w, resume_log) = answered_world("attach-busy-seat");
-        let before = seat_files(&w);
-        let state = files_at(&w.xdg[2].join("telar/acme"));
-        let lock = state.try_lock("seats/s-000001.lock").unwrap();
-        assert!(lock.is_some());
-        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
-        assert_refused_untouched(&w, (&out, "SEAT_BUSY"), &before);
-        assert_eq!(seat_files(&w)[0], before[0]);
-        drop(lock);
-        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
-        assert!(out.status.success(), "{}", combined_out(&out));
-        assert_eq!(read_acp_log(&resume_log).len(), 1);
-        assert_eq!(w.payloads("work-recorded").len(), 2);
-    }
-
-    #[test]
-    fn attach_refuses_a_missing_counter_after_a_committed_turn() {
-        let (w, _) = answered_world("attach-missing-counter");
-        edit_seat_file(&w, |s| {
-            drop(s.as_object_mut().unwrap().remove("completedTurns"));
-        });
-        let before = seat_files(&w);
-        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
-        let counted = "turn 1 is committed as sess-r3-1:turn-1 but the seat counts 0";
-        assert_refused_untouched(&w, (&out, counted), &before);
-        assert_ne!(seat_files(&w)[0], before[0]);
     }
 }

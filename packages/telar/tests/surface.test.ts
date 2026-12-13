@@ -5,18 +5,25 @@ import {
   contract,
   defineClass,
   defineInstallation,
+  defineRuntime,
   defineSurface,
+  fakeFiles,
+  fakeRead,
   fields,
   installation,
   isValidSurfaceId,
+  PowerError,
   protocol,
   role,
   step,
   SurfaceError,
   t,
+  type AnyRuntime,
   type AnySurface,
   type Profile,
+  type RuntimePlugin,
   type StandardSchema,
+  type WorldPowers,
 } from "../src/spec.js";
 import {
   ACP_RUNTIME_ID,
@@ -33,7 +40,7 @@ const seat = {
   binding: { kind: "case", case_id: "c-000001" },
 } as const;
 
-function acme(extra: { runtimes?: boolean; surfaces?: readonly AnySurface[] } = {}) {
+function acme(extra: { runtimes?: readonly AnyRuntime[]; surfaces?: readonly AnySurface[] } = {}) {
   const reviewer = role("reviewer", { view: "all" });
   const review = protocol("review", {
     data: fields({ title: t.string({ nonEmpty: true }) }),
@@ -46,7 +53,7 @@ function acme(extra: { runtimes?: boolean; surfaces?: readonly AnySurface[] } = 
   });
   return defineInstallation({
     name: "acme",
-    ...(extra.runtimes ? { runtimes: [acpRuntime] } : {}),
+    ...(extra.runtimes ? { runtimes: extra.runtimes } : {}),
     ...(extra.surfaces ? { surfaces: extra.surfaces } : {}),
     spec: () =>
       installation({
@@ -203,12 +210,235 @@ describe("RuntimePlugin resumeCmd", () => {
   });
 
   it("answers runtime:resume-cmd through defineInstallation", () => {
-    const inst = acme({ runtimes: true });
+    const inst = acme({ runtimes: [acpRuntime] });
     expect(inst.declare.fills).toContain("runtime:resume-cmd");
     const args = { runtime: ACP_RUNTIME_ID, profile, session: "id$&tail$1", workspace: "/ws" };
     expect(call(inst, "runtime:resume-cmd", args)).toMatchObject({
       type: "answer",
       value: { executable: "cli", args: ["--resume", "id$&tail$1"], cwd: "/ws" },
+    });
+  });
+});
+
+const resumeCfg: StandardSchema<Record<string, never>> = {
+  "~standard": { version: 1, vendor: "acme", validate: () => ({ value: {} }) },
+};
+const resumePowers = (
+  roots: () => Readonly<Record<string, string>>,
+  title: string,
+): WorldPowers => {
+  const at = "2026-12-12T00:00:00.000Z";
+  const c = { id: "c-000001", protocol: "p", parent: null, scope: null, state: "open" } as const;
+  return {
+    get roots() {
+      return roots();
+    },
+    files: fakeFiles({}),
+    process: () => ({ exitCode: 0, stdout: "", stderr: "", startedAt: at, endedAt: at }),
+    network: () => ({ status: 200, headers: {}, body: "", startedAt: at, endedAt: at }),
+    read: fakeRead({ cases: [{ ...c, phase: "open", data: { title } }] }),
+  };
+};
+const resumeSeat = (binding: unknown) => ({
+  installation: "acme",
+  seat: "s-000001",
+  role: "builder",
+  binding,
+});
+const resumeFrame = (extra: Record<string, unknown> = {}) => ({
+  runtime: "acme/runtime/ctx/1",
+  profile: { runtime: "acme/runtime/ctx/1", account: "a1", cfg: {} },
+  session: "sess-1",
+  workspace: "/fallback",
+  ...extra,
+});
+const deniedRoots = (): Readonly<Record<string, string>> => {
+  throw new PowerError("GRANT_REFUSED", "roots not granted");
+};
+type ResumeHook = NonNullable<
+  RuntimePlugin<"acme/runtime/ctx/1", Record<string, never>>["resumeCmd"]
+>;
+
+const recording = () => {
+  const calls: Parameters<ResumeHook>[] = [];
+  const rt = defineRuntime({
+    id: "acme/runtime/ctx/1",
+    modes: ["turn"],
+    cfg: resumeCfg,
+    start: () => ({ transport: "acp", executable: "x" }),
+    outcome: () => ({ kind: "failed", reason: "unused" }),
+    resumeCmd: (...args) => {
+      calls.push(args);
+      const ctx = args[3];
+      const title = ctx?.powers.read.case("c-000001")?.data["title"];
+      const cwd = ctx ? `${ctx.powers.roots["work"] ?? ""}/${String(title)}` : args[2];
+      return { executable: "cli", args: [args[1]], cwd };
+    },
+  });
+  return { rt, calls };
+};
+
+describe("runtime:resume-cmd context", () => {
+  it("calls a hook with three arguments on a frame without seat", () => {
+    const { rt, calls } = recording();
+    expect(rt.dispatch("runtime:resume-cmd", resumeFrame())).toEqual({
+      executable: "cli",
+      args: ["sess-1"],
+      cwd: "/fallback",
+    });
+    expect(calls.map((c) => c.length)).toEqual([3]);
+  });
+
+  it("gives a contextual hook a frozen seat with only read and roots, fresh per call", () => {
+    const { rt, calls } = recording();
+    const bindings = [
+      { kind: "all" },
+      { kind: "case", case_id: "c-000001" },
+      { kind: "field", field: "repo", value: "app" },
+      { kind: "ancestor", protocol: "outcome", case_id: "c-000001" },
+    ];
+    const spoofed = { process: () => "spoofed", roots: { work: "/spoofed" } };
+    bindings.forEach((binding, i) => {
+      const powers = resumePowers(() => ({ work: `/roots-${i}` }), `t${i}`);
+      const res = rt.dispatch(
+        "runtime:resume-cmd",
+        resumeFrame({ seat: resumeSeat(binding), powers: spoofed }),
+        powers,
+      );
+      expect(res).toMatchObject({ cwd: `/roots-${i}/t${i}` });
+    });
+    const contexts = calls.flatMap((c) => (c[3] ? [c[3]] : []));
+    expect(contexts.map((c) => c.seat)).toEqual(bindings.map(resumeSeat));
+    for (const ctx of contexts) {
+      expect(Object.isFrozen(ctx) && Object.isFrozen(ctx.seat) && Object.isFrozen(ctx.powers)).toBe(
+        true,
+      );
+      expect(Object.keys(ctx.powers)).toEqual(["read", "roots"]);
+      expect(["process", "files", "network"].some((k) => k in ctx.powers)).toBe(false);
+    }
+    expect(new Set(contexts).size).toBe(4);
+  });
+
+  it("refuses a malformed seat with INVALID_INPUT before the hook", () => {
+    const { rt, calls } = recording();
+    const bad = [
+      null,
+      "s-000001",
+      { ...resumeSeat({ kind: "all" }), installation: "" },
+      { ...resumeSeat({ kind: "all" }), seat: "" },
+      { ...resumeSeat({ kind: "all" }), role: 7 },
+      resumeSeat({ kind: "case" }),
+      resumeSeat({ kind: "bogus" }),
+      resumeSeat(undefined),
+    ];
+    for (const s of bad) {
+      expect(() => rt.dispatch("runtime:resume-cmd", resumeFrame({ seat: s }))).toThrow(
+        expect.objectContaining({ code: "INVALID_INPUT" }),
+      );
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("reads roots only when the hook uses them, so missing grants fail at use", () => {
+    const legacy = defineRuntime({
+      id: "acme/runtime/legacy/1",
+      modes: ["turn"],
+      cfg: resumeCfg,
+      start: () => ({ transport: "acp", executable: "x" }),
+      outcome: () => ({ kind: "failed", reason: "unused" }),
+      resumeCmd: (_p, s, ws) => ({ executable: "cli", args: [s], cwd: ws }),
+    });
+    const framed = resumeFrame({ seat: resumeSeat({ kind: "all" }) });
+    expect(
+      legacy.dispatch("runtime:resume-cmd", framed, resumePowers(deniedRoots, "x")),
+    ).toMatchObject({
+      cwd: "/fallback",
+    });
+    const { rt } = recording();
+    expect(() => rt.dispatch("runtime:resume-cmd", framed, resumePowers(deniedRoots, "x"))).toThrow(
+      expect.objectContaining({ code: "GRANT_REFUSED" }),
+    );
+  });
+
+  it("returns null when the hook is absent or gives no command", () => {
+    const base = {
+      modes: ["turn"] as const,
+      cfg: resumeCfg,
+      start: () => ({ transport: "acp" as const, executable: "x" }),
+      outcome: () => ({ kind: "failed" as const, reason: "unused" }),
+    };
+    const absent = defineRuntime({ ...base, id: "acme/runtime/absent/1" });
+    const none = defineRuntime({ ...base, id: "acme/runtime/none/1", resumeCmd: () => undefined });
+    const framed = resumeFrame({ seat: resumeSeat({ kind: "all" }) });
+    for (const rt of [absent, none]) {
+      expect(rt.dispatch("runtime:resume-cmd", resumeFrame())).toBeNull();
+      expect(
+        rt.dispatch(
+          "runtime:resume-cmd",
+          framed,
+          resumePowers(() => ({}), "x"),
+        ),
+      ).toBeNull();
+    }
+  });
+});
+
+const callFrame = (runtime: string, cfgValue: unknown, extra: Record<string, unknown> = {}) => ({
+  runtime,
+  profile: { runtime, account: "a1", cfg: cfgValue },
+  session: "id$&tail$1",
+  workspace: "/ws",
+  ...extra,
+});
+
+describe("runtime:resume-cmd context through defineInstallation", () => {
+  const base = {
+    modes: ["turn"] as const,
+    cfg: resumeCfg,
+    start: () => ({ transport: "acp" as const, executable: "x" }),
+    outcome: () => ({ kind: "failed" as const, reason: "unused" }),
+  };
+  const contextual = defineRuntime({
+    ...base,
+    id: "acme/runtime/ctx/1",
+    resumeCmd: (_p, s, ws, ctx) => ({
+      executable: "cli",
+      args: [s, ...Object.keys(ctx?.powers ?? {})],
+      cwd: ctx ? `${ws}/${ctx.seat.seat}` : ws,
+    }),
+  });
+  const absent = defineRuntime({ ...base, id: "acme/runtime/absent/1" });
+  const inst = acme({ runtimes: [acpRuntime, contextual, absent] });
+  const acpCfg = { executable: "x", resumeCmd: ["cli", "--resume", "{session}"] };
+
+  it("runs a three-argument hook on a seat frame and a contextual hook with the seat", () => {
+    expect(
+      call(inst, "runtime:resume-cmd", callFrame(ACP_RUNTIME_ID, acpCfg, { seat })),
+    ).toMatchObject({
+      type: "answer",
+      value: { executable: "cli", args: ["--resume", "id$&tail$1"], cwd: "/ws" },
+    });
+    expect(call(inst, "runtime:resume-cmd", callFrame(contextual.id, {}, { seat }))).toMatchObject({
+      type: "answer",
+      value: { args: ["id$&tail$1", "read", "roots"], cwd: "/ws/s-000001" },
+    });
+    expect(call(inst, "runtime:resume-cmd", callFrame(contextual.id, {}))).toMatchObject({
+      type: "answer",
+      value: { args: ["id$&tail$1"], cwd: "/ws" },
+    });
+  });
+
+  it("answers null without a hook and refuses a malformed seat", () => {
+    expect(call(inst, "runtime:resume-cmd", callFrame(absent.id, {}, { seat }))).toMatchObject({
+      type: "answer",
+      value: null,
+    });
+    const bad = { ...seat, binding: { kind: "case" } };
+    expect(
+      call(inst, "runtime:resume-cmd", callFrame(contextual.id, {}, { seat: bad })),
+    ).toMatchObject({
+      type: "error",
+      code: "INVALID_INPUT",
     });
   });
 });

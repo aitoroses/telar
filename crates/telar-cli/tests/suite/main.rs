@@ -8,6 +8,7 @@ mod adopt_cli;
 mod advisory_checks;
 mod ask_reply;
 mod attach;
+mod attach_recovery;
 mod build_cli;
 mod case_checkpoint_proof;
 mod case_view_proof;

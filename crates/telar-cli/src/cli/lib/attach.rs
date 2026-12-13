@@ -1,27 +1,30 @@
 use super::acp_client::build_evidence;
 use super::config::{HostConfig, ProfileConfig};
 use super::context::{Context, seat_address};
-use super::draft::{OpenedTrail, TrailMode, close_plugins, engine_err, open_trail_from};
+use super::draft::{OpenedTrail, TrailMode, close_plugins, engine_err, open_trail_with};
 use super::home::{CliEnv, InstallationHome, files_for_dir};
 use super::host_runner::{attach_ok, granted_process};
+use super::refusal::render_refusal;
 use super::runner_impl::{RunnerRegistry, now_utc_ms};
 use super::seat_hold::{SeatHoldFile, claim_seat_hold, release_seat_hold, with_trail};
 use super::seat_state::{SeatGuard, guard_seat, is_seat_busy};
 use super::{Streams, completion, host::load_host_state};
-use super::{plugins::InstallationSource, refusal::render_refusal};
 use clap::Args;
 use clap_complete::engine::ArgValueCandidates;
+use core::cell::RefCell;
 use core::{slice, time::Duration};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use telar_core::protocol::{CaseId, NonEmptyString, data_map_to_value};
 use telar_core::seat::{SeatId, SeatKey, SeatPhase, SeatRecord};
 use telar_core::trail::{Work, WorkOutcome};
 use telar_powers::files::FilesError;
 use telar_powers::process::{CommandRequest, ExitCode, current_pid};
+use telar_scenario::plugin::PluginHost;
 use telar_std::host::{SeatRef, format_utc_iso, recorded_ref};
 
 #[derive(Args)]
@@ -167,7 +170,8 @@ fn wait_until_ready(h: &InstallationHome, sid: &SeatId, pid: u32) -> Result<Seat
 fn run_attach<E: Write>(args: &AttachArgs, env: &CliEnv, err: &mut E) -> Result<ExitCode, String> {
     let (home, dir, sid) = resolve_target(&args.seat, env)?;
     let loaded = load_host_state(&dir)?;
-    let mut trail = open_trail_from(&home, TrailMode::ReadWriteLazy, InstallationSource::None)?;
+    let plugins = Rc::new(RefCell::new(PluginHost::new(Some(&loaded.plugins))));
+    let mut trail = open_trail_with(&home, TrailMode::ReadWriteLazy, plugins, None)?;
     let reg = RunnerRegistry::new(&loaded.config, &home);
     let ac = AttachCtx {
         reg: &reg,
@@ -230,7 +234,11 @@ fn exec_attach(
     (sref, surface): (&SeatRef, &str),
     (base, hold): (&Value, &mut SeatHoldFile),
 ) -> Result<(), String> {
-    let res = ac.call(t, "runtime:resume-cmd", base.clone())?;
+    let mut resume = base.clone();
+    if let Some(m) = resume.as_object_mut() {
+        m.insert(String::from("seat"), json!(sref));
+    }
+    let res = ac.call(t, "runtime:resume-cmd", resume)?;
     if res.is_null() {
         return Err("ATTACH_UNSUPPORTED: the runtime has no resume command".into());
     }
