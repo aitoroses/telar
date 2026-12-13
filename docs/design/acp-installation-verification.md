@@ -944,7 +944,7 @@ The operator applied step 2a at 03:29:51 UTC and step 3a at 03:30:29 UTC. Both p
 | 19451 | 03:30:37.591 | chief-of-staff seat s-000475 bound, `binding.kind` `all` |
 | 19491 | 03:31:18.106 | s-000475 holder: `guild/runtime/acp/1`, `claude-primary`, `claude-opus-5-5`, session C1 |
 
-Neither move cut work. The last bb turn of the old chief seat ended at 03:28:43 UTC, before step 3a, and the last architect turn ended at 03:12:01 UTC. No architect seat has been bound since step 2a, so the architect's design turn on the runtime is still to come.
+Neither move cut work. The last bb turn of the old chief seat ended at 03:28:43 UTC, before step 3a, and the last architect turn ended at 03:12:01 UTC. The first architect seat after step 2a was bound at 03:45:16 UTC.
 
 The new chief seat's first three prompts ran on one adapter:
 
@@ -955,6 +955,15 @@ The new chief seat's first three prompts ran on one adapter:
 | 19508 | C1 turn 3 | 03:31:49.266 | 03:31:55.628 | `done` | `guild/runtime/acp/1@claude-primary` | c-000464 | 0.0503 |
 
 The host's seat file at 03:33:53 UTC read `{"completedTurns":3,"lastState":"idle","activePgid":3437823}` with session C1. `kill -0 -- -3437823` succeeded, and `ps` listed that group's `claude-agent-acp` and `claude` processes, all started at 03:30:37 UTC. The prompts do not overlap: each starts after the previous one ended. Between prompts, one adapter process group stays open with its `activePgid`, and C1 is the session `transcriptDir` names. The transcript is in the Claude project directory for the roots home.
+
+The first architect duties on the runtime:
+
+| Row (seq) | Seat, binding | Work | Started (UTC) | Ended (UTC) | Outcome | Profile | Answer | usd |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 19607 | s-000476, case c-000512 | A1 turn 1 | 03:45:19.186 | 03:51:48.296 | `done` | `guild/runtime/acp/1@claude-primary` | `Ready` on the architect reading c-000512 at 03:51:45.976 (seq 19600) | 1.2447 |
+| 19750 | s-000479, project telar | A2 turn 1 | 03:57:55.763 | 03:59:45.055 | `done` | `guild/runtime/acp/1@claude-primary` | `Design` on c-000517 at 03:59:36.819 (seq 19731), the host `--all` stop fix | 0.8329 |
+
+Each answer is recorded inside its turn's window, and each seat's holder names `claude-opus-5-5` with the turn's session. The architect's design turn on the runtime is proven. A second duty on the project seat's session A2 is still to come.
 
 ### Step 4: the dormant roles
 
@@ -985,6 +994,28 @@ The unit runs `telar host --all`. SIGTERM killed it (`ExecMainStatus=15`, exit b
 After `systemctl --user start telar-host`, the new host found the group gone, cleared the marker and reopened the chief on a new adapter group, 3659596, started at 03:53:54 UTC. The session was the same, C1. The host was ok on telar 6.35.1 and guild v0.58.0, and replay printed `REPLAY_OK` with 515 cases. No turn was in flight, so no work was cut. This is not the orderly restart that D2 requires. See [`telar host --all` dies on SIGTERM](#telar-host---all-dies-on-sigterm).
 
 The lead kept the chief on the runtime, because it recovered on the same session with no lost work, and recorded that decision on c-000455. Until a telar release fixes the stop, the operator does not stop or restart the host. Step 3 (the orderly restart) and step 5 (the bb-unavailable window, which needs two restarts) are pending that release, and the proof is not complete without them. Step 6 needs no restart and runs now.
+
+### Step 6: a User exchange from bb (D3)
+
+The question came from this builder seat, which runs on the runtime, during its own build turn:
+
+```sh
+telar ask 'P4 D3: is this question visible in your bb watch (status --surface guild/surface/bb/1)? Reply with telar reply and the words: seen in the bb watch.'
+```
+
+```text
+ASK_RECORDED s-000471 f-019515
+```
+
+The trail recorded it at 03:34:57.351 UTC as `input:telar.ask` (seq 19515). That turn was recorded at seq 19516 with outcome `asked` and 1.6710 USD. At 03:35 UTC, `telar -i telar status --json` listed it in `instances[0].inbox` as `{"id":"f-019515","seat":"s-000471","role":"builder","cases":["c-000464"]}`. It was still there after two more turns of this seat ended `done` at 03:55 and 03:58 UTC. Between the ask and the reply, the trail recorded 20 `work-recorded` rows from other seats and this one.
+
+The User answered at 03:59:45.094 UTC (seq 19747, `input:telar.reply`, `askId` `f-019515`). Before it was read, this seat's `telar show --json` held exactly that reply:
+
+```text
+{"replies":[{"id":"f-019747","askId":"f-019515","question":"P4 D3: is this question visible in your bb watch ...","answer":"P4 D3 reply: seen in the bb watch"}]}
+```
+
+`telar read f-019747` printed `READ_RECORDED f-019515 s-000471 f-019747 (1 entries)` (seq 19758, `input:telar.reply-read`). The inbox was then empty, and `replies` was `null`. The watch rows and the operator's two inbox samples follow below, as does the attach.
 
 ## Failures
 
