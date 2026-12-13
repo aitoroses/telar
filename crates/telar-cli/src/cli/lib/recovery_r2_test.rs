@@ -118,7 +118,7 @@ for raw in sys.stdin:
                 "turns": turns,
             });
             fs::write(&cfg, script.to_string()).unwrap();
-            let (input, output) = if name == "a" { (2, 10) } else { (3, 20) };
+            let (input, output) = if name == "a" { (18, 200) } else { (34, 200) };
             format!(
                 "{{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-{name}\", cfg: {{ executable: {:?}, args: [{:?}], pricing: {{ \"model-a\": {{ input: {input}, output: {output} }} }} }} }}",
                 dir.join("fake-acp").display().to_string(),

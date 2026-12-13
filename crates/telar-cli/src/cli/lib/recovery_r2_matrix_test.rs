@@ -51,6 +51,22 @@ mod matrix {
         rows.collect()
     }
 
+    fn assert_pinned(held: &Value, ctx: &str) {
+        let rows = held["charges"].as_array().unwrap();
+        let usd: Vec<Value> = rows
+            .iter()
+            .map(|r| serde_json::from_str::<Value>(r[2].as_str().unwrap()).unwrap())
+            .map(|e| e["readings"]["usd"].clone())
+            .collect();
+        assert_eq!(usd, [json!(0.0038), json!(0.0054)], "{ctx}: {held}");
+        let sessions: Vec<&Value> = rows.iter().map(|r| &r[5]).collect();
+        assert_eq!(
+            sessions,
+            [&json!("sess-a-s-000001"), &json!("sess-b-s-000001")],
+            "{ctx}"
+        );
+    }
+
     fn settled(t: &Team) -> Value {
         let errors = t.home.state_dir.join("runner-errors.json");
         let failure = errors.exists().then(|| read_json(&errors)[SEAT].clone());
@@ -200,11 +216,12 @@ mod matrix {
             (&rows[0][4], &rows[1][4]),
             (&json!(PROFILE_A), &json!(PROFILE_B))
         );
-        assert_ne!(rows[0][2], rows[1][2]);
+        assert_pinned(&held, "base");
         assert_eq!(held["seat"]["profileRetryAfterMs"][PROFILE_A], UNTIL);
         for step in STEPS {
             let tag = format!("r2m-limited-{step}");
             let held_after = converged(&tag, (&a, Some(&b)), step);
+            assert_pinned(&held_after, step);
             assert_eq!(held_after["charges"], held["charges"], "{step}");
             let deadline = &held_after["seat"]["profileRetryAfterMs"][PROFILE_A];
             assert_eq!(deadline, &json!(UNTIL), "{step}");
@@ -215,30 +232,38 @@ mod matrix {
     #[test]
     fn a_reordered_b_takes_the_next_turn_after_a_stop() {
         let (a, b) = ([limited(100)], [ended("end_turn", 100)]);
-        let t = team("r2m-reordered", (&a, Some(&b)), ("turn", 1));
-        crashed(&t, "ready", T0);
-        let config = fs::read_to_string(t.dir.join("telar.config.ts")).unwrap();
-        let listed = config.split("profiles: [").nth(1).unwrap();
-        let first = listed.split("}, {").next().unwrap();
-        edit_config(&t, &format!("{first}}}, "), "");
-        edit_config(&t, "] } } }", &format!(", {first}}}] }} }} }}"));
-        let err = try_passes(&t, &[T0 + 1_000]);
-        assert!(
-            !err.contains("CONFLICT") && !err.contains("PASS_FAILED"),
-            "{err}"
-        );
-        let held = settled(&t);
-        let rows = held["charges"].as_array().unwrap();
-        let ids: Vec<&Value> = rows.iter().map(|r| &r[0]).collect();
-        assert_eq!(
-            ids,
-            [
-                &json!("sess-a-s-000001:turn-1"),
-                &json!("sess-b-s-000001:turn-2")
-            ]
-        );
-        assert_eq!(held["seat"]["profileRetryAfterMs"][PROFILE_A], UNTIL);
-        assert_eq!(held["staged"], Value::Null);
+        for step in STEPS {
+            let t = team(
+                &format!("r2m-reordered-{step}"),
+                (&a, Some(&b)),
+                ("turn", 1),
+            );
+            crashed(&t, step, T0);
+            let config = fs::read_to_string(t.dir.join("telar.config.ts")).unwrap();
+            let listed = config.split("profiles: [").nth(1).unwrap();
+            let first = listed.split("}, {").next().unwrap();
+            edit_config(&t, &format!("{first}}}, "), "");
+            edit_config(&t, "] } } }", &format!(", {first}}}] }} }} }}"));
+            let err = try_passes(&t, &[T0 + 1_000]);
+            assert!(
+                !err.contains("CONFLICT") && !err.contains("PASS_FAILED"),
+                "{step}: {err}"
+            );
+            let held = settled(&t);
+            let rows = held["charges"].as_array().unwrap();
+            let ids: Vec<&Value> = rows.iter().map(|r| &r[0]).collect();
+            assert_eq!(
+                ids,
+                [
+                    &json!("sess-a-s-000001:turn-1"),
+                    &json!("sess-b-s-000001:turn-2")
+                ],
+                "{step}"
+            );
+            assert_pinned(&held, step);
+            assert_eq!(held["seat"]["profileRetryAfterMs"][PROFILE_A], UNTIL);
+            assert_eq!(held["staged"], Value::Null, "{step}");
+        }
     }
 
     fn edit_seat(t: &Team, edit: impl FnOnce(&mut Value)) {
