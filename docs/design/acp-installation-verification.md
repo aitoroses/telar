@@ -844,6 +844,104 @@ All five turns carry the same session. Between turns, the seat's `seats/<seat>.j
 
 The chief of staff checked the lead's answers on the trail with `telar case <case> --story --all`: the same lead seat answered on c-000406 at 18:31:12 UTC, and authorized `go` on c-000414 at 19:13:47 UTC. The lead answers on the runtime, and its turns carry outcome, profile, session and usd. Part 6c holds.
 
+## Part 9 P4: every automated role on the runtime (2026-12-13)
+
+This part records the operator cutover that c-000455 D4 and D5 make the gate for removing the bb runner (outcome c-000464). The host operator changes the live installation; seats only read it. Each step lists its UTC time, versions, command, observed output, trail sequence and verdict. Sessions are named by alias: L1 is the lead seat's session.
+
+### Step 0: baseline (03:12 UTC)
+
+Before the window, `telar -i telar status --json` and `telar -i telar replay` from a seat with `TELAR_SEAT` unset:
+
+```text
+{"name":"telar","host":"ok","telarVersion":"6.33.0","installName":"guild","installVersion":"v0.57.8"}
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 507 cases, 19293 entries
+```
+
+The guild spec on the trail (`0b06328357d4`) declares twelve roles. Their effective seating from the host's `telar.config.ts`:
+
+| Role | Seating | Runs on | Seated since the 12-12 spec adoption |
+| --- | --- | --- | --- |
+| user | `manual: true` | the User | no |
+| builder, verifier, reviewer, lead | `mode: "turn"`, `profiles` | `guild/runtime/acp/1` | yes |
+| architect | default `seating.runner` | `guild/runner/bb/1`, routed to `astra` | yes |
+| chief-of-staff | default `seating.runner` | `guild/runner/bb/1`, routed to `astra` | yes, one seat for the whole installation |
+| area, area-architect, topic | default `seating.runner` | `guild/runner/bb/1` | never seated on this installation |
+| gardener, retro | none | guild refuses a host seat (see [Step 4](#step-4-the-dormant-roles-staged)) | never seated on this installation |
+
+The `seat-bound` counts per role come from a read-only query on the trail. `astra` is a `codex` account with no ACP profile and no price table.
+
+### Step 1: telar 6.35.1 and guild v0.58.0 (03:23 UTC)
+
+The operator stopped the host at 03:23:00 UTC, upgraded telar from 6.33.0 to 6.35.1, changed the guild import from v0.57.8 to v0.58.0 and updated the lock, and started the host again. The operator's report:
+
+```text
+UPGRADED 6.33.0 -> 6.35.1; guild v0.57.8 -> v0.58.0
+CHECKED telar (3 scenarios, replay ok)
+host ok 6.35.1 guild v0.58.0
+REPLAY_OK 510 cases, 19377 entries
+```
+
+The host's pass log (`host-passes.sqlite`, read-only) brackets the stop:
+
+| Pass | UTC | Runner spawns | Trail head |
+| --- | --- | --- | --- |
+| 12538, the last on 6.33.0 | 03:22:55.690 | 1 | 19376 |
+| 12539, the first on 6.35.1 | 03:23:08.740 | 2 | 19377 |
+
+The trail has no `spec-adopted` or `rules-adopted` entry at the upgrade. Its spec hash is still `0b06328357d4`, which was adopted at seq 15936 on 2026-12-12, so v0.58.0 changes no protocol and no roster. A check from a seat after the restart agreed:
+
+```text
+{"telarVersion":"6.35.1","installName":"guild","installVersion":"v0.58.0","host":"ok"}
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 511 cases, 19424 entries
+```
+
+The stop cut one lead turn. Pass 12538 started it on session L1 one second before the stop. In L1's native transcript, the prompt arrives at 03:22:56.881 UTC and the turn's one model call returns at 03:22:59.740 UTC with a tool call. After the restart, at 03:23:09.495 UTC, the adapter wrote that tool call's result as `Tool call interrupted: the session ended before this call's result was recorded`. The trail has no `work-recorded` row for the cut turn. The next lead turn picked up the same debts on the same session:
+
+| Row (seq) | Work | Started (UTC) | Ended (UTC) | Outcome | Profile | Cases | usd |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 19307 | L1 turn 41 | 03:13:25.692 | 03:13:49.698 | `done` | `guild/runtime/acp/1@claude-primary` | c-000464 | 0.3015 |
+| none | cut turn | 03:22:56 | 03:23:00 | not recorded | | | |
+| 19393 | L1 turn 42 | 03:23:08.475 | 03:24:37.555 | `done` | `guild/runtime/acp/1@claude-primary` | c-000464, c-000492 | 0.6702 |
+
+Turn 42 is the first turn after the upgrade. It ran on the same session as turn 41, and its first `telar show` listed the lead debt that was still open on c-000455. The cut turn's single model call used 2 input, 2,594 cache-write, 218,840 cache-read and 327 output tokens. At the configured `claude-opus-5-5` rates (4, 5, 0.2 and 20 USD per million tokens) that is 0.0633 USD, and no row records it. See [A turn cut by a host stop is not recorded](#a-turn-cut-by-a-host-stop-is-not-recorded).
+
+Verdict: the installation runs telar 6.35.1 and guild v0.58.0, replay is clean, and the lead's debts survived the stop. The cut turn is open as a failure.
+
+### Steps 2 and 3: architect, then chief-of-staff (staged)
+
+The builder drafted each step as a patch against the host's config directory. Each patch is checked by `telar check` on a copy of the host files whose config, state and data homes are scratch directories, so nothing registers against the live installation. Step 2 adds an `architect` list to `acpProfiles` in `accounts.ts` and exports `claudeProfile`. Step 3 seats the chief of staff in `installations/telar/telar.config.ts`:
+
+```ts
+surfaces: { "guild/surface/bb/1": {} },
+"chief-of-staff": {
+  mode: "live",
+  surface: "guild/surface/bb/1",
+  profiles: [chiefProfile("claude-primary"), chiefProfile("claude-seedtag")],
+},
+```
+
+`chiefProfile` is the account's `opus` profile with `resumeCmd: ["claude", "--resume", "{session}"]`, plus a `transcriptDir`. The chief's seat is bound to the whole installation (`binding.kind` `all`), so its turns and `telar attach` run in the roots home. The `transcriptDir` is that account's Claude project directory for the roots home. `resumeCmd` inherits the profile's `env`, so the seedtag profile resumes with its own `CLAUDE_CONFIG_DIR`.
+
+Each step has two routing variants:
+
+| Variant | Architect | Chief of staff | `telar check` |
+| --- | --- | --- | --- |
+| opus first | `claude-primary` then `claude-seedtag`, both `opus` | the same | `CHECKED telar (3 scenarios, replay ok)` |
+| astra first | `astra`, then the two `opus` profiles | the same | refused with `CONFIG_TYPES` until the provider's three published astra rates are filled in; with placeholder rates, `CHECKED` |
+
+The astra-first chief cannot pass D3. `codex-acp` writes a session's transcript as `sessions/<yyyy>/<mm>/<dd>/rollout-<time>-<session>.jsonl`, and `acpRuntime` reads `<transcriptDir>/<session>.jsonl`, so an attach on an astra session has no transcript to price. The chief needs a Claude profile for the attach proof.
+
+### Step 4: the dormant roles (staged)
+
+D1 moves every uncovered automated role. The step-4 patch seats `area`, `area-architect` and `topic` on the two `opus` profiles in turn mode and removes `runner: "guild/runner/bb/1"` from `seating`. It applies after step 3, and `telar check` passes. `gardener` and `retro` stay out. Guild refuses both in `seating.roles`:
+
+```text
+error: seating.roles.retro: Investigation requires isolation from credentials, network and host workspaces. (Remove the role from machine.roles and seating.roles, or use a manual seat.)
+seating.roles.gardener: Investigation requires isolation from credentials, network and host workspaces. (Remove the role from machine.roles and seating.roles, or use a manual seat.) (CHECK_FAILED)
+```
+
+Neither role has been seated on this installation, and its retro and garden settings are not configured.
+
 ## Failures
 
 ### Reviewer turn timed out after 60 s (change 2 reverted)
@@ -927,3 +1025,7 @@ Two things combine:
 2. When that next turn ended, the question left the inbox, although the User had not answered it.
 
 An agent that asks the User after reading the word that prompted it, which is the normal order, therefore loses its question within one turn. This needs an engine change: a question stays in the inbox until it is answered or withdrawn, and a read recorded before the ask does not re-wake the seat. It is escalated, not fixed in this record.
+
+### A turn cut by a host stop is not recorded
+
+At the step-1 stop of [Part 9 P4](#part-9-p4-every-automated-role-on-the-runtime-2026-12-13), the 6.33.0 host stopped one second into a lead turn. The trail has no `work-recorded` row for that turn, and its model call (0.0633 USD at the configured rates) is not charged anywhere. The next turn on the same session did the work, so no debt was lost. Two earlier stops also cut a runtime turn ([Upgrade to telar 6.31.3 and guild v0.57.4](#upgrade-to-telar-6313-and-guild-v0574), [Changes 6 and 7 applied](#changes-6-and-7-applied)). Each later step records whether it stops the host with a turn in flight.
