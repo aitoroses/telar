@@ -410,7 +410,7 @@ The window ran from 15:55 to 16:46 UTC on telar 6.41.0 and guild v0.63.0, with n
 
 Not passed. Of the 29 clauses, 28 are met. One stays open:
 
-- **Part 7, the attached turn's cost:** both attach rows are recorded on the right session with no `usd`. A Claude turn seat's transcript lives under its own worktree, which no profile `cfg.transcriptDir` can name. Outcome c-000668, which was to price terminal attaches for Claude worktrees and Codex dated sessions, was stopped unmerged, with #679 still open. The clause stays open until a pricing change is released, rolled out and shown by one priced attach.
+- **Part 7, the attached turn's cost:** both attach rows are recorded on the right session with no `usd`. A Claude turn seat's transcript lives under its own worktree, which no profile `cfg.transcriptDir` can name. The last attempt was outcome c-000668 ([#679](https://github.com/aitoroses/telar/pull/679), unmerged), which was to price terminal attaches for Claude worktrees and Codex dated sessions. It was stopped by escalation because its readings kept finding paths that priced malformed or ambiguous transcripts: unusable Claude identities, contradictory Codex repeats, null counters priced as zero, skipped blank records, and a charge doubled by an unidentified usage row. A future pricing outcome can start from #679 and those findings. The clause stays open until a pricing change is released, rolled out and shown by one priced attach.
 
 Deviations, none of which fails a clause:
 
