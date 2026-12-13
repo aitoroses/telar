@@ -86,8 +86,9 @@ jobs:
           skip-github-release: true
       - id: merge
         name: Merge the release PR
-        if: steps.gate.outputs.go == 'true' || steps.pending.outputs.commit
+        if: steps.gate.outputs.go == 'true' || steps.pending.outputs.commit || github.event_name == 'workflow_run'
         env:
+          GO: ${{ steps.gate.outputs.go }}
           PENDING: ${{ steps.pending.outputs.commit }}
           PR: ${{ steps.release.outputs.pr }}
           MAJOR_COMPAT: ${{ inputs.major_compat }}
@@ -171,6 +172,10 @@ jobs:
                 report refused "#$number check-guild commit status on $head is $status; refusing to merge"
                 exit 0
               fi
+            fi
+            if [ "$GO" != true ]; then
+              report waiting "#$number waits for green ci.yml on main's head $SHA"
+              exit 0
             fi
             fresh_pr="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json headRefOid,title)"
             fresh_head="$(jq -r '.headRefOid // empty' <<<"$fresh_pr")"

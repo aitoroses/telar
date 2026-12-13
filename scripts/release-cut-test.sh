@@ -201,6 +201,7 @@ rerun="$work/release-rerun.sh"
 head_step="$work/release-head.sh"
 pending_step="$work/release-pending.sh"
 report_step="$work/release-report.sh"
+gate_step="$work/release-gate.sh"
 {
   printf '%s\n' '#!/usr/bin/env bash' 'set -e' 'COMMIT="${1:-}"'
   yq -r '.jobs.release.steps[] | select(.id == "dispatch") | .run' "$repo/.github/workflows/release-pr.yml"
@@ -229,11 +230,15 @@ report_step="$work/release-report.sh"
   printf '%s\n' '#!/usr/bin/env bash' 'set -e'
   yq -r '.jobs.release.steps[] | select(.name == "Report the release PR merge") | .run' "$repo/.github/workflows/release-pr.yml"
 } >"$report_step" &
+{
+  printf '%s\n' '#!/usr/bin/env bash' 'set -e'
+  yq -r '.jobs.release.steps[] | select(.id == "gate") | .run' "$repo/.github/workflows/release-pr.yml"
+} >"$gate_step" &
 wait
-chmod +x "$cut" "$merge_step" "$report_status" "$rerun" "$head_step" "$pending_step" "$report_step"
+chmod +x "$cut" "$merge_step" "$report_status" "$rerun" "$head_step" "$pending_step" "$report_step" "$gate_step"
 
 run_url="https://github.com/aitoroses/telar/actions/runs/123"
-export PATH="$work/bin:$PATH" GITHUB_REPOSITORY=aitoroses/telar RUN_URL="$run_url"
+export PATH="$work/bin:$PATH" GITHUB_REPOSITORY=aitoroses/telar RUN_URL="$run_url" GO=true
 
 fail() { echo "release-cut test failed: $1" >&2; exit 1; }
 old=0000000000000000000000000000000000000000
@@ -257,7 +262,7 @@ report_on() {
 dispatches() { grep -c '^workflow run' "$state/calls" || true; }
 has_ref() { grep -qxF "refs/heads/release-cut/$1" "$state/refs"; }
 
-release_pr() {
+pr_state() {
   rm -rf "$state"
   mkdir "$state"
   echo "$1" >"$state/main"
@@ -265,18 +270,26 @@ release_pr() {
   echo "$pr_merge" >"$state/merged"
   echo "$2" >"$state/manifest.$SHA"
   echo "$3" >"$state/manifest.$pr_head"
-  echo "$6" >"$state/parent.$pr_head"
+  echo "$4" >"$state/parent.$pr_head"
   local default_runs='[{"status":"completed","conclusion":"success"}]'
   local default_status='{"state":"success","statuses":[{"context":"check-guild","state":"success"}]}'
-  printf '%s\n' "${7:-$default_runs}" >"$state/runs.${release_branch//\//_}.$pr_head"
-  printf '%s\n' "${8:-$default_status}" >"$state/status.$pr_head"
-  if [ "${9+x}" = x ]; then printf '%s\n' "$9" >"$state/title"; fi
+  printf '%s\n' "${5:-$default_runs}" >"$state/runs.${release_branch//\//_}.$pr_head"
+  printf '%s\n' "${6:-$default_status}" >"$state/status.$pr_head"
   : >"$state/calls"
   : >"$sec/summary"
   : >"$sec/output"
-  PENDING="" PR='{"number":7}' MAJOR_COMPAT="$4" MAJOR_COMPAT_SHA="$5" GITHUB_OUTPUT="$sec/output" "$merge_step" || fail "the merge step stopped with exit $?, after: $(calls)"
+}
+
+merge_now() {
+  PENDING="" PR='{"number":7}' MAJOR_COMPAT="$1" MAJOR_COMPAT_SHA="$2" GITHUB_OUTPUT="$sec/output" "$merge_step" || fail "the merge step stopped with exit $?, after: $(calls)"
   outcome_is "$(out outcome)" && [[ "$(out outcome)" =~ ^(merged|waiting|refused)$ ]] ||
     fail "every merge path states one outcome and its reason as the summary, got: $(cat "$sec/output") / $(cat "$sec/summary")"
+}
+
+release_pr() {
+  pr_state "$1" "$2" "$3" "$6" "${7:-}" "${8:-}"
+  if [ "${9+x}" = x ]; then printf '%s\n' "$9" >"$state/title"; fi
+  merge_now "$4" "$5"
 }
 
 section_dispatch() {
@@ -459,20 +472,9 @@ section_merge_runs() {
   [ "$(cat "$sec/report")" = "::warning title=release PR::#7 ci.yml on $pr_head concluded failure; refusing to merge" ] ||
     fail "AN: report on a tick: $(cat "$sec/report")"
 
-  rm -rf "$state"
-  mkdir "$state"
-  echo "$SHA" >"$state/main"
-  echo "$pr_head" >"$state/head"
-  echo "$pr_merge" >"$state/merged"
-  echo 3.0.0 >"$state/manifest.$SHA"
-  echo 3.1.0 >"$state/manifest.$pr_head"
-  echo "$SHA" >"$state/parent.$pr_head"
+  pr_state "$SHA" 3.0.0 3.1.0 "$SHA" '[]'
   printf '%s\n' '[{"status":"completed","conclusion":"success"}]' >"$state/runs.${release_branch//\//_}.$old"
-  : >"$state/calls"
-  : >"$sec/summary"
-  : >"$sec/output"
-  PENDING="" PR='{"number":7}' MAJOR_COMPAT=false MAJOR_COMPAT_SHA="" GITHUB_OUTPUT="$sec/output" "$merge_step" ||
-    fail "AO: merge step stopped with exit $?"
+  merge_now false ""
   [ "$(calls)" = "workflow run ci.yml --ref $release_branch" ] ||
     fail "AO: green ci.yml on stale head $old must not satisfy $pr_head, want ci.yml dispatch, got: $(calls)"
   [ -z "$(out commit)" ] && outcome_is waiting ||
@@ -515,6 +517,79 @@ section_merge_runs() {
     fail "AT: passing workflow_dispatch run must emit commit=$pr_merge, got: $(cat "$sec/output")"
 }
 
+section_workflow_run() {
+  export SHA="$parent"
+  completion() {
+    pr_state "$SHA" 3.0.0 3.1.0 "$SHA" "[{\"status\":\"completed\",\"conclusion\":\"$1\"}]"
+    if [ -n "$2" ]; then echo "$2" >"$state/ci.$SHA"; fi
+  }
+  runs_if() {
+    local expr
+    expr="$(yq -r ".jobs.release.steps[] | select(.id == \"$1\" or .name == \"$1\") | .if" "$repo/.github/workflows/release-pr.yml")"
+    EXPR="$expr" node -e '
+      const ctx = {
+        "github.event_name": "workflow_run",
+        "steps.gate.outputs.go": process.env.GATE_GO,
+        "steps.pending.outputs.commit": "",
+        "steps.merge.outcome": process.env.MERGE_OUTCOME,
+      };
+      const js = process.env.EXPR.replace(/^\$\{\{|\}\}$/g, "")
+        .replace(/always\(\)/g, "true")
+        .replace(/[a-z_]+(\.[a-z_]+)+/g, (m) => JSON.stringify(ctx[m] ?? ""))
+        .replace(/(!=|==)/g, "$1=");
+      process.exit(new Function(`return (${js});`)() ? 0 : 1);
+    '
+  }
+  run_completion() {
+    : >"$state/calls"
+    : >"$sec/summary"
+    : >"$sec/output"
+    : >"$sec/gate"
+    : >"$sec/report"
+    EVENT=workflow_run GITHUB_OUTPUT="$sec/gate" "$gate_step" || fail "$1: the gate stopped with exit $?"
+    export GATE_GO="$(sed -n 's/^go=//p' "$sec/gate")" MERGE_OUTCOME=skipped
+    if runs_if merge; then
+      MERGE_OUTCOME=success
+      GO="$GATE_GO" PENDING="" PR='{"number":7}' MAJOR_COMPAT=false MAJOR_COMPAT_SHA="" GITHUB_OUTPUT="$sec/output" "$merge_step" ||
+        fail "$1: the merge step stopped with exit $?, after: $(calls)"
+    fi
+    reported=0
+    runs_if "Report the release PR merge" || return 0
+    report_on workflow_run "$2" || reported=$?
+  }
+  for conclusion in failure cancelled; do
+    completion "$conclusion" ""
+    run_completion "CA ($conclusion)" "$pr_head"
+    [ "$(cat "$sec/gate")" = "go=false" ] || fail "CA ($conclusion): main's CI is still running, want go=false, got: $(cat "$sec/gate")"
+    [ -z "$(calls)" ] && [ -z "$(out commit)" ] && outcome_is refused &&
+      [ "$(cat "$sec/summary")" = "release: #7 ci.yml on $pr_head concluded $conclusion; refusing to merge" ] ||
+      fail "CA ($conclusion): a $conclusion head while main's CI runs, want no merge and outcome refused, got: $(calls) / $(cat "$sec/output")"
+    [ "$reported" != 0 ] ||
+      fail "CA ($conclusion): the run the $conclusion head's own CI completion started must fail, got exit 0: $(cat "$sec/report")"
+    [ "$(cat "$sec/report")" = "::error title=release PR::#7 ci.yml on $pr_head concluded $conclusion; refusing to merge" ] ||
+      fail "CA ($conclusion): report: $(cat "$sec/report")"
+  done
+
+  completion success ""
+  run_completion "CB" "$pr_head"
+  [ -z "$(calls)" ] && [ -z "$(out commit)" ] && outcome_is waiting &&
+    [ "$(cat "$sec/summary")" = "release: #7 waits for green ci.yml on main's head $SHA" ] ||
+    fail "CB: a green head while main's CI runs, want no status, no merge and outcome waiting, got: $(calls) / $(cat "$sec/output") / $(cat "$sec/summary")"
+  [ "$reported" = 0 ] || fail "CB: a waiting head must not fail its own run, got: $(cat "$sec/report")"
+
+  echo success >"$state/ci.$SHA"
+  run_completion "CC" "$SHA"
+  [ "$(cat "$sec/gate")" = "go=true" ] || fail "CC: main's CI completed green, want go=true, got: $(cat "$sec/gate")"
+  [ "$(calls)" = "$merged_calls" ] && [ "$(out commit)" = "$pr_merge" ] && outcome_is merged ||
+    fail "CC: main's completion after a green head, want pr-title success then merge at $pr_head, got: $(calls) / $(cat "$sec/output")"
+  [ "$reported" = 0 ] || fail "CC: a merged head must not fail the run, got: $(cat "$sec/report")"
+
+  completion success failure
+  run_completion "CD" "$SHA"
+  [ "$(cat "$sec/gate")" = "go=false" ] && [ -z "$(calls)" ] && outcome_is waiting ||
+    fail "CD: a green head on a red main, want no merge and outcome waiting, got: $(cat "$sec/gate") / $(calls) / $(cat "$sec/output")"
+}
+
 section_merge_status() {
   export SHA="$parent"
   mkdir -p "$state"
@@ -554,23 +629,9 @@ section_merge_status() {
   [ "$(out commit)" = "$pr_merge" ] ||
     fail "AX: green run with check-guild status must emit commit=$pr_merge, got: $(cat "$sec/output")"
 
-  rm -rf "$state"
-  mkdir "$state"
-  echo "$SHA" >"$state/main"
-  echo "$pr_head" >"$state/head"
-  echo "$pr_merge" >"$state/merged"
-  echo 3.0.0 >"$state/manifest.$SHA"
-  echo 3.1.0 >"$state/manifest.$pr_head"
-  echo "$SHA" >"$state/parent.$pr_head"
-  echo "chore(main): release 3.1.0" >"$state/title"
-  printf '%s\n' '[{"status":"completed","conclusion":"success"}]' >"$state/runs.${release_branch//\//_}.$pr_head"
-  printf '%s\n' '{"state":"success","statuses":[{"context":"check-guild","state":"success"}]}' >"$state/status.$pr_head"
+  pr_state "$SHA" 3.0.0 3.1.0 "$SHA"
   printf 'echo "chore(Main): edited after initial read" >"%s/title"\n' "$state" >"$state/before.after_initial_pr_view"
-  : >"$state/calls"
-  : >"$sec/summary"
-  : >"$sec/output"
-  PENDING="" PR='{"number":7}' MAJOR_COMPAT=false MAJOR_COMPAT_SHA="" GITHUB_OUTPUT="$sec/output" "$merge_step" ||
-    fail "BC: merge step stopped with exit $?"
+  merge_now false ""
   [ "$(calls)" = "status $pr_head pr-title failure $run_url" ] ||
     fail "BC: title edited to invalid after earlier read must re-read fresh title, post pr-title failure, and refuse merge, got: $(calls)"
   [ -z "$(out commit)" ] ||
@@ -578,23 +639,9 @@ section_merge_status() {
   [ "$(cat "$sec/summary")" = "release: #7 title is not a Conventional Commit; refusing to merge" ] ||
     fail "BC: summary: $(cat "$sec/summary")"
 
-  rm -rf "$state"
-  mkdir "$state"
-  echo "$SHA" >"$state/main"
-  echo "$pr_head" >"$state/head"
-  echo "$pr_merge" >"$state/merged"
-  echo 3.0.0 >"$state/manifest.$SHA"
-  echo 3.1.0 >"$state/manifest.$pr_head"
-  echo "$SHA" >"$state/parent.$pr_head"
-  echo "chore(main): release 3.1.0" >"$state/title"
-  printf '%s\n' '[{"status":"completed","conclusion":"success"}]' >"$state/runs.${release_branch//\//_}.$pr_head"
-  printf '%s\n' '{"state":"success","statuses":[{"context":"check-guild","state":"success"}]}' >"$state/status.$pr_head"
+  pr_state "$SHA" 3.0.0 3.1.0 "$SHA"
   printf 'echo "%s" >"%s/head"\n' "$next" "$state" >"$state/before.after_initial_pr_view"
-  : >"$state/calls"
-  : >"$sec/summary"
-  : >"$sec/output"
-  PENDING="" PR='{"number":7}' MAJOR_COMPAT=false MAJOR_COMPAT_SHA="" GITHUB_OUTPUT="$sec/output" "$merge_step" ||
-    fail "BD: merge step stopped with exit $?"
+  merge_now false ""
   [ -z "$(calls)" ] ||
     fail "BD: PR head moving after earlier gates must post no status and refuse merge, got: $(calls)"
   [ -z "$(out commit)" ] ||
@@ -901,20 +948,8 @@ section_pending() {
     fail "AJ: head step stopped with exit $?"
   [ "$(cat "$sec/output")" = "cut=true" ] || fail "AJ: freshly merged pending PR must cut via REST pulls, got: $(cat "$sec/output")"
 
-  rm -rf "$state"
-  mkdir "$state"
-  echo "$parent" >"$state/main"
-  echo "$pr_head" >"$state/head"
-  echo "$pr_merge" >"$state/merged"
-  echo 3.0.0 >"$state/manifest.$parent"
-  echo 3.1.0 >"$state/manifest.$pr_head"
-  echo "$parent" >"$state/parent.$pr_head"
-  printf '%s\n' '[{"status":"completed","conclusion":"success"}]' >"$state/runs.${release_branch//\//_}.$pr_head"
-  printf '%s\n' '{"state":"success","statuses":[{"context":"check-guild","state":"success"}]}' >"$state/status.$pr_head"
+  SHA="$parent" pr_state "$parent" 3.0.0 3.1.0 "$parent"
   printf '[{"number":5,"labels":[{"name":"other"}]},{"number":7,"labels":[{"name":"autorelease: pending"}]}]\n' >"$state/pulls.open.json"
-  : >"$state/calls"
-  : >"$sec/summary"
-  : >"$sec/output"
   SHA="$parent" PENDING="" PR="" MAJOR_COMPAT=false MAJOR_COMPAT_SHA="" GITHUB_OUTPUT="$sec/output" "$merge_step" ||
     fail "AK: merge fallback via REST pulls stopped with exit $?"
   [ "$(calls)" = "$merged_calls" ] || fail "AK: merge fallback must find open pending PR #7 via REST pulls, post pr-title success, and merge, got: $(calls)"
@@ -922,7 +957,7 @@ section_pending() {
 }
 
 pids=()
-for fn in section_dispatch section_merge_gates section_merge_runs section_merge_status section_merge_titles_bad section_merge_titles_good section_rerun section_head section_pending; do
+for fn in section_dispatch section_merge_gates section_merge_runs section_workflow_run section_merge_status section_merge_titles_bad section_merge_titles_good section_rerun section_head section_pending; do
   (
     sec="$work/$fn"
     state="$sec/state"
@@ -944,4 +979,4 @@ for entry in "${pids[@]}"; do
 done
 [ "$failed" -eq 0 ] || exit 1
 
-echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; pending, merge, dispatch, and head read release PRs from strongly-consistent REST pulls (never Search-backed pr list) ignoring closed-unmerged, empty-sha, and tagged PRs while immediately dispatching and cutting a freshly merged pending release PR; steps.merge verifies Conventional Commit PR titles and posts commit status pr-title (success before merging, failure without merging on invalid titles) for both telar and unchecked callers; minor cuts dispatch and cut with no assessment, major cuts wait in both dispatch and head unless MAJOR_COMPAT=true pins the exact cut commit (even when main advances after the merge-step read), failed or invalid manifest lookups refuse merge, dispatch, and cut under bash -e without pipefail, merge-time holds remain as an early signal, jobs.release still runs on check-guild failure mapping missing evidence to false, and any merge skips when main moved past the verified commit; a release or workflow PR whose newest ci.yml run never started, whatever its conclusion, gets one rerun, or one ci.yml dispatch when GitHub refuses it or the run waits for approval (action_required), and stays red after that, and a retry that fails keeps the other PRs' retries and the merge of green workflow PRs and fails the step after them; steps.merge states merged, waiting or refused with its reason on every path, and the report step fails only the workflow_run run of a refused head's own CI completion and warns on main's completion and on a tick"
+echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; pending, merge, dispatch, and head read release PRs from strongly-consistent REST pulls (never Search-backed pr list) ignoring closed-unmerged, empty-sha, and tagged PRs while immediately dispatching and cutting a freshly merged pending release PR; steps.merge verifies Conventional Commit PR titles and posts commit status pr-title (success before merging, failure without merging on invalid titles) for both telar and unchecked callers; minor cuts dispatch and cut with no assessment, major cuts wait in both dispatch and head unless MAJOR_COMPAT=true pins the exact cut commit (even when main advances after the merge-step read), failed or invalid manifest lookups refuse merge, dispatch, and cut under bash -e without pipefail, merge-time holds remain as an early signal, jobs.release still runs on check-guild failure mapping missing evidence to false, and any merge skips when main moved past the verified commit; a release or workflow PR whose newest ci.yml run never started, whatever its conclusion, gets one rerun, or one ci.yml dispatch when GitHub refuses it or the run waits for approval (action_required), and stays red after that, and a retry that fails keeps the other PRs' retries and the merge of green workflow PRs and fails the step after them; steps.merge states merged, waiting or refused with its reason on every path, and the report step fails only the workflow_run run of a refused head's own CI completion and warns on main's completion and on a tick, also when main's CI is still running, and merges a green head only once main's head is green"
