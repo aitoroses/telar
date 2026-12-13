@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.36.0](https://github.com/aitoroses/telar/compare/v6.35.4...v6.36.0) (2026-12-13)
+
+
+### Features
+
+* **host:** read staged ACP completions as a per-seat barrier ([#544](https://github.com/aitoroses/telar/issues/544) R2a) ([#653](https://github.com/aitoroses/telar/issues/653)) ([c956ed1](https://github.com/aitoroses/telar/commit/c956ed1f11fb39b939239700e47646e96c0a6a14))
+
 ## [6.35.4](https://github.com/aitoroses/telar/compare/v6.35.3...v6.35.4) (2026-12-13)
 
 
