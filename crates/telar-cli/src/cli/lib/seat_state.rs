@@ -48,16 +48,25 @@ pub(super) fn write_seat_state_while(
     state.replace_string(&rel, &text).map_err(state_err)
 }
 
+pub(super) fn with_seat_held(
+    home: &InstallationHome,
+    seat: &str,
+    remove: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let state = home.state_files()?;
+    state.ensure_root().map_err(state_err)?;
+    let (held, lock) = hold_seat(&state, seat)?;
+    let removed = remove().and_then(|()| state.remove_file(&lock).map(drop).map_err(state_err));
+    drop(held);
+    removed
+}
+
+pub(super) fn clean_seat(home: &InstallationHome, seat: &str) -> Result<(), String> {
+    with_seat_held(home, seat, || home.clean_seat_private_state(seat))
+}
+
 pub(super) fn remove_seat_state(home: &InstallationHome, seat: &str) -> Result<(), String> {
     let state = home.state_files()?;
-    let file = format!("seats/{seat}.json");
-    if !state.probe_exists(&file).map_err(state_err)? {
-        return Ok(());
-    }
-    let (held, lock) = hold_seat(&state, seat)?;
-    let removed = state
-        .remove_file(&file)
-        .and_then(|_| state.remove_file(&lock));
-    drop(held);
+    let removed = state.remove_file(&format!("seats/{seat}.json"));
     removed.map(drop).map_err(state_err)
 }

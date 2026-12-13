@@ -3,14 +3,18 @@ mod tests {
     use super::super::Streams;
     use super::super::args::Format;
     use super::super::config_update::cmd_update;
+    use super::super::crash_seam_test::crash_seam::{GateAt, GroupGoneGate, set_gate_for};
     use super::super::draft::{TrailMode, open_home_trail};
     use super::super::home::{CliEnv, InstallationHome, Terminal};
     use super::super::host::{HostSession, ensure_trail_initialized, load_host_state};
+    use super::super::host_runner_test::unresolved_launch_crash::add_machine;
     use super::super::seat_hold::with_trail;
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::thread;
     use telar_core::protocol::NonEmptyString;
     use telar_core::seat::SeatId;
     use telar_core::trail::{Fact, TrailStore as _, Work, WorkOutcome};
@@ -810,5 +814,54 @@ for raw in sys.stdin:
         let again = &read_json(&errors)[SEAT];
         assert_eq!(again["consecutiveFailures"], 2, "{again}");
         assert_eq!(again["firstFailedAtMs"], failed["firstFailedAtMs"]);
+    }
+
+    #[test]
+    fn a_limited_launch_whose_lease_deadline_differs_blocks_and_keeps_the_lease() {
+        let t = team(
+            "lease-deadline",
+            &[limited(TA, 100), ended("end_turn", 200)],
+            None,
+            1,
+        );
+        let (_machine, at) = add_machine(t.dir.parent().unwrap(), &t.env, &t.dir);
+        edit_config(
+            &t,
+            "reviewer: { mode:",
+            "reviewer: { machine: \"machine\", mode:",
+        );
+        edit_config(&t, "acct-a", "acct-u");
+        let ((reached, gone), (release, held)) = (mpsc::channel(), mpsc::channel());
+        let at_gone = GateAt::GroupGone;
+        let gate = GroupGoneGate {
+            at: at_gone,
+            reached,
+            release: held,
+        };
+        set_gate_for(t.dir.join("fake-acp").display().to_string(), gate);
+        let held = thread::scope(|s| {
+            let run = s.spawn(|| passes(&t, &[at]));
+            gone.recv().unwrap();
+            let held = read_json(&state_file(&t, "seats"))["lease"].clone();
+            release.send(()).unwrap();
+            drop(run.join().unwrap());
+            held
+        });
+        assert!(held.is_object(), "{held}");
+        assert_eq!(ids(&t), ["sess-a:turn-1"]);
+        let [state, _] = files(&t);
+        let saved = &state["profileRetryAfterMs"]["telar.std/runtime/acp/1@acct-u"];
+        let saved: i64 = serde_json::from_value(saved.clone()).unwrap();
+        seed_working(&t, 0, &launch_record(&t, 0), 0);
+        edit_json(&state_file(&t, "seats"), |s| {
+            s["lease"] = held;
+            s["lease"]["limitedUntil"] = json!(saved + 1);
+        });
+        let before = files(&t);
+        let unsaved = "sess-a:turn-1 was limited and its cooldown was not saved";
+        for err in [at + 10_000, at + 20_000].map(|at| passes(&t, &[at])) {
+            assert_blocked(&t, &before, &err, unsaved);
+        }
+        assert_eq!(ids(&t).len(), 1);
     }
 }

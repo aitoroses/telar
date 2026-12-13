@@ -2,7 +2,7 @@ use self::turn_identity::{
     Gate, carried_prior, checked_slot, launch_guard, profile_session_ref, recover_dispatched_turn,
     seat_has_runtime_provenance, settle_gate,
 };
-pub(super) use self::turn_identity::{TurnGuard, hold_seat_recovery, sweep_ended_seats};
+pub(super) use self::turn_identity::{TurnGuard, attach_ok, hold_seat_recovery, sweep_ended_seats};
 pub(super) use self::turn_pass::run_seat_turn_pass;
 use self::turn_pass::{
     adopt_collected_turn, drained_inbox_prior, is_interrupted_launch, is_read_retry_held,
@@ -24,7 +24,7 @@ use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
 use super::seat_hold::mark_working_unless_held;
 use super::seat_identity::is_manual_seat;
-use super::seat_state::{deferred, is_seat_busy, write_seat_state};
+use super::seat_state::{clean_seat, deferred, is_seat_busy, write_seat_state};
 use super::turn_pool::{CancelReason, TurnMeta, TurnPool, WorkerDone, WorkerTurn};
 use core::{mem, slice};
 use serde_json::{Map, Value, json};
@@ -780,14 +780,14 @@ fn seat_ref(
     state: &mut SeatRunnerState,
 ) -> Result<Option<String>, String> {
     let seat_id = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
-    if let Some(found) = recorded_ref(&ctx.trail.engine, &seat_id) {
-        return Ok(Some(found));
-    }
-    let Some(legacy) = state.legacy_ref.take() else {
-        return Ok(None);
+    let found = recorded_ref(&ctx.trail.engine, &seat_id);
+    let Some(legacy) = state.legacy_ref.clone().filter(|_| found.is_none()) else {
+        state.legacy_ref = None;
+        return Ok(found);
     };
     persist_ctx_route(ctx)?;
     hold_ref_on_trail(ctx, Some(&legacy), state)?;
+    state.legacy_ref = None;
     Ok(Some(legacy))
 }
 
@@ -1521,7 +1521,7 @@ where
         trail.rollback();
         return Err(err);
     }
-    ctx.home.clean_seat_private_state(sid.as_str())
+    clean_seat(ctx.home, sid.as_str())
 }
 
 fn settle_ended_seat(

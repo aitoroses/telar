@@ -49,6 +49,27 @@ pub(super) mod crash_seam {
         *GATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(gate);
     }
 
+    type KeyedGates = Vec<(String, GroupGoneGate)>;
+
+    static GATES_BY_EXECUTABLE: Mutex<KeyedGates> = Mutex::new(Vec::new());
+
+    pub(in super::super) fn set_gate_for(executable: String, gate: GroupGoneGate) {
+        let mut gates = GATES_BY_EXECUTABLE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        gates.push((executable, gate));
+    }
+
+    fn take_gate(executable: &str) -> Option<GroupGoneGate> {
+        let mut gates = GATES_BY_EXECUTABLE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        gates.iter().position(|(e, _)| e == executable).map_or_else(
+            || GATE.lock().unwrap_or_else(PoisonError::into_inner).take(),
+            |i| Some(gates.swap_remove(i).1),
+        )
+    }
+
     struct HoldAfterGroupGone<'a> {
         real: &'a mut dyn AcpTurnHooks,
         gate: GroupGoneGate,
@@ -167,8 +188,7 @@ pub(super) mod crash_seam {
         prompt: (Option<&str>, Option<&str>),
         real: &mut dyn AcpTurnHooks,
     ) -> Result<AcpRunOut, String> {
-        let gate = GATE.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(gate) = gate {
+        if let Some(gate) = take_gate(&call.1.executable) {
             let ended = (gate.at == GateAt::Reap).then(|| gate.reached.clone());
             let out = run_acp_turn(call, prompt, &mut HoldAfterGroupGone { real, gate });
             if let Some(tx) = ended {

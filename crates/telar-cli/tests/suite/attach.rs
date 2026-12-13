@@ -736,6 +736,30 @@ sys.exit(cfg.get("exitCode", 0))
     }
 
     #[test]
+    fn attach_refuses_a_turn_record_that_names_another_seat() {
+        let w = World::new("attach-foreign-turn");
+        let resume_log = w.dir.join("resume.jsonl");
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-for-1"));
+        let res = write_fake_resume(&w, &json!({ "log": resume_log.display().to_string() }));
+        install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
+        w.host_once();
+        let turn_file = w.xdg[2].join("telar/acme/turns/s-000001.json");
+        let mut turn: Value =
+            serde_json::from_str(&fs::read_to_string(&turn_file).unwrap()).unwrap();
+        turn["seat"] = json!("s-000002");
+        fs::write(&turn_file, turn.to_string()).unwrap();
+        let works = w.payloads("work-recorded").len();
+        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
+        let text = combined_out(&out);
+        let named = "seat s-000001: its turn record names seat s-000002; the seat stays blocked (ATTACH_BLOCKED)";
+        assert!(!out.status.success() && text.contains(named), "{text}");
+        assert!(!resume_log.exists());
+        assert_eq!(fs::read_to_string(&turn_file).unwrap(), turn.to_string());
+        assert_eq!(w.payloads("work-recorded").len(), works);
+        assert_eq!(latest_seat_held(&w), None);
+    }
+
+    #[test]
     fn dead_attach_without_a_child_releases_the_hold() {
         let w = World::new("dead-attach-no-child");
         let acp_log = w.dir.join("acp.jsonl");

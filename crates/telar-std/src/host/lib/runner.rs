@@ -375,7 +375,7 @@ pub struct SeatRunnerState {
     pub completed_turns: u64,
     #[serde(default)]
     pub last_state: RunnerState,
-    #[serde(default, rename = "runnerRef", skip_serializing)]
+    #[serde(default, rename = "runnerRef", skip_serializing_if = "Option::is_none")]
     pub legacy_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost_ref: Option<String>,
@@ -1011,13 +1011,13 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_runner_ref_is_read_once_and_never_written() {
+    fn a_legacy_runner_ref_is_written_back_until_it_is_cleared() {
         let state: SeatRunnerState = serde_json::from_str(
             r#"{"runnerRef":"thread-1","completedTurns":2,"lastState":"idle"}"#,
         )
         .unwrap();
-        assert_eq!(state.legacy_ref.as_deref(), Some("thread-1"));
-        let stored = serde_json::to_string(&state).unwrap();
+        assert!(serde_json::to_string(&state).unwrap().contains("thread-1"));
+        let stored = serde_json::to_string(&SeatRunnerState::default()).unwrap();
         assert!(!stored.contains("runnerRef"), "{stored}");
     }
 

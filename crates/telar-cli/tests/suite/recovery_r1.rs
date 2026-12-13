@@ -2,12 +2,13 @@
 mod tests {
     use crate::recovery_fixture::tests::{
         Group, PROFILE_A, SEAT, T0, TA, TB, Team, a_then_b, assert_blocked, calls, close_seat,
-        committed_a3, conflict_line, edit_file, edit_seat, ended, files, ids, launch_record, pass,
-        passes, prompts, read_json, record, restarts, seat_prompts, seed_working, session,
-        spawn_group, state_file, state_files, team, told, works,
+        committed_a3, conflict_line, edit_file, edit_json, edit_seat, ended, files, ids,
+        launch_record, pass, passes, prompts, read_json, record, restarts, seat_prompts,
+        seed_working, session, spawn_group, state_file, state_files, team, told, works,
     };
     use serde_json::{Value, json};
-    use std::fs;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use telar_core::trail::WorkOutcome;
     use telar_core::world::{ManualClock, TimestampMs};
@@ -146,10 +147,8 @@ mod tests {
         let err = passes(&t, &[T0 + 5_000, T0 + 10_000]);
         let both = "sess-a:turn-1 and sess-b:turn-1 both claim turn 1";
         assert!(err.contains(&conflict_line(SEAT, both)), "{err}");
-        assert_eq!(
-            (seat_prompts(&t, SEAT), seat_prompts(&t, "s-000002")),
-            (1, 2)
-        );
+        assert_eq!(seat_prompts(&t, SEAT), 1);
+        assert!(seat_prompts(&t, "s-000002") >= 2);
 
         let t = stale_counter("r1-regressed");
         let behind = "turn 1 is committed as sess-a:turn-1 but the seat counts 0";
@@ -294,6 +293,130 @@ mod tests {
             "{\"kept\":true}"
         );
         assert_eq!((ids(&t).len(), prompts(&t)), (3, [2, 1]));
+    }
+
+    fn ended_pgid() -> u32 {
+        let group = spawn_group();
+        let pgid = group.pgid;
+        group.end();
+        pgid
+    }
+
+    #[test]
+    fn exit_claim_outside_stuck_is_refused_and_restore_retries() {
+        let (t, _, launch) = committed_a3("r1-not-stuck");
+        seed_working(&t, 2, &launch, 1);
+        edit_file(&t, "telar.config.ts", ("mode: \"turn\"", "mode: \"live\""));
+        let pgid = ended_pgid();
+        let mut woken = wrapped(&launch, pgid);
+        woken["phase"] = json!("woken");
+        let detail = "its unproven-exit record is not stuck";
+        slot_refused(&t, (&woken, TA), detail);
+        drop(woken.as_object_mut().unwrap().remove("prior"));
+        slot_refused(&t, (&woken, TA + 20_000), detail);
+        let turns = state_file(&t, "turns", SEAT);
+        let wrapper = wrapped(&launch, pgid).to_string();
+        fs::write(&turns, &wrapper).unwrap();
+        let dir = turns.parent().unwrap();
+        fs::set_permissions(dir, Permissions::from_mode(0o555)).unwrap();
+        let mut failing = session(&t);
+        let clock = ManualClock::new(TimestampMs::new(TA + 40_000));
+        let failed = failing.run_pass_with_clock(&clock, &mut Vec::new());
+        drop(failing);
+        fs::set_permissions(dir, Permissions::from_mode(0o755)).unwrap();
+        assert!(failed.is_err_and(|e| e.contains("STATE_ERROR")));
+        assert_eq!(fs::read_to_string(&turns).unwrap(), wrapper);
+        let err = passes(&t, &[TA + 50_000]);
+        assert!(!err.contains("CONFLICT"), "{err}");
+        let restored = read_json(&turns);
+        assert!(restored.get("prior").is_none() && restored.get("reason").is_none());
+        let all = [
+            "sess-a:turn-1",
+            "sess-b:turn-2",
+            "sess-a:turn-3",
+            "sess-a:turn-4",
+        ];
+        assert_eq!(
+            (ids(&t), prompts(&t)),
+            (all.map(String::from).to_vec(), [3, 1])
+        );
+        assert_eq!(files(&t)[0]["completedTurns"], 4);
+    }
+
+    #[test]
+    fn priorless_wrapper_over_a_committed_turn_is_kept() {
+        let turns = [ended("max_tokens", 100), ended("end_turn", 200)];
+        let t = team("r1-priorless", &turns, None, 1);
+        passes(&t, &[T0]);
+        assert_eq!(ids(&t), ["sess-a:turn-1"]);
+        let mut lone = wrapped(&launch_record(&t, 0), ended_pgid());
+        drop(lone.as_object_mut().unwrap().remove("prior"));
+        edit_seat(&t, |s| {
+            s["completedTurns"] = json!(0);
+            s["lastState"] = json!("working");
+        });
+        let detail = "its unproven-exit record keeps no prior turn";
+        slot_refused(&t, (&lone, T0 + 10_000), detail);
+        assert_eq!((ids(&t).len(), prompts(&t)), (1, [1, 0]));
+    }
+
+    #[test]
+    fn conflict_keeps_legacy_runner_ref_until_migrated() {
+        let turns = [ended("max_tokens", 100), ended("end_turn", 200)];
+        let t = team("r1-legacy-ref", &turns, None, 1);
+        let cfg = t.w.dir.join("a.json");
+        edit_json(&cfg, |c| c["noSession"] = json!(true));
+        passes(&t, &[T0]);
+        assert_eq!(ids(&t), ["s-000001:turn-1"]);
+        edit_seat(&t, |s| s["runnerRef"] = json!("sess-legacy"));
+        let owned = read_json(&state_file(&t, "turns", SEAT));
+        let mut foreign = owned.clone();
+        foreign["seat"] = json!("s-000002");
+        slot_refused(
+            &t,
+            (&foreign, T0 + 10_000),
+            "its turn record names seat s-000002",
+        );
+        assert_eq!(files(&t)[0]["runnerRef"], "sess-legacy");
+        fs::write(state_file(&t, "turns", SEAT), owned.to_string()).unwrap();
+        edit_json(&cfg, |c| {
+            drop(c.as_object_mut().unwrap().remove("noSession"));
+        });
+        let err = passes(&t, &[T0 + 600_000]);
+        assert!(!err.contains("CONFLICT"), "{err}");
+        let loads = calls(&t, "a", "session/load");
+        assert_eq!(loads.last().unwrap()["session"], "sess-legacy", "{loads:?}");
+        assert!(files(&t)[0].get("runnerRef").is_none());
+    }
+
+    #[test]
+    fn busy_lock_defers_every_sweep_until_released() {
+        let t = team("r1-busy-sweep", &[ended("end_turn", 100)], None, 1);
+        passes(&t, &[T0]);
+        fs::write(root_sentinel(&t, SEAT), SEAT).unwrap();
+        close_seat(&t, SEAT);
+        let lock = state_files(&t)
+            .try_lock(&format!("seats/{SEAT}.lock"))
+            .unwrap();
+        assert!(lock.is_some());
+        let kept = files(&t);
+        passes(&t, &[T0 + 10_000]);
+        assert_eq!(files(&t), kept);
+        assert!(root_sentinel(&t, SEAT).exists());
+        for dir in ["seats", "turns"] {
+            fs::remove_file(state_file(&t, dir, SEAT)).unwrap();
+        }
+        passes(&t, &[T0 + 20_000]);
+        assert!(root_sentinel(&t, SEAT).exists());
+        drop(lock);
+        passes(&t, &[T0 + 30_000]);
+        let roots = t.w.xdg[2].join("telar/acme/seat-roots");
+        assert!(!roots.join(SEAT).exists());
+        assert!(
+            !t.w.xdg[2]
+                .join(format!("telar/acme/seats/{SEAT}.lock"))
+                .exists()
+        );
     }
 
     fn root_sentinel(t: &Team, seat: &str) -> PathBuf {

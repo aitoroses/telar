@@ -16,6 +16,7 @@ use std::time::Duration;
 use telar_core::world::{Grant, GrantError, PowerKind};
 use thiserror::Error;
 
+mod held_lock;
 mod identity;
 mod remove;
 mod wal_snapshot;
@@ -194,7 +195,7 @@ impl FilesPower {
             .open(&target)
             .map_err(io)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(HeldLock { _file: file })),
+            Ok(()) => Ok(Some(HeldLock(file))),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(err)) => Err(io(err)),
         }
@@ -624,9 +625,7 @@ impl FilesPower {
 }
 
 #[derive(Debug)]
-pub struct HeldLock {
-    _file: File,
-}
+pub struct HeldLock(File);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StatementAudit {

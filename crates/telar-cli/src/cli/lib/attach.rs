@@ -3,9 +3,10 @@ use super::config::{HostConfig, ProfileConfig};
 use super::context::{Context, seat_address};
 use super::draft::{OpenedTrail, TrailMode, close_plugins, engine_err, open_trail_from};
 use super::home::{CliEnv, InstallationHome, files_for_dir};
+use super::host_runner::{attach_ok, granted_process};
 use super::runner_impl::{RunnerRegistry, now_utc_ms};
 use super::seat_hold::{SeatHoldFile, claim_seat_hold, release_seat_hold, with_trail};
-use super::{Streams, completion, host::load_host_state, host_runner::granted_process};
+use super::{Streams, completion, host::load_host_state};
 use super::{plugins::InstallationSource, refusal::render_refusal};
 use clap::Args;
 use clap_complete::engine::ArgValueCandidates;
@@ -19,7 +20,7 @@ use telar_core::protocol::{CaseId, NonEmptyString, data_map_to_value};
 use telar_core::seat::{SeatId, SeatKey, SeatPhase, SeatRecord};
 use telar_core::trail::{Work, WorkOutcome};
 use telar_powers::files::FilesError;
-use telar_powers::process::{CommandRequest, ExitCode, current_pid, is_pgid_gone};
+use telar_powers::process::{CommandRequest, ExitCode, current_pid};
 use telar_std::host::{SeatRef, format_utc_iso, recorded_ref};
 
 #[derive(Args)]
@@ -154,13 +155,7 @@ fn wait_until_ready(h: &InstallationHome, sid: &SeatId, pid: u32) -> Result<(), 
         w.recv_timeout(Duration::from_millis(250))
             .map_err(state_err)?;
     }
-    let st = h.read_seat_state(sid.as_str())?;
-    let unproven = st.launch_unresolved || st.active_pgid.is_some_and(|g| !is_pgid_gone(g));
-    let err = format!("ATTACH_BLOCKED: the last turn of {sid} has not proven its exit");
-    if let Some(blocked) = st.completion_conflict {
-        return Err(format!("ATTACH_BLOCKED: {blocked}"));
-    }
-    if unproven { Err(err) } else { Ok(()) }
+    Ok(())
 }
 
 fn run_attach<E: Write>(args: &AttachArgs, env: &CliEnv, err: &mut E) -> Result<ExitCode, String> {
@@ -208,6 +203,7 @@ fn run_held(
 ) -> Result<(), String> {
     wait_until_ready(ac.home, ac.sid, hold.pid)?;
     t.sync_from_store(slice::from_ref(ac.cfg.spec.cases()))?;
+    attach_ok(&t.engine, ac.home, ac.sid)?;
     let (p, sess) = pick_session(ac, t, &at.0.role)?;
     let after = now_utc_ms()?;
     hold.attached_at_ms = Some(after);

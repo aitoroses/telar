@@ -31,7 +31,7 @@ pub(crate) mod tests {
     const FAKE_ACP_PY: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
-cnt_path = cfg["counter"]
+cnt_path = cfg["counter"] + "." + os.environ.get("TELAR_SEAT", "").replace("/", "_")
 idx = int(open(cnt_path).read().strip()) if os.path.exists(cnt_path) else 0
 turn = cfg["turns"][min(idx, len(cfg["turns"]) - 1)]
 sid = cfg["session"]
@@ -53,7 +53,8 @@ for raw in sys.stdin:
         sid = msg["params"]["sessionId"]
         res = {"sessionId": sid, "models": models}
     elif m == "session/prompt":
-        open(cnt_path, "w").write(str(idx + 1))
+        open(cnt_path + ".tmp", "w").write(str(idx + 1))
+        os.replace(cnt_path + ".tmp", cnt_path)
         res = {"stopReason": turn.get("stopReason", "end_turn"), "usage": turn["usage"]}
         if "retryAfter" in turn:
             res["retryAfter"] = turn["retryAfter"]
@@ -84,7 +85,7 @@ for raw in sys.stdin:
         let dir = &t.w.dir;
         let cfg = dir.join(format!("{name}.json"));
         let script = json!({
-            "counter": dir.join(format!("cnt-{name}.txt")),
+            "counter": dir.join(format!("cnt-{name}")),
             "log": dir.join(format!("acp-{name}.jsonl")),
             "session": format!("sess-{name}"),
             "turns": turns,

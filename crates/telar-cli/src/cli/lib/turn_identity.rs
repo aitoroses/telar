@@ -1,4 +1,5 @@
 use super::super::acp_client::turn_work_id;
+use super::super::seat_state::{clean_seat, with_seat_held};
 use super::{
     ActiveLaunchGuard, BTreeMap, BTreeSet, Engine, Fact, HostConfig, InstallationHome, ManualClock,
     NonEmptyString, ProfileConfig, RunnerOp, RunnerState, SeatId, SeatPassCtx, SeatPassError,
@@ -187,7 +188,7 @@ fn cooled(state: &SeatRunnerState, profile: &str, launch: &TurnRecord) -> bool {
         && state
             .lease
             .as_ref()
-            .is_none_or(|l| l.limited_until.is_some())
+            .is_none_or(|l| l.limited_until == saved)
 }
 
 fn check_match(
@@ -287,8 +288,12 @@ fn recover_turn(
     apply_repair(home, (seat, n), (state, &launch, work))
 }
 
-const fn is_wrapper(rec: &TurnRecord) -> bool {
+const fn exits(rec: &TurnRecord) -> bool {
     matches!(rec.reason, Some(StuckReason::TurnExitUnproven { .. }))
+}
+
+fn is_wrapper(rec: &TurnRecord) -> bool {
+    exits(rec) && rec.phase == TurnPhase::Stuck
 }
 
 pub(super) fn checked_slot(
@@ -307,7 +312,10 @@ pub(super) fn checked_slot(
         let detail = format!("its turn record names seat {}", other.seat);
         return Err(conflict(seat, &detail));
     }
-    if prior.is_some_and(|p| !is_wrapper(&rec) || is_wrapper(p) || p.prior.is_some()) {
+    if exits(&rec) != is_wrapper(&rec) {
+        return Err(conflict(seat, "its unproven-exit record is not stuck"));
+    }
+    if prior.is_some_and(|p| !is_wrapper(&rec) || exits(p) || p.prior.is_some()) {
         return Err(conflict(seat, "its turn record carries a malformed prior"));
     }
     Ok(Some(rec))
@@ -338,16 +346,18 @@ fn prove_exit(
 }
 
 fn restore_wrapped(
-    home: &InstallationHome,
-    (seat, completed): (&str, u64),
+    (store, home): (&SqliteTrailStore, &InstallationHome),
+    (sid, completed): (&SeatId, u64),
     slot: Option<TurnRecord>,
 ) -> Result<(), SeatPassError> {
     let Some(wrapper) = slot.filter(is_wrapper) else {
         return Ok(());
     };
+    let seat = sid.as_str();
+    let unlaunched = || SeatHistory::read(store, sid).map(|h| h.turns.is_empty());
     match wrapper.prior {
         Some(prior) => home.write_turn(&prior)?,
-        None if completed == 0 => home.remove_turn(seat)?,
+        None if completed == 0 && unlaunched()? => home.remove_turn(seat)?,
         None => {
             let detail = "its unproven-exit record keeps no prior turn";
             return Err(SeatPassError::Runner(conflict(seat, detail)));
@@ -374,7 +384,7 @@ fn open_gate(
     if let Some(guard) = prove_exit(stores.1, (seat, owned), (state, slot.as_ref()))? {
         return Ok(Some(guard));
     }
-    restore_wrapped(stores.1, (seat, state.completed_turns), slot)?;
+    restore_wrapped(stores, (sid, state.completed_turns), slot)?;
     if let Some(rec) = rec {
         recover_turn(stores, (sid, rec), state)?;
     }
@@ -438,6 +448,7 @@ fn cleared_for_removal(
     let Some(rec) = engine.seats().get(&sid) else {
         return Ok(false);
     };
+    with_seat_held(home, seat, || Ok(()))?;
     let mut state = read_seat_state(home, seat)?;
     if !matches!(
         settle_gate((engine.store(), home), (&sid, rec), (&mut state, err))?,
@@ -465,8 +476,8 @@ pub(in super::super) fn sweep_ended_seats(
     for seat in seats.iter().filter(ended) {
         let swept = match cleared_for_removal(engine, home, (seat, all, &mut *err)) {
             Ok(false) => Ok(()),
-            Ok(true) if all => home.clean_seat_private_state(seat),
-            Ok(true) => home.remove_seat_root(seat),
+            Ok(true) if all => clean_seat(home, seat),
+            Ok(true) => with_seat_held(home, seat, || home.remove_seat_root(seat)),
             Err(e) if is_seat_busy(&e) => Ok(()),
             Err(e) => report_seat_failure(err, seat, &e),
         };
@@ -477,6 +488,21 @@ pub(in super::super) fn sweep_ended_seats(
         }
     }
     first_err.map_or(Ok(()), Err)
+}
+
+pub(in super::super) fn attach_ok(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    home: &InstallationHome,
+    sid: &SeatId,
+) -> Result<(), String> {
+    let mut state = read_seat_state(home, sid.as_str())?;
+    let stores = (engine.store(), home);
+    let blocked = match recovery_gate(stores, (sid, engine.seats().get(sid), None), &mut state) {
+        Ok(None) => return Ok(()),
+        Err(SeatPassError::Runner(e) | SeatPassError::Host(e)) => e,
+        Ok(Some(_)) | Err(SeatPassError::StuckWake) => format!("{sid} has not proven its exit"),
+    };
+    Err(format!("ATTACH_BLOCKED: {blocked}"))
 }
 
 pub(super) fn recover_dispatched_turn(
