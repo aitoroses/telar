@@ -43,6 +43,7 @@ mod read_power;
 mod readme_walk;
 mod recovery_fixture;
 mod recovery_r1;
+mod recovery_r2;
 mod recovery_r3;
 mod replay_explore_cli;
 mod retire_cli;

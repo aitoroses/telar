@@ -7,8 +7,8 @@ mod tests {
     use telar_std::host::{
         CaseSeatStatus, CaseStatus, LAST_REPLY_MAX_CHARS, MAX_RUNNER_BACKOFF_MS, RunnerOp,
         RunnerReport, RunnerState, SeatRunnerState, SeatWork, StuckNotice, StuckReason,
-        StuckTarget, ThreadSnapshot, ThreadStatus, Turn, TurnOutcome, TurnPhase, TurnRecord,
-        WakeFailure, WakeKind, cap_last_reply, classify_case_status, decide_turn,
+        StuckTarget, ThreadSnapshot, ThreadStatus, Turn, TurnIdentity, TurnOutcome, TurnPhase,
+        TurnRecord, WakeFailure, WakeKind, cap_last_reply, classify_case_status, decide_turn,
         initial_turn_record, normalize_runner_failure, parse_runner_report,
         record_turn_wake_failure, resolve_stuck_role, runner_backoff_ms, stuck_notice_rendered,
     };
@@ -182,14 +182,13 @@ mod tests {
     }
 
     fn fail_wake(prev: Option<&TurnRecord>, work: &SeatWork, err: &str) -> WakeFailure {
+        let id = TurnIdentity::of_work(work, vec![String::from("c-000001")]).unwrap();
         record_turn_wake_failure(
             prev,
-            work,
-            vec![String::from("c-000001")],
+            id,
             (String::from("thread-1"), String::from("turn:0")),
             err,
         )
-        .unwrap()
     }
 
     #[test]
@@ -532,20 +531,16 @@ mod tests {
             ..
         } = record_turn_wake_failure(
             None,
-            &work,
-            vec![String::from("c-000001")],
+            TurnIdentity::of_work(&work, vec![String::from("c-000001")]).unwrap(),
             (String::from("thread-1"), String::from("t0")),
             "err",
-        )
-        .unwrap();
+        );
         let WakeFailure { record: stuck, .. } = record_turn_wake_failure(
             Some(&failed_once),
-            &work,
-            vec![String::from("c-000001")],
+            TurnIdentity::of_work(&work, vec![String::from("c-000001")]).unwrap(),
             (String::from("thread-1"), String::from("t0")),
             "err",
-        )
-        .unwrap();
+        );
         assert_eq!(stuck.phase, TurnPhase::Stuck);
         let TurnOutcome::RecordOnly { record } = decide_turn(
             Some(&stuck),

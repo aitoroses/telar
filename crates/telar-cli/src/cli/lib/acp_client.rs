@@ -517,12 +517,16 @@ fn resolve_acp_outcome<'a, S: TrailStore, C: Clock>(
     let asked = jstr(payload, "/asked");
     let flag = |key: &str| payload.get(key) == Some(&Value::Bool(true));
     let (cancelled, settled) = (flag("cancelled"), flag("settled"));
-    let val = match reg.call_runtime(eng, seat, "runtime:outcome", payload.clone()) {
-        Ok(v) => v,
-        Err(_) if asked.is_some() || cancelled || settled => Value::Null,
-        Err(e) => undeclared_runtime_outcome((reg, eng), seat, payload).ok_or(e)?,
+    let (val, undeclared) = match reg.call_runtime(eng, seat, "runtime:outcome", payload.clone()) {
+        Ok(v) => (v, false),
+        Err(e) => (
+            undeclared_runtime_outcome((reg, eng), seat, payload).ok_or(e)?,
+            true,
+        ),
     };
-    let outcome = if asked.is_some() {
+    let outcome = if undeclared {
+        WorkOutcome::Failed
+    } else if asked.is_some() {
         WorkOutcome::Asked
     } else if cancelled {
         WorkOutcome::Cancelled

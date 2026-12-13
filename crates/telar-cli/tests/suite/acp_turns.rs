@@ -395,16 +395,21 @@ mod tests {
         session.close(&mut Vec::new()).unwrap();
     }
 
-    #[test]
-    fn a_turn_whose_runtime_a_reload_removed_is_recorded_failed() {
-        let w = World::new("acp-turn-runtime-removed");
+    fn removed_runtime_turn(tag: &str, ask: Option<&str>) -> World {
+        let w = World::new(tag);
         let sockets = socket_dir("hold").unwrap();
         let hold = sockets.join("hold.sock");
+        let mut turn =
+            json!({ "sessionId": "sess-gone", "holdSocket": hold.display().to_string() });
+        if let Some(question) = ask {
+            turn["askQuestion"] = json!(question);
+        }
         let (exe, cfg_path) = write_fake_acp(
             &w,
             &json!({
                 "log": w.dir.join("acp.jsonl").display().to_string(),
-                "turns": [{ "sessionId": "sess-gone", "holdSocket": hold.display().to_string() }]
+                "telarBin": telar_bin_str(),
+                "turns": [turn]
             }),
         );
         let cfg = json!({ "executable": exe, "args": [cfg_path], "env": world_xdg_env_json(&w) });
@@ -438,5 +443,23 @@ mod tests {
                 .contains("RUNTIME_UNDECLARED")
         );
         session.close(&mut Vec::new()).unwrap();
+        w
+    }
+
+    #[test]
+    fn a_turn_whose_runtime_a_reload_removed_is_recorded_failed() {
+        removed_runtime_turn("acp-turn-runtime-removed", None);
+    }
+
+    #[test]
+    fn an_asked_turn_whose_runtime_a_reload_removed_is_recorded_failed() {
+        let w = removed_runtime_turn("acp-turn-runtime-removed-asked", Some("Which branch?"));
+        let log = read_acp_log(&w.dir.join("acp.jsonl"));
+        let asked = log.iter().filter_map(|e| e["askStdout"].as_str());
+        assert!(
+            asked
+                .into_iter()
+                .any(|s| s.starts_with("ASK_RECORDED s-000001 "))
+        );
     }
 }
