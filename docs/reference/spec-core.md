@@ -450,13 +450,17 @@ Returns a frozen structural `Need` (`condition: "ended"`) that holds when all ma
 ```ts
 import {
   answer,
+  caseRef,
   childrenEndedIn,
   contract,
+  fields,
   protocol,
   role,
   step,
   t,
+  type CaseRef,
   type ChildFilterInput,
+  type FieldRef,
   type Guide,
   type Need,
   type NonEmpty,
@@ -467,7 +471,12 @@ import {
 childrenEndedIn satisfies <F extends string>(
   target: Protocol<string, string, F> | ProtocolRef<string, string, F>,
   state: NoInfer<F> | NonEmpty<NoInfer<F>>,
-  opts: { readonly where?: ChildFilterInput; readonly allowEmpty: boolean; readonly guide?: Guide },
+  opts: {
+    readonly where?: ChildFilterInput;
+    readonly allowEmpty: boolean;
+    readonly replacements?: FieldRef<string, readonly { readonly part: CaseRef; readonly by: CaseRef }[] | undefined>;
+    readonly guide?: Guide;
+  },
 ) => Need;
 
 const worker = role("worker", { view: "all" });
@@ -483,12 +492,17 @@ const task = protocol("task", {
   ],
 });
 
+const split = fields({ replaced: t.optional(t.array(t.struct({ part: caseRef, by: caseRef }))) });
+
 const allDone = childrenEndedIn(task, "done", { allowEmpty: false });
 const allSettled = childrenEndedIn(task, ["done", "dropped"], { allowEmpty: false });
-void [allDone, allSettled];
+const allDoneOrReplaced = childrenEndedIn(task, "done", { allowEmpty: false, replacements: split.replaced });
+void [allDone, allSettled, allDoneOrReplaced];
 ```
 
-Returns a frozen structural `Need` (`condition: "ended-in"`) that holds when all matching child [cases](../learn/01-why-telar.md#case) of `target` have closed in `state` (a single final state or a non-empty list of final states), with `allowEmpty` governing zero matches. Passing a single state lowers to `"state"` on the wire (preserving existing spec hashes); passing a state list lowers to `"states"`. Invalid protocol names, empty or duplicate state lists, or non-final states fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror) or at admission. See [Need](../learn/02-protocols-and-needs.md#need) and [Case](../learn/01-why-telar.md#case).
+Returns a frozen structural `Need` (`condition: "ended-in"`) that holds when all matching child [cases](../learn/01-why-telar.md#case) of `target` have closed in `state` (a single final state or a non-empty list of final states), with `allowEmpty` governing zero matches. Passing a single state lowers to `"state"` on the wire (preserving existing spec hashes); passing a state list lowers to `"states"`. Invalid protocol names, empty or duplicate state lists, or non-final states fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror) or at admission.
+
+`replacements` names a data field of the parent that lists `{ part, by }` pairs of [`CaseRef`](spec-schema.md#caseref)s, and lowers to that field's name. With it, a matching child that ended cancelled counts as ended in `state` when a pair names it as `part` and the `by` case exists, has the protocol of `target`, and is closed in one of the states. The `by` case need not be a child of this parent, so a part withdrawn and re-ordered under another case still counts once that case closes. Replacements do not chain: a `by` that was itself cancelled does not count, even when another pair names it as a `part`. When `by` closes, the parent is re-evaluated in the same batch, as with [`casesEnded`](#casesended). While every cancelled part without a closed replacement has an open `by`, the parent's other debts are marked as waiting on that case. A step refused for this need says which cancelled children have no closed replacement, and `telar status` lists them. Admission refuses `replacements` on any other children condition, and refuses a field that is not an array of structs whose required `part` and `by` are strings branded `CaseRef` with `CHILDREN_REPLACEMENTS_FIELD_NOT_PAIRS`. Without `replacements`, a cancelled child never meets the need. [ADR 0083](../adr/0083-a-split-parent-counts-a-cancelled-part-only-through-a-named-closed-replacement.md) records the rule. See [Need](../learn/02-protocols-and-needs.md#need) and [Case](../learn/01-why-telar.md#case).
 
 ### `childrenIn`
 

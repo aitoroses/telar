@@ -246,7 +246,7 @@ export type NeedDecl =
   | {
       readonly kind: "children";
       readonly protocol?: string;
-      readonly condition: "state" | "ended-in";
+      readonly condition: "state";
       readonly state: string;
       readonly where?: ChildFilterDecl;
       readonly allowEmpty: boolean;
@@ -256,9 +256,20 @@ export type NeedDecl =
       readonly kind: "children";
       readonly protocol?: string;
       readonly condition: "ended-in";
+      readonly state: string;
+      readonly where?: ChildFilterDecl;
+      readonly allowEmpty: boolean;
+      readonly replacements?: string;
+      readonly guide?: string;
+    }
+  | {
+      readonly kind: "children";
+      readonly protocol?: string;
+      readonly condition: "ended-in";
       readonly states: NonEmpty<string>;
       readonly where?: ChildFilterDecl;
       readonly allowEmpty: boolean;
+      readonly replacements?: string;
       readonly guide?: string;
     }
   | {

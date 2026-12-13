@@ -3524,16 +3524,16 @@ pub(crate) mod tests {
         let children = MissingNeed::Children {
             protocol: Some(ProtocolName::new("reading").unwrap()),
             open: vec![c2, c3.clone()],
+            cancelled: vec![],
         };
         let scoped_children = format_missing_need_scoped(&children, Some(&w), Some(&vis));
         assert!(scoped_children.contains("c-000002"), "{scoped_children}");
         assert!(!scoped_children.contains("c-000003"), "{scoped_children}");
         assert!(scoped_children.contains("+1 other"), "{scoped_children}");
 
+        let target = c3.clone();
         let wait = MissingNeed::CaseWait {
-            targets: vec![WaitTarget::Case {
-                case_id: c3.clone(),
-            }],
+            targets: vec![WaitTarget::Case { case_id: target }],
             reason: None,
         };
         let scoped_wait = format_missing_need_scoped(&wait, Some(&w), Some(&vis));

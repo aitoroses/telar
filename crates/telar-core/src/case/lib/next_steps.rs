@@ -184,7 +184,7 @@ pub(super) fn format_children_detail(
     match condition {
         ChildrenCondition::Ended => target.to_owned(),
         ChildrenCondition::State(st) => format!("{target} in {st}"),
-        ChildrenCondition::EndedIn(states) => {
+        ChildrenCondition::EndedIn(states, _) => {
             format!("{target} ended in {}", join_final_states(states))
         }
         ChildrenCondition::AnyEndedIn(states) => {

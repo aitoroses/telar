@@ -852,6 +852,11 @@
             "state": { "$ref": "#/$defs/identifier" },
             "where": { "$ref": "#/$defs/childFilter" },
             "allowEmpty": { "type": "boolean" },
+            "replacements": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Optional parent data field of {part, by} CaseRef pairs; a cancelled child counts as ended in a required state when a pair names it as part and its by case has the need's protocol and is closed in a required state."
+            },
             "guide": { "$ref": "#/$defs/guideText" }
           }
         },
@@ -874,6 +879,11 @@
             },
             "where": { "$ref": "#/$defs/childFilter" },
             "allowEmpty": { "type": "boolean" },
+            "replacements": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Optional parent data field of {part, by} CaseRef pairs; a cancelled child counts as ended in a required state when a pair names it as part and its by case has the need's protocol and is closed in a required state."
+            },
             "guide": { "$ref": "#/$defs/guideText" }
           }
         },

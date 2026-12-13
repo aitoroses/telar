@@ -29,6 +29,7 @@ mod queue;
 mod read;
 mod reducer;
 mod refusal;
+mod replacement;
 mod replay;
 mod reply;
 mod restage;

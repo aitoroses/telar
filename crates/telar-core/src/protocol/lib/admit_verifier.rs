@@ -9,9 +9,9 @@ use super::schema::{
 };
 use super::spec::{CasesSpec, SpecProblem, SpecProblemKind};
 use super::spec_protocol::{
-    AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, EffectSpec, EngineManagedFieldPolicy,
-    ManagedFieldSource, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
-    StepBound, StepSpec,
+    AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, ChildrenCondition, EffectSpec,
+    EngineManagedFieldPolicy, ManagedFieldSource, NeedSpec, ProtocolSpec, RecordDataSource,
+    RecordMode, RoleAnswerShapeMap, StepBound, StepSpec,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -436,14 +436,55 @@ impl<'a, 'b> Verifier<'a, 'b> {
             );
         }
     }
-    fn is_case_ref_array(&self, schema: &'a TypeSchema) -> bool {
-        let Some(TypeSchemaKind::Array { item, .. }) = self.resolve(schema).map(|s| &s.kind) else {
-            return false;
+    pub(super) fn verify_replacements(
+        &mut self,
+        ctx: &StepCtx<'_>,
+        condition: &ChildrenCondition,
+        np: &str,
+    ) {
+        let (ChildrenCondition::EndedIn(_, Some(field)), Some(data)) = (condition, ctx.data) else {
+            return;
         };
+        let is_pairs = data
+            .get(field.as_str())
+            .is_some_and(|fs| self.is_case_ref_pairs(&fs.schema));
+        if !is_pairs {
+            let kind = SpecProblemKind::ChildrenReplacementsFieldNotPairs;
+            self.err(
+                &format!("{np}.replacements"),
+                format!(
+                    "{}: field {name:?} is absent or not a {{part: CaseRef, by: CaseRef}}[] in this protocol's data (fix: declare {name:?} in the data schema as an array of structs whose required part and by are strings branded {CASE_REF_BRAND:?}, or name a field that is)",
+                    kind.code(),
+                    name = field.as_str(),
+                ),
+                kind,
+            );
+        }
+    }
+    fn array_item(&self, schema: &'a TypeSchema) -> Option<&'a TypeSchema> {
+        let Some(TypeSchemaKind::Array { item, .. }) = self.resolve(schema).map(|s| &s.kind) else {
+            return None;
+        };
+        Some(item)
+    }
+    fn is_case_ref(&self, schema: &'a TypeSchema) -> bool {
         matches!(
-            self.resolve(item).map(|s| &s.kind),
+            self.resolve(schema).map(|s| &s.kind),
             Some(TypeSchemaKind::String { brand: Some(b), .. }) if b == CASE_REF_BRAND
         )
+    }
+    fn is_case_ref_array(&self, schema: &'a TypeSchema) -> bool {
+        self.array_item(schema)
+            .is_some_and(|item| self.is_case_ref(item))
+    }
+    fn is_case_ref_pairs(&self, schema: &'a TypeSchema) -> bool {
+        let item = self.array_item(schema).and_then(|item| self.resolve(item));
+        let Some(TypeSchemaKind::Struct { fields, .. }) = item.map(|s| &s.kind) else {
+            return false;
+        };
+        ["part", "by"].iter().all(|name| {
+            (fields.get(*name)).is_some_and(|f| !f.optional && self.is_case_ref(&f.schema))
+        })
     }
     pub(super) fn record_ans(
         &mut self,

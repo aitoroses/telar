@@ -4,6 +4,7 @@ use super::delivery::AckStatus;
 use super::effects::step_open_child_blocked;
 use super::needs::{PeerEval, slot_occupancy};
 use super::queries::{Listing, OpenDebt, compute_case_debts};
+use super::replacement::unreplaced;
 use super::steps::step_bound_blocked;
 use super::table_apply::{any_need_already_met, need_ruled_out, resolve_args};
 use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, Seams};
@@ -43,6 +44,7 @@ pub enum MissingNeed {
     Children {
         protocol: Option<ProtocolName>,
         open: Vec<CaseId>,
+        cancelled: Vec<CaseId>,
     },
     Check {
         check: CheckId,
@@ -340,6 +342,7 @@ fn step_missing_candidate(
             unmet.push(MissingNeed::Children {
                 protocol: None,
                 open,
+                cancelled: Vec::new(),
             });
         }
     }
@@ -405,9 +408,19 @@ fn missing_state_need(ctx: &ProgressCtx<'_>, need: &NeedSpec) -> MissingNeed {
             used: slot_occupancy(ctx.artifacts, ctx.table, slot),
             limit: ctx.table.slot_limits.get(slot).copied(),
         },
-        NeedSpec::Children { protocol, .. } => MissingNeed::Children {
+        NeedSpec::Children {
+            protocol,
+            condition,
+            filter,
+            allow_empty,
+        } => MissingNeed::Children {
             protocol: protocol.clone(),
             open: open_children_for(ctx.table, ctx.rec, protocol.as_ref()),
+            cancelled: unreplaced(
+                ctx.table,
+                ctx.rec,
+                (protocol.as_ref(), condition, filter.as_ref(), *allow_empty),
+            ),
         },
         NeedSpec::Parent(parent) => MissingNeed::Parent {
             detail: format!(

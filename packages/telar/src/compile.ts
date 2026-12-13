@@ -900,16 +900,16 @@ function lowerNeed(
             };
       const protocol =
         need.protocol !== undefined ? checkId(need.protocol.name, `${path}.protocol`) : undefined;
+      const shared = {
+        ...(protocol !== undefined ? { protocol } : {}),
+        ...(where !== undefined ? { where } : {}),
+        ...guideProp(),
+      };
       if (need.condition === "ended") {
-        return {
-          kind: "children",
-          condition: "ended",
-          allowEmpty: need.allowEmpty,
-          ...(protocol !== undefined ? { protocol } : {}),
-          ...(where !== undefined ? { where } : {}),
-          ...guideProp(),
-        };
+        return { kind: "children", condition: "ended", allowEmpty: need.allowEmpty, ...shared };
       }
+      const replacements =
+        need.replacements !== undefined ? { replacements: need.replacements } : {};
       if (need.condition === "any-ended-in" && need.allowEmpty) {
         fail(
           `${path}.allowEmpty`,
@@ -941,31 +941,22 @@ function lowerNeed(
           fail(`${path}.states`, "children states must not be empty");
         }
         const states: NonEmpty<string> = [first, ...rest];
-        const common = {
-          kind: "children" as const,
-          states,
-          ...(protocol !== undefined ? { protocol } : {}),
-          ...(where !== undefined ? { where } : {}),
-          ...guideProp(),
-        };
+        const common = { kind: "children" as const, states, ...shared };
         return need.condition === "any-ended-in"
           ? { ...common, condition: "any-ended-in", allowEmpty: false }
-          : { ...common, condition: need.condition, allowEmpty: need.allowEmpty };
+          : { ...common, condition: "ended-in", allowEmpty: need.allowEmpty, ...replacements };
       }
       if (need.state === undefined) {
         fail(`${path}.state`, "state is required for children condition");
       }
       checkId(need.state, `${path}.state`);
-      const common = {
-        kind: "children" as const,
-        state: need.state,
-        ...(protocol !== undefined ? { protocol } : {}),
-        ...(where !== undefined ? { where } : {}),
-        ...guideProp(),
-      };
-      return need.condition === "any-ended-in"
-        ? { ...common, condition: "any-ended-in", allowEmpty: false }
-        : { ...common, condition: need.condition, allowEmpty: need.allowEmpty };
+      const common = { kind: "children" as const, state: need.state, ...shared };
+      if (need.condition === "any-ended-in") {
+        return { ...common, condition: "any-ended-in", allowEmpty: false };
+      }
+      return need.condition === "ended-in"
+        ? { ...common, condition: "ended-in", allowEmpty: need.allowEmpty, ...replacements }
+        : { ...common, condition: "state", allowEmpty: need.allowEmpty };
     }
     case "message-need": {
       const messageKind = registerMessage(ctx, need.message, `${path}.messageKind`);
