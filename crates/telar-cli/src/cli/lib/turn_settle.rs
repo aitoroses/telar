@@ -4,15 +4,14 @@ use super::super::super::turn_completion::{
 };
 use super::super::{
     BTreeMap, Fact, HostConfig, InstallationHome, OpenedTrail, PendingStuckNotice, RUNNER_ERRORS,
-    RunnerErrorRecord, RunnerReport, RunnerState, SeatId, SeatPassError, SeatRunnerState,
-    SqliteTrailStore, TurnPool, Write, displaced_seat_ids_for_seating, flush_pending_stuck_notices,
+    RunnerErrorRecord, RunnerReport, RunnerState, SeatId, SeatPassError, SeatRunnerState, TurnPool,
+    Write, displaced_seat_ids_for_seating, flush_pending_stuck_notices, has_committed_stuck_notice,
     has_delivered_stuck_notice, host_lease, mark_runner_episode_notified, record_report,
     report_seat_failure, runner_notice_key, slice, write_seat_state,
 };
 use super::{Held, SeatHistory, conflict, is_wrapper, recovery_gate};
-use std::collections::BTreeSet;
-use telar_core::protocol::ExactJson;
-use telar_core::trail::{FactId, TrailStore as _, Work};
+use telar_core::case::CasePhase;
+use telar_core::trail::Work;
 use telar_std::host::{ActiveLease, StuckTarget, TurnRecord};
 
 #[cfg(test)]
@@ -38,16 +37,25 @@ fn blocked(seat: &str, detail: &str) -> SeatPassError {
     SeatPassError::Runner(conflict(seat, detail))
 }
 
-fn same_grant(
+fn grant_problem(
     home: &InstallationHome,
     seat: &str,
     (held, staged): (Option<&ActiveLease>, Option<&ActiveLease>),
-) -> Result<bool, SeatPassError> {
+) -> Result<Option<String>, SeatPassError> {
+    let phase = |s| host_lease::owned_phase(home, seat, s).map_err(|e| blocked(seat, &e));
+    let other = || {
+        Some(String::from(
+            "its lease is not the grant its turn was staged with",
+        ))
+    };
     Ok(match (held, staged) {
-        (None, None) => true,
-        (None, Some(s)) => host_lease::returned(home, seat, s).map_err(|e| blocked(seat, &e))?,
-        (Some(h), Some(s)) => (&h.machine, &h.case, &h.turn) == (&s.machine, &s.case, &s.turn),
-        (Some(_), None) => false,
+        (None, None) => None,
+        (None, Some(s)) => (phase(s)? != Some(CasePhase::Closed)).then(other).flatten(),
+        (Some(h), Some(s)) if (&h.machine, &h.case, &h.turn) == (&s.machine, &s.case, &s.turn) => {
+            let gone = format!("its lease {} is missing or owned by another", s.case);
+            phase(s)?.is_none().then_some(gone)
+        }
+        (Some(_), _) => other(),
     })
 }
 
@@ -78,8 +86,8 @@ fn check_slot(
         format!("the seat counts {count} but its staged turn is {n}")
     } else if !staged_turn(home, seat, ready).map_err(|e| blocked(seat, &e))? {
         String::from("its turn record is neither its launch nor its staged result")
-    } else if !same_grant(home, seat, grant)? {
-        String::from("its lease is not the grant its turn was staged with")
+    } else if let Some(problem) = grant_problem(home, seat, grant)? {
+        problem
     } else if saved.is_some_and(|s| launch.session.as_ref() != Some(s)) {
         format!("another session is saved for {}", launch.profile)
     } else {
@@ -252,49 +260,11 @@ fn pending(notice: &StagedNotice) -> PendingStuckNotice {
     }
 }
 
-fn committed_role(
-    store: &SqliteTrailStore,
-    item: &PendingStuckNotice,
-) -> Result<Option<String>, String> {
-    let entries = store.read_all().map_err(|e| format!("TRAIL_ERROR: {e}"))?;
-    let checked = entries
-        .into_iter()
-        .map(|raw| raw.check().map_err(|e| format!("TRAIL_ERROR: {e}")));
-    let checked = checked.collect::<Result<Vec<_>, _>>()?;
-    let delivered: BTreeSet<&FactId> = checked
-        .iter()
-        .filter_map(|e| {
-            let Fact::MessageDelivered(d) = e.fact() else {
-                return None;
-            };
-            Some(d.message())
-        })
-        .collect();
-    let (episode, seat) = (
-        ExactJson::String(item.episode.clone()),
-        ExactJson::String(item.seat.clone()),
-    );
-    Ok(checked.iter().find_map(|e| {
-        let Fact::MessageRecorded {
-            to_role,
-            message_kind,
-            payload,
-            ..
-        } = e.fact()
-        else {
-            return None;
-        };
-        let ours = message_kind.as_str() == "stuck-notice"
-            && payload.get("episode") == Some(&episode)
-            && payload.get("seat") == Some(&seat)
-            && delivered.contains(e.id());
-        ours.then(|| to_role.as_str().to_owned())
-    }))
-}
-
-fn delivered(cx: &Settle<'_>, seat: &str, item: &PendingStuckNotice) -> Result<bool, String> {
-    if !has_delivered_stuck_notice(cx.home, seat, &item.episode)? {
-        let Some(role) = committed_role(cx.trail.engine.store(), item)? else {
+fn delivered(cx: &Settle<'_>, item: &PendingStuckNotice, after: u64) -> Result<bool, String> {
+    let (seat, episode) = (item.seat.as_str(), item.episode.as_str());
+    if !has_delivered_stuck_notice(cx.home, seat, episode)? {
+        let committed = has_committed_stuck_notice(&cx.trail.engine, seat, episode, after)?;
+        let Some(role) = committed else {
             return Ok(false);
         };
         let notice = item.to_notice(StuckTarget::Role { role });
@@ -306,10 +276,10 @@ fn delivered(cx: &Settle<'_>, seat: &str, item: &PendingStuckNotice) -> Result<b
     Ok(true)
 }
 
-fn deliver_notices(cx: &mut Settle<'_>, seat: &str, failure: &Failure) -> Result<(), String> {
+fn deliver_notices(cx: &mut Settle<'_>, failure: &Failure, after: u64) -> Result<(), String> {
     let mut due = Vec::new();
     for item in failure.notices.iter().map(pending) {
-        if !delivered(cx, seat, &item)? {
+        if !delivered(cx, &item, after)? {
             due.push(item);
         }
     }
@@ -329,7 +299,7 @@ fn apply_turn(cx: &mut Settle<'_>, seat: &str, ready: &Ready) -> Result<(), Seat
             hit(seat, "failure")?;
             record_failure(cx.home, seat, failure)?;
             hit(seat, "notice")?;
-            deliver_notices(cx, seat, failure)?;
+            deliver_notices(cx, failure, ready.launch.start_seq)?;
             if let Some(logged) = &failure.logged {
                 writeln!(cx.lines, "seat {seat}: {logged}").map_err(|e| e.to_string())?;
             }
@@ -365,12 +335,11 @@ pub(super) fn settle(
             SeatPassError::Host(e)
         }
     })?;
-    hit(seat, "remove")?;
-    remove(cx.home, seat)?;
     if state.completion_conflict.take().is_some() {
         write_seat_state(cx.home, seat, state)?;
     }
-    Ok(())
+    hit(seat, "remove")?;
+    Ok(remove(cx.home, seat)?)
 }
 
 pub(super) fn settle_saving(

@@ -9,7 +9,7 @@ use super::turn_completion::completion_conflict;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use telar_core::case::{CasePhase, DebtSubject};
+use telar_core::case::{CasePhase, CaseSnapshot, DebtSubject};
 use telar_core::protocol::{CaseId, DataMap, ExactJson, ProtocolName, RoleName, data_map_to_value};
 use telar_core::trail::{Fact, TrailStore};
 use telar_powers::process::CallDeadline;
@@ -379,18 +379,17 @@ fn finish_grant(
     Ok(Admission::Granted(*idx))
 }
 
-pub(super) fn returned(
+pub(super) fn owned_phase(
     home: &InstallationHome,
     seat: &str,
     lease: &ActiveLease,
-) -> Result<bool, String> {
+) -> Result<Option<CasePhase>, String> {
     let trail = open_home_trail(&home.sibling(&lease.machine)?, TrailMode::ReadOnly)?;
     let id = CaseId::new(lease.case.as_str()).map_err(|e| e.to_string())?;
-    Ok(trail.engine.snapshot(&id).is_some_and(|s| {
-        s.protocol().as_str() == "lease"
-            && owned(s.data(), home, seat, &lease.turn)
-            && s.phase() == CasePhase::Closed
-    }))
+    let case = trail.engine.snapshot(&id);
+    let case = case
+        .filter(|s| s.protocol().as_str() == "lease" && owned(s.data(), home, seat, &lease.turn));
+    Ok(case.map(CaseSnapshot::phase))
 }
 
 fn lease_gone(seat: &str, lease: &ActiveLease, renew: Option<i64>) -> String {
