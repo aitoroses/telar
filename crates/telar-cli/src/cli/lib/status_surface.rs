@@ -3,7 +3,7 @@ use super::args::Format;
 use super::case_view::now;
 use super::config::parse_surfaces;
 use super::configuration::installation_call_with;
-use super::home::{CliEnv, RegisteredEntry, RegisteredInstance};
+use super::home::{CliEnv, RegisteredEntry, RegisteredInstance, Terminal};
 use super::installation::{evaluate_locked_installation_in, installation_error};
 use super::js_transport::JsTransport;
 use super::refusal::cli_refusal;
@@ -13,7 +13,7 @@ use super::status_view::{
 };
 use super::watch::{
     StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, WatchTarget, open_watcher,
-    run_loop, run_loop_with,
+    run_loop_with,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -96,6 +96,8 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
     T::deserialize(d).map(Some)
 }
 
+const ONE_INSTANCE_FIX: &str = "Pass -i <instance>, run telar use <instance>, or register this directory's instance with telar check.";
+
 pub(super) struct SurfaceCmd {
     pub surface: String,
     pub watch: WatchMode,
@@ -134,11 +136,17 @@ pub(super) fn cmd_status_surface<O: Write, E: Write>(
     };
     let watcher = match open_watcher(&[target]) {
         Ok(watcher) => watcher,
-        Err(refusal) => return streams.refused(&escaped(&refusal)),
+        Err(refusal) => {
+            let missing = matches!(reg.home.probe_trail(), Ok(false));
+            let refusal = if missing {
+                no_trail(&reg.home.name)
+            } else {
+                refusal
+            };
+            return streams.refused(&escaped(&refusal));
+        }
     };
-    run_loop(watcher, Format::Text, &cli_env.terminal, streams, |err| {
-        Ok(inbox_frame(&reg, surface, err))
-    })
+    watch_loop(watcher, (&reg, surface), &cli_env.terminal, streams)
 }
 
 pub fn watch_status_surface_with_source<S: WatchSource, O: Write, E: Write>(
@@ -153,17 +161,58 @@ pub fn watch_status_surface_with_source<S: WatchSource, O: Write, E: Write>(
         Ok(reg) => reg,
         Err(refusal) => return streams.refused(&escaped(&refusal)),
     };
-    run_loop_with(
+    watch_loop(
         Some(source),
-        Format::Text,
+        (&reg, surface),
         &cli_env.terminal,
         &mut streams,
-        |err| Ok(inbox_frame(&reg, surface, err)),
+    )
+}
+
+fn watch_loop<S: WatchSource, O: Write, E: Write>(
+    source: Option<S>,
+    (reg, surface): (&RegisteredInstance, &str),
+    terminal: &Terminal,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    run_loop_with(
+        source.map(EscapedSource),
+        Format::Text,
+        terminal,
+        streams,
+        |err| Ok(inbox_frame(reg, surface, err)),
+    )
+}
+
+struct EscapedSource<S>(S);
+
+impl<S: WatchSource> WatchSource for EscapedSource<S> {
+    fn wait_change(&mut self) -> Result<bool, Refusal> {
+        self.0.wait_change().map_err(|refusal| escaped(&refusal))
+    }
+
+    fn trail_seq(&mut self) -> Vec<Option<u64>> {
+        self.0.trail_seq()
+    }
+}
+
+fn no_trail(name: &str) -> Refusal {
+    cli_refusal(
+        "NO_TRAIL",
+        format!("instance {name} has no trail on this machine"),
+        "Run telar host first to create the installation trail.",
     )
 }
 
 fn resolve_one(cli_env: &CliEnv) -> Result<RegisteredInstance, Refusal> {
-    let mut entries = resolve_entries(StatusScope::Single, cli_env)?;
+    let no_instance = |message: String| cli_refusal("NO_INSTANCE", message, ONE_INSTANCE_FIX);
+    let mut entries = resolve_entries(StatusScope::Single, cli_env).map_err(|refusal| {
+        if refusal.code() == "NO_INSTANCE" {
+            no_instance(refusal.message().to_owned())
+        } else {
+            refusal
+        }
+    })?;
     match (entries.pop(), entries.is_empty()) {
         (Some(RegisteredEntry::Valid(reg)), true) => Ok(reg),
         (Some(RegisteredEntry::Invalid { home, error }), true) => Err(cli_refusal(
@@ -171,11 +220,9 @@ fn resolve_one(cli_env: &CliEnv) -> Result<RegisteredInstance, Refusal> {
             format!("{}: {error}", home.name),
             "Fix host.json for this instance, or run telar check in its configuration directory.",
         )),
-        (Some(_) | None, _) => Err(cli_refusal(
-            "NO_INSTANCE",
+        (Some(_) | None, _) => Err(no_instance(String::from(
             "status --surface needs exactly one instance",
-            "Pass -i <instance> or run telar use <instance>.",
-        )),
+        ))),
     }
 }
 
@@ -215,11 +262,7 @@ fn read_inbox(
     });
     if let Some(error) = doc.instances.iter().find_map(|i| i.error.as_ref()) {
         if error.code == "NO_TRAIL" {
-            return Err(cli_refusal(
-                "NO_TRAIL",
-                format!("instance {name} has no trail on this machine"),
-                "Run telar host first to create the installation trail.",
-            ));
+            return Err(no_trail(name));
         }
         return Err(cli_refusal(
             "INSTANCE_ERROR",

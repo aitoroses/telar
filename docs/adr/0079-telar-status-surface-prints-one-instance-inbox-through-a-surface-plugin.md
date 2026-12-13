@@ -14,13 +14,13 @@ Accepted. 2026-12-13, telar#544 Part 9 P1. Amends [ADR 0043](0043-the-cli-has-on
 
 `telar [-i <instance>] status --surface <id> [--watch]` is an Operator mode of `telar status`. It adds no verb.
 
-- It resolves exactly one instance by the normal rules and keeps it for the whole command, including every `--watch` redraw. It never falls back to `--all`: with no instance chosen it refuses with `NO_INSTANCE`.
+- It resolves exactly one instance by the normal rules and keeps it for the whole command, including every `--watch` redraw. It never falls back to `--all`: with no instance chosen it refuses with `NO_INSTANCE`, whose fix names `-i <instance>`, `telar use` and registering the directory with `telar check`, never `--all`.
 - It conflicts with `--all`, `--json`, `--since` and `--check`. An empty `<id>` is a usage error.
 - Any `TELAR_SEAT` refuses with `STATUS_NEEDS_HOST`, before the cross-instance exceptions of `view: "all"` seats and with `-i`.
 
 ### 2. A read-only projection by the installation
 
-Each snapshot builds the instance's `telar.status/2` document the way `telar status --json` does, with no cutoff and no checks. Unlike ordinary status, the inspection requires the trail: a trail missing when it is probed refuses with `NO_TRAIL`. A document whose instance carries an `error` refuses with `INSTANCE_ERROR`. A broken instance never shows as an empty inbox.
+Each snapshot builds the instance's `telar.status/2` document the way `telar status --json` does, with no cutoff and no checks. Unlike ordinary status, the inspection requires the trail: a trail missing when it is probed refuses with `NO_TRAIL`, and so does `--watch` when the trail is missing as it starts watching. A document whose instance carries an `error` refuses with `INSTANCE_ERROR`. A broken instance never shows as an empty inbox.
 
 It then loads the locked installation read-only: the same verified module load gives the evaluated configuration and the one installation module. Nothing is downloaded or cached, and an uncached release refuses. `telar.lock` must pin exactly the installation imports of that load, by the rule `telar check` uses, or it refuses with `LOCK_STALE`. A configuration whose `name` is not the instance's refuses with `INSTALLATION_ERROR`. The CLI checks that `install:surfaces` lists `<id>` (else `UNKNOWN_SURFACE`) and that `install:surface-admit` admits the `surfaces` cfg of `telar.config.ts`, or `{}` (else `INVALID_SURFACE`). It then calls `surface:inbox` once with `{ surface, cfg, status }`. The surface gets no seat, no host grants and no other instance's data. A thrown error, a bad frame or a timeout refuses with `INSTALLATION_ERROR`.
 

@@ -441,6 +441,60 @@ export const { declare, call } = NAME;
     }
 
     #[test]
+    fn surface_status_guides_to_one_instance_and_reports_a_missing_trail_in_both_modes() {
+        let home = acme("surface-missing");
+        let unregistered = home.root.join("unregistered");
+        fs::create_dir_all(&unregistered).unwrap();
+        for name in ["installation.ts", "telar.config.ts", "telar.lock"] {
+            fs::copy(home.config.join(name), unregistered.join(name)).unwrap();
+        }
+        let text = refused(
+            at(&home, &unregistered).args(["status", "--surface", LABEL]),
+            "NO_INSTANCE",
+        );
+        assert!(
+            text.contains("-i <instance>") && !text.contains("--all"),
+            "{text}"
+        );
+        let share = home.root.join("xdg-data/telar/acme");
+        fs::rename(&share, home.root.join("share-aside")).unwrap();
+        for watch in [&[][..], &["--watch"]] {
+            let mut cmd = home.telar();
+            cmd.args(["status", "--surface", LABEL]).args(watch);
+            let text = refused(&mut cmd, "NO_TRAIL");
+            assert!(text.contains("has no trail"), "{watch:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn surface_watch_escapes_a_refusal_from_waiting_and_keeps_its_code() {
+        let home = acme("surface-wait");
+        let step: Step<'_> = Box::new(|| {
+            Err(Refusal::new(
+                "TRAIL_ERROR",
+                String::from("bad\npath\u{1b}[2J"),
+                String::from("fix\u{1b}"),
+                None,
+            ))
+        });
+        let source = Scripted(VecDeque::from(vec![step]));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code =
+            watch_status_surface_with_source((env(&home), LABEL), source, &mut out, &mut err)
+                .unwrap();
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(frames(&out).len(), 1);
+        let text = String::from_utf8([out, err].concat()).unwrap();
+        let error = text.lines().find(|l| l.starts_with("error: ")).unwrap();
+        assert!(error.contains("bad\\npath\\u{1b}[2J"), "{text:?}");
+        assert!(
+            text.contains("(TRAIL_ERROR)") && text.contains("fix\\u{1b}"),
+            "{text:?}"
+        );
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+    }
+
+    #[test]
     fn surface_status_shows_terminal_controls_as_visible_escapes() {
         let home = acme("surface-controls");
         let id = ask(&home, "red \u{1b}[31m\rover\u{7}\u{9b}2J done");
