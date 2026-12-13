@@ -1,8 +1,10 @@
 use super::{HostStdError, RunnerOp, RunnerState, normalize_runner_failure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use telar_core::case::{CaseProgress, MissingNeed, OpenDebt, UnreadCaseMessage};
-use telar_core::protocol::{CaseId, ExactJson, RoleName, canonicalize_json, sha256_bytes_hex};
+use telar_core::case::{CaseProgress, DebtSubject, MissingNeed, OpenDebt, UnreadCaseMessage};
+use telar_core::protocol::{
+    CaseId, ExactJson, FactId, MessageKindName, RoleName, canonicalize_json, sha256_bytes_hex,
+};
 use telar_core::world::TimestampMs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,10 +335,37 @@ pub struct ActionableRoles {
     pub since_ms: TimestampMs,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PendingRead {
+    pub role: RoleName,
+    pub message: FactId,
+    pub kind: Option<MessageKindName>,
+}
+
+impl PendingRead {
+    #[must_use]
+    pub fn summary(&self) -> String {
+        self.kind.as_ref().map_or_else(
+            || format!("{} to ack {}", self.role, self.message),
+            |kind| format!("{} to read {kind}", self.role),
+        )
+    }
+}
+
+#[must_use]
+pub fn pending_reads_summary(reads: &[PendingRead]) -> String {
+    let parts: BTreeSet<String> = reads.iter().map(PendingRead::summary).collect();
+    parts.into_iter().collect::<Vec<_>>().join(", ")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaseStatus {
     YourTurn(ActionableRoles),
     Running(ActionableRoles),
+    Unread {
+        reads: Vec<PendingRead>,
+        since_ms: TimestampMs,
+    },
     Waiting {
         missing: MissingNeed,
         since_ms: TimestampMs,
@@ -358,9 +387,22 @@ impl CaseStatus {
     pub const fn since_ms(&self) -> TimestampMs {
         match self {
             Self::YourTurn(a) | Self::Running(a) => a.since_ms,
-            Self::Waiting { since_ms, .. }
+            Self::Unread { since_ms, .. }
+            | Self::Waiting { since_ms, .. }
             | Self::Idle { since_ms }
             | Self::Stuck { since_ms, .. } => *since_ms,
+        }
+    }
+
+    #[must_use]
+    pub const fn running_since(&self) -> Option<TimestampMs> {
+        match self {
+            Self::Running(a) => Some(a.since_ms),
+            Self::YourTurn(_)
+            | Self::Unread { .. }
+            | Self::Waiting { .. }
+            | Self::Idle { .. }
+            | Self::Stuck { .. } => None,
         }
     }
 }
@@ -451,18 +493,86 @@ pub fn classify_case_status(
                     since_ms: *since_ms,
                 };
             }
-            if roles.iter().any(&is_manual) {
-                CaseStatus::YourTurn(ActionableRoles {
-                    roles: roles.clone(),
-                    since_ms: *since_ms,
-                })
-            } else {
-                CaseStatus::Running(ActionableRoles {
-                    roles: roles.clone(),
-                    since_ms: earliest_woken_start(roles, seats).unwrap_or(*since_ms),
-                })
-            }
+            classify_actionable(roles, (debts, unread_messages), is_manual, seats, *since_ms)
         }
+    }
+}
+
+const fn owes_answer(debt: &OpenDebt) -> bool {
+    debt.is_waiting()
+        && !debt.is_standing()
+        && match debt.subject() {
+            DebtSubject::State => true,
+            DebtSubject::Message(_) => !debt.shape().is_ack(),
+        }
+}
+
+fn pending_reads(
+    debts: &[OpenDebt],
+    unread_messages: &[UnreadCaseMessage],
+    is_manual: &impl Fn(&RoleName) -> bool,
+) -> Vec<PendingRead> {
+    let mut reads: BTreeSet<PendingRead> = unread_messages
+        .iter()
+        .filter(|m| is_manual(&m.to_role))
+        .map(|m| PendingRead {
+            role: m.to_role.clone(),
+            message: m.message.clone(),
+            kind: Some(m.message_kind.clone()),
+        })
+        .collect();
+    for debt in debts
+        .iter()
+        .filter(|d| is_manual(d.role()) && !owes_answer(d))
+    {
+        let DebtSubject::Message(message) = debt.subject() else {
+            continue;
+        };
+        if !reads
+            .iter()
+            .any(|r| &r.message == message && &r.role == debt.role())
+        {
+            reads.insert(PendingRead {
+                role: debt.role().clone(),
+                message: message.clone(),
+                kind: None,
+            });
+        }
+    }
+    reads.into_iter().collect()
+}
+
+fn classify_actionable(
+    roles: &BTreeSet<RoleName>,
+    (debts, unread_messages): (&[OpenDebt], &[UnreadCaseMessage]),
+    is_manual: impl Fn(&RoleName) -> bool,
+    seats: &[CaseSeatStatus<'_>],
+    since_ms: TimestampMs,
+) -> CaseStatus {
+    let answering: BTreeSet<RoleName> = debts
+        .iter()
+        .filter(|d| is_manual(d.role()) && owes_answer(d))
+        .map(|d| d.role().clone())
+        .collect();
+    if !answering.is_empty() {
+        return CaseStatus::YourTurn(ActionableRoles {
+            roles: answering,
+            since_ms,
+        });
+    }
+    let running: BTreeSet<RoleName> = roles.iter().filter(|r| !is_manual(r)).cloned().collect();
+    if !running.is_empty() {
+        let since_ms = earliest_woken_start(&running, seats).unwrap_or(since_ms);
+        return CaseStatus::Running(ActionableRoles {
+            roles: running,
+            since_ms,
+        });
+    }
+    let reads = pending_reads(debts, unread_messages, &is_manual);
+    if reads.is_empty() {
+        CaseStatus::Idle { since_ms }
+    } else {
+        CaseStatus::Unread { reads, since_ms }
     }
 }
 

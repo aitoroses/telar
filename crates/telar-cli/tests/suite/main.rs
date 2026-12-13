@@ -57,6 +57,7 @@ mod show_cli;
 mod show_parity;
 mod status_cli;
 mod status_surface;
+mod status_your_turn;
 mod stuck_escalation;
 mod support;
 mod t5a_exact_int;

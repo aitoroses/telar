@@ -35,7 +35,7 @@ use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_std::host::{
     CaseSeatStatus, CaseStatus, RunnerState, StuckReason, TurnRecord, classify_case_status,
-    holder_rotations,
+    holder_rotations, pending_reads_summary,
 };
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{
@@ -1050,13 +1050,7 @@ fn classify_for_status(
     }
     let seats = case_seat_statuses(engine, cid, maps.turns, maps.replies);
     let status = classify_case_status(progress, |role| manual_roles.contains(role), &seats);
-    let running_turn_started_at = match &status {
-        CaseStatus::Running(a) => Some(a.since_ms),
-        CaseStatus::YourTurn(_)
-        | CaseStatus::Waiting { .. }
-        | CaseStatus::Idle { .. }
-        | CaseStatus::Stuck { .. } => None,
-    };
+    let running_turn_started_at = status.running_since();
     let kind = match status {
         CaseStatus::YourTurn(a) => your_turn_case_kind(maps.home, engine, cid, &a.roles),
         CaseStatus::Running(a) => StatusCaseKind::Running {
@@ -1064,6 +1058,9 @@ fn classify_for_status(
         },
         CaseStatus::Waiting { missing, .. } => StatusCaseKind::Waiting {
             missing: format_waiting_missing(engine, cid, &missing, maps.waiting, maps.transient),
+        },
+        CaseStatus::Unread { reads, .. } => StatusCaseKind::Waiting {
+            missing: pending_reads_summary(&reads),
         },
         CaseStatus::Idle { .. } => StatusCaseKind::Idle,
         CaseStatus::Stuck {
