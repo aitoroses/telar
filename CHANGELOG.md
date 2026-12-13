@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.35.4](https://github.com/aitoroses/telar/compare/v6.35.3...v6.35.4) (2026-12-13)
+
+
+### Bug Fixes
+
+* **attach,acp:** stamp attach release at exit and price 1-hour cache writes ([#650](https://github.com/aitoroses/telar/issues/650)) ([496050a](https://github.com/aitoroses/telar/commit/496050af80cf30d9d36abb7bfdf623d25bb39f1e)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.35.3](https://github.com/aitoroses/telar/compare/v6.35.2...v6.35.3) (2026-12-13)
 
 
