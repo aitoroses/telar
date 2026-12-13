@@ -74,16 +74,31 @@ const block = (output_tokens: number) =>
   asst({ id: "msg-new", uuid: `u-${output_tokens}`, usage: { ...USAGE, output_tokens } });
 const fifty = (output_tokens: number) => ({ input_tokens: 50, output_tokens });
 const stamped = (id: string, ms: number) => asst({ id, at: ms, usage: { ...USAGE } });
-const nullCounter = (key: string, nested: Record<string, unknown> = {}) => {
+const badUsage = (key: string, value: unknown) => {
   const usage = {
     ...USAGE,
     cache_creation_input_tokens: 10,
     cache_creation: TTL,
     output_tokens_details: DETAILS,
-    [key]: Object.keys(nested).length > 0 ? nested : null,
+    [key]: value,
   };
   return [asst({ id: "msg-bad", usage })];
 };
+const SYNTHETIC = "<synthetic>";
+const NATIVE_ZERO = {
+  input_tokens: 0,
+  output_tokens: 0,
+  cache_creation_input_tokens: 0,
+  cache_read_input_tokens: 0,
+  output_tokens_details: null,
+  cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 0 },
+  fallback_credit: null,
+  iterations: null,
+  speed: null,
+  service_tier: null,
+};
+const syn = (id: string, usage?: unknown, over: Asst = {}) =>
+  asst({ id, uuid: `u-${id}`, model: SYNTHETIC, usage, ...over });
 
 const MUTATIONS: Readonly<Record<string, readonly Row[]>> = {
   "empty id with usage": [asst({ id: "", usage: USAGE })],
@@ -113,21 +128,54 @@ const MUTATIONS: Readonly<Record<string, readonly Row[]>> = {
   "malformed JSON": ['{"type":"assistant"'],
   "non-object line": ["[1,2]"],
   "null usage": [asst({ id: "msg-n", usage: null })],
-  "null input_tokens": nullCounter("input_tokens"),
-  "null output_tokens": nullCounter("output_tokens"),
-  "null cache_read_input_tokens": nullCounter("cache_read_input_tokens"),
-  "null cache_creation_input_tokens": nullCounter("cache_creation_input_tokens"),
-  "null cache_creation": nullCounter("cache_creation"),
-  "null ephemeral_5m_input_tokens": nullCounter("cache_creation", {
+  "null input_tokens": badUsage("input_tokens", null),
+  "null output_tokens": badUsage("output_tokens", null),
+  "null cache_read_input_tokens": badUsage("cache_read_input_tokens", null),
+  "null cache_creation_input_tokens": badUsage("cache_creation_input_tokens", null),
+  "array cache_creation": badUsage("cache_creation", []),
+  "scalar cache_creation": badUsage("cache_creation", 0),
+  "null ephemeral_5m_input_tokens": badUsage("cache_creation", {
     ...TTL,
     ephemeral_5m_input_tokens: null,
   }),
-  "null ephemeral_1h_input_tokens": nullCounter("cache_creation", {
+  "null ephemeral_1h_input_tokens": badUsage("cache_creation", {
     ...TTL,
     ephemeral_1h_input_tokens: null,
   }),
-  "null output_tokens_details": nullCounter("output_tokens_details"),
-  "null thinking_tokens": nullCounter("output_tokens_details", { thinking_tokens: null }),
+  "array output_tokens_details": badUsage("output_tokens_details", []),
+  "string output_tokens_details": badUsage("output_tokens_details", "none"),
+  "null thinking_tokens": badUsage("output_tokens_details", { thinking_tokens: null }),
+  "synthetic input": [syn("msg-s", { ...NATIVE_ZERO, input_tokens: 42 })],
+  "synthetic output": [syn("msg-s", { input_tokens: 0, output_tokens: 3 })],
+  "synthetic cache read only": [syn("msg-s", { ...NATIVE_ZERO, cache_read_input_tokens: 9 })],
+  "synthetic cache write only": [
+    syn("msg-s", { ...NATIVE_ZERO, cache_creation_input_tokens: 9, cache_creation: null }),
+  ],
+  "synthetic 1h write only": [
+    syn("msg-s", {
+      ...NATIVE_ZERO,
+      cache_creation_input_tokens: 9,
+      cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 9 },
+    }),
+  ],
+  "synthetic without usage": [syn("msg-s")],
+  "synthetic with a null counter": [syn("msg-s", { ...NATIVE_ZERO, input_tokens: null })],
+  "synthetic nonzero beside a later zero": [
+    syn("msg-s", { ...NATIVE_ZERO, input_tokens: 5 }),
+    syn("msg-s", NATIVE_ZERO, { uuid: "u-msg-s2" }),
+  ],
+  "nonzero under a model-less alias of a synthetic": [
+    syn("msg-s", NATIVE_ZERO),
+    asst({ uuid: "u-msg-s", model: undefined, usage: { input_tokens: 7, output_tokens: 0 } }),
+  ],
+  "nonzero model-less alias before its synthetic": [
+    asst({ uuid: "u-msg-s", model: undefined, usage: { input_tokens: 7, output_tokens: 0 } }),
+    syn("msg-s", NATIVE_ZERO),
+  ],
+  "synthetic and a priced model on one message": [
+    syn("msg-s", NATIVE_ZERO),
+    asst({ id: "msg-s", model: "model-a", usage: USAGE }),
+  ],
   "fractional counter": [asst({ id: "msg-f", usage: { ...USAGE, input_tokens: 1.5 } })],
   "negative counter": [asst({ id: "msg-f", usage: { ...USAGE, output_tokens: -1 } })],
   "unsafe counter": [asst({ id: "msg-f", usage: { ...USAGE, input_tokens: 2 ** 53 } })],
@@ -172,6 +220,91 @@ describe("acpRuntime claude-project since: invalid records give no readings", ()
     const early = asst({ id: "", at: AFTER - 1 });
     expect(sinceRows([CLEAN, late])).toBeNull();
     expect(sinceRows([early, CLEAN])).toBeNull();
+  });
+});
+
+const withRate = { pricing: { ...RATES, [SYNTHETIC]: { input: 1, output: 1, cacheRead: 1 } } };
+const OMITTED_ZERO = { input_tokens: 0, output_tokens: 0 };
+const POPULATED_ZERO = {
+  ...OMITTED_ZERO,
+  cache_read_input_tokens: 0,
+  cache_creation_input_tokens: 0,
+  cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 },
+  output_tokens_details: { thinking_tokens: 0 },
+};
+const ZEROES: Readonly<Record<string, unknown>> = {
+  native: NATIVE_ZERO,
+  "null cache_creation": { ...POPULATED_ZERO, cache_creation: null },
+  "null output_tokens_details": { ...POPULATED_ZERO, output_tokens_details: null },
+  "both null": { ...OMITTED_ZERO, cache_creation: null, output_tokens_details: null },
+  omitted: OMITTED_ZERO,
+  populated: POPULATED_ZERO,
+};
+const NULLS: Readonly<Record<string, Record<string, null>>> = {
+  "null cache_creation": { cache_creation: null },
+  "null output_tokens_details": { output_tokens_details: null },
+  "both null": { cache_creation: null, output_tokens_details: null },
+};
+
+describe("acpRuntime claude-project since: null detail objects and synthetic zero records", () => {
+  for (const [name, nulls] of Object.entries(NULLS)) {
+    it(`${name} reads as omitted on a priced message, in history and alone`, () => {
+      const clean = asst({ id: "msg-new", uuid: "u-new", usage: { ...USAGE, ...nulls } });
+      const old = asst({ id: "msg-old", at: AFTER - 5000, usage: { ...USAGE, ...nulls } });
+      expect(sinceRows([USER, clean])).toEqual(PRICED);
+      expect(sinceRows([old, CLEAN], 1)).toEqual(PRICED);
+      expect(sinceRows([old], 1)).toBeNull();
+    });
+  }
+
+  it("keeps stated writes beside a null cache_creation", () => {
+    const usage = { ...USAGE, cache_creation_input_tokens: 1000, cache_creation: null };
+    const rated = { "model-a": { ...RATES["model-a"], cacheWrite: 3 } };
+    expect(since(text([asst({ id: "m", usage })]), 0, { pricing: rated })).toEqual({
+      usage: { ...PRICED.usage, cacheWrite: 1000 },
+      costUsd: 0.0105,
+    });
+    expect(sinceRows([asst({ id: "m", usage })])).toMatchObject({ costUsd: undefined });
+  });
+
+  for (const [name, usage] of Object.entries(ZEROES)) {
+    it(`a ${name} synthetic zero never charges and never hides the clean row`, () => {
+      const [a, b] = [syn("msg-s1", usage), syn("msg-s2", usage, { at: AFTER + 2000 })];
+      const hist = syn("msg-h", usage, { at: AFTER - 5000 });
+      expect(sinceRows([USER, a, CLEAN])).toEqual(PRICED);
+      expect(sinceRows([USER, CLEAN, b])).toEqual(PRICED);
+      expect(sinceRows([hist, a, CLEAN, a, b], 1)).toEqual(PRICED);
+      expect(since(text([a, CLEAN, b]), 0, withRate)).toEqual(PRICED);
+      expect(sinceRows([USER, a, b])).toBeNull();
+      expect(sinceRows([hist], 1)).toBeNull();
+    });
+  }
+
+  it("refuses invalid synthetic evidence even when pricing names the synthetic model", () => {
+    const bad = syn("msg-s", { ...NATIVE_ZERO, input_tokens: 42 });
+    expect(since(text([bad, CLEAN]), 0, withRate)).toBeNull();
+    expect(since(text([CLEAN]), 0, withRate)).toEqual(PRICED);
+  });
+
+  it("checks synthetic records outside the window and resolves their aliases", () => {
+    const late = syn(
+      "msg-late",
+      { ...NATIVE_ZERO, cache_read_input_tokens: 1 },
+      { at: THROUGH + 1 },
+    );
+    expect(sinceRows([CLEAN, late])).toBeNull();
+    const alias = asst({ uuid: "u-msg-s", model: undefined, usage: OMITTED_ZERO });
+    expect(sinceRows([alias, syn("msg-s", NATIVE_ZERO), CLEAN])).toEqual(PRICED);
+    expect(sinceRows([syn("msg-s", NATIVE_ZERO), alias, CLEAN])).toEqual(PRICED);
+  });
+
+  it("still prices an ordinary zero-usage message", () => {
+    const none = asst({ id: "m", usage: OMITTED_ZERO });
+    expect(sinceRows([none])).toEqual({ usage: { input: 0, output: 0 }, costUsd: 0 });
+    expect(sinceRows([syn("msg-s", OMITTED_ZERO), none])).toEqual({
+      usage: { input: 0, output: 0 },
+      costUsd: 0,
+    });
   });
 });
 

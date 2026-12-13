@@ -46,13 +46,11 @@ function optional<T>(o: Rec, k: string, ok: (v: unknown) => v is T): Checked<T |
 }
 
 const allValid = <T>(vs: readonly Checked<T>[]): vs is readonly T[] => vs.every((v) => v !== null);
+const detail = (u: Rec, k: string) => (u[k] === null ? undefined : optional(u, k, isRec));
 
 function decodeUsage(u: unknown): ClaudeUsage | undefined {
   if (!isRec(u) || !isCount(u["input_tokens"]) || !isCount(u["output_tokens"])) return undefined;
-  const [ttl, details] = [
-    optional(u, "cache_creation", isRec),
-    optional(u, "output_tokens_details", isRec),
-  ];
+  const [ttl, details] = [detail(u, "cache_creation"), detail(u, "output_tokens_details")];
   if (ttl === null || details === null) return undefined;
   const counts = [
     optional(u, "cache_read_input_tokens", isCount),
@@ -71,6 +69,10 @@ function decodeUsage(u: unknown): ClaudeUsage | undefined {
   const input = u["input_tokens"];
   return { input, output, cacheRead: read, cacheWrite: writes, cacheWrite1h: w1h, thought };
 }
+
+const SYNTHETIC = "<synthetic>";
+const isZero = (u: ClaudeUsage | undefined) =>
+  u !== undefined && Object.values(u).every((n) => (n ?? 0) === 0);
 
 interface Line {
   readonly rec: Rec;
@@ -176,7 +178,9 @@ export function claudeIntervalMessages(
   }
   for (const [k, a] of rows.entries()) {
     const id = ids[k] ?? "";
-    if (suppressed.has(id) || a.repeat || a.at > iv.throughMs) continue;
+    const synthetic = models.get(id) === SYNTHETIC;
+    if (synthetic && !isZero(a.usage)) return undefined;
+    if (synthetic || suppressed.has(id) || a.repeat || a.at > iv.throughMs) continue;
     if (a.model !== undefined) priced.set(id, a.model);
     if (a.usage !== undefined) last.set(id, a.usage);
   }
