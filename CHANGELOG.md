@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.43.0](https://github.com/aitoroses/telar/compare/v6.42.1...v6.43.0) (2026-12-13)
+
+
+### Features
+
+* **surface:** declare conversation surfaces and the telar.conversation/1 frames (ADR 0087) ([#684](https://github.com/aitoroses/telar/issues/684)) ([3d2278c](https://github.com/aitoroses/telar/commit/3d2278cc29fe335b784931ebcd923e003f017599)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.42.1](https://github.com/aitoroses/telar/compare/v6.42.0...v6.42.1) (2026-12-13)
 
 
