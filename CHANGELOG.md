@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.40.0](https://github.com/aitoroses/telar/compare/v6.39.0...v6.40.0) (2026-12-13)
+
+
+### Features
+
+* **host:** ACP runtime:start receives the seat's debts ([#664](https://github.com/aitoroses/telar/issues/664)) ([75dd937](https://github.com/aitoroses/telar/commit/75dd9379ca3035f77db7633ab11a579841550516)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.39.0](https://github.com/aitoroses/telar/compare/v6.38.1...v6.39.0) (2026-12-13)
 
 
