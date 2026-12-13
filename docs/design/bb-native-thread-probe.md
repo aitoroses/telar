@@ -1,0 +1,34 @@
+# Can a bb thread show work started by telar?
+
+2026-12-13 · [#544](https://github.com/aitoroses/telar/issues/544) · [ADR 0085](../adr/0085-attach-opens-the-existing-conversation-in-the-chosen-interface.md)
+
+**A bb provider bridge can record external turns in a native thread.** The built-in ACP provider alone did not recover them in the thread history. Neither result proves the full user experience.
+
+## What ran
+
+An isolated bb 0.52.0 server and its local daemon ran a disposable project. The initial telar build from `25283b14` used the installation from its live-seat tests with a deterministic ACP runtime and a scripted native resume command. Both read one fixture session. No model or real installation took part.
+
+With bb's built-in ACP provider, a prompt from the thread used `telar attach` and the next terminal interaction saw it. On reconnect the fixture emitted earlier user and assistant messages during `session/load`. The next reply knew those messages, but the bb thread log omitted the external turns.
+
+A second probe used a local bb provider bridge with version 3 of the `thread/delta` grammar. It followed the fixture transcript and emitted external input and assistant items. It used the existing terminal attach process for each new chat request. This tests the bb event path independently of the future surface port.
+
+An initial handoff hit a filesystem watcher error. After freeing local watcher capacity, the full bridge sequence passed on both modes with the unchanged telar 6.41.2 binary from `9cea5071`. The first terminal handoff ran between passes. In a second run, the host stayed up from step 4 through the final reply and shut down cleanly. The fixture never forced two simultaneous writers.
+
+## What the thread recorded
+
+Repeat the sequence with `live` and `turn`. Start an isolated instance, run one host pass, then create the bb thread with a fixture-only connection message. That message does no model work.
+
+| Step | Action | Observable result |
+| --- | --- | --- |
+| 1 | Load the earlier host turn into the thread. | The first background reply is present. |
+| 2 | Send through the bb thread. | The resume command sees the earlier host turn. |
+| 3 | Attach from a terminal and send another marker. | The terminal sees the bb marker. The bridge adds the terminal exchange. |
+| 4 | Run the next host pass while the thread stays open. | The case closes and the bridge adds the second background exchange. |
+| 5 | Stop the bb provider and use the terminal again. | The session advances with the provider offline. |
+| 6 | Send from the same bb thread. | The bridge catches up on resume. The reply sees the offline exchange. |
+
+In each run the fixture saw one session creation, two host prompts and four native resumes. The JSON event log from `bb thread log --all --json` for one thread contained all four external inputs as user items and all six replies once, in reply order, excluding the connection message. Catching up only after the new reply put the last two replies in the wrong order. Catching up on provider resume fixed reply order.
+
+## What remains unproved
+
+The compact bb log omitted external user text and displayed the returning user's request before the offline reply. The test read events through bb's CLI. It did not verify the sidebar, composer, message order on screen or opening a thread without a synthetic first message. The fixture used a scripted terminal and a local transcript. It did not test Rex itself, real adapter history, cost reconciliation, overlapping interventions or disconnect recovery during a write. The acceptance check must exercise these paths with the shipped binaries.
