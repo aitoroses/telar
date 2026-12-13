@@ -1279,7 +1279,21 @@ REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 628 cases, 24722 entr
 | area, area-architect, topic | `mode: "turn"`, the architect's profiles | `guild/runtime/acp/1`, no reachable duty on one area (P4 decision on c-000455) |
 | gardener, retro | not in `seating` | never seated |
 
-`seating` has no `runner` line. Since the guild v0.62.0 upgrade at 12:05:47 UTC, the trail held 67 `seat-bound` rows (builder 27, reviewer 40), and none named a bb runner holder. The chief, seat s-000475, was idle on session C1 after 75 completed turns. The host unit kept P4's `KillMode=mixed` drop-in.
+`seating` has no `runner` line. The trail's `seat-bound` rows from the guild v0.62.0 upgrade (12:05:47 UTC, `at_ms` 1797163547000) up to the baseline head, seq 24722, read with `sqlite3 -readonly ~/.local/share/telar/telar/trail.sqlite`:
+
+```sql
+SELECT json_extract(payload,'$.role') AS role, count(*) AS bindings, sum(json_extract(payload,'$.holder.runner') IS NOT NULL) AS runner_holder
+FROM facts WHERE kind='seat-bound' AND at_ms >= 1797163547000 AND seq <= 24722 GROUP BY role ORDER BY role;
+```
+
+```text
+  role    bindings  runner_holder
+--------  --------  -------------
+builder         27              0
+reviewer        40              0
+```
+
+None of the 67 rows names a runner holder. The chief, seat s-000475, was idle on session C1 after 75 completed turns. The host unit kept P4's `KillMode=mixed` drop-in.
 
 ### S1: guild v0.62.2 to v0.62.4, with the chief's orderly restart (13:22 UTC)
 
@@ -1318,22 +1332,78 @@ Verdict: the installation runs telar 6.40.0 and guild v0.62.4, replay is clean, 
 
 ### S2: every automated role on the runtime
 
-Each `work-recorded` row that started after the S1 restart (13:22:13 UTC, after seq 24745) up to seq 25370 (14:36:59 UTC), grouped by the role that bound its seat:
+Every query below in S2, S3 and S7 runs with `sqlite3 -readonly ~/.local/share/telar/telar/trail.sqlite` over the same fixed range: after seq 24745, the last fact before the S1 restart (13:22:13 UTC), up to seq 25456, the head at S7 (14:46 UTC). Each `work-recorded` row, grouped by the role that bound its seat:
 
-| Role | Rows | `done` | Other outcomes | Profiles | Rows without session or usd | usd |
-| --- | --- | --- | --- | --- | --- | --- |
-| architect | 8 | 7 | 1 `failed` | `guild/runtime/acp/1@claude-primary` | 0 | 9.7725 |
-| builder | 14 | 13 | 1 `asked` | `guild/runtime/acp/1@claude-primary` | 0 | 25.2658 |
-| chief-of-staff | 11 | 11 |  | `guild/runtime/acp/1@claude-primary` | 1 (the attach row) | 3.4220 |
-| lead | 19 | 19 |  | `guild/runtime/acp/1@claude-primary` | 0 | 9.1927 |
-| reviewer | 6 | 5 | 1 `failed` | `guild/runtime/acp/1@sol` | 0 | 1.1297 |
-| verifier | 4 | 3 | 1 `failed` | `guild/runtime/acp/1@claude-primary` | 0 | 0.7185 |
+```sql
+WITH roles AS (SELECT DISTINCT json_extract(payload,'$.seat_id') AS seat, json_extract(payload,'$.role') AS role FROM facts WHERE kind='seat-bound'),
+w AS (SELECT f.seq, r.role, json_extract(f.payload,'$.outcome') AS outcome, json_extract(f.payload,'$.profile') AS profile,
+             json_extract(f.payload,'$.session') AS session, json_extract(f.payload,'$.evidence.readings.usd') AS usd
+      FROM facts f JOIN roles r ON r.seat = json_extract(f.payload,'$.seat_id')
+      WHERE f.kind='work-recorded' AND f.seq > 24745 AND f.seq <= 25456)
+SELECT role, count(*) AS rows, sum(outcome='done') AS done, sum(outcome<>'done') AS other,
+       group_concat(DISTINCT profile) AS profiles, sum(session IS NULL OR usd IS NULL) AS unpriced, printf('%.4f', total(usd)) AS usd
+FROM w GROUP BY role ORDER BY role;
+```
 
-Every row names a runtime profile, a session and a numeric usd. The three `failed` rows are the turns the S4 open restart cut, each recovered (below). area, area-architect and topic keep the P4 decision: no reachable duty on one area.
+```text
+     role       rows  done  other               profiles               unpriced    usd
+--------------  ----  ----  -----  ----------------------------------  --------  -------
+architect          8     7      1  guild/runtime/acp/1@claude-primary         0  9.7725
+builder           16    15      1  guild/runtime/acp/1@claude-primary         0  26.4353
+chief-of-staff    14    14      0  guild/runtime/acp/1@claude-primary         1  7.0306
+lead              22    22      0  guild/runtime/acp/1@claude-primary         0  10.3643
+reviewer           6     5      1  guild/runtime/acp/1@sol                    0  1.1297
+verifier           5     4      1  guild/runtime/acp/1@claude-primary         0  0.9586
+```
+
+Every row names a runtime profile and a session. Every row has a numeric usd except one: the chief's first P11 attach, seq 25321, whose 1-hour cache writes had no rate ([S5](#s5-a-user-exchange-and-attach-from-bb-d5)); the second attach, seq 25451, is priced. The four rows that are not `done` are the builder's `asked` turn (seq 24777) and the three turns the S4 open restart cut, each recovered ([S4](#s4-bb-unavailable-to-the-host-1414-to-1424-utc)). The first priced `done` row of each role in the range:
+
+```sql
+WITH roles AS (SELECT DISTINCT json_extract(payload,'$.seat_id') AS seat, json_extract(payload,'$.role') AS role FROM facts WHERE kind='seat-bound'),
+w AS (SELECT f.seq, r.role, json_extract(f.payload,'$.seat_id') AS seat, substr(json_extract(f.payload,'$.started_at'),12,8) AS started,
+             substr(json_extract(f.payload,'$.ended_at'),12,8) AS ended, json_extract(f.payload,'$.profile') AS profile,
+             printf('%.4f', json_extract(f.payload,'$.evidence.readings.usd')) AS usd
+      FROM facts f JOIN roles r ON r.seat = json_extract(f.payload,'$.seat_id')
+      WHERE f.kind='work-recorded' AND f.seq > 24745 AND f.seq <= 25456
+        AND json_extract(f.payload,'$.outcome')='done' AND json_extract(f.payload,'$.evidence.readings.usd') IS NOT NULL)
+SELECT role, min(seq) AS seq, seat, started, ended, profile, usd FROM w GROUP BY role ORDER BY role;
+```
+
+```text
+     role        seq     seat    started    ended                 profile                 usd
+--------------  -----  --------  --------  --------  ----------------------------------  ------
+architect       24802  s-000479  13:23:06  13:25:53  guild/runtime/acp/1@claude-primary  1.6170
+builder         24781  s-000586  13:24:56  13:25:26  guild/runtime/acp/1@claude-primary  0.2386
+chief-of-staff  24766  s-000475  13:22:40  13:23:27  guild/runtime/acp/1@claude-primary  0.4576
+lead            24774  s-000387  13:23:19  13:23:52  guild/runtime/acp/1@claude-primary  0.3731
+reviewer        24942  s-000590  13:42:16  13:42:57  guild/runtime/acp/1@sol             0.1004
+verifier        24903  s-000588  13:31:49  13:32:30  guild/runtime/acp/1@claude-primary  0.2460
+```
+
+area, area-architect and topic keep the P4 decision: no reachable duty on one area.
 
 ### S3: manual roles stay manual
 
-Since S1, no `seat-bound` row names user, retro, gardener, area, area-architect or topic, so the host bound and spawned nothing for them. Every `seat-bound` row since S1 names a `guild/runtime/acp/1` holder or none, and no row names a runner. The User's question reached the inbox ([S5](#s5-a-user-exchange-and-attach-from-bb-d5)).
+The `seat-bound` rows in the S2 range, by role and holder:
+
+```sql
+SELECT json_extract(payload,'$.role') AS role, count(*) AS bindings,
+       sum(json_extract(payload,'$.holder.runtime')='guild/runtime/acp/1') AS acp_holder,
+       sum(json_extract(payload,'$.holder.runner') IS NOT NULL) AS runner_holder
+FROM facts WHERE kind='seat-bound' AND seq > 24745 AND seq <= 25456 GROUP BY role ORDER BY role;
+```
+
+```text
+     role       bindings  acp_holder  runner_holder
+--------------  --------  ----------  -------------
+architect              8           4              0
+builder               11           5              0
+chief-of-staff         4           4              0
+reviewer              20          10              0
+verifier              15           7              0
+```
+
+No row names user, retro, gardener, area, area-architect or topic, so the host bound and spawned nothing for them. Each row has a `guild/runtime/acp/1` holder or none yet (the bind before its first turn), and no row names a runner. The User's question reached the inbox ([S5](#s5-a-user-exchange-and-attach-from-bb-d5)).
 
 ### S4: bb unavailable to the host (14:14 to 14:24 UTC)
 
@@ -1466,6 +1536,16 @@ In the native session, at 14:29:53.942 UTC, the operator typed `P11 attach marke
 
 Both facts are now stamped after the exit, not at the attach start: P4's misdated release is fixed (#650). The row names a case, and its readings carry `tokens.cacheWrite1h`. It is the only attach row of this attach; the trail's only other one is P4's. It has no `usd`: the host's Claude price table had no `cacheWrite1h` rate, and telar records 1-hour writes as unpriced rather than charge them at the 5-minute rate ([Runtime plugins](../reference/runners.md#runtime-plugins), "Work since attach"). At twice the input rate, 8 USD per million tokens, the row costs 0.000008 + 0.000380 + 3.071912 = 3.0723 USD.
 
+#### The next background prompt recalls the marker
+
+The chief's next prompt after the first attach, C1 turn 84, started at 14:34:10.460 UTC, one second after the exit, on session C1 (seq 25344, `done`, 0.4491 USD). That turn proves the session continued; the marker recall came two turns later, in turn 86. At 14:36:27 UTC the lead sent the chief a word on this case (seq 25361) asking for the marker typed in the attached session, from session memory only, without containing it. In C1 turn 86 (seq 25370, 14:36:31.809 to 14:36:59.060 UTC, `done`, 0.3787 USD) the chief answered the lead at 14:36:52 UTC (seq 25367), giving the marker as a typed evidence ref:
+
+```text
+P11-ATTACH-1b535f05
+```
+
+The line the operator typed, from C1's transcript at 14:29:53.942 UTC, holds the same marker byte for byte, and the session's answer was `ACK P11-ATTACH-1b535f05`. No trail entry held the marker before seq 25367. Turn 86's tool calls were `telar show`, a search of the host's price table, and `telar read` with the `telar send`; none read a transcript.
+
 #### A priced attach
 
 The lead decided to price 1-hour writes and attach once more. The operator added `cacheWrite1h` at twice each input rate to the host's Claude price table (opus 8, sonnet 4, haiku 0.2 and fable 16 USD per million tokens) at 14:44:35 UTC, after the patch had passed `telar check` on a scratch copy of the host config. On the host, `telar check` printed `CHECKED telar (3 scenarios, replay ok)`. The trail has no `rules-adopted` or `spec-adopted` entry for the change. The operator then attached the chief again from bb at 14:44:47 UTC, typed `Reply only with OK.`, and exited. `telar attach` exited `0` at 14:45:24 UTC:
@@ -1478,15 +1558,7 @@ The lead decided to price 1-hour writes and attach once more. The operator added
 
 C1's transcript holds one model call in that window, at 14:45:05.954 UTC: `claude-opus-5-5`, 2 input, 4 output, 14,222 cache-read and 395,814 cache-write tokens, all `ephemeral_1h`, answering `OK`. At the profile's rates that is 0.000008 + 0.000080 + 0.0028444 + 3.166512 = 3.1694444 USD, which equals the row. This attach is idle, so its row names no case, as P4 accepted. The trail now has three attach rows: P4's, the unpriced first P11 attach and this priced one.
 
-#### The next background prompt recalls the marker
-
-The chief's next prompt, C1 turn 84, started at 14:34:10.460 UTC, one second after the exit, on session C1 (seq 25344, `done`, 0.4491 USD). At 14:36:27 UTC the lead sent the chief a word on this case (seq 25361) asking for the marker typed in the attached session, from session memory only, without containing it. In C1 turn 86 (seq 25370, 14:36:31.809 to 14:36:59.060 UTC, `done`, 0.3787 USD) the chief answered the lead at 14:36:52 UTC (seq 25367), giving the marker as a typed evidence ref:
-
-```text
-P11-ATTACH-1b535f05
-```
-
-The line the operator typed, from C1's transcript at 14:29:53.942 UTC, holds the same marker byte for byte, and the session's answer was `ACK P11-ATTACH-1b535f05`. No trail entry held the marker before seq 25367. Turn 86's tool calls were `telar show`, a search of the host's price table, and `telar read` with the `telar send`; none read a transcript.
+The chief had no work after that release until a builder word on this case at 14:56 UTC (seq 25588), sent so that a background prompt would follow the priced attach. That prompt is C1 turn 89 (seq 25592): started 14:56:45.093 UTC, ended 14:56:54.724 UTC, `done`, `guild/runtime/acp/1@claude-primary`, session C1, 0.3095 USD. It ran on the adapter group the host had reopened after the exit (`p11-stepB.log` at 14:45:33 UTC), so the session continued across the second attach too.
 
 Verdict: the question and reply match in the bb watch, the inbox and the asking seat; the attach holds, refuses a competing attach, releases on exit and is stamped at the exit; and the next background prompt continues the same session and recalls what the User typed natively.
 
@@ -1516,7 +1588,20 @@ telar     ok      -
 REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 644 cases, 25456 entries
 ```
 
-`telar.lock` names `github:aitoroses/telar-guild@v0.62.4`. Since S1 the trail has no `spec-adopted` or `rules-adopted` entry and no `seat-bound` row with a runner holder.
+`telar.lock` names `github:aitoroses/telar-guild@v0.62.4`. Over the S2 range:
+
+```sql
+SELECT
+  (SELECT count(*) FROM facts WHERE seq > 24745 AND seq <= 25456 AND kind IN ('spec-adopted','rules-adopted')) AS adoptions,
+  (SELECT count(*) FROM facts WHERE seq > 24745 AND seq <= 25456 AND kind='seat-bound' AND json_extract(payload,'$.holder.runner') IS NOT NULL) AS runner_holders,
+  (SELECT count(*) FROM facts WHERE seq > 24745 AND seq <= 25456 AND kind='seat-bound' AND json_extract(payload,'$.role') IN ('user','retro','gardener','area','area-architect','topic')) AS manual_or_dormant_bindings;
+```
+
+```text
+adoptions  runner_holders  manual_or_dormant_bindings
+---------  --------------  --------------------------
+        0               0                           0
+```
 
 ### P11 verdict
 
@@ -1532,7 +1617,8 @@ REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 644 cases, 25456 entr
 | Attach holds the existing session; a competing attach is refused | D5 | proven: hold at seq 25250 on C1, `SEAT_HELD` |
 | Exit releases automatically | D5 | proven: release stamped after the exit (seqs 25322 and 25452) |
 | Exactly one priced attach record | D5 | proven after the price fix: the first attach's single row had no `usd` because the host's price table had no 1-hour rate; with the rate added, the second attach's single row is priced and matches its transcript |
-| The next background prompt continues the same session and recalls the marker | D5 | proven: C1 turns 84 and 86 |
+| The next background prompt continues the same session | D5 | proven for both attaches: C1 turn 84 (seq 25344) one second after the first exit, and C1 turn 89 (seq 25592) after the priced attach's release (seq 25452) |
+| The session recalls the marker typed natively | D5 | proven: C1 turn 86 (seq 25370), two turns after the first attach; the chief's word at seq 25367 is the first trail entry holding the marker |
 | A fresh seat on an outcome with recorded findings lists them in its first prompt | doneWhen | proven: [S6](#s6-a-fresh-seat-lists-its-pending-findings), s-000591 matches the trail byte for byte |
 
 Gaps recorded and not escalated: the cut turns' `failed` rows are stamped 3 to 5 s before their own turn end, the operator's group check used `kill --`, which dash refuses, and the evidence of S1 lacks the chief's seat file and `host.lock` at the stop, which both S4 restarts supply. telar#544 stays open; this record cites it and does not close it. The final Parts 0-9 verification, c-000456, waits for Part 9 (c-000455), this proof and the User's confirmation.
