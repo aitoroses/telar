@@ -226,7 +226,8 @@ const PERMISSION_DENIED_EXIT: u8 = 126;
 fn gate_script(fd: RawFd) -> String {
     format!(
         "read -r go <&{fd} || exit; trap 'printf x >&{fd}' EXIT; \
-         {{ shopt -s execfail; }} 2>/dev/null; {{ exec \"$@\"; }} {fd}<&-; exit"
+         {{ shopt -s execfail; }} 2>/dev/null; {{ exec \"$@\"; }} {fd}<&-; \
+         rc=$?; trap - EXIT; printf x >&{fd}; exit \"$rc\""
     )
 }
 
