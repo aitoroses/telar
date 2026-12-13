@@ -84,6 +84,14 @@ for op in cfg["ops"]:
         json!({ "input_tokens": input, "output_tokens": output, "cache_read_input_tokens": cached })
     }
 
+    fn synthetic_zero() -> Value {
+        json!({ "input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens_details": null, "cache_creation": { "ephemeral_1h_input_tokens": 0, "ephemeral_5m_input_tokens": 0 }, "fallback_credit": null, "iterations": null, "speed": null, "service_tier": null })
+    }
+
+    fn synthetic(offset: i64, id: &str) -> Value {
+        json!({ "offsetMs": offset, "id": id, "uuid": format!("u-{id}"), "model": "<synthetic>", "usage": synthetic_zero() })
+    }
+
     fn row(offset: i64, id: &str, u: &Value) -> Value {
         json!({ "offsetMs": offset, "id": id, "uuid": format!("u-{id}-{offset}"), "usage": u })
     }
@@ -135,8 +143,10 @@ for op in cfg["ops"]:
 
         fn seed_history(&self) {
             fs::create_dir_all(self.own().parent().unwrap()).unwrap();
-            let old = json!({ "type": "assistant", "sessionId": SESSION, "cwd": self.physical.display().to_string(), "uuid": "u-old", "timestamp": "2026-01-01T00:00:00.000Z", "message": { "id": "msg-old", "model": "model-a", "usage": usage(9000, 900, 0) } });
-            fs::write(self.own(), format!("{old}\n")).unwrap();
+            let cwd = self.physical.display().to_string();
+            let old = json!({ "type": "assistant", "sessionId": SESSION, "cwd": cwd, "uuid": "u-old", "timestamp": "2026-01-01T00:00:00.000Z", "message": { "id": "msg-old", "model": "model-a", "usage": usage(9000, 900, 0) } });
+            let syn = json!({ "type": "assistant", "sessionId": SESSION, "cwd": cwd, "uuid": "u-syn-old", "timestamp": "2026-01-01T00:00:01.000Z", "message": { "id": "msg-syn-old", "model": "<synthetic>", "usage": synthetic_zero() } });
+            fs::write(self.own(), format!("{old}\n{syn}\n")).unwrap();
         }
 
         fn ops(&self, ops: &Value) {
@@ -201,6 +211,7 @@ for op in cfg["ops"]:
 
     fn interval_rows() -> Value {
         json!([
+            synthetic(0, "msg-syn-new"),
             row(0, "msg-new", &usage(2000, 7, 1000)),
             { "offsetMs": 1, "id": "msg-old", "usage": usage(9000, 900, 0) },
             { "offsetMs": 1, "uuid": "u-old", "usage": usage(9000, 900, 0) },
@@ -219,6 +230,9 @@ for op in cfg["ops"]:
         assert_eq!(r["tokens.output"], json!(output), "{work}");
         assert_eq!(r["tokens.cacheRead"], json!(cached), "{work}");
         assert!((r["usd"].as_f64().unwrap() - usd).abs() < 1e-12, "{work}");
+        for other in ["tokens.cacheWrite", "tokens.cacheWrite1h", "tokens.thought"] {
+            assert!(r.get(other).is_none(), "{work}");
+        }
         assert_eq!(work["outcome"], json!("done"));
         assert_eq!(work["session"], json!(SESSION));
     }
