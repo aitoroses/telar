@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.38.1](https://github.com/aitoroses/telar/compare/v6.38.0...v6.38.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **status:** yourTurn only when a manual role owes an answer ([#661](https://github.com/aitoroses/telar/issues/661)) ([a0833bc](https://github.com/aitoroses/telar/commit/a0833bcb2706c66d19e51fcc502dde7c5a0b83d0)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.38.0](https://github.com/aitoroses/telar/compare/v6.37.0...v6.38.0) (2026-12-13)
 
 
