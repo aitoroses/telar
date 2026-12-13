@@ -1,5 +1,6 @@
 use super::super::acp_client::turn_work_id;
-use super::super::seat_state::{guard_seat, read_held};
+use super::super::seat_state::{guard_seat, is_seat_local, read_held};
+use super::super::turn_completion::{Staged, completion_conflict as conflict, load};
 use super::turn_pass::mark_turn_exit_unproven;
 use super::{
     ActiveLaunchGuard, BTreeMap, BTreeSet, Engine, Fact, HostConfig, InstallationHome, ManualClock,
@@ -33,10 +34,6 @@ impl TurnGuard {
         }
         Ok(())
     }
-}
-
-fn conflict(seat: &str, detail: &str) -> String {
-    format!("COMPLETION_CONFLICT: seat {seat}: {detail}; the seat stays blocked")
 }
 
 fn acp_ordinal(seat: &SeatId, work: &Work) -> Option<u64> {
@@ -325,24 +322,34 @@ pub(super) fn checked_slot(
     Ok(Some(rec))
 }
 
-fn prove_exit(
-    home: &InstallationHome,
-    (seat, owned): (&str, Option<u32>),
-    (state, slot): (&mut SeatRunnerState, Option<&TurnRecord>),
-) -> Result<Option<ActiveLaunchGuard>, String> {
+fn exit_unproven(
+    state: &SeatRunnerState,
+    slot: Option<&TurnRecord>,
+    owned: Option<u32>,
+) -> Option<ActiveLaunchGuard> {
     if state.launch_unresolved {
-        return Ok(Some(ActiveLaunchGuard::Unresolved));
+        return Some(ActiveLaunchGuard::Unresolved);
     }
     let kept = slot.and_then(|r| match r.reason {
         Some(StuckReason::TurnExitUnproven { pgid }) => pgid,
         _ => None,
     });
-    let marker = state.active_pgid.filter(|pgid| owned != Some(*pgid));
-    let groups = [marker, kept.filter(|pgid| owned != Some(*pgid))];
-    if let Some(pgid) = groups.into_iter().flatten().find(|g| !is_pgid_gone(*g)) {
-        return Ok(Some(ActiveLaunchGuard::LivePgid(pgid)));
+    let groups = [state.active_pgid, kept].into_iter().flatten();
+    let mut foreign = groups.filter(|pgid| owned != Some(*pgid));
+    foreign
+        .find(|pgid| !is_pgid_gone(*pgid))
+        .map(ActiveLaunchGuard::LivePgid)
+}
+
+fn prove_exit(
+    home: &InstallationHome,
+    (seat, owned): (&str, Option<u32>),
+    (state, slot): (&mut SeatRunnerState, Option<&TurnRecord>),
+) -> Result<Option<ActiveLaunchGuard>, String> {
+    if let Some(guard) = exit_unproven(state, slot, owned) {
+        return Ok(Some(guard));
     }
-    if marker.is_some() {
+    if state.active_pgid.is_some_and(|pgid| owned != Some(pgid)) {
         state.active_pgid = None;
         write_seat_state(home, seat, state)?;
     }
@@ -372,11 +379,16 @@ fn restore_wrapped(
 
 type GateSeat<'a> = (&'a SeatId, Option<&'a SeatRecord>, Option<u32>);
 
+pub(super) enum Held {
+    Unproven(ActiveLaunchGuard),
+    Staged,
+}
+
 fn open_gate(
     stores: (&SqliteTrailStore, &InstallationHome),
     (sid, rec, owned): GateSeat<'_>,
     state: &mut SeatRunnerState,
-) -> Result<Option<ActiveLaunchGuard>, SeatPassError> {
+) -> Result<Option<Held>, SeatPassError> {
     let seat = sid.as_str();
     let runner = NonEmptyString::new("runner").ok();
     let polled = rec.is_some_and(|r| runner.is_some_and(|k| r.holder().get(&k).is_some()));
@@ -386,7 +398,15 @@ fn open_gate(
         checked_slot(stores.1, seat).map_err(SeatPassError::Runner)?
     };
     if let Some(guard) = prove_exit(stores.1, (seat, owned), (state, slot.as_ref()))? {
-        return Ok(Some(guard));
+        return Ok(Some(Held::Unproven(guard)));
+    }
+    match load(stores.1, seat).map_err(SeatPassError::Runner)? {
+        Some(Staged::Ready(_)) => return Ok(Some(Held::Staged)),
+        Some(Staged::Resolving(_)) => {
+            let detail = "its paid result is still resolving";
+            return Err(SeatPassError::Runner(conflict(seat, detail)));
+        }
+        None => {}
     }
     restore_wrapped(stores, (sid, state.completed_turns), slot)?;
     if let Some(rec) = rec {
@@ -399,7 +419,7 @@ fn recovery_gate(
     stores: (&SqliteTrailStore, &InstallationHome),
     seat: GateSeat<'_>,
     state: &mut SeatRunnerState,
-) -> Result<Option<ActiveLaunchGuard>, SeatPassError> {
+) -> Result<Option<Held>, SeatPassError> {
     let found = open_gate(stores, seat, state);
     let blocked = match &found {
         Err(SeatPassError::Runner(e)) => Some(e.clone()),
@@ -426,12 +446,12 @@ pub(super) fn settle_gate(
 ) -> Result<Gate, String> {
     match recovery_gate(stores, (sid, Some(rec), None), state) {
         Ok(None) => Ok(Gate::Proceed),
-        Ok(Some(guard)) => Ok(Gate::Unproven(guard)),
+        Ok(Some(Held::Unproven(guard))) => Ok(Gate::Unproven(guard)),
         Err(SeatPassError::Runner(e)) => {
             report_seat_failure(err, sid.as_str(), &e).map(|()| Gate::Blocked)
         }
         Err(SeatPassError::Host(e)) => Err(e),
-        Err(SeatPassError::StuckWake) => Ok(Gate::Blocked),
+        Ok(Some(Held::Staged)) | Err(SeatPassError::StuckWake) => Ok(Gate::Blocked),
     }
 }
 
@@ -505,7 +525,10 @@ pub(in super::super) fn attach_ok(
     let blocked = match recovery_gate(stores, (sid, engine.seats().get(sid), None), &mut state) {
         Ok(None) => return Ok(()),
         Err(SeatPassError::Runner(e) | SeatPassError::Host(e)) => e,
-        Ok(Some(_)) | Err(SeatPassError::StuckWake) => format!("{sid} has not proven its exit"),
+        Ok(Some(Held::Staged)) => format!("{sid} has a staged result to settle first"),
+        Ok(Some(Held::Unproven(_))) | Err(SeatPassError::StuckWake) => {
+            format!("{sid} has not proven its exit")
+        }
     };
     Err(refuse(blocked))
 }
@@ -522,8 +545,12 @@ pub(super) fn recover_dispatched_turn(
     let rec = ctx.trail.engine.seats().get(&sid).filter(|_| full);
     let owned = ctx.turns.idle_pgid(seat);
     let stores = (ctx.trail.engine.store(), ctx.home);
-    if let Some(guard) = recovery_gate(stores, (&sid, rec, owned), &mut state)? {
-        return mark_turn_exit_unproven(ctx, &state, guard).map(|()| None);
+    match recovery_gate(stores, (&sid, rec, owned), &mut state)? {
+        Some(Held::Unproven(guard)) => {
+            return mark_turn_exit_unproven(ctx, &state, guard).map(|()| None);
+        }
+        Some(Held::Staged) => return Ok(None),
+        None => {}
     }
     if full {
         ctx.turns.settle_recovery(seat);
@@ -546,3 +573,17 @@ pub(in super::super) fn hold_seat_recovery(
         }
     }
 }
+
+pub(super) fn withholds_hold_ready(home: &InstallationHome, seat: &str) -> Result<bool, String> {
+    let state = match home.read_seat_state(seat) {
+        Err(e) if is_seat_local(&e) => return Ok(false),
+        state => state?,
+    };
+    let slot = checked_slot(home, seat).ok().flatten();
+    let staged = matches!(load(home, seat), Ok(Some(Staged::Ready(_))));
+    Ok(staged || exit_unproven(&state, slot.as_ref(), None).is_some())
+}
+
+#[cfg(test)]
+#[path = "recovery_r2_barrier_test.rs"]
+mod recovery_r2;

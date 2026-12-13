@@ -1,6 +1,7 @@
 use super::draft::{OpenedTrail, engine_err};
 use super::home::{InstallationHome, state_err};
 use super::seat_state::{is_seat_local, write_seat_state};
+use super::turn_completion::has_slot;
 use super::turn_pool::{CancelReason, TurnPool};
 use core::slice;
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,7 @@ use telar_core::protocol::CasesSpec;
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_core::world::Clock;
 use telar_powers::files::FilesError;
-use telar_powers::process::{is_pgid_gone, is_pid_alive};
+use telar_powers::process::is_pid_alive;
 use telar_std::host::{RunnerState, SeatRunnerState, TurnRecord, seat_held_surface, set_seat_held};
 use telar_view::doc::StatusHeldDoc;
 
@@ -130,6 +131,9 @@ pub(super) fn claim_seat_hold(
     (hold, surface): (&SeatHoldFile, &str),
 ) -> Result<(), String> {
     with_trail(t, cs, |tr| {
+        if has_slot(h, sid.as_str())? {
+            return Err(format!("ATTACH_BLOCKED: {sid} has a completion record"));
+        }
         if let Some(by) = live_seat_hold(tr, h, sid)? {
             return Err(format!("SEAT_HELD: {sid} is held by {by}"));
         }
@@ -172,7 +176,7 @@ pub(super) fn release_seat_hold(
 pub(super) fn sweep_seat_holds(
     t: &mut OpenedTrail,
     (cs, h, settled): (&CasesSpec, &InstallationHome, bool),
-    turns: &mut TurnPool,
+    (turns, withheld): (&mut TurnPool, &Withheld<'_>),
 ) -> Result<(), String> {
     t.sync_from_store(slice::from_ref(cs))?;
     let seats = t.engine.seats().iter();
@@ -180,30 +184,38 @@ pub(super) fn sweep_seat_holds(
         .filter_map(|(id, r)| seat_held_surface(r).map(|_| id.clone()))
         .collect();
     for sid in held {
-        let (seat, busy) = (sid.as_str(), turns.contains(sid.as_str()));
-        let holder = h.read_seat_hold(seat)?.filter(SeatHoldFile::holder_alive);
-        if holder.is_some() && !busy {
-            turns.park(seat)?;
-        }
-        match holder {
-            Some(f) if busy && f.force => drop(turns.cancel(seat, CancelReason::Attach)),
-            Some(f) if busy || !settled || h.read_hold_ready(seat)? == Some(f.pid) => {}
-            Some(_) if launch_unproven(h, seat)? => {}
-            _ => with_trail(t, cs, |tr| match live_seat_hold(tr, h, &sid)? {
-                Some(_) => mark_hold_ready(h, seat),
-                None => Ok(()),
-            })?,
+        match sweep_seat_hold(t, (cs, h, settled), (turns, withheld), &sid) {
+            Err(e) if !is_seat_local(&e) => return Err(e),
+            Ok(()) | Err(_) => {}
         }
     }
     Ok(())
 }
 
-fn launch_unproven(h: &InstallationHome, seat: &str) -> Result<bool, String> {
-    let state = match h.read_seat_state(seat) {
-        Err(e) if is_seat_local(&e) => return Ok(false),
-        state => state?,
-    };
-    Ok(state.launch_unresolved || state.active_pgid.is_some_and(|g| !is_pgid_gone(g)))
+type Withheld<'a> = dyn Fn(&str) -> Result<bool, String> + 'a;
+
+fn sweep_seat_hold(
+    t: &mut OpenedTrail,
+    (cs, h, settled): (&CasesSpec, &InstallationHome, bool),
+    (turns, withheld): (&mut TurnPool, &Withheld<'_>),
+    sid: &SeatId,
+) -> Result<(), String> {
+    let (seat, busy) = (sid.as_str(), turns.contains(sid.as_str()));
+    let holder = h.read_seat_hold(seat)?.filter(SeatHoldFile::holder_alive);
+    if holder.is_some() && !busy {
+        turns.park(seat)?;
+    }
+    match holder {
+        Some(f) if busy && f.force => drop(turns.cancel(seat, CancelReason::Attach)),
+        Some(f) if busy || !settled || h.read_hold_ready(seat)? == Some(f.pid) => {}
+        Some(_) if withheld(seat)? => {}
+        None if has_slot(h, seat).unwrap_or(true) => {}
+        _ => with_trail(t, cs, |tr| match live_seat_hold(tr, h, sid)? {
+            Some(_) => mark_hold_ready(h, seat),
+            None => Ok(()),
+        })?,
+    }
+    Ok(())
 }
 
 fn mark_hold_ready(h: &InstallationHome, seat: &str) -> Result<(), String> {

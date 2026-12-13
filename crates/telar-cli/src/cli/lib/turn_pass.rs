@@ -2,7 +2,9 @@ use super::super::acp_client::{PreparedTurn, StartInputs, prepare_acp_turn};
 use super::super::config::ProfileConfig;
 use super::super::host::HostMode;
 use super::super::seat_hold::{is_seat_held, sweep_seat_holds};
+use super::super::turn_completion::has_slot;
 use super::super::turn_pool::{CancelReason, POLL_STEP, TurnEnd, TurnLaunch, WorkerTurn};
+use super::turn_identity::withholds_hold_ready;
 use super::{
     AcpRunOut, ActiveLaunchGuard, ActiveSeatInfo, BTreeSet, Clock, Fact, HostConfig,
     InstallationHome, OpenedTrail, PendingStuckNotice, RunnerOp, RunnerRegistry, RunnerState,
@@ -11,8 +13,8 @@ use super::{
     fail_runtime_turn, find_seat_ask_since, finish_seat_pass, flush_pending_stuck_notices,
     hold_ref_on_trail, host_lease, is_runner_backed_off, migrate_legacy_stuck_notices, pass_seat,
     prepare_runtime_seat_dirs, profile_session_ref, read_seat_state, record_unproven_exit_stuck,
-    render_refusal, report_seat_failure, runtime_route, seat_case_strings, seat_context,
-    seat_runner_id, sync_and_refresh_seat,
+    recover_dispatched_turn, render_refusal, report_seat_failure, runtime_route, seat_case_strings,
+    seat_context, seat_runner_id, sync_and_refresh_seat,
 };
 use telar_powers::process::StdioRequest;
 
@@ -68,9 +70,17 @@ pub(super) fn run_one_seat(
         Some(TurnEnd::Done(turn)) => collect_runtime_turn(&mut ctx, turn.0, turn.1),
         Some(TurnEnd::Detached(pgid, _)) => mark_detached(&mut ctx, pgid),
         Some(TurnEnd::OpenFailed(e)) => Err(SeatPassError::Runner(e)),
-        None => pass_seat(&mut ctx),
+        None => pass_routed_seat(&mut ctx),
     };
     finish_seat_pass(err, &id, &mut ctx, passed, pending_notices)
+}
+
+fn pass_routed_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
+    let unrouted = ctx.profiles.is_empty() && has_slot(ctx.home, &ctx.seat.id)?;
+    if unrouted && recover_dispatched_turn(ctx)?.is_none() {
+        return Ok(());
+    }
+    pass_seat(ctx)
 }
 
 pub(super) fn collect_turns(
@@ -87,7 +97,9 @@ pub(super) fn collect_turns(
         pass_err = pass_err.or(failed);
     }
     let settled = pending_notices.is_empty();
-    sweep_seat_holds(trail, (env.config.spec.cases(), env.home, settled), turns)?;
+    let withheld = |seat: &str| withholds_hold_ready(env.home, seat);
+    let holds = (env.config.spec.cases(), env.home, settled);
+    sweep_seat_holds(trail, holds, (turns, &withheld))?;
     for (seat, start_seq) in turns.running() {
         if find_seat_ask_since(trail.engine.store(), &seat, start_seq)?.is_some() {
             turns.cancel(&seat, CancelReason::Ask);
