@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.41.2](https://github.com/aitoroses/telar/compare/v6.41.1...v6.41.2) (2026-12-13)
+
+
+### Bug Fixes
+
+* **host:** retire a mismatched live adapter before the next wake starts ([#675](https://github.com/aitoroses/telar/issues/675)) ([25283b1](https://github.com/aitoroses/telar/commit/25283b149b07d035bedffbc61bcf633076c25ffd)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.41.1](https://github.com/aitoroses/telar/compare/v6.41.0...v6.41.1) (2026-12-13)
 
 
