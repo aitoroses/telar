@@ -280,6 +280,120 @@ sys.exit(cfg.get("exitCode", 0))
         assert_replay_ok(&w);
     }
 
+    const CTX_INST: &str = concat!(
+        "import { answer, contract, defineClass, defineInstallation, defineRuntime, fields, installation, protocol, role, step, t, type RunnerSeatRef, type WorldPowers } from \"telar/spec\";\n",
+        "import { acpRuntime } from \"telar/std\";\n",
+        "const reviewer = role(\"reviewer\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [reviewer] });\n",
+        "const empty = contract(\"empty\", {});\n",
+        "const review = protocol(\"review\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"mid\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"step1\", { from: \"open\", to: \"mid\", needs: [answer(reviewer, empty)] }), step(\"step2\", { from: \"mid\", to: \"done\", needs: [answer(reviewer, empty)] })] });\n",
+        "const pick = (seat: RunnerSeatRef, powers: Pick<WorldPowers, \"read\" | \"roots\">): string => {\n",
+        "  const c = seat.binding.kind === \"case\" ? powers.read.case(seat.binding.case_id) : undefined;\n",
+        "  if (c === undefined) throw new Error(\"bound case not visible\");\n",
+        "  return `${powers.roots[\"work\"] ?? \"\"}/${c.id}`;\n",
+        "};\n",
+        "const { id: _id, admitCfg: _a, dispatch: _d, resumeCmd, ...acp } = acpRuntime;\n",
+        "const ctx = defineRuntime({ ...acp, id: \"acme/runtime/ctx/1\", start: (i, p) => ({ ...acp.start(i, p), cwd: pick(i.seat, p) }), resumeCmd: (p, s, ws, c) => { const cmd = resumeCmd?.(p, s, ws); return cmd && c ? { ...cmd, cwd: pick(c.seat, c.powers) } : cmd; } });\n",
+        "const bare = defineRuntime({ ...acp, id: \"acme/runtime/bare/1\" });\n",
+        "const lookup = defineRuntime({ ...acp, id: \"acme/runtime/lookup/1\", resumeCmd: ctx.resumeCmd });\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\", \"read\"], runtimes: [acpRuntime, ctx, bare, lookup], spec: () => installation({ name: \"acme\", roles: [reviewer], classes: [ops], protocols: [review], root: review, roster: { seating: {}, caps: {}, bindings: { reviewer: { by: \"case\" } }, grants: { acme: GRANTS } } }) });\n",
+        "export const { declare, call } = acme;\n",
+    );
+
+    fn install_ctx(w: &World, grants: &str, runtime: &str, cfg: &Value) {
+        let inst = format!("const GRANTS = {grants};\n{CTX_INST}");
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Review PR\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profile: {{ runtime: \"{runtime}\", account: \"acct-rev\", cfg: {cfg} }} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+    }
+
+    fn ctx_world(name: &str, grants: &str, runtime: &str, strip: &[&str]) -> (World, PathBuf) {
+        let w = World::new(name);
+        let chosen = w.xdg[2].join("telar/acme/roots/work/c-000001");
+        fs::create_dir_all(&chosen).unwrap();
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-ctx-1"));
+        let log = w.dir.join("resume.jsonl");
+        let res = write_fake_resume(&w, &json!({ "log": log.display().to_string() }));
+        let mut cfg = attach_cfg(&acp, &res, None);
+        for key in strip {
+            cfg.as_object_mut().unwrap().remove(*key);
+        }
+        install_ctx(&w, grants, runtime, &cfg);
+        w.host_once();
+        (w, chosen)
+    }
+
+    fn assert_attach_refused_unlaunched(w: &World, want: &str) {
+        let works = w.payloads("work-recorded").len();
+        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
+        assert!(!out.status.success());
+        let text = combined_out(&out);
+        assert!(text.contains(want), "{text}");
+        assert!(!w.dir.join("resume.jsonl").exists());
+        assert_eq!(w.payloads("work-recorded").len(), works);
+        assert_eq!(latest_seat_held(w), None);
+        assert!(!hold_file_path(w).exists());
+        assert_replay_ok(w);
+    }
+
+    const READ_ROOTS: &str = r#"{ read: true, roots: [{ root: "work" }] }"#;
+
+    #[test]
+    fn resume_context_runtime_attaches_in_the_held_seats_directory() {
+        let (w, chosen) = ctx_world("ctx-dir", READ_ROOTS, "acme/runtime/ctx/1", &[]);
+        let chosen = chosen.display().to_string();
+        let fallback = w.xdg[2].join("telar/acme/seat-roots/s-000001/work");
+        assert_eq!(
+            read_acp_log(&w.dir.join("acp.jsonl"))[0]["cwd"],
+            json!(chosen)
+        );
+        let works = w.payloads("work-recorded").len();
+        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
+        assert!(out.status.success(), "{}", combined_out(&out));
+        let rlog = read_acp_log(&w.dir.join("resume.jsonl"));
+        assert_eq!(rlog.len(), 1);
+        assert_eq!(rlog[0]["cwd"], json!(chosen));
+        assert_ne!(rlog[0]["cwd"], json!(fallback.display().to_string()));
+        assert_eq!(rlog[0]["session"], json!("sess-ctx-1"));
+        assert_eq!(rlog[0]["seat"], json!("acme/s-000001"));
+        assert_eq!(w.payloads("work-recorded").len(), works + 1);
+        assert_eq!(latest_seat_held(&w), None);
+        assert!(!hold_file_path(&w).exists());
+        w.host_once();
+        assert!(loaded_session(&w, "sess-ctx-1"));
+        assert_replay_ok(&w);
+    }
+
+    #[test]
+    fn resume_context_without_a_resume_command_is_attach_unsupported() {
+        let three = ctx_world(
+            "ctx-three-arg",
+            READ_ROOTS,
+            "telar.std/runtime/acp/1",
+            &["resumeCmd"],
+        );
+        assert_attach_refused_unlaunched(&three.0, "ATTACH_UNSUPPORTED");
+        let bare = ctx_world("ctx-no-hook", READ_ROOTS, "acme/runtime/bare/1", &[]);
+        assert_attach_refused_unlaunched(&bare.0, "ATTACH_UNSUPPORTED");
+    }
+
+    #[test]
+    fn resume_context_with_a_denied_read_fails_without_launching() {
+        let (w, _) = ctx_world(
+            "ctx-denied",
+            r#"{ roots: [{ root: "work" }] }"#,
+            "acme/runtime/lookup/1",
+            &[],
+        );
+        assert_attach_refused_unlaunched(&w, "GRANT_REFUSED");
+    }
+
     #[test]
     fn attach_with_a_missing_resume_command_fails_and_records_no_work() {
         assert_attach_fails_unlaunched("attach-missing-exe", None, "not found");
