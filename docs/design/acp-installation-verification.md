@@ -16,7 +16,7 @@ This section checks every original Part of [telar#544](https://github.com/aitoro
 - **Scenario**: a `telar-cli` test run at a named commit, with the fake ACP agent.
 - **Historical**: an earlier section of this record or of the [Part 0 probe](acp-adapter-probe.md), with the reason it still applies to 6.41.0 and v0.63.0.
 
-The builder ran the seat-side checks. Every host-only or User check went to the lead as one operator script, which the lead reviewed before relaying it. Session ids are aliased: B1 is this builder seat's session, R1 and L1 are the reviewer's and the lead's, and CA and CC are the chief's sessions on its `astra` and `claude-primary` profiles.
+The builder ran the seat-side checks. Every host-only or User check went to the lead as one operator script, which the lead reviewed before relaying it. Session ids are aliased: B1 is this builder seat's session, R1, L1 and V1 are the reviewer's, the lead's and the verifier's, and CA and CC are the chief's sessions on its `astra` and `claude-primary` profiles.
 
 ### Window and versions
 
@@ -66,7 +66,7 @@ REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 666 cases, 26435 entr
 | 5 | A scenario proves `telar ask` ends the turn as `asked` | Scenario: [Parts 2 to 5](#parts-2-to-5-scenarios-on-the-installed-release); Installation: [Part 5](#part-5-on-the-installation-an-ask-correlated-by-id), seq 26459 | met |
 | 5 | The question reaches the User's inbox | Installation: [Part 5](#part-5-on-the-installation-an-ask-correlated-by-id), `f-026456` in status, bb and terminal inboxes, replied | met |
 | 6 | The builder runs on the ACP runtime and its turns carry cost | Installation: [Parts 2 and 6](#parts-2-and-6-on-the-installation-priced-turns-since-the-upgrade), seq 26483 | met |
-| 6 | The verifier runs on the ACP runtime and its turns carry cost | Installation: none in the window | **open**: no verifier turn since the upgrade |
+| 6 | The verifier runs on the ACP runtime and its turns carry cost | Installation: [Parts 2 and 6](#parts-2-and-6-on-the-installation-priced-turns-since-the-upgrade), seq 26753 | met |
 | 6 | The lead runs on the ACP runtime and its turns carry cost | Installation: [Parts 2 and 6](#parts-2-and-6-on-the-installation-priced-turns-since-the-upgrade), seq 26472 | met |
 | 7 | The User attaches from the terminal surface, waiting | Installation: [Part 7](#part-7-on-the-installation-terminal-attach-waiting-and---now), seqs 26631 to 26634 | met after the `resumeCmd` config fix |
 | 7 | The User attaches from the terminal surface with `--now` | Installation: [Part 7](#part-7-on-the-installation-terminal-attach-waiting-and---now), seqs 26662 to 26665 | met |
@@ -188,14 +188,14 @@ lead            6     6     done        guild/runtime/acp/1@claude-primary   0
 reviewer        4     4     done        guild/runtime/acp/1@sol              0
 ```
 
-Every row names a runtime profile and a session and has a numeric usd. The builder's `asked` row is this seat's Part 5 ask. The last priced `done` row per role:
+Every row names a runtime profile and a session and has a numeric usd. The builder's `asked` row is this seat's Part 5 ask. The last priced `done` row per role, with the verifier's first, which ran after the operator's read:
 
 | Role | Seq | Seat | Profile | Session | Started, ended (UTC) | usd |
 | --- | --- | --- | --- | --- | --- | --- |
 | reviewer | 26361 | s-000621 | `guild/runtime/acp/1@sol` | R1 | 15:45:00.489, 15:45:27.546 | 0.0506 |
 | builder | 26483 | s-000622 | `guild/runtime/acp/1@claude-primary` | B1 | 16:10:35.352, 16:11:08.853 | 0.3304 |
 | lead | 26472 | s-000387 | `guild/runtime/acp/1@claude-primary` | L1 | 16:03:43.200, 16:04:28.712 | 0.4069 |
-| verifier | none in the window | | | | | |
+| verifier | 26753 | the verifier reading c-000671 | `guild/runtime/acp/1@claude-primary` | V1 | 17:01:42, 17:04:02 | 0.1834 |
 
 No adapter between turns, at 16:15:30 UTC with the reviewer seat closed and every turn seat idle: each idle turn seat's `activePgid` was `null`, and the only ACP processes were one `codex-acp` group, the live chief's:
 
@@ -404,13 +404,12 @@ telar     ok      -
 REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 669 cases, 26676 entries
 ```
 
-The window ran from 15:55 to 16:46 UTC on telar 6.41.0 and guild v0.63.0, with no upgrade, so it is one evidence window. Its only config change was the `resumeCmd` the operator added for Part 7.
+The window ran from 15:55 to 16:46 UTC on telar 6.41.0 and guild v0.63.0, with no upgrade, so it is one evidence window. The Part 6 verifier row came later on the same release: the operator read seq 26753 after the window closed, and the lead matched it with the reading's case cost (`telar case c-000671`: 1 turn, 0.1834 USD, known). Its only config change was the `resumeCmd` the operator added for Part 7.
 
 ### Verdict
 
-Not passed. Of the 29 clauses, 27 are met. Two stay open:
+Not passed. Of the 29 clauses, 28 are met. One stays open:
 
-- **Part 6, verifier:** no verifier turn ran on telar 6.41.0 and guild v0.63.0 in the window. The clause closes with the first priced verifier row on that release.
 - **Part 7, the attached turn's cost:** both attach rows are recorded on the right session with no `usd`. A Claude turn seat's transcript lives under its own worktree, which no profile `cfg.transcriptDir` can name. Outcome c-000668 prices terminal attaches for Claude worktrees and Codex dated sessions. The clause closes with one priced attach after that release is rolled out.
 
 Deviations, none of which fails a clause:
