@@ -10,7 +10,7 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 
 ## Final verification: #544 Parts 0-9 (2026-12-13)
 
-This section checks every original Part of [telar#544](https://github.com/aitoroses/telar/issues/544) against its done-when, on telar 6.41.0 and guild v0.63.0, for outcome c-000665. The operator confirmed that this pair is the release to cover. Part 7's attach cost was finished on telar 6.42.1 and guild v0.63.4, in its own window (see [Window and versions](#window-and-versions)). Each clause has its own row, and each row says what kind of evidence backs it:
+This section checks every original Part of [telar#544](https://github.com/aitoroses/telar/issues/544) against its done-when, on telar 6.41.0 and guild v0.63.0, for outcome c-000665. The operator confirmed that this pair is the release to cover. Part 7's attach cost and Part 9's bb attach were finished on telar 6.42.1 and guild v0.63.4, in their own window (see [Window and versions](#window-and-versions)). Each clause has its own row, and each row says what kind of evidence backs it:
 
 - **Installation**: observed on the running installation in this window, by the builder seat with telar verbs or by the operator on the host.
 - **Scenario**: a `telar-cli` test run at a named commit, with the fake ACP agent.
@@ -45,7 +45,7 @@ REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 666 cases, 26435 entr
 
 `main` has one later production change, 25283b14 (#675, c-000657, a live seat's profile switch). It is not released, and this record tracks it separately from #544.
 
-**Second window: telar 6.42.0 and guild v0.63.3.** The installation was upgraded during the run to the release that prices Claude terminal attaches (c-000687). Everything above the [Part 7 rerun](#part-7-rerun-on-telar-6420) comes from the first window. The rerun is the only evidence from the second window. **A third window, telar 6.42.1 and guild v0.63.4**, starts at the upgrade in [Part 7 on telar 6.42.1](#part-7-on-telar-6421), and only that section's evidence comes from it. The builder checked the new versions at 2026-12-13T20:17:29Z, with `TELAR_SEAT` unset:
+**Second window: telar 6.42.0 and guild v0.63.3.** The installation was upgraded during the run to the release that prices Claude terminal attaches (c-000687). The upgrade log shows the host stopped at 19:49:38Z, `UPGRADED 6.41.0 -> 6.42.0`, and a fresh pass at 19:49:51Z. The operator's opening block at 19:59:06Z printed telar 6.42.0, guild v0.63.3, `REPLAY_OK` with 697 cases and 27591 entries, and head 27591. Everything above the [Part 7 rerun](#part-7-rerun-on-telar-6420) comes from the first window. The rerun is the only evidence from the second window. **A third window, telar 6.42.1 and guild v0.63.4**, starts at the upgrade in [Part 7 on telar 6.42.1](#part-7-on-telar-6421). Only that section, the [bb attach on telar 6.42.1](#bb-attach-on-telar-6421) and the window's closing block come from it. The builder checked the new versions at 2026-12-13T20:17:29Z, with `TELAR_SEAT` unset:
 
 ```text
 telar 6.42.0
@@ -83,7 +83,7 @@ telar 6.42.0
 | 8 | The chief runs in `live` mode on its configured surface | Installation: [Part 8](#part-8-on-the-installation-the-chiefs-orderly-restart), config and seat file | met |
 | 8 | The chief survives a host restart | Installation: [Part 8](#part-8-on-the-installation-the-chiefs-orderly-restart); Historical: [P11 S1](#s1-guild-v0622-to-v0624-with-the-chiefs-orderly-restart-1322-utc) | met; the post-restart rows are shown through the seat file |
 | 9 | bb shows the inbox through the surface port | Installation: [Part 5](#part-5-on-the-installation-an-ask-correlated-by-id) and [Part 9](#part-9-on-the-installation-the-runner-code-is-gone) | met |
-| 9 | bb attaches through the surface port | Historical: [P11 S5](#s5-a-user-exchange-and-attach-from-bb-d5), on 6.40.0 and v0.62.4 | **open**: one bb attach on the current release, in the same operator session as the Part 7 reruns |
+| 9 | bb attaches through the surface port | Installation: [bb attach on telar 6.42.1](#bb-attach-on-telar-6421), seqs 27973 to 27977; Historical: [P11 S5](#s5-a-user-exchange-and-attach-from-bb-d5), on 6.40.0 and v0.62.4 | met on 6.42.1 |
 | 9 | The bb runner's code is gone | Installation: [Part 9](#part-9-on-the-installation-the-runner-code-is-gone); Historical: telar-guild#316 | met |
 
 ### Part 0: the adapters at today's versions
@@ -522,6 +522,38 @@ RED_RUNNER: runner "guild/runner/bb/1" was removed`,ng=`S
 
 `modules/world/surface/bb.ts` at v0.63.0 defines `guild/surface/bb/1` as `terminalSurface`'s inbox and attach with a bb-only cfg check, and states that choosing it "changes no wake". At 16:02:26 UTC, with nothing open, `telar -i telar status --surface guild/surface/bb/1` printed `telar inbox · guild/surface/bb/1` and `Inbox empty` (exit 0). The Part 5 ask above then showed in it.
 
+#### bb attach on telar 6.42.1
+
+P11 S5 attached from bb on 6.40.0. Release 6.41.0 changed the launch gate that every attach command passes, so the attach ran again on 6.42.1 and guild v0.63.4, on this builder seat:
+
+```sh
+telar attach telar/s-000622 --surface guild/surface/bb/1
+```
+
+The operator's log (`c665-p7c.log`):
+
+```text
+## B start check 2026-12-13T21:46:50Z {"lastState":"working","activePgid":549887}
+## B held 2026-12-13T21:48:08Z [{"role":"builder","case":"c-000665","surface":"guild/surface/bb/1"}]
+## B typed 2026-12-13T21:48:18Z marker <MB>
+## B ACK seen 2026-12-13T21:48:24Z
+B EXIT 0 21:48:25
+## B after 2026-12-13T21:48:28Z
+null
+{"lastState":"idle","activePgid":null}
+```
+
+The rows for s-000622, on session B1:
+
+| Seq | at (UTC) | Fact | Work | Outcome | Started, ended (UTC) | Readings |
+| --- | --- | --- | --- | --- | --- | --- |
+| 27973 | 21:46:50 | `seat-bound`, held `guild/surface/bb/1` | | | | |
+| 27975 | 21:48:05 | `work-recorded` | B1:turn-30 | `done` | 21:46:45, 21:48:05 | input 6, output 1206, cacheRead 617790, cacheWrite 4716, usd 0.1713 |
+| 27976 | 21:48:25 | `work-recorded` | B1:attach-1797198485814 | `done` | 21:48:05.814, 21:48:25 | input 2, output 15, cacheRead 14206, cacheWrite 204668, cacheWrite1h 204668, thought 0, usd 1.6404932 |
+| 27977 | 21:48:25 | `seat-bound`, no `held` | | | | |
+
+The hold on the bb surface came first, at 21:46:50 UTC. The running turn 30 then ended `done`, and the attach row started after it (the work id carries its start, 21:48:05.814 UTC). The session file's last turn-30 reply is at 21:48:05.557 UTC, before the attach. Inside the attach interval it holds one `claude-opus-5-5` record, at 21:48:19.703 UTC, answering the marker typed at 21:48:19.035 UTC. Its usage is `input_tokens` 2, `output_tokens` 15, `cache_read_input_tokens` 14206, and `cache_creation_input_tokens` 204668, all of it one-hour. At the profile's rates, 2 × 4 + 15 × 20 + 14206 × 0.2 + 204668 × 8 = 1640493.2 µUSD = 1.6404932 USD, the row's `usd`. The seat was released at 21:48:25 UTC and went idle on the same session. This seat named the marker from session memory in a word to the lead (f-027990), after the release and before reading the operator's log or the session file.
+
 ### Closing window
 
 The operator's last block, at 2026-12-13T16:46:08Z, is block S of the script, run from the installation's config directory:
@@ -546,7 +578,32 @@ REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 669 cases, 26676 entr
 
 The window ran from 15:55 to 16:46 UTC on telar 6.41.0 and guild v0.63.0, with no upgrade, so it is one evidence window. Its only config change was the `resumeCmd` the operator added for Part 7.
 
-The Part 6 verifier row came later on the same release. The operator read seq 26753 from the trail after the window closed, and the lead relayed its fields. The command that read it is not in the operator's logs, so the next operator session reruns the [P11 work-row query](#s2-every-automated-role-on-the-runtime) for seq 26753. This builder checked the row against its reading's case cost at 17:17 UTC, with telar 6.41.0 and guild v0.63.0 installed:
+The 6.42.1 window closed with the same block S2 at 2026-12-13T21:49:32Z (`c665b-end.log`):
+
+```text
+telar 6.42.1
+{"name":"telar","host":"ok","telarVersion":"6.42.1","installVersion":"v0.63.4","heldSeats":null}
+telar-guild@v0.63.4
+telar     ok      -
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 703 cases, 27977 entries
+head
+27977
+```
+
+It ran from the upgrade's fresh pass at 21:29:12 UTC to 21:49:32 UTC with no upgrade and no config change. Its head is the bb attach's release row, so nothing was recorded after the last attach.
+
+The Part 6 verifier row came later on the same release. The operator read seq 26753 from the trail after the window closed, and the lead relayed its fields. The operator's second session reran the [P11 work-row query](#s2-every-automated-role-on-the-runtime) for that seq, read-only, at 19:59 UTC (block V, `c665b-start.log`; tabs aligned and the session aliased here):
+
+```sh
+q "SELECT seq, datetime(at_ms/1000,'unixepoch') AS at, case_id, json_extract(payload,'\$.seat_id') AS seat, json_extract(payload,'\$.outcome') AS outcome, json_extract(payload,'\$.profile') AS profile, substr(json_extract(payload,'\$.session'),1,8) AS session8, json_extract(payload,'\$.started_at') AS started, json_extract(payload,'\$.ended_at') AS ended, printf('%.4f', json_extract(payload,'\$.evidence.readings.usd')) AS usd FROM facts WHERE seq = 26753"
+```
+
+```text
+seq    at                   case_id  seat      outcome  profile                             session8  started                   ended                     usd
+26753  2026-12-13 17:04:05           s-000626  done     guild/runtime/acp/1@claude-primary  V1        2026-12-13T17:01:42.150Z  2026-12-13T17:04:02.686Z  0.1834
+```
+
+This builder checked the row against its reading's case cost at 17:17 UTC, with telar 6.41.0 and guild v0.63.0 installed:
 
 ```sh
 telar -i telar case c-000671 --json | jq -c '{title, protocol, state, parent, cost}'
@@ -558,10 +615,10 @@ telar -i telar case c-000671 --json | jq -c '{title, protocol, state, parent, co
 
 ### Verdict
 
-Not passed. Of the 29 clauses, 28 are met. One stays open, and the bb attach in the rest of the 6.42.1 operator session closes it. Part 7's cost clause, open until now, is met on 6.42.1:
+Passed. All 29 clauses are met. Two of them were met only after upgrades, on telar 6.42.1 and guild v0.63.4, in their own evidence window:
 
 - **Part 7, the attached turn's cost (met on 6.42.1):** every attach row is on the right session, and every row before 6.42.1 has no `usd`. On 6.41.0 (seqs 26633 and 26664), no profile `cfg.transcriptDir` could name a Claude turn seat's transcript under its worktree. The first attempt to price it, outcome c-000668 ([#679](https://github.com/aitoroses/telar/pull/679), unmerged), was stopped by escalation because its readings kept finding paths that priced malformed or ambiguous transcripts: unusable Claude identities, contradictory Codex repeats, null counters priced as zero, skipped blank records, and a charge doubled by an unidentified usage row. Its successor, c-000687, shipped in 6.42.0. On 6.42.0, W again held, exchanged a marker and released, but its row (seq 27604) is unpriced. The cause is three `<synthetic>` records with `"output_tokens_details": null`, which the 6.42.0 decoder refuses ([Part 7 rerun](#part-7-rerun-on-telar-6420)). On 6.42.1 (guild v0.63.4), the waiting attach (seq 27912, 1.227428 USD) and the `--now` attach (seq 27951, 1.3944212 USD) each record a priced row that matches its transcript to the micro-dollar ([Part 7 on telar 6.42.1](#part-7-on-telar-6421)). Each marker was named from session memory and matched the operator's log.
-- **Part 9, bb attach on the current release (open):** the launch gate changed in 6.41.0, and no attach has selected `guild/surface/bb/1` since. The clause closes with one bb attach (hold, exchange, release) on 6.42.1.
+- **Part 9, bb attach on the current release (met on 6.42.1):** the launch gate changed in 6.41.0, so P11's bb attach on 6.40.0 no longer stood. On 6.42.1 a `guild/surface/bb/1` attach held this builder seat, waited for its turn to end, exchanged a marker, released, and recorded a priced attach row (seq 27976, 1.6404932 USD) that matches its transcript ([bb attach on telar 6.42.1](#bb-attach-on-telar-6421)).
 
 Deviations, none of which fails a clause:
 
