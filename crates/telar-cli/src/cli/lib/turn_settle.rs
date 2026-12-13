@@ -349,4 +349,4 @@ pub(in super::super::super) fn displaced_after_settling(
 
 #[cfg(test)]
 #[path = "recovery_r2_settle_test.rs"]
-mod recovery_r2;
+mod recovery_r2_settle;
