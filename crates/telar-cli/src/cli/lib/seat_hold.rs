@@ -185,9 +185,7 @@ pub(super) fn sweep_seat_holds(
 
 fn launch_unproven(h: &InstallationHome, seat: &str) -> Result<bool, String> {
     let state = h.read_seat_state(seat)?;
-    Ok(state.launch_unresolved
-        || state.active_pgid.is_some()
-        || state.completion_conflict.is_some())
+    Ok(state.launch_unresolved || state.active_pgid.is_some())
 }
 
 fn mark_hold_ready(h: &InstallationHome, seat: &str) -> Result<(), String> {

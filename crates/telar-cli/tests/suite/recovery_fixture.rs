@@ -348,7 +348,11 @@ for raw in sys.stdin:
         let marked = state.as_object_mut().unwrap().remove("completionConflict");
         let kept = marked.as_ref().and_then(Value::as_str);
         assert!(kept.is_none_or(|m| m.contains(detail)), "{marked:?}");
-        assert_eq!([state, turn], *before);
+        let mut expected = before.clone();
+        let counted = expected[0].as_object_mut().unwrap();
+        counted.entry("completedTurns").or_insert(json!(0));
+        drop(counted.remove("completionConflict"));
+        assert_eq!([state, turn], expected);
     }
 
     pub(crate) struct Group {

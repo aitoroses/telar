@@ -1,6 +1,5 @@
 use self::turn_identity::{
-    Gate, carried_prior, checked_slot, launch_guard, profile_session_ref, recover_dispatched_turn,
-    seat_has_runtime_provenance, settle_gate,
+    Gate, carried_prior, checked_slot, launch_guard, recover_dispatched_turn, settle_gate,
 };
 pub(super) use self::turn_identity::{TurnGuard, attach_ok, hold_seat_recovery, sweep_ended_seats};
 pub(super) use self::turn_pass::run_seat_turn_pass;
@@ -24,7 +23,7 @@ use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
 use super::seat_hold::mark_working_unless_held;
 use super::seat_identity::is_manual_seat;
-use super::seat_state::{clean_seat, deferred, is_seat_busy, write_seat_state};
+use super::seat_state::{deferred, is_seat_busy, is_seat_local, read_held, write_seat_state};
 use super::turn_pool::{CancelReason, TurnMeta, TurnPool, WorkerDone, WorkerTurn};
 use core::{mem, slice};
 use serde_json::{Map, Value, json};
@@ -512,7 +511,7 @@ fn finish_seat_pass(
     match passed {
         Ok(()) | Err(SeatPassError::StuckWake) => Ok(None),
         Err(SeatPassError::Runner(e)) => report_seat_failure(err, seat, &e).map(|()| None),
-        Err(SeatPassError::Host(e)) if is_seat_busy(&e) => deferred(err, seat, &e).map(|()| None),
+        Err(SeatPassError::Host(e)) if is_seat_local(&e) => deferred(err, seat, &e).map(|()| None),
         Err(SeatPassError::Host(e)) => Ok(Some(e)),
     }
 }
@@ -873,6 +872,22 @@ fn is_manual_in_seating(seating: &SeatingConfig, role: &str) -> bool {
         .is_some_and(|r| r.mode == SeatingMode::Manual)
 }
 
+fn seat_has_runtime_provenance(rec: &SeatRecord, state: &SeatRunnerState) -> bool {
+    let get = |k: &str| {
+        NonEmptyString::new(k)
+            .ok()
+            .and_then(|key| rec.holder().get(&key))
+            .map(NonEmptyString::as_str)
+    };
+    if get("runner").is_some() {
+        return false;
+    }
+    if !state.profile_sessions.is_empty() {
+        return true;
+    }
+    get("runtime").is_some_and(|rt| rt.contains("/runtime/")) && get("account").is_some()
+}
+
 fn seat_is_runner_runtime_migrated(
     engine: &Engine<SqliteTrailStore, ManualClock>,
     home: &InstallationHome,
@@ -888,7 +903,10 @@ fn seat_is_runner_runtime_migrated(
     if let Some(entry) = routes.get(sid.as_str()) {
         return Ok(entry.primary.runner.contains("/runtime/") != configured_is_runtime);
     }
-    let state = read_seat_state(home, sid.as_str())?;
+    let state = match read_seat_state(home, sid.as_str()) {
+        Err(e) if is_seat_local(&e) => return Ok(false),
+        state => state?,
+    };
     let has_ref = recorded_ref(engine, sid).is_some()
         || state.legacy_ref.is_some()
         || state.lost_ref.is_some();
@@ -1040,7 +1058,7 @@ where
     for sid in ended {
         let io = (&mut *trail, &mut *err);
         match end_and_settle_one_seat(&mut ctx, io, (sid, policy), &still_closable) {
-            Err(e) if is_seat_busy(&e) => deferred(err, sid.as_str(), &e)?,
+            Err(e) if is_seat_local(&e) => deferred(err, sid.as_str(), &e)?,
             settled => settled?,
         }
     }
@@ -1469,7 +1487,7 @@ where
     }
     let role = record.role().as_str().to_owned();
     let binding = record.binding().clone();
-    let mut state = read_seat_state(ctx.home, sid.as_str())?;
+    let (_held, mut state) = read_held(ctx.home, sid.as_str())?;
     let stores = (trail.engine.store(), ctx.home);
     let guard = match settle_gate(stores, (sid, record), (&mut state, &mut *err))? {
         Gate::Proceed => None,
@@ -1521,7 +1539,7 @@ where
         trail.rollback();
         return Err(err);
     }
-    clean_seat(ctx.home, sid.as_str())
+    ctx.home.clean_seat_private_state(sid.as_str())
 }
 
 fn settle_ended_seat(
@@ -1844,11 +1862,9 @@ fn runtime_idle_snapshot(ctx: &SeatPassCtx<'_>, id: &str, completed_turns: u64) 
 }
 
 fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
-    let mut state = read_seat_state(ctx.home, &ctx.seat.id)?;
-    if let Some(guard) = recover_dispatched_turn(ctx, &mut state)? {
-        return mark_turn_exit_unproven(ctx, &state, guard);
-    }
-    host_lease::release(ctx.home, &ctx.seat.id, &mut state)?;
+    let Some(mut state) = recover_dispatched_turn(ctx)? else {
+        return Ok(());
+    };
     let sref = seat_ref(ctx, &mut state)?;
     let now = ctx.clock.now_utc_ms();
     let (backed_off, has_error) = seat_backoff_status(ctx, now.as_i64())?;
@@ -1896,6 +1912,31 @@ enum ProfileTurnStep {
         reason: String,
         runner_ref: String,
     },
+}
+
+fn profile_session_ref(
+    ctx: &SeatPassCtx<'_>,
+    state: &SeatRunnerState,
+    profile: &ProfileConfig,
+) -> Option<String> {
+    if let Some(found) = state.profile_sessions.get(&profile.key()) {
+        return Some(found.clone());
+    }
+    if !state.profile_sessions.is_empty() {
+        return None;
+    }
+    let seat_id = SeatId::new(ctx.seat.id.as_str()).ok()?;
+    let holder = ctx.trail.engine.seats().get(&seat_id)?.holder();
+    let get = |k: &str| NonEmptyString::new(k).ok().and_then(|key| holder.get(&key));
+    let ref_val = get("ref")?.as_str();
+    if get("runner").is_some() {
+        return None;
+    }
+    let rt = get("runtime").map(NonEmptyString::as_str);
+    let acct = get("account").map(NonEmptyString::as_str);
+    let matches = (rt == Some(profile.runtime.as_str()) && acct == Some(profile.account.as_str()))
+        || (rt.is_none() && acct.is_none() && ctx.profiles.len() == 1);
+    matches.then(|| ref_val.to_owned())
 }
 
 fn is_profile_cooled_down(state: &SeatRunnerState, profile: &ProfileConfig, now_ms: i64) -> bool {

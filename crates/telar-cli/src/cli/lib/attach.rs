@@ -6,6 +6,7 @@ use super::home::{CliEnv, InstallationHome, files_for_dir};
 use super::host_runner::{attach_ok, granted_process};
 use super::runner_impl::{RunnerRegistry, now_utc_ms};
 use super::seat_hold::{SeatHoldFile, claim_seat_hold, release_seat_hold, with_trail};
+use super::seat_state::{SeatGuard, guard_seat, is_seat_busy};
 use super::{Streams, completion, host::load_host_state};
 use super::{plugins::InstallationSource, refusal::render_refusal};
 use clap::Args;
@@ -147,15 +148,20 @@ fn hold_ready(h: &InstallationHome, sid: &SeatId, pid: u32) -> Result<bool, Stri
     }
 }
 
-fn wait_until_ready(h: &InstallationHome, sid: &SeatId, pid: u32) -> Result<(), String> {
+fn wait_until_ready(h: &InstallationHome, sid: &SeatId, pid: u32) -> Result<SeatGuard, String> {
     let state_err = |e| format!("STATE_ERROR: {e}");
     let sf = h.state_files()?;
     let w = sf.watch(&format!("holds/{sid}.ready")).map_err(state_err)?;
-    while !hold_ready(h, sid, pid)? {
+    loop {
+        if hold_ready(h, sid, pid)? {
+            match guard_seat(h, sid.as_str()) {
+                Err(e) if is_seat_busy(&e) && h.is_host_running()? => {}
+                held => return held.map_err(|e| format!("ATTACH_BLOCKED: {e}")),
+            }
+        }
         w.recv_timeout(Duration::from_millis(250))
             .map_err(state_err)?;
     }
-    Ok(())
 }
 
 fn run_attach<E: Write>(args: &AttachArgs, env: &CliEnv, err: &mut E) -> Result<ExitCode, String> {
@@ -201,9 +207,10 @@ fn run_held(
     at: (&SeatRef, &str),
     hold: &mut SeatHoldFile,
 ) -> Result<(), String> {
-    wait_until_ready(ac.home, ac.sid, hold.pid)?;
+    let locked = wait_until_ready(ac.home, ac.sid, hold.pid)?;
     t.sync_from_store(slice::from_ref(ac.cfg.spec.cases()))?;
     attach_ok(&t.engine, ac.home, ac.sid)?;
+    drop(locked);
     let (p, sess) = pick_session(ac, t, &at.0.role)?;
     let after = now_utc_ms()?;
     hold.attached_at_ms = Some(after);
@@ -213,6 +220,7 @@ fn run_held(
     let ws = ws.display().to_string();
     let base = json!({ "runtime": p.runtime, "profile": pv, "session": sess, "workspace": ws });
     exec_attach(ac, t, at, (&base, hold))?;
+    let _locked = wait_until_ready(ac.home, ac.sid, hold.pid)?;
     record_attach_work(ac, t, (&p, &sess), (&base, after, now_utc_ms()?))
 }
 

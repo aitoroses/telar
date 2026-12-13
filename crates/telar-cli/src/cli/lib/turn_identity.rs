@@ -1,11 +1,12 @@
 use super::super::acp_client::turn_work_id;
-use super::super::seat_state::{clean_seat, with_seat_held};
+use super::super::seat_state::{guard_seat, read_held};
+use super::turn_pass::mark_turn_exit_unproven;
 use super::{
     ActiveLaunchGuard, BTreeMap, BTreeSet, Engine, Fact, HostConfig, InstallationHome, ManualClock,
-    NonEmptyString, ProfileConfig, RunnerOp, RunnerState, SeatId, SeatPassCtx, SeatPassError,
-    SeatRecord, SeatRunnerState, SqliteTrailStore, StuckReason, TurnPhase, TurnPool, TurnRecord,
-    WorkOutcome, Write, host_lease, is_pgid_gone, is_seat_busy, is_seat_ended_in_trail,
-    read_seat_state, report_seat_failure, write_seat_state,
+    NonEmptyString, RunnerOp, RunnerState, SeatId, SeatPassCtx, SeatPassError, SeatRecord,
+    SeatRunnerState, SqliteTrailStore, StuckReason, TurnPhase, TurnPool, TurnRecord, WorkOutcome,
+    Write, host_lease, is_pgid_gone, is_seat_busy, is_seat_ended_in_trail, profile_session_ref,
+    read_seat_state, report_seat_failure, seat_has_runtime_provenance, write_seat_state,
 };
 use std::io;
 use telar_core::trail::Work;
@@ -267,13 +268,16 @@ fn recover_turn(
         return Err(SeatPassError::Runner(conflict(seat, detail)));
     };
     let prev = checked_slot(home, seat).map_err(SeatPassError::Runner)?;
+    if prev.is_none() && !working {
+        return Ok(());
+    }
     let launch = prev.filter(|p| is_launch_of(p, n, state.last_state));
+    let history = SeatHistory::read(store, sid)?;
+    history.later_than(seat, n)?;
     if (!working && launch.is_none()) || n == 0 {
         return Ok(());
     }
     let block = |detail: String| Err(SeatPassError::Runner(conflict(seat, &detail)));
-    let history = SeatHistory::read(store, sid)?;
-    history.later_than(seat, n)?;
     let Some(work) = history.turns.get(&n) else {
         let unproven = format!("turn {n} is counted but no work commits it");
         return if working { Ok(()) } else { block(unproven) };
@@ -448,7 +452,6 @@ fn cleared_for_removal(
     let Some(rec) = engine.seats().get(&sid) else {
         return Ok(false);
     };
-    with_seat_held(home, seat, || Ok(()))?;
     let mut state = read_seat_state(home, seat)?;
     if !matches!(
         settle_gate((engine.store(), home), (&sid, rec), (&mut state, err))?,
@@ -474,13 +477,14 @@ pub(in super::super) fn sweep_ended_seats(
     let ended = |s: &&String| !turns.contains(s) && is_seat_ended_in_trail(engine, s);
     let mut first_err = None;
     for seat in seats.iter().filter(ended) {
-        let swept = match cleared_for_removal(engine, home, (seat, all, &mut *err)) {
-            Ok(false) => Ok(()),
-            Ok(true) if all => clean_seat(home, seat),
-            Ok(true) => with_seat_held(home, seat, || home.remove_seat_root(seat)),
-            Err(e) if is_seat_busy(&e) => Ok(()),
-            Err(e) => report_seat_failure(err, seat, &e),
-        };
+        let swept = guard_seat(home, seat).and_then(|_held| {
+            match cleared_for_removal(engine, home, (seat, all, &mut *err)) {
+                Ok(true) if all => home.clean_seat_private_state(seat),
+                Ok(true) => home.remove_seat_root(seat),
+                Ok(false) => Ok(()),
+                Err(e) => report_seat_failure(err, seat, &e),
+            }
+        });
         if let Err(e) = swept
             && !is_seat_busy(&e)
         {
@@ -495,21 +499,22 @@ pub(in super::super) fn attach_ok(
     home: &InstallationHome,
     sid: &SeatId,
 ) -> Result<(), String> {
-    let mut state = read_seat_state(home, sid.as_str())?;
+    let refuse = |e: String| format!("ATTACH_BLOCKED: {e}");
+    let mut state = read_seat_state(home, sid.as_str()).map_err(refuse)?;
     let stores = (engine.store(), home);
     let blocked = match recovery_gate(stores, (sid, engine.seats().get(sid), None), &mut state) {
         Ok(None) => return Ok(()),
         Err(SeatPassError::Runner(e) | SeatPassError::Host(e)) => e,
         Ok(Some(_)) | Err(SeatPassError::StuckWake) => format!("{sid} has not proven its exit"),
     };
-    Err(format!("ATTACH_BLOCKED: {blocked}"))
+    Err(refuse(blocked))
 }
 
 pub(super) fn recover_dispatched_turn(
     ctx: &mut SeatPassCtx<'_>,
-    state: &mut SeatRunnerState,
-) -> Result<Option<ActiveLaunchGuard>, SeatPassError> {
+) -> Result<Option<SeatRunnerState>, SeatPassError> {
     let seat = ctx.seat.id.as_str();
+    let (_held, mut state) = read_held(ctx.home, seat)?;
     let settled = state.last_state != RunnerState::Working && state.lease.is_none();
     let full =
         !settled || state.completion_conflict.is_some() || ctx.turns.is_recovery_pending(seat);
@@ -517,11 +522,14 @@ pub(super) fn recover_dispatched_turn(
     let rec = ctx.trail.engine.seats().get(&sid).filter(|_| full);
     let owned = ctx.turns.idle_pgid(seat);
     let stores = (ctx.trail.engine.store(), ctx.home);
-    let guard = recovery_gate(stores, (&sid, rec, owned), state)?;
-    if guard.is_none() && full {
-        ctx.turns.settle_recovery(sid.as_str());
+    if let Some(guard) = recovery_gate(stores, (&sid, rec, owned), &mut state)? {
+        return mark_turn_exit_unproven(ctx, &state, guard).map(|()| None);
     }
-    Ok(guard)
+    if full {
+        ctx.turns.settle_recovery(seat);
+    }
+    host_lease::release(ctx.home, seat, &mut state)?;
+    Ok(Some(state))
 }
 
 pub(in super::super) fn hold_seat_recovery(
@@ -537,45 +545,4 @@ pub(in super::super) fn hold_seat_recovery(
             turns.hold_recovery(sid.as_str());
         }
     }
-}
-
-pub(super) fn profile_session_ref(
-    ctx: &SeatPassCtx<'_>,
-    state: &SeatRunnerState,
-    profile: &ProfileConfig,
-) -> Option<String> {
-    if let Some(found) = state.profile_sessions.get(&profile.key()) {
-        return Some(found.clone());
-    }
-    if !state.profile_sessions.is_empty() {
-        return None;
-    }
-    let seat_id = SeatId::new(ctx.seat.id.as_str()).ok()?;
-    let holder = ctx.trail.engine.seats().get(&seat_id)?.holder();
-    let get = |k: &str| NonEmptyString::new(k).ok().and_then(|key| holder.get(&key));
-    let ref_val = get("ref")?.as_str();
-    if get("runner").is_some() {
-        return None;
-    }
-    let rt = get("runtime").map(NonEmptyString::as_str);
-    let acct = get("account").map(NonEmptyString::as_str);
-    let matches = (rt == Some(profile.runtime.as_str()) && acct == Some(profile.account.as_str()))
-        || (rt.is_none() && acct.is_none() && ctx.profiles.len() == 1);
-    matches.then(|| ref_val.to_owned())
-}
-
-pub(super) fn seat_has_runtime_provenance(rec: &SeatRecord, state: &SeatRunnerState) -> bool {
-    let get = |k: &str| {
-        NonEmptyString::new(k)
-            .ok()
-            .and_then(|key| rec.holder().get(&key))
-            .map(NonEmptyString::as_str)
-    };
-    if get("runner").is_some() {
-        return false;
-    }
-    if !state.profile_sessions.is_empty() {
-        return true;
-    }
-    get("runtime").is_some_and(|rt| rt.contains("/runtime/")) && get("account").is_some()
 }
