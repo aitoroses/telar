@@ -963,7 +963,16 @@ The first architect duties on the runtime:
 | 19607 | s-000476, case c-000512 | A1 turn 1 | 03:45:19.186 | 03:51:48.296 | `done` | `guild/runtime/acp/1@claude-primary` | `Ready` on the architect reading c-000512 at 03:51:45.976 (seq 19600) | 1.2447 |
 | 19750 | s-000479, project telar | A2 turn 1 | 03:57:55.763 | 03:59:45.055 | `done` | `guild/runtime/acp/1@claude-primary` | `Design` on c-000517 at 03:59:36.819 (seq 19731), the host `--all` stop fix | 0.8329 |
 
-Each answer is recorded inside its turn's window, and each seat's holder names `claude-opus-5-5` with the turn's session. The architect's design turn on the runtime is proven. A second duty on the project seat's session A2 is still to come.
+Each answer is recorded inside its turn's window, and each seat's holder names `claude-opus-5-5` with the turn's session. The architect's design turn on the runtime is proven.
+
+The project seat's session A2 then took two more designs:
+
+| Row (seq) | Work | Started (UTC) | Ended (UTC) | Outcome | Answer | usd |
+| --- | --- | --- | --- | --- | --- | --- |
+| 19964 | A2 turn 2 | 04:16:09 | 04:20:05 | `done` | `Design` on c-000493 at 04:19:49.870 (seq 19947) | 1.6163 |
+| 19981 | A2 turn 3 | 04:20:12 | 04:22:48 | `done` | `Design` on c-000521 at 04:22:40.335 (seq 19965) | 1.3539 |
+
+Later architect duties continue on the same recorded session.
 
 ### Step 4: the dormant roles
 
@@ -977,6 +986,21 @@ seating.roles.gardener: Investigation requires isolation from credentials, netwo
 Neither role has been seated on this installation, and its retro and garden settings are not configured.
 
 The operator applied step 4a at 03:31:09 UTC. Its output was `CHECKED`, the host was ok, and `seating` had no `runner` line. The trail adopted it at 03:31:11.414 UTC as `spec-adopted` (seq 19486), with roster `217d2433` and the cases hash unchanged. No area, area-architect or topic seat has been bound since then.
+
+### Every automated role on the runtime: work since the upgrade
+
+Each `work-recorded` row after seq 19377 (the first pass on telar 6.35.1, 03:23:08 UTC) up to seq 19988 (04:32 UTC), grouped by the role that bound its seat:
+
+| Role | Rows | `done` | Other outcomes | Profiles | Rows without session or usd | usd |
+| --- | --- | --- | --- | --- | --- | --- |
+| architect | 4 | 4 | | `guild/runtime/acp/1@claude-primary` | 0 | 5.0478 |
+| builder | 11 | 10 | 1 `asked` (the D3 question) | `guild/runtime/acp/1@claude-primary` | 0 | 17.2536 |
+| chief-of-staff | 13 | 11 | 2 bb-runner rows of the old seat s-000001, before step 3a | `guild/runtime/acp/1@claude-primary` | 2 (those bb rows) | 3.1188 |
+| lead | 15 | 15 | | `guild/runtime/acp/1@claude-primary` | 0 | 5.8485 |
+| reviewer | 3 | 3 | | `guild/runtime/acp/1@sol` | 0 | 0.4244 |
+| verifier | 1 | 1 | | `guild/runtime/acp/1@claude-primary` | 0 | 0.1724 |
+
+After step 3a, every row names a runtime profile, a session and a numeric usd. The reviewer, builder, verifier and lead are rechecked on the bridge with real duties. The chief's 11 `done` rows include the attach. No area, area-architect or topic seat has been bound.
 
 ### Step 3, first attempt: the host does not stop in order (03:53 UTC)
 
