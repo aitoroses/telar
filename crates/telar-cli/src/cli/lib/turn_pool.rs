@@ -66,7 +66,6 @@ pub(super) struct TurnMeta {
 
 pub(super) struct WorkerDone {
     pub state: SeatRunnerState,
-    pub created: Option<String>,
     pub out: Result<AcpRunOut, String>,
     pub cancelled: Option<CancelReason>,
     pub adapter: Option<IdleAdapter>,
@@ -275,7 +274,6 @@ impl TurnPool {
             group: Arc::clone(&group),
             abandoned: Arc::clone(&abandoned),
             sent: None,
-            created: None,
             open,
             kept: None,
             refused: None,
@@ -541,7 +539,6 @@ struct WorkerHooks {
     group: Arc<OnceLock<LiveGroup>>,
     abandoned: Arc<AtomicBool>,
     sent: Option<CancelReason>,
-    created: Option<String>,
     open: Option<OpenAdapter>,
     kept: Option<OpenAdapter>,
     refused: Option<String>,
@@ -564,7 +561,6 @@ impl WorkerHooks {
         });
         WorkerDone {
             state,
-            created: self.created,
             out,
             cancelled: self.sent,
             adapter,
@@ -615,9 +611,7 @@ impl AcpTurnHooks for WorkerHooks {
 
     fn on_session(&mut self, sid: &str) -> Result<(), String> {
         let key = self.turn.profile_key.clone();
-        self.save(|s| drop(s.profile_sessions.insert(key, sid.to_owned())))?;
-        self.created = Some(sid.to_owned());
-        Ok(())
+        self.save(|s| drop(s.profile_sessions.insert(key, sid.to_owned())))
     }
 
     fn before_prompt(&mut self, session: &str) -> Result<(), String> {

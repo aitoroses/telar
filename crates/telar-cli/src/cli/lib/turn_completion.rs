@@ -112,6 +112,25 @@ fn outcome_of(raw: &str) -> Result<WorkOutcome, String> {
 }
 
 impl Charge {
+    pub(super) fn from_work(work: &Work) -> Result<Self, String> {
+        let outcome = work.outcome.ok_or("its charge has no outcome")?;
+        let evidence = work.evidence.as_ref();
+        Ok(Self {
+            id: work.id.as_str().to_owned(),
+            started_at: work.started_at.as_str().to_owned(),
+            ended_at: work.ended_at.as_str().to_owned(),
+            evidence: evidence.map(|e| e.to_exact_json().to_json_string()),
+            cases: work.cases.iter().map(|c| c.as_str().to_owned()).collect(),
+            outcome: outcome.as_str().to_owned(),
+            profile: work
+                .profile
+                .as_ref()
+                .map(|p| p.as_str().to_owned())
+                .ok_or("its charge has no profile")?,
+            session: work.session.as_ref().map(|s| s.as_str().to_owned()),
+        })
+    }
+
     pub(super) fn to_work(&self) -> Result<Work, String> {
         let ne =
             |s: &str| NonEmptyString::new(s).map_err(|e| format!("its charge is invalid: {e}"));
@@ -239,6 +258,59 @@ pub(super) fn load(home: &InstallationHome, seat: &str) -> Result<Option<Staged>
     decode(home, seat, &raw)
         .map(Some)
         .map_err(|detail| completion_conflict(seat, &detail))
+}
+
+fn encode(staged: &Staged) -> Result<String, String> {
+    let body = serde_json::to_value(staged).map_err(|e| e.to_string())?;
+    let canonical = canonicalize_json(&body).map_err(|e| e.to_string())?;
+    let envelope = Envelope {
+        format: FORMAT.to_owned(),
+        checksum: sha256_hex(&canonical),
+        body,
+    };
+    serde_json::to_string(&envelope).map_err(|e| e.to_string())
+}
+
+fn unwritable(e: &FilesError) -> String {
+    format!("its completion record cannot be written: {e}")
+}
+
+pub(super) fn create(
+    home: &InstallationHome,
+    seat: &str,
+    launch: &Launch,
+) -> Result<String, String> {
+    let text = encode(&Staged::Resolving(Box::new(launch.clone())))?;
+    let files = home.state_files()?;
+    if !files
+        .write_new_string(&slot(seat), &text)
+        .map_err(|e| unwritable(&e))?
+    {
+        return Err(String::from("another completion record is staged"));
+    }
+    Ok(text)
+}
+
+pub(super) fn promote(
+    home: &InstallationHome,
+    seat: &str,
+    own: &str,
+    ready: &Ready,
+) -> Result<(), String> {
+    ready.check(home, seat)?;
+    let files = home.state_files()?;
+    let held = files
+        .read_to_string(&slot(seat))
+        .map_err(|e| format!("its completion record is unreadable: {e}"))?;
+    if held != own {
+        return Err(String::from(
+            "its completion record changed while it resolved",
+        ));
+    }
+    let text = encode(&Staged::Ready(Box::new(ready.clone())))?;
+    files
+        .replace_string(&slot(seat), &text)
+        .map_err(|e| unwritable(&e))
 }
 
 pub(super) fn remove(home: &InstallationHome, seat: &str) -> Result<(), String> {

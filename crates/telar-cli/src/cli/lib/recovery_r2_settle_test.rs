@@ -8,8 +8,8 @@ mod settle {
         add_machine, run_pass,
     };
     use super::super::super::super::super::recovery_r2_test::recovery_r2::fixture::{
-        PROFILE_A, SEAT, SEAT_2, T0, Team, adapter_logs, close, edit_config, ended, opened, passes,
-        read_json, seat_prompts, session, stage, staged_text, state_file, team,
+        PROFILE_A, SEAT, SEAT_2, T0, Team, adapter_logs, charges, edit_config, ended, notices,
+        opened, passes, read_json, seat_prompts, stage, staged_text, state_file, team, try_passes,
     };
     use super::super::super::super::super::recovery_r2_test::recovery_r2::seam::{go_on, stop_at};
     use super::super::super::super::super::seat_hold::with_trail;
@@ -25,7 +25,6 @@ mod settle {
     use telar_core::protocol::{CaseId, DataMap, ExactJson, ProtocolName};
     use telar_core::seat::SeatId;
     use telar_core::trail::{Fact, FactId, TrailStore as _, Work, WorkOutcome};
-    use telar_core::world::{ManualClock, TimestampMs};
     use telar_std::host::{
         RunnerOp, StuckNotice, StuckReason, StuckTarget, TurnPhase, TurnRecord, format_utc_iso,
         runner_failure_episode,
@@ -34,42 +33,6 @@ mod settle {
     const SESSION: &str = "sess-a-s-000001";
     const TB: i64 = T0 + 60_000;
     const UNTIL: i64 = T0 + 900_000;
-
-    fn charges(t: &Team) -> Vec<Work> {
-        let opened = open_home_trail(&t.home, TrailMode::ReadOnly).unwrap();
-        let entries = opened.engine.store().read_all().unwrap();
-        let checked = entries.into_iter().filter_map(|raw| raw.check().ok());
-        checked
-            .filter_map(|e| {
-                let Fact::WorkRecorded { seat_id, work } = e.fact() else {
-                    return None;
-                };
-                (seat_id.as_str() == SEAT).then(|| work.clone())
-            })
-            .collect()
-    }
-
-    fn notices(t: &Team) -> usize {
-        let opened = open_home_trail(&t.home, TrailMode::ReadOnly).unwrap();
-        let entries = opened.engine.store().read_all().unwrap();
-        let checked = entries.into_iter().filter_map(|raw| raw.check().ok());
-        checked
-            .filter(|e| {
-                matches!(e.fact(), Fact::MessageRecorded { message_kind, .. } if message_kind.as_str() == "stuck-notice")
-            })
-            .count()
-    }
-
-    fn try_passes(t: &Team, at_ms: &[i64]) -> String {
-        let (mut session, mut err) = (session(t), Vec::new());
-        for at in at_ms {
-            let clock = ManualClock::new(TimestampMs::new(*at));
-            if let Err(e) = session.run_loaded_pass_with_clock(&clock, &mut err) {
-                err.extend(format!("PASS_FAILED: {e}\n").into_bytes());
-            }
-        }
-        close(t, session, &mut err)
-    }
 
     fn charge(n: u64, input: u64) -> Charge {
         let evidence =
@@ -94,7 +57,10 @@ mod settle {
     fn launched(tag: &str) -> Launched {
         let t = team(tag, (&[ended("end_turn", 100)], None), ("turn", 1));
         let err = try_passes(&t, &[T0]);
-        assert!(!err.contains("FAILED"), "{err}");
+        assert!(
+            !err.contains("FAILED") && !err.contains("CONFLICT"),
+            "{err}"
+        );
         launch_turn_two(t, None)
     }
 

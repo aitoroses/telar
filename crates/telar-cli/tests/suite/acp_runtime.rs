@@ -812,35 +812,22 @@ for raw in sys.stdin:
     }
 
     #[test]
-    fn acp_prepare_and_finish_errors_reset_state_idle_and_record_wake_failure() {
-        let w = World::new("acp-prepare-finish-err");
+    fn acp_prepare_error_resets_state_idle_and_records_wake_failure() {
+        let w = World::new("acp-prepare-err");
         let log_path = w.dir.join("acp.jsonl");
         let (exe, cfg_path) = write_fake_acp(
             &w,
             &json!({ "log": log_path.display().to_string(), "turns": [{ "sessionId": "sess-boom", "promptChunks": ["ok"], "usage": { "inputTokens": 10, "outputTokens": 5 } }] }),
         );
         write_faulty_runtime_inst(&w, &exe, &cfg_path);
-        for fail_at in ["start", "outcome"] {
-            let config = format!(
-                "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Fault\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profile: {{ runtime: \"acme/runtime/faulty/1\", account: \"acct\", cfg: {{ failAt: \"{fail_at}\" }} }} }} }} }} }} as never);\n"
-            );
-            fs::write(w.dir.join("telar.config.ts"), config).unwrap();
-            let err_path = w.xdg[2].join("telar/acme/runner-errors.json");
-            if err_path.exists() {
-                fs::remove_file(&err_path).unwrap();
-            }
-            w.host_once();
-            assert_eq!(
-                read_seat_state_json(&w, "s-000001")["lastState"],
-                json!("idle")
-            );
-            let errs: Value =
-                serde_json::from_str(&fs::read_to_string(&err_path).unwrap()).unwrap();
-            assert!(
-                errs.get("s-000001").is_some(),
-                "fail_at={fail_at} errs={errs}"
-            );
-        }
+        let config = "import { acme } from \"./installation.ts\";\nexport default acme.config({ name: \"acme\", initialCases: [{ kind: \"open\", protocol: \"review\", data: { title: \"Fault\" } }], seating: { roles: { reviewer: { mode: \"turn\", profile: { runtime: \"acme/runtime/faulty/1\", account: \"acct\", cfg: { failAt: \"start\" } } } } } } as never);\n";
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+        w.host_once();
+        let state = read_seat_state_json(&w, "s-000001");
+        assert_eq!(state["lastState"], json!("idle"));
+        let err_path = w.xdg[2].join("telar/acme/runner-errors.json");
+        let errs: Value = serde_json::from_str(&fs::read_to_string(&err_path).unwrap()).unwrap();
+        assert!(errs.get("s-000001").is_some(), "errs={errs}");
     }
 
     #[test]

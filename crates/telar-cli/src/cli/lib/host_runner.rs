@@ -1,5 +1,6 @@
 use self::turn_identity::{
-    Gate, carried_prior, checked_slot, launch_guard, recover_dispatched_turn, settle_gate,
+    Gate, carried_prior, checked_slot, launch_guard, recover_dispatched_turn, settle_dispatched,
+    settle_gate, stage_collected,
 };
 pub(super) use self::turn_identity::{
     TurnGuard, attach_ok, displaced_after_settling, hold_seat_recovery, sweep_ended_seats,
@@ -427,15 +428,13 @@ fn resolved_runner_notified_episode(
     Ok(existing)
 }
 
-fn record_runner_failure(
+fn next_runner_failure(
     (home, engine): (&InstallationHome, &Engine<SqliteTrailStore, ManualClock>),
     input: &RunnerFailureInput<'_>,
-) -> Result<RecordedFailure, String> {
+    held: Option<&RunnerErrorRecord>,
+) -> Result<(RunnerErrorRecord, RecordedFailure), String> {
     let norm = normalize_runner_failure(input.op, input.raw_err);
-    let mut map: BTreeMap<String, RunnerErrorRecord> = home.read_state_map(RUNNER_ERRORS)?;
-    let same = map
-        .get(input.seat)
-        .filter(|p| p.fingerprint == norm.fingerprint);
+    let same = held.filter(|p| p.fingerprint == norm.fingerprint);
     let should_log = same.is_none();
     let consecutive_failures = same.map_or(1, |p| p.consecutive_failures.saturating_add(1));
     let first_failed_at_ms = same.map_or(input.now_ms, |p| p.first_failed_at_ms);
@@ -468,6 +467,15 @@ fn record_runner_failure(
         notified_episode,
         work_digest: input.work_digest.map(ToOwned::to_owned),
     };
+    Ok((rec, (should_log, notice)))
+}
+
+fn record_runner_failure(
+    (home, engine): (&InstallationHome, &Engine<SqliteTrailStore, ManualClock>),
+    input: &RunnerFailureInput<'_>,
+) -> Result<RecordedFailure, String> {
+    let mut map: BTreeMap<String, RunnerErrorRecord> = home.read_state_map(RUNNER_ERRORS)?;
+    let (rec, recorded) = next_runner_failure((home, engine), input, map.get(input.seat))?;
     let below_threshold = !rec.is_stuck();
     map.insert(input.seat.to_owned(), rec);
     home.write_state_map(RUNNER_ERRORS, &map)?;
@@ -477,7 +485,7 @@ fn record_runner_failure(
             home.clear_stuck_notice(input.seat)?;
         }
     }
-    Ok((should_log, notice))
+    Ok(recorded)
 }
 
 fn clear_runner_failure_if(
@@ -1896,16 +1904,6 @@ fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
 type WakeMeta<'a> = (Option<&'a TurnRecord>, Option<&'a str>, &'a str);
 type RuntimeWakeMeta<'a> = (Option<&'a TurnRecord>, WakeKind, &'a str);
 type RefreshedWake = (WakeKind, String);
-type FinishTurnInputs<'a> = (u64, u64, &'a [CaseId], TurnRecord, &'a AcpRunOut);
-
-enum ProfileTurnStep {
-    Done,
-    Limited {
-        retry_after_ms: Option<i64>,
-        reason: String,
-        runner_ref: String,
-    },
-}
 
 fn profile_session_ref(
     ctx: &SeatPassCtx<'_>,
@@ -1987,25 +1985,6 @@ fn prepare_runtime_seat_dirs(
         shared_caches.insert(name.clone(), dir);
     }
     Ok((seat_root, shared_caches))
-}
-
-fn save_completed_runtime_turn(
-    ctx: &SeatPassCtx<'_>,
-    rec: &mut TurnRecord,
-    (runner_ref, completed_turns): (String, u64),
-    outcome: WorkOutcome,
-) -> Result<(), String> {
-    ctx.home.clear_runner_failure(&ctx.seat.id)?;
-    ctx.home.clear_stuck_notice(&ctx.seat.id)?;
-    rec.thread = runner_ref;
-    if outcome == WorkOutcome::Asked {
-        rec.phase = TurnPhase::Asked;
-        rec.told_turn = format!("turn:{completed_turns}");
-        rec.started_at_ms = None;
-    } else {
-        rec.started_at_ms = Some(ctx.clock.now_utc_ms().as_i64());
-    }
-    ctx.home.write_turn(rec)
 }
 
 fn refresh_after_limited_turn(
@@ -2288,8 +2267,7 @@ fn execute_one_profile_turn(
     let (pv, mut req, dl, eff_prompt) = match prepared {
         Ok(p) => p,
         Err(e) => {
-            return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e)
-                .map(drop);
+            return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e);
         }
     };
     pin_lease_account(&mut req, state, profile);
@@ -2324,17 +2302,17 @@ fn execute_one_profile_turn(
     launch_runtime_turn(ctx, state, (prev, digest, tb), (meta, worker, launch))
 }
 
-fn finish_collected_turn(
+fn collect_unpaid(
     ctx: &mut SeatPassCtx<'_>,
-    m: &TurnMeta,
-    (state, cancelled): (&mut SeatRunnerState, Option<CancelReason>),
-    (rec, out): (TurnRecord, Result<AcpRunOut, String>),
-) -> Result<ProfileTurnStep, SeatPassError> {
-    let mut out = out?;
-    adopt_collected_turn(ctx, m, (state, cancelled), &mut out)?;
-    let wake = (m.prev.as_ref(), m.sref.as_deref(), m.digest.as_str());
-    let turn = (m.turns_before, m.start_seq, m.woken.as_slice(), rec, &out);
-    finish_profile_turn(ctx, &m.profile, state, wake, turn)
+    state: &mut SeatRunnerState,
+    owned: Option<u32>,
+    failed: SeatPassError,
+) -> Result<(), SeatPassError> {
+    if let Some(guard) = current_unproven_launch(state, owned) {
+        return mark_turn_exit_unproven(ctx, state, guard);
+    }
+    host_lease::release(ctx.home, &ctx.seat.id, state)?;
+    Err(failed)
 }
 
 fn collect_runtime_turn(
@@ -2343,29 +2321,24 @@ fn collect_runtime_turn(
     done: WorkerDone,
 ) -> Result<(), SeatPassError> {
     let (mut state, owned) = (done.state, ctx.turns.idle_pgid(&ctx.seat.id));
-    (state.lease, meta.rec.thread) = (meta.lease.take(), done.created.unwrap_or(meta.rec.thread));
+    state.lease = meta.lease.take();
+    let out = match (done.refused, done.out) {
+        (None, Ok(out)) => out,
+        (Some(refused), _) => {
+            return collect_unpaid(ctx, &mut state, owned, SeatPassError::Runner(refused));
+        }
+        (None, Err(e)) => return collect_unpaid(ctx, &mut state, owned, SeatPassError::Host(e)),
+    };
+    let (ready, outcome) = stage_collected(ctx, &meta, (&mut state, done.cancelled), out)?;
     if let Some(guard) = current_unproven_launch(&state, owned) {
         return mark_turn_exit_unproven(ctx, &state, guard);
     }
-    if let Some(refused) = done.refused {
-        host_lease::release(ctx.home, &ctx.seat.id, &mut state)?;
-        return Err(SeatPassError::Runner(refused));
-    }
-    let held = (&mut state, done.cancelled);
-    let step = finish_collected_turn(ctx, &meta, held, (meta.rec.clone(), done.out));
-    if let Ok(ProfileTurnStep::Limited { retry_after_ms, .. }) = &step {
-        ctx.turns.park(&ctx.seat.id)?;
-        let idx = state.active_profile_index;
-        record_profile_cooldown(ctx, &mut state, &meta.profile, idx, *retry_after_ms)?;
-    }
-    host_lease::release(ctx.home, &ctx.seat.id, &mut state)?;
-    let ProfileTurnStep::Limited {
-        reason, runner_ref, ..
-    } = step?
-    else {
-        return Ok(());
+    let AcpTurnOutcome::Limited { reason, .. } = outcome else {
+        return settle_dispatched(ctx, &mut state, &ready);
     };
-    let limited = Some((reason, runner_ref));
+    ctx.turns.park(&ctx.seat.id)?;
+    settle_dispatched(ctx, &mut state, &ready)?;
+    let limited = Some((reason, ready.launch.session.clone().unwrap_or_default()));
     if ctx.turns.is_holding() {
         let wake = (meta.prev.as_ref(), meta.digest.as_str());
         return fail_all_profiles_limited(ctx, &mut state, wake, limited);
@@ -2380,89 +2353,6 @@ fn collect_runtime_turn(
     let attempts = (meta.attempted, limited);
     let wake = (meta.prev.as_ref(), kind, digest.as_str());
     start_next_profile(ctx, &mut state, wake, attempts, None)
-}
-
-fn finish_profile_turn(
-    ctx: &mut SeatPassCtx<'_>,
-    profile: &ProfileConfig,
-    state: &mut SeatRunnerState,
-    (prev, sref, digest): WakeMeta<'_>,
-    (tb, start_seq, woken, mut rec, out): FinishTurnInputs<'_>,
-) -> Result<ProfileTurnStep, SeatPassError> {
-    let served = served_runtime_turn_cases(ctx, start_seq, woken)?;
-    let next = (served.as_slice(), tb.saturating_add(1));
-    let pair = (ctx.registry, &ctx.trail.engine);
-    let (rep, turn_outcome) = match finish_acp_turn(pair, (&ctx.seat.id, profile), next, out) {
-        Ok(r) => r,
-        Err(e) => {
-            let cur = out.2.get("session").and_then(Value::as_str).or(sref);
-            return fail_runtime_turn(ctx, state, (prev, cur, digest), tb, &e);
-        }
-    };
-    if !rep.runner_ref.is_empty() {
-        state
-            .profile_sessions
-            .insert(profile.key(), rep.runner_ref.clone());
-    }
-    let delta = record_on_trail(ctx, &rep, &served, state)?;
-    state.apply_wake_for_cases_with_delta(&rep, seat_case_strings(&served), &delta);
-    write_seat_state(ctx.home, &ctx.seat.id, state)?;
-    match turn_outcome {
-        AcpTurnOutcome::Done | AcpTurnOutcome::Asked | AcpTurnOutcome::Cancelled => {
-            let outcome = if turn_outcome == AcpTurnOutcome::Asked {
-                WorkOutcome::Asked
-            } else {
-                WorkOutcome::Done
-            };
-            let done = (rep.runner_ref, state.completed_turns);
-            save_completed_runtime_turn(ctx, &mut rec, done, outcome)?;
-            Ok(ProfileTurnStep::Done)
-        }
-        AcpTurnOutcome::Limited {
-            retry_after_ms,
-            reason,
-        } => Ok(ProfileTurnStep::Limited {
-            retry_after_ms,
-            reason,
-            runner_ref: rep.runner_ref,
-        }),
-        AcpTurnOutcome::Failed { reason } => {
-            let mark = (rep.runner_ref, format!("turn:{tb}"));
-            handle_wake_failure(
-                ctx,
-                prev,
-                mark,
-                state.last_reply.clone(),
-                (digest, &reason, None),
-            )
-            .map(|()| ProfileTurnStep::Done)
-        }
-    }
-}
-
-fn record_profile_cooldown(
-    ctx: &SeatPassCtx<'_>,
-    state: &mut SeatRunnerState,
-    profile: &ProfileConfig,
-    idx: usize,
-    retry_after_ms: Option<i64>,
-) -> Result<(), String> {
-    let now_ms = ctx.clock.now_utc_ms().as_i64();
-    let fallback_delay = i64::try_from(ctx.config.poll_interval_ms)
-        .unwrap_or(5_000)
-        .max(1_000);
-    let until = retry_after_ms
-        .filter(|&ts| ts > now_ms)
-        .unwrap_or_else(|| now_ms.saturating_add(fallback_delay));
-    if let Some(lease) = &mut state.lease {
-        lease.limited_until = Some(until);
-    }
-    state.profile_retry_after_ms.insert(profile.key(), until);
-    let len = ctx.profiles.len();
-    if len > 0 {
-        state.active_profile_index = idx.saturating_add(1).checked_rem(len).unwrap_or(0);
-    }
-    write_seat_state(ctx.home, &ctx.seat.id, state)
 }
 
 fn fail_all_profiles_limited(
@@ -2501,7 +2391,7 @@ fn fail_runtime_turn(
     (prev, sref, digest): WakeMeta<'_>,
     tb: u64,
     err: &str,
-) -> Result<ProfileTurnStep, SeatPassError> {
+) -> Result<(), SeatPassError> {
     state.last_state = RunnerState::Idle;
     state.in_flight_cases.clear();
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
@@ -2513,7 +2403,6 @@ fn fail_runtime_turn(
         state.last_reply.clone(),
         (digest, err, None),
     )
-    .map(|()| ProfileTurnStep::Done)
 }
 
 fn begin_runtime_turn(
