@@ -519,7 +519,6 @@ fn resolve_acp_outcome<'a, S: TrailStore, C: Clock>(
     let (cancelled, settled) = (flag("cancelled"), flag("settled"));
     let val = match reg.call_runtime(eng, seat, "runtime:outcome", payload.clone()) {
         Ok(v) => v,
-        Err(_) if asked.is_some() || cancelled || settled => Value::Null,
         Err(e) => undeclared_runtime_outcome((reg, eng), seat, payload).ok_or(e)?,
     };
     let outcome = if asked.is_some() {

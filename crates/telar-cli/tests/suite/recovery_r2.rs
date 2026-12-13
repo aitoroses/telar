@@ -1,7 +1,8 @@
 #[cfg(test)]
 mod real_start {
     use crate::acp_runtime::tests::{
-        Steps, install_acp_reviewer, mkfifo_via_power, read_acp_log, write_exec,
+        Steps, install_acp_reviewer, mkfifo_via_power, read_acp_log, telar_bin_str, write_exec,
+        write_fake_acp, write_faulty_runtime_inst,
     };
     use crate::host_runners::tests::World;
     use crate::support::telar_process;
@@ -170,5 +171,30 @@ with open(cfg["done"], "w", encoding="utf-8") as done:
             replays(&a);
         }
         assert!(!a.slot.exists());
+    }
+
+    #[test]
+    fn a_failing_outcome_hook_keeps_an_asked_turn_resolving() {
+        let w = World::new("r2-real-asked-outcome");
+        let log = w.dir.join("acp.jsonl");
+        let turn = json!({ "sessionId": "sess-ask", "promptChunks": ["?"], "askQuestion": "Which branch?", "waitForCancel": true, "usage": { "inputTokens": 100, "outputTokens": 10 } });
+        let script = json!({ "log": log, "telarBin": telar_bin_str(), "turns": [turn] });
+        let (exe, cfg_path) = write_fake_acp(&w, &script);
+        write_faulty_runtime_inst(&w, &exe, &cfg_path);
+        let config = "import { acme } from \"./installation.ts\";\nexport default acme.config({ name: \"acme\", initialCases: [{ kind: \"open\", protocol: \"review\", data: { title: \"Fault\" } }], seating: { roles: { reviewer: { mode: \"turn\", profile: { runtime: \"acme/runtime/faulty/1\", account: \"acct\", cfg: { failAt: \"outcome\" } } } } } } as never);\n";
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+        let slot = w.xdg[2].join("telar/acme/completions/s-000001.json");
+        for _ in 0..3 {
+            let err = w.host_once_stderr();
+            let line = "seat s-000001: COMPLETION_CONFLICT: seat s-000001: its paid result is still resolving";
+            assert!(err.contains(line), "{err}");
+            assert!(fs::read_to_string(&slot).unwrap().contains("\"resolving\""));
+            assert_eq!(w.payloads("work-recorded").len(), 0);
+            let rows = read_acp_log(&log);
+            let asked = rows.iter().filter(|r| r.get("askStdout").is_some());
+            assert_eq!(asked.count(), 1);
+            let prompted = rows.iter().filter(|r| r["method"] == "session/prompt");
+            assert_eq!(prompted.count(), 1);
+        }
     }
 }

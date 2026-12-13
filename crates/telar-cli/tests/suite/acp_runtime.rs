@@ -788,7 +788,7 @@ for raw in sys.stdin:
         assert_eq!(works2[1]["session"], json!("sess-recovered-1"));
     }
 
-    fn write_faulty_runtime_inst(w: &World, exe: &str, cfg_path: &str) {
+    pub(crate) fn write_faulty_runtime_inst(w: &World, exe: &str, cfg_path: &str) {
         let inst = format!(
             concat!(
                 "import {{ answer, contract, defineClass, defineInstallation, defineRuntime, fields, installation, protocol, role, RuntimeError, step, t, type StandardSchema }} from \"telar/spec\";\n",
