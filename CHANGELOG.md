@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.35.3](https://github.com/aitoroses/telar/compare/v6.35.2...v6.35.3) (2026-12-13)
+
+
+### Bug Fixes
+
+* **host:** telar host --all stops in order on SIGTERM ([#648](https://github.com/aitoroses/telar/issues/648)) ([302bc27](https://github.com/aitoroses/telar/commit/302bc278aaaad91837787c8cb9e0870be7482157)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.35.2](https://github.com/aitoroses/telar/compare/v6.35.1...v6.35.2) (2026-12-13)
 
 
