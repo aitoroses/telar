@@ -157,11 +157,16 @@ impl Supervisor {
         }
     }
 
-    fn tick(&mut self, cli_env: &CliEnv, clock: &ClockPower) -> Result<(), String> {
+    fn tick(
+        &mut self,
+        cli_env: &CliEnv,
+        clock: &ClockPower,
+        stopped: impl Fn() -> bool,
+    ) -> Result<(), String> {
         self.sync_registered(cli_env, clock)?;
         let names: Vec<String> = self.instances.keys().cloned().collect();
-        for name in names {
-            self.tick_named(&name, clock);
+        for name in names.iter().take_while(|_| !stopped()) {
+            self.tick_named(name, clock);
         }
         Ok(())
     }
@@ -237,7 +242,7 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
                 Ok(clock) => clock,
                 Err(msg) => return streams.failed(&msg),
             };
-            let ticked = supervisor.tick(cli_env, &clock);
+            let ticked = supervisor.tick(cli_env, &clock, || false);
             supervisor.stop(&clock, streams.err)?;
             match ticked {
                 Ok(()) => Ok(ExitCode::SUCCESS),
@@ -264,7 +269,7 @@ fn run_all_loop<O: Write, E: Write>(
                 watch.reexec_if_replaced(streams.err, || supervisor.park_for_exec())?;
         }
         supervisor.enforce_turns();
-        if let Err(msg) = supervisor.tick(cli_env, &clock) {
+        if let Err(msg) = supervisor.tick(cli_env, &clock, || stop.requested()) {
             writeln!(streams.err, "{msg}")?;
         }
         let wait_ms = supervisor.next_wait_ms(clock.now_utc_ms().as_i64());

@@ -782,6 +782,61 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         sigterm_parks_the_adapter_and_exits_cleanly("live-all-sigterm", &["host", "--all"]);
     }
 
+    const GATED: &str = concat!(
+        "import { answer, contract, defineClass, defineInstallation, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "const w = role(\"worker\", { view: \"all\" });\n",
+        "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, contract(\"empty\", {}))] })] });\n",
+        "const none: StandardSchema<Record<string, never>> = { \"~standard\": { version: 1, vendor: \"aaa\", validate: () => ({ value: {} }) } };\n",
+        "const gate = defineRunner({ id: \"aaa/runner/gate/1\", options: none,\n",
+        "  wake: (_input, p) => { p.process({ executable: \"gate\", args: [] }); return { ref: \"gate-1\", state: \"working\" }; },\n",
+        "  poll: ({ ref }) => ({ ref, state: \"working\" }), end: () => {} });\n",
+        "export const aaa = defineInstallation({ name: \"aaa\", capabilities: [\"process\"], runners: [gate],\n",
+        "  spec: () => installation({ name: \"aaa\", roles: [w], classes: [defineClass(\"ops\", { authorized: [w] })], protocols: [work], root: work, roster: { seating: {}, caps: {}, grants: { aaa: { process: [{ executable: \"gate\", argsPrefix: [] }] } } as never } }) });\n",
+        "export const { declare, call } = aaa;\n",
+    );
+
+    #[test]
+    fn live_mode_sigterm_during_one_installations_pass_starts_no_later_installation() {
+        let l = live_world(
+            "live-all-sigterm-mid-tick",
+            &["note"],
+            &json!({ "prompts": [{ "answer": "c-000001" }] }),
+            &json!({}),
+        );
+        let (gated, entered, release) = (
+            l.w.dir.join("aaa"),
+            l.w.dir.join("entered.fifo"),
+            l.w.dir.join("release.fifo"),
+        );
+        mkfifo_via_power(&entered);
+        mkfifo_via_power(&release);
+        write_exec(
+            &l.w.bin.join("gate"),
+            &format!(
+                "#!/bin/sh\n: > '{}'\ncat '{}' > /dev/null\n",
+                entered.display(),
+                release.display()
+            ),
+        );
+        fs::create_dir_all(&gated).unwrap();
+        fs::write(gated.join("installation.ts"), GATED).unwrap();
+        let run = |args: &[&str]| l.w.telar().current_dir(&gated).args(args).assert().code(0);
+        run(&["init", "./installation.ts"]);
+        fs::write(gated.join("telar.config.ts"), "import { aaa } from \"./installation.ts\";\nexport default aaa.config({ name: \"aaa\", initialCases: [{ kind: \"open\", protocol: \"work\", data: { title: \"gate\" } }], seating: { runner: \"aaa/runner/gate/1\", roles: { worker: { manual: false } } } } as never);\n").unwrap();
+        for args in [&["check"][..], &["resume", "aaa"], &["resume", "acme"]] {
+            run(args);
+        }
+        let mut host = spawn_host(&l.w, telar_bin(), &["host", "--all"]);
+        assert_eq!(fs::read(&entered).unwrap(), b"");
+        term(&host.0);
+        fs::write(&release, "").unwrap();
+        let status = host.0.wait().unwrap();
+        assert!(status.success(), "host --all ended with {status}");
+        assert!(l.w.xdg[2].join("telar/aaa/last-pass.json").is_file());
+        assert!(!l.w.xdg[2].join("telar/acme/last-pass.json").exists());
+        assert!(!l.log.exists(), "acme started a turn after the stop");
+    }
+
     #[test]
     fn live_mode_a_prompt_past_its_deadline_is_cancelled_then_torn_down() {
         let script = json!({ "prompts": [{ "answer": "c-000001" }, { "ignore": true }] });
