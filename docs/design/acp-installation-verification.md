@@ -993,9 +993,9 @@ To give these roles a genuine duty, the chief of staff asked the User, and the o
 
 - **area:** the area protocol gives `area-answer` to the `area` role only when the configuration has more than one area. This installation has one, `telar`.
 - **area-architect:** no protocol step names the role.
-- **topic:** guild's own scenario refuses a `topic` seat's `talking-answer` with `WRONG_ROLE`.
+- **topic:** every `talking-answer` and `waiting-on-you-answer` in the conversation protocol is owed by the chief of staff, and guild's own scenario refuses a `topic` seat's `talking-answer` with `WRONG_ROLE`.
 
-On this installation, the chief of staff does the work of all three roles on its runtime seat, so none of them can be seated by a genuine duty.
+On this installation, the chief of staff does the work of all three roles on its runtime seat, so none of them can be seated by a genuine duty. The lead recorded the decision on the Part 9 design case c-000455 (06:33:44 UTC): "area, area-architect and topic have no reachable duty on this single-area installation, so they are recorded as configured on ACP with no duty, and P4 no longer needs a priced duty from them. Their work runs on the chief of staff seat, whose priced ACP duties are proven. Adding a second area reopens the question: the first area-role duty must then be proven before it is relied on."
 
 ### Every automated role on the runtime: work since the upgrade
 
@@ -1230,7 +1230,7 @@ The chief's row continues session C1 on the same seat. The architect and the ver
 | One role at a time, each proven before the next moves | D1 | deviation, accepted by a lead decision: see [Ordering deviation](#ordering-deviation-steps-2a-3a-and-4a) |
 | Architect on the runtime: a design turn, then a duty continuing on its session | D1, D2 | proven: A2 turns 1-3, three `Design` answers |
 | Chief of staff live on `guild/surface/bb/1`: one adapter across prompts | D1, D2 | proven: C1 turns 1-3 on group 3437823 |
-| Every other automated role moved, each with check, status, replay and a priced duty | D1 | open: area, area-architect and topic are configured by step 4a and checked, but have never been seated, so no priced duty exists; gardener and retro are refused outside isolation |
+| Every other automated role moved, each with check, status, replay and a priced duty | D1 | decided: area, area-architect and topic are configured on the runtime by step 4a and checked, with no reachable duty on one area; their work runs on the chief's proven seat ([Step 4](#step-4-the-dormant-roles), lead decision on c-000455). Gardener and retro are refused outside isolation |
 | Reviewer, builder, verifier and lead rechecked with priced duties | D2 | proven: [work since the upgrade](#every-automated-role-on-the-runtime-work-since-the-upgrade) |
 | Orderly restart: exit `0`, adapter group gone, `activePgid` cleared, same session after start | D2 | failed on 6.35.1 ([`telar host --all` dies on SIGTERM](#telar-host---all-dies-on-sigterm)), proven on 6.35.3 |
 | Priced runtime work while bb is unavailable to the host, with no bb runner activity | D2 | proven: C1 turn 18 inside the window |
@@ -1254,7 +1254,7 @@ Every fact from those moves replays: `REPLAY_OK` on 538 cases and 20907 entries 
 
 The lead recorded the decision with its reopen of this outcome (06:23:54 UTC): "the architect-then-chief ordering deviation (both moved at 03:29-03:30 before the first ACP architect seat at 03:45) satisfies the one-at-a-time gate as a recorded deviation; no staged retest. The verdict records it with the per-role check, status, replay and rollback evidence." The reason given: the gate keeps failures from stacking so a failing role can be restored the same day, and here no role failed. The deviation does not cover step 4a's roles, which still owe a priced duty.
 
-Known gaps that stay open: astra-first routing is deferred, because a codex session's transcript cannot price an attach. The step-1 stop cut a lead turn that was never recorded (0.0633 USD), under the old `KillMode=control-group`. telar#544 stays open; this record cites it and does not close it. The evidence ran on guild v0.58.0 to v0.58.3 and telar 6.35.1 to 6.35.4. If the pin, roster or configuration changes before the bb runner is removed, the affected rows are proven again (I4).
+Known gaps that stay open: a second area makes area, area-architect and topic reachable, and the first duty of each must then be proven before it is relied on. Astra-first routing is deferred, because a codex session's transcript cannot price an attach. The step-1 stop cut a lead turn that was never recorded (0.0633 USD), under the old `KillMode=control-group`. telar#544 stays open; this record cites it and does not close it. The evidence ran on guild v0.58.0 to v0.58.3 and telar 6.35.1 to 6.35.4. If the pin, roster or configuration changes before the bb runner is removed, the affected rows are proven again (I4).
 
 ## Failures
 
