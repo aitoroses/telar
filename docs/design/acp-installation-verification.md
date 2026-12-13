@@ -907,7 +907,7 @@ Turn 42 is the first turn after the upgrade. It ran on the same session as turn 
 
 Verdict: the installation runs telar 6.35.1 and guild v0.58.0, replay is clean, and the lead's debts survived the stop. The cut turn is open as a failure.
 
-### Steps 2 and 3: architect, then chief-of-staff (staged)
+### Steps 2 and 3: architect, then chief-of-staff
 
 The builder drafted each step as a patch against the host's config directory. Each patch is checked by `telar check` on a copy of the host files whose config, state and data homes are scratch directories, so nothing registers against the live installation. Step 2 adds an `architect` list to `acpProfiles` in `accounts.ts` and exports `claudeProfile`. Step 3 seats the chief of staff in `installations/telar/telar.config.ts`:
 
@@ -930,6 +930,32 @@ Each step has two routing variants:
 | astra first | `astra`, then the two `opus` profiles | the same | refused with `CONFIG_TYPES` until the provider's three published astra rates are filled in; with placeholder rates, `CHECKED` |
 
 The astra-first chief cannot pass D3. `codex-acp` writes a session's transcript as `sessions/<yyyy>/<mm>/<dd>/rollout-<time>-<session>.jsonl`, and `acpRuntime` reads `<transcriptDir>/<session>.jsonl`, so an attach on an astra session has no transcript to price. The chief needs a Claude profile for the attach proof.
+
+The chief of staff later posted the published `gpt-6.3-astra` Standard rates: 8, 40, 0.40 and 10 USD per million tokens for input, output, cache reads and 30-minute cache writes. A request over 272,000 input tokens costs 16, 60, 0.80 and 20 for the whole request, and Fast doubles Standard. A profile holds one flat table, so an astra profile could price only Standard requests under the threshold. The operator applied the opus-first variants. Astra-first stays deferred as a known gap: a codex session cannot price an attach.
+
+The operator applied step 2a at 03:29:51 UTC and step 3a at 03:30:29 UTC. Both passed `telar check`, and the host stayed ok on telar 6.35.1 and guild v0.58.0. The trail:
+
+| Seq | UTC | Fact |
+| --- | --- | --- |
+| 19443 | 03:29:54.053 | `rules-adopted` `11bebda2` |
+| 19444-19447 | 03:29:54.053 | architect seats s-000003 (project telar) and s-000018 (project telar-guild) closed, each last bound to `runner: "bb"`, `astra` |
+| 19448 | 03:30:31.244 | `rules-adopted` `c8f4a278` |
+| 19449-19450 | 03:30:31.244 | chief-of-staff seat s-000001 closed, last bound to `runner: "bb"`, `astra` |
+| 19451 | 03:30:37.591 | chief-of-staff seat s-000475 bound, `binding.kind` `all` |
+| 19486 | 03:31:11.414 | `spec-adopted`, roster `217d2433`, cases unchanged |
+| 19491 | 03:31:18.106 | s-000475 holder: `guild/runtime/acp/1`, `claude-primary`, `claude-opus-5-5`, session C1 |
+
+Neither move cut work. The last bb turn of the old chief seat ended at 03:28:43 UTC, before step 3a, and the last architect turn ended at 03:12:01 UTC. No architect seat has been bound since step 2a, so the architect's design turn on the runtime is still to come.
+
+The new chief seat's first three prompts ran on one adapter:
+
+| Row (seq) | Work | Started (UTC) | Ended (UTC) | Outcome | Profile | Cases | usd |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 19492 | C1 turn 1 | 03:30:37.729 | 03:31:15.691 | `done` | `guild/runtime/acp/1@claude-primary` | c-000001, c-000045, c-000464 | 0.4137 |
+| 19501 | C1 turn 2 | 03:31:21.427 | 03:31:28.376 | `done` | `guild/runtime/acp/1@claude-primary` | c-000464 | 0.0520 |
+| 19508 | C1 turn 3 | 03:31:49.266 | 03:31:55.628 | `done` | `guild/runtime/acp/1@claude-primary` | c-000464 | 0.0503 |
+
+The host's seat file at 03:33:53 UTC read `{"completedTurns":3,"lastState":"idle","activePgid":3437823}` with session C1. `kill -0 -- -3437823` succeeded, and `ps` listed that group's `claude-agent-acp` and `claude` processes, all started at 03:30:37 UTC. The prompts do not overlap: each starts after the previous one ended. Between prompts, one adapter process group stays open with its `activePgid`, and C1 is the session `transcriptDir` names. The transcript is in the Claude project directory for the roots home.
 
 ### Step 4: the dormant roles (staged)
 
@@ -1029,3 +1055,5 @@ An agent that asks the User after reading the word that prompted it, which is th
 ### A turn cut by a host stop is not recorded
 
 At the step-1 stop of [Part 9 P4](#part-9-p4-every-automated-role-on-the-runtime-2026-12-13), the 6.33.0 host stopped one second into a lead turn. The trail has no `work-recorded` row for that turn, and its model call (0.0633 USD at the configured rates) is not charged anywhere. The next turn on the same session did the work, so no debt was lost. Two earlier stops also cut a runtime turn ([Upgrade to telar 6.31.3 and guild v0.57.4](#upgrade-to-telar-6313-and-guild-v0574), [Changes 6 and 7 applied](#changes-6-and-7-applied)). Each later step records whether it stops the host with a turn in flight.
+
+The likely cause is the host's supervisor, not telar. The host runs as a systemd user unit with `KillMode=control-group`. On `systemctl --user stop` or `restart`, systemd sends SIGTERM to every process in the unit at once, including each ACP adapter's process group, instead of only to `telar host`. The adapter dies beside the host, so the host cannot cancel, collect and record the turn ([Live-mode runtime seats](../reference/host.md#live-mode-runtime-seats)). The operator's P4 stops use `KillMode=mixed`, which sends SIGTERM to the host alone.
