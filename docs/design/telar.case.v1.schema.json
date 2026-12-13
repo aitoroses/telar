@@ -10,6 +10,8 @@
     "case",
     "protocol",
     "state",
+    "phase",
+    "cancelled",
     "stateSince",
     "openedAt",
     "parent",
@@ -30,9 +32,28 @@
     "format": { "const": "telar.case/1" },
     "case": { "$ref": "#/$defs/caseId" },
     "protocol": { "$ref": "#/$defs/nonEmptyString" },
-    "state": { "$ref": "#/$defs/nonEmptyString" },
+    "state": {
+      "description": "The last protocol state, also for a closed or cancelled case.",
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "phase": { "enum": ["open", "final-pending-effects", "closed", "cancelled"] },
+    "cancelled": {
+      "description": "When and why a cancelled case was cancelled (the withdraw reason for a withdrawn case), or null.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["at", "reason"],
+          "properties": {
+            "at": { "$ref": "#/$defs/utc" },
+            "reason": { "type": "string" }
+          }
+        },
+        { "type": "null" }
+      ]
+    },
     "stateSince": {
-      "description": "When the case entered its current state.",
+      "description": "When the case entered its current state, or when it ended for a closed or cancelled case.",
       "$ref": "#/$defs/utc"
     },
     "openedAt": { "$ref": "#/$defs/utc" },
@@ -184,11 +205,12 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["case", "protocol", "state", "waiting"],
+        "required": ["case", "protocol", "state", "phase", "waiting"],
         "properties": {
           "case": { "$ref": "#/$defs/caseId" },
           "protocol": { "$ref": "#/$defs/nonEmptyString" },
           "state": { "$ref": "#/$defs/nonEmptyString" },
+          "phase": { "enum": ["open", "final-pending-effects", "closed", "cancelled"] },
           "waiting": {
             "description": "The role of the child's first waiting debt, or null.",
             "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }]

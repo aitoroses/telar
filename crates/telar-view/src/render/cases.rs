@@ -250,10 +250,41 @@ fn render_section(ctx: &mut RenderCtx<'_>, indices: &[usize], mut cols: Vec<Col>
         if let Some(row_cells) = cells.get(pos) {
             ctx.lines.push(format_span_row(row_cells, &widths));
         }
+        push_cancel_reason(ctx, indices, pos);
         if let Some(f_list) = fold_after.get(&pos) {
             emit_folded_after(ctx, indices, f_list);
         }
     }
+}
+
+fn push_cancel_reason(ctx: &mut RenderCtx<'_>, indices: &[usize], pos: usize) {
+    let Some(&i) = indices.get(pos) else {
+        return;
+    };
+    let Some(row) = (ctx.doc.rows.get(i)).filter(|r| r.cancelled.is_some()) else {
+        return;
+    };
+    let (mut line, levels) = (Vec::new(), if ctx.doc.flat { 0 } else { row.depth });
+    for level in 1..=levels.saturating_add(1) {
+        if !ctx.doc.flat && has_more_at_depth(ctx.doc, indices, pos, level) {
+            line.extend([Span::label("│"), Span::gap(1)]);
+        } else {
+            line.push(Span::gap(2));
+        }
+    }
+    let reason = val_span(
+        &ctx.val,
+        &format!("/rows/{i}/cancelled/reason"),
+        Style::Dim,
+        ctx.now,
+    );
+    line.extend([Span::gap(2), Span::label("reason:"), Span::gap(1), reason]);
+    if let Some(w) = ctx.max_w
+        && truncate_spans(&mut line, w)
+    {
+        ctx.title_cut = true;
+    }
+    ctx.lines.push(line);
 }
 
 fn emit_folded_after(ctx: &mut RenderCtx<'_>, indices: &[usize], f_list: &[FoldSlot]) {
@@ -407,6 +438,7 @@ fn cell_spans(ctx: &RenderCtx<'_>, i: usize, col: &Col, pref: &[Span]) -> Line {
             out.push(at("case", Style::Id));
             out
         }
+        Col::State { .. } if row.cancelled.is_some() => cancelled_state_spans(&at),
         Col::State { with_age: true } => state_with_age_spans(row, &at),
         Col::State { with_age: false } => vec![at("state", Style::State)],
         Col::WaitingOn => waiting_on_spans(ctx, i, row),
@@ -426,6 +458,17 @@ fn cell_spans(ctx: &RenderCtx<'_>, i: usize, col: &Col, pref: &[Span]) -> Line {
         )],
         Col::Data(_) => vec![Span::label("-")],
     }
+}
+
+fn cancelled_state_spans(at: &impl Fn(&str, Style) -> Span) -> Line {
+    let when = at("cancelled/at", Style::Dim);
+    let was = [Span::label("("), Span::label("was"), Span::gap(1)];
+    let mut cell = vec![at("phase", Style::State), Span::gap(1), when, Span::gap(1)];
+    cell.extend(
+        was.into_iter()
+            .chain([at("state", Style::State), Span::label(")")]),
+    );
+    cell
 }
 
 fn state_with_age_spans(row: &CasesRow, at: &impl Fn(&str, Style) -> Span) -> Line {

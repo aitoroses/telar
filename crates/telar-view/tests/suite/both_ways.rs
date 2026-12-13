@@ -1,5 +1,9 @@
+#![expect(
+    clippy::redundant_pub_crate,
+    reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
+)]
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::status_samples::{
         sample_disk_usage, sample_held, sample_pinned, sample_runner_errors, sample_status_checks,
     };
@@ -52,7 +56,7 @@ mod tests {
     const STATUS_V2_SCHEMA: &str =
         include_str!("../../../../docs/design/telar.status.v2.schema.json");
 
-    fn world(name: &str) -> (ReplayedWorld, TimestampMs) {
+    pub(crate) fn world(name: &str) -> (ReplayedWorld, TimestampMs) {
         let dir = telar_scratch::scratch(name).unwrap();
         let dir_of = if name == "loop" { OWN } else { SHOW };
         let scenario = format!("{dir_of}/{name}.scenario.json");
@@ -1328,7 +1332,7 @@ mod tests {
         Ok(())
     }
 
-    fn both_ways_cases(
+    pub(crate) fn both_ways_cases(
         doc: &CasesDoc,
         lines: &[Line],
         now: TimestampMs,
@@ -1349,6 +1353,7 @@ mod tests {
                 && !is_data
                 && !json_only_in(&pointer, CasesDoc::JSON_ONLY)
                 && !json_only_in(&pointer, extra_omitted)
+                && !cancelled_row_age(&value, &pointer)
             {
                 return Err(format!("(b) {pointer} is in JSON and not in text"));
             }
@@ -1361,6 +1366,13 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    fn cancelled_row_age(value: &Value, pointer: &str) -> bool {
+        let row = pointer
+            .strip_suffix("/ageMs")
+            .and_then(|r| value.pointer(r));
+        row.is_some_and(|r| r.get("cancelled").is_some())
     }
 
     fn cases_world_from(
@@ -1403,7 +1415,11 @@ mod tests {
         }
     }
 
-    fn cases_doc_for(world: &ReplayedWorld, now: TimestampMs, filter: &CasesFilter) -> CasesDoc {
+    pub(crate) fn cases_doc_for(
+        world: &ReplayedWorld,
+        now: TimestampMs,
+        filter: &CasesFilter,
+    ) -> CasesDoc {
         let cw = cases_world_from(world, now);
         let inputs = CasesInputs {
             instances: vec![instance_cases_for("acme", &cw)],
@@ -1415,19 +1431,13 @@ mod tests {
     }
 
     fn obj_keys(val: &Value) -> BTreeSet<&str> {
-        val.as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect()
+        let keys = val.as_object().unwrap().keys();
+        keys.map(String::as_str).collect()
     }
 
     fn str_set(val: &Value) -> BTreeSet<&str> {
-        val.as_array()
-            .unwrap()
-            .iter()
-            .map(|k| k.as_str().unwrap())
-            .collect()
+        let items = val.as_array().unwrap().iter();
+        items.map(|k| k.as_str().unwrap()).collect()
     }
 
     #[test]
@@ -1436,9 +1446,13 @@ mod tests {
         let required = str_set(&schema["required"]);
         let row_req = str_set(&schema["properties"]["rows"]["items"]["required"]);
         let row_props = obj_keys(&schema["properties"]["rows"]["items"]["properties"]);
+        let every = CasesFilter {
+            phase: PhaseFilter::All,
+            ..CasesFilter::default()
+        };
         for name in ["base", "checked", "loop"] {
             let (w, now) = world(name);
-            let doc = cases_doc_for(&w, now, &CasesFilter::default());
+            let doc = cases_doc_for(&w, now, &every);
             let val = serde_json::to_value(&doc).unwrap();
             assert_eq!(obj_keys(&val), required, "telar.cases/1 keys drift");
             if let Some(first) = val["rows"].as_array().unwrap().first() {
@@ -1448,12 +1462,8 @@ mod tests {
                     "CasesRow keys drift: {rkeys:?}"
                 );
             }
-            let lay = Layout {
-                width: None,
-                color: Toggle::Off,
-                links: Toggle::Off,
-                now,
-            };
+            let mut lay = layout_80(now);
+            lay.width = None;
             let rendered = render::cases(&doc, &[], Toggle::Off, &lay).unwrap();
             both_ways_cases(&doc, &rendered, now, None, &[]).unwrap();
             if name == "checked" {
@@ -1491,12 +1501,8 @@ mod tests {
                 .all(|r| r != &json!("[gate broken]")),
             "{val}"
         );
-        let lay = Layout {
-            width: None,
-            color: Toggle::Off,
-            links: Toggle::Off,
-            now,
-        };
+        let mut lay = layout_80(now);
+        lay.width = None;
         let rendered = render::cases(&doc, &[], Toggle::Off, &lay).unwrap();
         both_ways_cases(&doc, &rendered, now, None, &[]).unwrap();
         assert!(render::plain(&rendered).contains("[gate broken]"));
@@ -1538,12 +1544,8 @@ mod tests {
         let (w, now) = world("checked");
         let doc = cases_doc_for(&w, now, &CasesFilter::default());
         let fields = vec![String::from("case"), String::from("title")];
-        let lay = Layout {
-            width: None,
-            color: Toggle::Off,
-            links: Toggle::Off,
-            now,
-        };
+        let mut lay = layout_80(now);
+        lay.width = None;
         let rendered = render::cases(&doc, &fields, Toggle::Off, &lay).unwrap();
         let hidden = [
             "/rows/*/state",
@@ -1633,12 +1635,8 @@ mod tests {
         let mut doc = cases_doc_for(&w, now, &CasesFilter::default());
         let long = "x".repeat(120);
         doc.rows[0].title = long.clone();
-        let lay = Layout {
-            width: None,
-            color: Toggle::Off,
-            links: Toggle::Off,
-            now,
-        };
+        let mut lay = layout_80(now);
+        lay.width = None;
         let rendered = render::cases(&doc, &[], Toggle::Off, &lay).unwrap();
         let text = render::plain(&rendered);
         assert!(text.contains(&long), "{text}");
@@ -2603,7 +2601,7 @@ mod tests {
         }
     }
 
-    const fn layout_80(now: TimestampMs) -> Layout {
+    pub(crate) const fn layout_80(now: TimestampMs) -> Layout {
         Layout {
             width: Some(80),
             color: Toggle::Off,

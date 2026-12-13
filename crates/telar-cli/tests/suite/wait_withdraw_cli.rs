@@ -24,6 +24,17 @@ const spec = {
   messages: {},
   root: "work",
   protocols: {
+    batch: {
+      states: ["start", "running", "done"],
+      start: "start",
+      final: ["done"],
+      data: "work-data",
+      children: ["work"],
+      steps: [
+        { name: "begin", from: "start", to: "running", needs: [], then: [{ kind: "open-child", protocol: "work", forRole: "worker", dataMap: { title: { $literal: "part" } } }] },
+        { name: "finish", from: "running", to: "done", needs: [{ kind: "answer", roles: ["lead"], shape: "empty" }], then: [] },
+      ],
+    },
     work: {
       states: ["open", "built", "done"],
       start: "open",
@@ -82,7 +93,14 @@ esac
         w.mode.parent().unwrap().to_path_buf()
     }
 
+    const TWO_WORKS: &str = r#"{ kind: "open", protocol: "work", data: { title: "first" } },
+    { kind: "open", protocol: "work", data: { title: "second" } },"#;
+
     fn setup(tag: &str) -> World {
+        setup_with(tag, TWO_WORKS)
+    }
+
+    fn setup_with(tag: &str, initial: &str) -> World {
         let w = World::new(tag);
         let agent = w.bin.join("fake-agent");
         fs::write(
@@ -96,16 +114,17 @@ esac
             .args(["init", "./installation.js"])
             .assert()
             .code(0);
-        let config = r#"import { ww as installation } from "./installation.js";
-export default installation.config({
+        let config = format!(
+            r#"import {{ ww as installation }} from "./installation.js";
+export default installation.config({{
   name: "ww",
   initialCases: [
-    { kind: "open", protocol: "work", data: { title: "first" } },
-    { kind: "open", protocol: "work", data: { title: "second" } },
+    {initial}
   ],
-  seating: { runner: "ww/runner/fake/1", roles: { lead: { manual: true } } },
-} as never);
-"#;
+  seating: {{ runner: "ww/runner/fake/1", roles: {{ lead: {{ manual: true }} }} }},
+}} as never);
+"#
+        );
         fs::write(w.dir.join("telar.config.ts"), config).unwrap();
         fs::write(w.dir.join("empty.json"), "{}").unwrap();
         w.host_once();
@@ -230,6 +249,58 @@ export default installation.config({
         let replay = run(&w, None, &["replay"]);
         assert_eq!(replay.code, 0, "{}", replay.stderr);
         assert!(replay.stdout.contains("REPLAY_OK ww"));
+    }
+
+    fn json(w: &World, args: &[&str]) -> serde_json::Value {
+        let out = run(w, None, args);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        serde_json::from_str(&out.stdout).unwrap()
+    }
+
+    fn text_has(w: &World, args: &[&str], line: impl Fn(&str) -> bool) {
+        let out = run(w, None, args);
+        assert!(out.stdout.lines().any(line), "{}", out.stdout);
+    }
+
+    #[test]
+    fn a_withdrawn_child_shows_as_cancelled_with_when_and_why() {
+        let w = setup_with(
+            "withdrawn-child",
+            r#"{ kind: "open", protocol: "batch", data: { title: "batch" } },"#,
+        );
+        let reason = ["--as", "lead", "--reason", "obsolete"];
+        let done = run(&w, None, &[&["withdraw", "c-000002"][..], &reason].concat());
+        assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+
+        let head = |l: &str| l.starts_with("c-000002 work cancelled ") && l.contains("(was open)");
+        text_has(&w, &["case", "c-000002"], head);
+        text_has(&w, &["case", "c-000002"], |l| {
+            l.starts_with("cancelled") && l.ends_with("obsolete")
+        });
+        let doc = json(&w, &["case", "c-000002", "--json"]);
+        assert_eq!(doc["state"], "open");
+        assert_eq!(doc["phase"], "cancelled");
+        assert_eq!(doc["cancelled"]["reason"], "obsolete");
+        assert_eq!(doc["cancelled"]["at"], doc["stateSince"]);
+
+        text_has(&w, &["case", "c-000001"], |l| {
+            l.starts_with("children") && l.ends_with("c-000002 work cancelled (was open)")
+        });
+        let doc = json(&w, &["case", "c-000001", "--json"]);
+        assert_eq!(doc["children"][0]["phase"], "cancelled");
+        assert_eq!(doc["children"][0]["state"], "open");
+
+        let under = ["cases", "--all", "--under", "c-000001"];
+        text_has(&w, &under, |l| {
+            let cell = l.split_once(" cancelled ").map(|(_, rest)| rest);
+            l.contains("c-000002 ") && cell.is_some_and(|c| c.contains(" ago (was open) "))
+        });
+        text_has(&w, &under, |l| l.trim() == "reason: obsolete");
+        let doc = json(&w, &[&under[..], &["--json"]].concat());
+        let rows = doc["rows"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["case"] == "c-000002").unwrap();
+        assert_eq!(row["phase"], "cancelled");
+        assert_eq!(row["cancelled"]["reason"], "obsolete");
     }
 
     #[test]
