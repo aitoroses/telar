@@ -25,7 +25,17 @@ impl FileIdentity {
     }
 }
 
-pub(super) fn entry_identity(root: &Path, name: &str) -> Result<FileIdentity, FilesError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    Directory,
+    RegularFile,
+}
+
+pub(super) fn entry_identity(
+    root: &Path,
+    name: &str,
+    kind: EntryKind,
+) -> Result<FileIdentity, FilesError> {
     let rel = parse_relative_path(name)?;
     let Some(root) = canonical_root_if_present(root)? else {
         return Err(FilesError::NotFound {
@@ -33,10 +43,18 @@ pub(super) fn entry_identity(root: &Path, name: &str) -> Result<FileIdentity, Fi
         });
     };
     let entry = walk_existing_without_symlinks(&root, &rel)?;
+    let noun = match kind {
+        EntryKind::Directory => "a directory",
+        EntryKind::RegularFile => "a regular file",
+    };
+    let is_kind = |meta: &Metadata| match kind {
+        EntryKind::Directory => meta.is_dir(),
+        EntryKind::RegularFile => meta.is_file(),
+    };
     match fs::symlink_metadata(&entry) {
-        Ok(meta) if meta.is_dir() => Ok(FileIdentity::of(&meta)),
+        Ok(meta) if is_kind(&meta) => Ok(FileIdentity::of(&meta)),
         Ok(_) => Err(FilesError::Io {
-            message: format!("not a directory under granted root: {name}"),
+            message: format!("not {noun} under granted root: {name}"),
         }),
         Err(err) if err.kind() == ErrorKind::NotFound => Err(FilesError::NotFound {
             path: name.to_owned(),

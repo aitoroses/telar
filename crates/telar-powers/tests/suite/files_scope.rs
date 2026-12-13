@@ -5,7 +5,7 @@ mod tests {
     use std::path::Path;
     use telar_core::world::{Clock, GrantIssuer, PowerKind};
     use telar_powers::clock::ClockPower;
-    use telar_powers::files::{FilesError, FilesPower, GrantedSqlite};
+    use telar_powers::files::{EntryKind, FilesError, FilesPower, GrantedSqlite};
     use telar_scratch::scratch;
 
     fn files_power_for(root: &Path) -> FilesPower {
@@ -150,7 +150,9 @@ mod tests {
         fs::create_dir_all(outside.join("sibling")).unwrap();
         symlink(dir.join("home/inner"), outside.join("into-home")).unwrap();
         symlink(outside.join("into-home"), outside.join("chain")).unwrap();
-        let home = files_power_for(&dir).entry_identity("home").unwrap();
+        let home = files_power_for(&dir)
+            .entry_identity("home", EntryKind::Directory)
+            .unwrap();
         let through = |path: &Path, rel: &str| {
             files_power_for(path)
                 .path_identities(rel)
@@ -176,20 +178,41 @@ mod tests {
         symlink(&outside, dir.join("link")).unwrap();
         let power = files_power_for(&dir);
         assert!(matches!(
-            power.entry_identity("link").unwrap_err(),
+            power
+                .entry_identity("link", EntryKind::Directory)
+                .unwrap_err(),
             FilesError::SymlinkRejected { .. }
         ));
         assert!(matches!(
-            power.entry_identity("file.txt").unwrap_err(),
+            power
+                .entry_identity("file.txt", EntryKind::Directory)
+                .unwrap_err(),
             FilesError::Io { .. }
         ));
         assert!(matches!(
-            power.entry_identity("missing").unwrap_err(),
+            power
+                .entry_identity("missing", EntryKind::Directory)
+                .unwrap_err(),
             FilesError::NotFound { .. }
+        ));
+        let file = power.entry_identity("file.txt", EntryKind::RegularFile);
+        assert_eq!(file, power.file_identity("file.txt"));
+        assert!(matches!(
+            power
+                .entry_identity("link", EntryKind::RegularFile)
+                .unwrap_err(),
+            FilesError::SymlinkRejected { .. }
+        ));
+        fs::create_dir(dir.join("sub")).unwrap();
+        assert!(matches!(
+            power
+                .entry_identity("sub", EntryKind::RegularFile)
+                .unwrap_err(),
+            FilesError::Io { .. }
         ));
         assert!(matches!(
             files_power_for(&dir.join("absent-root"))
-                .entry_identity("a")
+                .entry_identity("a", EntryKind::Directory)
                 .unwrap_err(),
             FilesError::NotFound { .. }
         ));

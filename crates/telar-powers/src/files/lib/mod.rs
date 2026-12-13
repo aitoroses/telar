@@ -25,7 +25,7 @@ mod watch;
 
 use self::wal_snapshot::open_guarded_ro_snapshot_connection;
 
-pub use self::identity::FileIdentity;
+pub use self::identity::{EntryKind, FileIdentity};
 pub use self::watch::{FileWatcher, WatchChange};
 
 const SQLITE_SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
@@ -92,8 +92,8 @@ impl FilesPower {
         &self.root
     }
 
-    pub fn entry_identity(&self, name: &str) -> Result<FileIdentity, FilesError> {
-        identity::entry_identity(&self.root, name)
+    pub fn entry_identity(&self, name: &str, kind: EntryKind) -> Result<FileIdentity, FilesError> {
+        identity::entry_identity(&self.root, name, kind)
     }
 
     pub fn file_identity(&self, relative: &str) -> Result<FileIdentity, FilesError> {

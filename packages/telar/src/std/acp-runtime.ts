@@ -1,6 +1,11 @@
 import { parseIsoUtc } from "../iso.js";
 import { defineRuntime, type RuntimePlugin, type TokenUsage } from "../runtime.js";
 import type { StandardSchema } from "../standard-schema.js";
+import {
+  type ClaudeMessage,
+  claudeIntervalMessages,
+  claudeSessionPath,
+} from "./claude-transcript.js";
 
 export const ACP_RUNTIME_ID = "telar.std/runtime/acp/1";
 export interface AcpModelPrice {
@@ -17,6 +22,7 @@ export interface AcpRuntimeCfg {
   readonly model?: string | undefined;
   readonly pricing?: Readonly<Record<string, AcpModelPrice>> | undefined;
   readonly transcriptDir?: string | undefined;
+  readonly transcriptLayout?: "claude-project" | undefined;
   readonly resumeCmd?: readonly string[] | undefined;
   readonly timeoutMs?: number | undefined;
 }
@@ -33,6 +39,7 @@ const KEYS = new Set([
   "model",
   "pricing",
   "transcriptDir",
+  "transcriptLayout",
   "resumeCmd",
   "timeoutMs",
 ]);
@@ -52,6 +59,15 @@ function checkMap<T>(raw: unknown, k: string, fn: (v: unknown) => T | undefined)
     v[ek] = val;
   }
   return { v };
+}
+
+const CLAUDE_ROOT_ENV = "CLAUDE_CONFIG_DIR";
+function checkLayout(tl: unknown, td: unknown, env: Readonly<Record<string, string>> | undefined) {
+  if (tl === undefined) return undefined;
+  if (tl !== "claude-project") return bad(["transcriptLayout"], '"claude-project"');
+  if (td !== undefined) return bad(["transcriptLayout"], "not with transcriptDir");
+  const root = env?.[CLAUDE_ROOT_ENV];
+  return root?.startsWith("/") ? undefined : bad(["env", CLAUDE_ROOT_ENV], "absolute path");
 }
 
 const optNum = (v: unknown): v is number | undefined => v === undefined || isNum(v);
@@ -85,13 +101,16 @@ const acpCfgSchema: StandardSchema<AcpRuntimeCfg> = {
       if (pr && "issues" in pr) return pr;
       if (m !== undefined && !isStr(m)) return bad(["model"], "string");
       if (td !== undefined && !isStr(td)) return bad(["transcriptDir"], "string");
+      const layoutIssue = checkLayout(raw["transcriptLayout"], td, env?.v);
+      if (layoutIssue) return layoutIssue;
       if (tm !== undefined && !isTimeoutMs(tm))
         return bad(["timeoutMs"], `integer from ${MIN_TIMEOUT_MS} to ${MAX_TIMEOUT_MS}`);
       const [args, model] = [okA ? a : undefined, isStr(m) ? m : undefined];
       const transcriptDir = isStr(td) ? td : undefined;
       const timeoutMs = isTimeoutMs(tm) ? tm : undefined;
       const value = { executable: ex, args, env: env?.v, pricing: pr?.v, model, transcriptDir };
-      return { value: { ...value, timeoutMs, ...(okR ? { resumeCmd: rc } : {}) } };
+      const layout = raw["transcriptLayout"] ? { transcriptLayout: "claude-project" as const } : {};
+      return { value: { ...value, ...layout, timeoutMs, ...(okR ? { resumeCmd: rc } : {}) } };
     },
   },
 };
@@ -118,6 +137,9 @@ function usagePayload(
   if (isRec(data["_meta"]) || isRec(data["usage"])) return data;
   return hasTokenFields(data) ? { usage: data, model: data["model"] } : undefined;
 }
+
+const rateFor = (model: string | undefined, cfg: AcpRuntimeCfg) =>
+  model && cfg.pricing ? (cfg.pricing[model] ?? cfg.pricing[model.split("[")[0] ?? ""]) : undefined;
 
 function priceTurn(raw: unknown, currentModel: string | undefined, cfg: AcpRuntimeCfg) {
   const rows: [string | undefined, Rec][] = [];
@@ -149,8 +171,7 @@ function priceTurn(raw: unknown, currentModel: string | undefined, cfg: AcpRunti
     const cw = Math.max(total, w5m + w1h);
     const th = num(r, "thoughtTokens", "reasoningOutputTokens", "thinking_tokens");
     [i, o, cr, cw, th, w1h].forEach((n, k) => (t[k] = (t[k] ?? 0) + n));
-    const b = model?.split("[")[0] ?? "";
-    const p = model && cfg.pricing ? (cfg.pricing[model] ?? cfg.pricing[b]) : undefined;
+    const p = rateFor(model, cfg);
     if (!p || (w1h > 0 && p.cacheWrite1h === undefined)) ok = false;
     else {
       const writes = (cw - w1h) * (p.cacheWrite ?? 0) + w1h * (p.cacheWrite1h ?? 0);
@@ -259,6 +280,49 @@ function parseSince(tr: string | undefined, afterMs: number, cfg: AcpRuntimeCfg)
   return { usage: p.hasUsage ? p.usage : undefined, costUsd: p.costUsd };
 }
 
+function claudeCost({ model, usage: u }: ClaudeMessage, cfg: AcpRuntimeCfg) {
+  const p = rateFor(model, cfg);
+  if (!p) return undefined;
+  const w1h = u.cacheWrite1h ?? 0;
+  const charged: [number | undefined, number | undefined][] = [
+    [u.input, p.input],
+    [u.output, p.output],
+    [u.cacheRead, p.cacheRead],
+    [u.cacheWrite === undefined ? undefined : u.cacheWrite - w1h, p.cacheWrite],
+    [u.cacheWrite1h, p.cacheWrite1h],
+  ];
+  let cost = 0;
+  for (const [n, rate] of charged) {
+    if (n === undefined) continue;
+    if (rate === undefined) return undefined;
+    cost += n * rate;
+  }
+  return cost / 1e6;
+}
+
+const USAGE_KEYS = [
+  "input",
+  "output",
+  "cacheRead",
+  "cacheWrite",
+  "cacheWrite1h",
+  "thought",
+] as const;
+function priceClaude(msgs: readonly ClaudeMessage[] | undefined, cfg: AcpRuntimeCfg) {
+  if (!msgs) return undefined;
+  const sums: Partial<Record<(typeof USAGE_KEYS)[number], number>> = {};
+  for (const { usage } of msgs)
+    for (const k of USAGE_KEYS) {
+      const n = usage[k];
+      if (n !== undefined) sums[k] = (sums[k] ?? 0) + n;
+    }
+  if (!Object.values(sums).every(Number.isSafeInteger)) return undefined;
+  const costs = msgs.map((m) => claudeCost(m, cfg));
+  const known = costs.every((c) => c !== undefined);
+  const usage: TokenUsage = { ...sums, input: sums.input ?? 0, output: sums.output ?? 0 };
+  return { usage, costUsd: known ? costs.reduce((a, c) => a + c, 0) : undefined };
+}
+
 export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = defineRuntime({
   id: ACP_RUNTIME_ID,
   modes: ["turn", "live"],
@@ -314,14 +378,26 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
     }
     return { kind: "done", session: session ?? "", text, usage, costUsd };
   },
-  transcriptPath: ({ cfg }, session) =>
-    cfg.transcriptDir ? `${cfg.transcriptDir.replace(/\/+$/, "")}/${session}.jsonl` : undefined,
+  transcriptPath({ cfg }, session, _ws, context) {
+    const root = cfg.env?.[CLAUDE_ROOT_ENV];
+    if (cfg.transcriptLayout)
+      return root && context && claudeSessionPath(root, session, context.cwd);
+    return cfg.transcriptDir
+      ? `${cfg.transcriptDir.replace(/\/+$/, "")}/${session}.jsonl`
+      : undefined;
+  },
   resumeCmd({ cfg }, session, workspace) {
     if (!cfg.resumeCmd?.length) return undefined;
     const [executable, ...args] = cfg.resumeCmd.map((p) =>
       p.replaceAll("{session}", () => session),
     );
-    return executable ? { executable, args, env: cfg.env, cwd: workspace } : undefined;
+    if (!executable) return undefined;
+    const marker = cfg.transcriptLayout ? { transcriptRootEnv: CLAUDE_ROOT_ENV } : {};
+    return { executable, args, env: cfg.env, cwd: workspace, ...marker };
   },
-  since: ({ cfg }, _s, _w, afterMs, transcript) => parseSince(transcript, afterMs, cfg),
+  since({ cfg }, session, _w, afterMs, transcript, context) {
+    if (!cfg.transcriptLayout) return parseSince(transcript, afterMs, cfg);
+    if (!context || transcript === undefined) return undefined;
+    return priceClaude(claudeIntervalMessages(transcript, session, { ...context, afterMs }), cfg);
+  },
 });
