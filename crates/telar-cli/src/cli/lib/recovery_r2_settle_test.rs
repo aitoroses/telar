@@ -8,8 +8,8 @@ mod settle {
         add_machine, run_pass,
     };
     use super::super::super::super::super::recovery_r2_test::recovery_r2::fixture::{
-        PROFILE_A, SEAT, T0, Team, adapter_logs, close, edit_config, ended, opened, read_json,
-        session, stage, staged_text, state_file, team,
+        PROFILE_A, SEAT, SEAT_2, T0, Team, adapter_logs, close, edit_config, ended, opened, passes,
+        read_json, seat_prompts, session, stage, staged_text, state_file, team,
     };
     use super::super::super::super::super::recovery_r2_test::recovery_r2::seam::{go_on, stop_at};
     use super::super::super::super::super::seat_hold::with_trail;
@@ -594,5 +594,29 @@ mod settle {
             err.contains("its lease is not the grant its turn was staged with"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_non_staged_missing_lease_keeps_the_lease_and_a_peer_progresses() {
+        let t = team(
+            "r2-missing-lease",
+            (&[ended("end_turn", 100)], None),
+            ("turn", 2),
+        );
+        let _machine = add_machine(t.dir.parent().unwrap(), &t.env, &t.dir);
+        let lease = json!({"machine": "machine", "case": "c-999999", "turn": "turn:1:1",
+            "renewAt": T0, "heartbeatMs": 1000, "expiresAfterMs": 2000, "limitedUntil": null});
+        let seat_file = state_file(&t, "seats", SEAT);
+        fs::create_dir_all(seat_file.parent().unwrap()).unwrap();
+        fs::write(&seat_file, json!({"lease": lease}).to_string()).unwrap();
+        let err = passes(&t, &[T0]);
+        let line = format!(
+            "seat {SEAT}: COMPLETION_CONFLICT: seat {SEAT}: its lease c-999999 is missing or owned by another; the seat stays blocked"
+        );
+        assert!(err.contains(&line), "{err}");
+        assert_eq!((seat_prompts(&t, SEAT), seat_prompts(&t, SEAT_2)), (0, 1));
+        let kept = t.home.read_seat_state(SEAT).unwrap().lease.unwrap();
+        assert_eq!(kept.case, "c-999999");
+        assert_eq!(staged_text(&t, SEAT), None);
     }
 }
