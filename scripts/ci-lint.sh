@@ -51,9 +51,13 @@ const mainBySha = "github.ref == 'refs/heads/main' && github.sha";
 const shared =
   "the shared release workflow aitoroses/telar/.github/workflows/release-pr.yml (./.github/workflows/release-pr.yml in telar)";
 const releaseGroup = "release-${{ github.ref }}";
-const mergeStepIf = "github.event_name == 'push' || github.event_name == 'schedule'";
+const mergeStepIf =
+  "github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_run'";
 const releasePrIf =
-  "${{ !steps.pending.outputs.commit && (steps.gate.outputs.go == 'true' || github.event_name == 'schedule') }}";
+  "${{ !steps.pending.outputs.commit && (steps.gate.outputs.go == 'true' || github.event_name == 'schedule' || github.event_name == 'workflow_run') }}";
+const sameRepo = "github.event.workflow_run.head_repository.full_name == github.repository";
+const callsShared = (j) =>
+  isPlainObj(j) && /(^|\/)\.github\/workflows\/release-pr\.yml(@|$)/.test(String(j.uses ?? ""));
 
 let failed = 0;
 function fail(who, msg) {
@@ -268,13 +272,34 @@ for (const file of wfFiles) {
   ) {
     fail(name, `runs release-please itself; releases go through ${shared}, called from release.yml`);
   }
-  if (
-    Object.values(jobs).some(
-      (j) => isPlainObj(j) && /(^|\/)\.github\/workflows\/release-pr\.yml(@|$)/.test(String(j.uses ?? "")),
-    )
-  ) {
+  if (Object.values(jobs).some(callsShared)) {
     releaseCallers.push(name);
     checkReleaseGroup(doc, name);
+  }
+  if (triggers.includes("workflow_run")) {
+    const wr = isPlainObj(doc.on?.workflow_run) ? doc.on.workflow_run : {};
+    const unguarded = Object.values(jobs).some(
+      (j) =>
+        isPlainObj(j) && (!j.needs || callsShared(j)) && !String(j.if ?? "").includes(sameRepo),
+    );
+    const fetches = allSteps.some(
+      (s) =>
+        /gh[ \t]+run[ \t]+download/.test(String(s.run ?? "")) ||
+        (/^actions\/(checkout|download-artifact)@/.test(String(s.uses ?? "")) &&
+          /workflow_run|"run-id"/.test(JSON.stringify(s.with ?? {}))),
+    );
+    if (
+      !Object.values(jobs).some(callsShared) ||
+      JSON.stringify(wr.workflows) !== '["ci"]' ||
+      JSON.stringify(wr.types) !== '["completed"]' ||
+      unguarded ||
+      fetches
+    ) {
+      fail(
+        name,
+        `on.workflow_run belongs only to a caller of ${shared}, with workflows: [ci] and types: [completed], ${sameRepo} in the if of every job without needs and of the caller, and no checkout or artifact download from the triggering run`,
+      );
+    }
   }
   if (allSteps.some((s) => /gh pr create/.test(String(s.run ?? "")))) {
     prOpeners.push(name);
@@ -417,9 +442,7 @@ if (hasShared) {
 if (hasShared && hasRelease) {
   const rDoc = parsed[releaseFile] || {};
   const rJobs = isPlainObj(rDoc.jobs) ? Object.values(rDoc.jobs).filter(isPlainObj) : [];
-  const callers = rJobs.filter((j) =>
-    /(^|\/)\.github\/workflows\/release-pr\.yml(@|$)/.test(String(j.uses ?? "")),
-  );
+  const callers = rJobs.filter(callsShared);
   const badWith = callers.some((j) => {
     const w = isPlainObj(j.with) ? j.with : {};
     return !(
@@ -600,8 +623,7 @@ if (releaseCallers.length > 0 && calleePath && Object.prototype.hasOwnProperty.c
     const callerDoc = parsed[callerFile] || {};
     const cTop = callerDoc.permissions;
     for (const [jk, jv] of Object.entries(isPlainObj(callerDoc.jobs) ? callerDoc.jobs : {})) {
-      if (!isPlainObj(jv)) continue;
-      if (!/(^|\/)\.github\/workflows\/release-pr\.yml(@|$)/.test(String(jv.uses ?? ""))) continue;
+      if (!callsShared(jv)) continue;
       const p = jv.permissions ?? cTop ?? {};
       const miss = Object.entries(needed)
         .filter(([k, r]) => grant(p, k) < r)

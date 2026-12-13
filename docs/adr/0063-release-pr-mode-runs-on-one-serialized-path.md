@@ -35,3 +35,5 @@ The branch was not the fault. Every release PR from #395 to #424 used `release-p
 ## Amended
 
 [ADR 0064](0064-one-reusable-release-workflow-merges-release-and-workflow-prs-with-github-token.md) amends §5. The PR-mode step lives in the reusable `release-pr.yml`, which has no concurrency group of its own. The lint checks its `if` and inputs there and checks the group on every workflow that calls it. The lint also refuses release-please outside `release-pr.yml`, any credential but `GITHUB_TOKEN`, and a workflow-opened PR with no branch under `auto/` or no `ci.yml` dispatch.
+
+[ADR 0084](0084-release-prs-merge-when-their-ci-completes.md) amends §2 and §5. A run started by `ci.yml`'s completion is a tick and joins the same group, and the pinned PR-mode `if` gains `|| github.event_name == 'workflow_run'`.

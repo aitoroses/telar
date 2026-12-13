@@ -45,3 +45,7 @@ The User decided on 2026-12-07: no GitHub App and no personal token. `GITHUB_TOK
 - A major telar release whose embedded SDK breaks the latest published guild installation is held before merge and cut until guild moves or telar deprecates first, then unblocks automatically on the next tick.
 - guild's release follows telar's: a change to the release job is a telar release, and guild takes it with the pin; guild omits `major_compat` (defaulting to `true`).
 - A PR a person opens keeps its normal `pull_request` CI and is never merged by the workflow.
+
+## Amended
+
+[ADR 0084](0084-release-prs-merge-when-their-ci-completes.md) amends §4 and §5. `Merge green workflow-opened PRs` and `rerun` also run on a `workflow_run` run, the pinned `if` of `Merge green workflow-opened PRs` gains `|| github.event_name == 'workflow_run'`, and the lint accepts `on.workflow_run` only on a guarded caller of `release-pr.yml`. `steps.merge` reports `merged`, `waiting` or `refused` instead of exiting 0 in silence.
