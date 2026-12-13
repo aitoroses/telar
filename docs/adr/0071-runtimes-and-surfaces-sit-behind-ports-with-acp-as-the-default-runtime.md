@@ -90,3 +90,5 @@ The [Part 0 ACP adapter probe](../design/acp-adapter-probe.md) proved that the m
 2026-12-12, [ADR 0078](0078-a-host-pass-never-waits-on-a-running-turn.md): the configuration reloads on the next pass even with turns in flight, and only the seats whose own turn is in flight wait for its collection. This replaces §6's reload only on a pass with no turn in flight.
 
 2026-12-13, [ADR 0079](0079-telar-status-surface-prints-one-instance-inbox-through-a-surface-plugin.md): `telar status --surface <id>` is the first CLI caller of the surface port's `inbox`, on one instance's `telar.status/2` document.
+
+2026-12-12, [ADR 0080](0080-a-paid-acp-turn-is-identified-by-seat-and-ordinal-and-recovered-exactly-once.md): a paid turn is identified by its seat and checked ordinal, the host refuses a launch whose ordinal or work ID the trail already holds, and a restart repairs a half-saved seat only from its exact committed `work-recorded` fact. This amends the launch and record order of §3 and the work ID of §4.

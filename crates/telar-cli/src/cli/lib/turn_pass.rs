@@ -148,7 +148,8 @@ pub(super) fn mark_turn_exit_unproven(
         ctx.home,
         (&ctx.seat.id, &ctx.seat.role, state, guard),
         (cases, digest, Some(&ctx.seat.work), session),
-    )?;
+    )
+    .map_err(SeatPassError::Runner)?;
     ctx.pending_notices.extend(notice);
     Ok(())
 }
@@ -319,6 +320,7 @@ pub(super) fn reopen_live_seat(
         profile_key: profile.key(),
         state: state.clone(),
         live: true,
+        guard: None,
     };
     let launch = (pv, req, deadline, Some(sref), None);
     ctx.turns.start_open(ctx.seat.clone(), worker, launch)?;

@@ -1125,21 +1125,10 @@ impl InstallationHome {
         Ok(())
     }
 
-    pub(super) fn sweep_ended_seat_roots(
-        &self,
-        is_ended: impl Fn(&str) -> bool,
-    ) -> Result<(), String> {
+    pub(super) fn seat_root_ids(&self) -> Result<BTreeSet<String>, String> {
         let state = self.state_files()?;
         let dirs = state.list_subdirs(SEAT_ROOTS_DIR).map_err(state_err)?;
-        let mut first_err = None;
-        for seat in dirs {
-            if is_ended(&seat)
-                && let Err(err) = self.remove_seat_root(&seat)
-            {
-                first_err.get_or_insert(err);
-            }
-        }
-        first_err.map_or(Ok(()), Err)
+        Ok(dirs.into_iter().collect())
     }
 
     pub(super) fn prepare_shared_cache(
@@ -1161,9 +1150,7 @@ impl InstallationHome {
     }
 
     pub(super) fn clean_seat_private_state(&self, seat: &str) -> Result<(), String> {
-        let rm = remove_seat_state(self, seat);
         [
-            rm,
             self.remove_turn(seat),
             self.remove_seat_hold(seat),
             self.clear_stuck_notice(seat),
@@ -1173,7 +1160,7 @@ impl InstallationHome {
         ]
         .into_iter()
         .find_map(Result::err)
-        .map_or(Ok(()), Err)
+        .map_or_else(|| remove_seat_state(self, seat), Err)
     }
 
     pub(super) fn tracked_seat_state_ids(&self) -> Result<BTreeSet<String>, String> {

@@ -4,9 +4,7 @@ use super::context::{forget_active, refuse_seat_host};
 use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail_with};
 use super::home::{CliEnv, ConfigHome, InstallationHome, PauseState};
 use super::host::{hold_host_lock, load_host_state, mint_clock_power};
-use super::host_runner::{
-    BackoffPolicy, RoutePolicy, end_and_settle_seats, sweep_closed_seat_state,
-};
+use super::host_runner::{BackoffPolicy, RoutePolicy, end_and_settle_seats, sweep_ended_seats};
 use super::refusal::{cli_refusal, render_refusal};
 use super::turn_pool::TurnPool;
 use core::slice;
@@ -124,7 +122,7 @@ fn settle_every_seat(
     opened.sync_from_store(slice::from_ref(config.spec.cases()))?;
     let open = active_seat_ids(&opened.engine);
     opened.commit()?;
-    sweep_closed_seat_state(&opened.engine, home, &TurnPool::default())?;
+    sweep_ended_seats(&opened.engine, home, (&TurnPool::default(), true, err))?;
     let closed = active
         .into_iter()
         .filter(|seat| !open.contains(seat))

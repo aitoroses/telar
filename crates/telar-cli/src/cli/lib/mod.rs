@@ -10,6 +10,8 @@ mod case_view;
 mod case_view_test;
 mod cases_view;
 mod completion;
+#[cfg(test)]
+mod completion_test;
 mod config;
 mod config_check;
 mod config_imports;

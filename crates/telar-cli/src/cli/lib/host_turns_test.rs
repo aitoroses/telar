@@ -295,6 +295,7 @@ mod pool {
             reason: None,
             notified_episode: None,
             started_at_ms: Some(1_797_069_600_000),
+            prior: None,
             ..turn
         };
         assert_eq!(launch.told_turn, "turn:0");

@@ -1,5 +1,9 @@
 #[cfg(test)]
-mod tests {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
+)]
+pub(crate) mod tests {
     use crate::acp_runtime::tests::{
         Steps, assert_case_usd, install_acp_reviewer, read_acp_log, status_json, telar_bin_str,
         write_exec, write_fake_acp,
@@ -99,7 +103,7 @@ sys.exit(cfg.get("exitCode", 0))
             .success();
     }
 
-    fn read_fifo_signal(path: &Path) {
+    pub(crate) fn read_fifo_signal(path: &Path) {
         let mut buf = String::new();
         fs::File::open(path)
             .unwrap()
@@ -107,14 +111,14 @@ sys.exit(cfg.get("exitCode", 0))
             .unwrap();
     }
 
-    struct FifoGuard(PathBuf);
+    pub(crate) struct FifoGuard(pub(crate) PathBuf);
     impl Drop for FifoGuard {
         fn drop(&mut self) {
             drop(OpenOptions::new().write(true).open(&self.0).unwrap());
         }
     }
 
-    fn write_fake_resume(w: &World, cfg: &Value) -> (String, String) {
+    pub(crate) fn write_fake_resume(w: &World, cfg: &Value) -> (String, String) {
         let exe = w.bin.join("fake-resume");
         write_exec(&exe, FAKE_RESUME_PY);
         let cfg_path = w.dir.join("fake-resume-cfg.json");
@@ -130,11 +134,11 @@ sys.exit(cfg.get("exitCode", 0))
         fs::write(&cfg_path, rcfg.to_string()).unwrap();
     }
 
-    fn install(w: &World, steps: Steps, cfg: &Value) {
+    pub(crate) fn install(w: &World, steps: Steps, cfg: &Value) {
         install_acp_reviewer(w, steps, &cfg.to_string());
     }
 
-    fn hold_file_path(w: &World) -> PathBuf {
+    pub(crate) fn hold_file_path(w: &World) -> PathBuf {
         w.xdg[2].join("telar/acme/holds/s-000001.json")
     }
 
@@ -146,14 +150,14 @@ sys.exit(cfg.get("exitCode", 0))
         text.lines().skip(1).map(ToOwned::to_owned).collect()
     }
 
-    fn latest_seat_held(w: &World) -> Option<String> {
+    pub(crate) fn latest_seat_held(w: &World) -> Option<String> {
         w.payloads("seat-bound")
             .last()
             .and_then(|s| s["holder"]["held"].as_str())
             .map(ToOwned::to_owned)
     }
 
-    fn files_at(dir: &Path) -> FilesPower {
+    pub(crate) fn files_at(dir: &Path) -> FilesPower {
         let kind = PowerKind::Files {
             root: dir.display().to_string(),
         };
@@ -161,7 +165,7 @@ sys.exit(cfg.get("exitCode", 0))
         FilesPower::from_grant(grant).unwrap()
     }
 
-    fn wait_for_trail_hold(w: &World) {
+    pub(crate) fn wait_for_trail_hold(w: &World) {
         let files = files_at(&w.xdg[1].join("telar/acme"));
         let mut watcher = files.watch("trail.sqlite").unwrap();
         drop(watcher.add_dir_json(&files, ".", &[]));
@@ -170,7 +174,7 @@ sys.exit(cfg.get("exitCode", 0))
         }
     }
 
-    fn combined_out(out: &Output) -> String {
+    pub(crate) fn combined_out(out: &Output) -> String {
         format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -178,7 +182,11 @@ sys.exit(cfg.get("exitCode", 0))
         )
     }
 
-    fn attach_cfg(acp: &(String, String), res: &(String, String), tdir: Option<&Path>) -> Value {
+    pub(crate) fn attach_cfg(
+        acp: &(String, String),
+        res: &(String, String),
+        tdir: Option<&Path>,
+    ) -> Value {
         let mut cfg = json!({
             "executable": acp.0, "args": [acp.1],
             "resumeCmd": [res.0, res.1, "{session}"],
@@ -212,7 +220,7 @@ sys.exit(cfg.get("exitCode", 0))
         })
     }
 
-    fn two_answering_turns(w: &World, session_id: &str) -> Value {
+    pub(crate) fn two_answering_turns(w: &World, session_id: &str) -> Value {
         let turn = json!({ "sessionId": session_id, "answerCase": "c-000001", "usage": { "inputTokens": 10, "outputTokens": 5 } });
         acp_turns(w, &json!([turn, turn]))
     }
@@ -231,7 +239,7 @@ sys.exit(cfg.get("exitCode", 0))
             .any(|e| e["method"] == "session/load" && e["params"]["sessionId"] == sid)
     }
 
-    fn blocking_resume_world(name: &str, session_id: &str) -> (World, PathBuf, PathBuf) {
+    pub(crate) fn blocking_resume_world(name: &str, session_id: &str) -> (World, PathBuf, PathBuf) {
         let w = World::new(name);
         let (enter_r, rel_r) = (w.dir.join("enter-r.fifo"), w.dir.join("rel-r.fifo"));
         mkfifo(&enter_r);
@@ -877,6 +885,30 @@ sys.exit(cfg.get("exitCode", 0))
         assert!(!resume_log.exists());
         assert_eq!(latest_seat_held(&w), None);
         assert!(!hold_file_path(&w).exists());
+    }
+
+    #[test]
+    fn attach_refuses_a_turn_record_that_names_another_seat() {
+        let w = World::new("attach-foreign-turn");
+        let resume_log = w.dir.join("resume.jsonl");
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-for-1"));
+        let res = write_fake_resume(&w, &json!({ "log": resume_log.display().to_string() }));
+        install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
+        w.host_once();
+        let turn_file = w.xdg[2].join("telar/acme/turns/s-000001.json");
+        let mut turn: Value =
+            serde_json::from_str(&fs::read_to_string(&turn_file).unwrap()).unwrap();
+        turn["seat"] = json!("s-000002");
+        fs::write(&turn_file, turn.to_string()).unwrap();
+        let works = w.payloads("work-recorded").len();
+        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
+        let text = combined_out(&out);
+        let named = "seat s-000001: its turn record names seat s-000002; the seat stays blocked (ATTACH_BLOCKED)";
+        assert!(!out.status.success() && text.contains(named), "{text}");
+        assert!(!resume_log.exists());
+        assert_eq!(fs::read_to_string(&turn_file).unwrap(), turn.to_string());
+        assert_eq!(w.payloads("work-recorded").len(), works);
+        assert_eq!(latest_seat_held(&w), None);
     }
 
     #[test]
