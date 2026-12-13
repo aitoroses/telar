@@ -124,6 +124,10 @@ export interface RuntimePlugin<
     p: Profile<C>,
     s: SessionRef,
     ws: string,
+    context?: {
+      readonly seat: RunnerSeatRef;
+      readonly powers: Pick<WorldPowers, "read" | "roots">;
+    },
   ) => RuntimeResumeCommand | undefined;
   readonly since?: (
     p: Profile<C>,
@@ -213,7 +217,21 @@ export function defineRuntime<const Id extends RuntimeId, C>(
       });
     }
     if (!session) throw new RuntimeError("INVALID_INPUT", "session required");
-    if (pt === "runtime:resume-cmd") return input.resumeCmd?.(profile, session, ws) ?? null;
+    if (pt === "runtime:resume-cmd") {
+      if (!("seat" in a)) return input.resumeCmd?.(profile, session, ws) ?? null;
+      const seat = Object.freeze(readSeatRef(a["seat"]));
+      if (!seat.installation || !seat.seat || !seat.role)
+        throw new RuntimeError("INVALID_INPUT", "runtime:resume-cmd seat needs non-empty ids");
+      const all = powers ?? hostWorldPowers();
+      const view = Object.freeze({
+        read: all.read,
+        get roots() {
+          return all.roots;
+        },
+      });
+      const context = Object.freeze({ seat, powers: view });
+      return input.resumeCmd?.(profile, session, ws, context) ?? null;
+    }
     if (pt === "runtime:transcript-path")
       return { path: input.transcriptPath?.(profile, session, ws) ?? null };
     const afterMs = Number(a["afterMs"]);

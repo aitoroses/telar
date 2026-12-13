@@ -223,7 +223,11 @@ fn exec_attach(
     (sref, surface): (&SeatRef, &str),
     (base, hold): (&Value, &mut SeatHoldFile),
 ) -> Result<(), String> {
-    let res = ac.call(t, "runtime:resume-cmd", base.clone())?;
+    let mut resume = base.clone();
+    if let Some(m) = resume.as_object_mut() {
+        m.insert(String::from("seat"), json!(sref));
+    }
+    let res = ac.call(t, "runtime:resume-cmd", resume)?;
     if res.is_null() {
         return Err("ATTACH_UNSUPPORTED: the runtime has no resume command".into());
     }
