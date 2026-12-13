@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.35.1](https://github.com/aitoroses/telar/compare/v6.35.0...v6.35.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **cli:** telar attach opens the trail with the installation's plugins ([#645](https://github.com/aitoroses/telar/issues/645)) ([9a9bf48](https://github.com/aitoroses/telar/commit/9a9bf48c4d8828c7aa787044373c2912244a5b62)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.35.0](https://github.com/aitoroses/telar/compare/v6.34.0...v6.35.0) (2026-12-13)
 
 
