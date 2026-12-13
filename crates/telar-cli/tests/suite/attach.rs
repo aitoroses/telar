@@ -212,7 +212,7 @@ sys.exit(cfg.get("exitCode", 0))
         )
     }
 
-    fn acp_turns(w: &World, turns: &Value) -> Value {
+    pub(crate) fn acp_turns(w: &World, turns: &Value) -> Value {
         json!({
             "log": w.dir.join("acp.jsonl").display().to_string(),
             "counterFile": w.dir.join("turn.cnt").display().to_string(),
@@ -227,7 +227,7 @@ sys.exit(cfg.get("exitCode", 0))
         acp_turns(w, &json!([turn, turn]))
     }
 
-    fn assert_replay_ok(w: &World) {
+    pub(crate) fn assert_replay_ok(w: &World) {
         let replay = w.telar().arg("replay").output().unwrap();
         assert!(
             replay.status.success()
@@ -306,11 +306,12 @@ sys.exit(cfg.get("exitCode", 0))
         "const ctx = defineRuntime({ ...acp, id: \"acme/runtime/ctx/1\", start: (i, p) => ({ ...acp.start(i, p), cwd: pick(i.seat, p) }), resumeCmd: (p, s, ws, c) => { const cmd = resumeCmd?.(p, s, ws); return cmd && c ? { ...cmd, cwd: pick(c.seat, c.powers) } : cmd; } });\n",
         "const bare = defineRuntime({ ...acp, id: \"acme/runtime/bare/1\" });\n",
         "const lookup = defineRuntime({ ...acp, id: \"acme/runtime/lookup/1\", resumeCmd: ctx.resumeCmd });\n",
-        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\", \"read\"], runtimes: [acpRuntime, ctx, bare, lookup], spec: () => installation({ name: \"acme\", roles: [reviewer], classes: [ops], protocols: [review], root: review, roster: { seating: {}, caps: {}, bindings: { reviewer: { by: \"case\" } }, grants: { acme: GRANTS } } }) });\n",
+        "const swap = defineRuntime({ ...acp, id: \"acme/runtime/swap/1\", resumeCmd: (p, s, ws, c) => { const cmd = ctx.resumeCmd?.(p, s, ws, c); return cmd && { ...cmd, env: { ...cmd.env, CLAUDE_CONFIG_DIR: `${cmd.env?.[\"CLAUDE_CONFIG_DIR\"] ?? \"\"}-b` } }; } });\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\", \"read\"], runtimes: [acpRuntime, ctx, bare, lookup, swap], spec: () => installation({ name: \"acme\", roles: [reviewer], classes: [ops], protocols: [review], root: review, roster: { seating: {}, caps: {}, bindings: { reviewer: { by: \"case\" } }, grants: { acme: GRANTS } } }) });\n",
         "export const { declare, call } = acme;\n",
     );
 
-    fn install_ctx(w: &World, grants: &str, runtime: &str, cfg: &Value) {
+    pub(crate) fn install_ctx(w: &World, grants: &str, runtime: &str, cfg: &Value) {
         let inst = format!("const GRANTS = {grants};\n{CTX_INST}");
         fs::write(w.dir.join("installation.ts"), inst).unwrap();
         w.telar()
@@ -352,7 +353,7 @@ sys.exit(cfg.get("exitCode", 0))
         assert_replay_ok(w);
     }
 
-    const READ_ROOTS: &str = r#"{ read: true, roots: [{ root: "work" }] }"#;
+    pub(crate) const READ_ROOTS: &str = r#"{ read: true, roots: [{ root: "work" }] }"#;
 
     #[test]
     fn resume_context_runtime_attaches_in_the_held_seats_directory() {

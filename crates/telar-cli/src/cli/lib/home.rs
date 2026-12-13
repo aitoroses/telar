@@ -18,7 +18,7 @@ use telar_core::protocol::{
 };
 use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
-use telar_powers::files::{FileIdentity, FilesError, FilesPower, HeldLock};
+use telar_powers::files::{EntryKind, FileIdentity, FilesError, FilesPower, HeldLock};
 use telar_std::host::{
     RunnerOp, SeatAddress, SeatRunnerState, StuckNotice, StuckReason, TELAR_SEAT_ENV, TurnRecord,
 };
@@ -746,7 +746,7 @@ impl InstallationHome {
 
     pub(super) fn config_home(&self) -> Result<ConfigHome, String> {
         let (_, files) = self.config_root_files()?;
-        match files.entry_identity(&self.name) {
+        match files.entry_identity(&self.name, EntryKind::Directory) {
             Ok(identity) => Ok(ConfigHome::Real(identity)),
             Err(FilesError::NotFound { .. }) => Ok(ConfigHome::Absent),
             Err(FilesError::SymlinkRejected { .. }) => Ok(ConfigHome::Symlink),

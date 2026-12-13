@@ -1,4 +1,5 @@
 use super::acp_client::build_evidence;
+use super::attach_transcript::{Appended, Snapshot, physical_dir};
 use super::config::{HostConfig, ProfileConfig};
 use super::context::{Context, seat_address};
 use super::draft::{OpenedTrail, TrailMode, close_plugins, engine_err, open_trail_with};
@@ -227,10 +228,18 @@ fn run_held(
     let ws = ac.home.ensure_seat_root(ac.sid.as_str())?.work;
     let ws = ws.display().to_string();
     let base = json!({ "runtime": p.runtime, "profile": pv, "session": sess, "workspace": ws });
-    exec_attach(ac, t, at, (&base, hold))?;
+    let (mut cmd, claim) = surface_command(ac, t, at, &base)?;
+    let bound = claim.map(|c| bind_transcript(ac, t, (&base, &c), &mut cmd));
+    exec_attach(ac, t, cmd, hold)?;
+    let through = ac.wall.now_utc_ms().as_i64().max(after);
+    let seen = bound.map(|b| b.and_then(|(cwd, s)| Some((cwd, s.appended()?))));
     let _locked = authorized(ac, t, hold.pid)?;
     let ended = ac.wall.now_utc_ms().as_i64();
-    record_attach_work(ac, t, (&p, &sess), (&base, after, ended))
+    let sv = match seen {
+        None => legacy_since(ac, t, &base, after)?,
+        Some(seen) => bound_since(ac, t, &base, (after, through), seen),
+    };
+    record_attach_work(ac, t, (&p, &sess), (after, ended), &sv)
 }
 
 fn authorized(ac: &AttachCtx<'_>, t: &mut OpenedTrail, pid: u32) -> Result<SeatGuard, String> {
@@ -239,37 +248,90 @@ fn authorized(ac: &AttachCtx<'_>, t: &mut OpenedTrail, pid: u32) -> Result<SeatG
     attach_ok(&t.engine, ac.home, ac.sid).map(|()| locked)
 }
 
-fn exec_attach(
+type Surfaced = (AttachCmd, Option<Claim>);
+
+struct Claim {
+    root_env: String,
+    resume_root: Option<String>,
+}
+
+fn surface_command(
     ac: &AttachCtx<'_>,
-    t: &mut OpenedTrail,
+    t: &OpenedTrail,
     (sref, surface): (&SeatRef, &str),
-    (base, hold): (&Value, &mut SeatHoldFile),
-) -> Result<(), String> {
+    base: &Value,
+) -> Result<Surfaced, String> {
     let mut resume = base.clone();
     if let Some(m) = resume.as_object_mut() {
         m.insert(String::from("seat"), json!(sref));
     }
-    let res = ac.call(t, "runtime:resume-cmd", resume)?;
+    let mut res = ac.call(t, "runtime:resume-cmd", resume)?;
     if res.is_null() {
         return Err("ATTACH_UNSUPPORTED: the runtime has no resume command".into());
     }
+    let marker = res
+        .as_object_mut()
+        .and_then(|m| m.remove("transcriptRootEnv"));
+    let claim = marker.map(|v| {
+        let root_env = v.as_str().unwrap_or_default().to_owned();
+        let root = res.get("env").and_then(|e| e.get(&root_env)?.as_str());
+        let resume_root = root.map(ToOwned::to_owned);
+        Claim {
+            root_env,
+            resume_root,
+        }
+    });
     let (cfg, ws) = (ac.surface_cfg(Some(surface)), base.get("workspace"));
     let sa = json!({ "surface": surface, "cfg": cfg, "seat": sref, "session": base.get("session"), "workspace": ws, "resumeCmd": res });
     let raw = ac.call(t, "surface:attach", sa)?;
-    let cmd: AttachCmd = serde_json::from_value(raw.get("command").cloned().unwrap_or(Value::Null))
-        .map_err(|e| format!("INVALID_SURFACE: {e}"))?;
+    let mut cmd: AttachCmd =
+        serde_json::from_value(raw.get("command").cloned().unwrap_or(Value::Null))
+            .map_err(|e| format!("INVALID_SURFACE: {e}"))?;
     if raw.get("mode").and_then(Value::as_str) != Some("inherited-tty") || cmd.executable.is_empty()
     {
         return Err(String::from("INVALID_SURFACE: needs inherited-tty mode"));
     }
+    let ws = ws.and_then(Value::as_str).unwrap_or(".");
+    cmd.cwd.get_or_insert_with(|| ws.to_owned());
+    Ok((cmd, claim))
+}
+
+fn bind_transcript(
+    ac: &AttachCtx<'_>,
+    t: &OpenedTrail,
+    (base, claim): (&Value, &Claim),
+    cmd: &mut AttachCmd,
+) -> Option<(String, Snapshot)> {
+    let cwd = physical_dir(cmd.cwd.as_deref()?)?;
+    cmd.cwd = Some(cwd.clone());
+    let env = base.get("profile")?.get("cfg")?.get("env")?;
+    let root = env.get(&claim.root_env)?.as_str()?;
+    let in_cmd = cmd.env.get(&claim.root_env).map(String::as_str);
+    let pinned = claim.resume_root.as_deref() == Some(root) && in_cmd == Some(root);
+    if !pinned || !Path::new(root).is_absolute() {
+        return None;
+    }
+    let mut args = base.clone();
+    args.as_object_mut()?
+        .insert(String::from("context"), json!({ "cwd": cwd }));
+    let reply = ac.call(t, "runtime:transcript-path", args).ok()?;
+    let path = reply.get("path")?.as_str()?;
+    Some((cwd, Snapshot::capture(root, path)?))
+}
+
+fn exec_attach(
+    ac: &AttachCtx<'_>,
+    t: &mut OpenedTrail,
+    cmd: AttachCmd,
+    hold: &mut SeatHoldFile,
+) -> Result<(), String> {
     let seat_env = (
         String::from("TELAR_SEAT"),
         format!("{}/{}", ac.cfg.name, ac.sid),
     );
-    let cwd = cmd.cwd.as_deref().or_else(|| ws.and_then(Value::as_str));
     let req = CommandRequest::new(&cmd.executable, cmd.args.clone())
         .with_env(cmd.env.into_iter().chain([seat_env]).collect())
-        .with_cwd(PathBuf::from(cwd.unwrap_or(".")));
+        .with_cwd(PathBuf::from(cmd.cwd.unwrap_or_default()));
     let power = granted_process(&cmd.executable, &cmd.args)?;
     let mut on_spawn = |child| {
         hold.child_pid = Some(child);
@@ -298,6 +360,41 @@ fn read_transcript(
     }
 }
 
+fn legacy_since(
+    ac: &AttachCtx<'_>,
+    t: &OpenedTrail,
+    base: &Value,
+    after: i64,
+) -> Result<Value, String> {
+    let tr = read_transcript(ac, t, base)?;
+    let mut args = base.clone();
+    if let Some(m) = args.as_object_mut() {
+        m.insert(String::from("afterMs"), json!(after));
+        m.insert(String::from("transcript"), json!(tr));
+    }
+    ac.call(t, "runtime:since", args)
+}
+
+fn bound_since(
+    ac: &AttachCtx<'_>,
+    t: &OpenedTrail,
+    base: &Value,
+    (after, through): (i64, i64),
+    seen: Option<(String, Appended)>,
+) -> Value {
+    let Some((cwd, a)) = seen else {
+        return Value::Null;
+    };
+    let mut args = base.clone();
+    if let Some(m) = args.as_object_mut() {
+        let context = json!({ "cwd": cwd, "throughMs": through, "priorLines": a.prior_lines });
+        m.insert(String::from("afterMs"), json!(after));
+        m.insert(String::from("transcript"), json!(a.text));
+        m.insert(String::from("context"), context);
+    }
+    ac.call(t, "runtime:since", args).unwrap_or(Value::Null)
+}
+
 fn attach_cases(t: &OpenedTrail, sid: &SeatId) -> Vec<CaseId> {
     let debts = t.engine.seat_debts(sid);
     let mut cs: BTreeSet<CaseId> = debts.iter().map(|d| d.case_id().clone()).collect();
@@ -311,17 +408,15 @@ fn record_attach_work(
     ac: &AttachCtx<'_>,
     trail: &mut OpenedTrail,
     (prof, sess): (&ProfileConfig, &str),
-    (base, after, ended): (&Value, i64, i64),
+    (after, ended): (i64, i64),
+    sv: &Value,
 ) -> Result<(), String> {
-    let tr = read_transcript(ac, trail, base)?;
-    let args = json!({ "runtime": prof.runtime, "profile": base.get("profile"), "session": sess, "workspace": base.get("workspace"), "afterMs": after, "transcript": tr });
-    let sv = ac.call(trail, "runtime:since", args)?;
     let ne = |s: &str| NonEmptyString::new(s).map_err(|err| format!("ATTACH_FAILED: {err}"));
     let work = Work {
         id: ne(&format!("{sess}:attach-{after}"))?,
         started_at: ne(&format_utc_iso(after))?,
         ended_at: ne(&format_utc_iso(ended.max(after)))?,
-        evidence: build_evidence(&sv),
+        evidence: build_evidence(sv),
         cases: Vec::new(),
         outcome: Some(WorkOutcome::Done),
         profile: Some(ne(&prof.key())?),
