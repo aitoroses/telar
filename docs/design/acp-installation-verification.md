@@ -1070,15 +1070,17 @@ bb exit 69
 {"host":"ok","telarVersion":"6.35.3","installVersion":"v0.58.2"}
 ```
 
-The window starts at trail seq 20411, the first entry at or after 05:34:19 UTC. From then to 05:35:18 UTC:
+The window ran from 05:34:19 UTC to the operator's close at 05:45:33 UTC, trail seqs 20411 to 20491:
 
 | Check | Result |
 | --- | --- |
-| Host passes | 20, from 05:34:19.767 to 05:35:18.386, the longest 554 ms |
+| Host passes | 218, the longest 2,044 ms, with 12 spawns, all ACP adapters |
 | `seat-bound` with `runner: "bb"` | 0 |
-| `host.log` lines | 0 |
-| Host children | only `npm exec @agentclientprotocol/claude-agent-acp@0.117.1` adapter groups |
-| Priced runtime work | C1 turn 18 (seq 20420): started 05:34:25.909, recorded 05:34:53.500, `done`, `guild/runtime/acp/1@claude-primary`, 0.1765 USD |
+| `host.log` | one line, a stuck notice for this builder seat; no bb lines (the operator's count: `0`) |
+| Host children at close | `no bb children` |
+| Priced runtime work | 9 `done` rows: architect 1 (1.2458 USD), builder 2 (2.7936), chief of staff 3 (0.3742), lead 3 (0.7632), all `guild/runtime/acp/1@claude-primary` with numeric usd |
+
+The first of these, C1 turn 18 (seq 20420), started at 05:34:25.909 UTC, was recorded at 05:34:53.500 UTC and cost 0.1765 USD. At 05:45:33 UTC the operator removed `p4-nobb.conf` and ran `systemctl --user daemon-reload`. `ExecStart` is back on the normal run script (`p4-step5-close.log`). The restart that gives the host bb again waits for a quiet point.
 
 The installation kept working with bb unreachable from the host. No role tried the bb runner.
 
