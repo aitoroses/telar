@@ -2,6 +2,7 @@ import { hostWorldPowers, type WorldPowers } from "./powers.js";
 import { RunnerError, readDebts, readSeatRef, validateStandard } from "./runner.js";
 import type { RunnerDebt, RunnerOptionValidation, RunnerSeatRef } from "./runner.js";
 import type { StandardSchema } from "./standard-schema.js";
+import { readConversationItems, type ConversationItem } from "./conversation.js";
 
 export type RuntimeId = `${string}/runtime/${string}/${number}`;
 export type SessionRef = string;
@@ -69,10 +70,11 @@ type RtPt =
   | "runtime:transcript-path"
   | "runtime:resume-cmd"
   | "runtime:since"
+  | "runtime:history"
   | "runtime:end";
 export type AnyRuntime = Pick<
   RuntimePlugin<RuntimeId, unknown>,
-  "id" | "modes" | "admitCfg" | "dispatch"
+  "id" | "modes" | "history" | "admitCfg" | "dispatch"
 >;
 export interface RuntimePlugin<
   Id extends RuntimeId = RuntimeId,
@@ -142,6 +144,11 @@ export interface RuntimePlugin<
     transcript?: string,
     context?: { readonly cwd: string; readonly throughMs: number; readonly priorLines: number },
   ) => RuntimeSinceResult | undefined;
+  readonly history?: (input: {
+    readonly session: SessionRef;
+    readonly cwd: string;
+    readonly transcript: string;
+  }) => readonly ConversationItem[];
   readonly admitCfg: (raw: unknown) => RunnerOptionValidation<C>;
   readonly dispatch: (point: RtPt, args: unknown, powers?: WorldPowers) => unknown;
 }
@@ -174,6 +181,28 @@ const readSinceContext = (raw: unknown, afterMs: number) => {
   if (!okLines || priorLines < 0 || !okThrough || throughMs < afterMs)
     return badContext("runtime:since");
   return { cwd, throughMs, priorLines };
+};
+const isPhysical = (cwd: string) =>
+  cwd === "/" ||
+  cwd
+    .split("/")
+    .slice(1)
+    .every((p) => p !== "" && p !== "." && p !== ".." && !p.includes("\0"));
+const projectHistory = <C>(
+  input: Pick<RuntimePlugin<RuntimeId, C>, "id" | "history">,
+  session: SessionRef,
+  a: Readonly<Record<string, unknown>>,
+): readonly ConversationItem[] => {
+  if (!input.history)
+    throw new RuntimeError("HISTORY_UNSUPPORTED", `${input.id} has no runtime:history`);
+  const { cwd } = readCwd("runtime:history", a["context"]);
+  const transcript = a["transcript"];
+  if (!isPhysical(cwd) || !session.trim() || typeof transcript !== "string")
+    return badContext("runtime:history");
+  const out: unknown = input.history(Object.freeze({ session, cwd, transcript }));
+  const items = readConversationItems(out);
+  if (!items) throw new RuntimeError("INVALID_HISTORY", `${input.id} history items are invalid`);
+  return items;
 };
 const startDebts = (raw: unknown): readonly RunnerDebt[] => {
   try {
@@ -249,6 +278,7 @@ export function defineRuntime<const Id extends RuntimeId, C>(
       });
     }
     if (!session) throw new RuntimeError("INVALID_INPUT", "session required");
+    if (pt === "runtime:history") return projectHistory(input, session, a);
     if (pt === "runtime:resume-cmd") {
       if (!("seat" in a)) return input.resumeCmd?.(profile, session, ws) ?? null;
       const seat = Object.freeze(readSeatRef(a["seat"]));

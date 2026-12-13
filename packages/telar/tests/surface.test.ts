@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 
 import {
   answer,
+  CONVERSATION_FORMAT,
   contract,
+  decodeConversationFrame,
   defineClass,
   defineInstallation,
   defineRuntime,
@@ -20,6 +22,10 @@ import {
   t,
   type AnyRuntime,
   type AnySurface,
+  type ConversationBinding,
+  type ConversationDirection,
+  type ConversationItem,
+  type SurfaceFocusSpec,
   type Profile,
   type RuntimePlugin,
   type StandardSchema,
@@ -440,5 +446,414 @@ describe("runtime:resume-cmd context through defineInstallation", () => {
       type: "error",
       code: "INVALID_INPUT",
     });
+  });
+});
+
+function focusing(value: unknown): () => SurfaceFocusSpec;
+function focusing(value: unknown) {
+  return () => value;
+}
+function projecting(value: unknown): () => readonly ConversationItem[];
+function projecting(value: unknown) {
+  return () => value;
+}
+function surfaceInput(value: unknown): Parameters<typeof defineSurface>[0];
+function surfaceInput(value: unknown) {
+  return value;
+}
+const binding: ConversationBinding = {
+  instance: "acme",
+  surface: "acme/surface/chat/1",
+  seat: "s-000001",
+  generation: "g-1",
+};
+const chatSeat = { installation: "acme", seat: "s-000001", role: "reviewer" } as const;
+const focused: { readonly seat: object; readonly binding: object }[] = [];
+const chat = defineSurface({
+  id: "acme/surface/chat/1",
+  mode: "conversation",
+  conversation: 1,
+  cfg: terminalSurface.cfg,
+  inbox: () => [],
+  attach: (i) => {
+    focused.push(i);
+    return { mode: "conversation" };
+  },
+});
+const forwarded = defineSurface({
+  id: "acme/surface/tty/1",
+  cfg: terminalSurface.cfg,
+  inbox: terminalSurface.inbox,
+  attach: terminalSurface.attach,
+});
+const wrapped = defineSurface({
+  id: "acme/surface/wrap/1",
+  cfg: terminalSurface.cfg,
+  inbox: terminalSurface.inbox,
+  attach: (i) => terminalSurface.attach({ ...i, workspace: `${i.workspace}/wrapped` }),
+});
+const resume = { executable: "cli", args: ["sess-9"] };
+const terminalArgs = { cfg: {}, seat, session: "sess-9", workspace: "/ws", resumeCmd: resume };
+
+describe("surface mode is chosen at declaration", () => {
+  it("defaults an unmarked or forwarded declaration to inherited-tty and admits each mode", () => {
+    expect([terminalSurface.mode, forwarded.mode, chat.mode]).toEqual([
+      "inherited-tty",
+      "inherited-tty",
+      "conversation",
+    ]);
+    const inst = acme({ surfaces: [chat, forwarded] });
+    for (const [s, mode] of [
+      [chat.id, "conversation"],
+      [forwarded.id, "inherited-tty"],
+      [undefined, "inherited-tty"],
+    ] as const) {
+      expect(call(inst, "install:surface-admit", { surface: s, cfg: {} })).toMatchObject({
+        value: { ok: true, mode },
+      });
+    }
+    const viaWrap = call(acme({ surfaces: [wrapped] }), "surface:attach", {
+      ...terminalArgs,
+      surface: wrapped.id,
+    });
+    expect(viaWrap).toMatchObject({ value: { command: { cwd: "/ws/wrapped" } } });
+    expect(call(inst, "surface:attach", { ...terminalArgs, surface: forwarded.id })).toMatchObject({
+      value: { mode: "inherited-tty", command: { executable: "cli", cwd: "/ws" } },
+    });
+  });
+
+  it("refuses an unsupported mode or conversation version at declaration", () => {
+    const base = { id: "acme/surface/x/1", cfg: terminalSurface.cfg, inbox: () => [] };
+    for (const bad of [
+      {
+        ...base,
+        mode: "conversation",
+        conversation: 2,
+        attach: focusing({ mode: "conversation" }),
+      },
+      { ...base, mode: "conversation", attach: focusing({ mode: "conversation" }) },
+      { ...base, mode: "chat", conversation: 1, attach: focusing({ mode: "conversation" }) },
+      { ...base, conversation: 1, attach: focusing({ mode: "conversation" }) },
+    ]) {
+      expect(() => defineSurface(surfaceInput(bad))).toThrow(
+        expect.objectContaining({ code: "INVALID_SURFACE" }),
+      );
+    }
+  });
+
+  it("hands a conversation surface only cfg, seat and binding, and returns a focus intent", () => {
+    focused.length = 0;
+    const inst = acme({ surfaces: [chat] });
+    const args = { surface: chat.id, cfg: {}, seat: chatSeat, binding };
+    expect(call(inst, "surface:attach", args)).toEqual({
+      type: "answer",
+      id: "1",
+      value: { mode: "conversation" },
+    });
+    expect(focused).toEqual([{ cfg: {}, seat: chatSeat, binding }]);
+    const [got] = focused;
+    expect([got, got?.seat, got?.binding].every((o) => Object.isFrozen(o))).toBe(true);
+    expect(got?.seat).not.toBe(chatSeat);
+  });
+
+  it("refuses command-shaped, stale or malformed conversation input before the callback", () => {
+    focused.length = 0;
+    const inst = acme({ surfaces: [chat] });
+    const ok = { surface: chat.id, cfg: {}, seat: chatSeat, binding };
+    for (const [args, code] of [
+      [{ ...ok, resumeCmd: resume }, "INVALID_INPUT"],
+      [{ ...ok, workspace: "/ws" }, "INVALID_INPUT"],
+      [{ ...ok, session: "sess-9" }, "INVALID_INPUT"],
+      [{ ...ok, seat }, "INVALID_INPUT"],
+      [{ ...ok, seat: { ...chatSeat, role: "" } }, "INVALID_INPUT"],
+      [{ ...ok, binding: { ...binding, generation: " " } }, "INVALID_INPUT"],
+      [{ ...ok, binding: { ...binding, extra: 1 } }, "INVALID_INPUT"],
+      [{ ...ok, binding: { ...binding, surface: "acme/surface/other/1" } }, "INVALID_INPUT"],
+      [{ ...ok, binding: { ...binding, seat: "s-000002" } }, "INVALID_INPUT"],
+      [{ ...ok, binding: { ...binding, instance: "beta" } }, "INVALID_INPUT"],
+      [{ ...ok, cfg: { bad: 1 } }, "INVALID_SURFACE"],
+    ] as const) {
+      expect(call(inst, "surface:attach", args)).toMatchObject({ type: "error", code });
+    }
+    expect(focused).toEqual([]);
+    const v1 = { ...terminalArgs, binding };
+    expect(call(inst, "surface:attach", v1)).toMatchObject({ code: "INVALID_INPUT" });
+  });
+
+  it("refuses a conversation callback result that is not exactly a focus intent", () => {
+    for (const res of [
+      { mode: "inherited-tty", command: resume },
+      { mode: "conversation", command: resume },
+      { mode: "conversation", binding },
+      Promise.resolve({ mode: "conversation" }),
+    ]) {
+      const s = defineSurface({
+        id: "acme/surface/chat/1",
+        mode: "conversation",
+        conversation: 1,
+        cfg: terminalSurface.cfg,
+        inbox: () => [],
+        attach: focusing(res),
+      });
+      const out = call(acme({ surfaces: [s] }), "surface:attach", {
+        surface: s.id,
+        cfg: {},
+        seat: chatSeat,
+        binding,
+      });
+      expect(out).toMatchObject({ type: "error", code: "INVALID_SURFACE" });
+    }
+  });
+});
+
+const head = { format: CONVERSATION_FORMAT, ...binding };
+const cursor = { epoch: "e-1", offset: 3 };
+const item = { id: "m-1", order: 0, revision: 1, role: "user", text: "héllo 👋" };
+const toClient: readonly Record<string, unknown>[] = [
+  { kind: "focus", requestId: "r-1" },
+  { kind: "snapshot", requestId: "r-1", cursor, items: [item], complete: true },
+  { kind: "snapshot", requestId: "r-1", cursor, items: [], complete: false },
+  { kind: "upsert", cursor, item: { ...item, role: "assistant", revision: 2 } },
+  { kind: "activity", state: "idle" },
+  { kind: "activity", state: "running", attemptId: "a-1" },
+  { kind: "status", requestId: "r-2", state: "pending" },
+  { kind: "status", requestId: "r-2", state: "indeterminate" },
+  { kind: "status", requestId: "r-2", state: "settled", workId: "w-1" },
+  { kind: "inbox", questions: [{ id: "f-000010", question: "Which branch?" }] },
+  { kind: "error", code: "STALE_BINDING" },
+  { kind: "error", code: "REFUSED", requestId: "r-1" },
+];
+const toHost: readonly Record<string, unknown>[] = [
+  { kind: "register", requestId: "r-1" },
+  { kind: "register", requestId: "r-1", cursor },
+  { kind: "ack", requestId: "r-1", cursor },
+  { kind: "submit", requestId: "r-3", text: "go on" },
+  { kind: "interrupt", requestId: "r-4", attemptId: "a-1" },
+  { kind: "request-status", requestId: "r-3" },
+  { kind: "reply", requestId: "r-5", askId: "f-000010", text: "main" },
+];
+const decode = (
+  frame: unknown,
+  direction: ConversationDirection = "host-to-client",
+  b: ConversationBinding = binding,
+) =>
+  decodeConversationFrame(typeof frame === "string" ? frame : JSON.stringify(frame), {
+    binding: b,
+    direction,
+  });
+
+const refused = (f: unknown, code: string, b?: ConversationBinding) => {
+  const res = decode(f, "client-to-host", b);
+  expect(res).toMatchObject({ ok: false, code });
+  expect(JSON.stringify(res)).not.toContain("secret-text");
+};
+
+describe("telar.conversation/1 frames", () => {
+  it("decodes every frame kind in its own direction and refuses the other", () => {
+    for (const [frames, dir, other] of [
+      [toClient, "host-to-client", "client-to-host"],
+      [toHost, "client-to-host", "host-to-client"],
+    ] as const) {
+      for (const f of frames) {
+        const got = decode({ ...head, ...f }, dir);
+        expect(got).toEqual({ ok: true, frame: { ...head, ...f } });
+        expect(got.ok && Object.isFrozen(got.frame)).toBe(true);
+        expect(decode({ ...head, ...f }, other)).toMatchObject({ code: "WRONG_DIRECTION" });
+      }
+    }
+    const kinds = new Set([...toClient, ...toHost].map((f) => f["kind"]));
+    expect(kinds.size).toBe(13);
+  });
+
+  it("refuses malformed encodings and sizes as INVALID_FRAME", () => {
+    const ok = JSON.stringify({ ...head, kind: "submit", requestId: "r", text: "" });
+    const sized = (bytes: number) => {
+      const shell = JSON.stringify({ ...head, kind: "submit", requestId: "r", text: "" });
+      const room = bytes - shell.length;
+      const text = "€".repeat(Math.floor(room / 3)) + "a".repeat(room % 3);
+      return JSON.stringify({ ...head, kind: "submit", requestId: "r", text });
+    };
+    expect(decode(sized(1_048_576), "client-to-host")).toMatchObject({ ok: true });
+    for (const raw of [
+      "",
+      sized(1_048_577),
+      ok.replace("{", "{\n"),
+      `${ok}\n`,
+      `${ok.slice(0, -1)},\n"x":1}`,
+      ok.replace('"text":""', `"text":"${String.fromCharCode(0xd800)}"`),
+      ok.replace('"text":""', '"text":"\\ud800"'),
+      ok.replace('"text":""', '"text":"a","text":"b"'),
+      ok.replace('"kind":"submit"', '"kind":"focus","kind":"submit"'),
+      ok.replace('"requestId":"r"', '"requestId":"r","\\u0072equestId":"s"'),
+      "not json",
+      "[1]",
+      "null",
+    ]) {
+      expect(decode(raw, "client-to-host")).toMatchObject({ ok: false, code: "INVALID_FRAME" });
+    }
+  });
+
+  it("refuses bad fields, versions and bindings without echoing the payload", () => {
+    const submit = { ...head, kind: "submit", requestId: "r-1", text: "secret-text" };
+    refused({ ...submit, format: "telar.conversation/2" }, "UNSUPPORTED_VERSION");
+    refused({ ...submit, format: "telar.conversation/0" }, "UNSUPPORTED_VERSION");
+    refused({ ...submit, format: "other/1" }, "INVALID_FRAME");
+    refused({ ...submit, kind: "focus-all" }, "INVALID_FRAME");
+    refused({ ...submit, kind: "__proto__" }, "INVALID_FRAME");
+    refused({ ...submit, extra: 1 }, "INVALID_FRAME");
+    refused({ ...submit, requestId: " " }, "INVALID_FRAME");
+    refused({ ...submit, text: "" }, "INVALID_FRAME");
+    refused({ ...submit, seat: undefined }, "INVALID_FRAME");
+    refused({ ...submit, generation: "g-0" }, "STALE_BINDING");
+    refused({ ...submit, instance: "beta" }, "STALE_BINDING");
+    refused({ ...submit, surface: "acme/surface/other/1" }, "STALE_BINDING");
+    refused({ ...submit, seat: "s-000002" }, "STALE_BINDING");
+    refused(submit, "STALE_BINDING", { ...binding, generation: "" });
+    refused(
+      { ...head, kind: "ack", requestId: "r", cursor: { epoch: "e", offset: -1 } },
+      "INVALID_FRAME",
+    );
+    refused(
+      { ...head, kind: "ack", requestId: "r", cursor: { epoch: "e", offset: 2 ** 53 } },
+      "INVALID_FRAME",
+    );
+    refused(
+      { ...head, kind: "ack", requestId: "r", cursor: { epoch: "", offset: 1 } },
+      "INVALID_FRAME",
+    );
+    refused({ ...head, kind: "register", requestId: "r", cursor: null }, "INVALID_FRAME");
+    refused({ ...head, kind: "interrupt", requestId: "r" }, "INVALID_FRAME");
+  });
+
+  it("refuses inconsistent host frames and unordered or invalid items", () => {
+    const bad = [
+      { kind: "activity", state: "running" },
+      { kind: "activity", state: "idle", attemptId: "a-1" },
+      { kind: "status", requestId: "r", state: "settled" },
+      { kind: "status", requestId: "r", state: "pending", workId: "w-1" },
+      { kind: "status", requestId: "r", state: "done" },
+      { kind: "error", code: "SOMETHING" },
+      { kind: "upsert", cursor, item: { ...item, role: "system" } },
+      { kind: "upsert", cursor, item: { ...item, path: "/x" } },
+      { kind: "upsert", cursor, item: { ...item, revision: 1.5 } },
+      { kind: "snapshot", requestId: "r", cursor, items: [item, item], complete: true },
+      {
+        kind: "snapshot",
+        requestId: "r",
+        cursor,
+        items: [item, { ...item, id: "m-2" }],
+        complete: true,
+      },
+      { kind: "snapshot", requestId: "r", cursor, items: [item], complete: "yes" },
+      { kind: "inbox", questions: [{ id: "", question: "q" }] },
+    ];
+    for (const f of bad) {
+      expect(decode({ ...head, ...f })).toMatchObject({ ok: false, code: "INVALID_FRAME" });
+    }
+  });
+});
+
+type HistoryHook = NonNullable<
+  RuntimePlugin<"acme/runtime/hist/1", Record<string, never>>["history"]
+>;
+const historyRuntime = (history?: HistoryHook) =>
+  defineRuntime({
+    id: "acme/runtime/hist/1",
+    modes: ["turn"],
+    cfg: resumeCfg,
+    start: () => ({ transport: "acp", executable: "x" }),
+    outcome: () => ({ kind: "failed", reason: "unused" }),
+    ...(history ? { history } : {}),
+  });
+const historyArgs = (extra: Record<string, unknown> = {}) =>
+  callFrame(
+    "acme/runtime/hist/1",
+    {},
+    {
+      context: { cwd: "/work/c-000001" },
+      transcript: "native text",
+      ...extra,
+    },
+  );
+
+describe("runtime:history", () => {
+  it("projects host-read text through a pure hook into frozen public items", () => {
+    const seen: unknown[][] = [];
+    const rt = historyRuntime((...a) => {
+      seen.push(a);
+      return [
+        { id: "m-1", order: 0, revision: 1, role: "user", text: "hi" },
+        { id: "m-2", order: 4, revision: 1, role: "assistant", text: "hello" },
+      ];
+    });
+    const inst = acme({ runtimes: [rt] });
+    expect(inst.declare.fills).toContain("runtime:history");
+    const out = call(inst, "runtime:history", historyArgs());
+    expect(out).toMatchObject({ type: "answer", value: [{ id: "m-1" }, { id: "m-2" }] });
+    expect(seen).toEqual([
+      [{ session: "id$&tail$1", cwd: "/work/c-000001", transcript: "native text" }],
+    ]);
+    expect(Object.isFrozen(seen[0]?.[0])).toBe(true);
+    const empty = acme({ runtimes: [historyRuntime(() => [])] });
+    expect(call(empty, "runtime:history", historyArgs())).toEqual({
+      type: "answer",
+      id: "1",
+      value: [],
+    });
+  });
+
+  it("refuses visibly when no runtime supports history, even an old dispatcher", () => {
+    const plain = acme({ runtimes: [acpRuntime] });
+    expect(plain.declare.fills).not.toContain("runtime:history");
+    const args = { ...historyArgs(), runtime: ACP_RUNTIME_ID };
+    expect(call(plain, "runtime:history", args)).toMatchObject({ code: "HISTORY_UNSUPPORTED" });
+    const calls: string[] = [];
+    const old: AnyRuntime = {
+      id: "acme/runtime/old/1",
+      modes: ["turn"],
+      admitCfg: () => ({ ok: true, value: {} }),
+      dispatch: (pt) => {
+        calls.push(pt);
+        return { usage: { input: 1, output: 1 } };
+      },
+    };
+    const inst = acme({ runtimes: [old] });
+    expect(inst.declare.fills).not.toContain("runtime:history");
+    const res = call(inst, "runtime:history", { ...historyArgs(), runtime: old.id });
+    expect(res).toMatchObject({ type: "error", code: "HISTORY_UNSUPPORTED" });
+    expect(calls).toEqual([]);
+    expect(() => historyRuntime().dispatch("runtime:history", historyArgs())).toThrow(
+      expect.objectContaining({ code: "HISTORY_UNSUPPORTED" }),
+    );
+  });
+
+  it("refuses malformed input and invalid or asynchronous results", () => {
+    const inst = acme({ runtimes: [historyRuntime(() => [])] });
+    for (const extra of [
+      { context: { cwd: "work" } },
+      { context: { cwd: "/work/../etc" } },
+      { context: { cwd: "/work/" } },
+      { context: undefined },
+      { transcript: undefined },
+      { session: "" },
+      { session: "   " },
+    ]) {
+      expect(call(inst, "runtime:history", historyArgs(extra))).toMatchObject({
+        code: "INVALID_INPUT",
+      });
+    }
+    const good = { id: "m-1", order: 0, revision: 1, role: "user", text: "hi" };
+    for (const res of [
+      Promise.resolve([]),
+      [{ ...good, path: "/secret" }],
+      [{ ...good, role: "tool" }],
+      [good, { ...good, id: "m-0", order: 0 }],
+      { items: [] },
+    ]) {
+      const bad = acme({ runtimes: [historyRuntime(projecting(res))] });
+      expect(call(bad, "runtime:history", historyArgs())).toMatchObject({
+        code: "INVALID_HISTORY",
+      });
+    }
   });
 });

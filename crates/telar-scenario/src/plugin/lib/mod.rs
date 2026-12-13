@@ -141,26 +141,28 @@ enum Fill {
     WorldPoint(String),
 }
 
+const WORLD_POINTS: [&str; 13] = [
+    "source:poll",
+    "observer:observe",
+    "action:run",
+    "install:warn",
+    "runtime:start",
+    "runtime:outcome",
+    "runtime:transcript-path",
+    "runtime:resume-cmd",
+    "runtime:since",
+    "runtime:history",
+    "runtime:end",
+    "surface:inbox",
+    "surface:attach",
+];
+
 impl Fill {
     fn parse(raw: &str) -> Result<Self, PluginError> {
         if let Some(op) = RunnerOp::parse(raw) {
             return Ok(Self::Runner(op));
         }
-        if matches!(
-            raw,
-            "source:poll"
-                | "observer:observe"
-                | "action:run"
-                | "install:warn"
-                | "runtime:start"
-                | "runtime:outcome"
-                | "runtime:transcript-path"
-                | "runtime:resume-cmd"
-                | "runtime:since"
-                | "runtime:end"
-                | "surface:inbox"
-                | "surface:attach"
-        ) {
+        if WORLD_POINTS.contains(&raw) {
             return Ok(Self::WorldPoint(raw.to_owned()));
         }
         if let Some(retired) = raw.strip_prefix("check:") {
