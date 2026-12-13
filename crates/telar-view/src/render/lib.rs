@@ -6,6 +6,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
+use telar_core::case::CasePhase;
 use telar_core::world::TimestampMs;
 
 const LABEL_WIDTH: usize = 13;
@@ -467,22 +468,54 @@ pub fn story(doc: &StoryDoc, layout: &Layout) -> serde_json::Result<Vec<Line>> {
 }
 
 fn head(w: &mut Writer<'_>) {
+    let cancelled = is_cancelled(w, "/phase");
     let mut first = vec![
         w.value("/case", Style::Id),
         w.value("/protocol", Style::Plain),
-        w.value("/state", Style::State),
-        Span::label("since"),
-        w.value("/stateSince", Style::Dim),
+    ];
+    if cancelled {
+        first.extend([
+            w.value("/phase", Style::State),
+            w.value("/stateSince", Style::Dim),
+        ]);
+        first.extend(was(w.value("/state", Style::State)));
+    } else {
+        first.extend([
+            w.value("/state", Style::State),
+            Span::label("since"),
+            w.value("/stateSince", Style::Dim),
+        ]);
+    }
+    first.extend([
         Span::label("·"),
         Span::label("opened"),
         w.value("/openedAt", Style::Dim),
-    ];
+    ]);
     if w.doc.get("parent").is_some_and(|p| !p.is_null()) {
         first.extend([Span::label("under"), w.value("/parent", Style::Id)]);
     }
     w.lines.push(spaced(first).collect());
     let title = vec![w.value("/title", Style::Plain)];
     w.lines.push(title);
+    if cancelled {
+        w.row(
+            "cancelled",
+            vec![w.value("/cancelled/reason", Style::Plain)],
+        );
+    }
+}
+
+fn is_cancelled(w: &Writer<'_>, phase: &str) -> bool {
+    w.doc.pointer(phase).and_then(Value::as_str) == Some(CasePhase::Cancelled.as_str())
+}
+
+fn was(state: Span) -> [Span; 4] {
+    [
+        Span::label("("),
+        Span::label("was"),
+        state,
+        Span::label(")"),
+    ]
 }
 
 fn render_empty_waiting(w: &mut Writer<'_>, status_kind: Option<&str>) {
@@ -793,8 +826,13 @@ fn children(w: &mut Writer<'_>) {
         let mut spans = vec![
             w.value(&at("case"), Style::Id),
             w.value(&at("protocol"), Style::Plain),
-            w.value(&at("state"), Style::State),
         ];
+        if is_cancelled(w, &at("phase")) {
+            spans.push(w.value(&at("phase"), Style::State));
+            spans.extend(was(w.value(&at("state"), Style::State)));
+        } else {
+            spans.push(w.value(&at("state"), Style::State));
+        }
         if w.doc.pointer(&at("waiting")).is_some_and(|v| !v.is_null()) {
             spans.push(w.value(&at("waiting"), Style::Plain));
         }

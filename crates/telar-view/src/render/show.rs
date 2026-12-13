@@ -7,6 +7,7 @@ use crate::doc::{
 };
 use crate::layout::Layout;
 use serde_json::Value;
+use telar_core::case::CasePhase;
 use telar_core::world::TimestampMs;
 
 const LABEL_WIDTH: usize = 13;
@@ -677,34 +678,27 @@ fn render_debt_children(debt_idx: usize, debt: &ShowDebtDoc, mode: ShowMode) -> 
     let mut out = Vec::with_capacity(debt.children.len());
     for (c_idx, child) in debt.children.iter().enumerate() {
         let lbl = if c_idx == 0 { "children" } else { "" };
+        let at = |f: &str| format!("/debts/{debt_idx}/children/{c_idx}/{f}");
+        let meta =
+            |text: &str, style, f: &str| sourced(format_compact_meta(text, mode), style, at(f));
         let mut spans = vec![
-            sourced(
-                child.case.clone(),
-                Style::Id,
-                format!("/debts/{debt_idx}/children/{c_idx}/case"),
-            ),
+            sourced(child.case.clone(), Style::Id, at("case")),
             Span::gap(1),
-            sourced(
-                format_compact_meta(&child.protocol, mode),
-                Style::Plain,
-                format!("/debts/{debt_idx}/children/{c_idx}/protocol"),
-            ),
-            Span::gap(1),
-            sourced(
-                format_compact_meta(&child.state, mode),
-                Style::State,
-                format!("/debts/{debt_idx}/children/{c_idx}/state"),
-            ),
         ];
+        spans.extend([
+            meta(&child.protocol, Style::Plain, "protocol"),
+            Span::gap(1),
+        ]);
+        if child.phase == CasePhase::Cancelled.as_str() {
+            spans.extend([meta(child.phase, Style::State, "phase"), Span::gap(1)]);
+            spans.extend([Span::label("("), Span::label("was"), Span::gap(1)]);
+        }
+        spans.push(meta(&child.state, Style::State, "state"));
+        if child.phase == CasePhase::Cancelled.as_str() {
+            spans.push(Span::label(")"));
+        }
         if let Some(waiting) = &child.waiting {
-            spans.extend([
-                Span::gap(1),
-                sourced(
-                    format_compact_meta(waiting, mode),
-                    Style::Dim,
-                    format!("/debts/{debt_idx}/children/{c_idx}/waiting"),
-                ),
-            ]);
+            spans.extend([Span::gap(1), meta(waiting, Style::Dim, "waiting")]);
         }
         out.push(labeled_row(lbl, spans));
     }

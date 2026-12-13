@@ -364,6 +364,7 @@ fn build_debt_children(world: &ReplayedWorld, seat_id: &SeatId, parent: &CaseId)
             case: child.id().as_str().to_owned(),
             protocol: child.protocol().as_str().to_owned(),
             state: child.state().as_str().to_owned(),
+            phase: child.phase().as_str(),
             waiting: match world.case_progress(child.id()) {
                 Some(CaseProgress::Actionable { roles, .. }) => {
                     roles.iter().next().map(|r| r.as_str().to_owned())

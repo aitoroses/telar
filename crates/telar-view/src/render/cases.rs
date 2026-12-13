@@ -408,7 +408,7 @@ fn cell_spans(ctx: &RenderCtx<'_>, i: usize, col: &Col, pref: &[Span]) -> Line {
             out
         }
         Col::State { with_age: true } => state_with_age_spans(row, &at),
-        Col::State { with_age: false } => vec![at("state", Style::State)],
+        Col::State { with_age: false } => vec![at(state_key(row), Style::State)],
         Col::WaitingOn => waiting_on_spans(ctx, i, row),
         Col::Cost => match (row.cost.known, row.cost.usd.as_ref()) {
             (true, Some(_)) => vec![at("cost/usd", Style::Plain)],
@@ -428,10 +428,18 @@ fn cell_spans(ctx: &RenderCtx<'_>, i: usize, col: &Col, pref: &[Span]) -> Line {
     }
 }
 
+const fn state_key(row: &CasesRow) -> &'static str {
+    if row.cancelled.is_some() {
+        "phase"
+    } else {
+        "state"
+    }
+}
+
 fn state_with_age_spans(row: &CasesRow, at: &impl Fn(&str, Style) -> Span) -> Line {
     if !is_idle_row(row) {
         return vec![
-            at("state", Style::State),
+            at(state_key(row), Style::State),
             Span::gap(1),
             at("ageMs", Style::Dim),
         ];

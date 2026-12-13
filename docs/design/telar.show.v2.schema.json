@@ -117,11 +117,12 @@
             "items": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["case", "protocol", "state", "waiting"],
+              "required": ["case", "protocol", "state", "phase", "waiting"],
               "properties": {
                 "case": { "$ref": "#/$defs/nonEmptyString" },
                 "protocol": { "$ref": "#/$defs/nonEmptyString" },
                 "state": { "$ref": "#/$defs/nonEmptyString" },
+                "phase": { "enum": ["open", "final-pending-effects", "closed", "cancelled"] },
                 "waiting": {
                   "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }]
                 }

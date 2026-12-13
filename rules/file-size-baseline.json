@@ -37,7 +37,7 @@
   "crates/telar-scenario/src/runner/lib/exec.rs": 1256,
   "crates/telar-std/src/host/lib/runner.rs": 1192,
   "crates/telar-view/src/build/lib.rs": 1371,
-  "crates/telar-view/src/render/show.rs": 1073,
+  "crates/telar-view/src/render/show.rs": 1067,
   "crates/telar-view/tests/suite/both_ways.rs": 4887,
   "packages/telar/src/compile.ts": 2212,
   "packages/telar/src/install.ts": 1105,

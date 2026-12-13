@@ -71,6 +71,16 @@
           "phase": {
             "enum": ["open", "final-pending-effects", "closed", "cancelled"]
           },
+          "cancelled": {
+            "description": "When and why the case was cancelled (the withdraw reason for a withdrawn case); present only when phase is cancelled.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["at", "reason"],
+            "properties": {
+              "at": { "$ref": "#/$defs/utc" },
+              "reason": { "type": "string" }
+            }
+          },
           "parent": {
             "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }]
           },

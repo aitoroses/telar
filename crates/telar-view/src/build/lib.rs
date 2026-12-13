@@ -1,3 +1,4 @@
+use super::cancelled::cancelled;
 use super::status::{format_missing_need_scoped, missing_need_reason};
 use crate::doc::{
     CaseDoc, CaseStatusDoc, Child, CostDoc, Link, NextNeedDoc, NextStepDoc, Repeat, SpecDoc,
@@ -68,7 +69,7 @@ pub fn case_age(input: CaseAgeInput) -> CaseAge {
     ) {
         let end = input.ended_at.unwrap_or(last_step);
         return CaseAge {
-            since_ms: last_step,
+            since_ms: end,
             age_ms: end.as_i64().saturating_sub(input.opened_at.as_i64()).max(0),
         };
     }
@@ -339,18 +340,16 @@ pub fn case_with_data(inputs: &CaseInputs, mode: DataMode) -> CaseDoc {
     });
     let state_since = iso(age.since_ms);
     let parent = snap.parent().map(|p| p.as_str().to_owned());
-    let data = (mode == DataMode::WithData).then(|| {
-        snap.data()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.to_value()))
-            .collect()
-    });
+    let value = |(k, v): (&String, &ExactJson)| (k.clone(), v.to_value());
+    let data = (mode == DataMode::WithData).then(|| snap.data().iter().map(value).collect());
     let (title, title_source) = case_title_with_spec(inputs.spec.as_ref(), snap);
     let fields = ordered_fields(inputs.spec.as_ref(), snap);
     CaseDoc {
         format: CaseDoc::FORMAT,
         case: snap.id().as_str().to_owned(),
         state: snap.state().as_str().to_owned(),
+        phase: snap.phase().as_str(),
+        cancelled: cancelled(snap, age.since_ms),
         opened_at: iso(opened),
         title,
         title_source,
@@ -1346,6 +1345,7 @@ fn children(inputs: &CaseInputs) -> Vec<Child> {
             case: child.id().as_str().to_owned(),
             protocol: child.protocol().as_str().to_owned(),
             state: child.state().as_str().to_owned(),
+            phase: child.phase().as_str(),
             waiting: waiting.clone(),
         })
         .collect()

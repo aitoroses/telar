@@ -10,6 +10,8 @@ pub struct CaseDoc {
     pub case: String,
     pub protocol: String,
     pub state: String,
+    pub phase: &'static str,
+    pub cancelled: Option<Cancelled>,
     pub state_since: String,
     pub opened_at: String,
     pub parent: Option<String>,
@@ -35,6 +37,9 @@ impl CaseDoc {
     pub const FORMAT: &'static str = "telar.case/1";
     pub const JSON_ONLY: &'static [&'static str] = &[
         "/format",
+        "/phase",
+        "/cancelled/at",
+        "/children/*/phase",
         "/titleSource",
         "/status/kind",
         "/status/roles/*",
@@ -78,6 +83,8 @@ impl CaseDoc {
         "under",
         "since",
         "owes",
+        "cancelled",
+        "was",
         "unseated",
         "needs",
         "blocked",
@@ -224,7 +231,14 @@ pub struct Child {
     pub case: String,
     pub protocol: String,
     pub state: String,
+    pub phase: &'static str,
     pub waiting: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Cancelled {
+    pub at: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -374,6 +388,8 @@ pub struct CasesRow {
     pub protocol: String,
     pub state: String,
     pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<Cancelled>,
     pub parent: Option<String>,
     pub depth: usize,
     pub opened_at: String,

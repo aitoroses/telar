@@ -1,3 +1,4 @@
+use super::cancelled::shown_state;
 use super::lib::{CaseAgeInput, case_age, iso};
 use crate::doc::StatusHeldDoc;
 use crate::doc::{
@@ -190,7 +191,7 @@ fn format_case_ref<'a>(
 ) -> String {
     lookup(id).map_or_else(
         || id.as_str().to_owned(),
-        |snap| format!("{id} ({})", snap.state()),
+        |snap| format!("{id} ({})", shown_state(snap)),
     )
 }
 

@@ -1,3 +1,4 @@
+use super::cancelled::{cancelled, shown_state};
 use super::lib::cost_map_from_index;
 use super::lib::{CaseAgeInput, case_age, case_title_with_spec, empty_cost, iso};
 use super::status::format_missing_need_with;
@@ -598,9 +599,7 @@ fn push_folded(
         let mut states = BTreeMap::new();
         for kid in group {
             if let Some(s) = inst.world.snapshot(kid) {
-                let n = states
-                    .entry(s.state().as_str().to_owned())
-                    .or_insert(0_usize);
+                let n = states.entry(shown_state(s).to_owned()).or_insert(0_usize);
                 *n = n.saturating_add(1);
             }
         }
@@ -808,6 +807,7 @@ fn make_row(
         protocol: snap.protocol().as_str().to_owned(),
         state: snap.state().as_str().to_owned(),
         phase: snap.phase().as_str().to_owned(),
+        cancelled: cancelled(snap, age.since_ms),
         parent: snap.parent().map(|p| p.as_str().to_owned()),
         depth,
         opened_at: iso(opened),
