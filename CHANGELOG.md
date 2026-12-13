@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.42.0](https://github.com/aitoroses/telar/compare/v6.41.2...v6.42.0) (2026-12-13)
+
+
+### Features
+
+* **attach:** price Claude terminal attaches from the held seat's worktree transcript ([#680](https://github.com/aitoroses/telar/issues/680)) ([8a7210a](https://github.com/aitoroses/telar/commit/8a7210a98f9ec6c6835798cd10d00e6066c29e06)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.41.2](https://github.com/aitoroses/telar/compare/v6.41.1...v6.41.2) (2026-12-13)
 
 
