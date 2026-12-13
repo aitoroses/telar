@@ -10,6 +10,7 @@ export interface Readings {
   readonly "tokens.output"?: number | undefined;
   readonly "tokens.cacheRead"?: number | undefined;
   readonly "tokens.cacheWrite"?: number | undefined;
+  readonly "tokens.cacheWrite1h"?: number | undefined;
   readonly usd?: number | undefined;
   readonly [key: string]: number | undefined;
 }

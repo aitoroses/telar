@@ -71,6 +71,8 @@ if cfg.get("releaseFifo"):
     with open(cfg["releaseFifo"], "r", encoding="utf-8") as rf:
         rf.read()
 
+exit_fifo = open(cfg["exitFifo"], "w", encoding="utf-8") if cfg.get("exitFifo") else None
+
 entry = cfg.get("transcriptEntry")
 if entry and cfg.get("transcriptDir"):
     os.makedirs(cfg["transcriptDir"], exist_ok=True)
@@ -96,7 +98,7 @@ sys.exit(cfg.get("exitCode", 0))
 
     const PGRUN_PY: &str = "#!/usr/bin/env python3\nimport os, sys\nos.setpgid(0, 0)\nos.execv(sys.argv[1], sys.argv[1:])\n";
 
-    fn mkfifo(path: &Path) {
+    pub(crate) fn mkfifo(path: &Path) {
         assert_cmd::Command::new("mkfifo")
             .arg(path)
             .assert()

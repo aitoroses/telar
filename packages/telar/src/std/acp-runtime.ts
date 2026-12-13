@@ -8,6 +8,7 @@ export interface AcpModelPrice {
   readonly output: number;
   readonly cacheRead?: number | undefined;
   readonly cacheWrite?: number | undefined;
+  readonly cacheWrite1h?: number | undefined;
 }
 export interface AcpRuntimeCfg {
   readonly executable: string;
@@ -53,11 +54,12 @@ function checkMap<T>(raw: unknown, k: string, fn: (v: unknown) => T | undefined)
   return { v };
 }
 
+const optNum = (v: unknown): v is number | undefined => v === undefined || isNum(v);
 const parsePrice = (e: unknown): AcpModelPrice | undefined => {
   if (!isRec(e) || !isNum(e["input"]) || !isNum(e["output"])) return undefined;
-  const [cr, cw] = [e["cacheRead"], e["cacheWrite"]];
-  return (cr === undefined || isNum(cr)) && (cw === undefined || isNum(cw))
-    ? { input: e["input"], output: e["output"], cacheRead: cr, cacheWrite: cw }
+  const [cr, cw, cw1h] = [e["cacheRead"], e["cacheWrite"], e["cacheWrite1h"]];
+  return optNum(cr) && optNum(cw) && optNum(cw1h)
+    ? { input: e["input"], output: e["output"], cacheRead: cr, cacheWrite: cw, cacheWrite1h: cw1h }
     : undefined;
 };
 
@@ -128,20 +130,32 @@ function priceTurn(raw: unknown, currentModel: string | undefined, cfg: AcpRunti
     const fallbackModel = currentModel ?? pickStr(raw, "model") ?? cfg.model;
     if (!rows.length && isRec(raw["usage"])) rows.push([fallbackModel, raw["usage"]]);
   }
-  const t = [0, 0, 0, 0, 0];
+  const t = [0, 0, 0, 0, 0, 0];
   let [cost, ok] = [0, rows.length > 0];
   for (const [model, r] of rows) {
     const [i, o] = [num(r, "inputTokens", "input_tokens"), num(r, "outputTokens", "output_tokens")];
     const cr = num(r, "cachedReadTokens", "cachedInputTokens", "cache_read_input_tokens");
-    const cw = num(r, "cachedWriteTokens", "cacheWriteInputTokens", "cache_creation_input_tokens");
+    const ttl = isRec(r["cache_creation"]) ? r["cache_creation"] : {};
+    const [w5m, w1h] = [
+      num(ttl, "ephemeral_5m_input_tokens"),
+      num(ttl, "ephemeral_1h_input_tokens"),
+    ];
+    const total = num(
+      r,
+      "cachedWriteTokens",
+      "cacheWriteInputTokens",
+      "cache_creation_input_tokens",
+    );
+    const cw = Math.max(total, w5m + w1h);
     const th = num(r, "thoughtTokens", "reasoningOutputTokens", "thinking_tokens");
-    [i, o, cr, cw, th].forEach((n, k) => (t[k] = (t[k] ?? 0) + n));
+    [i, o, cr, cw, th, w1h].forEach((n, k) => (t[k] = (t[k] ?? 0) + n));
     const b = model?.split("[")[0] ?? "";
     const p = model && cfg.pricing ? (cfg.pricing[model] ?? cfg.pricing[b]) : undefined;
-    if (!p) ok = false;
-    else
-      cost +=
-        (i * p.input + o * p.output + cr * (p.cacheRead ?? 0) + cw * (p.cacheWrite ?? 0)) / 1e6;
+    if (!p || (w1h > 0 && p.cacheWrite1h === undefined)) ok = false;
+    else {
+      const writes = (cw - w1h) * (p.cacheWrite ?? 0) + w1h * (p.cacheWrite1h ?? 0);
+      cost += (i * p.input + o * p.output + cr * (p.cacheRead ?? 0) + writes) / 1e6;
+    }
   }
   const usage: TokenUsage = {
     input: t[0] ?? 0,
@@ -149,6 +163,7 @@ function priceTurn(raw: unknown, currentModel: string | undefined, cfg: AcpRunti
     cacheRead: t[2] || undefined,
     cacheWrite: t[3] || undefined,
     thought: t[4] || undefined,
+    cacheWrite1h: t[5] || undefined,
   };
   return { usage, costUsd: ok ? cost : undefined, hasUsage: rows.length > 0 };
 }

@@ -6,6 +6,7 @@ use core::slice;
 use serde::{Deserialize, Serialize};
 use telar_core::protocol::CasesSpec;
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
+use telar_core::world::Clock;
 use telar_powers::files::FilesError;
 use telar_powers::process::{is_pgid_gone, is_pid_alive};
 use telar_std::host::{RunnerState, SeatRunnerState, TurnRecord, seat_held_surface, set_seat_held};
@@ -141,13 +142,27 @@ pub(super) fn claim_seat_hold(
 pub(super) fn release_seat_hold(
     t: &mut OpenedTrail,
     (cs, h, sid): (&CasesSpec, &InstallationHome, &SeatId),
-    owner_pid: u32,
+    (owner_pid, wall): (u32, &dyn Clock),
 ) -> Result<(), String> {
-    with_trail(t, cs, |tr| {
-        if h.read_seat_hold(sid.as_str())?
-            .is_some_and(|f| f.pid == owner_pid)
-        {
+    let owns = || {
+        Ok::<_, String>(
+            h.read_seat_hold(sid.as_str())?
+                .is_some_and(|f| f.pid == owner_pid),
+        )
+    };
+    let released = with_trail(t, cs, |tr| {
+        let owned = owns()?;
+        if owned {
+            tr.advance_to_wall(wall, None);
             set_seat_held(&mut tr.engine, sid, None).map_err(|e| engine_err(&e))?;
+        }
+        Ok(owned)
+    })?;
+    if !released {
+        return Ok(());
+    }
+    with_trail(t, cs, |_| {
+        if owns()? {
             h.remove_seat_hold(sid.as_str())?;
         }
         Ok(())

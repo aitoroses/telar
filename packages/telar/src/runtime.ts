@@ -18,6 +18,7 @@ export interface TokenUsage {
   readonly cacheRead?: number | undefined;
   readonly cacheWrite?: number | undefined;
   readonly thought?: number | undefined;
+  readonly cacheWrite1h?: number | undefined;
 }
 interface DoneBase {
   readonly session: SessionRef;
