@@ -370,6 +370,20 @@ mod tests {
     }
 
     #[test]
+    fn attach_reports_a_missing_program_after_the_pid_is_published() {
+        let dir = scratch("proc-attach-missing").unwrap();
+        let path = dir.join("resume");
+        let (power, req) = native(&path, "#!/bin/sh\nexit 0\n");
+        let result = power.attach_to_inherited(&req, &mut |_pid| {
+            fs::remove_file(&path).map_err(|err| err.to_string())
+        });
+        assert!(matches!(
+            result,
+            Err(ProcessError::NotFound { .. } | ProcessError::PermissionDenied { .. })
+        ));
+    }
+
+    #[test]
     fn attach_tells_a_failed_exec_from_a_started_command_exiting_127() {
         let dir = scratch("proc-attach-exec").unwrap();
         let mut publish = |_pid: u32| Ok(());
