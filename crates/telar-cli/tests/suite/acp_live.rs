@@ -1,5 +1,9 @@
 #[cfg(test)]
-mod tests {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
+)]
+pub(crate) mod tests {
     use crate::acp_runtime::tests::{
         mkfifo_via_power, read_acp_log, read_seat_state_json, read_turn_json, run_session_pass,
         telar_bin_str, world_watch_env, world_xdg_env_json, write_exec,
@@ -21,7 +25,7 @@ mod tests {
 
     const TERMINAL: &str = "telar.std/surface/terminal/1";
     const SESSION_SLOT: &str = concat!("{", "session}");
-    const MANUAL_OTHERS: &str = ", reviewer: { manual: true }, worker: { manual: true }";
+    pub(crate) const MANUAL_OTHERS: &str = ", reviewer: { manual: true }, worker: { manual: true }";
 
     const LIVE_ACP_PY: &str = r#"#!/usr/bin/env python3
 import json, os, socket, subprocess, sys
@@ -34,8 +38,15 @@ def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
 fresh = not os.path.exists(cfg["log"])
+prior = None
+if os.path.exists(cfg["pidFile"]):
+    try:
+        os.killpg(int(open(cfg["pidFile"]).read()), 0)
+        prior = "alive"
+    except ProcessLookupError:
+        prior = "gone"
 open(cfg["pidFile"], "w").write(str(os.getpid()))
-log({"spawn": os.getpid()})
+log({"spawn": os.getpid(), "prior": prior})
 if cfg.get("spawnFifo"):
     open(cfg["spawnFifo"], "w").close()
 if fresh and cfg.get("zombieKeeper"):
@@ -132,14 +143,14 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         "export const { declare, call } = acme;\n",
     );
 
-    struct Live {
-        w: World,
-        log: PathBuf,
+    pub(crate) struct Live {
+        pub(crate) w: World,
+        pub(crate) log: PathBuf,
         pid: PathBuf,
     }
 
     impl Live {
-        fn adapter(&self) -> u32 {
+        pub(crate) fn adapter(&self) -> u32 {
             fs::read_to_string(&self.pid)
                 .unwrap()
                 .trim()
@@ -147,14 +158,14 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
                 .unwrap()
         }
 
-        fn methods(&self) -> Vec<String> {
+        pub(crate) fn methods(&self) -> Vec<String> {
             read_acp_log(&self.log)
                 .iter()
                 .filter_map(|e| e["method"].as_str().map(ToOwned::to_owned))
                 .collect()
         }
 
-        fn spawns(&self) -> usize {
+        pub(crate) fn spawns(&self) -> usize {
             read_acp_log(&self.log)
                 .iter()
                 .filter(|e| e.get("spawn").is_some())
@@ -168,7 +179,7 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         }
     }
 
-    fn acp_profile(w: &World, name: &str, script: &Value) -> (Value, PathBuf, PathBuf) {
+    pub(crate) fn acp_profile(w: &World, name: &str, script: &Value) -> (Value, PathBuf, PathBuf) {
         let exe = w.bin.join("live-acp");
         write_exec(&exe, LIVE_ACP_PY);
         let (log, pid) = (
@@ -195,7 +206,12 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         (profile, log, pid)
     }
 
-    fn live_world(tag: &str, cases: &[&str], script: &Value, profile_extra: &Value) -> Live {
+    pub(crate) fn live_world(
+        tag: &str,
+        cases: &[&str],
+        script: &Value,
+        profile_extra: &Value,
+    ) -> Live {
         let w = World::new(tag);
         let (mut profile, log, pid) = acp_profile(&w, "chief", script);
         profile
@@ -212,6 +228,15 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
     }
 
     fn write_config(w: &World, cases: &[&str], chief: &Value, extra_roles: &str) {
+        write_chief(w, (cases, "acct-cos"), chief, extra_roles);
+    }
+
+    pub(crate) fn write_chief(
+        w: &World,
+        (cases, account): (&[&str], &str),
+        chief: &Value,
+        extra_roles: &str,
+    ) {
         let opened: Vec<String> = cases
             .iter()
             .map(|p| {
@@ -219,19 +244,19 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
             })
             .collect();
         let config = format!(
-            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", pollIntervalMs: 250, initialCases: [{}], seating: {{ roles: {{ chief: {{ mode: \"live\", surface: \"{TERMINAL}\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-cos\", cfg: {chief} }} }}{extra_roles} }} }} }} as never);\n",
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", pollIntervalMs: 250, initialCases: [{}], seating: {{ roles: {{ chief: {{ mode: \"live\", surface: \"{TERMINAL}\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"{account}\", cfg: {chief} }} }}{extra_roles} }} }} }} as never);\n",
             opened.join(", ")
         );
         fs::write(w.dir.join("telar.config.ts"), config).unwrap();
         w.telar().arg("check").assert().code(0);
     }
 
-    fn joined(w: &World) -> (HostSession, ManualClock) {
+    pub(crate) fn joined(w: &World) -> (HostSession, ManualClock) {
         let session = HostSession::open(world_watch_env(w)).unwrap().join_turns();
         (session, ManualClock::new(TimestampMs::new(1_000)))
     }
 
-    fn stop(mut session: HostSession, clock: &ManualClock) {
+    pub(crate) fn stop(mut session: HostSession, clock: &ManualClock) {
         let mut err = Vec::new();
         session.stop(clock, &mut err).unwrap();
         assert_eq!(String::from_utf8(err).unwrap(), "");
@@ -518,14 +543,14 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         HostGuard(child, lines)
     }
 
-    struct Zombie {
-        cfg: Value,
+    pub(crate) struct Zombie {
+        pub(crate) cfg: Value,
         release: PathBuf,
         reaped: PathBuf,
     }
 
     impl Zombie {
-        fn new(probe: &World) -> Self {
+        pub(crate) fn new(probe: &World) -> Self {
             let (release, reaped) = (
                 probe.dir.join("release.fifo"),
                 probe.dir.join("reaped.fifo"),
@@ -540,7 +565,7 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
             }
         }
 
-        fn reap(&self) {
+        pub(crate) fn reap(&self) {
             drop(OpenOptions::new().write(true).open(&self.release).unwrap());
             assert_eq!(fs::read(&self.reaped).unwrap(), b"");
         }
