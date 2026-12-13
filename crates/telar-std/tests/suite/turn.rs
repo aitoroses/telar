@@ -1,15 +1,18 @@
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
-    use telar_core::case::{CaseProgress, MissingNeed};
-    use telar_core::protocol::{CaseId, CheckId, RoleName, parse_exact_json};
+    use telar_core::case::{CaseProgress, MissingNeed, UnreadCaseMessage};
+    use telar_core::protocol::{
+        CaseId, CheckId, FactId, MessageKindName, RoleName, parse_exact_json,
+    };
+    use telar_core::seat::SeatId;
     use telar_core::world::TimestampMs;
     use telar_std::host::{
         CaseSeatStatus, CaseStatus, LAST_REPLY_MAX_CHARS, MAX_RUNNER_BACKOFF_MS, RunnerOp,
         RunnerReport, RunnerState, SeatRunnerState, SeatWork, StuckNotice, StuckReason,
         StuckTarget, ThreadSnapshot, ThreadStatus, Turn, TurnIdentity, TurnOutcome, TurnPhase,
         TurnRecord, WakeFailure, WakeKind, cap_last_reply, classify_case_status, decide_turn,
-        initial_turn_record, normalize_runner_failure, parse_runner_report,
+        initial_turn_record, normalize_runner_failure, parse_runner_report, pending_reads_summary,
         record_turn_wake_failure, resolve_stuck_role, runner_backoff_ms, stuck_notice_rendered,
     };
 
@@ -201,7 +204,7 @@ mod tests {
         ));
         assert!(matches!(
             classify_case_status(&actionable("lead"), |r| r == &lead, &[]),
-            CaseStatus::YourTurn(_)
+            CaseStatus::Idle { .. }
         ));
         let act_worker = actionable("worker");
         assert!(matches!(
@@ -563,6 +566,50 @@ mod tests {
             turn: Some(turn),
             last_reply: None,
         }
+    }
+
+    fn unread_to(roles: &[&str], to: &str) -> CaseProgress {
+        CaseProgress::Actionable {
+            roles: roles.iter().map(|r| RoleName::new(*r).unwrap()).collect(),
+            debts: Vec::new(),
+            unread_messages: vec![UnreadCaseMessage {
+                message: FactId::new("f-000009").unwrap(),
+                message_kind: MessageKindName::new("stuck-notice").unwrap(),
+                to_role: RoleName::new(to).unwrap(),
+                unread_seats: BTreeSet::from([SeatId::new("s-000002").unwrap()]),
+            }],
+            since_ms: TimestampMs::new(100),
+        }
+    }
+
+    #[test]
+    fn a_manual_role_with_only_a_read_is_never_your_turn() {
+        let manual = |r: &RoleName| r.as_str() != "worker";
+        let CaseStatus::Unread { reads, since_ms } =
+            classify_case_status(&unread_to(&["gardener"], "gardener"), manual, &[])
+        else {
+            panic!("expected Unread");
+        };
+        assert_eq!(since_ms, TimestampMs::new(100));
+        assert_eq!(
+            pending_reads_summary(&reads),
+            "gardener to read stuck-notice"
+        );
+        let mut again = reads[0].clone();
+        again.message = FactId::new("f-000010").unwrap();
+        assert_eq!(
+            pending_reads_summary(&[reads[0].clone(), again]),
+            "gardener to read stuck-notice"
+        );
+        let CaseStatus::Running(running) =
+            classify_case_status(&unread_to(&["gardener", "worker"], "gardener"), manual, &[])
+        else {
+            panic!("expected Running");
+        };
+        assert_eq!(
+            running.roles,
+            BTreeSet::from([RoleName::new("worker").unwrap()])
+        );
     }
 
     #[test]

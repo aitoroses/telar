@@ -1,5 +1,5 @@
 {
-  "crates/telar-cli/src/cli/lib/case_view.rs": 1168,
+  "crates/telar-cli/src/cli/lib/case_view.rs": 1155,
   "crates/telar-cli/src/cli/lib/case_view_test.rs": 1167,
   "crates/telar-cli/src/cli/lib/home.rs": 1966,
   "crates/telar-cli/src/cli/lib/host.rs": 1059,
@@ -7,7 +7,7 @@
   "crates/telar-cli/src/cli/lib/query.rs": 1179,
   "crates/telar-cli/src/cli/lib/runner_impl.rs": 1294,
   "crates/telar-cli/src/cli/lib/show.rs": 1144,
-  "crates/telar-cli/src/cli/lib/status_view.rs": 1357,
+  "crates/telar-cli/src/cli/lib/status_view.rs": 1354,
   "crates/telar-cli/tests/suite/acp_runtime.rs": 3703,
   "crates/telar-cli/tests/suite/adopt_cli.rs": 1461,
   "crates/telar-cli/tests/suite/cli_configuration.rs": 1031,

@@ -27,7 +27,10 @@ use telar_core::trail::{Entry, Seq, StoreError, StoredEntry};
 use telar_core::world::ManualClock;
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::process::{CommandRequest, ExitCode, ProcessPower};
-use telar_std::host::{CaseSeatStatus, CaseStatus, RunnerState, TurnRecord, classify_case_status};
+use telar_std::host::{
+    CaseSeatStatus, CaseStatus, RunnerState, TurnRecord, classify_case_status,
+    pending_reads_summary,
+};
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{
     CaseInputs, DataMode, StoryMode, case_with_data, missing_need_reason, story,
@@ -549,13 +552,7 @@ fn refine_case_status(
     };
     let seats = build_case_seat_statuses(engine.seats(), cid, viewer_seat, (&turns, &replies), cov);
     let status = classify_case_status(progress, |role| manual_roles.contains(role), &seats);
-    let running_turn_started_at = match &status {
-        CaseStatus::Running(a) => Some(a.since_ms),
-        CaseStatus::YourTurn(_)
-        | CaseStatus::Waiting { .. }
-        | CaseStatus::Idle { .. }
-        | CaseStatus::Stuck { .. } => None,
-    };
+    let running_turn_started_at = status.running_since();
     Some((
         case_status_to_doc(
             (home, engine),
@@ -684,12 +681,7 @@ fn actionable_status_doc(kind: &str, roles: &BTreeSet<RoleName>) -> CaseStatusDo
     CaseStatusDoc {
         kind: kind.to_owned(),
         roles: roles.iter().map(|r| r.as_str().to_owned()).collect(),
-        missing: None,
-        role: None,
-        seat: None,
-        thread: None,
-        reason: None,
-        last_reply: None,
+        ..CaseStatusDoc::default()
     }
 }
 
@@ -709,24 +701,19 @@ fn case_status_to_doc(
             append_missing_note(&mut text, transient_note);
             CaseStatusDoc {
                 kind: String::from("waiting"),
-                roles: Vec::new(),
                 missing: Some(text),
-                role: None,
-                seat: None,
-                thread: None,
                 reason: missing_need_reason(&missing),
-                last_reply: None,
+                ..CaseStatusDoc::default()
             }
         }
+        CaseStatus::Unread { reads, .. } => CaseStatusDoc {
+            kind: String::from("waiting"),
+            missing: Some(pending_reads_summary(&reads)),
+            ..CaseStatusDoc::default()
+        },
         CaseStatus::Idle { .. } => CaseStatusDoc {
             kind: String::from("idle"),
-            roles: Vec::new(),
-            missing: None,
-            role: None,
-            seat: None,
-            thread: None,
-            reason: None,
-            last_reply: None,
+            ..CaseStatusDoc::default()
         },
         CaseStatus::Stuck {
             role,
