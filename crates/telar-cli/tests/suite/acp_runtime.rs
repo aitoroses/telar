@@ -51,7 +51,7 @@ if turn_idx_path:
 
 turns = cfg.get("turns", [])
 script = turns[min(turn_idx, len(turns) - 1)] if turns else {}
-session_id = script.get("sessionId", "sess-default")
+session_id = script.get("sessionBySeat", {}).get(os.environ.get("TELAR_SEAT", ""), script.get("sessionId", "sess-default"))
 
 def read_unread(telar_bin=cfg.get("telarBin", "telar")):
     shown = subprocess.run([telar_bin, "show", "--json"], check=True, capture_output=True, text=True)

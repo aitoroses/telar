@@ -58,6 +58,21 @@ export interface RuntimeResumeCommand {
   readonly env?: Readonly<Record<string, string>> | undefined;
   readonly cwd?: string | undefined;
 }
+export type TranscriptSelector =
+  | {
+      readonly kind: "exact";
+      readonly root: string;
+      readonly rootEnv: string;
+      readonly relative: string;
+    }
+  | {
+      readonly kind: "dated";
+      readonly root: string;
+      readonly rootEnv: string;
+      readonly dir: string;
+      readonly prefix: string;
+      readonly suffix: string;
+    };
 export interface RuntimeSinceResult {
   readonly usage?: TokenUsage | undefined;
   readonly costUsd?: number | undefined;
@@ -122,7 +137,8 @@ export interface RuntimePlugin<
     profile: Profile<C>,
     session: SessionRef,
     workspace: string,
-  ) => string | undefined;
+    context?: { readonly cwd: string },
+  ) => string | TranscriptSelector | undefined;
   readonly resumeCmd?: (
     p: Profile<C>,
     s: SessionRef,
@@ -138,6 +154,7 @@ export interface RuntimePlugin<
     ws: string,
     afterMs: number,
     transcript?: string,
+    context?: { readonly cwd: string; readonly throughMs: number; readonly priorLines: number },
   ) => RuntimeSinceResult | undefined;
   readonly admitCfg: (raw: unknown) => RunnerOptionValidation<C>;
   readonly dispatch: (point: RtPt, args: unknown, powers?: WorldPowers) => unknown;
@@ -156,6 +173,22 @@ const isRec = (v: unknown): v is Readonly<Record<string, unknown>> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const str = (o: Readonly<Record<string, unknown>>, k: string): string | undefined =>
   typeof o[k] === "string" && o[k].length > 0 ? o[k] : undefined;
+const badCtx = (pt: RtPt): never => {
+  throw new RuntimeError("INVALID_INPUT", `${pt} context is invalid`);
+};
+const readCwd = (pt: RtPt, raw: unknown): { readonly cwd: string } | undefined => {
+  if (raw === undefined || raw === null) return undefined;
+  const cwd = isRec(raw) ? str(raw, "cwd") : undefined;
+  return cwd?.startsWith("/") ? { cwd } : badCtx(pt);
+};
+const readSinceCtx = (raw: unknown, afterMs: number) => {
+  const c = readCwd("runtime:since", raw);
+  if (!c || !isRec(raw)) return undefined;
+  const [through, prior] = [raw["throughMs"], raw["priorLines"]];
+  const ok = Number.isSafeInteger(prior) && typeof prior === "number" && prior >= 0;
+  if (!ok || typeof through !== "number" || !(through >= afterMs)) return badCtx("runtime:since");
+  return { cwd: c.cwd, throughMs: through, priorLines: prior };
+};
 const startDebts = (raw: unknown): readonly RunnerDebt[] => {
   try {
     return readDebts(raw, "runtime:start");
@@ -245,13 +278,17 @@ export function defineRuntime<const Id extends RuntimeId, C>(
       const context = Object.freeze({ seat, powers: view });
       return input.resumeCmd?.(profile, session, ws, context) ?? null;
     }
-    if (pt === "runtime:transcript-path")
-      return { path: input.transcriptPath?.(profile, session, ws) ?? null };
+    if (pt === "runtime:transcript-path") {
+      const ctx = readCwd(pt, a["context"]);
+      const found = input.transcriptPath?.(profile, session, ws, ctx);
+      return typeof found === "object" ? { selector: found } : { path: found ?? null };
+    }
     const afterMs = Number(a["afterMs"]);
     if (!Number.isFinite(afterMs))
       throw new RuntimeError("INVALID_INPUT", "afterMs must be a finite number");
     const tr = typeof a["transcript"] === "string" ? a["transcript"] : undefined;
-    return input.since?.(profile, session, ws, afterMs, tr) ?? null;
+    const ctx = readSinceCtx(a["context"], afterMs);
+    return input.since?.(profile, session, ws, afterMs, tr, ctx) ?? null;
   };
   return Object.freeze({ ...input, admitCfg, dispatch });
 }

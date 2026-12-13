@@ -1,8 +1,9 @@
 use super::acp_client::build_evidence;
+use super::attach_transcript::{AttachEnv, TranscriptPlan, physical_cwd};
 use super::config::{HostConfig, ProfileConfig};
 use super::context::{Context, seat_address};
 use super::draft::{OpenedTrail, TrailMode, close_plugins, engine_err, open_trail_with};
-use super::home::{CliEnv, InstallationHome, files_for_dir};
+use super::home::{CliEnv, InstallationHome};
 use super::host::{load_host_state, mint_clock_power};
 use super::host_runner::{attach_ok, granted_process};
 use super::refusal::render_refusal;
@@ -18,13 +19,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use telar_core::protocol::{CaseId, CasesSpec, NonEmptyString, data_map_to_value};
 use telar_core::seat::{SeatId, SeatKey, SeatPhase, SeatRecord};
 use telar_core::trail::{Work, WorkOutcome};
 use telar_core::world::Clock;
-use telar_powers::files::FilesError;
 use telar_powers::process::{CommandRequest, ExitCode, current_pid};
 use telar_scenario::plugin::PluginHost;
 use telar_std::host::{SeatRef, format_utc_iso, recorded_ref};
@@ -227,10 +227,32 @@ fn run_held(
     let ws = ac.home.ensure_seat_root(ac.sid.as_str())?.work;
     let ws = ws.display().to_string();
     let base = json!({ "runtime": p.runtime, "profile": pv, "session": sess, "workspace": ws });
-    exec_attach(ac, t, at, (&base, hold))?;
+    let cmd = surface_command(ac, t, at, &base)?;
+    let plan = plan_transcript(ac, t, &base, &cmd)?;
+    exec_attach(ac, t, cmd, hold)?;
     let _locked = authorized(ac, t, hold.pid)?;
     let ended = ac.wall.now_utc_ms().as_i64();
-    record_attach_work(ac, t, (&p, &sess), (&base, after, ended))
+    record_attach_work(ac, t, (&p, &sess), (&base, after, ended), &plan)
+}
+
+fn plan_transcript(
+    ac: &AttachCtx<'_>,
+    t: &OpenedTrail,
+    base: &Value,
+    cmd: &AttachCmd,
+) -> Result<TranscriptPlan, String> {
+    let cwd = cmd.cwd.as_deref().and_then(physical_cwd);
+    let mut args = base.clone();
+    if let (Some(m), Some(c)) = (args.as_object_mut(), &cwd) {
+        m.insert(String::from("context"), json!({ "cwd": c }));
+    }
+    let reply = ac.call(t, "runtime:transcript-path", args)?;
+    let profile = base.pointer("/profile/cfg/env");
+    let env = AttachEnv {
+        profile,
+        command: &cmd.env,
+    };
+    Ok(TranscriptPlan::before_launch(&reply, cwd, &env))
 }
 
 fn authorized(ac: &AttachCtx<'_>, t: &mut OpenedTrail, pid: u32) -> Result<SeatGuard, String> {
@@ -239,12 +261,12 @@ fn authorized(ac: &AttachCtx<'_>, t: &mut OpenedTrail, pid: u32) -> Result<SeatG
     attach_ok(&t.engine, ac.home, ac.sid).map(|()| locked)
 }
 
-fn exec_attach(
+fn surface_command(
     ac: &AttachCtx<'_>,
-    t: &mut OpenedTrail,
+    t: &OpenedTrail,
     (sref, surface): (&SeatRef, &str),
-    (base, hold): (&Value, &mut SeatHoldFile),
-) -> Result<(), String> {
+    base: &Value,
+) -> Result<AttachCmd, String> {
     let mut resume = base.clone();
     if let Some(m) = resume.as_object_mut() {
         m.insert(String::from("seat"), json!(sref));
@@ -256,20 +278,31 @@ fn exec_attach(
     let (cfg, ws) = (ac.surface_cfg(Some(surface)), base.get("workspace"));
     let sa = json!({ "surface": surface, "cfg": cfg, "seat": sref, "session": base.get("session"), "workspace": ws, "resumeCmd": res });
     let raw = ac.call(t, "surface:attach", sa)?;
-    let cmd: AttachCmd = serde_json::from_value(raw.get("command").cloned().unwrap_or(Value::Null))
-        .map_err(|e| format!("INVALID_SURFACE: {e}"))?;
+    let mut cmd: AttachCmd =
+        serde_json::from_value(raw.get("command").cloned().unwrap_or(Value::Null))
+            .map_err(|e| format!("INVALID_SURFACE: {e}"))?;
     if raw.get("mode").and_then(Value::as_str) != Some("inherited-tty") || cmd.executable.is_empty()
     {
         return Err(String::from("INVALID_SURFACE: needs inherited-tty mode"));
     }
+    let ws = ws.and_then(Value::as_str).unwrap_or(".");
+    cmd.cwd.get_or_insert_with(|| ws.to_owned());
+    Ok(cmd)
+}
+
+fn exec_attach(
+    ac: &AttachCtx<'_>,
+    t: &mut OpenedTrail,
+    cmd: AttachCmd,
+    hold: &mut SeatHoldFile,
+) -> Result<(), String> {
     let seat_env = (
         String::from("TELAR_SEAT"),
         format!("{}/{}", ac.cfg.name, ac.sid),
     );
-    let cwd = cmd.cwd.as_deref().or_else(|| ws.and_then(Value::as_str));
     let req = CommandRequest::new(&cmd.executable, cmd.args.clone())
         .with_env(cmd.env.into_iter().chain([seat_env]).collect())
-        .with_cwd(PathBuf::from(cwd.unwrap_or(".")));
+        .with_cwd(PathBuf::from(cmd.cwd.unwrap_or_default()));
     let power = granted_process(&cmd.executable, &cmd.args)?;
     let mut on_spawn = |child| {
         hold.child_pid = Some(child);
@@ -279,23 +312,6 @@ fn exec_attach(
     };
     let ran = power.attach_to_inherited(&req, &mut on_spawn);
     ran.map(drop).map_err(|e| format!("ATTACH_FAILED: {e}"))
-}
-
-fn read_transcript(
-    ac: &AttachCtx<'_>,
-    t: &OpenedTrail,
-    base: &Value,
-) -> Result<Option<String>, String> {
-    let tv = ac.call(t, "runtime:transcript-path", base.clone())?;
-    let tp = tv.get("path").and_then(Value::as_str).map(Path::new);
-    let Some((dir, name)) = tp.and_then(|p| Some((p.parent()?, p.file_name()?.to_str()?))) else {
-        return Ok(None);
-    };
-    match files_for_dir(dir)?.read_to_string(name) {
-        Ok(raw) => Ok(Some(raw)),
-        Err(FilesError::NotFound { .. }) => Ok(None),
-        Err(err) => Err(format!("TRANSCRIPT_ERROR: {err}")),
-    }
 }
 
 fn attach_cases(t: &OpenedTrail, sid: &SeatId) -> Vec<CaseId> {
@@ -312,9 +328,15 @@ fn record_attach_work(
     trail: &mut OpenedTrail,
     (prof, sess): (&ProfileConfig, &str),
     (base, after, ended): (&Value, i64, i64),
+    plan: &TranscriptPlan,
 ) -> Result<(), String> {
-    let tr = read_transcript(ac, trail, base)?;
-    let args = json!({ "runtime": prof.runtime, "profile": base.get("profile"), "session": sess, "workspace": base.get("workspace"), "afterMs": after, "transcript": tr });
+    let (tr, interval) = plan.after_exit()?;
+    let mut args = json!({ "runtime": prof.runtime, "profile": base.get("profile"), "session": sess, "workspace": base.get("workspace"), "afterMs": after, "transcript": tr });
+    if let (Some(m), Some((cwd, lines))) = (args.as_object_mut(), interval) {
+        let through = ended.max(after);
+        let ctx = json!({ "cwd": cwd, "throughMs": through, "priorLines": lines });
+        m.insert(String::from("context"), ctx);
+    }
     let sv = ac.call(trail, "runtime:since", args)?;
     let ne = |s: &str| NonEmptyString::new(s).map_err(|err| format!("ATTACH_FAILED: {err}"));
     let work = Work {

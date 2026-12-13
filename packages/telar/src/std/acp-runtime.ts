@@ -1,6 +1,8 @@
 import { parseIsoUtc } from "../iso.js";
 import { defineRuntime, type RuntimePlugin, type TokenUsage } from "../runtime.js";
 import type { StandardSchema } from "../standard-schema.js";
+import { LAYOUT_ROOT_ENV, type TranscriptLayout, isLayout } from "./acp-transcripts.js";
+import { intervalRows, layoutSelector } from "./acp-transcripts.js";
 
 export const ACP_RUNTIME_ID = "telar.std/runtime/acp/1";
 export interface AcpModelPrice {
@@ -17,6 +19,7 @@ export interface AcpRuntimeCfg {
   readonly model?: string | undefined;
   readonly pricing?: Readonly<Record<string, AcpModelPrice>> | undefined;
   readonly transcriptDir?: string | undefined;
+  readonly transcriptLayout?: "claude-project" | "codex-rollout" | undefined;
   readonly resumeCmd?: readonly string[] | undefined;
   readonly timeoutMs?: number | undefined;
 }
@@ -33,6 +36,7 @@ const KEYS = new Set([
   "model",
   "pricing",
   "transcriptDir",
+  "transcriptLayout",
   "resumeCmd",
   "timeoutMs",
 ]);
@@ -52,6 +56,14 @@ function checkMap<T>(raw: unknown, k: string, fn: (v: unknown) => T | undefined)
     v[ek] = val;
   }
   return { v };
+}
+
+function checkLayout(tl: unknown, td: unknown, env: Readonly<Record<string, string>> | undefined) {
+  if (tl === undefined) return undefined;
+  if (!isLayout(tl)) return bad(["transcriptLayout"], '"claude-project" or "codex-rollout"');
+  if (td !== undefined) return bad(["transcriptLayout"], "not with transcriptDir");
+  const rootEnv = LAYOUT_ROOT_ENV[tl];
+  return env?.[rootEnv]?.startsWith("/") ? undefined : bad(["env", rootEnv], "absolute path");
 }
 
 const optNum = (v: unknown): v is number | undefined => v === undefined || isNum(v);
@@ -85,13 +97,17 @@ const acpCfgSchema: StandardSchema<AcpRuntimeCfg> = {
       if (pr && "issues" in pr) return pr;
       if (m !== undefined && !isStr(m)) return bad(["model"], "string");
       if (td !== undefined && !isStr(td)) return bad(["transcriptDir"], "string");
+      const tl = raw["transcriptLayout"];
+      const layoutBad = checkLayout(tl, td, env?.v);
+      if (layoutBad) return layoutBad;
       if (tm !== undefined && !isTimeoutMs(tm))
         return bad(["timeoutMs"], `integer from ${MIN_TIMEOUT_MS} to ${MAX_TIMEOUT_MS}`);
       const [args, model] = [okA ? a : undefined, isStr(m) ? m : undefined];
       const transcriptDir = isStr(td) ? td : undefined;
       const timeoutMs = isTimeoutMs(tm) ? tm : undefined;
       const value = { executable: ex, args, env: env?.v, pricing: pr?.v, model, transcriptDir };
-      return { value: { ...value, timeoutMs, ...(okR ? { resumeCmd: rc } : {}) } };
+      const layout = isLayout(tl) ? { transcriptLayout: tl } : {};
+      return { value: { ...value, ...layout, timeoutMs, ...(okR ? { resumeCmd: rc } : {}) } };
     },
   },
 };
@@ -130,32 +146,39 @@ function priceTurn(raw: unknown, currentModel: string | undefined, cfg: AcpRunti
     const fallbackModel = currentModel ?? pickStr(raw, "model") ?? cfg.model;
     if (!rows.length && isRec(raw["usage"])) rows.push([fallbackModel, raw["usage"]]);
   }
+  return sumRows(rows, cfg, false);
+}
+
+function rowTokens(r: Rec): number[] {
+  const [i, o] = [num(r, "inputTokens", "input_tokens"), num(r, "outputTokens", "output_tokens")];
+  const cr = num(r, "cachedReadTokens", "cachedInputTokens", "cache_read_input_tokens");
+  const ttl = isRec(r["cache_creation"]) ? r["cache_creation"] : {};
+  const [w5m, w1h] = [num(ttl, "ephemeral_5m_input_tokens"), num(ttl, "ephemeral_1h_input_tokens")];
+  const total = num(r, "cachedWriteTokens", "cacheWriteInputTokens", "cache_creation_input_tokens");
+  const th = num(r, "thoughtTokens", "reasoningOutputTokens", "thinking_tokens");
+  return [i, o, cr, Math.max(total, w5m + w1h), th, w1h];
+}
+
+function rowCost(model: string | undefined, t: number[], cfg: AcpRuntimeCfg, strict: boolean) {
+  const [i = 0, o = 0, cr = 0, cw = 0, , w1h = 0] = t;
+  const b = model?.split("[")[0] ?? "";
+  const p = model && cfg.pricing ? (cfg.pricing[model] ?? cfg.pricing[b]) : undefined;
+  if (!p || (w1h > 0 && p.cacheWrite1h === undefined)) return undefined;
+  const unrated = (cr > 0 && p.cacheRead === undefined) || (cw > w1h && p.cacheWrite === undefined);
+  if (strict && unrated) return undefined;
+  const writes = (cw - w1h) * (p.cacheWrite ?? 0) + w1h * (p.cacheWrite1h ?? 0);
+  return (i * p.input + o * p.output + cr * (p.cacheRead ?? 0) + writes) / 1e6;
+}
+
+function sumRows(rows: readonly [string | undefined, Rec][], cfg: AcpRuntimeCfg, strict: boolean) {
   const t = [0, 0, 0, 0, 0, 0];
-  let [cost, ok] = [0, rows.length > 0];
+  let [cost, ok]: [number, boolean] = [0, rows.length > 0];
   for (const [model, r] of rows) {
-    const [i, o] = [num(r, "inputTokens", "input_tokens"), num(r, "outputTokens", "output_tokens")];
-    const cr = num(r, "cachedReadTokens", "cachedInputTokens", "cache_read_input_tokens");
-    const ttl = isRec(r["cache_creation"]) ? r["cache_creation"] : {};
-    const [w5m, w1h] = [
-      num(ttl, "ephemeral_5m_input_tokens"),
-      num(ttl, "ephemeral_1h_input_tokens"),
-    ];
-    const total = num(
-      r,
-      "cachedWriteTokens",
-      "cacheWriteInputTokens",
-      "cache_creation_input_tokens",
-    );
-    const cw = Math.max(total, w5m + w1h);
-    const th = num(r, "thoughtTokens", "reasoningOutputTokens", "thinking_tokens");
-    [i, o, cr, cw, th, w1h].forEach((n, k) => (t[k] = (t[k] ?? 0) + n));
-    const b = model?.split("[")[0] ?? "";
-    const p = model && cfg.pricing ? (cfg.pricing[model] ?? cfg.pricing[b]) : undefined;
-    if (!p || (w1h > 0 && p.cacheWrite1h === undefined)) ok = false;
-    else {
-      const writes = (cw - w1h) * (p.cacheWrite ?? 0) + w1h * (p.cacheWrite1h ?? 0);
-      cost += (i * p.input + o * p.output + cr * (p.cacheRead ?? 0) + writes) / 1e6;
-    }
+    const rt = rowTokens(r);
+    rt.forEach((n, k) => (t[k] = (t[k] ?? 0) + n));
+    const c = rowCost(model, rt, cfg, strict);
+    if (c === undefined) ok = false;
+    else cost += c;
   }
   const usage: TokenUsage = {
     input: t[0] ?? 0,
@@ -236,6 +259,14 @@ function readErrorRetryAfter(
   );
 }
 
+function priceRows(
+  rows: readonly { model: string | undefined; token_count: Rec }[],
+  cfg: AcpRuntimeCfg,
+) {
+  const p = priceTurn({ _meta: { quota: { model_usage: rows } } }, undefined, cfg);
+  return { usage: p.hasUsage ? p.usage : undefined, costUsd: p.costUsd };
+}
+
 function parseSince(tr: string | undefined, afterMs: number, cfg: AcpRuntimeCfg) {
   if (!tr) return undefined;
   const rows: { model: string; token_count: Rec }[] = [];
@@ -254,9 +285,7 @@ function parseSince(tr: string | undefined, afterMs: number, cfg: AcpRuntimeCfg)
     const m = (isStr(msg["model"]) && msg["model"]) || cfg.model || "";
     if (isRec(msg["usage"])) rows.push({ model: m, token_count: msg["usage"] });
   }
-  if (!rows.length) return undefined;
-  const p = priceTurn({ _meta: { quota: { model_usage: rows } } }, undefined, cfg);
-  return { usage: p.hasUsage ? p.usage : undefined, costUsd: p.costUsd };
+  return rows.length ? priceRows(rows, cfg) : undefined;
 }
 
 export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = defineRuntime({
@@ -314,8 +343,13 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
     }
     return { kind: "done", session: session ?? "", text, usage, costUsd };
   },
-  transcriptPath: ({ cfg }, session) =>
-    cfg.transcriptDir ? `${cfg.transcriptDir.replace(/\/+$/, "")}/${session}.jsonl` : undefined,
+  transcriptPath({ cfg }, session, _ws, context) {
+    const layout: TranscriptLayout | undefined = cfg.transcriptLayout;
+    if (layout) return context && layoutSelector(layout, cfg.env, session, context.cwd);
+    return cfg.transcriptDir
+      ? `${cfg.transcriptDir.replace(/\/+$/, "")}/${session}.jsonl`
+      : undefined;
+  },
   resumeCmd({ cfg }, session, workspace) {
     if (!cfg.resumeCmd?.length) return undefined;
     const [executable, ...args] = cfg.resumeCmd.map((p) =>
@@ -323,5 +357,16 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
     );
     return executable ? { executable, args, env: cfg.env, cwd: workspace } : undefined;
   },
-  since: ({ cfg }, _s, _w, afterMs, transcript) => parseSince(transcript, afterMs, cfg),
+  since({ cfg }, session, _w, afterMs, transcript, context) {
+    if (!cfg.transcriptLayout) return parseSince(transcript, afterMs, cfg);
+    if (!context || transcript === undefined) return undefined;
+    const iv = intervalRows(cfg.transcriptLayout, transcript, session, afterMs, context, cfg.model);
+    if (!iv || iv.length === 0) return undefined;
+    const { usage, costUsd } = sumRows(
+      iv.map((r) => [r.model, r.token_count]),
+      cfg,
+      true,
+    );
+    return { usage, costUsd };
+  },
 });
