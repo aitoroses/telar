@@ -1,6 +1,6 @@
 # ACP Runtime Cutover on the Installation (#544 Parts 2-6, Part 9 P4 and P11)
 
-This record proves [telar#544](https://github.com/aitoroses/telar/issues/544) Parts 2, 3, 4, 5, 6a, 6b and 6c on the running installation, after its reviewer, builder, verifier and lead roles move from the bb runner (`guild/runner/bb/1`) to the guild ACP runtime (`guild/runtime/acp/1`). The cutover started on guild v0.49.0 and telar 6.26.0 and ended on guild v0.57.4 and telar 6.31.3, after the engine fixes it found. [Part 9 P4](#part-9-p4-every-automated-role-on-the-runtime-2026-12-13) then moved the architect and the chief of staff, and seated the dormant roles, on guild v0.58.0 to v0.58.2 and telar 6.35.1 to 6.35.3. It proves the bb surface with a real User exchange and attach. [Part 9 P11](#part-9-p11-the-installation-without-the-bb-runner-telar-6400-guild-v0624) repeats those proofs on guild v0.62.4 and telar 6.40.0, the first release with no bb runner. Every output below comes from the running installation, never a scenario. The one exception is P4's staged config patches, which were checked on scratch copies before the operator applied them. `$HOME` is normalized to `~`, and no machine or account holder is named.
+This record proves [telar#544](https://github.com/aitoroses/telar/issues/544) Parts 2, 3, 4, 5, 6a, 6b and 6c on the running installation, after its reviewer, builder, verifier and lead roles move from the bb runner (`guild/runner/bb/1`) to the guild ACP runtime (`guild/runtime/acp/1`). The cutover started on guild v0.49.0 and telar 6.26.0 and ended on guild v0.57.4 and telar 6.31.3, after the engine fixes it found. [Part 9 P4](#part-9-p4-every-automated-role-on-the-runtime-2026-12-13) then moved the architect and the chief of staff, and seated the dormant roles, on guild v0.58.0 to v0.58.2 and telar 6.35.1 to 6.35.3. It proves the bb surface with a real User exchange and attach. [Part 9 P11](#part-9-p11-the-installation-without-the-bb-runner-telar-6400-guild-v0624) repeats those proofs on guild v0.62.4 and telar 6.40.0, the first release with no bb runner. Every output in the sections before the [final verification](#final-verification-544-parts-0-9-2026-12-13) comes from the running installation, never a scenario; the final verification labels each output as installation, scenario or historical. The one exception is P4's staged config patches, which were checked on scratch copies before the operator applied them. `$HOME` is normalized to `~`, and no machine or account holder is named.
 
 The installation config lives on the host, outside every repository. Seats never edit it: each change below was applied on the host by the User's conductor session, which ran the host-only checks and returned their output. Seats checked everything else with telar verbs (`telar case`, `telar status --json`, `telar replay`). Two exceptions are named where they happen: the rebound builder seat ran `telar check` once to fill its empty release cache, and it read two evidence logs the conductor session wrote on the host. In P4 the builder also read the trail, the host's pass log, seat files and native transcripts read-only, and the operator's logs.
 
@@ -71,12 +71,12 @@ REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 666 cases, 26435 entr
 | 7 | The User attaches from the terminal surface, waiting | Installation: [Part 7](#part-7-on-the-installation-terminal-attach-waiting-and---now), seqs 26631 to 26634 | met after the `resumeCmd` config fix |
 | 7 | The User attaches from the terminal surface with `--now` | Installation: [Part 7](#part-7-on-the-installation-terminal-attach-waiting-and---now), seqs 26662 to 26665 | met |
 | 7 | The User talks to the seat and closes it | Installation: [Part 7](#part-7-on-the-installation-terminal-attach-waiting-and---now), both markers, both exits 0 | met |
-| 7 | The trail shows the attached turn with its cost | Installation: seqs 26633 and 26664 have no readings | **open**: attach rows are unpriced, and no pricing change is in flight |
+| 7 | The trail shows the attached turn with its cost | Installation: seqs 26633 and 26664 have no readings | **open**: both attach rows are unpriced; both modes rerun after c-000684 is rolled out |
 | 7 | The seat continues on the same session | Installation: seqs 26645 and 26673 on B1, both markers recalled | met |
 | 8 | The chief runs in `live` mode on its configured surface | Installation: [Part 8](#part-8-on-the-installation-the-chiefs-orderly-restart), config and seat file | met |
 | 8 | The chief survives a host restart | Installation: [Part 8](#part-8-on-the-installation-the-chiefs-orderly-restart); Historical: [P11 S1](#s1-guild-v0622-to-v0624-with-the-chiefs-orderly-restart-1322-utc) | met; the post-restart rows are shown through the seat file |
 | 9 | bb shows the inbox through the surface port | Installation: [Part 5](#part-5-on-the-installation-an-ask-correlated-by-id) and [Part 9](#part-9-on-the-installation-the-runner-code-is-gone) | met |
-| 9 | bb attaches through the surface port | Historical: [P11 S5](#s5-a-user-exchange-and-attach-from-bb-d5); bb's attach is the terminal surface's, proven in Part 7 on 6.41.0 | met |
+| 9 | bb attaches through the surface port | Historical: [P11 S5](#s5-a-user-exchange-and-attach-from-bb-d5), on 6.40.0 and v0.62.4 | **open**: one bb attach on the current release, in the same operator session as the Part 7 reruns |
 | 9 | The bb runner's code is gone | Installation: [Part 9](#part-9-on-the-installation-the-runner-code-is-gone); Historical: telar-guild#316 | met |
 
 ### Part 0: the adapters at today's versions
@@ -342,13 +342,26 @@ The trail for s-000622 over both runs (`work-recorded` and `seat-bound` rows, th
 
 Every row is on session B1. In W, the hold came first. The running turn 8 then ended `done`, and only after that did the attach row start. In N, the hold came first and turn 10 was recorded `cancelled`, with the attach row starting 3 s later. After each release the seat continued on B1. Turn 9 came from the operator's continue word, 2 minutes 22 s after the release. Turn 11 started 1.7 s after the release, on a word sent before the run. In each, this seat named the marker from session memory in a word to the lead (seqs 26638 and 26666), and the operator compared it with the marker typed: both matched. This seat read no transcript and no log before naming them.
 
-The two attach rows carry no readings and so no `usd`. telar reads an attach's cost from the transcript at `cfg.transcriptDir`. A Claude turn seat's transcript lives under its own worktree path, which a profile cannot name, so the host has no transcript to price. Outcome c-000668 set out to price these attaches ([#679](https://github.com/aitoroses/telar/pull/679)). It was stopped unmerged: its readings reproduced charges priced from ambiguous evidence, which its contract forbids.
+The two attach rows carry no readings and so no `usd`. telar reads an attach's cost from the transcript at `cfg.transcriptDir`. A Claude turn seat's transcript lives under its own worktree path, which a profile cannot name, so the host has no transcript to price. Outcome c-000668 set out to price these attaches ([#679](https://github.com/aitoroses/telar/pull/679)). It was stopped unmerged: its readings reproduced charges priced from ambiguous evidence, which its contract forbids. Its successor, c-000684, is in flight. After its release and rollout, one operator session repeats both attaches on a turn seat, and this section adds each priced row next to its transcript.
 
 Deviation: on the first resume in the seat worktree, Claude showed its folder-trust prompt, and the User answered it before typing. The background turns never showed this prompt.
 
 ### Part 8 on the installation: the chief's orderly restart
 
-At 16:23:25 UTC the operator stopped the host in order, under P11's young-turn rule: the lead and this builder had turns younger than 180 s. The chief's seat file (`c665-o8.log`):
+At 16:23:25 UTC the operator stopped the host in order, under P11's young-turn rule: the lead and this builder had turns younger than 180 s. The operator's script (`c665-o8.sh`), after the quiet-point wait of P11's `p11-host-b.sh`, with `S=~/.local/state/telar/telar`:
+
+```sh
+date -u +%FT%TZ; jq -c '{lastState,activePgid,completedTurns,profileSessions}' $S/seats/s-000475.json
+systemctl --user stop telar-host; date -u +%FT%TZ
+systemctl --user show telar-host -p ActiveState -p ExecMainCode -p ExecMainStatus
+flock -n "$S/host.lock" true && echo host.lock free
+systemctl --user start telar-host; echo "started $(date -u +%FT%TZ)"; sleep 10
+date -u +%FT%TZ; jq -c '{lastState,activePgid,completedTurns,profileSessions}' $S/seats/s-000475.json
+telar -i telar status --json | jq -c '.instances[0] | {host,telarVersion,installVersion}'
+telar -i telar replay 2>&1 | tail -1
+```
+
+Its output (`c665-o8.log`), with the chief's sessions aliased:
 
 ```text
 2026-12-13T16:23:25Z
@@ -365,7 +378,13 @@ started 2026-12-13T16:23:28Z
 REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 666 cases, 26530 entries
 ```
 
-The live chief got a new adapter group on the same sessions. The installation config seats it `mode: "live"` with `surface: "guild/surface/bb/1"`. After the restart, the chief answered the operator's prompt on this case (`conversation-answered`: "The chief received the operator's prompt after the 16:23:28 UTC host restart."). At 16:48 UTC its seat file showed `completedTurns` 109 on the same adapter group and the same sessions:
+The live chief got a new adapter group on the same sessions. The installation config seats it `mode: "live"` with `surface: "guild/surface/bb/1"`. After the restart, the chief answered the operator's prompt on this case (`conversation-answered`: "The chief received the operator's prompt after the 16:23:28 UTC host restart."). This builder read the chief's seat file read-only at 16:48:00 UTC, on telar 6.41.0 and guild v0.63.0:
+
+```sh
+jq -c '{lastState,activePgid,completedTurns,profileSessions}' ~/.local/state/telar/telar/seats/s-000475.json
+```
+
+It showed `completedTurns` 109 on the same adapter group and the same sessions:
 
 ```text
 {"lastState":"idle","activePgid":2643376,"completedTurns":109,"profileSessions":{"guild/runtime/acp/1@astra":"<CA>","guild/runtime/acp/1@claude-primary":"<CC>"}}
@@ -394,7 +413,17 @@ RED_RUNNER: runner "guild/runner/bb/1" was removed`,ng=`S
 
 ### Closing window
 
-The operator's last block, at 2026-12-13T16:46:08Z:
+The operator's last block, at 2026-12-13T16:46:08Z, is block S of the script, run from the installation's config directory:
+
+```sh
+date -u +%FT%TZ; telar --version
+telar status --json | jq -c '.instances[] | {name,host,telarVersion,installVersion,heldSeats}'
+grep -o 'telar-guild@v[0-9.]*' telar.lock | sort -u
+telar check --all 2>&1 | tail -2
+telar replay -i telar 2>&1 | tail -1
+```
+
+Its output, in which the end block's `check` printed only its last line:
 
 ```text
 telar 6.41.0
@@ -404,13 +433,24 @@ telar     ok      -
 REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 669 cases, 26676 entries
 ```
 
-The window ran from 15:55 to 16:46 UTC on telar 6.41.0 and guild v0.63.0, with no upgrade, so it is one evidence window. The Part 6 verifier row came later on the same release: the operator read seq 26753 after the window closed, and the lead matched it with the reading's case cost (`telar case c-000671`: 1 turn, 0.1834 USD, known). Its only config change was the `resumeCmd` the operator added for Part 7.
+The window ran from 15:55 to 16:46 UTC on telar 6.41.0 and guild v0.63.0, with no upgrade, so it is one evidence window. Its only config change was the `resumeCmd` the operator added for Part 7.
+
+The Part 6 verifier row came later on the same release. The operator read seq 26753 from the trail after the window closed, and the lead relayed its fields. The command that read it is not in the operator's logs, so the next operator session reruns the [P11 work-row query](#s2-every-automated-role-on-the-runtime) for seq 26753. This builder checked the row against its reading's case cost at 17:17 UTC, with telar 6.41.0 and guild v0.63.0 installed:
+
+```sh
+telar -i telar case c-000671 --json | jq -c '{title, protocol, state, parent, cost}'
+```
+
+```text
+{"title":"verifier reading of c-000668 · Price terminal attaches for Claude worktrees and Codex dated sessions","protocol":"reading","state":"ready","parent":"c-000668","cost":{"known":true,"usd":0.18343140000000002,"reason":null,"turns":1,"unknownTurns":0,"sharedTurns":0}}
+```
 
 ### Verdict
 
-Not passed. Of the 29 clauses, 28 are met. One stays open:
+Not passed. Of the 29 clauses, 27 are met. Two stay open, and one operator session closes both after c-000684's release and rollout:
 
-- **Part 7, the attached turn's cost:** both attach rows are recorded on the right session with no `usd`. A Claude turn seat's transcript lives under its own worktree, which no profile `cfg.transcriptDir` can name. The last attempt was outcome c-000668 ([#679](https://github.com/aitoroses/telar/pull/679), unmerged), which was to price terminal attaches for Claude worktrees and Codex dated sessions. It was stopped by escalation because its readings kept finding paths that priced malformed or ambiguous transcripts: unusable Claude identities, contradictory Codex repeats, null counters priced as zero, skipped blank records, and a charge doubled by an unidentified usage row. A future pricing outcome can start from #679 and those findings. The clause stays open until a pricing change is released, rolled out and shown by one priced attach.
+- **Part 7, the attached turn's cost:** both attach rows are recorded on the right session with no `usd`. A Claude turn seat's transcript lives under its own worktree, which no profile `cfg.transcriptDir` can name. The first attempt to price it, outcome c-000668 ([#679](https://github.com/aitoroses/telar/pull/679), unmerged), was stopped by escalation because its readings kept finding paths that priced malformed or ambiguous transcripts: unusable Claude identities, contradictory Codex repeats, null counters priced as zero, skipped blank records, and a charge doubled by an unidentified usage row. Its successor, c-000684, is in flight. The clause closes when the waiting and the `--now` attach each record a priced row that matches its transcript.
+- **Part 9, bb attach on the current release:** the launch gate changed in 6.41.0, and no attach selected `guild/surface/bb/1` on this release. The clause closes with one bb attach (hold, exchange, release) in the same operator session.
 
 Deviations, none of which fails a clause:
 
