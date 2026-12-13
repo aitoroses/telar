@@ -969,6 +969,21 @@ Neither role has been seated on this installation, and its retro and garden sett
 
 The operator applied step 4a at 03:31:09 UTC. Its output was `CHECKED`, the host was ok, and `seating` had no `runner` line. The trail adopted it at 03:31:11.414 UTC as `spec-adopted` (seq 19486), with roster `217d2433` and the cases hash unchanged. No area, area-architect or topic seat has been bound since then.
 
+### Step 3, first attempt: the host does not stop in order (03:53 UTC)
+
+Before the stop, the operator set a drop-in with `KillMode=mixed` on the host unit, so that a stop signals only the host process. `systemctl --user show telar-host -p KillMode` printed `KillMode=mixed`. At 03:53:52 UTC no seat was working and the chief was idle with `activePgid` 3437823. Its last prompt, C1 turn 5, had ended `done` at 03:53:26 UTC. The operator ran `systemctl --user stop telar-host`:
+
+```text
+ExecMainCode=2 ExecMainStatus=15
+telar-host.service: Killing process 3437823 (npm exec @agent) with signal SIGKILL.
+telar-host.service: Killing process 3437891 (claude) with signal SIGKILL.
+Stopped telar-host.service - telar host (all registered instances).
+```
+
+The unit runs `telar host --all`. SIGTERM killed it (`ExecMainStatus=15`, exit by signal) instead of making it park the chief's adapter and exit `0`. Because the host was gone, `KillMode=mixed` then SIGKILLed the adapter group, 7 ms later by the journal. The seat file kept `activePgid` 3437823. `host.lock` was free.
+
+After `systemctl --user start telar-host`, the new host found the group gone, cleared the marker and reopened the chief on a new adapter group, 3659596, started at 03:53:54 UTC. The session was the same, C1. The host was ok on telar 6.35.1 and guild v0.58.0, and replay printed `REPLAY_OK` with 515 cases. No turn was in flight, so no work was cut. This is not the orderly restart that D2 requires. See [`telar host --all` dies on SIGTERM](#telar-host---all-dies-on-sigterm). Steps 5 to 7 are held.
+
 ## Failures
 
 ### Reviewer turn timed out after 60 s (change 2 reverted)
@@ -1058,3 +1073,7 @@ An agent that asks the User after reading the word that prompted it, which is th
 At the step-1 stop of [Part 9 P4](#part-9-p4-every-automated-role-on-the-runtime-2026-12-13), the 6.33.0 host stopped one second into a lead turn. The trail has no `work-recorded` row for that turn, and its model call (0.0633 USD at the configured rates) is not charged anywhere. The next turn on the same session did the work, so no debt was lost. Two earlier stops also cut a runtime turn ([Upgrade to telar 6.31.3 and guild v0.57.4](#upgrade-to-telar-6313-and-guild-v0574), [Changes 6 and 7 applied](#changes-6-and-7-applied)). Each later step records whether it stops the host with a turn in flight.
 
 The likely cause is the host's supervisor, not telar. The host runs as a systemd user unit with `KillMode=control-group`. On `systemctl --user stop` or `restart`, systemd sends SIGTERM to every process in the unit at once, including each ACP adapter's process group, instead of only to `telar host`. The adapter dies beside the host, so the host cannot cancel, collect and record the turn ([Live-mode runtime seats](../reference/host.md#live-mode-runtime-seats)). The operator's P4 stops use `KillMode=mixed`, which sends SIGTERM to the host alone.
+
+### `telar host --all` dies on SIGTERM
+
+[Live-mode runtime seats](../reference/host.md#live-mode-runtime-seats) says that SIGTERM or SIGINT to `telar host` cancels in-flight turns, collects them, parks every open adapter and exits `0`, and that with `--all` the host holds every `host.lock` it took. Only the single-instance loop does this. `run_loop` in `crates/telar-cli/src/cli/lib/host_turns.rs` registers `StopRequest::on_signals()` and exits through `session.stop` when it is set. The `HostMode::Loop` branch of `cmd_host_all` in `crates/telar-cli/src/cli/lib/multi_host.rs` is a bare `loop` with no stop flag, so SIGTERM ends the process by its default action. The code is the same on `origin/main` after #642. On the installation, which runs `telar host --all` under systemd, a stop kills the host and leaves its live adapters to the supervisor. Every orderly restart in P4 (steps 3 and 5) waits on a fix to telar.
