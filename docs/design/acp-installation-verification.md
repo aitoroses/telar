@@ -868,7 +868,7 @@ The guild spec on the trail (`0b06328357d4`) declares twelve roles. Their effect
 | architect | default `seating.runner` | `guild/runner/bb/1`, routed to `astra` | yes |
 | chief-of-staff | default `seating.runner` | `guild/runner/bb/1`, routed to `astra` | yes, one seat for the whole installation |
 | area, area-architect, topic | default `seating.runner` | `guild/runner/bb/1` | never seated on this installation |
-| gardener, retro | none | guild refuses a host seat (see [Step 4](#step-4-the-dormant-roles-staged)) | never seated on this installation |
+| gardener, retro | none | guild refuses a host seat (see [Step 4](#step-4-the-dormant-roles)) | never seated on this installation |
 
 The `seat-bound` counts per role come from a read-only query on the trail. `astra` is a `codex` account with no ACP profile and no price table.
 
