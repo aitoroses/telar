@@ -8,6 +8,7 @@ mod tests {
     };
     use crate::host_runners::tests::World;
     use serde_json::{Value, json};
+    use std::fs;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::thread;
     use telar_cli::cli::HostSession;
@@ -17,6 +18,7 @@ mod tests {
 
     const OLD: &str = "telar.std/runtime/acp/1@acct-cos";
     const NEW: &str = "telar.std/runtime/acp/1@acct-two";
+    const RELOADED_BUDGET: u64 = 123_456_789;
 
     fn answers() -> Value {
         json!({ "prompts": [{ "answer": "c-000001" }] })
@@ -126,10 +128,18 @@ mod tests {
         let (mut session, mut clock) = joined(&l.w);
         run_session_pass(&mut session, &mut clock, 1_000);
         let first = l.adapter();
-        let (chief, _, _) = acp_profile(&l.w, "chief", &script);
-        write_chief(&l.w, (&["brief"], "acct-cos"), &chief, MANUAL_OTHERS);
+        let budget = || {
+            let meta = fs::read_to_string(l.w.xdg[0].join("telar/acme/host.json")).unwrap();
+            serde_json::from_str::<Value>(&meta).unwrap()["diskBudgetBytes"].clone()
+        };
+        assert_ne!(budget(), json!(RELOADED_BUDGET));
+        let path = l.w.dir.join("telar.config.ts");
+        let saved = fs::read_to_string(&path).unwrap();
+        let budgeted = format!("name: \"acme\", diskBudgetBytes: {RELOADED_BUDGET},");
+        fs::write(&path, saved.replacen("name: \"acme\",", &budgeted, 1)).unwrap();
 
         run_session_pass(&mut session, &mut clock, 2_000);
+        assert_eq!(budget(), json!(RELOADED_BUDGET));
         assert_eq!(l.spawns(), 1);
         assert_eq!(l.adapter(), first);
         assert!(!is_pgid_gone(first));
