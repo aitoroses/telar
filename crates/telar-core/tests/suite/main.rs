@@ -8,6 +8,7 @@ mod check_expect;
 mod checkpoint;
 mod child_completion_unread;
 mod children_ended_in;
+mod children_replacements;
 mod compile_fail;
 mod engine;
 mod evidence_delegation;

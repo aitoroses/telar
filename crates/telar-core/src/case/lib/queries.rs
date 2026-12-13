@@ -10,6 +10,7 @@ use super::needs::{
     PeerEval, awaits_open_case, awaits_open_parent, bound_reached_marked, cases_ended_met,
     child_matches_need, children_need_met, parent_awaits_child, parent_need_met, slot_met,
 };
+use super::replacement::awaits_open_replacement;
 use super::steps::step_bound_blocked;
 use super::table_apply::{
     any_need_already_met, awaited_checks_for_record, std_computed_unless_ruled_out,
@@ -601,6 +602,16 @@ fn needs_open_case(
     for need in needs {
         let holds = match need {
             NeedSpec::CasesEnded { field } => awaits_open_case(table, rec, field),
+            NeedSpec::Children {
+                protocol,
+                condition,
+                filter,
+                allow_empty,
+            } => awaits_open_replacement(
+                table,
+                rec,
+                (protocol.as_ref(), condition, filter.as_ref(), *allow_empty),
+            ),
             NeedSpec::Parent(need) => {
                 awaits_open_parent(table, rec, need) && !parent_awaits_child(artifacts, table, rec)
             }
@@ -612,7 +623,6 @@ fn needs_open_case(
             NeedSpec::Check { .. }
             | NeedSpec::Answer { .. }
             | NeedSpec::Authorization(_)
-            | NeedSpec::Children { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => false,
         };

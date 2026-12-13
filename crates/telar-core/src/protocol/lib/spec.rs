@@ -36,6 +36,7 @@ pub enum SpecProblemKind {
     BindingAncestorNotAbove,
     BindingAncestorRoot,
     CasesEndedFieldNotCaseRefs,
+    ChildrenReplacementsFieldNotPairs,
 }
 
 impl SpecProblemKind {
@@ -55,6 +56,7 @@ impl SpecProblemKind {
             Self::BindingAncestorNotAbove => "BINDING_ANCESTOR_NOT_ABOVE",
             Self::BindingAncestorRoot => "BINDING_ANCESTOR_ROOT",
             Self::CasesEndedFieldNotCaseRefs => "CASES_ENDED_FIELD_NOT_CASE_REFS",
+            Self::ChildrenReplacementsFieldNotPairs => "CHILDREN_REPLACEMENTS_FIELD_NOT_PAIRS",
         }
     }
 }

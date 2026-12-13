@@ -478,6 +478,7 @@ struct RawChildrenNeed {
     #[serde(rename = "where")]
     filter: Option<RawChildFilter>,
     allow_empty: bool,
+    replacements: Option<FieldName>,
     #[serde(rename = "guide")]
     _guide: Option<String>,
 }
@@ -1315,6 +1316,7 @@ type RawChildCondInput = (
     RawChildrenCondition,
     Option<StateName>,
     Option<Vec<StateName>>,
+    Option<FieldName>,
 );
 
 fn convert_children_need(raw: RawChildrenNeed, npath: &str) -> Result<NeedSpec, SpecProblem> {
@@ -1324,9 +1326,10 @@ fn convert_children_need(raw: RawChildrenNeed, npath: &str) -> Result<NeedSpec, 
             "allowEmpty cannot be true when children condition is \"any-ended-in\"",
         ));
     }
+    let condition = (raw.condition, raw.state, raw.states, raw.replacements);
     Ok(NeedSpec::Children {
         protocol: raw.protocol,
-        condition: convert_child_cond((raw.condition, raw.state, raw.states), npath)?,
+        condition: convert_child_cond(condition, npath)?,
         filter: raw
             .filter
             .map(|f| ChildFilter::new_admitted(f.child_field, f.parent_field)),
@@ -1376,40 +1379,33 @@ fn convert_auth(
     Ok(NeedSpec::Authorization(target))
 }
 
+fn forbidden(npath: &str, field: &str, condition: &str) -> SpecProblem {
+    wire_err(
+        &format!("{npath}.{field}"),
+        format!("{field} is forbidden when children condition is \"{condition}\""),
+    )
+}
+
 fn convert_child_cond(
-    (condition, state, states): RawChildCondInput,
+    (condition, state, states, replacements): RawChildCondInput,
     npath: &str,
 ) -> Result<ChildrenCondition, SpecProblem> {
+    if replacements.is_some() && !matches!(condition, RawChildrenCondition::EndedIn) {
+        return Err(wire_err(
+            &format!("{npath}.replacements"),
+            "replacements is allowed only when children condition is \"ended-in\"",
+        ));
+    }
     match condition {
-        RawChildrenCondition::Ended => {
-            if state.is_some() {
-                return Err(wire_err(
-                    &format!("{npath}.state"),
-                    "state is forbidden when children condition is \"ended\"",
-                ));
-            }
-            if states.is_some() {
-                return Err(wire_err(
-                    &format!("{npath}.states"),
-                    "states is forbidden when children condition is \"ended\"",
-                ));
-            }
-            Ok(ChildrenCondition::Ended)
-        }
-        RawChildrenCondition::State => {
-            if states.is_some() {
-                return Err(wire_err(
-                    &format!("{npath}.states"),
-                    "states is forbidden when children condition is \"state\"",
-                ));
-            }
-            state
-                .map(ChildrenCondition::State)
-                .ok_or_else(|| wire_err(&format!("{npath}.state"), "children state required"))
-        }
-        RawChildrenCondition::EndedIn => {
-            convert_child_final_states(state, states, npath).map(ChildrenCondition::EndedIn)
-        }
+        RawChildrenCondition::Ended if state.is_some() => Err(forbidden(npath, "state", "ended")),
+        RawChildrenCondition::Ended if states.is_some() => Err(forbidden(npath, "states", "ended")),
+        RawChildrenCondition::Ended => Ok(ChildrenCondition::Ended),
+        RawChildrenCondition::State if states.is_some() => Err(forbidden(npath, "states", "state")),
+        RawChildrenCondition::State => state
+            .map(ChildrenCondition::State)
+            .ok_or_else(|| wire_err(&format!("{npath}.state"), "children state required")),
+        RawChildrenCondition::EndedIn => convert_child_final_states(state, states, npath)
+            .map(|states| ChildrenCondition::EndedIn(states, replacements)),
         RawChildrenCondition::AnyEndedIn => {
             convert_child_final_states(state, states, npath).map(ChildrenCondition::AnyEndedIn)
         }

@@ -158,8 +158,13 @@ fn format_missing_need_inner<'a>(
             || format!("waiting for slot {slot} ({used})"),
             |lim| format!("waiting for slot {slot} ({used}/{})", lim.get()),
         ),
-        MissingNeed::Children { protocol, open } => {
-            format_children_need(protocol.as_ref(), open, visible)
+        MissingNeed::Children {
+            protocol,
+            open,
+            cancelled,
+        } => {
+            let waiting = format_children_need(protocol.as_ref(), open, visible);
+            with_unreplaced(waiting, cancelled, visible)
         }
         MissingNeed::Check {
             check,
@@ -256,6 +261,22 @@ fn format_cases_ended<'a>(
         }
     }
     format!("waiting on {}", join_with_hidden_cases(list, hidden))
+}
+
+fn with_unreplaced(
+    waiting: String,
+    cancelled: &[CaseId],
+    visible: Option<&BTreeSet<CaseId>>,
+) -> String {
+    if cancelled.is_empty() {
+        return waiting;
+    }
+    let (shown, hidden): (Vec<&CaseId>, Vec<&CaseId>) = cancelled
+        .iter()
+        .partition(|id| visible.is_none_or(|set| set.contains(*id)));
+    let shown = shown.iter().map(|id| id.as_str().to_owned()).collect();
+    let list = join_with_hidden_cases(shown, hidden.len());
+    format!("{waiting}; cancelled {list} with no closed replacement")
 }
 
 fn format_children_need(

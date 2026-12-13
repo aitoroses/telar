@@ -392,8 +392,9 @@ export const check: Eq<
   | { readonly kind: "authorization"; readonly class: string; readonly guide?: string }
   | { readonly kind: "authorization"; readonly classFromCaseField: string; readonly allowedClasses: NonEmpty<string>; readonly guide?: string }
   | { readonly kind: "children"; readonly protocol?: string; readonly condition: "ended"; readonly where?: ChildFilterDecl; readonly allowEmpty: boolean; readonly guide?: string }
-  | { readonly kind: "children"; readonly protocol?: string; readonly condition: "state" | "ended-in"; readonly state: string; readonly where?: ChildFilterDecl; readonly allowEmpty: boolean; readonly guide?: string }
-  | { readonly kind: "children"; readonly protocol?: string; readonly condition: "ended-in"; readonly states: NonEmpty<string>; readonly where?: ChildFilterDecl; readonly allowEmpty: boolean; readonly guide?: string }
+  | { readonly kind: "children"; readonly protocol?: string; readonly condition: "state"; readonly state: string; readonly where?: ChildFilterDecl; readonly allowEmpty: boolean; readonly guide?: string }
+  | { readonly kind: "children"; readonly protocol?: string; readonly condition: "ended-in"; readonly state: string; readonly where?: ChildFilterDecl; readonly allowEmpty: boolean; readonly replacements?: string; readonly guide?: string }
+  | { readonly kind: "children"; readonly protocol?: string; readonly condition: "ended-in"; readonly states: NonEmpty<string>; readonly where?: ChildFilterDecl; readonly allowEmpty: boolean; readonly replacements?: string; readonly guide?: string }
   | { readonly kind: "children"; readonly protocol?: string; readonly condition: "any-ended-in"; readonly state: string; readonly where?: ChildFilterDecl; readonly allowEmpty: false; readonly guide?: string }
   | { readonly kind: "children"; readonly protocol?: string; readonly condition: "any-ended-in"; readonly states: NonEmpty<string>; readonly where?: ChildFilterDecl; readonly allowEmpty: false; readonly guide?: string }
   | { readonly kind: "message"; readonly messageKind: string; readonly fromRoles: NonEmpty<string>; readonly guide?: string }

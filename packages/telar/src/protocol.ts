@@ -82,6 +82,7 @@ export type Need =
       readonly states?: readonly string[];
       readonly where?: ChildFilterInput;
       readonly allowEmpty: boolean;
+      readonly replacements?: string;
       readonly guide?: string;
     }
   | {
@@ -405,6 +406,9 @@ export function childrenEndedIn<F extends string>(
   opts: {
     readonly where?: ChildFilterInput | undefined;
     readonly allowEmpty: boolean;
+    readonly replacements?:
+      | FieldRef<string, readonly { readonly part: CaseRef; readonly by: CaseRef }[] | undefined>
+      | undefined;
     readonly guide?: Guide | undefined;
   },
 ): Need {
@@ -415,6 +419,7 @@ export function childrenEndedIn<F extends string>(
     ...(typeof state === "string" ? { state } : { states: Object.freeze([...state]) }),
     allowEmpty: opts.allowEmpty,
     ...(opts.where !== undefined ? { where: opts.where } : {}),
+    ...(opts.replacements !== undefined ? { replacements: opts.replacements.name } : {}),
     ...(opts.guide !== undefined ? { guide: opts.guide.template } : {}),
   });
 }

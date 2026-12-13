@@ -2,6 +2,7 @@ use super::computed::CaseEvaluator;
 use super::effects::{ChildOpenPolicy, OpenChildInput, step_open_child_problem};
 use super::read::AwaitedCase;
 use super::reducer::has_open_children;
+use super::replacement::{ended_in, names_replacement, replaced};
 use super::steps::step_bound_blocked;
 use super::table_apply::resolve_args;
 use super::{
@@ -426,7 +427,7 @@ pub(super) fn children_need_met(
             continue;
         }
         matched = matched.saturating_add(1);
-        let ok = child_meets(child, condition);
+        let ok = child_meets(table, (parent, child), protocol, condition);
         if existential && ok {
             return true;
         }
@@ -434,14 +435,15 @@ pub(super) fn children_need_met(
             return false;
         }
     }
-    if existential {
-        false
-    } else {
-        matched > 0 || allow_empty
-    }
+    !existential && (matched > 0 || allow_empty)
 }
 
-fn child_meets(child: &CaseRecord, condition: &ChildrenCondition) -> bool {
+fn child_meets(
+    table: &CaseTable,
+    (parent, child): (&CaseRecord, &CaseRecord),
+    protocol: Option<&ProtocolName>,
+    condition: &ChildrenCondition,
+) -> bool {
     match condition {
         ChildrenCondition::Ended => matches!(
             child.snapshot.phase,
@@ -450,12 +452,11 @@ fn child_meets(child: &CaseRecord, condition: &ChildrenCondition) -> bool {
         ChildrenCondition::State(st) => {
             child.snapshot.phase == CasePhase::Open && &child.snapshot.state == st
         }
-        ChildrenCondition::EndedIn(states) | ChildrenCondition::AnyEndedIn(states) => {
-            child.snapshot.phase == CasePhase::Closed
-                && states
-                    .iter()
-                    .any(|fs| &child.snapshot.state == fs.as_state())
+        ChildrenCondition::EndedIn(states, field) => {
+            ended_in(child, states)
+                || replaced(table, (parent, child), protocol, (states, field.as_ref()))
         }
+        ChildrenCondition::AnyEndedIn(states) => ended_in(child, states),
     }
 }
 
@@ -520,16 +521,12 @@ fn child_blocks_children_need(
             filter,
             allow_empty,
         } => {
-            child_matches_need(parent, child, protocol.as_ref(), filter.as_ref())
-                && match condition {
-                    ChildrenCondition::AnyEndedIn(_) => !children_need_met(
-                        table,
-                        parent,
-                        (protocol.as_ref(), condition, filter.as_ref(), *allow_empty),
-                    ),
-                    ChildrenCondition::Ended
-                    | ChildrenCondition::State(_)
-                    | ChildrenCondition::EndedIn(_) => !child_meets(child, condition),
+            let query = (protocol.as_ref(), condition, filter.as_ref(), *allow_empty);
+            child_matches_need(parent, child, query.0, query.2)
+                && if matches!(condition, ChildrenCondition::AnyEndedIn(_)) {
+                    !children_need_met(table, parent, query)
+                } else {
+                    !child_meets(table, (parent, child), query.0, condition)
                 }
         }
         NeedSpec::Any { of } => child_blocks_children_need(table, (parent, child), of),
@@ -778,11 +775,11 @@ fn names_case(needs: &[NeedSpec], rec: &CaseRecord, ended: &CaseId) -> bool {
             rec.snapshot.data.get(field.as_str()),
             Some(ExactJson::Array(refs)) if refs.iter().any(|r| r.as_str() == Some(ended.as_str()))
         ),
+        NeedSpec::Children { condition, .. } => names_replacement(rec, condition, ended),
         NeedSpec::Any { of } => names_case(of, rec, ended),
         NeedSpec::Check { .. }
         | NeedSpec::Answer { .. }
         | NeedSpec::Authorization(_)
-        | NeedSpec::Children { .. }
         | NeedSpec::Message { .. }
         | NeedSpec::BoundReached { .. }
         | NeedSpec::Parent(_)

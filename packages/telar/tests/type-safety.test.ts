@@ -97,6 +97,12 @@ const caseFields = fields({
   count: engine(t.int({ min: 0 }), { default: 0 }),
 });
 
+const replacementPair = t.struct({ part: caseRef, by: caseRef });
+const splitFields = fields({
+  replaced: t.optional(t.array(replacementPair)),
+  required: engine(t.array(replacementPair), { default: [] }),
+});
+
 const deskProto = protocol("desk", {
   states: ["open", "done"],
   start: "open",
@@ -455,10 +461,90 @@ describe("tsrs compile-time type safety", () => {
       casesEnded({ field: caseFields.notes });
       // @ts-expect-error a field name is a string, not a typed field
       casesEnded({ field: "after" });
+      // 15. childrenEndedIn replacements names a {part, by} CaseRef pair field
+      childrenEndedIn(childProto, "settled-yes", {
+        allowEmpty: false,
+        // @ts-expect-error caseFields.notes is a string[], not {part, by} CaseRef pairs
+        replacements: caseFields.notes,
+      });
+      // @ts-expect-error a field name is a string, not a typed field
+      childrenEndedIn(childProto, "settled-yes", { allowEmpty: false, replacements: "replaced" });
+      // @ts-expect-error anyChildEndedIn takes no replacements
+      anyChildEndedIn(childProto, "settled-yes", { replacements: splitFields.replaced });
     };
 
     expect(typeof negativeCases).toBe("function");
     expect(childProto.name).toBe("child");
+  });
+
+  it("lowers childrenEndedIn replacements on a CaseRef pair field to its field name", () => {
+    const task = protocol("task", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      data: fields({}),
+      steps: [step("finish", { from: "open", to: "done" })],
+    });
+    const parent = protocol("split", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      data: splitFields,
+      children: [task],
+      steps: [
+        step("go", {
+          from: "open",
+          to: "done",
+          needs: [
+            childrenEndedIn(task, "done", {
+              allowEmpty: false,
+              replacements: splitFields.replaced,
+            }),
+          ],
+        }),
+        step("go-many", {
+          from: "open",
+          to: "done",
+          needs: [
+            childrenEndedIn(task, ["done"], {
+              allowEmpty: true,
+              replacements: splitFields.required,
+            }),
+          ],
+        }),
+      ],
+    });
+    const compiled = compile(
+      installation({
+        name: "children-replacements",
+        roles: [user],
+        classes: [cls],
+        root: parent,
+        protocols: [parent, task],
+        roster: { seating: {}, caps: {}, grants: {} },
+      }),
+    );
+    const steps = compiled.protocols["split"]?.steps;
+    expect(steps?.[0]?.needs).toEqual([
+      {
+        kind: "children",
+        protocol: "task",
+        condition: "ended-in",
+        state: "done",
+        allowEmpty: false,
+        replacements: "replaced",
+      },
+    ]);
+    expect(steps?.[1]?.needs).toEqual([
+      {
+        kind: "children",
+        protocol: "task",
+        condition: "ended-in",
+        states: ["done"],
+        allowEmpty: true,
+        replacements: "required",
+      },
+    ]);
   });
 
   it("lowers casesEnded on a CaseRef[] field to a cases-ended need", () => {

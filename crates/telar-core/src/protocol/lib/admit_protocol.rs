@@ -650,6 +650,7 @@ fn verify_children(
     (p, c, filter): ChildrenNeedRef<'_>,
     np: &str,
 ) {
+    v.verify_replacements(ctx, c, np);
     if let Some(f) = filter {
         verify_children_filter(v, ctx, p, f, np);
     }
@@ -679,7 +680,7 @@ fn verify_any_child_cond(
                 check_child_state(v, child, st, sp);
             }
         }
-        ChildrenCondition::EndedIn(states) => {
+        ChildrenCondition::EndedIn(states, _) => {
             verify_any_child_finals(v, ctx, states, "ended-in", sp);
         }
         ChildrenCondition::AnyEndedIn(states) => {
@@ -789,7 +790,7 @@ fn check_children_protocol_ref(
                 SpecProblemKind::UnknownReference,
             ));
         }
-        ChildrenCondition::EndedIn(states) | ChildrenCondition::AnyEndedIn(states) => {
+        ChildrenCondition::EndedIn(states, _) | ChildrenCondition::AnyEndedIn(states) => {
             check_protocol_final_states(p, cp, states, path, problems);
         }
         ChildrenCondition::Ended | ChildrenCondition::State(_) => {}

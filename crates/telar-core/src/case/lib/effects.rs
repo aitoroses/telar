@@ -651,7 +651,7 @@ fn needs_compatible_with_child(
             let cond_ok = match condition {
                 ChildrenCondition::Ended => true,
                 ChildrenCondition::State(st) => child_proto.states.contains(st),
-                ChildrenCondition::EndedIn(states) | ChildrenCondition::AnyEndedIn(states) => {
+                ChildrenCondition::EndedIn(states, _) | ChildrenCondition::AnyEndedIn(states) => {
                     states.iter().all(|fs| child_proto.is_final(fs.as_state()))
                 }
             };
