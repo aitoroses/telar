@@ -97,12 +97,23 @@ const shape =
 const cursor = shape({ epoch: id, offset: count });
 const item = shape({ id, order: count, revision: count, role: oneOf("user", "assistant"), text });
 const orderOf = (x: unknown) => (isRec(x) ? Number(x["order"]) : Number.NaN);
-const ordered = (v: unknown): v is readonly ConversationItem[] => {
-  if (!Array.isArray(v)) return false;
-  const xs: readonly unknown[] = Array.from(v);
-  if (!xs.every(item)) return false;
-  const rising = xs.every((x, i) => i === 0 || orderOf(xs[i - 1]) < orderOf(x));
-  return rising && new Set(xs.map((x) => isRec(x) && x["id"])).size === xs.length;
+const dense = (v: unknown): readonly unknown[] | undefined => {
+  if (!Array.isArray(v)) return undefined;
+  const out: unknown[] = [];
+  for (let i = 0; i < v.length; i += 1) {
+    if (!Object.hasOwn(v, i)) return undefined;
+    const x: unknown = v[i];
+    out.push(isRec(x) ? Object.fromEntries(Object.entries(x)) : x);
+  }
+  return out;
+};
+const orderedList = (xs: readonly unknown[]): xs is readonly ConversationItem[] =>
+  xs.every(item) &&
+  xs.every((x, i) => i === 0 || orderOf(xs[i - 1]) < orderOf(x)) &&
+  new Set(xs.map((x) => isRec(x) && x["id"])).size === xs.length;
+const ordered = (v: unknown): boolean => {
+  const xs = dense(v);
+  return xs !== undefined && orderedList(xs);
 };
 const question = shape({ id, question: text });
 const bindingShape: Shape = { instance: id, surface: id, seat: id, generation: id };
@@ -115,41 +126,37 @@ const ERRORS = [
   "CONFLICT",
   "REFUSED",
 ] as const;
-type Ways = readonly ConversationDirection[];
-const H: Ways = ["host-to-client"];
-const C: Ways = ["client-to-host"];
-const B: Ways = [...H, ...C];
-const KINDS: Readonly<Record<string, readonly [Ways, ...[Shape, Shape?][]]>> = {
-  focus: [H, [{ requestId: id }]],
-  snapshot: [
-    H,
-    [{ requestId: id, cursor, items: ordered, complete: (v) => typeof v === "boolean" }],
-  ],
-  upsert: [H, [{ cursor, item }]],
-  activity: [H, [{ state: oneOf("idle") }], [{ state: oneOf("running"), attemptId: id }]],
-  status: [
-    H,
+type Bodies = readonly [Shape, Shape?][];
+type Ways = Partial<Record<ConversationDirection, Bodies>>;
+const H = (...bodies: Bodies): Ways => ({ "host-to-client": bodies });
+const C = (...bodies: Bodies): Ways => ({ "client-to-host": bodies });
+const errorCode = oneOf(...ERRORS);
+const KINDS: Readonly<Record<string, Ways>> = {
+  focus: H([{ requestId: id }]),
+  snapshot: H([{ requestId: id, cursor, items: ordered, complete: (v) => typeof v === "boolean" }]),
+  upsert: H([{ cursor, item }]),
+  activity: H([{ state: oneOf("idle") }], [{ state: oneOf("running"), attemptId: id }]),
+  status: H(
     [{ requestId: id, state: oneOf("pending", "executing", "refused", "indeterminate") }],
     [{ requestId: id, state: oneOf("settled"), workId: id }],
-  ],
-  inbox: [H, [{ questions: (v) => Array.isArray(v) && v.every(question) }]],
-  error: [B, [{ code: oneOf(...ERRORS) }, { requestId: id }]],
-  register: [C, [{ requestId: id }, { cursor }]],
-  ack: [C, [{ requestId: id, cursor }]],
-  submit: [C, [{ requestId: id, text: id }]],
-  interrupt: [C, [{ requestId: id, attemptId: id }]],
-  "request-status": [C, [{ requestId: id }]],
-  reply: [C, [{ requestId: id, askId: id, text: id }]],
+  ),
+  inbox: H([{ questions: (v) => Array.isArray(v) && v.every(question) }]),
+  error: {
+    ...H([{ code: errorCode }, { requestId: id }]),
+    ...C([{ code: errorCode, requestId: id }]),
+  },
+  register: C([{ requestId: id }, { cursor }]),
+  ack: C([{ requestId: id, cursor }]),
+  submit: C([{ requestId: id, text: id }]),
+  interrupt: C([{ requestId: id, attemptId: id }]),
+  "request-status": C([{ requestId: id }]),
+  reply: C([{ requestId: id, askId: id, text: id }]),
 };
 
-export const readConversationItems = (v: unknown): readonly ConversationItem[] | undefined =>
-  ordered(v)
-    ? Object.freeze(
-        v.map(({ id: i, order, revision, role, text: t }) =>
-          Object.freeze({ id: i, order, revision, role, text: t }),
-        ),
-      )
-    : undefined;
+export const readConversationItems = (v: unknown): readonly ConversationItem[] | undefined => {
+  const copy = dense(v);
+  return copy && orderedList(copy) ? Object.freeze(copy.map((x) => Object.freeze(x))) : undefined;
+};
 
 export const readConversationBinding = (v: unknown): ConversationBinding | undefined =>
   isRec(v) && fits(v, bindingShape)
@@ -217,9 +224,8 @@ export function decodeConversationFrame(
   const kind = raw["kind"];
   const spec = typeof kind === "string" && Object.hasOwn(KINDS, kind) ? KINDS[kind] : undefined;
   if (!spec) return refuse("INVALID_FRAME", "kind is not a telar.conversation/1 kind");
-  const [direction, ...bodies] = spec;
-  if (!direction.includes(expected.direction))
-    return refuse("WRONG_DIRECTION", `${String(kind)} travels ${direction.join(" or ")}`);
+  const bodies = Object.hasOwn(spec, expected.direction) ? spec[expected.direction] : undefined;
+  if (!bodies) return refuse("WRONG_DIRECTION", `${String(kind)} travels ${Object.keys(spec)[0]}`);
   const want = readConversationBinding(expected.binding);
   const keys = ["instance", "surface", "seat", "generation"] as const;
   const same = want && keys.every((k) => raw[k] === want[k]);

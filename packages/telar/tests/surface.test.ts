@@ -652,9 +652,12 @@ const toClient: readonly Record<string, unknown>[] = [
   { kind: "inbox", questions: [{ id: "f-000010", question: "Which branch?" }] },
 ];
 const bothWays: readonly Record<string, unknown>[] = [
-  { kind: "error", code: "STALE_BINDING" },
   { kind: "error", code: "REFUSED", requestId: "r-1" },
-  { kind: "error", code: "CAPABILITY_UNAVAILABLE" },
+  { kind: "error", code: "CAPABILITY_UNAVAILABLE", requestId: "r-2" },
+];
+const hostOnlyErrors: readonly Record<string, unknown>[] = [
+  { kind: "error", code: "STALE_BINDING" },
+  { kind: "error", code: "REFUSED" },
 ];
 const toHost: readonly Record<string, unknown>[] = [
   { kind: "register", requestId: "r-1" },
@@ -701,6 +704,13 @@ describe("telar.conversation/1 frames", () => {
       for (const dir of ["host-to-client", "client-to-host"] as const) {
         expect(decode({ ...head, ...f }, dir)).toEqual({ ok: true, frame: { ...head, ...f } });
       }
+    }
+    for (const f of hostOnlyErrors) {
+      expect(decode({ ...head, ...f }, "host-to-client")).toMatchObject({ ok: true });
+      expect(decode({ ...head, ...f }, "client-to-host")).toMatchObject({
+        ok: false,
+        code: "INVALID_FRAME",
+      });
     }
     const kinds = new Set([...toClient, ...toHost, ...bothWays].map((f) => f["kind"]));
     expect(kinds.size).toBe(13);
@@ -816,6 +826,11 @@ describe("telar.conversation/1 frames", () => {
   });
 });
 
+const noIterator = () => {
+  const out = holes(1, []);
+  Object.defineProperty(out, Symbol.iterator, { value: [][Symbol.iterator].bind([]) });
+  return out;
+};
 const holes = (length: number, xs: readonly unknown[], gap = 0) => {
   const out: unknown[] = [];
   out.length = length;
@@ -848,6 +863,27 @@ const historyArgs = (extra: Record<string, unknown> = {}) =>
   );
 
 describe("runtime:history", () => {
+  it("returns exactly the entries it validated, read once", () => {
+    let reads = 0;
+    const shifty = {
+      id: "m-1",
+      order: 0,
+      revision: 1,
+      role: "user",
+      get text() {
+        reads += 1;
+        return reads === 1 ? "first" : String.fromCharCode(0xd800);
+      },
+    };
+    const inst = acme({ runtimes: [historyRuntime(projecting([shifty]))] });
+    expect(call(inst, "runtime:history", historyArgs())).toEqual({
+      type: "answer",
+      id: "1",
+      value: [{ id: "m-1", order: 0, revision: 1, role: "user", text: "first" }],
+    });
+    expect(reads).toBe(1);
+  });
+
   it("projects host-read text through a pure hook into frozen public items", () => {
     const seen: unknown[][] = [];
     const rt = historyRuntime((...a) => {
@@ -920,6 +956,7 @@ describe("runtime:history", () => {
       [{ ...good, role: "tool" }],
       [good, { ...good, id: "m-0", order: 0 }],
       holes(1, []),
+      noIterator(),
       holes(3, [good, undefined, { ...good, id: "m-2", order: 2 }], 1),
       [{ ...good, text: `a${String.fromCharCode(0xd800)}` }],
       [{ ...good, id: String.fromCharCode(0xdc00) }],
