@@ -1080,7 +1080,27 @@ The window ran from 05:34:19 UTC to the operator's close at 05:45:33 UTC, trail 
 | Host children at close | `no bb children` |
 | Priced runtime work | 9 `done` rows: architect 1 (1.2458 USD), builder 2 (2.7936), chief of staff 3 (0.3742), lead 3 (0.7632), all `guild/runtime/acp/1@claude-primary` with numeric usd |
 
-The first of these, C1 turn 18 (seq 20420), started at 05:34:25.909 UTC, was recorded at 05:34:53.500 UTC and cost 0.1765 USD. At 05:45:33 UTC the operator removed `p4-nobb.conf` and ran `systemctl --user daemon-reload`. `ExecStart` is back on the normal run script (`p4-step5-close.log`). The restart that gives the host bb again waits for a quiet point.
+The first of these, C1 turn 18 (seq 20420), started at 05:34:25.909 UTC, was recorded at 05:34:53.500 UTC and cost 0.1765 USD. At 05:45:33 UTC the operator removed `p4-nobb.conf` and ran `systemctl --user daemon-reload`. `ExecStart` is back on the normal run script (`p4-step5-close.log`).
+
+The operator restarted the host in order at 06:19:17 UTC to give it bb again. The chief was idle on group 214614 with session C1 (`p4-step5-close.log`):
+
+```text
+ExecMainCode=1
+ExecMainStatus=0
+ActiveState=inactive
+kill: (-214614) - No such process
+kill-0 exit 1
+{"lastState":"idle","activePgid":null,"completedTurns":27,"profileSessions":{"guild/runtime/acp/1@claude-primary":"<C1>"}}
+host.lock free
+{"lastState":"idle","activePgid":1228628,"completedTurns":27,"profileSessions":{"guild/runtime/acp/1@claude-primary":"<C1>"}}
+~/.local/bin/bb
+0.52.0
+bb exit 0
+{"host":"ok","telarVersion":"6.35.3","installVersion":"v0.58.2"}
+REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 538 cases, 20906 entries
+```
+
+The host started again at 06:19:18 UTC. Its `PATH` resolves the normal `bb` again, and the chief reopened on session C1. This was the third orderly restart on 6.35.3, and its results match the other two.
 
 The installation kept working with bb unreachable from the host. No role tried the bb runner.
 
@@ -1182,7 +1202,7 @@ After the attach, the background prompt continued the same session and recalled 
 | Attach: hold on the trail, competing attach refused, automatic release, one priced attach row | D3 | proven, with three gaps decided on c-000455: no linked case (accepted); release dated at attach start and no 1-hour cache-write rate (escalated, not blocking) |
 | Next background prompt recalls the marker on the same session | D3 | proven: C1 turn 9 |
 
-Known gaps that stay open: astra-first routing is deferred, because a codex session's transcript cannot price an attach. The step-1 stop cut a lead turn that was never recorded (0.0633 USD), under the old `KillMode=control-group`. telar#544 stays open; this record cites it and does not close it.
+Known gaps that stay open: astra-first routing is deferred, because a codex session's transcript cannot price an attach. The step-1 stop cut a lead turn that was never recorded (0.0633 USD), under the old `KillMode=control-group`. telar#544 stays open; this record cites it and does not close it. The evidence ran on guild v0.58.0 to v0.58.2 and telar 6.35.1 to 6.35.3. If the pin, roster or configuration changes before the bb runner is removed, the affected rows are proven again (I4).
 
 ## Failures
 
