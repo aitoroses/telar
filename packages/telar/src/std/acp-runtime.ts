@@ -282,17 +282,18 @@ function parseSince(tr: string | undefined, afterMs: number, cfg: AcpRuntimeCfg)
 
 function claudeCost({ model, usage: u }: ClaudeMessage, cfg: AcpRuntimeCfg) {
   const p = rateFor(model, cfg);
-  const [read, w1h] = [u.cacheRead ?? 0, u.cacheWrite1h ?? 0];
-  const charged: [number, number | undefined][] = [
-    [u.input, p?.input],
-    [u.output, p?.output],
-    [read, p?.cacheRead],
-    [(u.cacheWrite ?? 0) - w1h, p?.cacheWrite],
-    [w1h, p?.cacheWrite1h],
+  if (!p) return undefined;
+  const w1h = u.cacheWrite1h ?? 0;
+  const charged: [number | undefined, number | undefined][] = [
+    [u.input, p.input],
+    [u.output, p.output],
+    [u.cacheRead, p.cacheRead],
+    [u.cacheWrite === undefined ? undefined : u.cacheWrite - w1h, p.cacheWrite],
+    [u.cacheWrite1h, p.cacheWrite1h],
   ];
   let cost = 0;
   for (const [n, rate] of charged) {
-    if (n === 0) continue;
+    if (n === undefined) continue;
     if (rate === undefined) return undefined;
     cost += n * rate;
   }

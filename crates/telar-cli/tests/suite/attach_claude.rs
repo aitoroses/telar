@@ -90,8 +90,12 @@ for op in cfg["ops"]:
 
     impl Claude {
         fn new(name: &str, runtime: &str, turns: Turns<'_>) -> Self {
+            Self::rooted(name, (runtime, "claude-a"), turns)
+        }
+
+        fn rooted(name: &str, (runtime, root): (&str, &str), turns: Turns<'_>) -> Self {
             let w = World::new(name);
-            let root = w.dir.join("claude-a");
+            let root = w.dir.join(root);
             let physical = w.dir.join("physical-wt");
             let logical = w.xdg[2].join("telar/acme/roots/work/c-000001");
             fs::create_dir_all(&physical).unwrap();
@@ -107,7 +111,10 @@ for op in cfg["ops"]:
                 "resumeCmd": [writer.display().to_string(), wcfg, "{session}"],
                 "env": { "CLAUDE_CONFIG_DIR": root.display().to_string() },
                 "transcriptLayout": "claude-project",
-                "pricing": { "model-a": { "input": 2, "output": 10, "cacheRead": 0.5 } }
+                "pricing": {
+                    "model-a": { "input": 2, "output": 10, "cacheRead": 0.5 },
+                    "model-b": { "input": 4, "output": 20, "cacheRead": 1 }
+                }
             });
             install_ctx(&w, READ_ROOTS, runtime, &cfg);
             let c = Self {
@@ -133,9 +140,14 @@ for op in cfg["ops"]:
         }
 
         fn ops(&self, ops: &Value) {
+            self.seat_ops("s-000001", ops);
+        }
+
+        fn seat_ops(&self, seat: &str, ops: &Value) {
+            let hold = self.w.xdg[2].join(format!("telar/acme/holds/{seat}.json"));
             let cfg = json!({
                 "log": self.w.dir.join("claude.jsonl").display().to_string(),
-                "holdFile": hold_file_path(&self.w).display().to_string(),
+                "holdFile": hold.display().to_string(),
                 "ops": ops
             });
             fs::write(self.w.dir.join("claude-cfg.json"), cfg.to_string()).unwrap();
@@ -154,21 +166,28 @@ for op in cfg["ops"]:
         }
 
         fn attach_works(&self) -> Vec<Value> {
+            self.seat_attach_works("s-000001")
+        }
+
+        fn seat_attach_works(&self, seat: &str) -> Vec<Value> {
             let works = self.w.payloads("work-recorded");
             let attach = works.iter().filter(|w| {
-                w["work_id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with(&format!("{SESSION}:attach-")))
+                let id = w["work_id"].as_str().unwrap_or_default();
+                w["seat_id"] == json!(seat) && id.starts_with(&format!("{SESSION}:attach-"))
             });
             attach.cloned().collect()
         }
 
         fn attach_ok(&self, flags: &[&str]) -> Value {
+            self.attach_seat("s-000001", flags)
+        }
+
+        fn attach_seat(&self, seat: &str, flags: &[&str]) -> Value {
             let mut cmd = self.w.telar();
-            cmd.args(["attach", "s-000001"]).args(flags);
+            cmd.args(["attach", seat]).args(flags);
             let out = cmd.output().unwrap();
             assert!(out.status.success(), "{}", combined_out(&out));
-            self.attach_works().pop().unwrap()
+            self.seat_attach_works(seat).pop().unwrap()
         }
 
         fn assert_launched_in_the_physical_worktree(&self) {
@@ -191,14 +210,15 @@ for op in cfg["ops"]:
     }
 
     fn assert_priced(work: &Value) {
+        assert_reads(work, [2000, 300, 1000], 0.0075);
+    }
+
+    fn assert_reads(work: &Value, [input, output, cached]: [u64; 3], usd: f64) {
         let r = &work["evidence"]["readings"];
-        assert_eq!(r["tokens.input"], json!(2000), "{work}");
-        assert_eq!(r["tokens.output"], json!(300));
-        assert_eq!(r["tokens.cacheRead"], json!(1000));
-        assert!(
-            (r["usd"].as_f64().unwrap() - 0.0075).abs() < 1e-12,
-            "{work}"
-        );
+        assert_eq!(r["tokens.input"], json!(input), "{work}");
+        assert_eq!(r["tokens.output"], json!(output), "{work}");
+        assert_eq!(r["tokens.cacheRead"], json!(cached), "{work}");
+        assert!((r["usd"].as_f64().unwrap() - usd).abs() < 1e-12, "{work}");
         assert_eq!(work["outcome"], json!("done"));
         assert_eq!(work["session"], json!(SESSION));
     }
@@ -337,6 +357,70 @@ for op in cfg["ops"]:
         let log = read_acp_log(&c.w.dir.join("claude.jsonl"));
         assert_eq!(log[0]["root"], json!(format!("{}-b", c.root.display())));
         assert!(fs::read_to_string(c.own()).unwrap().contains("msg-new"));
+        assert_replay_ok(&c.w);
+    }
+
+    fn model_rows(model: &str, u: &Value) -> Value {
+        json!([{ "offsetMs": 1, "id": format!("msg-{model}"), "uuid": format!("u-{model}"), "model": model, "usage": u }])
+    }
+
+    #[test]
+    fn claude_attach_prices_two_worktrees_sharing_a_profile_each_from_its_own_file() {
+        let turn = |w: &World| {
+            let seats = json!({ "acme/s-000001": "c-000001", "acme/s-000002": "c-000002" });
+            let t = json!({ "sessionId": SESSION, "answerBySeat": seats, "usage": { "inputTokens": 10, "outputTokens": 5 } });
+            acp_turns(w, &json!([t]))
+        };
+        let c = Claude::new("claude-attach-two-wt", "acme/runtime/ctx/1", &turn);
+        let second = c.w.dir.join("physical-wt-2");
+        fs::create_dir_all(&second).unwrap();
+        symlink(&second, c.logical.with_file_name("c-000002")).unwrap();
+        let second = fs::canonicalize(&second).unwrap();
+        let config = fs::read_to_string(c.w.dir.join("telar.config.ts")).unwrap();
+        let one = r#"{ kind: "open", protocol: "review", data: { title: "Review PR" } }"#;
+        let two = format!("{one}, {}", one.replace("Review PR", "Review PR 2"));
+        fs::write(c.w.dir.join("telar.config.ts"), config.replace(one, &two)).unwrap();
+        c.w.host_once();
+        let root = c.root.display().to_string();
+        c.seat_ops(
+            "s-000001",
+            &json!([{ "root": root, "rows": model_rows("model-a", &usage(2000, 300, 1000)) }]),
+        );
+        let first = c.attach_seat("s-000001", &[]);
+        c.assert_launched_in_the_physical_worktree();
+        c.seat_ops(
+            "s-000002",
+            &json!([{ "root": root, "rows": model_rows("model-b", &usage(1000, 100, 500)) }]),
+        );
+        let other = c.attach_seat("s-000002", &[]);
+        let log = read_acp_log(&c.w.dir.join("claude.jsonl"));
+        assert_eq!(
+            log.last().unwrap()["cwd"],
+            json!(second.display().to_string())
+        );
+        assert_reads(&first, [2000, 300, 1000], 0.0075);
+        assert_reads(&other, [1000, 100, 500], 0.0065);
+        assert_eq!(c.seat_attach_works("s-000001").len(), 1);
+        assert_eq!(c.seat_attach_works("s-000002").len(), 1);
+        assert_replay_ok(&c.w);
+    }
+
+    #[test]
+    fn claude_attach_prices_a_second_account_root_from_that_root_only() {
+        let c = Claude::rooted(
+            "claude-attach-root-b",
+            ("acme/runtime/ctx/1", "claude-b"),
+            &|w| two_answering_turns(w, SESSION),
+        );
+        c.w.host_once();
+        let a = c.root.with_file_name("claude-a").display().to_string();
+        c.ops(&json!([
+            { "root": c.root.display().to_string(), "rows": model_rows("model-b", &usage(1000, 100, 500)) },
+            { "root": a, "rows": model_rows("model-a", &usage(2000, 300, 1000)) }
+        ]));
+        let work = c.attach_ok(&[]);
+        c.assert_launched_in_the_physical_worktree();
+        assert_reads(&work, [1000, 100, 500], 0.0065);
         assert_replay_ok(&c.w);
     }
 }

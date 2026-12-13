@@ -72,10 +72,15 @@ function decodeUsage(u: unknown): ClaudeUsage | undefined {
   return { input, output, cacheRead: read, cacheWrite: writes, cacheWrite1h: w1h, thought };
 }
 
-function records(text: string): Rec[] | undefined {
+interface Line {
+  readonly rec: Rec;
+  readonly repeat: boolean;
+}
+
+function records(text: string): Line[] | undefined {
   const lines = text.split("\n");
   if (lines.at(-1) === "") lines.pop();
-  const out: Rec[] = [];
+  const [out, seen]: [Line[], Set<string>] = [[], new Set()];
   for (const raw of lines) {
     const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
     if (line.trim() === "") return undefined;
@@ -86,7 +91,8 @@ function records(text: string): Rec[] | undefined {
       return undefined;
     }
     if (!isRec(rec)) return undefined;
-    out.push(rec);
+    out.push({ rec, repeat: seen.has(line) });
+    seen.add(line);
   }
   return out;
 }
@@ -98,12 +104,13 @@ interface Assistant {
   readonly model: string | undefined;
   readonly usage: ClaudeUsage | undefined;
   readonly history: boolean;
+  readonly repeat: boolean;
 }
 
 const idText = (v: unknown): Checked<string | undefined> =>
   v === undefined ? undefined : typeof v !== "string" ? null : v.trim() ? v : undefined;
 
-function assistant(rec: Rec, history: boolean): Assistant | undefined {
+function assistant(rec: Rec, flags: Pick<Assistant, "history" | "repeat">): Assistant | undefined {
   const msg = rec["message"];
   const stamp = rec["timestamp"];
   const at = typeof stamp === "string" ? parseIsoUtc(stamp) : undefined;
@@ -112,20 +119,20 @@ function assistant(rec: Rec, history: boolean): Assistant | undefined {
   const model = optional(msg, "model", (v): v is string => typeof v === "string" && !!v.trim());
   if (primary === null || uuid === null || model === null) return undefined;
   if (primary === undefined && uuid === undefined) return undefined;
-  if (!Object.hasOwn(msg, "usage")) return { primary, uuid, at, model, usage: undefined, history };
+  if (!Object.hasOwn(msg, "usage")) return { primary, uuid, at, model, usage: undefined, ...flags };
   const usage = decodeUsage(msg["usage"]);
-  return usage && { primary, uuid, at, model, usage, history };
+  return usage && { primary, uuid, at, model, usage, ...flags };
 }
 
 function assistants(text: string, session: string, iv: ClaudeInterval): Assistant[] | undefined {
   const recs = records(text);
   if (recs === undefined) return undefined;
   const out: Assistant[] = [];
-  for (const [i, rec] of recs.entries()) {
+  for (const [i, { rec, repeat }] of recs.entries()) {
     if (Object.hasOwn(rec, "sessionId") && rec["sessionId"] !== session) return undefined;
     if (Object.hasOwn(rec, "cwd") && rec["cwd"] !== iv.cwd) return undefined;
     if (rec["type"] !== "assistant") continue;
-    const a = assistant(rec, i < iv.priorLines);
+    const a = assistant(rec, { history: i < iv.priorLines, repeat });
     if (a === undefined) return undefined;
     out.push(a);
   }
@@ -154,10 +161,11 @@ export function claudeIntervalMessages(
   const rows = assistants(text, session, iv);
   const ids = rows && identities(rows);
   if (!rows || !ids) return undefined;
-  const [models, suppressed, last] = [
+  const [models, suppressed, last, priced] = [
     new Map<string, string>(),
     new Set<string>(),
     new Map<string, ClaudeUsage>(),
+    new Map<string, string>(),
   ];
   for (const [k, a] of rows.entries()) {
     const id = ids[k] ?? "";
@@ -168,9 +176,10 @@ export function claudeIntervalMessages(
   }
   for (const [k, a] of rows.entries()) {
     const id = ids[k] ?? "";
-    if (suppressed.has(id) || a.usage === undefined || a.at > iv.throughMs) continue;
-    last.set(id, a.usage);
+    if (suppressed.has(id) || a.repeat || a.at > iv.throughMs) continue;
+    if (a.model !== undefined) priced.set(id, a.model);
+    if (a.usage !== undefined) last.set(id, a.usage);
   }
-  const out = [...last].map(([id, usage]) => ({ model: models.get(id), usage }));
+  const out = [...last].map(([id, usage]) => ({ model: priced.get(id), usage }));
   return out.length > 0 ? out : undefined;
 }

@@ -72,6 +72,7 @@ const TTL = { ephemeral_5m_input_tokens: 4, ephemeral_1h_input_tokens: 6 };
 const DETAILS = { thinking_tokens: 5 };
 const block = (output_tokens: number) =>
   asst({ id: "msg-new", uuid: `u-${output_tokens}`, usage: { ...USAGE, output_tokens } });
+const fifty = (output_tokens: number) => ({ input_tokens: 50, output_tokens });
 const stamped = (id: string, ms: number) => asst({ id, at: ms, usage: { ...USAGE } });
 const nullCounter = (key: string, nested: Record<string, unknown> = {}) => {
   const usage = {
@@ -232,10 +233,44 @@ describe("acpRuntime claude-project since: clean intervals", () => {
     const unrated = { "model-a": { input: 2, output: 10 } };
     expect(since(text([asst({ id: "m", usage: zero })]), 0, { pricing: unrated })).toEqual({
       usage: { input: 10, output: 1, cacheRead: 0 },
+      costUsd: undefined,
+    });
+    expect(sinceRows([asst({ id: "m", usage: zero })])).toEqual({
+      usage: { input: 10, output: 1, cacheRead: 0 },
       costUsd: 0.00003,
     });
     const free = { "model-a": { input: 0, output: 0, cacheRead: 0 } };
     expect(since(text([CLEAN]), 0, { pricing: free })).toEqual({ ...PRICED, costUsd: 0 });
+  });
+
+  it("prices zero usage at $0 only with a known model and its rates", () => {
+    const none = { input_tokens: 0, output_tokens: 0 };
+    const zeroUsage = { usage: { input: 0, output: 0 } };
+    const known = text([asst({ id: "m", usage: none })]);
+    expect(since(known)).toEqual({ ...zeroUsage, costUsd: 0 });
+    expect(since(known, 0, { pricing: undefined })).toEqual({ ...zeroUsage, costUsd: undefined });
+    const unknown = text([asst({ id: "m", model: "model-z", usage: none })]);
+    expect(since(unknown)).toEqual({ ...zeroUsage, costUsd: undefined });
+    const modelless = text([asst({ id: "m", model: undefined, usage: none })]);
+    expect(since(modelless)).toEqual({ ...zeroUsage, costUsd: undefined });
+  });
+
+  it("keeps the last distinct block when an earlier block is replayed later", () => {
+    const a = asst({ id: "msg-s", uuid: "u-a", usage: fifty(1) });
+    const b = asst({ id: "msg-s", uuid: "u-b", at: AFTER + 2000, usage: fifty(5) });
+    const priced = { usage: { input: 50, output: 5 }, costUsd: 0.00015 };
+    expect(sinceRows([a, b, a])).toEqual(priced);
+    expect(sinceRows([a, b])).toEqual(priced);
+  });
+
+  it("takes the pricing model only from records inside the attach window", () => {
+    const inWindow = asst({ id: "msg-w", model: undefined, usage: USAGE });
+    const late = asst({ id: "msg-w", at: THROUGH + 1, model: "model-a" });
+    expect(sinceRows([inWindow, late])).toEqual({ usage: PRICED.usage, costUsd: undefined });
+    const named = asst({ id: "msg-w", usage: USAGE });
+    expect(sinceRows([named, late])).toEqual(PRICED);
+    const lateOther = asst({ id: "msg-w", at: THROUGH + 1, model: "model-b" });
+    expect(sinceRows([named, lateOther])).toBeNull();
   });
 
   it("derives omitted writes from TTL counts and prices 1-hour writes separately", () => {
