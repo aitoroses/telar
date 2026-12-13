@@ -296,4 +296,54 @@ mod tests {
         assert_refused_untouched(&w, (&out, counted), &before);
         assert_ne!(seat_files(&w)[0], before[0]);
     }
+
+    #[test]
+    fn attach_keeps_a_dead_hold_while_a_completion_record_exists() {
+        let w = World::new("attach-dead-hold-staged");
+        let resume_log = w.dir.join("resume.jsonl");
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-staged-1"));
+        let cfg = json!({ "log": resume_log.display().to_string(), "killParent": true });
+        install(
+            &w,
+            Steps::Two,
+            &attach_cfg(&acp, &write_fake_resume(&w, &cfg), None),
+        );
+        w.host_once();
+        assert!(
+            !w.telar()
+                .args(["attach", "s-000001"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let mut hold: Value =
+            serde_json::from_str(&fs::read_to_string(hold_file_path(&w)).unwrap()).unwrap();
+        hold.as_object_mut().unwrap().remove("childPid");
+        fs::write(hold_file_path(&w), hold.to_string()).unwrap();
+        let slot = w.xdg[2].join("telar/acme/completions/s-000001.json");
+        fs::create_dir_all(slot.parent().unwrap()).unwrap();
+        fs::write(
+            &slot,
+            r#"{"format":"telar.completion/9","checksum":"x","body":{}}"#,
+        )
+        .unwrap();
+        let trail_hold = || {
+            (
+                latest_seat_held(&w),
+                w.payloads("seat-bound").len(),
+                fs::read(hold_file_path(&w)).unwrap(),
+            )
+        };
+        let before = trail_hold();
+        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
+        let text = combined_out(&out);
+        assert!(
+            !out.status.success() && text.contains("ATTACH_BLOCKED"),
+            "{text}"
+        );
+        assert!(before.0.is_some());
+        assert_eq!(trail_hold(), before);
+        assert_eq!(read_acp_log(&resume_log).len(), 1);
+    }
 }

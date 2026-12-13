@@ -131,6 +131,9 @@ pub(super) fn claim_seat_hold(
     (hold, surface): (&SeatHoldFile, &str),
 ) -> Result<(), String> {
     with_trail(t, cs, |tr| {
+        if has_slot(h, sid.as_str())? {
+            return Err(format!("ATTACH_BLOCKED: {sid} has a completion record"));
+        }
         if let Some(by) = live_seat_hold(tr, h, sid)? {
             return Err(format!("SEAT_HELD: {sid} is held by {by}"));
         }
