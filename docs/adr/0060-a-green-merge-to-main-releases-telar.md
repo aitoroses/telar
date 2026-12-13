@@ -31,4 +31,4 @@ Both repos have no secrets. A merge made with `GITHUB_TOKEN` starts no new workf
 
 [ADR 0064](0064-one-reusable-release-workflow-merges-release-and-workflow-prs-with-github-token.md) amends §1 and §3. The release job lives in the reusable `release-pr.yml`, which `release.yml` calls. "`ci.yml` passed" now means a `ci.yml` run on main for that commit concluded `success`, started by a push or by `workflow_dispatch`.
 
-[ADR 0082](0082-feat-fix-perf-revert-and-refactor-commits-release-telar.md) amends §1. It names the commit types that release telar: `feat`, `fix`, `perf`, `revert` and `refactor`. A range with only `chore`, `docs`, `style`, `test`, `build` or `ci` commits releases nothing.
+[ADR 0082](0082-feat-fix-perf-revert-and-refactor-commits-release-telar.md) amends §1. It names the non-breaking commit types that release telar: `feat`, `fix`, `perf`, `revert` and `refactor`. A range with only non-breaking `chore`, `docs`, `style`, `test`, `build` or `ci` commits releases nothing. A breaking commit of any type releases with a major bump, under `bump-minor-pre-major` and the major guard of ADR 0064.

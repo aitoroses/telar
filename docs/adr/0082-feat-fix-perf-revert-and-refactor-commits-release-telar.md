@@ -10,14 +10,14 @@ Accepted. 2026-12-13, outcome c-000619 for #544. Amends [ADR 0060](0060-a-green-
 
 ## Decision
 
-1. **These commit types release telar:** `feat`, `fix`, `perf`, `revert` and `refactor`. A `refactor` is a patch, like a `fix`, and its notes go under a visible `### Refactoring` section.
-2. **These commit types never release telar on their own:** `chore`, `docs`, `style`, `test`, `build` and `ci`. A range with only these types gets no release PR, so the docs-only rule and the `chore(main)` release commits behave as before.
-3. **`release-please-config.json` holds the list.** Its `changelog-sections` repeats the default list of the release-please library that the pinned `release-please-action` bundles (v5.0.0 bundles release-please 17.6.0, whose list is in `src/util/filter-commits.ts`). It changes one entry: `refactor` is visible under the section `Refactoring`. The key replaces the whole default list, so every other entry stays as the library has it.
-4. **`scripts/ci-lint.sh` guards the list.** It works out the visible types the way release-please does: from `changelog-sections`, or from the library's default list when the key is absent. It fails unless the visible types are exactly the five in §1 and `refactor` is under `Refactoring`.
+1. **These non-breaking commit types release telar:** `feat`, `fix`, `perf`, `revert` and `refactor`. A non-breaking `refactor` is a patch, like a `fix`, and its notes go under a visible `### Refactoring` section.
+2. **These commit types never release telar on their own when they are not breaking:** `chore`, `docs`, `style`, `test`, `build` and `ci`. A range with only non-breaking commits of these types gets no release PR, so the docs-only rule and the `chore(main)` release commits behave as before.
+3. **A breaking commit of any type releases telar with a major bump.** release-please keeps a hidden type in the notes when the commit is breaking (`!` or a `BREAKING CHANGE` note) and writes a `### ⚠ BREAKING CHANGES` section, so a lone `docs!` or `refactor!` commit proposes a release PR from 6.40.0 to 7.0.0. This was already so before this ADR. `bump-minor-pre-major` and the major guard of [ADR 0064](0064-one-reusable-release-workflow-merges-release-and-workflow-prs-with-github-token.md) govern that release.
+4. **`release-please-config.json` holds the list.** Its `changelog-sections` repeats the default list of the release-please library that the pinned `release-please-action` bundles (v5.0.0 bundles release-please 17.6.0, whose list is in `src/util/filter-commits.ts`). It changes one entry: `refactor` is visible under the section `Refactoring`. The key replaces the whole default list, so every other entry stays as the library has it.
+5. **`scripts/ci-lint.sh` guards the list.** It works out the visible types the way release-please does: from `changelog-sections`, or from the library's default list when the key is absent. It fails unless the visible types are exactly the five in §1 and `refactor` is under `Refactoring`.
 
 ## Consequences
 
-- A merged refactor proposes a release PR and a patch release on its own.
-- A breaking change still bumps by `bump-minor-pre-major` and the major guard of [ADR 0064](0064-one-reusable-release-workflow-merges-release-and-workflow-prs-with-github-token.md), whatever its type.
+- A merged non-breaking refactor proposes a release PR and a patch release on its own.
 - A release-please upgrade that changes its default list does not change telar's list. Change `changelog-sections` and the ci-lint rule together.
 - telar-guild runs telar's `ci-lint.sh` on its own workflows with telar's config, so this rule does not read guild's config. Guild's release types are its own decision.
