@@ -148,6 +148,77 @@ mod tests {
         assert!(!hold_file_path(&w).exists());
     }
 
+    fn fact_at(w: &World, kind: &str, pick: impl Fn(&Value) -> bool) -> Vec<i64> {
+        let db = rusqlite::Connection::open(w.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
+        let mut stmt = db
+            .prepare("SELECT at_ms, payload FROM facts WHERE kind = ?1 ORDER BY seq")
+            .unwrap();
+        let rows = stmt.query_map([kind], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        });
+        let rows = rows.unwrap().map(Result::unwrap);
+        rows.filter(|(_, p)| pick(&serde_json::from_str(p).unwrap()))
+            .map(|(at, _)| at)
+            .collect()
+    }
+
+    #[test]
+    fn attach_stamps_its_hold_release_and_work_at_the_native_exit() {
+        let w = World::new("attach-exit-time");
+        let log = w.dir.join("resume.jsonl");
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-exit-1"));
+        let cfg = json!({ "log": log.display().to_string(), "stepClock": true });
+        install(
+            &w,
+            Steps::Two,
+            &attach_cfg(&acp, &write_fake_resume(&w, &cfg), None),
+        );
+        w.host_once();
+        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
+        assert!(out.status.success(), "{}", combined_out(&out));
+        let exited: i64 =
+            serde_json::from_value(read_acp_log(&log)[1]["exitedAtMs"].clone()).unwrap();
+        let held = |p: &Value| p["holder"]["held"].is_string();
+        let claim = *fact_at(&w, "seat-bound", held).last().unwrap();
+        let release = *fact_at(&w, "seat-bound", |p| !held(p)).last().unwrap();
+        let work = *fact_at(&w, "work-recorded", |_| true).last().unwrap();
+        assert!(claim < exited, "claim {claim} exit {exited}");
+        assert!(
+            exited <= work && work <= release,
+            "{exited} {work} {release}"
+        );
+        assert_eq!(latest_seat_held(&w), None);
+    }
+
+    #[test]
+    fn attach_prices_one_hour_cache_writes_from_the_transcript() {
+        let w = World::new("attach-ttl");
+        let tdir = w.dir.join("transcripts");
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-ttl-1"));
+        let ttl = json!({ "ephemeral_5m_input_tokens": 1000, "ephemeral_1h_input_tokens": 2000 });
+        let usage = json!({ "input_tokens": 1000, "output_tokens": 500, "cache_read_input_tokens": 2000, "cache_creation_input_tokens": 3000, "cache_creation": ttl });
+        let res = write_fake_resume(
+            &w,
+            &json!({
+                "log": w.dir.join("resume.jsonl").display().to_string(),
+                "transcriptDir": tdir.display().to_string(),
+                "holdFile": hold_file_path(&w).display().to_string(),
+                "transcriptEntry": { "model": "model-a", "usage": usage }
+            }),
+        );
+        let mut cfg = attach_cfg(&acp, &res, Some(&tdir));
+        cfg["pricing"]["model-a"] = json!({ "input": 3, "output": 15, "cacheRead": 0.3, "cacheWrite": 3.75, "cacheWrite1h": 6 });
+        install(&w, Steps::Two, &cfg);
+        w.host_once();
+        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
+        assert!(out.status.success(), "{}", combined_out(&out));
+        let works = w.payloads("work-recorded");
+        let readings = &works.last().unwrap()["evidence"]["readings"];
+        assert_eq!(readings["tokens.cacheWrite"], json!(3000));
+        assert_eq!(readings["tokens.cacheWrite1h"], json!(2000));
+        assert!((readings["usd"].as_f64().unwrap() - 0.02685).abs() < 1e-9);
+    }
+
     #[test]
     fn attach_defers_on_a_busy_seat_lock_and_proceeds_after_it() {
         let (w, resume_log) = answered_world("attach-busy-seat");

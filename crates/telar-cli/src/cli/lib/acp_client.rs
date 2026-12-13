@@ -638,6 +638,7 @@ pub(super) fn build_evidence(val: &Value) -> Option<WorkEvidence> {
         ("tokens.output", u.and_then(|m| m.get("output"))),
         ("tokens.cacheRead", u.and_then(|m| m.get("cacheRead"))),
         ("tokens.cacheWrite", u.and_then(|m| m.get("cacheWrite"))),
+        ("tokens.cacheWrite1h", u.and_then(|m| m.get("cacheWrite1h"))),
         ("tokens.thought", u.and_then(|m| m.get("thought"))),
         ("usd", ex.get("costUsd")),
     ] {

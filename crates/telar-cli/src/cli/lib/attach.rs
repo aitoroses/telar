@@ -310,6 +310,7 @@ fn record_attach_work(
     let sv = ac.call(trail, "runtime:since", args)?;
     let ne = |s: &str| NonEmptyString::new(s).map_err(|err| format!("ATTACH_FAILED: {err}"));
     with_trail(trail, ac.cfg.spec.cases(), |tr| {
+        tr.advance_to_wall(None)?;
         let work = Work {
             id: ne(&format!("{sess}:attach-{after}"))?,
             started_at: ne(&format_utc_iso(after))?,

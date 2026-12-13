@@ -147,6 +147,7 @@ pub(super) fn release_seat_hold(
         if h.read_seat_hold(sid.as_str())?
             .is_some_and(|f| f.pid == owner_pid)
         {
+            tr.advance_to_wall(None)?;
             set_seat_held(&mut tr.engine, sid, None).map_err(|e| engine_err(&e))?;
             h.remove_seat_hold(sid.as_str())?;
         }

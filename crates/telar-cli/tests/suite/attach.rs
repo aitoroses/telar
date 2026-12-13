@@ -24,7 +24,7 @@ pub(crate) mod tests {
     const TERMINAL: &str = "telar.std/surface/terminal/1";
 
     const FAKE_RESUME_PY: &str = r#"#!/usr/bin/env python3
-import json, os, signal, sys
+import json, os, signal, sys, time
 
 cfg_path, session_id = sys.argv[1], sys.argv[2]
 with open(cfg_path, "r", encoding="utf-8") as f:
@@ -70,6 +70,12 @@ if cfg.get("enterFifo"):
 if cfg.get("releaseFifo"):
     with open(cfg["releaseFifo"], "r", encoding="utf-8") as rf:
         rf.read()
+
+if cfg.get("stepClock"):
+    enter = time.time_ns() // 1_000_000
+    while time.time_ns() // 1_000_000 <= enter:
+        pass
+    log({"enterAtMs": enter, "exitedAtMs": time.time_ns() // 1_000_000})
 
 entry = cfg.get("transcriptEntry")
 if entry and cfg.get("transcriptDir"):

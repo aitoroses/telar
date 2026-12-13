@@ -214,7 +214,7 @@ Exported as `instanceCaseObserver` (`INSTANCE_CASE_OBSERVER_ID`) from `telar/std
 | `refs` | `Array<{ kind, id?, url? }>` | External references backing the observation (for example `check-run` with run `id` and `url`, or `http` with `url`). |
 | `status` | integer (`100..=599`) | Observed HTTP status code. |
 | `durationMs` | integer (`>= 0`) | Observed duration in milliseconds (for example CI wall-clock duration). |
-| `readings` | `Record<string, number>` | Named exact JSON numbers for measures. Unknown values are absent, never `0`. Shared trail reading keys: `tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`, plus installation-defined measure names. |
+| `readings` | `Record<string, number>` | Named exact JSON numbers for measures. Unknown values are absent, never `0`. Shared trail reading keys: `tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `tokens.cacheWrite1h`, `usd`, `durationMs`, plus installation-defined measure names. |
 
 ## API entries
 
@@ -298,7 +298,7 @@ External reference backing an observation (`kind`, optional `id` and `url`, such
 
 ### `Readings`
 ```ts
-import type { Readings } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Readings, { readonly "tokens.input"?: number | undefined; readonly "tokens.output"?: number | undefined; readonly "tokens.cacheRead"?: number | undefined; readonly "tokens.cacheWrite"?: number | undefined; readonly usd?: number | undefined; readonly [key: string]: number | undefined }> = true;
+import type { Readings } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Readings, { readonly "tokens.input"?: number | undefined; readonly "tokens.output"?: number | undefined; readonly "tokens.cacheRead"?: number | undefined; readonly "tokens.cacheWrite"?: number | undefined; readonly "tokens.cacheWrite1h"?: number | undefined; readonly usd?: number | undefined; readonly [key: string]: number | undefined }> = true;
 ```
 Open map of finite numeric measure readings (`tokens.*`, `usd`, and custom installation measures). See [Observer](../learn/04-world-and-powers.md#observer).
 
