@@ -70,12 +70,8 @@ if cfg.get("enterFifo"):
 if cfg.get("releaseFifo"):
     with open(cfg["releaseFifo"], "r", encoding="utf-8") as rf:
         rf.read()
-
-if cfg.get("stepClock"):
-    enter = time.time_ns() // 1_000_000
-    while time.time_ns() // 1_000_000 <= enter:
-        pass
-    log({"enterAtMs": enter, "exitedAtMs": time.time_ns() // 1_000_000})
+    if cfg.get("logExit"):
+        log({"exitedAtMs": time.time_ns() // 1_000_000})
 
 entry = cfg.get("transcriptEntry")
 if entry and cfg.get("transcriptDir"):
@@ -132,7 +128,7 @@ sys.exit(cfg.get("exitCode", 0))
         (exe.display().to_string(), cfg_path.display().to_string())
     }
 
-    fn set_resume_flag(w: &World, key: &str) {
+    pub(crate) fn set_resume_flag(w: &World, key: &str) {
         let cfg_path = w.dir.join("fake-resume-cfg.json");
         let mut rcfg: Value =
             serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();

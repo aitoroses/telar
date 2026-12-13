@@ -5,14 +5,15 @@ mod tests {
     };
     use crate::attach::tests::{
         FifoGuard, attach_cfg, blocking_resume_world, combined_out, files_at, hold_file_path,
-        install, latest_seat_held, read_fifo_signal, two_answering_turns, wait_for_trail_hold,
-        write_fake_resume,
+        install, latest_seat_held, read_fifo_signal, set_resume_flag, two_answering_turns,
+        wait_for_trail_hold, write_fake_resume,
     };
     use crate::host_runners::tests::World;
     use crate::recovery_fixture::tests::spawn_group;
     use serde_json::{Value, json};
     use std::fs;
-    use std::path::PathBuf;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
     use std::process::Output;
     use std::thread;
     use telar_cli::cli::HostSession;
@@ -162,32 +163,51 @@ mod tests {
             .collect()
     }
 
+    fn attach_released_by(w: &World, enter: &Path, release: PathBuf, f: impl FnOnce()) -> Output {
+        thread::scope(|s| {
+            let attach = s.spawn(|| w.telar().args(["attach", "s-000001"]).output().unwrap());
+            read_fifo_signal(enter);
+            f();
+            drop(FifoGuard(release));
+            attach.join().unwrap()
+        })
+    }
+
     #[test]
-    fn attach_stamps_its_hold_release_and_work_at_the_native_exit() {
-        let w = World::new("attach-exit-time");
-        let log = w.dir.join("resume.jsonl");
-        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-exit-1"));
-        let cfg = json!({ "log": log.display().to_string(), "stepClock": true });
-        install(
-            &w,
-            Steps::Two,
-            &attach_cfg(&acp, &write_fake_resume(&w, &cfg), None),
-        );
-        w.host_once();
-        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
+    fn attach_stamps_its_hold_release_and_work_after_the_native_exit() {
+        let (w, enter, release) = blocking_resume_world("attach-exit-time", "sess-exit-1");
+        set_resume_flag(&w, "logExit");
+        let out = attach_released_by(&w, &enter, release, || {});
         assert!(out.status.success(), "{}", combined_out(&out));
+        let log = read_acp_log(&w.dir.join("resume.jsonl"));
         let exited: i64 =
-            serde_json::from_value(read_acp_log(&log)[1]["exitedAtMs"].clone()).unwrap();
+            serde_json::from_value(log.last().unwrap()["exitedAtMs"].clone()).unwrap();
         let held = |p: &Value| p["holder"]["held"].is_string();
         let claim = *fact_at(&w, "seat-bound", held).last().unwrap();
         let release = *fact_at(&w, "seat-bound", |p| !held(p)).last().unwrap();
         let work = *fact_at(&w, "work-recorded", |_| true).last().unwrap();
-        assert!(claim < exited, "claim {claim} exit {exited}");
+        assert!(claim < work && work < release, "{claim} {work} {release}");
+        assert!(exited <= work, "exit {exited} work {work}");
+        assert_eq!(latest_seat_held(&w), None);
+    }
+
+    #[test]
+    fn a_failed_hold_file_removal_leaves_the_seat_released_on_the_trail() {
+        let (w, enter, release) = blocking_resume_world("attach-release-fail", "sess-rel-1");
+        let holds = hold_file_path(&w).parent().unwrap().to_owned();
+        let mode = |m| fs::set_permissions(&holds, fs::Permissions::from_mode(m)).unwrap();
+        let out = attach_released_by(&w, &enter, release, || mode(0o555));
+        mode(0o755);
+        let text = combined_out(&out);
         assert!(
-            exited <= work && work <= release,
-            "{exited} {work} {release}"
+            !out.status.success() && text.contains("STATE_ERROR"),
+            "{text}"
         );
         assert_eq!(latest_seat_held(&w), None);
+        assert!(hold_file_path(&w).exists());
+        let before = read_acp_log(&w.dir.join("acp.jsonl")).len();
+        w.host_once();
+        assert!(read_acp_log(&w.dir.join("acp.jsonl")).len() > before);
     }
 
     #[test]

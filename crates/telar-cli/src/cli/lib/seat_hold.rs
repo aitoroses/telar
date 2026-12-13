@@ -143,12 +143,25 @@ pub(super) fn release_seat_hold(
     (cs, h, sid): (&CasesSpec, &InstallationHome, &SeatId),
     owner_pid: u32,
 ) -> Result<(), String> {
-    with_trail(t, cs, |tr| {
-        if h.read_seat_hold(sid.as_str())?
-            .is_some_and(|f| f.pid == owner_pid)
-        {
+    let owns = || {
+        Ok::<_, String>(
+            h.read_seat_hold(sid.as_str())?
+                .is_some_and(|f| f.pid == owner_pid),
+        )
+    };
+    let released = with_trail(t, cs, |tr| {
+        let owned = owns()?;
+        if owned {
             tr.advance_to_wall(None)?;
             set_seat_held(&mut tr.engine, sid, None).map_err(|e| engine_err(&e))?;
+        }
+        Ok(owned)
+    })?;
+    if !released {
+        return Ok(());
+    }
+    with_trail(t, cs, |_| {
+        if owns()? {
             h.remove_seat_hold(sid.as_str())?;
         }
         Ok(())
