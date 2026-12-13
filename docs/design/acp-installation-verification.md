@@ -1058,7 +1058,25 @@ Three gaps against D3:
 - Both facts carry `at_ms` 04:12:24.314, the attach start, though they were committed after the exit at 04:14:08. Seq order is right: they come after 19814 and before 19817 at 04:14:18. On the trail the release looks 1 m 43 s earlier than it happened, and earlier than the `SEAT_HELD` refusal at 04:12:41.
 - The price uses the 5-minute cache-write rate, but the Claude adapter writes 1-hour cache entries. At twice the input rate (8 USD per million tokens) the same call costs 0.909128 USD. A profile holds one cache-write rate, so it cannot represent the 1-hour writes that every Claude turn here makes.
 
-The marker recall on the next background prompt (step 7) follows.
+The lead decided all three on c-000455. The attach row with no case is accepted and recorded as it stands. The misdated release and the missing 1-hour cache-write rate are escalated as their own outcome, and neither blocks P4.
+
+#### Step 7: the next background prompt recalls the marker
+
+The chief's next prompt, C1 turn 9, started at 04:14:10.153 UTC, two seconds after the exit, on the reopened adapter and session C1. At 04:14:57 UTC the lead sent the chief a word on this case (seq 19828). It asked for the marker typed in the attached session, to be answered from session memory only, and it did not contain the marker. Until the chief answered, the marker was on no trail entry. In the same prompt, at 04:16:47 UTC, the chief answered the lead (seq 19893, from seat s-000475). It said it had seen the line `P4 attach marker: <marker>. Reply only with ACK <marker>.` and had replied with that ACK line. It gave the marker as a typed evidence ref, because the send hook refuses hex strings in prose: `P4-ATTACH-94914aad`.
+
+The marker the operator typed, from C1's transcript at 04:13:06 UTC, inside the attach window:
+
+```text
+P4-ATTACH-94914aad
+```
+
+`od -c` of the two values is identical byte for byte. Between 04:14:10 and the answer, turn 9's tool calls were `telar show`, `telar read`, `gh` release checks and the `telar send` itself. None of them read a transcript or a file holding the marker. The turn was recorded as:
+
+| Row (seq) | Work | Started (UTC) | Ended (UTC) | Outcome | Profile | Cases | usd |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 19928 | C1 turn 9 | 04:14:10.153 | 04:17:31.494 | `done` | `guild/runtime/acp/1@claude-primary` | c-000464, c-000520 | 0.7036 |
+
+After the attach, the background prompt continued the same session and recalled what the User typed natively without being given it. D3 holds, with the three gaps above recorded as decided.
 
 ## Failures
 
