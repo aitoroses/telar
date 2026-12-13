@@ -53,17 +53,13 @@ const assistant = (id: string, at: string, usage: object, extra: object = {}) =>
 const claude = (prior: object[], fresh: object[]) => since(claudeCfg, "sess-1", prior, fresh);
 
 const SID = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
-type Four = readonly [number, number, number, number];
-const usage = ([
-  input_tokens,
-  cached_input_tokens,
-  output_tokens,
-  reasoning_output_tokens,
-]: Four) => ({
-  input_tokens,
-  cached_input_tokens,
-  output_tokens,
-  reasoning_output_tokens,
+type Four = readonly [number, number, number, number, number?];
+const usage = ([input, cached, output, reasoning, writes = 0]: Four) => ({
+  input_tokens: input,
+  cached_input_tokens: cached,
+  cache_write_input_tokens: writes,
+  output_tokens: output,
+  reasoning_output_tokens: reasoning,
 });
 const count = (at: string, total: Four, last?: Four) => ({
   timestamp: at,
@@ -305,5 +301,103 @@ describe("acpRuntime Codex interval pricing", () => {
   it("moves the baseline past an out-of-window row without charging it", () => {
     const r = codex([count(LATE, [5000, 200, 500, 20]), count(IN, [5100, 200, 510, 20])]);
     expect(r?.usage).toMatchObject({ input: 100, output: 10 });
+  });
+});
+
+const NO_CACHE_RATES = { input: 2, output: 10 };
+const priced = (cfg: AcpRuntimeCfg, pricing: AcpRuntimeCfg["pricing"]) => ({ ...cfg, pricing });
+
+describe("acpRuntime interval pricing withholds USD unless every counted row is proven", () => {
+  it("keeps every token and withholds USD when one Claude message names no model", () => {
+    const named = assistant("m-1", IN, u(100, 1));
+    const bare = { ...assistant("m-2", IN, u(100, 1)), message: { id: "m-2", usage: u(100, 1) } };
+    expect(claude([], [named, bare])).toEqual({
+      usage: { input: 200, output: 2 },
+      costUsd: undefined,
+    });
+  });
+
+  it("withholds USD for cache tokens without a rate and prices an explicit zero rate", () => {
+    const row = assistant("m-1", IN, u(100, 1, { cache_read_input_tokens: 1000 }));
+    const unrated = priced(claudeCfg, { "model-a": NO_CACHE_RATES });
+    expect(since(unrated, "sess-1", [], [row])).toEqual({
+      usage: { input: 100, output: 1, cacheRead: 1000 },
+      costUsd: undefined,
+    });
+    const zero = priced(claudeCfg, { "model-a": { ...NO_CACHE_RATES, cacheRead: 0 } });
+    expect(since(zero, "sess-1", [], [row])?.costUsd).toBeCloseTo(210 / 1e6, 12);
+  });
+
+  it("counts only assistant rows with numeric counters and leaves a mixed-model id unpriced", () => {
+    const user = { ...assistant("m-u", IN, u(100, 1)), type: "user" };
+    expect(claude([], [user])).toBeUndefined();
+    expect(claude([], [assistant("m-1", IN, {})])).toBeUndefined();
+    expect(claude([], [assistant("m-1", IN, { input_tokens: 5 })])).toBeUndefined();
+    const a = assistant("m-1", IN, u(100, 1));
+    const b = { ...a, uuid: "u-b", message: { ...a.message, model: "model-b" } };
+    const valid = assistant("m-2", IN, u(50, 5));
+    expect(claude([], [valid, a, b])).toEqual({
+      usage: { input: 150, output: 6 },
+      costUsd: undefined,
+    });
+    const streamed = { ...a, uuid: "u-c", message: { ...a.message, usage: u(100, 9) } };
+    expect(claude([], [a, streamed])?.costUsd).toBeCloseTo(290 / 1e6, 12);
+  });
+
+  it("requires the exact cwd on session_meta and on every new turn_context", () => {
+    const step = [count(IN, [1100, 200, 110, 20])];
+    const noCwd = { timestamp: OLD, type: "session_meta", payload: { id: SID } };
+    expect(codex(step, [noCwd, turn(OLD), count(OLD, BASE, BASE)])).toBeUndefined();
+    const freshNoCwd = { timestamp: IN, type: "turn_context", payload: { model: "model-a" } };
+    expect(codex([freshNoCwd, ...step])).toBeUndefined();
+  });
+
+  it("resets the model at each turn_context to its own or cfg.model, else leaves USD unknown", () => {
+    const bare = { timestamp: IN, type: "turn_context", payload: { cwd: TREE } };
+    const step = count(IN, [1100, 200, 110, 20]);
+    const both = { "model-a": RATES, "model-b": { ...RATES, input: 8 } };
+    const withB = { ...priced(codexCfg, both), model: "model-b" };
+    expect(since(withB, SID, HISTORY, [bare, step])?.costUsd).toBeCloseTo(
+      (100 * 8 + 10 * 10) / 1e6,
+      12,
+    );
+    const noFallback = { ...codexCfg, model: undefined };
+    expect(since(noFallback, SID, HISTORY, [bare, step])).toEqual({
+      usage: { input: 100, output: 10 },
+      costUsd: undefined,
+    });
+  });
+
+  it("carries Codex cache writes through the baseline, snapshots and pricing", () => {
+    const zero = [meta()];
+    const first = count(IN, [100, 0, 1, 0, 25], [100, 0, 1, 0, 25]);
+    const r = codex([first, first], zero);
+    expect(r?.usage).toEqual({ input: 100, output: 1, cacheWrite: 25 });
+    expect(r?.costUsd).toBeCloseTo((200 + 10 + 25 * 4) / 1e6, 12);
+    const base: Four = [1000, 200, 100, 20, 300];
+    const history = [meta(), turn(OLD), count(OLD, base, base)];
+    const later = count(IN, [1100, 200, 110, 20, 340]);
+    expect(codex([later, later], history)?.usage).toMatchObject({ input: 100, cacheWrite: 40 });
+    const unrated = priced(codexCfg, { "model-a": NO_CACHE_RATES });
+    expect(since(unrated, SID, zero, [first])?.costUsd).toBeUndefined();
+  });
+
+  it("refuses missing counters, a last usage beyond its total and a bad advance hidden by a later one", () => {
+    const empty = {
+      timestamp: IN,
+      type: "event_msg",
+      payload: { type: "token_count", info: { total_token_usage: {}, last_token_usage: {} } },
+    };
+    expect(codex([turn(IN), empty], [meta()])).toBeUndefined();
+    const partial = { input_tokens: 5, output_tokens: 1 };
+    const noWrites = {
+      ...empty,
+      payload: { ...empty.payload, info: { total_token_usage: partial } },
+    };
+    expect(codex([noWrites])).toBeUndefined();
+    expect(codex([turn(IN), count(IN, [1, 0, 0, 0], [100, 0, 0, 0])], [meta()])).toBeUndefined();
+    const bad = count(IN, [1001, 210, 100, 20]);
+    const good = count(IN, [1101, 210, 100, 20]);
+    expect(codex([bad, good])).toBeUndefined();
   });
 });

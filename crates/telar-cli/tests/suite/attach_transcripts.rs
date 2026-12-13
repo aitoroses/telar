@@ -366,7 +366,7 @@ for w in cfg.get("writes", {}).get(session_id, []):
     const CODEX_SESSION: &str = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
 
     fn codex_usage(t: [u64; 4], l: Option<[u64; 4]>) -> Value {
-        let c = |v: [u64; 4]| json!({ "input_tokens": v[0], "cached_input_tokens": v[1], "output_tokens": v[2], "reasoning_output_tokens": v[3] });
+        let c = |v: [u64; 4]| json!({ "input_tokens": v[0], "cached_input_tokens": v[1], "output_tokens": v[2], "reasoning_output_tokens": v[3], "cache_write_input_tokens": 0 });
         let info = json!({ "total_token_usage": c(t), "last_token_usage": l.map(c), "model_context_window": 200_000 });
         json!({ "timestamp": "@AT", "type": "event_msg", "payload": { "type": "token_count", "info": info } })
     }

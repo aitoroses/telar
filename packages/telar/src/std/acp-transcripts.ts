@@ -89,21 +89,20 @@ function readLines(tr: string, afterMs: number, ctx: IntervalContext): Line[] | 
   return out;
 }
 
-const CLAUDE_COUNTS = [
-  "input_tokens",
-  "output_tokens",
-  "cache_read_input_tokens",
-  "cache_creation_input_tokens",
-];
+const CLAUDE_COUNTS = ["input_tokens", "output_tokens"];
+const CLAUDE_CACHE = ["cache_read_input_tokens", "cache_creation_input_tokens"];
+const optCount = (v: unknown) => v === undefined || v === null || isCount(v);
 const validClaudeUsage = (u: Rec): boolean => {
   const ttl = u["cache_creation"];
-  const ttlOk =
-    ttl === undefined || (isRec(ttl) && Object.values(ttl).every((v) => v === null || isCount(v)));
-  return ttlOk && CLAUDE_COUNTS.every((k) => u[k] === undefined || u[k] === null || isCount(u[k]));
+  const ttlOk = ttl === undefined || (isRec(ttl) && Object.values(ttl).every(optCount));
+  return (
+    ttlOk && CLAUDE_COUNTS.every((k) => isCount(u[k])) && CLAUDE_CACHE.every((k) => optCount(u[k]))
+  );
 };
 
 function claudeRows(lines: readonly Line[], session: string, ctx: IntervalContext): Rows {
   const seen = new Set<string>();
+  const mixed = new Set<string>();
   const last = new Map<string, UsageRow>();
   for (const { row, fresh, inWindow } of lines) {
     const msg = isRec(row["message"]) ? row["message"] : undefined;
@@ -116,28 +115,35 @@ function claudeRows(lines: readonly Line[], session: string, ctx: IntervalContex
     if ((sid !== undefined && sid !== session) || (cwd !== undefined && cwd !== ctx.cwd))
       return CONFLICT;
     const usage = msg?.["usage"];
-    if (!inWindow || id === undefined || seen.has(id) || !isRec(usage)) continue;
+    const counted = row["type"] === "assistant" && inWindow && id !== undefined && !seen.has(id);
+    if (!counted || !isRec(usage)) continue;
     if (!validClaudeUsage(usage)) return CONFLICT;
-    last.set(id, { model: text(msg, "model"), token_count: usage });
+    const model = text(msg, "model");
+    const prev = last.get(id);
+    if (prev && prev.model !== model) mixed.add(id);
+    last.set(id, { model, token_count: usage });
   }
-  return [...last.values()];
+  return [...last].map(([id, r]) => (mixed.has(id) ? { ...r, model: undefined } : r));
 }
 
 const CODEX_COUNTS = [
   "input_tokens",
   "cached_input_tokens",
+  "cache_write_input_tokens",
   "output_tokens",
   "reasoning_output_tokens",
 ] as const;
 type Counts = readonly number[];
 const counts = (v: unknown): Counts | undefined => {
   if (!isRec(v)) return undefined;
-  const c = CODEX_COUNTS.map((k) => (v[k] === undefined ? 0 : v[k]));
+  const c = CODEX_COUNTS.map((k) => v[k]);
   return c.every(isCount) ? c : undefined;
 };
 const same = (a: Counts, b: Counts) => a.every((n, k) => n === b[k]);
+const fits = (part: Counts, whole: Counts) => part.every((n, k) => n <= (whole[k] ?? 0));
 
 interface CodexState {
+  readonly fallback: string | undefined;
   model: string | undefined;
   base: Counts | undefined;
   turn: boolean;
@@ -145,22 +151,28 @@ interface CodexState {
   readonly sums: Map<string | undefined, number[]>;
 }
 
+function codexStep(s: CodexState, total: Counts, last: Counts | undefined): Counts | undefined {
+  const prev = s.base;
+  if (!prev) return last && fits(last, total) && (same(total, last) || s.turn) ? last : undefined;
+  const step = total.map((n, k) => n - (prev[k] ?? 0));
+  return step.some((n) => n < 0) || (last && !same(last, step)) ? undefined : step;
+}
+
 function codexAdvance(s: CodexState, info: Rec, line: Line): boolean {
   const total = counts(info["total_token_usage"]);
   const rawLast = info["last_token_usage"];
-  const last = rawLast === undefined || rawLast === null ? undefined : counts(rawLast);
-  if (!total || (rawLast !== undefined && rawLast !== null && !last)) return false;
-  const prev = s.base;
+  const hasLast = rawLast !== undefined && rawLast !== null;
+  const last = hasLast ? counts(rawLast) : undefined;
+  if (!total || (hasLast && !last)) return false;
+  if (!line.fresh || (s.base && same(total, s.base))) {
+    s.base = total;
+    return true;
+  }
+  const step = codexStep(s, total, last);
   s.base = total;
-  if (!line.fresh || (prev && same(total, prev))) return true;
-  let step: Counts | undefined;
-  if (prev) {
-    step = total.map((n, k) => n - (prev[k] ?? 0));
-    if (step.some((n) => n < 0) || (last && !same(last, step))) return false;
-  } else if (last && (same(total, last) || s.turn)) step = last;
-  else return false;
+  if (!step || (step[1] ?? 0) > (step[0] ?? 0)) return false;
   if (!line.inWindow) return true;
-  const sum = s.sums.get(s.model) ?? [0, 0, 0, 0];
+  const sum = s.sums.get(s.model) ?? [0, 0, 0, 0, 0];
   s.sums.set(
     s.model,
     sum.map((n, k) => n + (step[k] ?? 0)),
@@ -171,13 +183,13 @@ function codexAdvance(s: CodexState, info: Rec, line: Line): boolean {
 function codexLine(s: CodexState, line: Line, session: string, ctx: IntervalContext): boolean {
   const p = isRec(line.row["payload"]) ? line.row["payload"] : {};
   const type = line.row["type"];
-  const cwdOk = p["cwd"] === undefined || p["cwd"] === ctx.cwd;
+  const cwdOk = p["cwd"] === ctx.cwd;
   if (type === "session_meta") {
     s.meta = true;
     return p["id"] === session && cwdOk;
   }
   if (type === "turn_context") {
-    s.model = text(p, "model") ?? s.model;
+    s.model = text(p, "model") ?? s.fallback;
     s.turn ||= line.fresh && line.inWindow;
     return !line.fresh || cwdOk;
   }
@@ -191,18 +203,30 @@ function codexRows(
   lines: readonly Line[],
   session: string,
   ctx: IntervalContext,
-  model: string | undefined,
+  fallback: string | undefined,
 ): Rows {
-  const s: CodexState = { model, base: undefined, turn: false, meta: false, sums: new Map() };
+  const s: CodexState = {
+    fallback,
+    model: fallback,
+    base: undefined,
+    turn: false,
+    meta: false,
+    sums: new Map(),
+  };
   for (const line of lines) if (!codexLine(s, line, session, ctx)) return CONFLICT;
   if (!s.meta) return CONFLICT;
-  const rows: UsageRow[] = [];
-  for (const [m, [input = 0, cached = 0, output = 0, thought = 0]] of s.sums) {
-    if (cached > input) return CONFLICT;
-    const tc = { inputTokens: input - cached, outputTokens: output, thoughtTokens: thought };
-    rows.push({ model: m, token_count: { ...tc, cachedReadTokens: cached } });
-  }
-  return rows;
+  return [...s.sums].map(
+    ([model, [input = 0, cached = 0, writes = 0, output = 0, thought = 0]]) => ({
+      model,
+      token_count: {
+        inputTokens: input - cached,
+        cachedReadTokens: cached,
+        cachedWriteTokens: writes,
+        outputTokens: output,
+        thoughtTokens: thought,
+      },
+    }),
+  );
 }
 
 export function intervalRows(
