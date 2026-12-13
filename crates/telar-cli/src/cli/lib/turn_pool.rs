@@ -7,7 +7,7 @@ use super::crash_seam_test::crash_seam::drive_with_crash_plan as drive_runtime_t
 use super::home::InstallationHome;
 use super::host::HostMode;
 use super::host_runner::{ActiveSeatInfo, TurnGuard};
-use super::seat_state::{write_seat_state, write_seat_state_while};
+use super::seat_state::{is_seat_local, write_seat_state, write_seat_state_while};
 #[cfg(test)]
 use super::turn_pool_test::write_gate::stall_write;
 use core::mem;
@@ -142,12 +142,18 @@ impl IdleAdapter {
         if self.open.close() != Some(GroupExit::Gone) {
             return Ok(Some(pgid));
         }
-        let mut state = self.home.read_seat_state(&self.seat)?;
+        let mut state = match self.home.read_seat_state(&self.seat) {
+            Err(e) if is_seat_local(&e) => return Ok(None),
+            state => state?,
+        };
         if state.active_pgid != Some(pgid) {
             return Ok(None);
         }
         state.active_pgid = None;
-        write_seat_state(&self.home, &self.seat, &state).map(|()| None)
+        match write_seat_state(&self.home, &self.seat, &state) {
+            Err(e) if !is_seat_local(&e) => Err(e),
+            Ok(()) | Err(_) => Ok(None),
+        }
     }
 }
 

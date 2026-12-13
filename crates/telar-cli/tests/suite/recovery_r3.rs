@@ -134,9 +134,12 @@ mod tests {
         drop(fs::remove_file(&notices));
         fresh_fifo(&reads.path(), &reads.keep(0));
         let seat_file = state_file(t, "seats", SEAT);
+        let turn_file = state_file(t, "turns", SEAT);
+        assert!(turn_file.exists());
         let exposed_now = || {
             let free = seat_lock(t).is_some();
-            free && !seat_file.exists() && root_sentinel(t, SEAT).exists()
+            let removing = !turn_file.exists() || !seat_file.exists();
+            free && removing && root_sentinel(t, SEAT).exists()
         };
         let exposed = thread::scope(|s| {
             let server = s.spawn(|| reads.serve(exposed_now));

@@ -50,6 +50,8 @@ mod read_bridge;
 mod read_model;
 #[cfg(test)]
 mod read_model_test;
+#[cfg(test)]
+mod recovery_r2_test;
 mod refusal;
 mod release;
 mod replay;
@@ -68,6 +70,7 @@ mod sources;
 mod status_surface;
 mod status_view;
 mod suite;
+mod turn_completion;
 mod turn_pool;
 #[cfg(test)]
 mod turn_pool_test;
