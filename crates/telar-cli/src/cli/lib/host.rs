@@ -14,9 +14,9 @@ use super::home::{
 };
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
-    ActiveSeatInfo, BackoffPolicy, RoutePolicy, build_seat_work, displaced_seat_ids,
-    end_and_settle_seats, hold_seat_recovery, observe_check_command, reconcile_gate_stuck_notices,
-    run_seat_turn_pass, sweep_ended_seats,
+    ActiveSeatInfo, BackoffPolicy, RoutePolicy, build_seat_work, displaced_after_settling,
+    displaced_seat_ids_for_seating, end_and_settle_seats, hold_seat_recovery,
+    observe_check_command, reconcile_gate_stuck_notices, run_seat_turn_pass, sweep_ended_seats,
 };
 use super::installation::{CONFIG, LOCK, read_module_in, verify_locked_imports};
 use super::observers::observe_in_installation;
@@ -488,8 +488,7 @@ fn close_displaced_seats(
     err: &mut impl Write,
     turns: &TurnPool,
 ) -> Result<DisplacedSeats, String> {
-    let mut displaced = displaced_seat_ids(&opened.engine, config, home)?;
-    displaced.retain(|sid| !turns.contains(sid.as_str()));
+    let displaced = displaced_after_settling(opened, (config, home), &mut *err, turns)?;
     if displaced.is_empty() {
         return Ok((BTreeSet::new(), 0));
     }
@@ -498,7 +497,7 @@ fn close_displaced_seats(
         (config, home, clock),
         (&mut *opened, err),
         (&displaced, RoutePolicy::RequireStored, BackoffPolicy::Honor),
-        |engine| displaced_seat_ids(engine, config, home).unwrap_or_default(),
+        |engine| displaced_seat_ids_for_seating(engine, &config.seating, home).unwrap_or_default(),
     )?;
     Ok((attempted, spawns))
 }

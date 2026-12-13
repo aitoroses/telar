@@ -52,9 +52,11 @@ pub(super) struct Charge {
 pub(super) struct StagedNotice {
     pub(super) storage_key: String,
     pub(super) episode: String,
+    pub(super) seat: String,
     pub(super) role: String,
     pub(super) cases: Vec<String>,
     pub(super) reason: StuckReason,
+    pub(super) last_reply: Option<String>,
     pub(super) runner_episode: Option<String>,
 }
 
@@ -64,9 +66,9 @@ pub(super) struct Failure {
     pub(super) record: TurnRecord,
     pub(super) prior: Option<RunnerErrorRecord>,
     pub(super) error: RunnerErrorRecord,
+    pub(super) clears: bool,
     pub(super) notices: Vec<StagedNotice>,
-    pub(super) error_text: String,
-    pub(super) logged: bool,
+    pub(super) logged: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,9 +87,7 @@ pub(super) struct Ready {
     pub(super) served: Vec<String>,
     pub(super) observed_ms: i64,
     pub(super) holder: BTreeMap<String, String>,
-    pub(super) spilled: BTreeMap<String, String>,
-    pub(super) cleared: Vec<String>,
-    pub(super) displaced: BTreeMap<String, String>,
+    pub(super) runtime: BTreeMap<String, String>,
     pub(super) reply: Option<String>,
     pub(super) effects: Effects,
 }
@@ -239,6 +239,21 @@ pub(super) fn load(home: &InstallationHome, seat: &str) -> Result<Option<Staged>
     decode(home, seat, &raw)
         .map(Some)
         .map_err(|detail| completion_conflict(seat, &detail))
+}
+
+pub(super) fn remove(home: &InstallationHome, seat: &str) -> Result<(), String> {
+    let files = home.state_files()?;
+    files.remove_file(&slot(seat)).map(drop).map_err(state_err)
+}
+
+pub(super) fn staged_seats(home: &InstallationHome) -> Result<Vec<String>, String> {
+    let files = home.state_files()?;
+    if !files.probe_exists("completions").map_err(state_err)? {
+        return Ok(Vec::new());
+    }
+    let names = files.list_files("completions").map_err(state_err)?;
+    let seats = names.iter().filter_map(|n| n.strip_suffix(".json"));
+    Ok(seats.map(str::to_owned).collect())
 }
 
 pub(super) fn has_slot(home: &InstallationHome, seat: &str) -> Result<bool, String> {

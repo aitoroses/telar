@@ -1,6 +1,8 @@
+pub(in super::super) use self::turn_settle::displaced_after_settling;
+use self::turn_settle::{Settle, settle_saving};
 use super::super::acp_client::turn_work_id;
 use super::super::seat_state::{guard_seat, is_seat_local, read_held};
-use super::super::turn_completion::{Staged, completion_conflict as conflict, load};
+use super::super::turn_completion::{Ready, Staged, completion_conflict as conflict, load};
 use super::turn_pass::mark_turn_exit_unproven;
 use super::{
     ActiveLaunchGuard, BTreeMap, BTreeSet, Engine, Fact, HostConfig, InstallationHome, ManualClock,
@@ -381,7 +383,7 @@ type GateSeat<'a> = (&'a SeatId, Option<&'a SeatRecord>, Option<u32>);
 
 pub(super) enum Held {
     Unproven(ActiveLaunchGuard),
-    Staged,
+    Staged(Box<Ready>),
 }
 
 fn open_gate(
@@ -402,7 +404,7 @@ fn open_gate(
     }
     restore_wrapped(stores, (sid, state.completed_turns), slot)?;
     match load(stores.1, seat).map_err(SeatPassError::Runner)? {
-        Some(Staged::Ready(_)) => return Ok(Some(Held::Staged)),
+        Some(Staged::Ready(ready)) => return Ok(Some(Held::Staged(ready))),
         Some(Staged::Resolving(_)) => {
             let detail = "its paid result is still resolving";
             return Err(SeatPassError::Runner(conflict(seat, detail)));
@@ -451,7 +453,7 @@ pub(super) fn settle_gate(
             report_seat_failure(err, sid.as_str(), &e).map(|()| Gate::Blocked)
         }
         Err(SeatPassError::Host(e)) => Err(e),
-        Ok(Some(Held::Staged)) | Err(SeatPassError::StuckWake) => Ok(Gate::Blocked),
+        Ok(Some(Held::Staged(_))) | Err(SeatPassError::StuckWake) => Ok(Gate::Blocked),
     }
 }
 
@@ -525,7 +527,7 @@ pub(in super::super) fn attach_ok(
     let blocked = match recovery_gate(stores, (sid, engine.seats().get(sid), None), &mut state) {
         Ok(None) => return Ok(()),
         Err(SeatPassError::Runner(e) | SeatPassError::Host(e)) => e,
-        Ok(Some(Held::Staged)) => format!("{sid} has a staged result to settle first"),
+        Ok(Some(Held::Staged(_))) => format!("{sid} has a staged result to settle first"),
         Ok(Some(Held::Unproven(_))) | Err(SeatPassError::StuckWake) => {
             format!("{sid} has not proven its exit")
         }
@@ -533,10 +535,29 @@ pub(in super::super) fn attach_ok(
     Err(refuse(blocked))
 }
 
+fn settle_dispatched(
+    ctx: &mut SeatPassCtx<'_>,
+    sid: &SeatId,
+    state: &mut SeatRunnerState,
+    ready: &Ready,
+) -> Result<(), SeatPassError> {
+    let (config, home) = (ctx.config, ctx.home);
+    let mut cx = Settle {
+        config,
+        home,
+        trail: &mut *ctx.trail,
+        lines: Vec::new(),
+    };
+    let settled = settle_saving(&mut cx, sid, state, ready);
+    let lines = String::from_utf8_lossy(&cx.lines).into_owned();
+    ctx.notes.extend(lines.lines().map(str::to_owned));
+    settled
+}
+
 pub(super) fn recover_dispatched_turn(
     ctx: &mut SeatPassCtx<'_>,
 ) -> Result<Option<SeatRunnerState>, SeatPassError> {
-    let seat = ctx.seat.id.as_str();
+    let seat = &ctx.seat.id.clone();
     let (_held, mut state) = read_held(ctx.home, seat)?;
     let settled = state.last_state != RunnerState::Working && state.lease.is_none();
     let full =
@@ -549,7 +570,7 @@ pub(super) fn recover_dispatched_turn(
         Some(Held::Unproven(guard)) => {
             return mark_turn_exit_unproven(ctx, &state, guard).map(|()| None);
         }
-        Some(Held::Staged) => return Ok(None),
+        Some(Held::Staged(ready)) => settle_dispatched(ctx, &sid, &mut state, &ready)?,
         None => {}
     }
     if full {
@@ -583,6 +604,9 @@ pub(super) fn withholds_hold_ready(home: &InstallationHome, seat: &str) -> Resul
     let staged = matches!(load(home, seat), Ok(Some(Staged::Ready(_))));
     Ok(staged || exit_unproven(&state, slot.as_ref(), None).is_some())
 }
+
+#[path = "turn_settle.rs"]
+mod turn_settle;
 
 #[cfg(test)]
 #[path = "recovery_r2_barrier_test.rs"]

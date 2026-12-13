@@ -1,7 +1,9 @@
 use self::turn_identity::{
     Gate, carried_prior, checked_slot, launch_guard, recover_dispatched_turn, settle_gate,
 };
-pub(super) use self::turn_identity::{TurnGuard, attach_ok, hold_seat_recovery, sweep_ended_seats};
+pub(super) use self::turn_identity::{
+    TurnGuard, attach_ok, displaced_after_settling, hold_seat_recovery, sweep_ended_seats,
+};
 pub(super) use self::turn_pass::run_seat_turn_pass;
 use self::turn_pass::{
     adopt_collected_turn, drained_inbox_prior, is_interrupted_launch, is_read_retry_held,
@@ -929,14 +931,6 @@ pub(super) fn displaced_seat_ids_for_seating(
         }
     }
     Ok(ids.into_iter().collect())
-}
-
-pub(super) fn displaced_seat_ids(
-    engine: &Engine<SqliteTrailStore, ManualClock>,
-    config: &HostConfig,
-    home: &InstallationHome,
-) -> Result<Vec<SeatId>, String> {
-    displaced_seat_ids_for_seating(engine, &config.seating, home)
 }
 
 fn fallback_cleanup_route(
