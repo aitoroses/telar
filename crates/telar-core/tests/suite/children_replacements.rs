@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use core::slice;
     use serde_json::{Value, json};
     use telar_core::case::{
         CaseProgress, DebtSubject::State, Engine, EngineError, MissingNeed, NeedStatus,
@@ -57,9 +58,9 @@ mod tests {
         })
     }
 
-    fn build_spec(go_need: &Value, mode: GoMode, replaced_item: &Value) -> Value {
+    fn build_spec(go_need: &[Value], mode: GoMode, replaced_item: &Value) -> Value {
         let ans = |shape: &str, tag: &str| json!({"kind": "answer", "roles": ["lead"], "shape": shape, "variants": [tag]});
-        let mut go_needs = vec![go_need.clone()];
+        let mut go_needs = go_need.to_vec();
         if mode == GoMode::Gated {
             go_needs.push(ans("parent-ans", "Go"));
         }
@@ -102,7 +103,7 @@ mod tests {
         })
     }
 
-    fn spec(go_need: &Value, mode: GoMode) -> Value {
+    fn spec(go_need: &[Value], mode: GoMode) -> Value {
         build_spec(go_need, mode, &json!({"kind": "ref", "schema": "pair"}))
     }
 
@@ -124,10 +125,9 @@ mod tests {
     }
 
     impl World {
-        fn new(replacements: Option<&str>, mode: GoMode) -> Self {
-            let need = ended_in(replacements);
+        fn new(go_needs: &[Value], mode: GoMode) -> Self {
             let mut eng = Engine::new(
-                admit(&spec(&need, mode)).unwrap(),
+                admit(&spec(go_needs, mode)).unwrap(),
                 MemoryTrailStore::default(),
                 ManualClock::new(TimestampMs::new(100)),
                 ValidatorRegistry::new(),
@@ -162,8 +162,12 @@ mod tests {
         }
 
         fn spawn(&mut self, parent: &CaseId) -> CaseId {
+            self.spawn_in(parent, "r1")
+        }
+
+        fn spawn_in(&mut self, parent: &CaseId, round: &str) -> CaseId {
             let before: Vec<CaseId> = self.eng.snapshots().keys().cloned().collect();
-            let payload = [("_tag", json!("Spawn")), ("round", json!("r1"))];
+            let payload = [("_tag", json!("Spawn")), ("round", json!(round))];
             self.answer(parent, &payload).unwrap();
             let snapshots = self.eng.snapshots();
             snapshots
@@ -238,7 +242,11 @@ mod tests {
     }
 
     fn split(replacements: Option<&str>, mode: GoMode) -> Split {
-        let mut w = World::new(replacements, mode);
+        split_on(&[ended_in(replacements)], mode)
+    }
+
+    fn split_on(go_needs: &[Value], mode: GoMode) -> Split {
+        let mut w = World::new(go_needs, mode);
         let parent = w.open();
         let done = w.spawn(&parent);
         let part = w.spawn(&parent);
@@ -341,6 +349,65 @@ mod tests {
         w.tag(&parent, "Gather");
         assert_eq!(w.go_status(&parent), NeedStatus::Pending);
         assert_eq!(w.go_refusal(&parent), unreplaced(&part));
+        w.replays();
+    }
+
+    #[test]
+    fn replacement_open_by_of_the_wrong_protocol_keeps_the_parent_waiting() {
+        let Split {
+            mut w,
+            parent,
+            part,
+            elsewhere,
+            ..
+        } = split(Some("replaced"), GoMode::Gated);
+        w.replace(&parent, &[(&part, &elsewhere)]);
+        w.tag(&parent, "Gather");
+        assert_eq!(w.state(&elsewhere), "Open working");
+        assert_eq!(w.go_status(&parent), NeedStatus::Pending);
+        assert!(w.only_lead_moves(&parent));
+        assert_eq!(w.go_refusal(&parent), unreplaced(&part));
+    }
+
+    #[test]
+    fn replacement_refusal_names_parts_under_an_unmet_any_need() {
+        let all_open = json!({"kind": "children", "protocol": "task", "condition": "state", "state": "open", "allowEmpty": false});
+        let any = json!({"kind": "any", "of": [ended_in(Some("replaced")), all_open]});
+        let Split {
+            mut w,
+            parent,
+            part,
+            by,
+            ..
+        } = split_on(&[any], GoMode::Gated);
+        w.replace(&parent, &[(&part, &by)]);
+        w.tag(&parent, "Gather");
+        assert_eq!(w.go_refusal(&parent), unreplaced(&part));
+        w.tag(&by, "Done");
+        w.tag(&parent, "Go");
+        assert_eq!(w.state(&parent), "Open decided");
+        w.replays();
+    }
+
+    #[test]
+    fn replacement_refusal_names_parts_of_every_unmet_children_need() {
+        let mut same_round = ended_in(Some("replaced"));
+        same_round["where"] = json!({"childField": "round", "parentField": "round"});
+        let Split {
+            mut w,
+            parent,
+            part,
+            ..
+        } = split_on(&[same_round, ended_in(Some("replaced"))], GoMode::Gated);
+        let other_round = w.spawn_in(&parent, "r2");
+        w.cancel(&other_round);
+        w.tag(&parent, "Gather");
+        assert_eq!(
+            w.go_refusal(&parent),
+            format!(
+                "children {part}, {other_round} ended cancelled with no closed replacement in replaced"
+            )
+        );
         w.replays();
     }
 
@@ -451,7 +518,7 @@ mod tests {
     #[test]
     fn replacements_admitted_on_ended_in_with_a_pairs_field() {
         for mode in [GoMode::Gated, GoMode::Auto] {
-            admit(&spec(&ended_in(Some("replaced")), mode)).unwrap();
+            admit(&spec(&[ended_in(Some("replaced"))], mode)).unwrap();
         }
     }
 
@@ -469,7 +536,7 @@ mod tests {
             needs.push(need);
         }
         for need in needs {
-            let problems = refused(&spec(&need, GoMode::Gated));
+            let problems = refused(&spec(slice::from_ref(&need), GoMode::Gated));
             let hit = problems.iter().any(|p| {
                 p.kind == SpecProblemKind::SchemaViolation
                     && p.path == format!("{GO_NEED}.replacements")
@@ -481,13 +548,13 @@ mod tests {
     #[test]
     fn replacements_field_that_is_not_pairs_is_refused() {
         let need = ended_in(Some("replaced"));
-        let missing = spec(&ended_in(Some("absent")), GoMode::Gated);
+        let missing = spec(&[ended_in(Some("absent"))], GoMode::Gated);
         let refs = build_spec(
-            &need,
+            slice::from_ref(&need),
             GoMode::Gated,
             &json!({"kind": "ref", "schema": "case-ref"}),
         );
-        let plain_part = build_spec(&need, GoMode::Gated, &pair_schema("str"));
+        let plain_part = build_spec(&[need], GoMode::Gated, &pair_schema("str"));
         for (field, bad) in [
             ("absent", missing),
             ("replaced", refs),

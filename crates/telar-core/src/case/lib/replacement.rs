@@ -1,10 +1,13 @@
 use super::engine_errors::EngineError;
-use super::needs::{ChildrenQuery, child_matches_need};
+use super::needs::{
+    ChildrenQuery, NeedInputs, NeedWorld, PeerEval, UsedNeeds, child_matches_need, eval_need,
+};
 use super::{CasePhase, CaseRecord, CaseTable};
 use crate::protocol::{
     CaseId, ChildrenCondition, ExactJson, FieldName, FinalStateName, NeedSpec, ProtocolName,
-    StepSpec,
+    ProtocolSpec, StepSpec,
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn ended_in(case: &CaseRecord, states: &[FinalStateName]) -> bool {
     case.snapshot.phase == CasePhase::Closed
@@ -19,43 +22,31 @@ pub(super) fn replaced(
     protocol: Option<&ProtocolName>,
     (states, field): (&[FinalStateName], Option<&FieldName>),
 ) -> bool {
-    let protocol = protocol.unwrap_or(&child.snapshot.protocol);
     child.snapshot.phase == CasePhase::Cancelled
-        && replacements_of(table, parent, field, &child.snapshot.id)
-            .any(|by| &by.snapshot.protocol == protocol && ended_in(by, states))
+        && replacements_of(table, (parent, child), protocol, field).any(|by| ended_in(by, states))
 }
 
 pub(super) fn unreplaced(
     table: &CaseTable,
     parent: &CaseRecord,
-    (protocol, condition, filter, _): ChildrenQuery<'_>,
+    query: ChildrenQuery<'_>,
 ) -> Vec<CaseId> {
-    let ChildrenCondition::EndedIn(states, field @ Some(_)) = condition else {
-        return Vec::new();
-    };
-    let children = parent.children.iter().filter_map(|id| table.cases.get(id));
-    children
-        .filter(|child| {
-            child.snapshot.phase == CasePhase::Cancelled
-                && child_matches_need(parent, child, protocol, filter)
-                && !replaced(table, (parent, child), protocol, (states, field.as_ref()))
-        })
-        .map(|child| child.snapshot.id.clone())
-        .collect()
+    let parts = unreplaced_children(table, parent, query);
+    parts.map(|child| child.snapshot.id.clone()).collect()
 }
 
 pub(super) fn awaits_open_replacement(
     table: &CaseTable,
     parent: &CaseRecord,
-    query @ (_, condition, _, _): ChildrenQuery<'_>,
+    query @ (protocol, condition, _, _): ChildrenQuery<'_>,
 ) -> bool {
     let ChildrenCondition::EndedIn(_, field) = condition else {
         return false;
     };
-    let pending = unreplaced(table, parent, query);
-    !pending.is_empty()
-        && pending.iter().all(|part| {
-            replacements_of(table, parent, field.as_ref(), part).any(|by| {
+    let mut pending = unreplaced_children(table, parent, query).peekable();
+    pending.peek().is_some()
+        && pending.all(|child| {
+            replacements_of(table, (parent, child), protocol, field.as_ref()).any(|by| {
                 matches!(
                     by.snapshot.phase,
                     CasePhase::Open | CasePhase::FinalPendingEffects
@@ -76,11 +67,48 @@ pub(super) fn names_replacement(
 }
 
 pub(super) fn unreplaced_refusal(
+    world @ (_, table): NeedWorld<'_>,
+    (proto, step): (&ProtocolSpec, &StepSpec),
+    (rec, inputs): (&CaseRecord, NeedInputs<'_>),
+    eval: &mut PeerEval<'_>,
+) -> Option<EngineError> {
+    let target = (&rec.snapshot.id, inputs);
+    let mut met = |need: &NeedSpec| {
+        let used = &mut UsedNeeds::default();
+        eval_need(world, (proto, &step.from), need, target, (used, eval)).is_ok_and(|m| m)
+    };
+    let mut blocking: BTreeMap<&FieldName, BTreeSet<CaseId>> = BTreeMap::new();
+    collect_unreplaced(table, rec, &step.needs, &mut met, &mut blocking);
+    let reasons: Vec<String> = blocking
+        .iter()
+        .map(|(field, parts)| {
+            let ids: Vec<&str> = parts.iter().map(CaseId::as_str).collect();
+            format!(
+                "children {} ended cancelled with no closed replacement in {field}",
+                ids.join(", ")
+            )
+        })
+        .collect();
+    (!reasons.is_empty()).then(|| EngineError::UnsatisfiedNeed {
+        reason: reasons.join("; "),
+        guide: None,
+    })
+}
+
+fn collect_unreplaced<'a>(
     table: &CaseTable,
     rec: &CaseRecord,
-    step: &StepSpec,
-) -> Option<EngineError> {
-    step.needs.iter().find_map(|need| {
+    needs: &'a [NeedSpec],
+    met: &mut impl FnMut(&NeedSpec) -> bool,
+    out: &mut BTreeMap<&'a FieldName, BTreeSet<CaseId>>,
+) {
+    for need in needs {
+        if let NeedSpec::Any { of } = need {
+            if !met(need) {
+                collect_unreplaced(table, rec, of, met, out);
+            }
+            continue;
+        }
         let NeedSpec::Children {
             protocol,
             condition: condition @ ChildrenCondition::EndedIn(_, Some(field)),
@@ -88,31 +116,51 @@ pub(super) fn unreplaced_refusal(
             allow_empty,
         } = need
         else {
-            return None;
+            continue;
         };
         let query = (protocol.as_ref(), condition, filter.as_ref(), *allow_empty);
         let parts = unreplaced(table, rec, query);
-        let ids: Vec<&str> = parts.iter().map(CaseId::as_str).collect();
-        (!ids.is_empty()).then(|| EngineError::UnsatisfiedNeed {
-            reason: format!(
-                "children {} ended cancelled with no closed replacement in {field}",
-                ids.join(", ")
-            ),
-            guide: None,
+        if !parts.is_empty() {
+            out.entry(field).or_default().extend(parts);
+        }
+    }
+}
+
+fn unreplaced_children<'a>(
+    table: &'a CaseTable,
+    parent: &'a CaseRecord,
+    (protocol, condition, filter, _): ChildrenQuery<'a>,
+) -> impl Iterator<Item = &'a CaseRecord> {
+    let replaceable = match condition {
+        ChildrenCondition::EndedIn(states, field @ Some(_)) => Some((states, field.as_ref())),
+        ChildrenCondition::EndedIn(_, None)
+        | ChildrenCondition::Ended
+        | ChildrenCondition::State(_)
+        | ChildrenCondition::AnyEndedIn(_) => None,
+    };
+    replaceable.into_iter().flat_map(move |(states, field)| {
+        let children = parent.children.iter().filter_map(|id| table.cases.get(id));
+        children.filter(move |child| {
+            child.snapshot.phase == CasePhase::Cancelled
+                && child_matches_need(parent, child, protocol, filter)
+                && !replaced(table, (parent, child), protocol, (states, field))
         })
     })
 }
 
 fn replacements_of<'a>(
     table: &'a CaseTable,
-    parent: &'a CaseRecord,
+    (parent, child): (&'a CaseRecord, &'a CaseRecord),
+    protocol: Option<&'a ProtocolName>,
     field: Option<&FieldName>,
-    part: &'a CaseId,
 ) -> impl Iterator<Item = &'a CaseRecord> {
+    let protocol = protocol.unwrap_or(&child.snapshot.protocol);
+    let part = child.snapshot.id.as_str();
     pairs(parent, field)
-        .filter(move |(listed, _)| listed.as_str() == Some(part.as_str()))
+        .filter(move |(listed, _)| listed.as_str() == Some(part))
         .filter_map(|(_, by)| CaseId::new(by.as_str()?).ok())
         .filter_map(|by| table.cases.get(&by))
+        .filter(move |by| &by.snapshot.protocol == protocol)
 }
 
 fn pairs<'a>(

@@ -271,7 +271,8 @@ pub(super) fn verify_answer_step_needs_with(
     if let Some(err) = unmet_slot_error(world, rec, step, eval) {
         return Err(err);
     }
-    Err(unreplaced_refusal(table, rec, step).unwrap_or_else(|| unsatisfied_step(step)))
+    let refusal = unreplaced_refusal(world, (proto, step), (rec, inputs), eval);
+    Err(refusal.unwrap_or_else(|| unsatisfied_step(step)))
 }
 
 fn unmet_slot_error(
