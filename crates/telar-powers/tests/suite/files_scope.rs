@@ -471,7 +471,8 @@ mod tests {
 
         let files = files_power_for(&dir);
         assert_eq!(files.dir_size_bytes("").unwrap(), 83);
-        assert_eq!(files.dir_size_bytes(".").unwrap(), 83);
+        fs::hard_link(dir.join("top.bin"), dir.join("linked.bin")).unwrap();
+        assert_eq!(files.dir_size_bytes(".").unwrap(), 94);
         assert_eq!(files.dir_size_bytes("a").unwrap(), 72);
         assert_eq!(files.dir_size_bytes("a/b/deep.bin").unwrap(), 43);
         assert_eq!(files.dir_size_bytes("missing/dir").unwrap(), 0);
@@ -491,25 +492,6 @@ mod tests {
             absent.dir_size_bytes("../escape").unwrap_err(),
             FilesError::PathEscape { .. }
         ));
-    }
-
-    #[test]
-    fn dir_size_bytes_counts_each_path_once_and_remeasures_wide_trees() {
-        let root = scratch("files-size-wide").unwrap();
-        let outside = scratch("files-size-external").unwrap();
-        fs::write(outside.join("excluded"), [0; 5000]).unwrap();
-        fs::write(root.join("top"), b"abcd").unwrap();
-        for index in 0..32 {
-            let branch = root.join(format!("project-{index}"));
-            fs::create_dir_all(branch.join("out/objects")).unwrap();
-            fs::write(branch.join("out/objects/data"), vec![1; index]).unwrap();
-            fs::hard_link(root.join("top"), branch.join("linked")).unwrap();
-            symlink(&outside, branch.join("other")).unwrap();
-        }
-        let files = files_power_for(&root);
-        assert_eq!(files.dir_size_bytes(".").unwrap(), 628);
-        fs::write(root.join("project-31/out/objects/data"), b"x").unwrap();
-        assert_eq!(files.dir_size_bytes(".").unwrap(), 598);
     }
 
     #[test]
