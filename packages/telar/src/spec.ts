@@ -8,6 +8,7 @@ export {
   type DeclareFrame,
   type DefineInstallationInput,
   type DefinedInstallation,
+  type DisposableCache,
   type InstallationCallReply,
   type InstallationConfigBase,
   type InstallationTest,

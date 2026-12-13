@@ -1,0 +1,25 @@
+# ADR 0088: Declared disposable caches are reclaimed within the disk budget
+
+## Status
+
+Accepted. 2026-12-14, outcome c-000734 (F2.1) of c-000730 (F2). Builds on [ADR 0013](0013-plugins-get-the-four-powers-only-through-grants.md) (grants), [ADR 0040](0040-a-change-deletes-what-it-replaces-and-a-second-way-is-a-defect.md) (one way to do one thing), [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md) (who owns a runtime and its seat), [ADR 0078](0078-a-host-pass-never-waits-on-a-running-turn.md) (a pass never waits) and [ADR 0080](0080-a-paid-acp-turn-is-identified-by-seat-and-ordinal-and-recovered-exactly-once.md) (settlement and a proven exit). The capability is inactive.
+
+## Context
+
+`diskBudgetBytes` bounds an installation's share and state directories, and `telar status --check` fails when usage exceeds it. Nothing brings usage back down. Build output under granted roots, such as one compiler target per seat, grows until an operator deletes it by hand. Installations differ in which directories are disposable, so telar cannot guess them, and a second budget or ledger per cache would be a second way to account for the same bytes.
+
+## Decision
+
+1. **An installation declares what is disposable.** `disposableCaches` in `telar.config.ts` lists `{ grantee, root, path, owner }`. `root` is a files grant of `grantee` with mode `read-write`, never `config`. `path` is a nonempty relative path below it, made of portable names (letters, digits, `.`, `_`, `-`, starting with a letter or digit), with no globs, `.` or `..` components or aliases. `owner` is `"shared"`, with no `{seat}` token, or `"ended-seat"`, with exactly one `{seat}` token inside one component. Omitting the field or writing `[]` declares nothing. A tool name, a `CACHEDIR.TAG` marker, a role, a path grant or a seat id alone confers no authority to delete.
+2. **One admission checks it.** `telar check`, `telar host` and a host reload pass the evaluated config through the same Rust check after the installation spec is admitted, against that spec's grants. A malformed entry, an unknown field or owner, a missing, read-only or roots-only grant, a non-normal path and two entries whose trees may meet are refused with `INVALID_CONFIG` naming `disposableCaches[<index>]`. Trees are compared by root and path components, case-insensitively and independent of grantee. A `{seat}` component may meet any literal that holds a canonical seat id at that place. When two templates cannot be told apart, the check refuses them.
+3. **A seat is captured exactly.** A concrete path matches an `ended-seat` template only when its middle is `s-<digits>` and formatting that counter as a seat id gives back the same bytes, so `s-671`, `s-0000671` and `S-000671` never name seat `s-000671`. Later parts confirm that the seat has ended.
+4. **A declaration has a stable opaque key.** The key is a versioned, length-framed tuple of grantee, root, owner and path. Later parts exclude, schedule and record by that key, never by list index, and bind the instance and the concrete path separately.
+5. **One measurement serves status and the host.** The share and state scans that `telar status` runs move into one shared module, unchanged in what they read. A total that a scan saturated or that overflows a 64-bit count is unverified, never zero, and fails `telar status --check` the way an unreadable directory does.
+6. **Planning is pure arithmetic over the existing budget.** With budget `B`, measured total `T` and verified disposable bytes `D` within the state directory, protected bytes are `P = T - D`, the required reduction is `max(0, T - B)`, and headroom is `max(0, B - P)`. The plan orders ended-seat output before idle shared output, larger first, by key on ties, skips empty entries, and proposes the shortest prefix that covers the reduction. It reports the residual it cannot cover. At `T = B` the installation is within budget. Duplicate keys, overflow, or `D` greater than the measured state refuse a plan.
+7. **The capability ships dormant and in parts.** F2.1 adds the declaration, the check, the shared measurement and the plan. Every nonempty `disposableCaches` is then refused with `DISPOSABLE_CACHES_INACTIVE` before the host publishes settings or starts work. F2.2 removes by opaque key under the grant, F2.3 proves exclusion, ownership and filesystem identity at use, F2.4 schedules reclamation off the pass ([ADR 0078](0078-a-host-pass-never-waits-on-a-running-turn.md)) after the owning seat's work has settled ([ADR 0080](0080-a-paid-acp-turn-is-identified-by-seat-and-ordinal-and-recovered-exactly-once.md)), and F2.5 lifts the refusal. Each candidate must then carry a standard `CACHEDIR.TAG`, be output its declaration alone owns, and be covered for every managed user.
+
+## Consequences
+
+- An operator can write and check a declaration today and sees exactly why it is not yet active.
+- Manual sweeps of build output are replaced once F2.5 ships. No new budget, CLI flag, ledger, mandatory shared target or build serialization is added.
+- `sharedCaches` keeps its own per-cache cap. This decision does not replace it.

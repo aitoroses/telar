@@ -148,6 +148,32 @@ An installation may set `diskBudgetBytes` in `telar.config.ts` ([`InstallationCo
 
 [`telar status`](cli.md#telar-status) reads `diskBudgetBytes` purely from `host.json` (never evaluating installation JavaScript or writing cache files, locks, sidecars, or trails) and measures the installation's share directory (`$XDG_DATA_HOME/telar/<name>`) and state directory (`$XDG_STATE_HOME/telar/<name>`) read-only without following symlinks and without modifying or pruning any file. When `host.json` has no recorded `diskBudgetBytes`, `telar status` never substitutes the 50 GiB default: it omits `disk` and `telar status --check` fails its `disk` check (`ok: false`, `disk budget unverified: ...`) with exit code `1`. When total usage exceeds `diskBudgetBytes`, `telar status` marks the instance `overBudget: true` (text `[over budget]`) and `telar status --check` fails its `disk` check with exit code `1`.
 
+A scan that cannot produce a verified total, because a directory is unreadable or its size overflows a 64-bit byte count, never counts as zero: `telar status` omits `disk` for that instance and reports the error, and `telar status --check` fails its `disk` check.
+
+### Disposable caches
+
+An installation may declare build output that telar may later remove to stay within `diskBudgetBytes` ([ADR 0088](../adr/0088-declared-disposable-caches-are-reclaimed-within-the-disk-budget.md)). Each `disposableCaches` entry ([`DisposableCache`](spec-types.md#disposablecache)) in the settings passed to `config` names a `grantee`, one of its files grant `root`s with mode `read-write`, a relative `path` below that root and an `owner`:
+
+```ts
+import type { InstallationConfigBase } from "telar/spec";
+
+export const settings: InstallationConfigBase = {
+  name: "acme",
+  diskBudgetBytes: 53687091200,
+  disposableCaches: [
+    { grantee: "guild", root: "cache", path: "telar/cargo-target", owner: "shared" },
+    { grantee: "guild", root: "cache", path: "telar/cargo-target-{seat}", owner: "ended-seat" },
+  ],
+};
+```
+
+- **`owner: "shared"`:** one directory that every seat may use. The path has no `{seat}` token.
+- **`owner: "ended-seat"`:** one directory per seat. The path holds exactly one `{seat}` token, a whole component (`build/{seat}/output`) or part of one (`cargo-target-{seat}`). A directory belongs to a seat only when its name holds the canonical seat id (`s-000671`), never `s-671`, `s-0000671` or `S-000671`.
+
+These paths describe where output already is. telar never tells a build where to write and recognizes no tool. [`telar check`](cli.md#telar-check) and [`telar host`](cli.md#telar-host) refuse with `INVALID_CONFIG`, naming `disposableCaches[<index>]`: a `null` or malformed list, unknown fields or owners, a grantee without a `read-write` files grant on `root` (a read-only or roots-only grant included), the `config` root, an empty path (the whole root), absolute paths, `.` or `..` components, empty components, characters other than letters, digits, `.`, `_` and `-`, globs, a wrong number of `{seat}` tokens, and two entries whose trees may meet, compared case-insensitively across grantees.
+
+Reclamation is inactive. After validation, every nonempty `disposableCaches` is refused with `DISPOSABLE_CACHES_INACTIVE` before the host persists settings or runs a pass, and a reload with one leaves the running configuration in place. Omitting the field or setting it to `[]` keeps current behavior. When a release enables reclamation, each candidate directory must also hold a standard `CACHEDIR.TAG`, hold only output its declaration owns, and be covered for every managed user. The marker alone never permits removal.
+
 ## Engine checkpoint
 
 To avoid replaying the entire [trail](../learn/01-why-telar.md#trail) from sequence 1 on every open, write-mode verbs persist a versioned, regenerable JSON checkpoint at `$XDG_STATE_HOME/telar/<name>/engine-checkpoint.json` ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)). The checkpoint stores only content-hash references for specs and rules while `trail.sqlite` remains strictly append-only and owns all artifacts.

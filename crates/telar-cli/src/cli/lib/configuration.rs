@@ -5,6 +5,7 @@ use super::config_modules::{
     select_installation,
 };
 use super::config_types::check_config_types;
+use super::disposable_caches::check_disposable_caches;
 use super::home::files_for_dir;
 use super::installation::{
     CONFIG, LoadedImport, plugin_factory_with_declaration, plugin_factory_with_transport,
@@ -269,6 +270,7 @@ pub(super) fn admitted_config_with(
     validate_shared_caches(&config)?;
     let (declared, declaration, transport, raw_spec, spec) =
         admit_runtime_with_cache((&source, text, &module), &config, cache)?;
+    refuse_disposable_caches(&config, &spec)?;
     Ok(AdmittedConfig {
         name,
         disk_budget_bytes,
@@ -319,6 +321,27 @@ fn validate_shared_caches(config: &Value) -> Result<(), ConfigFailure> {
                 "Set each sharedCaches.<name>.maxBytes to a positive integer in telar.config.ts.",
             ))
         })
+}
+
+fn refuse_disposable_caches(config: &Value, spec: &InstallationSpec) -> Result<(), ConfigFailure> {
+    let caches = check_disposable_caches(config, &spec.roster().grants).map_err(|problem| {
+        ConfigFailure::Refused(cli_refusal(
+            "INVALID_CONFIG",
+            problem,
+            "Fix the named disposableCaches entry in telar.config.ts, or remove disposableCaches.",
+        ))
+    })?;
+    if caches.is_empty() {
+        return Ok(());
+    }
+    Err(ConfigFailure::Refused(cli_refusal(
+        "DISPOSABLE_CACHES_INACTIVE",
+        format!(
+            "disposableCaches declares {} valid cache(s), but disposable cache reclamation is not enabled in this telar",
+            caches.len()
+        ),
+        "Set disposableCaches to [] or remove it from telar.config.ts until a telar release enables reclamation.",
+    )))
 }
 
 #[derive(Debug, Deserialize)]

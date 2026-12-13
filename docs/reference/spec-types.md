@@ -67,6 +67,15 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 
 Frozen installation object returned by [`defineInstallation`](spec-core.md#defineinstallation), exposing `name`, `runners`, `sources`, `declare`, `config(settings)`, and `call(frame)`. See [Installation](../learn/01-why-telar.md#installation).
 
+### `DisposableCache`
+
+```ts
+import type { DisposableCache } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<DisposableCache, { readonly grantee: string; readonly root: string; readonly path: string; readonly owner: "shared" | "ended-seat" }> = true;
+```
+
+One entry of `disposableCaches` in [`InstallationConfigBase`](#installationconfigbase): build output that `grantee` writes under its read-write files grant `root`, at the relative `path`, owned by every seat (`"shared"`) or by one seat whose id fills the single `{seat}` token (`"ended-seat"`). `telar check` and `telar host` validate each entry and then refuse every nonempty list as inactive, so declaring one changes nothing yet. See [Disposable caches](host.md#disposable-caches) and [Instance](../learn/05-versions-and-queries.md#instance).
+
 ### `InstallationCallReply`
 
 ```ts
@@ -79,11 +88,11 @@ Tagged reply returned by `DefinedInstallation.call(frame)` from [`defineInstalla
 ### `InstallationConfigBase`
 
 ```ts
-import type { AnyRunner, AnySource, InstallationConfigBase, Seating, SourcesConfig } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<InstallationConfigBase<readonly AnyRunner[], readonly AnySource[]>, { readonly name: string; readonly seating?: Seating<readonly AnyRunner[]> | undefined; readonly surfaces?: Readonly<Record<string, Readonly<Record<string, unknown>>>> | undefined; readonly sources?: SourcesConfig<readonly AnySource[]> | undefined; readonly slots?: Readonly<Record<string, number | { readonly limit: number; readonly reserved: number }>> | undefined; readonly diskBudgetBytes?: number | undefined; readonly sharedCaches?: Readonly<Record<string, { readonly maxBytes: number }>> | undefined }> = true;
+import type { AnyRunner, AnySource, DisposableCache, InstallationConfigBase, Seating, SourcesConfig } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<InstallationConfigBase<readonly AnyRunner[], readonly AnySource[]>, { readonly name: string; readonly seating?: Seating<readonly AnyRunner[]> | undefined; readonly surfaces?: Readonly<Record<string, Readonly<Record<string, unknown>>>> | undefined; readonly sources?: SourcesConfig<readonly AnySource[]> | undefined; readonly slots?: Readonly<Record<string, number | { readonly limit: number; readonly reserved: number }>> | undefined; readonly diskBudgetBytes?: number | undefined; readonly sharedCaches?: Readonly<Record<string, { readonly maxBytes: number }>> | undefined; readonly disposableCaches?: readonly DisposableCache[] | undefined }> = true;
 ```
 
-Base shape for installation configuration settings accepted by [`defineInstallation`](spec-core.md#defineinstallation), carrying required `name` plus optional `seating`, `surfaces`, `sources`, named [slot](../learn/02-protocols-and-needs.md#slot) capacity `slots`, `diskBudgetBytes` ([Disk budget](host.md#disk-budget)), and size-capped `sharedCaches` ([Seat workspace roots and shared caches](host.md#seat-workspace-roots-and-shared-caches)). See [Instance](../learn/05-versions-and-queries.md#instance).
+Base shape for installation configuration settings accepted by [`defineInstallation`](spec-core.md#defineinstallation), carrying required `name` plus optional `seating`, `surfaces`, `sources`, named [slot](../learn/02-protocols-and-needs.md#slot) capacity `slots`, `diskBudgetBytes` ([Disk budget](host.md#disk-budget)), size-capped `sharedCaches` ([Seat workspace roots and shared caches](host.md#seat-workspace-roots-and-shared-caches)), and [`disposableCaches`](#disposablecache) ([Disk budget](host.md#disk-budget)). See [Instance](../learn/05-versions-and-queries.md#instance).
 
 ### `InstallationTest`
 
