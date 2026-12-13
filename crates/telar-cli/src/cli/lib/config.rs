@@ -51,6 +51,7 @@ pub(super) struct RoleSeatingConfig {
     pub profile_hook: Option<String>,
     pub run_mode: Option<String>,
     pub surface: Option<String>,
+    pub on_stuck_role: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +96,23 @@ impl SeatingConfig {
 
     pub(super) fn role_surface(&self, role: &str) -> Option<&str> {
         self.roles.get(role).and_then(|r| r.surface.as_deref())
+    }
+
+    pub(super) fn effective_on_stuck_role(&self, role: &str) -> Option<&str> {
+        self.roles
+            .get(role)
+            .and_then(|r| r.on_stuck_role.as_deref())
+            .or(self.on_stuck_role.as_deref())
+    }
+
+    pub(super) fn on_stuck_role_fields(&self) -> Vec<(String, &str)> {
+        let roles = self.roles.iter().filter_map(|(role, rc)| {
+            let path = format!("seating.roles.{role}.onStuckRole");
+            Some((path, rc.on_stuck_role.as_deref()?))
+        });
+        let top = self.on_stuck_role.as_deref();
+        let top = top.map(|r| (String::from("seating.onStuckRole"), r));
+        top.into_iter().chain(roles).collect()
     }
 
     pub(super) fn effective_profiles(&self, role: &str) -> &[ProfileConfig] {
@@ -307,6 +325,11 @@ fn parse_role_seating(role: &str, val: &ExactJson) -> Result<RoleSeatingConfig, 
         profile_hook,
         run_mode,
         surface: parse_opt_non_empty_str(val, "surface", &format!("seating.roles.{role}.surface"))?,
+        on_stuck_role: parse_opt_non_empty_str(
+            val,
+            "onStuckRole",
+            &format!("seating.roles.{role}.onStuckRole"),
+        )?,
     })
 }
 

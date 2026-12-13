@@ -7,9 +7,9 @@ pub(super) use self::turn_identity::{
 };
 pub(super) use self::turn_pass::run_seat_turn_pass;
 use self::turn_pass::{
-    adopt_collected_turn, drained_inbox_prior, is_interrupted_launch, is_read_retry_held,
-    launch_runtime_turn, mark_turn_exit_unproven, pin_lease_account, prepare_fresh_turn,
-    reopen_live_seat,
+    adopt_collected_turn, decide_pass, drained_inbox_prior, is_interrupted_launch,
+    is_read_retry_held, launch_runtime_turn, mark_turn_exit_unproven, pin_lease_account,
+    prepare_fresh_turn, relaunch, reopen_live_seat,
 };
 use super::acp_client::{AcpRunOut, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn};
 use super::ask::find_seat_ask_since;
@@ -49,8 +49,8 @@ use telar_std::host::{
     RelayRefusal, RunnerOp, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
     SeatRunnerState, SeatWork, SpillDelta, StuckNotice, StuckNoticeToken, StuckReason, StuckTarget,
     ThreadSnapshot, ThreadStatus, Turn, TurnIdentity, TurnOutcome, TurnPhase, TurnRecord,
-    WakeFailure, WakeKind, decide_turn, fit_trail_seat, hold_ref, initial_turn_record,
-    initial_wake_kind, normalize_runner_failure, partition_holder, record_report,
+    WakeFailure, WakeKind, decide_turn, fit_trail_seat, fresh_session_kind, hold_ref,
+    initial_turn_record, normalize_runner_failure, partition_holder, record_report,
     record_turn_wake_failure, recorded_ref, resolve_stuck_role, runner_backoff_ms,
     runner_failure_episode, short_digest, start_prompt, stuck_notice_rendered, turn_prompt,
 };
@@ -1457,6 +1457,7 @@ fn record_unproven_exit_stuck(
         notified_episode: Some(episode.clone()),
         started_at_ms: None,
         prior: carried_prior(prev),
+        idle_retry: None,
     };
     home.write_turn(&record)?;
     Ok((!already).then(|| PendingStuckNotice {
@@ -1875,10 +1876,13 @@ fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let prev = ctx.home.read_turn(&ctx.seat.id)?;
     let has_work = ctx.seat.work.has_work();
     if has_work && is_interrupted_launch(&state, prev.as_ref()) {
-        let work = &ctx.seat.work;
-        let digest = work.digest().map_err(|e| format!("HOST_ERROR: {e}"))?;
-        let kind = initial_wake_kind(work);
-        return run_runtime_turn(ctx, &mut state, (prev.as_ref(), kind, &digest), None);
+        let digest = ctx
+            .seat
+            .work
+            .digest()
+            .map_err(|e| format!("HOST_ERROR: {e}"))?;
+        let (kind, rec) = relaunch(ctx, prev.as_ref(), state.completed_turns)?;
+        return run_runtime_turn(ctx, &mut state, (prev.as_ref(), kind, &digest), rec);
     }
     if state.last_state == RunnerState::Working {
         (state.last_state, state.in_flight_cases) = (RunnerState::Idle, Vec::new());
@@ -1903,7 +1907,6 @@ fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
 
 type WakeMeta<'a> = (Option<&'a TurnRecord>, Option<&'a str>, &'a str);
 type RuntimeWakeMeta<'a> = (Option<&'a TurnRecord>, WakeKind, &'a str);
-type RefreshedWake = (WakeKind, String);
 
 fn profile_session_ref(
     ctx: &SeatPassCtx<'_>,
@@ -1966,10 +1969,9 @@ fn runtime_turn_prompt(
     kind: WakeKind,
     digest: &str,
 ) -> Result<String, String> {
-    if sref.is_some() {
-        build_followup_prompt(ctx, kind, digest)
-    } else {
-        build_initial_prompt(ctx, digest)
+    match sref {
+        Some(_) => build_followup_prompt(ctx, kind, digest),
+        None => build_initial_prompt(ctx, digest, kind),
     }
 }
 
@@ -1987,9 +1989,7 @@ fn prepare_runtime_seat_dirs(
     Ok((seat_root, shared_caches))
 }
 
-fn refresh_after_limited_turn(
-    ctx: &mut SeatPassCtx<'_>,
-) -> Result<Option<RefreshedWake>, SeatPassError> {
+fn refresh_after_limited_turn(ctx: &mut SeatPassCtx<'_>) -> Result<Option<String>, SeatPassError> {
     if !sync_and_refresh_seat(ctx)? || !ctx.seat.work.has_work() {
         ctx.home.clear_runner_failure(&ctx.seat.id)?;
         ctx.home.clear_stuck_notice(&ctx.seat.id)?;
@@ -2005,7 +2005,7 @@ fn refresh_after_limited_turn(
         ctx.home.clear_stuck_notice(&ctx.seat.id)?;
         return Ok(None);
     }
-    Ok(Some((initial_wake_kind(&ctx.seat.work), next_digest)))
+    Ok(Some(next_digest))
 }
 
 type RoutedProfiles<'a> = Vec<(usize, &'a ProfileConfig)>;
@@ -2346,13 +2346,14 @@ fn collect_runtime_turn(
     if !(ctx.current)() {
         return Ok(());
     }
-    let Some((kind, digest)) = refresh_after_limited_turn(ctx)? else {
+    let Some(digest) = refresh_after_limited_turn(ctx)? else {
         return Ok(());
     };
+    let (kind, rec) = relaunch(ctx, Some(&meta.rec), state.completed_turns)?;
     meta.attempted.insert(meta.profile.key());
     let attempts = (meta.attempted, limited);
     let wake = (meta.prev.as_ref(), kind, digest.as_str());
-    start_next_profile(ctx, &mut state, wake, attempts, None)
+    start_next_profile(ctx, &mut state, wake, attempts, rec)
 }
 
 fn fail_all_profiles_limited(
@@ -2538,11 +2539,7 @@ fn apply_pass_outcome(
     prev: Option<&TurnRecord>,
     snapshot: &ThreadSnapshot,
 ) -> Result<(), SeatPassError> {
-    let cases = seat_case_strings(&ctx.seat.cases);
-    let now_ms = ctx.clock.now_utc_ms();
-    let outcome = decide_turn(prev, &ctx.seat.work, cases, snapshot, now_ms)
-        .map_err(|e| format!("HOST_ERROR: {e}"))?;
-    match outcome {
+    match decide_pass(ctx, prev, snapshot)? {
         TurnOutcome::SkipBusy | TurnOutcome::NoOp => {
             clear_runner_failure_if(ctx.home, &ctx.seat.id, |rec| rec.operation != RunnerOp::End)?;
             Ok(())
@@ -2726,7 +2723,7 @@ fn wake_initial_seat(
         })?;
         return Ok(());
     };
-    let prompt = build_initial_prompt(ctx, &digest)?;
+    let prompt = build_initial_prompt(ctx, &digest, WakeKind::Work)?;
     let turn_before = state.completed_turns;
     let req = WakeRequest {
         seat: seat_context(ctx),
@@ -2814,11 +2811,8 @@ fn stuck_candidate_roles(
     for role in &spec_roles {
         push_unique_role(&mut fallbacks, &spec_roles, stuck_role, role);
     }
-    let on_stuck = config
-        .seating
-        .on_stuck_role
-        .as_deref()
-        .filter(|r| spec_roles.contains(*r));
+    let on_stuck = config.seating.effective_on_stuck_role(stuck_role);
+    let on_stuck = on_stuck.filter(|r| spec_roles.contains(*r));
     let mut ordered = Vec::new();
     if let Some(primary) = resolve_stuck_role(on_stuck, stuck_role, &fallbacks) {
         ordered.push(primary);
@@ -3371,7 +3365,11 @@ fn attach_local_stuck_replies(
         .collect()
 }
 
-fn build_initial_prompt(ctx: &mut SeatPassCtx<'_>, digest: &str) -> Result<String, String> {
+fn build_initial_prompt(
+    ctx: &mut SeatPassCtx<'_>,
+    digest: &str,
+    kind: WakeKind,
+) -> Result<String, String> {
     let addr = SeatAddress {
         installation: ctx.config.name.clone(),
         seat: ctx.seat.id.clone(),
@@ -3381,7 +3379,7 @@ fn build_initial_prompt(ctx: &mut SeatPassCtx<'_>, digest: &str) -> Result<Strin
         addr: &addr,
         telar_bin: &telar_bin,
     };
-    let kind = initial_wake_kind(&ctx.seat.work);
+    let kind = fresh_session_kind(kind, &ctx.seat.work);
     let unread = attach_local_stuck_replies(
         ctx.home,
         ctx.trail.engine.store(),

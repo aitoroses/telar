@@ -92,3 +92,5 @@ The [Part 0 ACP adapter probe](../design/acp-adapter-probe.md) proved that the m
 2026-12-13, [ADR 0079](0079-telar-status-surface-prints-one-instance-inbox-through-a-surface-plugin.md): `telar status --surface <id>` is the first CLI caller of the surface port's `inbox`, on one instance's `telar.status/2` document.
 
 2026-12-12, [ADR 0080](0080-a-paid-acp-turn-is-identified-by-seat-and-ordinal-and-recovered-exactly-once.md): a paid turn is identified by its seat and checked ordinal, the host refuses a launch whose ordinal or work ID the trail already holds, and a restart repairs a half-saved seat only from its exact committed `work-recorded` fact. This amends the launch and record order of §3 and the work ID of §4.
+
+2026-12-13, [ADR 0081](0081-an-idle-seat-that-owes-a-debt-gets-one-host-retry-and-a-role-names-its-stuck-recipient.md): an ACP turn that ends idle while its seat owes a non-standing debt gets one host retry after 300,000 ms before the stuck notice, and `seating.roles.<role>.onStuckRole` names the first recipient of that role's stuck notices.

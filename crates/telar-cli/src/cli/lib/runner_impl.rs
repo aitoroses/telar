@@ -266,13 +266,13 @@ pub(super) fn validate_seating_with_installation(
         let clean = msg.strip_prefix("INVALID_CONFIG: ").unwrap_or(&msg);
         invalid_seating(clean, "Fix seating in telar.config.ts and run telar check.")
     })?;
-    if let Some(role) = seating.on_stuck_role.as_deref() {
+    for (path, role) in seating.on_stuck_role_fields() {
         let declared_role =
             RoleName::new(role).is_ok_and(|r| spec.cases().roles().contains_key(&r));
         if !declared_role {
             return Err(invalid_seating(
-                format!("seating.onStuckRole: unknown role {role:?}"),
-                "Set seating.onStuckRole to a role declared in the installation spec, or omit it.",
+                format!("{path}: unknown role {role:?}"),
+                format!("Set {path} to a role declared in the installation spec, or omit it."),
             ));
         }
     }

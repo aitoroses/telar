@@ -23,7 +23,6 @@ mod tests {
     use telar_core::world::{GrantIssuer, ManualClock, NoEvaluators, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
     use telar_powers::process::ExitCode;
-    use telar_std::host::{StuckReason, TurnPhase, TurnRecord};
     use telar_store::sqlite::SqliteTrailStore;
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
@@ -985,21 +984,7 @@ export function call(frame) {
 
     fn write_stuck_turn(turns_dir: &Path, seat: &str, case_id: &str) {
         fs::create_dir_all(turns_dir).unwrap();
-        let rec = TurnRecord {
-            seat: seat.to_owned(),
-            thread: String::from("thread-late-1"),
-            digest: String::from("d-1"),
-            told_turn: String::from("t-1"),
-            phase: TurnPhase::Stuck,
-            cases: vec![case_id.to_owned()],
-            debt_digests: Vec::new(),
-            standing_only: false,
-            standing_digests: Vec::new(),
-            reason: Some(StuckReason::EndedIdleWithoutActing),
-            notified_episode: None,
-            started_at_ms: None,
-            prior: None,
-        };
+        let rec = json!({ "seat": seat, "thread": "thread-late-1", "digest": "d-1", "toldTurn": "t-1", "phase": "stuck", "cases": [case_id], "reason": { "kind": "ended-idle-without-acting" } });
         let path = turns_dir.join(format!("{seat}.json"));
         write_atomic(&path, &serde_json::to_string(&rec).unwrap());
     }

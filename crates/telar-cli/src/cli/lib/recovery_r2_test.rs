@@ -302,6 +302,7 @@ for raw in sys.stdin:
                 notified_episode: None,
                 started_at_ms: Some(T0),
                 prior: None,
+                idle_retry: None,
             }
         }
 

@@ -2956,7 +2956,7 @@ for raw in sys.stdin:
 
         let (p2, err2) = run_session_pass(&mut session, &mut clock, 2_000);
         assert_eq!((p2.facts_replayed, p2.runner_spawns), (0, 0));
-        assert!(err2.contains("STUCK_NOTICE "), "err2={err2}");
+        assert!(!err2.contains("STUCK_NOTICE "), "err2={err2}");
         assert_eq!(read_turn_json(&w, "s-000001")["phase"], json!("stuck"));
 
         let (p3, _) = run_session_pass(&mut session, &mut clock, 3_000);

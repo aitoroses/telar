@@ -1,4 +1,5 @@
-use super::{HostStdError, RunnerOp, RunnerState, normalize_runner_failure};
+use super::idle_retry::{IdleRetry, retried_on};
+use super::{HostStdError, RunnerOp, RunnerState, format_utc_iso, normalize_runner_failure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{CaseProgress, DebtSubject, MissingNeed, OpenDebt, UnreadCaseMessage};
@@ -174,6 +175,29 @@ impl StuckReason {
             ),
         }
     }
+
+    #[must_use]
+    pub fn status_text(&self, retry_at_ms: Option<TimestampMs>) -> String {
+        match (self, retry_at_ms) {
+            (Self::WakeFailed(_), _) => {
+                String::from("wake failed (inspect host.log or telar case <id>)")
+            }
+            (Self::RunnerFailed { operation, .. }, _) => {
+                format!("runner failed ({operation}): inspect host.log or telar case <id>")
+            }
+            (Self::EndedIdleWithoutActing, Some(at)) => format!(
+                "{}; host retries at {}",
+                self.summary(),
+                format_utc_iso(at.as_i64())
+            ),
+            (
+                Self::EndedIdleWithoutActing
+                | Self::GateBroken { .. }
+                | Self::TurnExitUnproven { .. },
+                _,
+            ) => self.summary(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,6 +234,8 @@ pub struct TurnRecord {
     pub started_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior: Option<Box<Self>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_retry: Option<IdleRetry>,
 }
 
 impl TurnRecord {
@@ -309,6 +335,7 @@ pub fn resolve_stuck_role(
 pub enum WakeKind {
     Work,
     Standby,
+    IdleRetry,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -379,6 +406,7 @@ pub enum CaseStatus {
         reason: StuckReason,
         last_reply: Option<String>,
         since_ms: TimestampMs,
+        retry_at_ms: Option<TimestampMs>,
     },
 }
 
@@ -442,6 +470,7 @@ fn find_stuck_status(
                 reason,
                 last_reply: info.last_reply.map(ToOwned::to_owned),
                 since_ms,
+                retry_at_ms: record.idle_retry.and_then(IdleRetry::pending_at),
             });
         }
     }
@@ -606,6 +635,7 @@ pub fn initial_turn_record(
         notified_episode: None,
         started_at_ms: Some(now_ms.as_i64()),
         prior: None,
+        idle_retry: None,
     })
 }
 
@@ -677,6 +707,7 @@ pub fn record_turn_wake_failure(
     let reason = StuckReason::WakeFailed(error.to_owned());
     let fingerprint = normalize_runner_failure(RunnerOp::Wake, error).fingerprint;
     let episode = runner_failure_episode(&id.seat, &fingerprint);
+    let idle_retry = retried_on(prev, &id.digest);
     let same_error = prev.is_some_and(|p| is_same_wake_error(p, &id.digest, &fingerprint));
     let already_stuck = same_error && prev.is_some_and(|p| p.phase == TurnPhase::Stuck);
     let repeated_failure = same_error && prev.is_some_and(|p| p.phase == TurnPhase::WakeFailed);
@@ -712,6 +743,7 @@ pub fn record_turn_wake_failure(
         notified_episode,
         started_at_ms: None,
         prior: None,
+        idle_retry,
     };
     WakeFailure { record, notice }
 }
@@ -927,5 +959,6 @@ fn make_record(
         notified_episode: None,
         started_at_ms,
         prior: None,
+        idle_retry: None,
     }
 }

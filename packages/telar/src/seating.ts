@@ -36,6 +36,8 @@ export interface RoleSeatingBase {
   readonly mode?: RuntimeMode | undefined;
   /** Surface plugin id where `telar attach` opens this role's seat when no `--surface` is given. */
   readonly surface?: string | undefined;
+  /** Role notified first when a seat of this role is stuck; overrides the seating's `onStuckRole`. */
+  readonly onStuckRole?: string | undefined;
 }
 
 type RoleProfileChoice =

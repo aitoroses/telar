@@ -1067,10 +1067,11 @@ fn classify_for_status(
             role,
             reason,
             last_reply,
+            retry_at_ms,
             ..
         } => StatusCaseKind::Stuck {
             role: Some(role.as_str().to_owned()),
-            reason: status_stuck_reason(&reason),
+            reason: reason.status_text(retry_at_ms),
             last_reply,
         },
     };
@@ -1199,20 +1200,6 @@ fn build_seat_key_error_docs(errors: &BTreeMap<String, ErrorRecord>) -> Vec<Stat
             })
         })
         .collect()
-}
-
-fn status_stuck_reason(reason: &StuckReason) -> String {
-    match reason {
-        StuckReason::WakeFailed(_) => {
-            String::from("wake failed (inspect host.log or telar case <id>)")
-        }
-        StuckReason::RunnerFailed { operation, .. } => {
-            format!("runner failed ({operation}): inspect host.log or telar case <id>")
-        }
-        StuckReason::EndedIdleWithoutActing
-        | StuckReason::GateBroken { .. }
-        | StuckReason::TurnExitUnproven { .. } => reason.summary(),
-    }
 }
 
 fn status_runner_error_code(code: &str) -> &'static str {

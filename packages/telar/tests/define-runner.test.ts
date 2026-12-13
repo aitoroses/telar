@@ -371,6 +371,14 @@ describe("defineRunner", () => {
     });
     expect(
       mergeSeating<readonly [typeof fake, typeof claudeCodeRunner]>(
+        { roles: { worker: { onStuckRole: "chief", runner: "acme/runner/fake/1" } } },
+        { roles: { worker: { runner: "telar.std/runner/claude-code/1" } } },
+      ),
+    ).toEqual({
+      roles: { worker: { onStuckRole: "chief", runner: "telar.std/runner/claude-code/1" } },
+    });
+    expect(
+      mergeSeating<readonly [typeof fake, typeof claudeCodeRunner]>(
         { wakeTimeoutMs: 2_000, pollTimeoutMs: 3_000 },
         { wakeTimeoutMs: undefined, pollTimeoutMs: undefined },
       ),

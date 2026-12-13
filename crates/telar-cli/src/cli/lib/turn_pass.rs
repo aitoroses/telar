@@ -17,6 +17,9 @@ use super::{
     seat_context, seat_runner_id, sync_and_refresh_seat,
 };
 use telar_powers::process::StdioRequest;
+use telar_std::host::{
+    Relaunch, ThreadSnapshot, TurnOutcome, decide_turn, idle_retry, relaunch_wake,
+};
 
 pub(super) struct PassEnv<'a> {
     pub(super) config: &'a HostConfig,
@@ -396,4 +399,28 @@ pub(super) fn is_read_retry_held(
     }
     let (seat, digest) = (ctx.seat.id.as_str(), Some(failed.digest.as_str()));
     is_runner_backed_off(ctx.home, seat, RunnerOp::Wake, digest, now_ms)
+}
+
+pub(super) fn decide_pass(
+    ctx: &SeatPassCtx<'_>,
+    prev: Option<&TurnRecord>,
+    snapshot: &ThreadSnapshot,
+) -> Result<TurnOutcome, String> {
+    let (work, now_ms) = (&ctx.seat.work, ctx.clock.now_utc_ms());
+    let cases = seat_case_strings(&ctx.seat.cases);
+    let outcome =
+        decide_turn(prev, work, cases, snapshot, now_ms).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    if ctx.profiles.is_empty() {
+        return Ok(outcome);
+    }
+    Ok(idle_retry(outcome, prev, work, now_ms))
+}
+
+pub(super) fn relaunch(
+    ctx: &SeatPassCtx<'_>,
+    launch: Option<&TurnRecord>,
+    completed_turns: u64,
+) -> Result<Relaunch, String> {
+    let mark = (format!("turn:{completed_turns}"), ctx.clock.now_utc_ms());
+    relaunch_wake(launch, &ctx.seat.work, mark).map_err(|e| format!("HOST_ERROR: {e}"))
 }
