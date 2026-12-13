@@ -46,7 +46,7 @@ import {
 } from "./powers.js";
 import { RunnerError, type AnyRunner, type RunnerPoint } from "./runner.js";
 import { RuntimeError, type AnyRuntime } from "./runtime.js";
-import { SurfaceError, type AnySurface } from "./surface.js";
+import { SurfaceError, routeSurface, type AnySurface } from "./surface.js";
 import { terminalSurface } from "./std/terminal-surface.js";
 import { SourceError, type AnySource, type SourcesConfig } from "./source.js";
 import type { TelarScenarioV1 } from "./scenario/types.js";
@@ -819,6 +819,7 @@ export function defineInstallation(
           "runtime:end",
         ]
       : []),
+    ...([...runtimes.values()].some((r) => r.history) ? ["runtime:history"] : []),
     "surface:inbox",
     "surface:attach",
     ...(sources.size > 0 ? ["source:poll"] : []),
@@ -1000,7 +1001,8 @@ export function defineInstallation(
       if (point === "install:surface-admit") {
         const s = getSurface(surfaces, args);
         const res = s.admitCfg(isRec(args) ? args["cfg"] : undefined);
-        const value = res.ok ? { ok: true, surface: s.id } : { ok: false, issues: res.issues };
+        const ok = { ok: true, surface: s.id, mode: s.mode };
+        const value = res.ok ? ok : { ok: false, issues: res.issues };
         return { type: "answer", id, value };
       }
       if (point === "install:sources") {
@@ -1020,9 +1022,8 @@ export function defineInstallation(
           value: checked.ok ? { ok: true } : { ok: false, issues: checked.issues },
         };
       }
-      if (point === "install:observers") {
+      if (point === "install:observers")
         return { type: "answer", id, value: [...observers.keys()] };
-      }
       if (point === "install:observer-admit") {
         const checked = resolveObserver(observers, args).admitParams(
           isRec(args) ? args["params"] : undefined,
@@ -1033,9 +1034,7 @@ export function defineInstallation(
           value: checked.ok ? { ok: true } : { ok: false, issues: checked.issues },
         };
       }
-      if (point === "install:actions") {
-        return { type: "answer", id, value: [...actions.keys()] };
-      }
+      if (point === "install:actions") return { type: "answer", id, value: [...actions.keys()] };
       if (actions.size > 0 && point === "action:run") {
         return { type: "answer", id, value: runAction(actions, args) };
       }
@@ -1053,14 +1052,15 @@ export function defineInstallation(
       ) {
         return { type: "answer", id, value: callRunnerPoint(runners, point, args) };
       }
-      if (runtimes.size > 0 && isRuntimePoint(point))
-        return {
-          type: "answer",
-          id,
-          value: getRuntime(runtimes, args).dispatch(point, args, hostWorldPowers()),
-        };
+      if (runtimes.size > 0 && isRuntimePoint(point)) {
+        const rt = getRuntime(runtimes, args);
+        const history = point === "runtime:history";
+        if (history && !rt.history) return errorReply(id, "HISTORY_UNSUPPORTED", "no history");
+        const powers = history ? undefined : hostWorldPowers();
+        return { type: "answer", id, value: rt.dispatch(point, args, powers) };
+      }
       if (point === "surface:inbox" || point === "surface:attach")
-        return { type: "answer", id, value: getSurface(surfaces, args).dispatch(point, args) };
+        return { type: "answer", id, value: routeSurface(getSurface(surfaces, args), point, args) };
       if (point.startsWith(EVALUATOR_POINT)) {
         return { type: "answer", id, value: callEvaluator(evaluators, point, args) };
       }

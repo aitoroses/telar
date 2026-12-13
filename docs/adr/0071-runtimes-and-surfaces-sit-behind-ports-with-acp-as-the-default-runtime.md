@@ -96,3 +96,5 @@ The [Part 0 ACP adapter probe](../design/acp-adapter-probe.md) proved that the m
 2026-12-13, [ADR 0081](0081-an-idle-seat-that-owes-a-debt-gets-one-host-retry-and-a-role-names-its-stuck-recipient.md): an ACP turn that ends idle while its seat owes a non-standing debt gets one host retry after 300,000 ms before the stuck notice, and `seating.roles.<role>.onStuckRole` names the first recipient of that role's stuck notices.
 
 2026-12-13, [ADR 0085](0085-a-claude-attach-prices-the-held-sessions-own-transcript-interval.md): `transcriptPath` takes an optional `{ cwd }`, `RuntimeResumeCommand` gains `transcriptRootEnv`, and `acpRuntime` gains `transcriptLayout: "claude-project"`, which derives one session path under `env.CLAUDE_CONFIG_DIR`.
+
+2026-12-13, [ADR 0087](0087-native-conversation-surface-contract.md): `RuntimePlugin` gains an optional pure `history({ session, cwd, transcript })` that projects host-read native text into ordered conversation items, with no powers. A runtime without it refuses with `HISTORY_UNSUPPORTED`.

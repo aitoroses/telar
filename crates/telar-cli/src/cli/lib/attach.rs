@@ -121,8 +121,13 @@ fn prepare_attach(
     let args = json!({ "surface": surface, "cfg": ac.surface_cfg(surface) });
     let res = ac.call(t, "install:surface-admit", args)?;
     let issues = res.get("issues").unwrap_or(&res);
-    match res.get("surface").and_then(Value::as_str) {
-        Some(id) if res.get("ok") == Some(&Value::Bool(true)) => Ok((sref, id.to_owned())),
+    let mode = res.get("mode").map(Value::as_str);
+    let ok = res.get("ok") == Some(&Value::Bool(true));
+    match (res.get("surface").and_then(Value::as_str), mode) {
+        (Some(id), None | Some(Some("inherited-tty"))) if ok => Ok((sref, id.to_owned())),
+        (Some(id), Some(Some(mode))) if ok => Err(format!(
+            "ATTACH_UNSUPPORTED: {id} opens a {mode} surface, which telar attach does not open yet"
+        )),
         _ => Err(format!("INVALID_SURFACE: {issues}")),
     }
 }

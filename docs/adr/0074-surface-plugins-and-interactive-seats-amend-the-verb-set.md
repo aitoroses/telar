@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. 2026-12-12. Amended 2026-12-13 by [ADR 0079](0079-telar-status-surface-prints-one-instance-inbox-through-a-surface-plugin.md). Amends [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md).
+Accepted. 2026-12-12. Amended 2026-12-13 by [ADR 0079](0079-telar-status-surface-prints-one-instance-inbox-through-a-surface-plugin.md) and [ADR 0087](0087-native-conversation-surface-contract.md). Amends [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md).
 
 ## Context
 
@@ -70,3 +70,5 @@ Under [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-def
 2026-12-13, [ADR 0079](0079-telar-status-surface-prints-one-instance-inbox-through-a-surface-plugin.md): `SurfaceInboxItem` gains an `ask` variant and `terminalSurface` lists every open question after its other rows. `telar status --surface <id> [--watch]` calls `surface:inbox` for one instance.
 
 2026-12-13, [ADR 0085](0085-a-claude-attach-prices-the-held-sessions-own-transcript-interval.md): for a resume command marked with `transcriptRootEnv`, `telar attach` snapshots the transcript before launch and stamps `throughMs` at exit, and `since` takes an optional `{ cwd, throughMs, priorLines }` so the attach prices only its own interval.
+
+2026-12-13, [ADR 0087](0087-native-conversation-surface-contract.md): a surface declares `mode: "conversation"` with `conversation: 1`, or stays `inherited-tty`. A conversation surface's `attach` gets `{ cfg, seat, binding }` and returns a focus intent, never a command. `--now` stays a terminal act.

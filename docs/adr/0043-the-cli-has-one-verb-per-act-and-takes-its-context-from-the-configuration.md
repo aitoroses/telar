@@ -62,3 +62,5 @@ A terminal gets a rendered view, and a pipe gets JSON (replaced 2026-12-07, [ADR
 2026-12-12, [ADR 0074](0074-surface-plugins-and-interactive-seats-amend-the-verb-set.md): adds Operator verb `telar attach <seat> [--now] [--surface <id>]`, the surface plugin port with the terminal surface as its default, trail-recorded held state with automatic release on exit, and `surfaces` validation in `telar check`.
 
 2026-12-13, [ADR 0079](0079-telar-status-surface-prints-one-instance-inbox-through-a-surface-plugin.md): adds the `--surface <id> [--watch]` Operator mode of `telar status`, which prints one instance's inbox through the installation's surface plugin and never falls back to `--all`.
+
+2026-12-13, [ADR 0087](0087-native-conversation-surface-contract.md): `telar attach` refuses a conversation surface with `ATTACH_UNSUPPORTED` before any hold, with or without `--now`, until the capability is active. No verb or flag is added.

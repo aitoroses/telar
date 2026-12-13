@@ -10,6 +10,7 @@ mod advisory_checks;
 mod ask_reply;
 mod attach;
 mod attach_claude;
+mod attach_conversation;
 mod attach_recovery;
 mod build_cli;
 mod case_checkpoint_proof;

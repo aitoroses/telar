@@ -70,7 +70,12 @@ export type { RuntimeStartSpec, SessionRef, TokenUsage, TurnOutcome } from "./ru
 export type { RuntimeResumeCommand } from "./runtime.js";
 export { SurfaceError, defineSurface, isValidSurfaceId } from "./surface.js";
 export type { AnySurface, SurfaceAttachSpec, SurfaceId, SurfacePlugin } from "./surface.js";
+export type { ConversationSurfacePlugin, SurfaceFocusSpec, SurfaceMode } from "./surface.js";
 export type { SurfaceInboxItem } from "./surface.js";
+export { CONVERSATION_FORMAT, decodeConversationFrame } from "./conversation.js";
+export type { ConversationBinding, ConversationCursor, ConversationItem } from "./conversation.js";
+export type { ConversationDecoded, ConversationDirection } from "./conversation.js";
+export type { ConversationErrorCode, ConversationFrame } from "./conversation.js";
 export type {
   StandardSchema,
   StandardSchemaIssue,

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted by the User, 2026-12-13, for [#544](https://github.com/aitoroses/telar/issues/544). Amends the surface contract in [ADR 0074](0074-surface-plugins-and-interactive-seats-amend-the-verb-set.md). Native bb support is pending.
+Accepted by the User, 2026-12-13, for [#544](https://github.com/aitoroses/telar/issues/544). Amends the surface contract in [ADR 0074](0074-surface-plugins-and-interactive-seats-amend-the-verb-set.md). Amended 2026-12-13 by [ADR 0087](0087-native-conversation-surface-contract.md). Native bb support is pending.
 
 ## Context
 
@@ -25,3 +25,7 @@ The [inbox](0079-telar-status-surface-prints-one-instance-inbox-through-a-surfac
 The current `inherited-tty` result describes the terminal handoff. The surface port must also support a native chat interaction. bb-specific behavior stays outside the core. This decision adds no user command, runtime mode or bb runner.
 
 The [bb probe](../design/bb-native-thread-probe.md) establishes which events the bridge can carry. Delivery requires a visible round trip in both interfaces as specified in #544.
+
+## Amended
+
+2026-12-13, [ADR 0087](0087-native-conversation-surface-contract.md) specifies the native interaction: the declared conversation mode, the `telar.conversation/1` frames between the host and a client, the pure runtime history projection, operator authority and the lifetime of an intervention. It stays inactive until the lead verifies a shipped bb client.
