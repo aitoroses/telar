@@ -1349,6 +1349,7 @@ mod tests {
                 && !is_data
                 && !json_only_in(&pointer, CasesDoc::JSON_ONLY)
                 && !json_only_in(&pointer, extra_omitted)
+                && !cancelled_row_age(&value, &pointer)
             {
                 return Err(format!("(b) {pointer} is in JSON and not in text"));
             }
@@ -1361,6 +1362,13 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    fn cancelled_row_age(value: &Value, pointer: &str) -> bool {
+        let row = pointer
+            .strip_suffix("/ageMs")
+            .and_then(|r| value.pointer(r));
+        row.is_some_and(|r| r.get("cancelled").is_some())
     }
 
     fn cases_world_from(
@@ -1415,19 +1423,13 @@ mod tests {
     }
 
     fn obj_keys(val: &Value) -> BTreeSet<&str> {
-        val.as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect()
+        let keys = val.as_object().unwrap().keys();
+        keys.map(String::as_str).collect()
     }
 
     fn str_set(val: &Value) -> BTreeSet<&str> {
-        val.as_array()
-            .unwrap()
-            .iter()
-            .map(|k| k.as_str().unwrap())
-            .collect()
+        let items = val.as_array().unwrap().iter();
+        items.map(|k| k.as_str().unwrap()).collect()
     }
 
     #[test]
@@ -1436,9 +1438,13 @@ mod tests {
         let required = str_set(&schema["required"]);
         let row_req = str_set(&schema["properties"]["rows"]["items"]["required"]);
         let row_props = obj_keys(&schema["properties"]["rows"]["items"]["properties"]);
+        let every = CasesFilter {
+            phase: PhaseFilter::All,
+            ..CasesFilter::default()
+        };
         for name in ["base", "checked", "loop"] {
             let (w, now) = world(name);
-            let doc = cases_doc_for(&w, now, &CasesFilter::default());
+            let doc = cases_doc_for(&w, now, &every);
             let val = serde_json::to_value(&doc).unwrap();
             assert_eq!(obj_keys(&val), required, "telar.cases/1 keys drift");
             if let Some(first) = val["rows"].as_array().unwrap().first() {
@@ -1448,12 +1454,8 @@ mod tests {
                     "CasesRow keys drift: {rkeys:?}"
                 );
             }
-            let lay = Layout {
-                width: None,
-                color: Toggle::Off,
-                links: Toggle::Off,
-                now,
-            };
+            let mut lay = layout_80(now);
+            lay.width = None;
             let rendered = render::cases(&doc, &[], Toggle::Off, &lay).unwrap();
             both_ways_cases(&doc, &rendered, now, None, &[]).unwrap();
             if name == "checked" {
@@ -1491,12 +1493,8 @@ mod tests {
                 .all(|r| r != &json!("[gate broken]")),
             "{val}"
         );
-        let lay = Layout {
-            width: None,
-            color: Toggle::Off,
-            links: Toggle::Off,
-            now,
-        };
+        let mut lay = layout_80(now);
+        lay.width = None;
         let rendered = render::cases(&doc, &[], Toggle::Off, &lay).unwrap();
         both_ways_cases(&doc, &rendered, now, None, &[]).unwrap();
         assert!(render::plain(&rendered).contains("[gate broken]"));

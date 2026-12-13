@@ -419,6 +419,13 @@ fn cell_spans(ctx: &RenderCtx<'_>, i: usize, col: &Col, pref: &[Span]) -> Line {
             .parent
             .as_ref()
             .map_or_else(|| vec![Span::label("-")], |_| vec![at("parent", Style::Id)]),
+        Col::Simple("title", _, st) if row.cancelled.is_some() => vec![
+            at("title", *st),
+            Span::gap(1),
+            Span::label("("),
+            at("cancelled/reason", Style::Dim),
+            Span::label(")"),
+        ],
         Col::Simple(k, _, st) => vec![at(k, *st)],
         Col::Data(k) if row.data.contains_key(k) => vec![at(
             &format!("data/{}", k.replace('~', "~0").replace('/', "~1")),
@@ -437,9 +444,19 @@ const fn state_key(row: &CasesRow) -> &'static str {
 }
 
 fn state_with_age_spans(row: &CasesRow, at: &impl Fn(&str, Style) -> Span) -> Line {
+    if row.cancelled.is_some() {
+        let when = at("cancelled/at", Style::Dim);
+        let was = [Span::label("("), Span::label("was"), Span::gap(1)];
+        let mut cell = vec![at("phase", Style::State), Span::gap(1), when, Span::gap(1)];
+        cell.extend(
+            was.into_iter()
+                .chain([at("state", Style::State), Span::label(")")]),
+        );
+        return cell;
+    }
     if !is_idle_row(row) {
         return vec![
-            at(state_key(row), Style::State),
+            at("state", Style::State),
             Span::gap(1),
             at("ageMs", Style::Dim),
         ];
