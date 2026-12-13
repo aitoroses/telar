@@ -1015,7 +1015,50 @@ The User answered at 03:59:45.094 UTC (seq 19747, `input:telar.reply`, `askId` `
 {"replies":[{"id":"f-019747","askId":"f-019515","question":"P4 D3: is this question visible in your bb watch ...","answer":"P4 D3 reply: seen in the bb watch"}]}
 ```
 
-`telar read f-019747` printed `READ_RECORDED f-019515 s-000471 f-019747 (1 entries)` (seq 19758, `input:telar.reply-read`). The inbox was then empty, and `replies` was `null`. The watch rows and the operator's two inbox samples follow below, as does the attach.
+`telar read f-019747` printed `READ_RECORDED f-019515 s-000471 f-019747 (1 entries)` (seq 19758, `input:telar.reply-read`). The inbox was then empty, and `replies` was `null`. The operator's bb watch (`telar -i telar status --surface guild/surface/bb/1 --watch`) at 03:59:04 UTC showed the question as its own row:
+
+```text
+telar inbox · guild/surface/bb/1
+  f-019515  ask  builder  telar/s-000471  P4 D3: is this question visible in your bb watch (status --surface guild/surface/bb/1)? Reply with telar reply and the words: seen in the bb watch.  asked 2026-12-13T03:34:57.351Z  cases c-000464
+```
+
+`instances[0].inbox` held the same question at 03:59:12 and 03:59:43 UTC. At 03:59:44 UTC, `telar -i telar reply f-019515 'P4 D3 reply: seen in the bb watch'` printed `REPLY_RECORDED f-019515 f-019747`. At 03:59:50 UTC the row was gone from the watch and the inbox was `null`. Only that question cleared: the watch's other rows, stuck cases, stayed.
+
+#### Attach on the live chief
+
+The operator ran `telar attach telar/s-000475` in a bb terminal at 04:00:13 UTC, with no `--surface`, so the chief's `guild/surface/bb/1` applied. The baseline at that time: the chief was working on turn 8, `activePgid` 3659596, session C1, and the transcript was 357 lines long. The trail took the hold at once:
+
+```text
+19761 04:00:13.825 seat-bound s-000475 holder {"account":"claude-primary","held":"guild/surface/bb/1","model":"claude-opus-5-5","ref":"<C1>","runtime":"guild/runtime/acp/1"}
+```
+
+Attach waited for turn 8. That turn ended `done` at 04:12:22.214 UTC (seq 19814, 0.3005 USD). The host then parked the adapter, and the native session opened at 04:12:24.314 UTC. At 04:12:41 UTC, from a second bb terminal, the chief's seat file read `{"lastState":"idle","activePgid":null}`, and a second attach refused:
+
+```text
+error: s-000475 is held by guild/surface/bb/1 (SEAT_HELD)
+exit 1
+```
+
+`instances[0].heldSeats` read `[{"role":"chief-of-staff","surface":"guild/surface/bb/1"}]`. Meanwhile other seats kept working: the c-000517 builder's turn was recorded at seq 19813. No chief turn ran during the hold.
+
+In the native session the operator typed a fresh marker that had never been on the trail and asked for an acknowledgement. The session answered `ACK <marker>`. The operator exited the native program normally. `telar attach` printed nothing more and exited `0` at 04:14:08 UTC. Afterwards `heldSeats` was `null`, the watch had no `held` row, and the transcript was 443 lines long. The hold's release is on the trail:
+
+| Seq | at_ms (UTC) | Fact |
+| --- | --- | --- |
+| 19815 | 04:12:24.314 | `work-recorded` `<C1>:attach-1797135144314`, outcome `done`, profile `guild/runtime/acp/1@claude-primary`, session C1, started 04:12:24.314, ended 04:14:07.636, readings `{"tokens.input":2,"tokens.output":18,"tokens.cacheWrite":113595,"usd":0.568343}`, no `cases` |
+| 19816 | 04:12:24.314 | `seat-bound` s-000475 with no `held` |
+
+It is the only `:attach-` row on the trail. In C1's transcript, the rows at or after `afterMs` (1797135144314, 04:12:24.314 UTC) and before the exit hold one model call. It is at 04:13:06.800 UTC: `claude-opus-5-5`, 2 input, 18 output, 0 cache-read and 113,595 cache-write tokens. The cache writes are all `ephemeral_1h`. At the profile's rates (4, 20 and 5 USD per million tokens) the call costs 0.000008 + 0.000360 + 0.567975 = 0.568343 USD, which equals the row. Turn 8's last call (04:12:22.205) is before `afterMs` and is not counted. The background prompt after the exit (04:14:11) is after it and is not counted either.
+
+At 04:14:17 UTC the host had reopened the chief on a new adapter group, 3846864, on session C1, and the chief was working on its next prompt. That prompt appends to the same transcript file, from line 444.
+
+Three gaps against D3:
+
+- The attach row names no case. `attach_cases` in `crates/telar-cli/src/cli/lib/attach.rs` takes the seat's current debts and its case binding. The chief's seat is bound to the whole installation and owed nothing at 04:14:08, so the list is empty. D3's "linked cases" and the allocated-cost comparison cannot be met for an attach on an idle chief.
+- Both facts carry `at_ms` 04:12:24.314, the attach start, though they were committed after the exit at 04:14:08. Seq order is right: they come after 19814 and before 19817 at 04:14:18. On the trail the release looks 1 m 43 s earlier than it happened, and earlier than the `SEAT_HELD` refusal at 04:12:41.
+- The price uses the 5-minute cache-write rate, but the Claude adapter writes 1-hour cache entries. At twice the input rate (8 USD per million tokens) the same call costs 0.909128 USD. A profile holds one cache-write rate, so it cannot represent the 1-hour writes that every Claude turn here makes.
+
+The marker recall on the next background prompt (step 7) follows.
 
 ## Failures
 
