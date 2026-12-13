@@ -20,11 +20,6 @@ const isCount = (v: unknown): v is number =>
 const text = (o: Rec | undefined, k: string) => (o && typeof o[k] === "string" ? o[k] : undefined);
 const SAFE_SESSION = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const MAX_DIR = 200;
-export interface Interval {
-  readonly rows: readonly UsageRow[];
-  readonly tainted: boolean;
-}
-
 export const isLayout = (v: unknown): v is TranscriptLayout =>
   typeof v === "string" && Object.hasOwn(LAYOUT_ROOT_ENV, v);
 
@@ -63,12 +58,13 @@ export function layoutSelector(
 }
 
 interface Line {
-  readonly row: Rec | undefined;
+  readonly row: Rec;
   readonly fresh: boolean;
+  readonly placed: boolean;
   readonly inWindow: boolean;
 }
 
-function readLines(tr: string, afterMs: number, ctx: IntervalContext): Line[] {
+function readLines(tr: string, afterMs: number, ctx: IntervalContext): Line[] | undefined {
   const out: Line[] = [];
   for (const [i, raw] of tr.split("\n").entries()) {
     if (!raw.trim()) continue;
@@ -76,13 +72,13 @@ function readLines(tr: string, afterMs: number, ctx: IntervalContext): Line[] {
     try {
       row = JSON.parse(raw);
     } catch {
-      row = undefined;
+      return undefined;
     }
-    const rec = isRec(row) ? row : undefined;
-    const ts = text(rec, "timestamp");
+    if (!isRec(row)) return undefined;
+    const ts = text(row, "timestamp");
     const at = ts === undefined ? undefined : parseIsoUtc(ts);
     const inWindow = at !== undefined && at >= afterMs && at <= ctx.throughMs;
-    out.push({ row: rec, fresh: i >= ctx.priorLines, inWindow });
+    out.push({ row, fresh: i >= ctx.priorLines, placed: at !== undefined, inWindow });
   }
   return out;
 }
@@ -120,40 +116,36 @@ const claudeIdentity = (row: Rec, session: string, ctx: IntervalContext) =>
   (absent(row["sessionId"]) || row["sessionId"] === session) &&
   (absent(row["cwd"]) || row["cwd"] === ctx.cwd);
 
-function claudeRows(lines: readonly Line[], session: string, ctx: IntervalContext): Interval {
+function claudeRows(
+  lines: readonly Line[],
+  session: string,
+  ctx: IntervalContext,
+): UsageRow[] | undefined {
   const [seen, models, last] = [
     new Set<string>(),
-    new Map<string, Set<string>>(),
+    new Map<string, string>(),
     new Map<string, Rec>(),
   ];
-  let tainted = false;
-  for (const { row, fresh, inWindow } of lines) {
-    const msg = row && isRec(row["message"]) ? row["message"] : undefined;
+  for (const { row, fresh, placed, inWindow } of lines) {
+    const msg = isRec(row["message"]) ? row["message"] : undefined;
     const id = text(msg, "id") ?? text(row, "uuid");
     if (!fresh) {
       if (id !== undefined) seen.add(id);
       continue;
     }
-    if (!row || !claudeIdentity(row, session, ctx)) {
-      tainted = true;
-      continue;
-    }
-    if (row["type"] !== "assistant" || !inWindow) continue;
+    if (!claudeIdentity(row, session, ctx)) return undefined;
+    if (row["type"] !== "assistant") continue;
+    if (!placed || id === undefined) return undefined;
     const model = text(msg, "model");
-    if (id !== undefined && model !== undefined)
-      models.set(id, (models.get(id) ?? new Set()).add(model));
-    const raw = msg?.["usage"];
-    if (raw === undefined) continue;
-    const usage = claudeUsage(raw);
-    if (id === undefined || !usage) tainted = true;
-    else if (!seen.has(id)) last.set(id, usage);
+    const known = models.get(id);
+    if (model !== undefined && known !== undefined && known !== model) return undefined;
+    if (model !== undefined) models.set(id, model);
+    if (msg?.["usage"] === undefined) continue;
+    const usage = claudeUsage(msg["usage"]);
+    if (!usage) return undefined;
+    if (inWindow && !seen.has(id)) last.set(id, usage);
   }
-  const rows = [...last].map(([id, token_count]) => {
-    const named = [...(models.get(id) ?? [])];
-    if (named.length > 1) tainted = true;
-    return { model: named.length === 1 ? named[0] : undefined, token_count };
-  });
-  return { rows, tainted };
+  return [...last].map(([id, token_count]) => ({ model: models.get(id), token_count }));
 }
 
 const CODEX_COUNTS = [
@@ -191,54 +183,57 @@ function snapshot(info: unknown): Snapshot | undefined {
     : undefined;
 }
 
+interface Seen {
+  readonly total: Counts;
+  readonly step: Counts | undefined;
+}
+
 interface CodexState {
   readonly fallback: string | undefined;
   model: string | undefined;
-  base: Counts | undefined;
+  prev: Seen | undefined;
   turn: boolean;
-  meta: "missing" | "ok" | "bad";
-  tainted: boolean;
+  meta: boolean;
   readonly sums: Map<string | undefined, number[]>;
 }
 
-function codexAdvance(s: CodexState, { total, last }: Snapshot, inWindow: boolean): void {
-  const prev = s.base;
-  if (prev && same(total, prev)) return;
-  s.base = total;
-  const step = prev ? minus(total, prev) : last && (same(total, last) || s.turn) ? last : undefined;
-  if (!step || !consistent(step) || (last && !same(last, step))) {
-    s.tainted = true;
-    return;
+function codexStep(s: CodexState, { total, last }: Snapshot, { fresh, inWindow }: Line): boolean {
+  const prev = s.prev;
+  if (prev && same(total, prev.total)) return !last || !prev.step || same(last, prev.step);
+  let step: Counts | undefined;
+  if (prev) step = minus(total, prev.total);
+  else if (fresh) step = last && (same(total, last) || s.turn) ? last : undefined;
+  if (prev || fresh) {
+    if (!step || !consistent(step) || (last && !same(last, step))) return false;
   }
-  if (!inWindow) return;
-  const sum = s.sums.get(s.model) ?? [0, 0, 0, 0, 0];
-  s.sums.set(
-    s.model,
-    sum.map((n, k) => n + at(step, k)),
-  );
+  s.prev = { total, step: last ?? step };
+  if (step && fresh && inWindow) {
+    const sum = s.sums.get(s.model) ?? [0, 0, 0, 0, 0];
+    s.sums.set(
+      s.model,
+      sum.map((n, k) => n + at(step, k)),
+    );
+  }
+  return true;
 }
 
-function codexLine(
-  s: CodexState,
-  { row, fresh, inWindow }: Line,
-  session: string,
-  ctx: IntervalContext,
-) {
-  const p = row && isRec(row["payload"]) ? row["payload"] : {};
-  const type = row?.["type"];
-  if (!row) s.tainted ||= fresh;
-  else if (type === "session_meta")
-    s.meta = s.meta !== "bad" && p["id"] === session && p["cwd"] === ctx.cwd ? "ok" : "bad";
-  else if (type === "turn_context") {
-    s.model = text(p, "model") ?? s.fallback;
-    s.tainted ||= fresh && p["cwd"] !== ctx.cwd;
-    s.turn ||= fresh && inWindow;
-  } else if (type === "event_msg" && p["type"] === "token_count" && !absent(p["info"])) {
-    const snap = snapshot(p["info"]);
-    if (!snap) s.tainted = true;
-    else if (!fresh) s.base = snap.total;
-    else codexAdvance(s, snap, inWindow);
+function codexLine(s: CodexState, line: Line, session: string, ctx: IntervalContext): boolean {
+  const { row, fresh, placed, inWindow } = line;
+  const p = isRec(row["payload"]) ? row["payload"] : {};
+  const type = row["type"];
+  if (type === "session_meta") {
+    s.meta = true;
+    return p["id"] === session && p["cwd"] === ctx.cwd;
   }
+  if (type === "turn_context") {
+    if (fresh && (!placed || p["cwd"] !== ctx.cwd)) return false;
+    s.model = text(p, "model") ?? s.fallback;
+    s.turn ||= fresh && inWindow;
+    return true;
+  }
+  if (type !== "event_msg" || p["type"] !== "token_count" || absent(p["info"])) return true;
+  const snap = snapshot(p["info"]);
+  return snap !== undefined && (placed || !fresh) && codexStep(s, snap, line);
 }
 
 function codexRows(
@@ -246,19 +241,18 @@ function codexRows(
   session: string,
   ctx: IntervalContext,
   fallback: string | undefined,
-): Interval | undefined {
+): UsageRow[] | undefined {
   const s: CodexState = {
     fallback,
     model: fallback,
-    base: undefined,
+    prev: undefined,
     turn: false,
-    meta: "missing",
-    tainted: false,
+    meta: false,
     sums: new Map(),
   };
-  for (const line of lines) codexLine(s, line, session, ctx);
-  if (s.meta !== "ok") return undefined;
-  const rows = [...s.sums].map(
+  for (const line of lines) if (!codexLine(s, line, session, ctx)) return undefined;
+  if (!s.meta) return undefined;
+  return [...s.sums].map(
     ([model, [input = 0, cached = 0, writes = 0, output = 0, thought = 0]]) => ({
       model,
       token_count: {
@@ -270,7 +264,6 @@ function codexRows(
       },
     }),
   );
-  return { rows, tainted: s.tainted };
 }
 
 export function intervalRows(
@@ -280,8 +273,9 @@ export function intervalRows(
   afterMs: number,
   ctx: IntervalContext,
   model: string | undefined,
-): Interval | undefined {
+): readonly UsageRow[] | undefined {
   const lines = readLines(tr, afterMs, ctx);
+  if (!lines) return undefined;
   return layout === "claude-project"
     ? claudeRows(lines, session, ctx)
     : codexRows(lines, session, ctx, model);

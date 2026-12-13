@@ -279,10 +279,10 @@ for w in cfg.get("writes", {}).get(session_id, []):
 
     fn assert_unpriced(work: &Value, why: &str) {
         assert_eq!(work["outcome"], json!("done"), "{why}");
-        assert!(
-            work["evidence"]["readings"]["usd"].is_null(),
-            "{why}: {work}"
-        );
+        let r = &work["evidence"]["readings"];
+        for k in ["usd", "tokens.input", "tokens.output"] {
+            assert!(r[k].is_null(), "{why}: {k}: {work}");
+        }
     }
 
     const OLD: &str = "2026-01-02T03:04:05.000Z";

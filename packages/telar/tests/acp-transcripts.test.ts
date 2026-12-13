@@ -307,7 +307,7 @@ describe("acpRuntime interval pricing withholds USD unless every counted row is 
     expect(since(zero, "sess-1", [], [row])?.costUsd).toBeCloseTo(210 / 1e6, 12);
   });
 
-  it("counts only assistant rows with numeric counters and leaves a mixed-model id unpriced", () => {
+  it("counts only assistant rows with numeric counters and reads nothing beside a mixed-model id", () => {
     const user = { ...assistant("m-u", IN, u(100, 1)), type: "user" };
     expect(claude([], [user])).toBeUndefined();
     expect(claude([], [assistant("m-1", IN, {})])).toBeUndefined();
@@ -315,10 +315,7 @@ describe("acpRuntime interval pricing withholds USD unless every counted row is 
     const a = assistant("m-1", IN, u(100, 1));
     const b = { ...a, uuid: "u-b", message: { ...a.message, model: "model-b" } };
     const valid = assistant("m-2", IN, u(50, 5));
-    expect(claude([], [valid, a, b])).toEqual({
-      usage: { input: 150, output: 6 },
-      costUsd: undefined,
-    });
+    expect(claude([], [valid, a, b])).toBeUndefined();
     const streamed = { ...a, uuid: "u-c", message: { ...a.message, usage: u(100, 9) } };
     expect(claude([], [a, streamed])?.costUsd).toBeCloseTo(290 / 1e6, 12);
   });
@@ -360,6 +357,7 @@ const usageLine = (body: unknown, extra: object = {}) => ({
   message: { id: "m", model: "model-a", usage: body },
   ...extra,
 });
+const unrated = (cfg: AcpRuntimeCfg) => priced(cfg, {});
 const CLAUDE_MUTATIONS: readonly (readonly [string, object | string])[] = [
   ["another session", usageLine(u(5, 5), { sessionId: "sess-2" })],
   ["another cwd", usageLine(u(5, 5), { cwd: "/elsewhere" })],
@@ -393,18 +391,29 @@ const CLAUDE_MUTATIONS: readonly (readonly [string, object | string])[] = [
     "the same id naming another model without usage",
     { ...VALID, uuid: "u-b", message: { id: "v", model: "model-b" } },
   ],
+  [
+    "an assistant line without usage, id or uuid",
+    { type: "assistant", timestamp: IN, message: { model: "model-a" } },
+  ],
+  ["a usage line without a timestamp", usageLine(u(5, 5), { timestamp: undefined })],
+  ["a usage line with an unparsable timestamp", usageLine(u(5, 5), { timestamp: "yesterday" })],
+  ["a user line from another session", { type: "user", sessionId: "sess-2", timestamp: IN }],
 ];
 
 describe("acpRuntime Claude line invariants", () => {
-  it("prices the valid row alone", () => {
-    expect(claude([], [VALID])).toEqual({ usage: { input: 100, output: 1 }, costUsd: 210 / 1e6 });
-  });
-
-  it.each(CLAUDE_MUTATIONS)("keeps verified tokens and withholds USD beside %s", (_, line) => {
-    expect(claude([], [VALID, line])).toEqual({
+  it("prices the valid row beside an out-of-window row and keeps tokens without a rate", () => {
+    const clean = { usage: { input: 100, output: 1 }, costUsd: 210 / 1e6 };
+    expect(claude([], [VALID])).toEqual(clean);
+    expect(claude([], [VALID, assistant("late", LATE, u(5, 5))])).toEqual(clean);
+    expect(since(unrated(claudeCfg), "sess-1", [], [VALID])).toEqual({
       usage: { input: 100, output: 1 },
       costUsd: undefined,
     });
+  });
+
+  it.each(CLAUDE_MUTATIONS)("reads nothing when %s precedes or follows a valid row", (_, line) => {
+    expect(claude([], [VALID, line])).toBeUndefined();
+    expect(claude([], [line, VALID])).toBeUndefined();
   });
 
   it("normalizes nested thinking tokens into thought, priced once inside output", () => {
@@ -421,7 +430,7 @@ const snap = (info: unknown) => ({
   type: "event_msg",
   payload: { type: "token_count", info },
 });
-const CODEX_MUTATIONS: readonly (readonly [string, object | string])[] = [
+const CODEX_LINE_MUTATIONS: readonly (readonly [string, object | string])[] = [
   ["a turn_context in another cwd", turn(IN, "model-a", "/elsewhere")],
   [
     "a turn_context without cwd",
@@ -435,6 +444,9 @@ const CODEX_MUTATIONS: readonly (readonly [string, object | string])[] = [
     snap({ total_token_usage: { ...usage([1200, 200, 120, 20]), output_tokens: "120" } }),
   ],
   ["a total with more cached than input", count(IN, [1100, 1200, 110, 20])],
+  ["a snapshot without a timestamp", { ...count(IN, [1200, 200, 120, 20]), timestamp: undefined }],
+];
+const CODEX_SEQUENCE_MUTATIONS: readonly (readonly [string, object | string])[] = [
   ["a total that decreases", count(IN, [1000, 200, 100, 20])],
   ["a last usage that disagrees with its advance", count(IN, [1200, 200, 120, 20], [1, 0, 1, 0])],
   [
@@ -451,21 +463,48 @@ const CODEX_MUTATIONS: readonly (readonly [string, object | string])[] = [
 ];
 
 describe("acpRuntime Codex line invariants", () => {
-  it("prices the valid advance alone", () => {
-    expect(codex(ADVANCE)).toEqual({ usage: { input: 100, output: 10 }, costUsd: 300 / 1e6 });
-  });
-
-  it.each(CODEX_MUTATIONS)("keeps verified tokens and withholds USD beside %s", (_, line) => {
-    expect(codex([...ADVANCE, line])).toEqual({
+  it("prices the valid advance after an exact repeat and keeps tokens without a rate", () => {
+    const clean = { usage: { input: 100, output: 10 }, costUsd: 300 / 1e6 };
+    expect(codex(ADVANCE)).toEqual(clean);
+    expect(codex([count(IN, BASE, BASE), ...ADVANCE])).toEqual(clean);
+    expect(since(unrated(codexCfg), SID, HISTORY, ADVANCE)).toEqual({
       usage: { input: 100, output: 10 },
       costUsd: undefined,
     });
   });
 
-  it("withholds USD after a contradictory baseline and refuses an impossible first step", () => {
+  it.each(CODEX_LINE_MUTATIONS)("reads nothing when %s precedes or follows an advance", (_, l) => {
+    expect(codex([...ADVANCE, l])).toBeUndefined();
+    expect(codex([l, ...ADVANCE])).toBeUndefined();
+  });
+
+  it.each(CODEX_SEQUENCE_MUTATIONS)("reads nothing when %s follows an advance", (_, line) => {
+    expect(codex([...ADVANCE, line])).toBeUndefined();
+  });
+
+  it("never lets a rejected snapshot reset the baseline", () => {
+    const back = count(IN, BASE);
+    const again = count(IN, [1100, 200, 110, 20]);
+    expect(codex([...ADVANCE, back, again])).toBeUndefined();
+    expect(codex([...ADVANCE, back])).toBeUndefined();
     const bad = [meta(), turn(OLD), count(OLD, [1000, 1200, 100, 20])];
-    const first = [turn(IN), count(IN, [100, 0, 10, 0], [100, 0, 10, 0])];
-    expect(codex(first, bad)).toEqual({ usage: { input: 100, output: 10 }, costUsd: undefined });
+    expect(codex(ADVANCE, bad)).toBeUndefined();
+    expect(codex(ADVANCE, [...HISTORY, count(OLD, [1000, 1200, 100, 20])])).toBeUndefined();
+  });
+
+  it("reads nothing when a repeated total changes its last usage on either side of the boundary", () => {
+    const changed = count(OLD, BASE, [500, 100, 50, 10]);
+    expect(codex(ADVANCE, [...HISTORY, changed])).toBeUndefined();
+    expect(codex([...ADVANCE, count(IN, [1100, 200, 110, 20], [50, 0, 5, 0])])).toBeUndefined();
+    const unstated = [turn(IN), count(IN, [1100, 200, 110, 20])];
+    expect(codex([...unstated, count(IN, [1100, 200, 110, 20], [50, 0, 5, 0])])).toBeUndefined();
+    expect(codex([...unstated, count(IN, [1100, 200, 110, 20], [100, 0, 10, 0])])).toEqual({
+      usage: { input: 100, output: 10 },
+      costUsd: 300 / 1e6,
+    });
+  });
+
+  it("refuses an impossible first step", () => {
     expect(codex([turn(IN), count(IN, [100, 90, 1, 0], [50, 0, 1, 0])], [meta()])).toBeUndefined();
     expect(codex([turn(IN), count(IN, [1, 0, 0, 0], [100, 0, 0, 0])], [meta()])).toBeUndefined();
   });
