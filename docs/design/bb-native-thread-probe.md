@@ -1,6 +1,6 @@
 # Can a bb thread show work started by telar?
 
-2026-12-13 · [#544](https://github.com/aitoroses/telar/issues/544) · [ADR 0085](../adr/0085-attach-opens-the-existing-conversation-in-the-chosen-interface.md)
+2026-12-13 · [#544](https://github.com/aitoroses/telar/issues/544) · [ADR 0086](../adr/0086-attach-opens-the-existing-conversation-in-the-chosen-interface.md)
 
 **A bb provider bridge can record external turns in a native thread.** The built-in ACP provider alone did not recover them in the thread history. Neither result proves the full user experience.
 

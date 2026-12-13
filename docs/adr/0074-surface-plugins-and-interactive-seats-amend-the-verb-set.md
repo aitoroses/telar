@@ -65,6 +65,6 @@ Under [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-def
 
 ## Amended
 
-2026-12-13, [ADR 0079](0079-telar-status-surface-prints-one-instance-inbox-through-a-surface-plugin.md): `SurfaceInboxItem` gains an `ask` variant and `terminalSurface` lists every open question after its other rows. `telar status --surface <id> [--watch]` calls `surface:inbox` for one instance.
+2026-12-13, [ADR 0086](0086-attach-opens-the-existing-conversation-in-the-chosen-interface.md) limits the inherited terminal and process-lifetime hold to terminal handoff. Native chat surfaces must open the existing conversation and let the host work while the thread stays open.
 
-2026-12-13, [ADR 0085](0085-attach-opens-the-existing-conversation-in-the-chosen-interface.md) limits the inherited terminal and process-lifetime hold to terminal handoff. Native chat surfaces must open the existing conversation and let the host work while the thread stays open.
+2026-12-13, [ADR 0079](0079-telar-status-surface-prints-one-instance-inbox-through-a-surface-plugin.md): `SurfaceInboxItem` gains an `ask` variant and `terminalSurface` lists every open question after its other rows. `telar status --surface <id> [--watch]` calls `surface:inbox` for one instance.

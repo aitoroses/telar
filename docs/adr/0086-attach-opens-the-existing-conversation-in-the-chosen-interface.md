@@ -1,4 +1,4 @@
-# ADR 0085. Attach opens the existing conversation in the chosen interface
+# ADR 0086. Attach opens the existing conversation in the chosen interface
 
 ## Status
 
