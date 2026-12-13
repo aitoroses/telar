@@ -982,7 +982,9 @@ Stopped telar-host.service - telar host (all registered instances).
 
 The unit runs `telar host --all`. SIGTERM killed it (`ExecMainStatus=15`, exit by signal) instead of making it park the chief's adapter and exit `0`. Because the host was gone, `KillMode=mixed` then SIGKILLed the adapter group, 7 ms later by the journal. The seat file kept `activePgid` 3437823. `host.lock` was free.
 
-After `systemctl --user start telar-host`, the new host found the group gone, cleared the marker and reopened the chief on a new adapter group, 3659596, started at 03:53:54 UTC. The session was the same, C1. The host was ok on telar 6.35.1 and guild v0.58.0, and replay printed `REPLAY_OK` with 515 cases. No turn was in flight, so no work was cut. This is not the orderly restart that D2 requires. See [`telar host --all` dies on SIGTERM](#telar-host---all-dies-on-sigterm). Steps 5 to 7 are held.
+After `systemctl --user start telar-host`, the new host found the group gone, cleared the marker and reopened the chief on a new adapter group, 3659596, started at 03:53:54 UTC. The session was the same, C1. The host was ok on telar 6.35.1 and guild v0.58.0, and replay printed `REPLAY_OK` with 515 cases. No turn was in flight, so no work was cut. This is not the orderly restart that D2 requires. See [`telar host --all` dies on SIGTERM](#telar-host---all-dies-on-sigterm).
+
+The lead kept the chief on the runtime, because it recovered on the same session with no lost work, and recorded that decision on c-000455. Until a telar release fixes the stop, the operator does not stop or restart the host. Step 3 (the orderly restart) and step 5 (the bb-unavailable window, which needs two restarts) are pending that release, and the proof is not complete without them. Step 6 needs no restart and runs now.
 
 ## Failures
 
