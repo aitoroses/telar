@@ -132,26 +132,34 @@ pub(super) struct IdleAdapter {
     open: OpenAdapter,
     home: InstallationHome,
     seat: String,
-    profile_key: String,
+    profile: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Parked {
+    Cleared,
+    Skipped,
+    Unproven(u32),
 }
 
 impl IdleAdapter {
-    fn park(self) -> Result<Option<u32>, String> {
+    fn park(self) -> Result<Parked, String> {
         let pgid = self.open.group().pgid();
         if self.open.close() != Some(GroupExit::Gone) {
-            return Ok(Some(pgid));
+            return Ok(Parked::Unproven(pgid));
         }
         let mut state = match self.home.read_seat_state(&self.seat) {
-            Err(e) if is_seat_local(&e) => return Ok(None),
+            Err(e) if is_seat_local(&e) => return Ok(Parked::Skipped),
             state => state?,
         };
         if state.active_pgid != Some(pgid) {
-            return Ok(None);
+            return Ok(Parked::Skipped);
         }
         state.active_pgid = None;
         match write_seat_state(&self.home, &self.seat, &state) {
             Err(e) if !is_seat_local(&e) => Err(e),
-            Ok(()) | Err(_) => Ok(None),
+            Ok(()) => Ok(Parked::Cleared),
+            Err(_) => Ok(Parked::Skipped),
         }
     }
 }
@@ -264,7 +272,7 @@ impl TurnPool {
         turn: WorkerTurn,
         (pv, req, deadline, sref, prompt): TurnLaunch,
     ) -> Result<(), String> {
-        let open = self.take_idle(&turn.seat, &turn.profile_key)?;
+        let open = self.take_idle(&turn.seat, &pv);
         let (cancel, group) = (Arc::new(OnceLock::new()), Arc::new(OnceLock::new()));
         let abandoned = Arc::new(AtomicBool::new(false));
         let (seat, done) = (turn.seat.clone(), self.done_tx.clone());
@@ -284,7 +292,7 @@ impl TurnPool {
                 let call = ((&pv, &req), (sref.as_deref(), prompt.as_deref()));
                 let out = drive_runtime_turn(call.0, call.1, &mut hooks);
                 done.send(()).unwrap_or_default();
-                hooks.finish(out)
+                hooks.finish(out, pv)
             })
             .map_err(|e| format!("HOST_ERROR: cannot start the turn of {seat}: {e}"))?;
         let entry = InFlight {
@@ -301,14 +309,16 @@ impl TurnPool {
         Ok(())
     }
 
-    fn take_idle(&mut self, seat: &str, profile_key: &str) -> Result<Option<OpenAdapter>, String> {
-        match self.idle.get(seat) {
-            Some(idle) if idle.profile_key == profile_key => {
-                Ok(self.idle.remove(seat).map(|idle| idle.open))
-            }
-            Some(_) => self.park(seat).map(|()| None),
-            None => Ok(None),
+    fn take_idle(&mut self, seat: &str, profile: &Value) -> Option<OpenAdapter> {
+        if self.idle.get(seat)?.profile != *profile {
+            return None;
         }
+        self.idle.remove(seat).map(|idle| idle.open)
+    }
+
+    pub(super) fn stale_idle(&self, seat: &str, profile: &Value) -> Option<u32> {
+        let idle = self.idle.get(seat).filter(|idle| idle.profile != *profile);
+        idle.map(|idle| idle.open.group().pgid())
     }
 
     pub(super) fn idle_pgid(&self, seat: &str) -> Option<u32> {
@@ -319,17 +329,18 @@ impl TurnPool {
         !self.idle.contains_key(seat) && !self.contains(seat) && !self.open_failed.contains(seat)
     }
 
-    pub(super) fn park(&mut self, seat: &str) -> Result<(), String> {
+    pub(super) fn park(&mut self, seat: &str) -> Result<Option<Parked>, String> {
         let Some(idle) = self.idle.remove(seat) else {
-            return Ok(());
+            return Ok(None);
         };
-        if let Some(pgid) = idle.park()? {
+        let parked = idle.park()?;
+        if let Parked::Unproven(pgid) = parked {
             UNPROVEN
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(pgid);
         }
-        Ok(())
+        Ok(Some(parked))
     }
 
     pub(super) fn park_unbound(
@@ -545,19 +556,15 @@ struct WorkerHooks {
 }
 
 impl WorkerHooks {
-    fn finish(self, out: Result<AcpRunOut, String>) -> WorkerDone {
+    fn finish(self, out: Result<AcpRunOut, String>, profile: Value) -> WorkerDone {
         let WorkerTurn {
-            home,
-            seat,
-            profile_key,
-            state,
-            ..
+            home, seat, state, ..
         } = self.turn;
         let adapter = self.kept.map(|open| IdleAdapter {
             open,
             home,
             seat,
-            profile_key,
+            profile,
         });
         WorkerDone {
             state,

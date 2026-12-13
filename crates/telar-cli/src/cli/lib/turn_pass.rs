@@ -2,19 +2,21 @@ use super::super::acp_client::{PreparedTurn, StartInputs, prepare_acp_turn};
 use super::super::config::ProfileConfig;
 use super::super::host::HostMode;
 use super::super::seat_hold::{is_seat_held, sweep_seat_holds};
+use super::super::seat_state::read_held;
 use super::super::turn_completion::has_slot;
-use super::super::turn_pool::{CancelReason, POLL_STEP, TurnEnd, TurnLaunch, WorkerTurn};
-use super::turn_identity::withholds_hold_ready;
+use super::super::turn_pool::{CancelReason, POLL_STEP, Parked, TurnEnd, TurnLaunch, WorkerTurn};
+use super::turn_identity::{launch_guard, withholds_hold_ready};
 use super::{
     AcpRunOut, ActiveLaunchGuard, ActiveSeatInfo, BTreeSet, Clock, Fact, HostConfig,
     InstallationHome, OpenedTrail, PendingStuckNotice, RunnerOp, RunnerRegistry, RunnerState,
     SeatId, SeatPassCtx, SeatPassError, SeatRef, SeatRunnerState, SeatWork, Seq, StuckReason,
-    TrailStore, TurnMeta, TurnPhase, TurnPool, TurnRecord, Value, Write, collect_runtime_turn,
-    fail_runtime_turn, find_seat_ask_since, finish_seat_pass, flush_pending_stuck_notices,
-    hold_ref_on_trail, host_lease, is_runner_backed_off, migrate_legacy_stuck_notices, pass_seat,
-    prepare_runtime_seat_dirs, profile_session_ref, read_seat_state, record_unproven_exit_stuck,
-    recover_dispatched_turn, render_refusal, report_seat_failure, runtime_route, seat_case_strings,
-    seat_context, seat_runner_id, sync_and_refresh_seat,
+    TrailStore, TurnGuard, TurnMeta, TurnPhase, TurnPool, TurnRecord, Value, Write,
+    collect_runtime_turn, fail_runtime_turn, find_seat_ask_since, finish_seat_pass,
+    flush_pending_stuck_notices, hold_ref_on_trail, host_lease, is_runner_backed_off,
+    migrate_legacy_stuck_notices, pass_seat, prepare_runtime_seat_dirs, profile_session_ref,
+    read_seat_state, record_unproven_exit_stuck, recover_dispatched_turn, render_refusal,
+    report_seat_failure, runtime_route, seat_case_strings, seat_context, seat_runner_id,
+    sync_and_refresh_seat,
 };
 use telar_powers::process::StdioRequest;
 use telar_std::host::{
@@ -226,6 +228,42 @@ pub(super) fn pin_lease_account(
         req.env
             .push((String::from("TELAR_ACCOUNT"), profile.account.clone()));
     }
+}
+
+pub(super) fn guard_launch(
+    ctx: &mut SeatPassCtx<'_>,
+    state: &mut SeatRunnerState,
+    profile: &Value,
+) -> Result<Option<TurnGuard>, SeatPassError> {
+    let guard = launch_guard(ctx, state)?;
+    Ok(retire_stale_adapter(ctx, state, profile)?.then_some(guard))
+}
+
+fn retire_stale_adapter(
+    ctx: &mut SeatPassCtx<'_>,
+    state: &mut SeatRunnerState,
+    profile: &Value,
+) -> Result<bool, SeatPassError> {
+    let seat = ctx.seat.id.clone();
+    let Some(pgid) = ctx.turns.stale_idle(&seat, profile) else {
+        return Ok(true);
+    };
+    let (_held, durable) = read_held(ctx.home, &seat)?;
+    let owns = |s: &SeatRunnerState| s.active_pgid == Some(pgid) && !s.launch_unresolved;
+    if !owns(&durable) || !owns(state) {
+        let why = format!("its state does not name the idle adapter group {pgid}");
+        ctx.notes.push(format!("ADAPTER_SWITCH_DEFERRED: {why}"));
+        return Ok(false);
+    }
+    match ctx.turns.park(&seat)? {
+        Some(Parked::Cleared) => state.active_pgid = None,
+        Some(Parked::Unproven(old)) => {
+            mark_turn_exit_unproven(ctx, state, ActiveLaunchGuard::LivePgid(old))?;
+            return Ok(false);
+        }
+        Some(Parked::Skipped) | None => return Ok(false),
+    }
+    Ok((ctx.current)() && ctx.turns.admits(&seat))
 }
 
 pub(super) fn launch_runtime_turn(

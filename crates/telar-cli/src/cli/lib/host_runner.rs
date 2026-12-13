@@ -7,7 +7,7 @@ pub(super) use self::turn_identity::{
 };
 pub(super) use self::turn_pass::run_seat_turn_pass;
 use self::turn_pass::{
-    adopt_collected_turn, decide_pass, drained_inbox_prior, is_interrupted_launch,
+    adopt_collected_turn, decide_pass, drained_inbox_prior, guard_launch, is_interrupted_launch,
     is_read_retry_held, launch_runtime_turn, mark_turn_exit_unproven, pin_lease_account,
     prepare_fresh_turn, relaunch, reopen_live_seat,
 };
@@ -2266,12 +2266,12 @@ fn execute_one_profile_turn(
     };
     let (pv, mut req, dl, eff_prompt) = match prepared {
         Ok(p) => p,
-        Err(e) => {
-            return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e);
-        }
+        Err(e) => return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e),
     };
     pin_lease_account(&mut req, state, profile);
-    let guard = Some(launch_guard(ctx, state)?);
+    let Some(guard) = guard_launch(ctx, state, &pv)? else {
+        return Ok(());
+    };
     let start_seq = trail_head_seq(&ctx.trail.engine)?;
     let begun = begin_runtime_turn(ctx, state, (sref.as_deref(), digest, tb), (&woken, rec_opt));
     let Some(rec) = begun? else {
@@ -2283,7 +2283,7 @@ fn execute_one_profile_turn(
         profile_key: profile.key(),
         state: state.clone(),
         live: ctx.config.seating.is_live(&ctx.seat.role),
-        guard,
+        guard: Some(guard),
     };
     let meta = TurnMeta {
         seat: ctx.seat.clone(),
