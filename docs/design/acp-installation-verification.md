@@ -45,12 +45,26 @@ REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 666 cases, 26435 entr
 
 `main` has one later production change, 25283b14 (#675, c-000657, a live seat's profile switch). It is not released, and this record tracks it separately from #544.
 
-**Second window: telar 6.42.0 and guild v0.63.3.** The installation was upgraded during the run to the release that prices Claude terminal attaches (c-000687). The upgrade log shows the host stopped at 19:49:38Z, `UPGRADED 6.41.0 -> 6.42.0`, and a fresh pass at 19:49:51Z. The operator's opening block at 19:59:06Z printed telar 6.42.0, guild v0.63.3, `REPLAY_OK` with 697 cases and 27591 entries, and head 27591. Everything above the [Part 7 rerun](#part-7-rerun-on-telar-6420) comes from the first window. The rerun is the only evidence from the second window. **A third window, telar 6.42.1 and guild v0.63.4**, starts at the upgrade in [Part 7 on telar 6.42.1](#part-7-on-telar-6421). Only that section, the [bb attach on telar 6.42.1](#bb-attach-on-telar-6421) and the window's closing block come from it. The builder checked the new versions at 2026-12-13T20:17:29Z, with `TELAR_SEAT` unset:
+The installation was upgraded twice during the run, so the evidence falls into three windows. Each observation belongs to the window in which it was made, even when it reads an earlier fact. Anything not listed below comes from the first window, 15:55 to 16:46 UTC on telar 6.41.0 and guild v0.63.0.
+
+**Second window: telar 6.42.0 and guild v0.63.3**, from the upgrade to the release that prices Claude terminal attaches (c-000687) until the next upgrade at 21:29 UTC. The upgrade log shows the host stopped at 19:49:38Z, `UPGRADED 6.41.0 -> 6.42.0`, and a fresh pass at 19:49:51Z. Observed in this window:
+
+- The operator's opening block at 19:59:06Z. It printed telar 6.42.0, guild v0.63.3, `REPLAY_OK` with 697 cases and 27591 entries, and head 27591.
+- Block V at 19:59 UTC. It reads the Part 6 verifier row, seq 26753, which was recorded at 17:04 UTC on 6.41.0 ([Closing window](#closing-window)).
+- The [Part 7 rerun](#part-7-rerun-on-telar-6420), 20:10 to 20:14 UTC.
+- The builder's version check at 2026-12-13T20:17:29Z, with `TELAR_SEAT` unset:
 
 ```text
 telar 6.42.0
 {"name":"telar","host":"ok","telarVersion":"6.42.0","installName":"guild","installVersion":"v0.63.3"}
 ```
+
+**Third window: telar 6.42.1 and guild v0.63.4**, from the upgrade's fresh pass at 21:29:12 UTC through its closing block at 21:49:32 UTC, and on the same release after it. Observed in this window:
+
+- [Part 7 on telar 6.42.1](#part-7-on-telar-6421), including the lead's read-only query for background rows at 21:42:58 UTC.
+- The [bb attach on telar 6.42.1](#bb-attach-on-telar-6421).
+- The window's closing block ([Closing window](#closing-window)).
+- After the closing block, the builder's read-only story query at 21:57:15 UTC. It shows the chief's answers recorded at 16:26 and 16:27 UTC on 6.41.0 ([Part 8](#part-8-on-the-installation-the-chiefs-orderly-restart)).
 
 ### Checklist
 
@@ -489,7 +503,21 @@ started 2026-12-13T16:23:28Z
 REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 666 cases, 26530 entries
 ```
 
-The live chief got a new adapter group on the same sessions. The installation config seats it `mode: "live"` with `surface: "guild/surface/bb/1"`. After the restart, the chief answered the operator's prompt on this case (`conversation-answered`: "The chief received the operator's prompt after the 16:23:28 UTC host restart."). This builder read the chief's seat file read-only at 16:48:00 UTC, on telar 6.41.0 and guild v0.63.0:
+The live chief got a new adapter group on the same sessions. The installation config seats it `mode: "live"` with `surface: "guild/surface/bb/1"`. After the restart, the chief answered on its conversation, c-000586. This builder read the conversation's story read-only at 21:57:15 UTC (third window, on telar 6.42.1), with `TELAR_SEAT` unset:
+
+```sh
+telar -i telar case c-000586 --story --json | jq -c '.. | objects | select(.at? and (.at | test("^2026-12-13T16:2[3-7]"))) | {at, summary}'
+```
+
+```text
+{"at":"2026-12-13T16:26:22.529Z","summary":"chief-of-staff s-000475 answered talking-answer: \"Track worktree attach pricing separately from the original Part 7 proof. The fir…\" → talking"}
+{"at":"2026-12-13T16:27:05.672Z","summary":"chief-of-staff s-000475 answered talking-answer: \"Replace the narrower c-000667 with a single outcome for both transcript layouts.…\" → talking"}
+{"at":"2026-12-13T16:27:06.671Z","summary":"children ended: c-000667 cancelled"}
+{"at":"2026-12-13T16:27:33.164Z","summary":"chief-of-staff s-000475 answered talking-answer → talking"}
+{"at":"2026-12-13T16:27:33.729Z","summary":"chief-of-staff s-000475 answered talking-answer → talking"}
+```
+
+The chief seat s-000475 answered four times between 16:26:22 and 16:27:34 UTC. That is about 3 minutes after the host restarted at 16:23:28 UTC, and inside the first window. This builder also read the chief's seat file read-only at 16:48:00 UTC, on telar 6.41.0 and guild v0.63.0:
 
 ```sh
 jq -c '{lastState,activePgid,completedTurns,profileSessions}' ~/.local/state/telar/telar/seats/s-000475.json
@@ -578,7 +606,25 @@ REPLAY_OK telar (~/.local/share/telar/telar/trail.sqlite): 669 cases, 26676 entr
 
 The window ran from 15:55 to 16:46 UTC on telar 6.41.0 and guild v0.63.0, with no upgrade, so it is one evidence window. Its only config change was the `resumeCmd` the operator added for Part 7.
 
-The 6.42.1 window closed with the same block S2 at 2026-12-13T21:49:32Z (`c665b-end.log`):
+The 6.42.1 window closed at 2026-12-13T21:49:32Z with block S2 of the second operator script (`c665b.sh end`, output in `c665b-end.log`). Block S2 is block S plus a read-only read of the trail head, through the script's helper `q`:
+
+```sh
+q() { python3 - "$1" <<'PY'
+import sqlite3, sys, os
+db = sqlite3.connect("file:" + os.path.expanduser("~/.local/share/telar/telar/trail.sqlite") + "?mode=ro", uri=True)
+cur = db.execute(sys.argv[1])
+print("\t".join(d[0] for d in cur.description))
+for row in cur: print("\t".join("" if v is None else str(v) for v in row))
+PY
+}
+date -u +%FT%TZ; telar --version
+telar status --json | jq -c '.instances[] | {name,host,telarVersion,installVersion,heldSeats}'
+grep -o 'telar-guild@v[0-9.]*' telar.lock | sort -u
+telar check --all 2>&1 | tail -1; telar replay -i telar 2>&1 | tail -1
+q "SELECT max(seq) AS head FROM facts"
+```
+
+Its output, with the date line left out:
 
 ```text
 telar 6.42.1
@@ -590,7 +636,7 @@ head
 27977
 ```
 
-It ran from the upgrade's fresh pass at 21:29:12 UTC to 21:49:32 UTC with no upgrade and no config change. Its head is the bb attach's release row, so nothing was recorded after the last attach.
+The third window ran from the upgrade's fresh pass at 21:29:12 UTC to this block at 21:49:32 UTC, with no upgrade and no config change. The head, 27977, is the bb attach's release row, so nothing was recorded after the last attach.
 
 The Part 6 verifier row came later on the same release. The operator read seq 26753 from the trail after the window closed, and the lead relayed its fields. The operator's second session reran the [P11 work-row query](#s2-every-automated-role-on-the-runtime) for that seq, read-only, at 19:59 UTC (block V, `c665b-start.log`; tabs aligned and the session aliased here):
 
