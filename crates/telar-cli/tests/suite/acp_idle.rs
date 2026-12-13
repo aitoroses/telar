@@ -805,4 +805,51 @@ export const { declare, call } = acme;
         assert_eq!(stuck_notice_count(&w), 0);
         w.telar().arg("replay").assert().code(0);
     }
+
+    fn read_unread_as_seat(w: &World) {
+        let seat = format!("acme/{SEAT}");
+        let show = w
+            .telar()
+            .args(["show", "--json", "--seat", &seat])
+            .output()
+            .unwrap();
+        let shown: Value = serde_json::from_slice(&show.stdout).unwrap();
+        let unread = shown["unread"].as_array().unwrap();
+        assert_eq!(unread.len(), 1, "{shown}");
+        let msg = unread[0]["message"].as_str().unwrap();
+        w.telar()
+            .env("TELAR_SEAT", &seat)
+            .args(["read", msg])
+            .assert()
+            .code(0);
+    }
+
+    #[test]
+    fn a_drained_read_keeps_the_pending_retry() {
+        let (w, log) = by_case("acp-idle-retry-drained", &json!([idle_turn()]));
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        assert_eq!(host_passes(&w, &mut clock, &[1_000]), 1);
+        send_note(&w, "c-000001", "unread evidence");
+        assert_eq!(host_passes(&w, &mut clock, &[10_000, 11_000]), 1);
+        let at_ms = 11_000 + IDLE_RETRY_DELAY_MS;
+        let pending = json!({ "kind": "pending", "atMs": at_ms });
+        assert_eq!(read_turn_json(&w, SEAT)["idleRetry"], pending);
+        read_unread_as_seat(&w);
+        assert_eq!(host_passes(&w, &mut clock, &[100_000, at_ms - 1]), 0);
+        assert_eq!(read_turn_json(&w, SEAT)["idleRetry"], pending);
+        assert_eq!(stuck_notice_count(&w), 0);
+        assert_eq!(host_passes(&w, &mut clock, &[at_ms]), 1);
+        let texts = prompt_texts(&log);
+        assert!(
+            texts
+                .last()
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .ends_with(IDLE_RETRY_LINE)
+        );
+        assert_eq!(host_passes(&w, &mut clock, &[at_ms + 1, 10 * at_ms]), 0);
+        assert_one_retry_then_notice(&w, &log, 3);
+    }
 }

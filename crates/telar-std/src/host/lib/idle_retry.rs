@@ -81,8 +81,10 @@ pub fn idle_retry(
 
 #[must_use]
 pub(super) fn retried_on(prev: Option<&TurnRecord>, digest: &str) -> Option<IdleRetry> {
-    prev.filter(|p| p.digest == digest && p.idle_retry.is_some())
-        .map(|_| IdleRetry::Sent)
+    let retry = prev.filter(|p| p.digest == digest)?.idle_retry?;
+    match retry {
+        IdleRetry::Pending { .. } | IdleRetry::Sent => Some(IdleRetry::Sent),
+    }
 }
 
 fn send_retry(stuck: &TurnRecord, now_ms: TimestampMs) -> TurnOutcome {
