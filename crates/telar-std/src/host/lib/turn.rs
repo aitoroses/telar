@@ -1,4 +1,4 @@
-use super::idle_retry::IdleRetry;
+use super::idle_retry::{IdleRetry, retried_on};
 use super::{HostStdError, RunnerOp, RunnerState, format_utc_iso, normalize_runner_failure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -707,6 +707,7 @@ pub fn record_turn_wake_failure(
     let reason = StuckReason::WakeFailed(error.to_owned());
     let fingerprint = normalize_runner_failure(RunnerOp::Wake, error).fingerprint;
     let episode = runner_failure_episode(&id.seat, &fingerprint);
+    let idle_retry = retried_on(prev, &id.digest);
     let same_error = prev.is_some_and(|p| is_same_wake_error(p, &id.digest, &fingerprint));
     let already_stuck = same_error && prev.is_some_and(|p| p.phase == TurnPhase::Stuck);
     let repeated_failure = same_error && prev.is_some_and(|p| p.phase == TurnPhase::WakeFailed);
@@ -742,7 +743,7 @@ pub fn record_turn_wake_failure(
         notified_episode,
         started_at_ms: None,
         prior: None,
-        idle_retry: None,
+        idle_retry,
     };
     WakeFailure { record, notice }
 }

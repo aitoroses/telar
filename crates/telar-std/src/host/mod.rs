@@ -6,7 +6,7 @@ pub use self::lib::{
     HostStdError, IDLE_RETRY_DELAY_MS, IDLE_RETRY_LINE, IdleRetry, LAST_REPLY_MAX_CHARS,
     MAX_RUNNER_BACKOFF_MS, MAX_SEAT_BOUND_PAYLOAD_BYTES, NamedBridge, NormalizedRunnerFailure,
     PartitionedHolder, PendingRead, PieceId, PieceKind, ProcessExecutor, ProcessFailure,
-    ProcessRequest, ProcessRun, RecordedReport, RelayRefusal, RelayedAnswer, RunnerOp,
+    ProcessRequest, ProcessRun, RecordedReport, Relaunch, RelayRefusal, RelayedAnswer, RunnerOp,
     RunnerReport, RunnerState, SeatAddress, SeatAnswerError, SeatCli, SeatRef, SeatRunnerState,
     SeatWork, SourceInstance, SourcePoll, SourceProblem, SpillDelta, StuckNotice, StuckNoticeToken,
     StuckReason, StuckTarget, TELAR_SEAT_ENV, TRAIL_HOLDER_KEYS, TRAIL_HOLDER_VALUE_MAX_BYTES,

@@ -9,7 +9,7 @@ pub(super) use self::turn_pass::run_seat_turn_pass;
 use self::turn_pass::{
     adopt_collected_turn, decide_pass, drained_inbox_prior, is_interrupted_launch,
     is_read_retry_held, launch_runtime_turn, mark_turn_exit_unproven, pin_lease_account,
-    prepare_fresh_turn, reopen_live_seat,
+    prepare_fresh_turn, relaunch, reopen_live_seat,
 };
 use super::acp_client::{AcpRunOut, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn};
 use super::ask::find_seat_ask_since;
@@ -50,10 +50,9 @@ use telar_std::host::{
     SeatRunnerState, SeatWork, SpillDelta, StuckNotice, StuckNoticeToken, StuckReason, StuckTarget,
     ThreadSnapshot, ThreadStatus, Turn, TurnIdentity, TurnOutcome, TurnPhase, TurnRecord,
     WakeFailure, WakeKind, decide_turn, fit_trail_seat, fresh_session_kind, hold_ref,
-    initial_turn_record, initial_wake_kind, normalize_runner_failure, partition_holder,
-    record_report, record_turn_wake_failure, recorded_ref, relaunch_wake, resolve_stuck_role,
-    runner_backoff_ms, runner_failure_episode, short_digest, start_prompt, stuck_notice_rendered,
-    turn_prompt,
+    initial_turn_record, normalize_runner_failure, partition_holder, record_report,
+    record_turn_wake_failure, recorded_ref, resolve_stuck_role, runner_backoff_ms,
+    runner_failure_episode, short_digest, start_prompt, stuck_notice_rendered, turn_prompt,
 };
 use telar_std::observe::{ObserverAnswer, parse_observer_answer};
 use telar_store::sqlite::SqliteTrailStore;
@@ -1877,9 +1876,12 @@ fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let prev = ctx.home.read_turn(&ctx.seat.id)?;
     let has_work = ctx.seat.work.has_work();
     if has_work && is_interrupted_launch(&state, prev.as_ref()) {
-        let work = &ctx.seat.work;
-        let digest = work.digest().map_err(|e| format!("HOST_ERROR: {e}"))?;
-        let (kind, rec) = relaunch_wake(prev.as_ref(), work);
+        let digest = ctx
+            .seat
+            .work
+            .digest()
+            .map_err(|e| format!("HOST_ERROR: {e}"))?;
+        let (kind, rec) = relaunch(ctx, prev.as_ref(), state.completed_turns)?;
         return run_runtime_turn(ctx, &mut state, (prev.as_ref(), kind, &digest), rec);
     }
     if state.last_state == RunnerState::Working {
@@ -1905,7 +1907,6 @@ fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
 
 type WakeMeta<'a> = (Option<&'a TurnRecord>, Option<&'a str>, &'a str);
 type RuntimeWakeMeta<'a> = (Option<&'a TurnRecord>, WakeKind, &'a str);
-type RefreshedWake = (WakeKind, String);
 
 fn profile_session_ref(
     ctx: &SeatPassCtx<'_>,
@@ -1988,9 +1989,7 @@ fn prepare_runtime_seat_dirs(
     Ok((seat_root, shared_caches))
 }
 
-fn refresh_after_limited_turn(
-    ctx: &mut SeatPassCtx<'_>,
-) -> Result<Option<RefreshedWake>, SeatPassError> {
+fn refresh_after_limited_turn(ctx: &mut SeatPassCtx<'_>) -> Result<Option<String>, SeatPassError> {
     if !sync_and_refresh_seat(ctx)? || !ctx.seat.work.has_work() {
         ctx.home.clear_runner_failure(&ctx.seat.id)?;
         ctx.home.clear_stuck_notice(&ctx.seat.id)?;
@@ -2006,7 +2005,7 @@ fn refresh_after_limited_turn(
         ctx.home.clear_stuck_notice(&ctx.seat.id)?;
         return Ok(None);
     }
-    Ok(Some((initial_wake_kind(&ctx.seat.work), next_digest)))
+    Ok(Some(next_digest))
 }
 
 type RoutedProfiles<'a> = Vec<(usize, &'a ProfileConfig)>;
@@ -2347,13 +2346,14 @@ fn collect_runtime_turn(
     if !(ctx.current)() {
         return Ok(());
     }
-    let Some((kind, digest)) = refresh_after_limited_turn(ctx)? else {
+    let Some(digest) = refresh_after_limited_turn(ctx)? else {
         return Ok(());
     };
+    let (kind, rec) = relaunch(ctx, Some(&meta.rec), state.completed_turns)?;
     meta.attempted.insert(meta.profile.key());
     let attempts = (meta.attempted, limited);
     let wake = (meta.prev.as_ref(), kind, digest.as_str());
-    start_next_profile(ctx, &mut state, wake, attempts, None)
+    start_next_profile(ctx, &mut state, wake, attempts, rec)
 }
 
 fn fail_all_profiles_limited(

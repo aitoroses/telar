@@ -1,8 +1,11 @@
+use super::HostStdError;
 use super::turn::{
     SeatWork, StuckReason, TurnOutcome, TurnPhase, TurnRecord, WakeKind, initial_wake_kind,
 };
 use serde::{Deserialize, Serialize};
 use telar_core::world::TimestampMs;
+
+pub type Relaunch = (WakeKind, Option<TurnRecord>);
 
 pub const IDLE_RETRY_DELAY_MS: i64 = 300_000;
 
@@ -60,10 +63,26 @@ pub fn idle_retry(
                     .is_some_and(|at| at.as_i64() <= now_ms.as_i64())
             })
             .map_or(TurnOutcome::NoOp, |p| send_retry(p, now_ms)),
+        TurnOutcome::Wake { record, digest, .. } if retried_on(prev, &digest).is_some() => {
+            TurnOutcome::Wake {
+                kind: WakeKind::IdleRetry,
+                record: TurnRecord {
+                    idle_retry: Some(IdleRetry::Sent),
+                    ..record
+                },
+                digest,
+            }
+        }
         other @ (TurnOutcome::SkipBusy
         | TurnOutcome::RecordOnly { .. }
         | TurnOutcome::Wake { .. }) => other,
     }
+}
+
+#[must_use]
+pub(super) fn retried_on(prev: Option<&TurnRecord>, digest: &str) -> Option<IdleRetry> {
+    prev.filter(|p| p.digest == digest && p.idle_retry.is_some())
+        .map(|_| IdleRetry::Sent)
 }
 
 fn send_retry(stuck: &TurnRecord, now_ms: TimestampMs) -> TurnOutcome {
@@ -83,18 +102,32 @@ fn send_retry(stuck: &TurnRecord, now_ms: TimestampMs) -> TurnOutcome {
     }
 }
 
-#[must_use]
-pub fn relaunch_wake(prev: Option<&TurnRecord>, work: &SeatWork) -> (WakeKind, Option<TurnRecord>) {
-    let launch = prev.and_then(|p| {
+pub fn relaunch_wake(
+    launch: Option<&TurnRecord>,
+    work: &SeatWork,
+    (told_turn, now_ms): (String, TimestampMs),
+) -> Result<Relaunch, HostStdError> {
+    let digest = work.digest()?;
+    let sent = launch.and_then(|p| {
         [Some(p), p.prior.as_deref()]
             .into_iter()
             .flatten()
-            .find(|r| r.phase == TurnPhase::Woken && r.idle_retry == Some(IdleRetry::Sent))
+            .find(|r| {
+                r.phase == TurnPhase::Woken
+                    && r.idle_retry == Some(IdleRetry::Sent)
+                    && r.digest == digest
+            })
     });
-    launch.map_or_else(
-        || (initial_wake_kind(work), None),
-        |rec| (WakeKind::IdleRetry, Some(rec.clone())),
-    )
+    let Some(sent) = sent else {
+        return Ok((initial_wake_kind(work), None));
+    };
+    let record = TurnRecord {
+        told_turn,
+        started_at_ms: Some(now_ms.as_i64()),
+        prior: None,
+        ..sent.clone()
+    };
+    Ok((WakeKind::IdleRetry, Some(record)))
 }
 
 #[must_use]

@@ -737,4 +737,72 @@ export const { declare, call } = acme;
         );
         w.telar().arg("replay").assert().code(0);
     }
+
+    #[test]
+    fn a_failed_retry_turn_wakes_again_as_the_same_retry() {
+        let failing =
+            json!({ "currentModelId": "model-a", "stopReason": "max_tokens", "usage": usage() });
+        let (w, log) = by_case(
+            "acp-idle-retry-failed",
+            &json!([idle_turn(), failing, idle_turn()]),
+        );
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        assert_eq!(host_passes(&w, &mut clock, &[1_000, 2_000]), 1);
+        let at_ms = 2_000 + IDLE_RETRY_DELAY_MS;
+        assert_eq!(host_passes(&w, &mut clock, &[at_ms]), 1);
+        assert_eq!(phase(&w), json!("wake-failed"));
+        assert_eq!(
+            read_turn_json(&w, SEAT)["idleRetry"],
+            json!({ "kind": "sent" })
+        );
+        let later = [3_600_000, 3_600_001, 7_200_000, 7_200_001];
+        assert_eq!(host_passes(&w, &mut clock, &later), 1);
+        assert_eq!((prompt_count(&log), retry_prompts(&log)), (3, 2));
+        assert_eq!(phase(&w), json!("stuck"));
+        assert_eq!([stuck_notice_count(&w), delivered_notices(&w)], [1; 2]);
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn a_rate_limited_retry_fails_over_as_the_same_retry() {
+        let w = World::new("acp-idle-retry-failover");
+        let limited = json!({ "currentModelId": "model-a", "stopReason": "rate_limited", "retryAfter": "2030-01-01T00:00:00Z", "usage": usage() });
+        let a = fake_profile(&w, "a", &json!([idle_turn(), limited]));
+        let idle_b = json!({ "sessionId": "sess-b", "currentModelId": "model-a", "promptChunks": ["still nothing"], "usage": usage() });
+        let b = fake_profile(&w, "b", &json!([idle_b]));
+        install_builder(&w, (r#"{ by: "case" }"#, RESCOPE), &format!("{a}, {b}"));
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        assert_eq!(host_passes(&w, &mut clock, &[1_000, 2_000]), 1);
+        let at_ms = 2_000 + IDLE_RETRY_DELAY_MS;
+        assert_eq!(host_passes(&w, &mut clock, &[at_ms, at_ms + 1]), 2);
+        let logs = ["a", "b"].map(|p| w.dir.join(format!("acp-{p}.jsonl")));
+        assert_eq!(logs.each_ref().map(|l| prompt_count(l)), [2, 1]);
+        assert_eq!(logs.each_ref().map(|l| retry_prompts(l)), [1, 1]);
+        let later = [3_600_000, 3_600_001, 7_200_000];
+        assert_eq!(host_passes(&w, &mut clock, &later), 0);
+        assert_eq!(phase(&w), json!("stuck"));
+        assert_eq!([stuck_notice_count(&w), delivered_notices(&w)], [1; 2]);
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn an_interrupted_retry_relaunches_changed_work_as_a_normal_turn() {
+        let (w, log) = by_case(
+            "acp-idle-retry-relaunch-changed",
+            &json!([idle_turn(), reading_turn()]),
+        );
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        assert_eq!(host_passes(&w, &mut clock, &[1_000, 2_000]), 1);
+        let at_ms = 2_000 + IDLE_RETRY_DELAY_MS;
+        record_retry_launch(&w, at_ms);
+        send_note(&w, "c-000001", "fresh evidence");
+        assert_eq!(host_passes(&w, &mut clock, &[at_ms, at_ms + 1]), 1);
+        assert_eq!((prompt_count(&log), retry_prompts(&log)), (2, 0));
+        let fresh = at_ms + 1 + IDLE_RETRY_DELAY_MS;
+        let pending = json!({ "kind": "pending", "atMs": fresh });
+        assert_eq!(read_turn_json(&w, SEAT)["idleRetry"], pending);
+        assert_eq!(host_passes(&w, &mut clock, &[fresh - 1]), 0);
+        assert_eq!(stuck_notice_count(&w), 0);
+        w.telar().arg("replay").assert().code(0);
+    }
 }

@@ -6,8 +6,9 @@ mod tests {
     use telar_core::world::TimestampMs;
     use telar_std::host::{
         CaseSeatStatus, CaseStatus, IDLE_RETRY_DELAY_MS, IDLE_RETRY_LINE, IdleRetry, RunnerState,
-        SeatWork, StuckReason, ThreadSnapshot, ThreadStatus, TurnOutcome, TurnPhase, TurnRecord,
-        WakeKind, classify_case_status, decide_turn, fresh_session_kind, idle_retry, relaunch_wake,
+        SeatWork, StuckReason, ThreadSnapshot, ThreadStatus, TurnIdentity, TurnOutcome, TurnPhase,
+        TurnRecord, WakeKind, classify_case_status, decide_turn, fresh_session_kind, idle_retry,
+        record_turn_wake_failure, relaunch_wake,
     };
 
     fn exact(raw: &str) -> ExactJson {
@@ -23,6 +24,10 @@ mod tests {
             unread: unread.iter().map(|u| exact(u)).collect(),
             standing_debts: standing.iter().map(|d| exact(d)).collect(),
         }
+    }
+
+    fn rebuilt() -> SeatWork {
+        work(&[r#"{"case":"c-000001","tag":"rebuild"}"#], &[], &[])
     }
 
     fn owing() -> SeatWork {
@@ -154,7 +159,7 @@ mod tests {
         let TurnOutcome::Wake { record: sent, .. } = pass(Some(&stuck), &owed, 1, at_ms) else {
             panic!("expected the retry wake");
         };
-        let changed = work(&[r#"{"case":"c-000001","tag":"rebuild"}"#], &[], &[]);
+        let changed = rebuilt();
         for prior in [&stuck, &sent] {
             let TurnOutcome::Wake { kind, record, .. } = pass(Some(prior), &changed, 2, 3_000)
             else {
@@ -172,19 +177,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_interrupted_retry_relaunches_as_the_same_retry() {
-        let work = owing();
-        let stuck = pending(&work);
-        let TurnOutcome::Wake { record: sent, .. } =
-            pass(Some(&stuck), &work, 1, 2_000 + IDLE_RETRY_DELAY_MS)
-        else {
+    fn sent_retry(work: &SeatWork) -> TurnRecord {
+        let stuck = pending(work);
+        let at_ms = 2_000 + IDLE_RETRY_DELAY_MS;
+        let TurnOutcome::Wake { record, .. } = pass(Some(&stuck), work, 1, at_ms) else {
             panic!("expected the retry wake");
         };
-        assert_eq!(
-            relaunch_wake(Some(&sent), &work),
-            (WakeKind::IdleRetry, Some(sent.clone()))
-        );
+        record
+    }
+
+    #[test]
+    fn an_interrupted_or_failed_over_retry_relaunches_as_the_same_retry_on_the_same_work() {
+        let work = owing();
+        let sent = sent_retry(&work);
+        let mark = || (String::from("turn:2"), TimestampMs::new(9_000));
+        let again = TurnRecord {
+            told_turn: String::from("turn:2"),
+            started_at_ms: Some(9_000),
+            ..sent.clone()
+        };
         let unproven = TurnRecord {
             phase: TurnPhase::Stuck,
             reason: Some(StuckReason::TurnExitUnproven { pgid: None }),
@@ -192,13 +203,52 @@ mod tests {
             prior: Some(Box::new(sent.clone())),
             ..sent.clone()
         };
-        assert_eq!(
-            relaunch_wake(Some(&unproven), &work),
-            (WakeKind::IdleRetry, Some(sent))
-        );
+        for launch in [&sent, &unproven] {
+            let relaunched = relaunch_wake(Some(launch), &work, mark()).unwrap();
+            assert_eq!(relaunched, (WakeKind::IdleRetry, Some(again.clone())));
+        }
+        let changed = rebuilt();
+        let fresh = relaunch_wake(Some(&sent), &changed, mark()).unwrap();
+        assert_eq!(fresh, (WakeKind::Work, None));
         let first = woken(&work);
-        assert_eq!(relaunch_wake(Some(&first), &work), (WakeKind::Work, None));
-        assert_eq!(relaunch_wake(None, &work), (WakeKind::Work, None));
+        let plain = relaunch_wake(Some(&first), &work, mark()).unwrap();
+        assert_eq!(plain, (WakeKind::Work, None));
+        assert_eq!(
+            relaunch_wake(None, &work, mark()).unwrap(),
+            (WakeKind::Work, None)
+        );
+    }
+
+    #[test]
+    fn a_failed_retry_stays_the_spent_retry_until_the_work_changes() {
+        let work = owing();
+        let sent = sent_retry(&work);
+        let stuck = pending(&work);
+        let fail = |prev: &TurnRecord, seat_work: &SeatWork| {
+            let id = TurnIdentity::of_work(seat_work, vec![String::from("c-000001")]).unwrap();
+            let mark = (String::from("sess-1"), String::from("turn:2"));
+            record_turn_wake_failure(Some(prev), id, mark, "ACP_RATE_LIMITED: slow down").record
+        };
+        for launched_from in [&sent, &stuck] {
+            let failed = fail(launched_from, &work);
+            assert_eq!(failed.idle_retry, Some(IdleRetry::Sent));
+            let later = 10 * IDLE_RETRY_DELAY_MS;
+            let TurnOutcome::Wake { kind, record, .. } = pass(Some(&failed), &work, 2, later)
+            else {
+                panic!("expected the failed retry to wake again");
+            };
+            assert_eq!(
+                (kind, record.idle_retry),
+                (WakeKind::IdleRetry, Some(IdleRetry::Sent))
+            );
+            let TurnOutcome::MarkStuck { notice, .. } = pass(Some(&record), &work, 3, later + 1)
+            else {
+                panic!("expected the stuck notice after the failed retry ends idle");
+            };
+            assert!(notice.is_some());
+        }
+        let changed = rebuilt();
+        assert_eq!(fail(&sent, &changed).idle_retry, None);
     }
 
     #[test]

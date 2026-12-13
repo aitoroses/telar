@@ -17,7 +17,9 @@ use super::{
     seat_context, seat_runner_id, sync_and_refresh_seat,
 };
 use telar_powers::process::StdioRequest;
-use telar_std::host::{ThreadSnapshot, TurnOutcome, decide_turn, idle_retry};
+use telar_std::host::{
+    Relaunch, ThreadSnapshot, TurnOutcome, decide_turn, idle_retry, relaunch_wake,
+};
 
 pub(super) struct PassEnv<'a> {
     pub(super) config: &'a HostConfig,
@@ -412,4 +414,13 @@ pub(super) fn decide_pass(
         return Ok(outcome);
     }
     Ok(idle_retry(outcome, prev, work, now_ms))
+}
+
+pub(super) fn relaunch(
+    ctx: &SeatPassCtx<'_>,
+    launch: Option<&TurnRecord>,
+    completed_turns: u64,
+) -> Result<Relaunch, String> {
+    let mark = (format!("turn:{completed_turns}"), ctx.clock.now_utc_ms());
+    relaunch_wake(launch, &ctx.seat.work, mark).map_err(|e| format!("HOST_ERROR: {e}"))
 }
