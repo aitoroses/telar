@@ -14,7 +14,7 @@ Accepted. 2026-12-13, telar#544 Part 9 P1. Amends [ADR 0043](0043-the-cli-has-on
 
 `telar [-i <instance>] status --surface <id> [--watch]` is an Operator mode of `telar status`. It adds no verb.
 
-- It resolves exactly one instance by the normal rules and keeps it for the whole command, including every `--watch` redraw. It never falls back to `--all`: with no instance chosen it refuses with `NO_INSTANCE`, whose fix names `-i <instance>`, `telar use` and registering the directory with `telar check`, never `--all`.
+- It resolves exactly one instance by the normal rules and keeps it for the whole command, including every `--watch` redraw. It never falls back to `--all`: with no instance chosen it refuses with `NO_INSTANCE`, whose fix never suggests `--all`; an unregistered or ambiguous configuration directory gets `-i <instance>`, `telar use` and registering the directory with `telar check`.
 - It conflicts with `--all`, `--json`, `--since` and `--check`. An empty `<id>` is a usage error.
 - Any `TELAR_SEAT` refuses with `STATUS_NEEDS_HOST`, before the cross-instance exceptions of `view: "all"` seats and with `-i`.
 

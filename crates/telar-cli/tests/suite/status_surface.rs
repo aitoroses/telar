@@ -456,6 +456,16 @@ export const { declare, call } = NAME;
             text.contains("-i <instance>") && !text.contains("--all"),
             "{text}"
         );
+        let empty = Home::new("surface-none", "acme");
+        fs::remove_dir_all(empty.root.join("xdg-config/telar")).unwrap();
+        let text = refused(
+            empty.telar().args(["status", "--surface", LABEL]),
+            "NO_INSTANCE",
+        );
+        assert!(
+            text.contains("telar init") && !text.contains("--all"),
+            "{text}"
+        );
         let share = home.root.join("xdg-data/telar/acme");
         fs::rename(&share, home.root.join("share-aside")).unwrap();
         for watch in [&[][..], &["--watch"]] {

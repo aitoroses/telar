@@ -207,7 +207,7 @@ fn no_trail(name: &str) -> Refusal {
 fn resolve_one(cli_env: &CliEnv) -> Result<RegisteredInstance, Refusal> {
     let no_instance = |message: String| cli_refusal("NO_INSTANCE", message, ONE_INSTANCE_FIX);
     let mut entries = resolve_entries(StatusScope::Single, cli_env).map_err(|refusal| {
-        if refusal.code() == "NO_INSTANCE" {
+        if refusal.code() == "NO_INSTANCE" && refusal.fix().contains("--all") {
             no_instance(refusal.message().to_owned())
         } else {
             refusal
