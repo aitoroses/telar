@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.35.2](https://github.com/aitoroses/telar/compare/v6.35.1...v6.35.2) (2026-12-13)
+
+
+### Bug Fixes
+
+* **host:** recover legacy ACP turns exactly once through one slot-checked exit and recovery gate ([#642](https://github.com/aitoroses/telar/issues/642)) ([1ba56fc](https://github.com/aitoroses/telar/commit/1ba56fc410305f4253db1104e6b5903efbca3389)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.35.1](https://github.com/aitoroses/telar/compare/v6.35.0...v6.35.1) (2026-12-13)
 
 
