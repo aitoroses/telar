@@ -907,4 +907,38 @@ pub(crate) mod tests {
         assert_upsert(&next_upsert(&mut ui), &e1, "user:u:u-after:0");
         host.stop(&chat);
     }
+
+    #[test]
+    fn conversation_history_revoked_operator_focus_ack_keeps_registration_epoch() {
+        let (chat, host) = started("conv-hist-rev-focus", install_claude);
+        let cwd = physical_work(&chat);
+        let path = transcript(&chat, &cwd);
+        fs::write(&path, format!("{}\n", user_row(&cwd, "u-1", "seed"))).unwrap();
+        let (mut ui, snap) = registered(&chat, None);
+        let e1 = snap["cursor"]["epoch"].clone();
+        ui.send(
+            "ack",
+            &json!({ "requestId": "r-1", "cursor": snap["cursor"] }),
+        );
+        let (mut op, proof) = begin_operator(&chat);
+        send(&mut op, &json!({ "proof": proof }));
+        assert_eq!(recv(&mut op).trim(), r#"{"accepted":true}"#);
+        let lead = ui.recv();
+        let fp = ui.recv();
+        assert_eq!(
+            (&lead["kind"], &fp["complete"]),
+            (&json!("focus"), &json!(true))
+        );
+        assert_ne!(fp["cursor"]["epoch"], e1);
+        write_key(&chat.keys.host, "operator", "", [13_u8; 32]);
+        ui.send(
+            "ack",
+            &json!({ "requestId": lead["requestId"], "cursor": fp["cursor"] }),
+        );
+        let res: Value = serde_json::from_str(&recv(&mut op)).unwrap();
+        assert_eq!(res["result"], json!("REVOKED"), "{res}");
+        append(&path, &format!("{}\n", user_row(&cwd, "u-2", "under e1")));
+        assert_upsert(&next_upsert(&mut ui), &e1, "user:u:u-2:0");
+        host.stop(&chat);
+    }
 }

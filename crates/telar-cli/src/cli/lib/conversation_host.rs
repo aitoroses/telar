@@ -7,11 +7,11 @@ use super::draft::OpenedTrail;
 use super::home::{InstallationHome, read_env};
 use super::host::mint_clock_power;
 use super::runner_impl::RunnerRegistry;
-use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
+use core::{fmt, mem};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -23,6 +23,7 @@ use telar_powers::process::PRIVATE_ENV;
 use telar_std::host::seat_held_surface;
 
 const TICK: Duration = Duration::from_millis(100);
+const MAX_OFFERS: usize = 64;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Authority {
@@ -36,9 +37,41 @@ pub trait ConversationDriver: Send {
     fn turn(&mut self, now_ms: i64) -> usize;
     fn wait(&self, timeout: Duration);
     fn set_authority(&mut self, authority: Authority);
+    fn authority_gap(&mut self) {}
 }
 
-type Slot = Arc<Mutex<Option<Authority>>>;
+#[derive(Default)]
+struct Handoff {
+    queue: VecDeque<Authority>,
+    overflow: bool,
+}
+
+impl Handoff {
+    fn push(&mut self, next: Authority) {
+        if !self.overflow
+            && let Some(back) = self.queue.back_mut()
+            && back.activity == next.activity
+        {
+            *back = next;
+            return;
+        }
+        if !self.overflow && self.queue.len() < MAX_OFFERS {
+            self.queue.push_back(next);
+        } else {
+            self.queue.clear();
+            self.queue.push_back(next);
+            self.overflow = true;
+        }
+    }
+
+    fn pop(&mut self) -> (bool, Option<Authority>, bool) {
+        let gap = mem::take(&mut self.overflow);
+        let next = self.queue.pop_front();
+        (gap, next, !self.queue.is_empty())
+    }
+}
+
+type Slot = Arc<Mutex<Handoff>>;
 
 pub struct ConversationService {
     latest: Slot,
@@ -75,22 +108,25 @@ impl ConversationService {
 
     pub fn offer(&self, authority: Authority) {
         let mut slot = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
-        *slot = Some(authority);
+        slot.push(authority);
     }
 }
 
 fn serve(
     mut driver: Box<dyn ConversationDriver>,
     clock: &dyn Clock,
-    slot: &Mutex<Option<Authority>>,
+    slot: &Mutex<Handoff>,
     stopped: &AtomicBool,
 ) {
     while !stopped.load(Ordering::Acquire) {
-        let next = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let (gap, next, more) = slot.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        if gap {
+            driver.authority_gap();
+        }
         if let Some(authority) = next {
             driver.set_authority(authority);
         }
-        if driver.turn(clock.now_utc_ms().as_i64()) == 0 {
+        if driver.turn(clock.now_utc_ms().as_i64()) == 0 && !more {
             driver.wait(TICK);
         }
     }

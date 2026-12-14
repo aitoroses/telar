@@ -9,7 +9,7 @@ use core::time::Duration;
 use core::{fmt, mem};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use telar_powers::files::{Lines, PeerRead, UnixEndpoint, UnixPeer};
@@ -138,6 +138,9 @@ type Scoped<'a> = (Purpose, &'a Binding, &'a Key);
 struct Peer {
     io: UnixPeer,
     lines: Lines,
+    in_marks: VecDeque<u64>,
+    partial_mark: Option<u64>,
+    seen: u64,
     out: Vec<u8>,
     written: u64,
     queued: u64,
@@ -179,13 +182,25 @@ impl Peer {
         }
     }
 
+    fn stamp(&mut self, data: &[u8]) {
+        for &b in data {
+            let mark = *self.partial_mark.get_or_insert(self.written);
+            if b == b'\n' {
+                self.in_marks.push_back(mark);
+                self.partial_mark = None;
+            }
+        }
+    }
+
     fn read(&mut self, now: i64) -> usize {
         let mut total = 0_usize;
         let mut chunk = [0_u8; 8192];
         while total < READ_BUDGET && !self.dead {
             match self.io.read_some(&mut chunk) {
                 Ok(PeerRead::Data(n)) => {
-                    self.lines.feed(chunk.get(..n).unwrap_or_default(), now);
+                    let data = chunk.get(..n).unwrap_or_default();
+                    self.stamp(data);
+                    self.lines.feed(data, now);
                     total = total.saturating_add(n);
                 }
                 Ok(PeerRead::Pending) => break,
@@ -322,6 +337,9 @@ impl ConversationEndpoint {
             let peer = Peer {
                 io,
                 lines: Lines::default(),
+                in_marks: VecDeque::new(),
+                partial_mark: None,
+                seen: 0,
                 out: Vec::new(),
                 written: 0,
                 queued: 0,
@@ -350,8 +368,14 @@ impl ConversationEndpoint {
             }
             match peer.lines.next_line(peer.max_line(), now) {
                 None => break,
-                Some(Err(_)) => self.malformed(&mut peer, "INVALID_FRAME"),
-                Some(Ok(line)) => self.handle(id, &mut peer, &line, now),
+                Some(Err(_)) => {
+                    peer.in_marks.pop_front();
+                    self.malformed(&mut peer, "INVALID_FRAME");
+                }
+                Some(Ok(line)) => {
+                    peer.seen = peer.in_marks.pop_front().unwrap_or(0);
+                    self.handle(id, &mut peer, &line, now);
+                }
             }
             work = work.saturating_add(1);
         }
@@ -591,7 +615,7 @@ impl ConversationEndpoint {
                     "REFUSED"
                 };
                 retire_peer(&mut *self.source, peer, &request);
-                self.complete(id, &request, result);
+                let _ = self.complete(id, &request, result);
             }
             _ => self.reply_error(peer, &request, "CAPABILITY_UNAVAILABLE"),
         }
@@ -608,16 +632,34 @@ impl ConversationEndpoint {
     }
 
     fn register(&mut self, (peer, now): (&mut Peer, i64), request: &str, cursor: Option<&Value>) {
-        let Stage::Client(c) = &mut peer.stage else {
+        let Some(c) = peer.stage.client() else {
             return;
         };
         let binding = c.binding.clone();
         if c.register.is_some() || self.has_live(&binding) {
             return self.reply_error(peer, request, "CONFLICT");
         }
-        c.register = Some(request.to_owned());
-        c.pending = Some(now.saturating_add(FOCUS_MS));
+        self.detach_dead(&binding);
+        if let Stage::Client(c) = &mut peer.stage {
+            c.register = Some(request.to_owned());
+            c.pending = Some(now.saturating_add(FOCUS_MS));
+        }
         self.registering(peer, now, cursor);
+    }
+
+    fn detach_dead(&mut self, binding: &Binding) {
+        let mut detached = false;
+        for peer in self.peers.values_mut().filter(|p| p.dead) {
+            if let Stage::Client(c) = &mut peer.stage
+                && c.binding == *binding
+                && c.register.take().is_some()
+            {
+                detached = true;
+            }
+        }
+        if detached {
+            self.source.release(binding);
+        }
     }
 
     fn registering(&mut self, peer: &mut Peer, now: i64, cursor: Option<&Value>) {
@@ -705,7 +747,7 @@ impl ConversationEndpoint {
     }
 
     fn ack(&mut self, id: u64, peer: &mut Peer, request: &str, cursor: Option<&Value>) {
-        let (written, authorized) = (peer.written, self.authorized(peer));
+        let (written, authorized) = (peer.seen, self.authorized(peer));
         let Stage::Client(c) = &mut peer.stage else {
             return;
         };
@@ -717,27 +759,32 @@ impl ConversationEndpoint {
         if due(&c.catchup) {
             (c.catchup, c.ready) = (None, true);
         } else if due(&c.focused) {
+            let binding = c.binding.clone();
             c.focused = None;
-            self.source.commit_focus(&c.binding);
-            self.complete(id, request, "FOCUSED");
+            if self.complete(id, request, "FOCUSED") {
+                self.source.commit_focus(&binding);
+            } else {
+                self.source.abort_focus(&binding);
+            }
         } else {
             self.reply_error(peer, request, "REFUSED");
         }
     }
 
-    fn complete(&mut self, client: u64, request: &str, result: &str) {
+    fn complete(&mut self, client: u64, request: &str, result: &str) -> bool {
         let waiting = self.peers.iter().find_map(|(id, p)| {
             let w = p.stage.waiter()?;
             (w.client == client && w.request == request).then_some(*id)
         });
         let Some(op) = waiting else {
-            return;
+            return false;
         };
-        let result = if self.current(op) { result } else { "REVOKED" };
+        let ok = self.current(op);
         if let Some(peer) = self.peers.get_mut(&op) {
-            finish(peer, result);
+            finish(peer, if ok { result } else { "REVOKED" });
         }
         self.retire_focus(client, request);
+        ok
     }
 
     fn expire(&mut self, now: i64) {
@@ -782,7 +829,7 @@ impl ConversationEndpoint {
                 .map(|w| w.request.clone())
                 .collect();
             for request in waiting {
-                self.complete(id, &request, "DISCONNECTED");
+                let _ = self.complete(id, &request, "DISCONNECTED");
             }
         }
         for (client, request) in retired {
@@ -807,6 +854,27 @@ impl ConversationDriver for ConversationEndpoint {
         for id in ids {
             if !self.current(id) {
                 self.revoke(id);
+            }
+        }
+    }
+
+    fn authority_gap(&mut self) {
+        let ids: Vec<u64> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| !p.dead && p.stage.client().is_some_and(|c| c.register.is_some()))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(mut peer) = self.peers.remove(&id) {
+                let req = peer
+                    .stage
+                    .client()
+                    .and_then(|c| c.register.clone())
+                    .unwrap_or_default();
+                self.gap(&mut peer, &req);
+                peer.flush();
+                self.peers.insert(id, peer);
             }
         }
     }

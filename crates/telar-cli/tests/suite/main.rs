@@ -32,6 +32,7 @@ mod conversation_focus;
 mod conversation_history;
 mod conversation_kit;
 mod conversation_lifecycle;
+mod conversation_matrix;
 mod conversation_progress;
 mod conversation_register;
 mod conversation_transport;

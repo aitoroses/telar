@@ -107,8 +107,8 @@ impl FileDirty {
         let dirty = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&dirty);
         let cb = move |res: notify::Result<Event>| {
-            if res.is_ok_and(|e| matches_file_event(&e, &names)) {
-                flag.store(true, Ordering::Release);
+            if let Ok(event) = res {
+                dispatch_dirty_event(&event, &names, &flag);
             }
         };
         let cfg = Config::default().with_follow_symlinks(false);
@@ -195,6 +195,12 @@ const fn is_close_write(kind: EventKind) -> bool {
 
 const fn is_ignored_access(kind: EventKind) -> bool {
     matches!(kind, EventKind::Access(_)) && !is_close_write(kind)
+}
+
+fn dispatch_dirty_event(event: &Event, names: &[OsString], dirty: &AtomicBool) {
+    if matches_file_event(event, names) {
+        dirty.store(true, Ordering::Release);
+    }
 }
 
 fn dispatch_file_event(event: &Event, names: &[OsString], tx: &Sender<WatchChange>) {
@@ -326,10 +332,11 @@ fn watch_err(err: &notify::Error) -> FilesError {
 #[cfg(test)]
 mod tests {
     use super::{
-        WatchChange, dispatch_file_event, dispatch_tree_event, matches_file_event,
-        matches_json_dir_event,
+        WatchChange, dispatch_dirty_event, dispatch_file_event, dispatch_tree_event,
+        matches_file_event, matches_json_dir_event,
     };
-    use notify::event::{AccessKind, AccessMode, DataChange, ModifyKind};
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use notify::event::{AccessKind, AccessMode, DataChange, Flag, ModifyKind};
     use notify::{Event, EventKind};
     use std::ffi::OsString;
     use std::path::PathBuf;
@@ -409,5 +416,37 @@ mod tests {
         use notify::{RecommendedWatcher, Watcher, WatcherKind};
 
         assert_ne!(RecommendedWatcher::kind(), WatcherKind::Kqueue);
+    }
+
+    #[test]
+    fn dirty_event_coalesces_burst_into_one_flag_and_ignores_reads_and_siblings() {
+        let (names, target) = (
+            vec![OsString::from("history.jsonl")],
+            PathBuf::from("data/history.jsonl"),
+        );
+        let dirty = AtomicBool::new(false);
+        for ev in [
+            Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any)))
+                .add_path(target.clone()),
+            Event::new(EventKind::Access(AccessKind::Close(AccessMode::Read)))
+                .add_path(target.clone()),
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                .add_path(PathBuf::from("data/other.jsonl")),
+        ] {
+            dispatch_dirty_event(&ev, &names, &dirty);
+        }
+        assert!(!dirty.swap(false, Ordering::AcqRel));
+        let matching = [
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                .add_path(target.clone()),
+            Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write))).add_path(target),
+            Event::new(EventKind::Any).set_flag(Flag::Rescan),
+        ];
+        for _ in 0..100 {
+            for i in 0..1_000_usize {
+                dispatch_dirty_event(&matching[i % matching.len()], &names, &dirty);
+            }
+            assert!(dirty.swap(false, Ordering::AcqRel) && !dirty.swap(false, Ordering::AcqRel));
+        }
     }
 }

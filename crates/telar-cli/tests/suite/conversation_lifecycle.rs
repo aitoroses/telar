@@ -71,6 +71,98 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_worker_delivers_distinct_activity_transitions_in_order() {
+        use crate::conversation_kit::SEAT;
+        use serde_json::json;
+
+        let state = socket_dir("life-activity-order").unwrap();
+        let mut echo = Echo::bind(&state);
+        let ((entered, reached), (release, held_gate)) = (mpsc::channel(), mpsc::channel());
+        echo.gate = Some((entered, held_gate));
+        let seen = Arc::clone(&echo.seen);
+        let service = start(echo);
+        reached.recv().unwrap();
+        let mut held = authority("gen-1");
+        held.activity
+            .insert(SEAT.to_owned(), json!({ "state": "held" }));
+        let mut idle = authority("gen-1");
+        idle.activity
+            .insert(SEAT.to_owned(), json!({ "state": "idle" }));
+        service.offer(held.clone());
+        service.offer(idle.clone());
+        release.send(()).unwrap();
+        for word in 0..1_000 {
+            if seen.lock().unwrap().len() >= 2 {
+                break;
+            }
+            assert_eq!(
+                ping(&socket(&state), &word.to_string()),
+                format!("ok {word}\n")
+            );
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![held, idle]);
+        drop(service);
+    }
+
+    #[test]
+    fn activity_handoff_overflow_signals_explicit_gap_and_delivers_latest_authority() {
+        use crate::conversation_kit::SEAT;
+        use serde_json::json;
+
+        let state = socket_dir("life-activity-gap").unwrap();
+        let mut echo = Echo::bind(&state);
+        let ((entered, reached), (release, held_gate)) = (mpsc::channel(), mpsc::channel());
+        echo.gate = Some((entered, held_gate));
+        let (seen, gaps) = (Arc::clone(&echo.seen), Arc::clone(&echo.gaps));
+        let service = start(echo);
+        reached.recv().unwrap();
+        let mut last = authority("gen-1");
+        for i in 0..70_u32 {
+            let mut next = authority("gen-1");
+            let st = if i % 2 == 0 { "held" } else { "idle" };
+            next.activity
+                .insert(SEAT.to_owned(), json!({ "state": st }));
+            last = next.clone();
+            service.offer(next);
+        }
+        release.send(()).unwrap();
+        for word in 0..1_000 {
+            if !seen.lock().unwrap().is_empty() {
+                break;
+            }
+            assert_eq!(
+                ping(&socket(&state), &word.to_string()),
+                format!("ok {word}\n")
+            );
+        }
+        assert_eq!(*gaps.lock().unwrap(), 1);
+        assert_eq!(*seen.lock().unwrap(), vec![last]);
+        drop(service);
+    }
+
+    #[test]
+    fn authority_gap_closes_registered_client_with_capability_unavailable() {
+        use crate::conversation_kit::{Rig, history};
+        use serde_json::json;
+        use telar_cli::cli::ConversationDriver;
+
+        let mut rig = Rig::new("life-ep-gap", Some(history(2)));
+        let mut ui = rig.registered();
+        rig.ep.authority_gap();
+        let err = ui.recv(&mut rig).unwrap();
+        assert_eq!(
+            (&err["kind"], &err["code"], &err["requestId"]),
+            (
+                &json!("error"),
+                &json!("CAPABILITY_UNAVAILABLE"),
+                &json!("r-1")
+            )
+        );
+        assert!(ui.closed(&mut rig));
+        assert_eq!(rig.released.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn a_worker_that_always_has_work_still_stops() {
         let state = socket_dir("life-busy").unwrap();
         let mut echo = Echo::bind(&state);

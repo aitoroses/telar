@@ -141,6 +141,7 @@ pub(crate) struct Echo {
     io: UnixEndpoint,
     peers: Vec<(UnixPeer, Lines)>,
     pub(crate) seen: Seen,
+    pub(crate) gaps: Arc<Mutex<usize>>,
     pub(crate) gate: Option<Gate>,
     pub(crate) busy: bool,
 }
@@ -151,6 +152,7 @@ impl Echo {
             io: UnixEndpoint::bind(&files_at(state), "conversation", "host.sock").unwrap(),
             peers: Vec::new(),
             seen: Seen::default(),
+            gaps: Arc::default(),
             gate: None,
             busy: false,
         }
@@ -201,6 +203,11 @@ impl ConversationDriver for Echo {
 
     fn set_authority(&mut self, authority: Authority) {
         self.seen.lock().unwrap().push(authority);
+    }
+
+    fn authority_gap(&mut self) {
+        let mut n = self.gaps.lock().unwrap();
+        *n = n.saturating_add(1);
     }
 }
 

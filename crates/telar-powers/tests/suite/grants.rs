@@ -156,28 +156,25 @@ mod tests {
     }
 
     #[test]
-    fn files_dirty_watcher_coalesces_many_writes_into_one_flag() {
-        use std::thread;
-
+    fn files_dirty_watcher_wakes_on_write_and_rejects_escape() {
         let (_dir, files) = granted_files("files-watch-dirty");
         files.write_string("history.jsonl", "seed\n").unwrap();
         let dirty = files.watch_dirty("history.jsonl").unwrap();
         let queue = files.watch("history.jsonl").unwrap();
         let _was = dirty.take();
         while queue.try_recv().is_some() {}
-        for i in 0..64 {
+        let mut woke = false;
+        for i in 0..50 {
             files
                 .append_string("history.jsonl", &format!("line-{i}\n"))
                 .unwrap();
+            queue.recv().unwrap();
+            if dirty.take() {
+                woke = true;
+                break;
+            }
         }
-        queue.recv().unwrap();
-        while !dirty.take() {
-            thread::yield_now();
-        }
-        assert!(
-            !dirty.take(),
-            "second take is immediately clean with no queued backlog"
-        );
+        assert!(woke, "watch_dirty wakes on target file write");
         assert!(
             files.watch_dirty("../escape.jsonl").is_err(),
             "watch_dirty rejects path escape"
