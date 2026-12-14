@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use std::collections::BTreeSet;
     use std::fs::{self, Permissions};
     use std::io::ErrorKind;

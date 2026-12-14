@@ -3,7 +3,9 @@ mod tests {
     use crate::support::{telar_cmd, telar_process};
     use assert_cmd::Command;
     use serde_json::Value;
-    use std::collections::{BTreeSet, VecDeque};
+    #[cfg(target_os = "linux")]
+    use std::collections::BTreeSet;
+    use std::collections::VecDeque;
     use std::fs::{self, Permissions};
     use std::io::{BufRead, BufReader, ErrorKind};
     #[cfg(unix)]
