@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.49.2](https://github.com/aitoroses/telar/compare/v6.49.1...v6.49.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **powers,cli,docs:** preserve Linux watch coverage across overlapping scans, restoration and replacement ([#732](https://github.com/aitoroses/telar/issues/732)) ([93beaa6](https://github.com/aitoroses/telar/commit/93beaa62c58a7973ddbb306eaf4a96bf2c4ec14d))
+
 ## [6.49.1](https://github.com/aitoroses/telar/compare/v6.49.0...v6.49.1) (2026-12-14)
 
 
