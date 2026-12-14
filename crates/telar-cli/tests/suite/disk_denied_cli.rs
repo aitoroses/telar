@@ -11,10 +11,14 @@ pub(crate) mod tests {
     use std::collections::BTreeSet;
     use std::collections::VecDeque;
     use std::fs::{self, Permissions};
+    #[cfg(target_os = "linux")]
+    use std::io::Read;
     use std::io::{BufRead, BufReader, ErrorKind};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    #[cfg(target_os = "linux")]
+    use std::process::ExitStatus;
     use std::process::{Child, ChildStdout, Stdio};
     #[cfg(target_os = "linux")]
     use std::thread;
@@ -269,6 +273,19 @@ export const { declare, call } = NAME;
                 .expect("expected matching status watch frame within 16 updates")
         }
 
+        #[cfg(target_os = "linux")]
+        pub(crate) fn stdout_buffer_empty(&self) -> bool {
+            self.stdout.buffer().is_empty()
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(crate) fn read_all_and_wait(mut self) -> (ExitStatus, String) {
+            let mut rest = String::new();
+            drop(Read::read_to_string(&mut self.stdout, &mut rest));
+            let status = self.child.wait().unwrap();
+            (status, rest)
+        }
+
         pub(crate) fn pid(&self) -> u32 {
             self.child.id()
         }
@@ -276,13 +293,6 @@ export const { declare, call } = NAME;
         pub(crate) fn stop(mut self) {
             drop(self.child.kill());
             drop(self.child.wait());
-        }
-
-        #[cfg(target_os = "linux")]
-        pub(crate) fn stop_and_drain(mut self) -> Vec<String> {
-            drop(self.child.kill());
-            drop(self.child.wait());
-            (&mut self.stdout).lines().map(Result::unwrap).collect()
         }
     }
 
@@ -842,34 +852,51 @@ export const { declare, call } = NAME;
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn dir_ino(path: &Path) -> u64 {
+    pub(crate) fn dir_sdev_ino(path: &Path) -> (u64, u64) {
         use std::os::unix::fs::MetadataExt;
-        fs::metadata(path).unwrap().ino()
+        let meta = fs::metadata(path).unwrap();
+        let dev = meta.dev();
+        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+        let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+        let sdev = (major << 20) | minor;
+        (sdev, meta.ino())
     }
 
     #[cfg(target_os = "linux")]
-    fn parse_inotify_inodes(raw: &str, inodes: &mut BTreeSet<u64>) {
-        inodes.extend(
+    fn parse_inotify_line(line: &str) -> Option<(u64, u64)> {
+        let mut ino = None;
+        let mut sdev = None;
+        for tok in line.split_whitespace() {
+            if let Some(hex) = tok.strip_prefix("ino:") {
+                ino = u64::from_str_radix(hex, 16).ok();
+            } else if let Some(hex) = tok.strip_prefix("sdev:") {
+                sdev = u64::from_str_radix(hex, 16).ok();
+            }
+        }
+        sdev.zip(ino)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parse_inotify_dev_inodes(raw: &str, marks: &mut BTreeSet<(u64, u64)>) {
+        marks.extend(
             raw.lines()
                 .filter(|line| line.starts_with("inotify "))
-                .flat_map(str::split_whitespace)
-                .filter_map(|token| token.strip_prefix("ino:"))
-                .filter_map(|hex| u64::from_str_radix(hex, 16).ok()),
+                .filter_map(parse_inotify_line),
         );
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn watched_inodes(pid: u32) -> BTreeSet<u64> {
-        let mut inodes = BTreeSet::new();
+    pub(crate) fn watched_dev_inodes(pid: u32) -> BTreeSet<(u64, u64)> {
+        let mut marks = BTreeSet::new();
         let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fdinfo")) else {
-            return inodes;
+            return marks;
         };
         for entry in entries.flatten() {
             if let Ok(raw) = fs::read_to_string(entry.path()) {
-                parse_inotify_inodes(&raw, &mut inodes);
+                parse_inotify_dev_inodes(&raw, &mut marks);
             }
         }
-        inodes
+        marks
     }
 
     #[cfg(target_os = "linux")]
