@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.46.0](https://github.com/aitoroses/telar/compare/v6.45.1...v6.46.0) (2026-12-14)
+
+
+### Features
+
+* **conversation:** add the private conversation transport and host worker ownership ([#544](https://github.com/aitoroses/telar/issues/544) Part 10.2a) ([#691](https://github.com/aitoroses/telar/issues/691)) ([b2c7dff](https://github.com/aitoroses/telar/commit/b2c7dff1aa32637da0f312071bf713985eefd907))
+
 ## [6.45.1](https://github.com/aitoroses/telar/compare/v6.45.0...v6.45.1) (2026-12-14)
 
 
