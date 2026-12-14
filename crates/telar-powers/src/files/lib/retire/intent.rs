@@ -1,20 +1,30 @@
 use super::RetireError::{self, Conflict, Deferred, Invalid};
-use super::census::{Ident, Node, Pinned, errno, open_dir};
+use super::census::{Ident, Node, Pinned, TAG, ancestry, errno, open_dir};
 use super::{Checked, GROUP_OR_OTHER, RetireScope, RetireTarget, STATE_DIR, open_root, slot_name};
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags};
 use rustix::fs::{flock, openat, renameat_with, unlinkat};
 use rustix::io::Errno;
+#[cfg(test)]
+use std::cell::RefCell;
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Error, Read, Seek, SeekFrom};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
+use std::path::Path;
 
 pub(super) const PREPARED: u8 = 1;
 pub(super) const DETACHED: u8 = 2;
 pub(super) const DRAINED: u8 = 3;
 pub(super) const COMPLETE: u8 = 4;
 pub(super) const CONFLICT: u8 = 5;
+pub(super) const RECOVERED: u8 = 0;
+pub(super) const RECHECKED: u8 = 6;
+pub(super) const UNLINKING: u8 = 7;
+pub(super) const TREE: &str = "tree";
+const NOT_DURABLE: RetireError = Deferred("the intent record is not durable");
 type Framed = (Vec<u8>, u64);
 pub(super) type Entry<'dir> = (&'dir OwnedFd, &'dir OsStr, Ident);
 const MAGIC: &[u8] = b"telar.retire.intent/1\n";
@@ -35,7 +45,7 @@ pub(super) struct Header {
 
 #[derive(Debug)]
 pub(super) struct Intent {
-    pub(super) file: File,
+    file: File,
     bytes: Vec<u8>,
     digest: u64,
     pub(super) phase: u8,
@@ -46,6 +56,7 @@ pub(super) struct Intent {
 pub(super) struct Authority {
     pub(super) out: OwnedFd,
     pub(super) private: OwnedFd,
+    slot: Option<OwnedFd>,
 }
 
 #[derive(Debug)]
@@ -70,9 +81,8 @@ impl Header {
     pub(super) fn publish(self, file: File, scope: &RetireScope, dir: &OwnedFd) -> Checked<Intent> {
         let (head, sum) = frame(SEED, &self.encode(&scope.target)?)?;
         let bytes = [MAGIC, &head, &frame(sum, &[PREPARED])?.0].concat();
-        file.write_all_at(&bytes, 0)
-            .and_then(|()| file.sync_all())
-            .map_err(|err| io(&err))?;
+        file.write_all_at(&bytes, 0).map_err(|err| io(&err))?;
+        durable(&file, PREPARED)?;
         let intent = Intent::checked(file, bytes, scope)?;
         let operation = &scope.target.operation;
         let (from, to) = (name(operation, "staging"), name(operation, "intent"));
@@ -173,6 +183,32 @@ fn lock(fd: impl AsFd) -> Checked<()> {
     })
 }
 
+#[cfg(test)]
+type Hooks = BTreeMap<u8, Box<dyn FnMut() -> bool>>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static HOOKS: RefCell<Hooks> = RefCell::default();
+}
+
+#[cfg(test)]
+pub(super) fn stop(point: u8) -> bool {
+    let hook = HOOKS.with(|hooks| hooks.borrow_mut().remove(&point));
+    hook.is_some_and(|mut hook| hook())
+}
+
+#[cfg(not(test))]
+pub(super) const fn stop(_point: u8) -> bool {
+    false
+}
+
+fn durable(file: &File, point: u8) -> Checked<()> {
+    if stop(point) {
+        return Err(NOT_DURABLE);
+    }
+    file.sync_all().map_err(|_unsynced| NOT_DURABLE)
+}
+
 fn read(mut file: &File) -> Checked<Vec<u8>> {
     let mut bytes = Vec::new();
     file.seek(SeekFrom::Start(0)).map_err(|err| io(&err))?;
@@ -235,42 +271,75 @@ impl Intent {
         let ([root, state, dir, .., slot, _], [mount, _]) = (self.header.ids, self.header.mounts);
         let roots = [out_node.ident, state_node.ident, private_node.ident];
         let found = open_dir(&out, &slot_name(&scope.target.operation), mount)?;
-        let found = found.map(|(_, node)| node.ident);
-        let slot = found == Some(slot) || (found.is_none() && self.phase == COMPLETE);
-        let hidden = private_node.mode & GROUP_OR_OTHER == 0;
-        if roots != [root, state, dir] || out_node.mount != mount || !slot || !hidden {
+        let named = found.as_ref().map(|it| it.1);
+        let mut nodes = [Some(private_node), named].into_iter().flatten();
+        let hidden = nodes.all(|it| it.mode & GROUP_OR_OTHER == 0);
+        let bound =
+            named.map(|it| it.ident) == Some(slot) || (named.is_none() && self.phase == COMPLETE);
+        if roots != [root, state, dir] || out_node.mount != mount || !bound || !hidden {
             return Err(lost());
         }
         if read(&self.file)? != self.bytes {
             return Err(lost());
         }
-        Ok(Authority { out, private })
+        Ok(Authority {
+            out,
+            private,
+            slot: found.map(|it| it.0),
+        })
+    }
+
+    pub(super) fn held(&self, scope: &RetireScope) -> Checked<Authority> {
+        let authority = self.authority(scope)?;
+        let ([.., leaf, tag, _, _], _) = (self.header.ids, self.header.mounts);
+        let Some(slot) = &authority.slot else {
+            return Ok(authority);
+        };
+        let tagged = match Node::at(slot, OsStr::new(TREE))? {
+            Some(tree) if tree.ident == leaf => {
+                Node::at(slot, Path::new(TREE).join(TAG).as_os_str())?
+            }
+            None if self.phase != DETACHED => return Ok(authority),
+            Some(_) | None => return Err(lost()),
+        };
+        if self.phase == DETACHED && tagged.map(|it| it.ident) != Some(tag) {
+            return Err(lost());
+        }
+        Ok(authority)
     }
 
     pub(super) fn sync(&self) -> Checked<()> {
-        self.file
-            .sync_all()
-            .map_err(|_unsynced| Deferred("the intent record is not durable"))
+        durable(&self.file, RECOVERED)
     }
 
     pub(super) fn advance(&mut self, scope: &RetireScope, phase: u8) -> Checked<Authority> {
-        let authority = self.authority(scope)?;
+        let authority = if phase == CONFLICT {
+            self.authority(scope)?
+        } else {
+            self.held(scope)?
+        };
         if !legal(self.phase, phase) {
             return Err(Conflict("the phase cannot advance"));
         }
         let (bytes, digest) = frame(self.digest, &[phase])?;
         let at = u64::try_from(self.bytes.len()).map_err(|_wide| lost())?;
-        self.file
-            .write_all_at(&bytes, at)
-            .and_then(|()| self.file.sync_all())
-            .map_err(|err| io(&err))?;
+        self.file.write_all_at(&bytes, at).map_err(|err| io(&err))?;
+        durable(&self.file, phase)?;
         self.bytes.extend(bytes);
         (self.phase, self.digest) = (phase, digest);
         Ok(authority)
     }
 
     pub(super) fn unlink(&self, scope: &RetireScope, at: Entry<'_>, flags: AtFlags) -> Checked<()> {
-        self.authority(scope)?;
+        stop(UNLINKING);
+        self.held(scope)?;
+        let [out, state, private, _, leaf, _, slot, _] = self.header.ids;
+        let chain = ancestry(at.0)?;
+        let inside = chain.windows(3).any(|it| it == [leaf, slot, out]);
+        let named = [&[slot, out][..], &[private, state], &[out]];
+        if !inside && !named.iter().any(|it| chain.starts_with(it)) {
+            return Err(lost());
+        }
         release(at.0, at.1, at.2, flags)
     }
 }

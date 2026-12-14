@@ -3,7 +3,8 @@ use super::census::{
     Census, Ident, Node, OVERFLOW, Pinned, TAG, changed, errno, open_dir, open_tag, sorted_names,
 };
 use super::intent::{
-    Authority, COMPLETE, CONFLICT, DETACHED, DRAINED, Entry, Intent, PREPARED, name as intent_name,
+    Authority, COMPLETE, CONFLICT, DETACHED, DRAINED, Entry, Intent, PREPARED, RECHECKED, TREE,
+    name as intent_name, stop,
 };
 use super::{Checked, Reclaimed, RetireScope, RetireSelection, open_root, slot_name};
 use rustix::fs::{AtFlags, FileType, RenameFlags, fsync, renameat_with};
@@ -11,7 +12,6 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::OwnedFd;
 
-const TREE: &str = "tree";
 type Opened = (Pinned, Option<Pinned>);
 const SUBSTITUTED: RetireError = Conflict("another tree or tag stands in the private slot");
 
@@ -68,10 +68,11 @@ impl Work {
         fsync(&authority.private).map_err(errno)?;
         let created = selection.seen.chain.private.is_none();
         selection.current(created.then(|| Node::of(&authority.private)).transpose()?)?;
+        stop(RECHECKED);
         if Node::of(&slot.0)? != slot.1 || !sorted_names(&slot.0)?.is_empty() {
             return Err(Deferred("the private slot changed"));
         }
-        Ok(())
+        self.intent.held(&self.scope).map(drop)
     }
 
     pub(super) fn finish(mut self) -> Reclaimed {

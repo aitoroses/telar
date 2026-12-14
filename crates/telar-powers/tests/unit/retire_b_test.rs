@@ -1,6 +1,8 @@
 use super::super::census::{Census, Node, Pinned, open_dir, open_tag};
 use super::super::drain::Work;
-use super::super::intent::{DETACHED, DRAINED, PREPARED, frame, lookup};
+use super::super::intent::{
+    COMPLETE, DETACHED, DRAINED, HOOKS, PREPARED, RECHECKED, RECOVERED, UNLINKING, frame, lookup,
+};
 use super::super::{FilesPower, Reclaimed, RetireError, RetireScope, RetireTarget};
 use crate::process::ProcessPower;
 use rustix::fs::{RenameFlags, renameat_with};
@@ -21,6 +23,7 @@ const SEED: u64 = 0xcbf2_9ce4_8422_2325;
 type Snapshot = Vec<(PathBuf, u64, Vec<u8>)>;
 type Replace = fn(Vec<u8>) -> Vec<u8>;
 type Surveyed = (Census, Pinned, Node);
+type Append = (u8, fn(&Fx) -> u64, u64);
 type Stop = (&'static str, fn(&Fx, &mut Work) -> u64, u64);
 
 const REPLACEMENTS: [Replace; 2] = [|_| b"unrelated".to_vec(), |good| good];
@@ -491,55 +494,201 @@ fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn retire_b_interrupt_points_recovery_syncs_the_record_before_any_removal() {
-    use rustix::fs::{Mode, OFlags, openat};
-    let fx = Fx::new("retire-b-stop-sync");
+fn hook(point: u8, hook: impl FnMut() -> bool + 'static) {
+    HOOKS.with(|hooks| hooks.borrow_mut().insert(point, Box::new(hook)));
+}
+
+fn not_durable<T>() -> Result<T, RetireError> {
+    Err(RetireError::Deferred("the intent record is not durable"))
+}
+
+fn recovered_after_a_failed_sync(fx: &Fx, remaining: u64) {
+    let before = fx.snapshot();
+    hook(RECOVERED, || true);
+    let Ok(Reclaimed::Partial {
+        removed_bytes: 0,
+        error,
+    }) = fx.scope.recover()
+    else {
+        panic!("a failed recovery sync must stop before any removal");
+    };
+    assert_eq!(Err::<(), _>(error), not_durable());
+    assert_eq!(fx.snapshot(), before);
+    assert_eq!(fx.scope.recover(), Ok(complete(remaining)));
+    fx.assert_finished();
+}
+
+fn drained(fx: &Fx) -> (Work, u64) {
     let mut work = fx.work();
     let mut removed = 0;
     work.drain(&mut removed).unwrap();
-    drop(work);
-    let mut work = acquired(&fx);
-    assert_eq!(work.intent.phase, DRAINED);
-    let private = fs::File::open(fx.state.join("retire")).unwrap();
-    let unsyncable = openat(
-        &private,
-        "op1.intent",
-        OFlags::PATH | OFlags::CLOEXEC,
-        Mode::empty(),
-    );
-    work.intent.file = fs::File::from(unsyncable.unwrap());
+    (work, removed)
+}
+
+#[test]
+fn retire_b_interrupt_points_between_each_append_and_its_sync() {
+    let stops: [Append; 3] = [
+        (
+            DETACHED,
+            |fx| {
+                let detached = fx.scope.select().unwrap().detach().map(drop);
+                assert_eq!(detached, not_durable());
+                assert!(fx.slot().join("tree/CACHEDIR.TAG").exists());
+                0
+            },
+            CACHE,
+        ),
+        (
+            DRAINED,
+            |fx| {
+                let (mut work, mut removed) = (fx.work(), 0);
+                assert_eq!(work.drain(&mut removed), not_durable());
+                assert!(fx.slot().join("tree/CACHEDIR.TAG").exists());
+                removed
+            },
+            TAG,
+        ),
+        (
+            COMPLETE,
+            |fx| {
+                let (mut work, mut removed) = drained(fx);
+                assert_eq!(work.remove_tree(&mut removed), not_durable());
+                removed
+            },
+            0,
+        ),
+    ];
+    for (phase, run, remaining) in stops {
+        let fx = Fx::new(&format!("retire-b-stop-append-{phase}"));
+        hook(phase, || true);
+        assert_eq!(run(&fx), CACHE - remaining);
+        let record = fs::read(fx.intent()).unwrap();
+        assert_eq!(record[record.len() - 9], phase);
+        recovered_after_a_failed_sync(&fx, remaining);
+    }
+}
+
+#[test]
+fn retire_b_interrupt_points_between_the_first_and_abort_records_and_their_syncs() {
+    let fx = Fx::new("retire-b-stop-prepared");
+    hook(PREPARED, || true);
     let before = fx.snapshot();
-    let Reclaimed::Partial {
-        removed_bytes: 0,
-        error,
-    } = work.finish()
-    else {
-        panic!("a failed sync must stop before any removal");
-    };
-    assert_eq!(
-        error,
-        RetireError::Deferred("the intent record is not durable")
+    assert_eq!(fx.scope.select().unwrap().detach().map(drop), not_durable());
+    assert_eq!(fs::read_dir(fx.state.join("retire")).unwrap().count(), 0);
+    assert!(!fx.slot().exists() && fx.output.join("a/cache/sub/a.bin").exists());
+    assert_eq!(fx.scope.recover(), Ok(Reclaimed::Absent));
+    assert_eq!(fx.snapshot().len(), before.len() + 1);
+
+    let fx = Fx::new("retire-b-stop-abort");
+    let (from, to) = (fx.output.join("a/cache"), fx.output.join("a/moved"));
+    hook(RECHECKED, move || fs::rename(&from, &to).is_err());
+    hook(COMPLETE, || true);
+    assert_eq!(fx.scope.select().unwrap().detach().map(drop), not_durable());
+    let record = fs::read(fx.intent()).unwrap();
+    assert_eq!(record[record.len() - 9], COMPLETE);
+    recovered_after_a_failed_sync(&fx, 0);
+    assert!(fx.output.join("a/moved/sub/deep/b.bin").exists());
+}
+
+#[test]
+fn retire_b_substitution_drain_slot_rebound_after_the_recheck_moves_nothing() {
+    let fx = Fx::new("retire-b-slot-rebound");
+    let (slot, renamed) = (fx.slot(), fx.output.join("renamed-slot"));
+    hook(RECHECKED, move || fs::rename(&slot, &renamed).is_err());
+    let detached = fx.scope.select().unwrap().detach().map(drop);
+    assert!(
+        matches!(detached, Err(RetireError::Deferred(_))),
+        "{detached:?}"
     );
+    assert!(fx.output.join("a/cache/sub/a.bin").exists());
+    assert_eq!(
+        fs::read_dir(fx.output.join("renamed-slot"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let before = fx.snapshot();
+    assert!(deferred(&fx.scope.recover()));
     assert_eq!(fx.snapshot(), before);
-    assert!(fx.slot().join("tree/CACHEDIR.TAG").exists());
-    assert_eq!(fx.scope.recover(), Ok(complete(TAG)));
+}
+
+#[test]
+fn retire_b_substitution_drain_tree_rebound_after_the_census_removes_nothing() {
+    let fx = Fx::new("retire-b-tree-rebound");
+    let mut work = fx.work();
+    let (survey, tree, tag) = census(&fx);
+    let aside = fx.output.join("aside");
+    fs::rename(fx.slot().join("tree"), &aside).unwrap();
+    fx.cache(".telar-retire-op1/tree");
+    let before = fx.snapshot();
+    let mut removed = 0;
+    let lost = work.walk(survey, &tree, tag.ident, &mut removed);
+    assert!(matches!(lost, Err(RetireError::Deferred(_))), "{lost:?}");
+    assert_eq!((removed, work.intent.phase), (0, DETACHED));
+    assert_eq!(fx.snapshot(), before);
+    drop((work, tree));
+    fs::rename(fx.slot().join("tree"), fx.output.join("other")).unwrap();
+    fs::rename(&aside, fx.slot().join("tree")).unwrap();
+    assert_eq!(fx.scope.recover(), Ok(complete(CACHE)));
+    fx.assert_finished();
+}
+
+#[test]
+fn retire_b_substitution_drain_descendant_or_tag_moved_before_an_unlink_is_kept() {
+    let fx = Fx::new("retire-b-descendant-out");
+    let live = fx.work();
+    let (sub, aside) = (fx.slot().join("tree/sub"), fx.output.join("sub-aside"));
+    hook(UNLINKING, move || fs::rename(&sub, &aside).is_err());
+    assert!(partial_deferral(&live.finish()));
+    assert_eq!(
+        fs::read(fx.output.join("sub-aside/a.bin")).unwrap(),
+        [1_u8; 20]
+    );
+    assert_eq!(
+        fs::read(fx.output.join("sub-aside/deep/b.bin")).unwrap(),
+        [2_u8; 7]
+    );
+    fs::rename(fx.output.join("sub-aside"), fx.slot().join("tree/sub")).unwrap();
+    assert_eq!(fx.scope.recover(), Ok(complete(CACHE)));
+    fx.assert_finished();
+
+    let fx = Fx::new("retire-b-tag-rebound");
+    let live = fx.work();
+    let (named, aside) = (
+        fx.slot().join("tree/CACHEDIR.TAG"),
+        fx.output.join("tag-aside"),
+    );
+    let (from, to) = (named.clone(), aside.clone());
+    hook(UNLINKING, move || {
+        fs::rename(&from, &to).unwrap();
+        fs::write(&from, SIGNATURE).is_err()
+    });
+    assert!(partial_deferral(&live.finish()));
+    assert!(fx.slot().join("tree/sub/deep/b.bin").exists());
+    fs::rename(&aside, &named).unwrap();
+    assert_eq!(fx.scope.recover(), Ok(complete(CACHE)));
     fx.assert_finished();
 }
 
 #[test]
 fn retire_b_corrupt_records_defer_when_the_private_state_is_opened_to_others() {
-    let fx = Fx::new("retire-b-open-state");
-    let live = fx.work();
-    set_mode(&fx.state.join("retire"), 0o755);
-    let before = fx.snapshot();
-    assert!(partial_deferral(&live.finish()));
-    assert!(deferred(&fx.scope.recover()));
-    assert_eq!(fx.snapshot(), before);
-    set_mode(&fx.state.join("retire"), 0o700);
-    assert_eq!(fx.scope.recover(), Ok(complete(CACHE)));
-    fx.assert_finished();
+    for opened in ["state", "slot"] {
+        let fx = Fx::new(&format!("retire-b-open-{opened}"));
+        let live = fx.work();
+        let dir = if opened == "slot" {
+            fx.slot()
+        } else {
+            fx.state.join("retire")
+        };
+        set_mode(&dir, 0o755);
+        let before = fx.snapshot();
+        assert!(partial_deferral(&live.finish()), "{opened}");
+        assert!(deferred(&fx.scope.recover()), "{opened}");
+        assert_eq!(fx.snapshot(), before);
+        set_mode(&dir, 0o700);
+        assert_eq!(fx.scope.recover(), Ok(complete(CACHE)));
+        fx.assert_finished();
+    }
 }
 
 #[test]
