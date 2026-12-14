@@ -202,13 +202,15 @@ fn sum_read_dir(
             }
             Err(err) => return Err(io(err)),
         };
-        let child_rel = work.rel.join(entry.file_name());
         let meta = match entry.metadata() {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) if err.kind() == ErrorKind::PermissionDenied && allow_denied(&child_rel) => {
-                subtotal.incomplete = true;
-                continue;
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                if allow_denied(&work.rel.join(entry.file_name())) {
+                    subtotal.incomplete = true;
+                    continue;
+                }
+                return Err(io(err));
             }
             Err(err) => return Err(io(err)),
         };
@@ -218,7 +220,7 @@ fn sum_read_dir(
         if meta.is_dir() {
             stack.push(DirWork {
                 abs: entry.path(),
-                rel: child_rel,
+                rel: work.rel.join(entry.file_name()),
             });
         } else {
             subtotal.bytes = subtotal.bytes.saturating_add(meta.len());

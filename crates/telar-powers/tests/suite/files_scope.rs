@@ -935,4 +935,57 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn denied_scope_tree_watcher_tolerates_scoped_denial_and_refuses_out_of_scope() {
+        let dir = scratch("files-watch-denied-scope").unwrap();
+        let seed_dir = scratch("files-watch-seed").unwrap();
+        fs::write(seed_dir.join("seed.txt"), "seed").unwrap();
+        fs::create_dir_all(dir.join("allowed/locked")).unwrap();
+        fs::create_dir_all(dir.join("allowed/sibling")).unwrap();
+        fs::create_dir_all(dir.join("other")).unwrap();
+
+        let seed = files_power_for(&seed_dir);
+        let files = files_power_for(&dir);
+        let mut guard = ModeGuard(Vec::new());
+        guard.lock(&dir.join("allowed/locked"), 0o300);
+
+        let mut strict = seed.watch("seed.txt").unwrap();
+        assert!(matches!(
+            strict.add_tree(&files, "."),
+            Err(FilesError::Io { .. })
+        ));
+
+        let mut scoped = seed.watch("seed.txt").unwrap();
+        scoped
+            .add_tree_with_denied_policy(&files, ".", is_under_allowed)
+            .unwrap();
+        fs::write(dir.join("allowed/sibling/wake.bin"), b"ok").unwrap();
+        assert!(scoped.recv().is_ok());
+
+        guard.restore();
+        assert!(scoped.recv().is_ok());
+
+        guard.lock(&dir.join("allowed"), 0o300);
+        assert!(matches!(
+            seed.watch("seed.txt").unwrap().add_tree_with_denied_policy(
+                &files,
+                ".",
+                is_under_allowed
+            ),
+            Err(FilesError::Io { .. })
+        ));
+        guard.restore();
+
+        guard.lock(&dir.join("allowed/locked"), 0o300);
+        guard.lock(&dir.join("other"), 0o300);
+        assert!(matches!(
+            seed.watch("seed.txt").unwrap().add_tree_with_denied_policy(
+                &files,
+                ".",
+                is_under_allowed
+            ),
+            Err(FilesError::Io { .. })
+        ));
+    }
 }

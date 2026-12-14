@@ -9,7 +9,7 @@ use notify::event::{AccessKind, AccessMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 
@@ -66,10 +66,20 @@ impl FileWatcher {
     }
 
     pub fn add_tree(&mut self, files: &FilesPower, relative_path: &str) -> Result<(), FilesError> {
+        self.add_tree_with_denied_policy(files, relative_path, |_| false)
+    }
+
+    pub fn add_tree_with_denied_policy(
+        &mut self,
+        files: &FilesPower,
+        relative_path: &str,
+        allow_denied: impl Fn(&Path) -> bool,
+    ) -> Result<(), FilesError> {
         let tx = self.tx.clone();
-        let watcher = build_tree_watcher(files.root(), relative_path, move |event| {
-            dispatch_tree_event(event, &tx);
-        })?;
+        let watcher =
+            build_tree_watcher(files.root(), relative_path, &allow_denied, move |event| {
+                dispatch_tree_event(event, &tx);
+            })?;
         self.watchers.push(watcher);
         Ok(())
     }
@@ -248,6 +258,7 @@ fn matches_json_dir_event(event: &Event, dir: &Path, subdirs: &[OsString]) -> bo
 fn build_tree_watcher(
     root: &Path,
     relative_path: &str,
+    allow_denied: &impl Fn(&Path) -> bool,
     dispatch: impl Fn(&Event) + Send + 'static,
 ) -> Result<RecommendedWatcher, FilesError> {
     let Some(canonical_root) = canonical_root_if_present(root)? else {
@@ -261,6 +272,9 @@ fn build_tree_watcher(
             message: format!("{} is not a directory", target.display()),
         });
     }
+    let start_rel = target
+        .strip_prefix(&canonical_root)
+        .map_or_else(|_| PathBuf::new(), Path::to_path_buf);
     let config = Config::default().with_follow_symlinks(false);
     let mut watcher = RecommendedWatcher::new(
         move |res: notify::Result<Event>| {
@@ -271,10 +285,104 @@ fn build_tree_watcher(
         config,
     )
     .map_err(|err| watch_err(&err))?;
-    watcher
-        .watch(&target, RecursiveMode::Recursive)
-        .map_err(|err| watch_err(&err))?;
+    register_tree_scoped(
+        &mut watcher,
+        &canonical_root,
+        (target, start_rel),
+        allow_denied,
+    )?;
     Ok(watcher)
+}
+
+fn register_tree_scoped(
+    watcher: &mut RecommendedWatcher,
+    canonical_root: &Path,
+    start: (PathBuf, PathBuf),
+    allow_denied: &impl Fn(&Path) -> bool,
+) -> Result<(), FilesError> {
+    let start_abs = start.0.clone();
+    let mut stack = vec![start];
+    while let Some((abs, rel)) = stack.pop() {
+        match watcher.watch(&abs, RecursiveMode::Recursive) {
+            Ok(()) => {}
+            Err(err) if abs != start_abs && is_watch_not_found(&err) => {}
+            Err(err) => {
+                let Some(denied_path) = scoped_denied_path(&err, canonical_root, allow_denied)
+                else {
+                    return Err(watch_err(&err));
+                };
+                if denied_path != abs {
+                    push_child_dirs(&abs, &rel, &mut stack, allow_denied)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_watch_not_found(err: &notify::Error) -> bool {
+    matches!(&err.kind, notify::ErrorKind::PathNotFound)
+        || matches!(
+            &err.kind,
+            notify::ErrorKind::Io(io_err) if io_err.kind() == ErrorKind::NotFound
+        )
+}
+
+fn scoped_denied_path<'a>(
+    err: &'a notify::Error,
+    canonical_root: &Path,
+    allow_denied: &impl Fn(&Path) -> bool,
+) -> Option<&'a Path> {
+    let notify::ErrorKind::Io(io_err) = &err.kind else {
+        return None;
+    };
+    if io_err.kind() != ErrorKind::PermissionDenied {
+        return None;
+    }
+    let [path] = err.paths.as_slice() else {
+        return None;
+    };
+    let rel = path.strip_prefix(canonical_root).ok()?;
+    allow_denied(rel).then_some(path.as_path())
+}
+
+fn push_child_dirs(
+    abs: &Path,
+    rel: &Path,
+    stack: &mut Vec<(PathBuf, PathBuf)>,
+    allow_denied: &impl Fn(&Path) -> bool,
+) -> Result<(), FilesError> {
+    let io = |err: io::Error| FilesError::Io {
+        message: err.to_string(),
+    };
+    let entries = match fs::read_dir(abs) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied && allow_denied(rel) => return Ok(()),
+        Err(err) => return Err(io(err)),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == ErrorKind::PermissionDenied && allow_denied(rel) => break,
+            Err(err) => return Err(io(err)),
+        };
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                if allow_denied(&rel.join(entry.file_name())) {
+                    continue;
+                }
+                return Err(io(err));
+            }
+            Err(err) => return Err(io(err)),
+        };
+        if !meta.file_type().is_symlink() && meta.is_dir() {
+            stack.push((entry.path(), rel.join(entry.file_name())));
+        }
+    }
+    Ok(())
 }
 
 fn dispatch_tree_event(event: &Event, tx: &Sender<WatchChange>) {
@@ -323,7 +431,7 @@ mod tests {
         symlink(outside.join("missing.txt"), root.join("dangling")).unwrap();
 
         let (tx, rx) = mpsc::channel();
-        let _watcher = build_tree_watcher(&root, ".", move |event| {
+        let _watcher = build_tree_watcher(&root, ".", &|_| false, move |event| {
             if !is_ignored_access(event.kind) {
                 drop(tx.send(event.paths.clone()));
             }

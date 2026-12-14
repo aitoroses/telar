@@ -1,6 +1,7 @@
 use super::Streams;
 use super::args::Format;
 use super::context::Context;
+use super::disk::is_managed_seat_temp_descendant;
 use super::home::{CliEnv, InstallationHome, RegisteredEntry, TRAIL_FILE, Terminal, files_for_dir};
 use super::query::open_readonly_store;
 use super::refusal::cli_refusal;
@@ -319,7 +320,7 @@ fn watch_state_tree(watcher: &mut FileWatcher, home: &InstallationHome) -> Resul
             "Check the installation state directory.",
         )
     })?;
-    match watcher.add_tree(&state_files, ".") {
+    match watcher.add_tree_with_denied_policy(&state_files, ".", is_managed_seat_temp_descendant) {
         Ok(()) => Ok(true),
         Err(FilesError::NotFound { .. }) => Ok(false),
         Err(err) => Err(cli_refusal(

@@ -1,13 +1,15 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::telar_cmd;
+    use crate::support::{telar_cmd, telar_process};
     use assert_cmd::Command;
     use serde_json::Value;
     use std::collections::VecDeque;
     use std::fs::{self, Permissions};
+    use std::io::{BufRead, BufReader};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::process::{Child, ChildStdout, Stdio};
     use telar_cli::cli::{WatchEnv, WatchSource, host_once_with_clock, watch_status_with_source};
     use telar_core::case::Refusal;
     use telar_core::protocol::{parse_exact_json, validate_json_schema};
@@ -205,6 +207,59 @@ export const { declare, call } = NAME;
                 xdg_state: self.xdg_state.clone(),
                 seat: None,
             }
+        }
+
+        fn spawn_status_watch(&self, args: &[&str]) -> WatchChild {
+            let mut child = telar_process()
+                .args(args)
+                .current_dir(&self.outside)
+                .env("XDG_CONFIG_HOME", &self.xdg_config)
+                .env("XDG_DATA_HOME", &self.xdg_data)
+                .env("XDG_STATE_HOME", &self.xdg_state)
+                .env("XDG_CACHE_HOME", self.root.join("xdg-cache"))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stdout = BufReader::new(child.stdout.take().unwrap());
+            WatchChild { child, stdout }
+        }
+    }
+
+    struct WatchChild {
+        child: Child,
+        stdout: BufReader<ChildStdout>,
+    }
+
+    impl WatchChild {
+        fn read_frame(&mut self) -> Value {
+            let mut line = String::new();
+            let n = self.stdout.read_line(&mut line).unwrap();
+            assert!(n > 0, "status --watch exited before emitting a frame");
+            let trimmed = line.trim_end();
+            assert_no_leaks(trimmed);
+            let doc: Value = serde_json::from_str(trimmed).unwrap();
+            assert_v2_schema(&doc);
+            doc
+        }
+
+        fn read_frame_until(&mut self, matches: impl Fn(&Value) -> bool) -> Value {
+            (0..16)
+                .map(|_| self.read_frame())
+                .find(|doc| matches(doc))
+                .expect("expected matching status watch frame within 16 updates")
+        }
+
+        fn stop(mut self) {
+            drop(self.child.kill());
+            drop(self.child.wait());
+        }
+    }
+
+    impl Drop for WatchChild {
+        fn drop(&mut self) {
+            drop(self.child.kill());
+            drop(self.child.wait());
         }
     }
 
@@ -649,5 +704,172 @@ export const { declare, call } = NAME;
                 .contains("disk budget exceeded")
         );
         assert_eq!(trace_b, vec!["restored", "scan_exact"]);
+    }
+
+    fn answer_manual_case(env: &Env, instance: &str, case_id: &str) {
+        let seat_out = env
+            .telar(&env.outside)
+            .args(["-i", instance, "case", case_id, "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let doc: Value = serde_json::from_slice(&seat_out.stdout).unwrap();
+        let seat = doc["waitingOn"][0]["seat"].as_str().unwrap();
+        let file = env.outside.join(format!("{instance}-{case_id}.json"));
+        fs::write(&file, r#"{"text":"completed"}"#).unwrap();
+        env.telar(&env.outside)
+            .env("TELAR_SEAT", format!("{instance}/{seat}"))
+            .args(["answer", case_id, file.to_str().unwrap()])
+            .assert()
+            .success();
+    }
+
+    fn setup_watch_pair(tag: &str) -> (Env, PathBuf, u64, u64) {
+        let env = Env::new(tag);
+        let open_case = r#"{ kind: "open", protocol: "manual", data: {} }"#;
+        env.add_instance("alpha", 1_000_000_000, open_case);
+        env.add_instance("beta", 1_000_000_000, open_case);
+        let (_, base) = env.status_json(&["-i", "alpha", "status", "--json"], 0);
+        let base_state = json_u64(&base["instances"][0]["disk"]["stateBytes"]);
+        let (locked, open_bytes, hidden_bytes) = seed_seat_temp(&env, "alpha", "s-000001");
+        let expected_exact = base_state
+            .saturating_add(open_bytes)
+            .saturating_add(hidden_bytes);
+        (
+            env,
+            locked,
+            base_state.saturating_add(open_bytes),
+            expected_exact,
+        )
+    }
+
+    fn assert_partial_with_healthy_beta(
+        frame: &Value,
+        expected_partial: u64,
+        expected_turns: usize,
+    ) {
+        let alpha = &frame["instances"][0];
+        let beta = &frame["instances"][1];
+        assert_eq!(alpha["name"], "alpha");
+        assert!(alpha.get("error").is_none());
+        assert!(alpha.get("disk").is_none());
+        assert_eq!(
+            json_u64(&alpha["diskLowerBound"]["stateBytesAtLeast"]),
+            expected_partial
+        );
+        assert_eq!(alpha["diskLowerBound"]["overBudget"], Value::Null);
+        assert_eq!(alpha["diskLowerBound"]["reason"], REASON);
+        assert_eq!(beta["name"], "beta");
+        assert!(beta.get("error").is_none());
+        assert!(beta.get("disk").is_some());
+        assert_eq!(frame["yourTurn"].as_array().unwrap().len(), expected_turns);
+    }
+
+    #[test]
+    fn status_denied_real_watch_order_a_denial_before_start() {
+        let (env, locked, expected_partial, expected_exact) =
+            setup_watch_pair("real-watch-order-a");
+        let mut guard = ModeGuard::new();
+        guard.lock(&locked, 0o300);
+        assert!(fs::read_dir(&locked).is_err());
+        let mut trace = vec!["denial_applied"];
+
+        let mut watcher = env.spawn_status_watch(&["status", "--all", "--watch", "--json"]);
+        let first = watcher.read_frame();
+        assert_partial_with_healthy_beta(&first, expected_partial, 2);
+        trace.push("frame_partial_initial");
+
+        answer_manual_case(&env, "beta", "c-000001");
+        let after_beta = watcher
+            .read_frame_until(|d| d["yourTurn"].as_array().is_some_and(|rows| rows.len() == 1));
+        assert_partial_with_healthy_beta(&after_beta, expected_partial, 1);
+        trace.push("frame_beta_advanced");
+
+        guard.restore_all();
+        assert!(fs::read_dir(&locked).is_ok());
+        trace.push("restored");
+        let restored = watcher.read_frame_until(|d| d["instances"][0].get("disk").is_some());
+        assert!(restored["instances"][0].get("diskLowerBound").is_none());
+        assert_eq!(
+            json_u64(&restored["instances"][0]["disk"]["stateBytes"]),
+            expected_exact
+        );
+        trace.push("frame_exact_restored");
+        watcher.stop();
+        assert_eq!(
+            trace,
+            vec![
+                "denial_applied",
+                "frame_partial_initial",
+                "frame_beta_advanced",
+                "restored",
+                "frame_exact_restored",
+            ]
+        );
+
+        let tmp_root = env.state_dir("alpha").join("seat-roots/s-000001/tmp");
+        guard.lock(&tmp_root, 0o300);
+        let out = env
+            .telar(&env.outside)
+            .args(["-i", "alpha", "status", "--watch", "--json"])
+            .assert()
+            .code(1)
+            .get_output()
+            .clone();
+        let refusal: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(refusal["error"]["code"], "TRAIL_ERROR");
+    }
+
+    #[test]
+    fn status_denied_real_watch_order_b_denial_after_start() {
+        let (env, locked, expected_partial, expected_exact) =
+            setup_watch_pair("real-watch-order-b");
+        let mut guard = ModeGuard::new();
+        let mut trace = Vec::new();
+
+        let mut watcher = env.spawn_status_watch(&["status", "--all", "--watch", "--json"]);
+        let first = watcher.read_frame();
+        assert!(first["instances"][0].get("disk").is_some());
+        assert!(first["instances"][1].get("disk").is_some());
+        assert_eq!(first["yourTurn"].as_array().unwrap().len(), 2);
+        trace.push("frame_exact_initial");
+
+        guard.lock(&locked, 0o300);
+        assert!(fs::read_dir(&locked).is_err());
+        trace.push("denial_applied");
+        let partial =
+            watcher.read_frame_until(|d| d["instances"][0].get("diskLowerBound").is_some());
+        assert_partial_with_healthy_beta(&partial, expected_partial, 2);
+        trace.push("frame_partial_after_denial");
+
+        answer_manual_case(&env, "beta", "c-000001");
+        let after_beta = watcher
+            .read_frame_until(|d| d["yourTurn"].as_array().is_some_and(|rows| rows.len() == 1));
+        assert_partial_with_healthy_beta(&after_beta, expected_partial, 1);
+        trace.push("frame_beta_advanced");
+
+        guard.restore_all();
+        assert!(fs::read_dir(&locked).is_ok());
+        trace.push("restored");
+        let restored = watcher.read_frame_until(|d| d["instances"][0].get("disk").is_some());
+        assert!(restored["instances"][0].get("diskLowerBound").is_none());
+        assert_eq!(
+            json_u64(&restored["instances"][0]["disk"]["stateBytes"]),
+            expected_exact
+        );
+        trace.push("frame_exact_restored");
+        watcher.stop();
+        assert_eq!(
+            trace,
+            vec![
+                "frame_exact_initial",
+                "denial_applied",
+                "frame_partial_after_denial",
+                "frame_beta_advanced",
+                "restored",
+                "frame_exact_restored",
+            ]
+        );
     }
 }
