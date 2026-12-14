@@ -199,14 +199,16 @@ const LIMITED_STOPS = new Set([
 const RATE_LIMIT_RE =
   /rate[\s_-]?limit|too many requests|\b429\b|quota[\s_-]?exceeded|resource[\s_-]?exhausted|usage[\s_-]?limit/i;
 const PROVIDER_LIMIT_CODES = new Set([-32003, -32603]);
-const PROVIDER_LIMIT_RES = [
-  /^(?:Internal error: )?You['’]ve hit your weekly limit · resets (?=[^\r\n\u0085\u2028\u2029]*\S)[^\r\n\u0085\u2028\u2029]+$/,
-  /^(?:Internal error: )?You['’]ve hit your individual spend limit · run \/usage-credits to raise it, or visit https:\/\/claude\.ai\/admin-settings\/usage · your 5-hour limit resets (?:1[0-2]|[1-9])(?::[0-5]\d)?[ap]m \([A-Z][A-Za-z_]*(?:\/[A-Za-z0-9_+-]+)*\)$/,
-];
-const isProviderLimit = (code: number | undefined, msg: string | undefined): boolean =>
-  code !== undefined &&
-  PROVIDER_LIMIT_CODES.has(code) &&
-  PROVIDER_LIMIT_RES.some((re) => re.test(msg ?? ""));
+const WEEKLY_LIMIT_RE =
+  /^(?:Internal error: )?You['’]ve hit your weekly limit · resets (?=[^\r\n\u0085\u2028\u2029]*\S)[^\r\n\u0085\u2028\u2029]+$/;
+const SPEND_LIMIT_RE =
+  /^(Internal error: )?You['’]ve hit your individual spend limit · run \/usage-credits to raise it, or visit https:\/\/claude\.ai\/admin-settings\/usage · your 5-hour limit resets (?:1[0-2]|[1-9])(?::[0-5]\d)?[ap]m \([A-Z][A-Za-z_]*(?:\/[A-Za-z0-9_+-]+)*\)$/;
+function isProviderLimit(code: number | undefined, msg: string | undefined): boolean {
+  if (code === undefined || !PROVIDER_LIMIT_CODES.has(code)) return false;
+  if (WEEKLY_LIMIT_RE.test(msg ?? "")) return true;
+  const spend = SPEND_LIMIT_RE.exec(msg ?? "");
+  return spend !== null && (spend[1] !== undefined) === (code === -32603);
+}
 const RETRY_AFTER_RE = /retry[\s_-]?after[:=\s]+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)/i;
 
 function pickStr(rec: Rec | undefined, ...keys: string[]): string | undefined {

@@ -96,6 +96,11 @@ describe.each([
 });
 
 describe("acpRuntime weekly quota grammar", () => {
+  it("keeps the weekly banner on either wrapper and either code", () => {
+    expect(outcome(-32003, `Internal error: ${WEEKLY}`)).toMatchObject({ kind: "limited" });
+    expect(outcome(-32603, WEEKLY)).toMatchObject({ kind: "limited" });
+  });
+
   it("accepts any non-blank reset text and rejects negated or partial forms", () => {
     expect(outcome(-32003, "You've hit your weekly limit · resets Mon 9am (UTC)")).toMatchObject({
       kind: "limited",
@@ -124,6 +129,11 @@ describe("acpRuntime individual spend quota grammar", () => {
       expect(outcome(-32003, spend(reset)), reset).toMatchObject({ kind: "limited" });
     }
     expect(outcome(-32003, SPEND.replace("You've", "You’ve"))).toMatchObject({ kind: "limited" });
+  });
+
+  it("pairs the bare banner with -32003 and the wrapped banner with -32603 only", () => {
+    expect(outcome(-32003, `Internal error: ${SPEND}`)).toMatchObject({ kind: "failed" });
+    expect(outcome(-32603, SPEND)).toMatchObject({ kind: "failed" });
   });
 
   it("rejects partial, negated, relinked and ambiguous-time forms", () => {
