@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.45.0](https://github.com/aitoroses/telar/compare/v6.44.0...v6.45.0) (2026-12-14)
+
+
+### Features
+
+* **powers:** read-only retirement selection with pinned handles and a strict census (F2.2-A) ([#692](https://github.com/aitoroses/telar/issues/692)) ([ca1b0c7](https://github.com/aitoroses/telar/commit/ca1b0c76a4c61ef63d183df495aa1e600ad9c7c0))
+
 ## [6.44.0](https://github.com/aitoroses/telar/compare/v6.43.0...v6.44.0) (2026-12-14)
 
 
