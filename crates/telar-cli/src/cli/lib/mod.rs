@@ -25,10 +25,14 @@ mod config_update;
 mod configuration;
 mod context;
 mod conversation_auth;
+mod conversation_delivery;
 mod conversation_endpoint;
 mod conversation_focus;
 mod conversation_history;
+#[cfg(test)]
+mod conversation_history_test;
 mod conversation_host;
+mod conversation_lifecycle;
 mod conversation_wire;
 #[cfg(test)]
 mod crash_seam_test;
@@ -119,6 +123,9 @@ pub use self::conversation_auth::Binding;
 pub use self::conversation_endpoint::{ConversationEndpoint, Page, Paged, SnapshotSource};
 pub use self::conversation_focus::{FocusEnv, FocusTarget, request_focus};
 pub use self::conversation_host::{Authority, ConversationDriver, ConversationService};
+pub use self::conversation_lifecycle::{
+    ActivityEvent, AuthorityUpdate, LivePermissions, Permissions, StreamOwner,
+};
 pub use self::disk::{
     MeasuredDisk, ReclaimCandidate, ReclaimClass, ReclaimPlan, ReclaimRefusal, plan_reclaim,
 };

@@ -156,9 +156,20 @@ const KINDS: Readonly<Record<string, Ways>> = {
   reply: C([{ requestId: id, askId: id, text: id }]),
 };
 
+const revOf = (x: unknown) => (isRec(x) ? Number(x["revision"]) : Number.NaN);
+const orderedChanges = (xs: readonly unknown[]): xs is readonly ConversationItem[] =>
+  xs.every(item) && xs.every((x, i) => i === 0 || revOf(xs[i - 1]) <= revOf(x));
+
 export const readConversationItems = (v: unknown): readonly ConversationItem[] | undefined => {
   const copy = dense(v);
   return copy && orderedList(copy) ? Object.freeze(copy.map((x) => Object.freeze(x))) : undefined;
+};
+
+export const readConversationChanges = (v: unknown): readonly ConversationItem[] | undefined => {
+  const copy = dense(v);
+  return copy && orderedChanges(copy)
+    ? Object.freeze(copy.map((x) => Object.freeze(x)))
+    : undefined;
 };
 
 export const readConversationBinding = (v: unknown): ConversationBinding | undefined =>
