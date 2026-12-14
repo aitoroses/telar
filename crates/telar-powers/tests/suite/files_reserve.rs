@@ -1,12 +1,13 @@
 #[cfg(test)]
 mod tests {
     use std::env;
-    use std::fmt::Write as _;
-    use std::fs;
+    use std::fmt::{Debug, Write as _};
+    use std::fs::{self, File, TryLockError};
     use std::io::{self, Write};
     use std::os::unix::fs::{MetadataExt, symlink};
     use std::path::{Path, PathBuf};
     use std::{slice, str};
+    use telar_core::protocol::sha256_bytes_hex;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
     use telar_powers::files::{
         Anchor, Attempt, FilesPower, Outcome, Reservations, Reserve, RetireError,
@@ -64,6 +65,10 @@ mod tests {
         pairs.map(pair).collect()
     }
 
+    fn boxed<T: Debug + 'static>(guard: T) -> Box<dyn Debug> {
+        Box::new(guard)
+    }
+
     fn deferred<T>(result: &Result<T, RetireError>) -> bool {
         matches!(result, Err(RetireError::Deferred(_)))
     }
@@ -110,6 +115,25 @@ mod tests {
                 .collect();
             locks.sort();
             locks
+        }
+
+        fn lock(&self, relative: &str) -> File {
+            let root = self.out.to_str().unwrap().to_ascii_lowercase();
+            let key = format!("{root}\0{}", relative.to_ascii_lowercase());
+            let name = format!("path-{}", sha256_bytes_hex(key.as_bytes()));
+            File::open(self.state.join("reserve").join(name)).unwrap()
+        }
+
+        fn free(&self, relative: &str) -> bool {
+            match self.lock(relative).try_lock() {
+                Ok(()) => true,
+                Err(TryLockError::WouldBlock) => false,
+                Err(TryLockError::Error(err)) => panic!("{err}"),
+            }
+        }
+
+        fn shareable(&self, relative: &str) -> bool {
+            self.lock(relative).try_lock_shared().is_ok()
         }
 
         fn spawn(&self, op: &str, paths: &[&str], id: &str) -> Child {
@@ -176,13 +200,9 @@ mod tests {
             .split(',')
             .map(|p| reserve_in(Path::new(out), p, "k1"))
             .collect();
-        let held = match op {
-            "use" => owner
-                .try_use(&set, &attempt(id))
-                .map(|guard| format!("{guard:?}")),
-            _ => owner
-                .try_handoff(&set, id)
-                .map(|guard| format!("{guard:?}")),
+        let held: Result<Box<dyn Debug>, RetireError> = match op {
+            "use" => owner.try_use(&set, &attempt(id)).map(boxed),
+            _ => owner.try_handoff(&set, id).map(boxed),
         };
         let report = match &held {
             Ok(_) => "held".to_owned(),
@@ -196,18 +216,21 @@ mod tests {
         stdout.flush().unwrap();
         let mut rest = String::new();
         io::stdin().read_line(&mut rest).unwrap();
+        drop(held);
     }
 
     #[test]
     fn independent_users_share_a_path_and_a_handoff_waits_for_every_cleared_binding() {
         let fx = Fixture::new("reserve-share", &["a"]);
-        let mine = fx.owner.try_use(&fx.set(&["a"]), &attempt("t1")).unwrap();
         let theirs = fx.spawn("use", &["a"], "t2");
         assert_eq!(theirs.report, "held");
+        assert_eq!((fx.free("a"), fx.shareable("a")), (false, true));
+        let mine = fx.owner.try_use(&fx.set(&["a"]), &attempt("t1")).unwrap();
         assert_eq!(fx.spawn("handoff", &["a"], "op1").report, "deferred");
         assert!(deferred(&fx.owner.try_handoff(&fx.set(&["a"]), "op1")));
         theirs.kill();
         drop(mine);
+        assert!(fx.free("a"));
         assert!(deferred(&fx.owner.try_handoff(&fx.set(&["a"]), "op1")));
         let seen = fx.reopened().observe().unwrap();
         let attempts: Vec<_> = seen.uses().iter().map(|b| b.attempt.as_str()).collect();
@@ -216,6 +239,7 @@ mod tests {
         assert!(deferred(&fx.owner.try_handoff(&fx.set(&["a"]), "op1")));
         fx.owner.clear(&fx.owner.observe().unwrap(), "t2").unwrap();
         let handoff = fx.owner.try_handoff(&fx.set(&["a"]), "op1").unwrap();
+        assert!(!fx.shareable("a"));
         assert_eq!(fx.spawn("use", &["a"], "t3").report, "deferred");
         handoff
             .resolve(&fx.owner.observe().unwrap(), Outcome::Aborted)
@@ -256,6 +280,33 @@ mod tests {
             .collect();
         assert_eq!(names, ["op-ab", "op-c"]);
         assert_eq!(seen.pending()[0].paths.len(), 2);
+    }
+
+    #[test]
+    fn a_set_whose_last_lock_is_held_elsewhere_unwinds_every_earlier_lock() {
+        let fx = Fixture::new("reserve-unwind", &["a", "b", "c"]);
+        let outside = fx.lock("c");
+        outside.try_lock().unwrap();
+        let before = fx.owner.observe().unwrap();
+        for (op, order) in [("use", ["c", "a"]), ("handoff", ["a", "c"])] {
+            let child = fx.spawn(op, &order, "x1");
+            assert_eq!(child.report, "deferred", "{op}");
+            assert!(fx.free("a"), "{op} kept a lock while alive");
+            child.exit();
+            let mine = fx.owner.try_use(&fx.set(&order), &attempt("x2"));
+            assert!(deferred(&mine), "{mine:?}");
+            assert!(fx.free("a"));
+        }
+        let after = fx.owner.observe().unwrap();
+        assert_eq!(
+            (after.revision(), after.uses(), after.pending()),
+            (before.revision(), before.uses(), before.pending())
+        );
+        drop(outside);
+        let child = fx.spawn("handoff", &["a", "c"], "op1");
+        assert_eq!(child.report, "held");
+        assert_eq!((fx.shareable("a"), fx.shareable("c")), (false, false));
+        child.exit();
     }
 
     #[test]

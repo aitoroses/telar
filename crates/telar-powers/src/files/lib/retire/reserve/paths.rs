@@ -1,15 +1,22 @@
 use super::super::census::{Ident, ancestry, open_dir};
 use super::super::{Checked, MAX_KEY, MAX_RELATIVE, bounded, open_root, portable};
-use super::state::{PathRow, State, fold};
-use super::store::{Share, Txn, reach};
+use super::codec::{Dec, Enc};
+use super::state::{MAX_PATHS, PathRow, State, TOKEN, fold};
+use super::store::{Share, Txn, reach, read_all};
 use super::{Outcome, Reserve};
-use crate::files::RetireError::{Conflict, Deferred, Invalid, Rejected};
+use crate::files::RetireError::{Conflict, Deferred, Invalid, Io, Rejected};
+use crate::files::fresh_nonce;
 use std::ffi::OsStr;
 use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use telar_core::protocol::sha256_bytes_hex;
 
+const LOCK: &str = "telar.reserve.lock/1";
+const MAX_LOCK: u64 = 16_384;
+
 type Picked<'s> = Vec<(usize, &'s str)>;
+type Locks = Checked<Vec<File>>;
 
 #[derive(Debug)]
 struct Walk {
@@ -74,7 +81,48 @@ fn lock_name(row: &PathRow) -> String {
     )
 }
 
-pub(super) fn enroll(txn: &mut Txn, set: &[Reserve]) -> Checked<()> {
+fn lock_record(nonce: &[u8], row: &PathRow, token: &[u8]) -> Vec<u8> {
+    let (root, relative) = fold(&row.root, &row.relative);
+    let mut enc = Enc::new(LOCK);
+    enc.bytes(nonce)
+        .text(&root)
+        .text(&relative)
+        .bytes(token)
+        .seal()
+}
+
+fn lock_token(raw: &[u8], nonce: &[u8], row: &PathRow) -> Checked<Vec<u8>> {
+    let mut dec = Dec::open(raw, LOCK)?;
+    let (root, relative) = fold(&row.root, &row.relative);
+    let owner = (
+        dec.bytes(TOKEN)?.to_vec(),
+        dec.text(MAX_KEY)?,
+        dec.text(MAX_KEY)?,
+    );
+    let token = dec.bytes(TOKEN)?.to_vec();
+    dec.end()?;
+    if owner != (nonce.to_vec(), root, relative) || token.len() != TOKEN {
+        return Err(Rejected("a path lock belongs elsewhere"));
+    }
+    Ok(token)
+}
+
+fn lock_of(txn: &Txn, row: &mut PathRow, nonce: &[u8]) -> Checked<()> {
+    let (file, lock) = txn.lock_file(&lock_name(row))?;
+    let raw = read_all(&file, MAX_LOCK)?;
+    row.token = if raw.is_empty() {
+        let token = fresh_nonce().map_err(|err| Io(err.to_string()))?.to_vec();
+        file.write_all_at(&lock_record(nonce, row, &token), 0)?;
+        file.sync_all()?;
+        token
+    } else {
+        lock_token(&raw, nonce, row)?
+    };
+    row.lock = lock;
+    reach("lock-created")
+}
+
+pub(super) fn enroll(txn: &mut Txn, set: &[Reserve], nonce: &[u8]) -> Checked<()> {
     let mut walks = Vec::new();
     for row in &txn.state.paths {
         walks.push(verify(row, &row.chain)?);
@@ -92,23 +140,25 @@ pub(super) fn enroll(txn: &mut Txn, set: &[Reserve]) -> Checked<()> {
         let seen = walk(root, &item.relative)?;
         let (root, relative) = (root.to_owned(), item.relative.clone());
         let (root_id, mount, chain) = (seen.root, seen.mount, seen.chain.clone());
-        let lock = Ident(0, 0);
-        let generation = 0;
+        let (lock, token, generation) = (Ident(0, 0), Vec::new(), 0);
         rows.push(PathRow {
             root,
             relative,
             root_id,
             mount,
             lock,
+            token,
             generation,
             chain,
         });
         walks.push(seen);
     }
+    if rows.len() > MAX_PATHS {
+        return Err(Rejected("a reservation record exceeds its bounds"));
+    }
     separate(&rows, &walks, &ancestry(&txn.dir)?)?;
     for row in rows.iter_mut().skip(txn.state.paths.len()) {
-        row.lock = txn.lock_file(&lock_name(row))?;
-        reach("lock-created")?;
+        lock_of(txn, row, nonce)?;
     }
     txn.state.paths = rows;
     Ok(())
@@ -173,7 +223,7 @@ pub(super) fn pick<'s>(state: &State, set: &'s [Reserve]) -> Checked<Picked<'s>>
     Ok(picked)
 }
 
-pub(super) fn admit(txn: &mut Txn, picked: &[usize], share: Share) -> Checked<Vec<File>> {
+pub(super) fn admit(txn: &mut Txn, picked: &[usize], share: Share, nonce: &[u8]) -> Locks {
     let state = &txn.state;
     let touches = |path| state.row(path).is_ok_and(|at| picked.contains(&at));
     if state.pending.iter().flat_map(|p| &p.paths).any(touches) {
@@ -182,23 +232,28 @@ pub(super) fn admit(txn: &mut Txn, picked: &[usize], share: Share) -> Checked<Ve
     if share == Share::Exclusive && state.uses.iter().any(|b| touches(&b.path)) {
         return Err(Deferred("a reserved path has outstanding uses"));
     }
-    let held = hold(txn, picked, share)?;
-    for at in picked {
-        let row = txn
-            .state
-            .paths
-            .get_mut(*at)
-            .ok_or(Deferred("a row vanished"))?;
-        row.chain = verify(row, &row.chain)?.chain;
-    }
+    let held = hold(txn, picked, share, nonce)?;
+    establish(&mut txn.state, picked)?;
     Ok(held)
 }
 
-pub(super) fn hold(txn: &Txn, rows: &[usize], share: Share) -> Checked<Vec<File>> {
+pub(super) fn establish(state: &mut State, rows: &[usize]) -> Checked<()> {
+    for at in rows {
+        let row = state.paths.get_mut(*at).ok_or(Deferred("a row vanished"))?;
+        row.chain = verify(row, &row.chain)?.chain;
+    }
+    Ok(())
+}
+
+pub(super) fn hold(txn: &Txn, rows: &[usize], share: Share, nonce: &[u8]) -> Locks {
     let mut held = Vec::new();
     for at in rows {
         let row = txn.state.paths.get(*at).ok_or(Deferred("a row vanished"))?;
-        held.push(txn.hold(&lock_name(row), row.lock, share)?);
+        let file = txn.hold(&lock_name(row), row.lock, share)?;
+        if read_all(&file, MAX_LOCK)? != lock_record(nonce, row, &row.token) {
+            return Err(Rejected("a path lock is malformed or replaced"));
+        }
+        held.push(file);
     }
     Ok(held)
 }

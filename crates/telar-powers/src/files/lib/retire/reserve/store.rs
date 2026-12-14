@@ -151,6 +151,9 @@ impl Txn {
             .ok_or(Deferred("revision overflow"))?;
         let next = usize::from(self.active == 0);
         let raw = self.state.encode(anchor, revision);
+        if u64::try_from(raw.len()).map_or(true, |len| len > MAX_SNAPSHOT) {
+            return Err(Rejected("a reservation record exceeds its bounds"));
+        }
         let slot = self.slots.get(next).ok_or(Deferred(MAGIC))?;
         slot.set_len(0)?;
         slot.write_all_at(&raw, 0)?;
@@ -171,10 +174,10 @@ impl Txn {
         Ok(())
     }
 
-    pub(super) fn lock_file(&self, name: &str) -> Checked<Ident> {
+    pub(super) fn lock_file(&self, name: &str) -> Checked<(File, Ident)> {
         match make(&self.dir, name) {
-            Ok(file) => Ok(Node::of(&file)?.ident),
-            Err(Errno::EXIST) => open_private(&self.dir, name, self.mount).map(|(_, id)| id),
+            Ok(file) => Node::of(&file).map(|node| (file, node.ident)),
+            Err(Errno::EXIST) => open_private(&self.dir, name, self.mount),
             Err(err) => Err(err.into()),
         }
     }
@@ -233,7 +236,7 @@ fn lock(file: &File, share: Share) -> Checked<()> {
     }
 }
 
-fn read_all(file: &File, max: u64) -> Checked<Vec<u8>> {
+pub(super) fn read_all(file: &File, max: u64) -> Checked<Vec<u8>> {
     let len = file.metadata()?.len();
     if len > max {
         return Err(Rejected("a reservation record exceeds its bounds"));

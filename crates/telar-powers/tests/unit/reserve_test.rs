@@ -1,6 +1,6 @@
 use super::super::census::Ident;
 use super::codec::{Dec, Enc};
-use super::state::{PathRow, State};
+use super::state::{PathRow, State, fold};
 use super::store::{STOP, begin};
 use super::{Anchor, Attempt, Binding, Outcome, Pending, Reservations, Reserve, ReservedPath};
 use crate::files::{FilesPower, RetireError};
@@ -8,6 +8,7 @@ use core::fmt::Debug;
 use std::fs::{self, OpenOptions, Permissions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use telar_core::protocol::sha256_bytes_hex;
 use telar_core::world::{GrantIssuer, PowerKind};
 use telar_scratch::{Scratch, scratch};
 
@@ -52,7 +53,13 @@ fn row(relative: &str) -> PathRow {
         relative: relative.to_owned(),
         root_id: Ident(1, 2),
         mount: 3,
-        lock: Ident(1, relative.bytes().map(u64::from).sum()),
+        lock: Ident(
+            1,
+            relative
+                .bytes()
+                .fold(7, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b))),
+        ),
+        token: vec![7; 32],
         generation: 0,
         chain: vec![Ident(1, 9)],
     }
@@ -69,6 +76,7 @@ fn reserved(relative: &str) -> ReservedPath {
 fn binding(attempt: &str, relative: &str) -> Binding {
     Binding {
         attempt: attempt.to_owned(),
+        grant: "g".to_owned(),
         path: reserved(relative),
         key: "k".to_owned(),
         seat: "s-1".to_owned(),
@@ -83,6 +91,7 @@ fn sample() -> State {
         uses: vec![binding("t1", "a")],
         pending: vec![Pending {
             operation: "op1".to_owned(),
+            grant: "g".to_owned(),
             paths: vec![reserved("bb")],
         }],
     }
@@ -432,4 +441,178 @@ fn a_clear_stopped_before_its_record_keeps_the_binding() {
     assert_eq!(observed(&state, &anchor).1.uses.len(), 1);
     owner.clear(&seen, "t1").unwrap();
     assert_eq!(observed(&state, &anchor).1.uses, []);
+}
+
+fn bounds_cases() -> Vec<(&'static str, State)> {
+    let named = |n: usize| (0..n).map(|i| row(&format!("p{i:03}"))).collect::<Vec<_>>();
+    let paths = State {
+        paths: named(257),
+        ..State::default()
+    };
+    let mut uses = sample();
+    uses.uses = (0..4097)
+        .map(|i| binding(&format!("t{i:05}"), "a"))
+        .collect();
+    let pending = State {
+        paths: named(65),
+        uses: Vec::new(),
+        pending: (0..65)
+            .map(|i| Pending {
+                operation: format!("op{i:03}"),
+                grant: "g".to_owned(),
+                paths: vec![ReservedPath {
+                    relative: format!("p{i:03}"),
+                    ..reserved("a")
+                }],
+            })
+            .collect(),
+    };
+    let mut chain = sample();
+    chain.paths[0].chain = vec![Ident(1, 9); 513];
+    let mut token = sample();
+    token.paths[0].token.pop();
+    let mut bytes = sample();
+    bytes.uses = (0..1100)
+        .map(|i| Binding {
+            key: "k".repeat(4096),
+            ..binding(&format!("t{i:05}"), "a")
+        })
+        .collect();
+    vec![
+        ("paths", paths),
+        ("uses", uses),
+        ("pending", pending),
+        ("chain", chain),
+        ("token", token),
+        ("bytes", bytes),
+    ]
+}
+
+#[test]
+fn a_state_past_any_bound_is_never_published() {
+    let (state, owner, anchor) = enrolled("reserve-bounds");
+    commit(&owner, sample()).unwrap();
+    let before = listing(&state);
+    for (name, bad) in bounds_cases() {
+        let refused = commit(&owner, bad).unwrap_err();
+        assert!(
+            matches!(refused, RetireError::Rejected(_)),
+            "{name}: {refused:?}"
+        );
+    }
+    assert_eq!(listing(&state), before);
+    assert_eq!(observed(&state, &anchor), (2, sample()));
+}
+
+fn lock_path(state: &Path, out: &Path, relative: &str) -> PathBuf {
+    let (root, relative) = fold(out.to_str().unwrap(), relative);
+    let name = sha256_bytes_hex(format!("{root}\0{relative}").as_bytes());
+    dir(state).join(format!("path-{name}"))
+}
+
+fn private(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn an_empty_guard_is_inert_and_a_stale_guard_cannot_touch_a_reused_attempt() {
+    let (state, owner, anchor) = enrolled("reserve-inert");
+    let out = scratch("reserve-inert-out").unwrap();
+    owner.extend(&out_set(&out, &["a", "b"])).unwrap();
+    let empty_use = owner.try_use(&[], &attempt("t1")).unwrap();
+    let empty_handoff = owner.try_handoff(&[], "op1").unwrap();
+    let old_guard = owner
+        .try_use(&out_set(&out, &["a"]), &attempt("t1"))
+        .unwrap();
+    let handoff = owner.try_handoff(&out_set(&out, &["b"]), "op1").unwrap();
+    let before = observed(&state, &anchor);
+    let seen = owner.observe().unwrap();
+    empty_use.associate("forged").unwrap();
+    empty_use.finish(&seen).unwrap();
+    empty_handoff.resolve(&seen, Outcome::Transferred).unwrap();
+    assert_eq!(observed(&state, &anchor), before);
+    owner.clear(&seen, "t1").unwrap();
+    let fresh = owner
+        .try_use(&out_set(&out, &["a"]), &attempt("t1"))
+        .unwrap();
+    let later = owner.observe().unwrap();
+    let forged = old_guard.associate("forged").unwrap_err();
+    let refused = [forged, old_guard.finish(&later).unwrap_err()];
+    assert!(
+        refused
+            .iter()
+            .all(|e| matches!(e, RetireError::Conflict(_))),
+        "{refused:?}"
+    );
+    assert_eq!(observed(&state, &anchor).1, later.state);
+    fresh.associate("ok").unwrap();
+    handoff
+        .resolve(&owner.observe().unwrap(), Outcome::Aborted)
+        .unwrap();
+    assert_eq!(owner.observe().unwrap().uses()[0].evidence, "ok");
+}
+
+#[test]
+fn a_leaf_created_under_a_use_is_recorded_and_its_replacement_refused() {
+    let (_state, owner, _anchor) = enrolled("reserve-leaf");
+    let out = scratch("reserve-leaf-out").unwrap();
+    owner.extend(&out_set(&out, &["a", "b"])).unwrap();
+    let finished = owner
+        .try_use(&out_set(&out, &["a"]), &attempt("t1"))
+        .unwrap();
+    let live = owner
+        .try_use(&out_set(&out, &["b"]), &attempt("t2"))
+        .unwrap();
+    for leaf in ["a", "b"] {
+        fs::create_dir(out.join(leaf)).unwrap();
+    }
+    finished.finish(&owner.observe().unwrap()).unwrap();
+    live.associate("ev").unwrap();
+    for leaf in ["a", "b"] {
+        fs::rename(out.join(leaf), out.join(format!("{leaf}-old"))).unwrap();
+        fs::create_dir(out.join(leaf)).unwrap();
+        let again = owner.try_use(&out_set(&out, &[leaf]), &attempt("t3"));
+        assert!(
+            matches!(again, Err(RetireError::Conflict(_))),
+            "{leaf}: {again:?}"
+        );
+    }
+    let refused = live.finish(&owner.observe().unwrap()).unwrap_err();
+    assert!(matches!(refused, RetireError::Conflict(_)), "{refused:?}");
+}
+
+#[test]
+fn a_lock_file_must_carry_its_own_record() {
+    let (state, owner, anchor) = enrolled("reserve-lock-record");
+    let out = scratch("reserve-lock-record-out").unwrap();
+    private(&lock_path(&state, &out, "a"), b"");
+    private(&lock_path(&state, &out, "b"), b"garbage");
+    owner.extend(&out_set(&out, &["a"])).unwrap();
+    let before = observed(&state, &anchor);
+    let orphan = owner.extend(&out_set(&out, &["b"])).unwrap_err();
+    assert!(matches!(orphan, RetireError::Rejected(_)), "{orphan:?}");
+    assert_eq!(observed(&state, &anchor), before);
+    let lock = lock_path(&state, &out, "a");
+    let record = fs::read(&lock).unwrap();
+    assert!(record.len() > 64);
+    fs::write(&lock, b"garbage").unwrap();
+    let malformed = owner
+        .try_use(&out_set(&out, &["a"]), &attempt("t1"))
+        .unwrap_err();
+    let held = fs::File::open(&lock).unwrap();
+    fs::remove_file(&lock).unwrap();
+    private(&lock, &record);
+    let replaced = owner
+        .try_use(&out_set(&out, &["a"]), &attempt("t1"))
+        .unwrap_err();
+    let refused = [malformed, replaced];
+    assert!(
+        refused
+            .iter()
+            .all(|e| matches!(e, RetireError::Rejected(_))),
+        "{refused:?}"
+    );
+    assert_eq!(observed(&state, &anchor), before);
+    drop(held);
 }
