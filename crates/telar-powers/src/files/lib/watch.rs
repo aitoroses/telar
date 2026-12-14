@@ -332,11 +332,10 @@ fn watch_err(err: &notify::Error) -> FilesError {
 #[cfg(test)]
 mod tests {
     use super::{
-        WatchChange, dispatch_dirty_event, dispatch_file_event, dispatch_tree_event,
-        matches_file_event, matches_json_dir_event,
+        WatchChange, dispatch_file_event, dispatch_tree_event, matches_file_event,
+        matches_json_dir_event,
     };
-    use core::sync::atomic::{AtomicBool, Ordering};
-    use notify::event::{AccessKind, AccessMode, DataChange, Flag, ModifyKind};
+    use notify::event::{AccessKind, AccessMode, DataChange, ModifyKind};
     use notify::{Event, EventKind};
     use std::ffi::OsString;
     use std::path::PathBuf;
@@ -420,6 +419,10 @@ mod tests {
 
     #[test]
     fn dirty_event_coalesces_burst_into_one_flag_and_ignores_reads_and_siblings() {
+        use super::dispatch_dirty_event;
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use notify::event::Flag;
+
         let (names, target) = (
             vec![OsString::from("history.jsonl")],
             PathBuf::from("data/history.jsonl"),
