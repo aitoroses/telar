@@ -1,6 +1,7 @@
 use super::{
     FilesError, canonical_root_if_present, parse_relative_path, walk_existing_without_symlinks,
 };
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -183,6 +184,40 @@ fn sum_dir_entries(
     sum_read_dir(entries, work, stack, allow_denied)
 }
 
+pub(super) fn is_searchable_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let Ok(dot) = fs::symlink_metadata(path.join(".")) else {
+        return false;
+    };
+    same_dir_identity(&meta, &dot)
+}
+
+#[cfg(unix)]
+fn same_dir_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+const fn same_dir_identity(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
+    true
+}
+
+pub(super) fn allow_child_meta_denial(
+    parent_abs: &Path,
+    parent_rel: &Path,
+    name: &OsStr,
+    allow_denied: &impl Fn(&Path) -> bool,
+) -> bool {
+    allow_denied(parent_rel)
+        || (allow_denied(&parent_rel.join(name)) && is_searchable_dir(parent_abs))
+}
+
 fn sum_read_dir(
     entries: fs::ReadDir,
     work: &DirWork,
@@ -205,12 +240,17 @@ fn sum_read_dir(
         let meta = match entry.metadata() {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                if allow_denied(&work.rel.join(entry.file_name())) {
-                    subtotal.incomplete = true;
-                    continue;
-                }
-                return Err(io(err));
+            Err(err)
+                if err.kind() == ErrorKind::PermissionDenied
+                    && allow_child_meta_denial(
+                        &work.abs,
+                        &work.rel,
+                        &entry.file_name(),
+                        allow_denied,
+                    ) =>
+            {
+                subtotal.incomplete = true;
+                continue;
             }
             Err(err) => return Err(io(err)),
         };

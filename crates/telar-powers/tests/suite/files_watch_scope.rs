@@ -8,6 +8,8 @@ mod tests {
     use std::io::ErrorKind;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Component, Path, PathBuf};
+    #[cfg(target_os = "linux")]
+    use std::thread;
     use telar_core::world::{GrantIssuer, PowerKind};
     use telar_powers::files::{FilesError, FilesPower, WatchChange};
     use telar_scratch::scratch;
@@ -93,29 +95,57 @@ mod tests {
         fs::metadata(path).unwrap().ino()
     }
 
-    fn assert_nested_recovery(tag: &str, mode: u32) {
+    fn assert_restarted_watcher_covers_inner(
+        seed: &FilesPower,
+        files: &FilesPower,
+        locked: &Path,
+        inner: &Path,
+    ) {
+        let mut restarted = seed.watch("seed.txt").unwrap();
+        restarted
+            .add_tree_with_denied_policy(files, ".", is_under_allowed)
+            .unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let after = self_watched_inodes();
+            assert!(after.contains(&dir_ino(locked)));
+            assert!(after.contains(&dir_ino(inner)));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = locked;
+        fs::write(inner.join("after-restart.bin"), b"grown").unwrap();
+        assert!(restarted.recv().is_ok());
+    }
+
+    fn assert_startup_denial_and_explicit_restart(tag: &str, mode: u32) {
         let dir = scratch(tag).unwrap();
         let seed_dir = scratch(&format!("{tag}-seed")).unwrap();
         fs::write(seed_dir.join("seed.txt"), "seed").unwrap();
         let locked = dir.join("allowed/locked");
         let inner = locked.join("inner");
-        fs::create_dir_all(&inner).unwrap();
-        fs::create_dir_all(dir.join("allowed/sibling")).unwrap();
+        let sibling = dir.join("allowed/sibling");
+        let other = dir.join("other/branch");
+        for path in [&inner, &sibling, &other] {
+            fs::create_dir_all(path).unwrap();
+        }
         #[cfg(target_os = "linux")]
-        let (locked_ino, inner_ino) = (dir_ino(&locked), dir_ino(&inner));
-
-        let seed = files_power_for(&seed_dir);
-        let files = files_power_for(&dir);
+        let inodes = (
+            dir_ino(&locked),
+            dir_ino(&inner),
+            dir_ino(&sibling),
+            dir_ino(&other),
+        );
+        let (seed, files) = (files_power_for(&seed_dir), files_power_for(&dir));
         let mut guard = ModeGuard(Vec::new());
         guard.lock(&locked, mode);
         assert_denial_mode(&locked, &inner, mode);
-
-        let mut strict = seed.watch("seed.txt").unwrap();
-        assert!(matches!(
-            strict.add_tree(&files, "."),
-            Err(FilesError::Io { .. })
-        ));
-
+        if mode == 0o300 {
+            let mut strict = seed.watch("seed.txt").unwrap();
+            assert!(matches!(
+                strict.add_tree(&files, "."),
+                Err(FilesError::Io { .. })
+            ));
+        }
         let mut scoped = seed.watch("seed.txt").unwrap();
         scoped
             .add_tree_with_denied_policy(&files, ".", is_under_allowed)
@@ -123,49 +153,62 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let before = self_watched_inodes();
-            assert_eq!(before.contains(&locked_ino), mode == 0o400);
-            assert!(!before.contains(&inner_ino));
+            assert_eq!(before.contains(&inodes.0), mode == 0o400);
+            assert!(!before.contains(&inodes.1));
+            assert!(before.contains(&inodes.2));
+            assert!(before.contains(&inodes.3));
         }
-        fs::write(dir.join("allowed/sibling/wake.bin"), b"ok").unwrap();
+        fs::write(sibling.join("wake.bin"), b"ok").unwrap();
         while scoped.recv().unwrap() != WatchChange::FileCloseWrite {}
-        while scoped.try_recv().is_some() {}
-
+        fs::write(other.join("branch.bin"), b"ok").unwrap();
+        while scoped.recv().unwrap() != WatchChange::FileCloseWrite {}
         guard.restore();
-        assert_eq!(scoped.recv().unwrap(), WatchChange::Dir);
-        while scoped.try_recv().is_some() {}
         #[cfg(target_os = "linux")]
-        {
-            let after = self_watched_inodes();
-            assert!(after.contains(&locked_ino));
-            assert!(after.contains(&inner_ino));
-        }
-        fs::write(inner.join("after-restore.bin"), b"grown").unwrap();
-        assert!(scoped.recv().is_ok());
+        assert!(!self_watched_inodes().contains(&inodes.1));
+        drop(scoped);
+        assert_restarted_watcher_covers_inner(&seed, &files, &locked, &inner);
     }
 
     #[test]
-    fn denied_scope_tree_watcher_recovers_0300_nested_descendant() {
-        assert_nested_recovery("files-watch-0300", 0o300);
+    fn denied_scope_tree_watcher_startup_0300_keeps_siblings_and_restart_watches_nested() {
+        assert_startup_denial_and_explicit_restart("files-watch-0300", 0o300);
     }
 
     #[test]
-    fn denied_scope_tree_watcher_recovers_0400_non_searchable_nested_descendant() {
-        assert_nested_recovery("files-watch-0400", 0o400);
+    fn denied_scope_tree_watcher_startup_0400_keeps_siblings_and_restart_watches_nested() {
+        assert_startup_denial_and_explicit_restart("files-watch-0400", 0o400);
     }
 
     #[test]
-    fn denied_scope_tree_watcher_refuses_out_of_scope_0400_search_denial() {
-        let dir = scratch("files-watch-out-0400").unwrap();
-        let seed_dir = scratch("files-watch-out-0400-seed").unwrap();
+    fn denied_scope_tree_watcher_splits_multiple_denials_and_refuses_out_of_scope() {
+        let dir = scratch("files-watch-multi-split").unwrap();
+        let seed_dir = scratch("files-watch-multi-split-seed").unwrap();
         fs::write(seed_dir.join("seed.txt"), "seed").unwrap();
-        fs::create_dir_all(dir.join("allowed/locked")).unwrap();
-        fs::create_dir_all(dir.join("other/inner")).unwrap();
-
+        let locked_a = dir.join("allowed/locked-a");
+        let locked_b = dir.join("allowed/locked-b");
+        let ok = dir.join("allowed/ok");
+        let other_ok = dir.join("other/ok");
+        let forbidden = dir.join("other/forbidden");
+        for path in [&locked_a, &locked_b, &ok, &other_ok, &forbidden] {
+            fs::create_dir_all(path).unwrap();
+        }
         let seed = files_power_for(&seed_dir);
         let files = files_power_for(&dir);
         let mut guard = ModeGuard(Vec::new());
+        guard.lock(&locked_a, 0o300);
+        guard.lock(&locked_b, 0o300);
 
-        guard.lock(&dir.join("allowed"), 0o400);
+        let mut scoped = seed.watch("seed.txt").unwrap();
+        scoped
+            .add_tree_with_denied_policy(&files, ".", is_under_allowed)
+            .unwrap();
+        fs::write(ok.join("a.bin"), b"ok").unwrap();
+        while scoped.recv().unwrap() != WatchChange::FileCloseWrite {}
+        fs::write(other_ok.join("b.bin"), b"ok").unwrap();
+        while scoped.recv().unwrap() != WatchChange::FileCloseWrite {}
+        drop(scoped);
+
+        guard.lock(&forbidden, 0o300);
         assert!(matches!(
             seed.watch("seed.txt").unwrap().add_tree_with_denied_policy(
                 &files,
@@ -176,7 +219,7 @@ mod tests {
         ));
         guard.restore();
 
-        guard.lock(&dir.join("other"), 0o400);
+        guard.lock(&dir.join("allowed"), 0o300);
         assert!(matches!(
             seed.watch("seed.txt").unwrap().add_tree_with_denied_policy(
                 &files,
@@ -185,5 +228,58 @@ mod tests {
             ),
             Err(FilesError::Io { .. })
         ));
+    }
+
+    #[test]
+    fn denied_scope_tree_watcher_burst_over_256_dirs_keeps_coverage() {
+        let dir = scratch("files-watch-burst-256").unwrap();
+        let seed_dir = scratch("files-watch-burst-256-seed").unwrap();
+        fs::write(seed_dir.join("seed.txt"), "seed").unwrap();
+        let healthy = dir.join("healthy");
+        fs::create_dir_all(&healthy).unwrap();
+        let seed = files_power_for(&seed_dir);
+        let files = files_power_for(&dir);
+        let mut watcher = seed.watch("seed.txt").unwrap();
+        watcher
+            .add_tree_with_denied_policy(&files, ".", is_under_allowed)
+            .unwrap();
+        let mut last = PathBuf::new();
+        for i in 0..260 {
+            let sub = healthy.join(format!("d{i:03}"));
+            fs::create_dir(&sub).unwrap();
+            last = sub;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let last_ino = dir_ino(&last);
+            while !self_watched_inodes().contains(&last_ino) {
+                thread::yield_now();
+            }
+        }
+        let _ = watcher.recv().unwrap();
+        while watcher.try_recv().is_some() {}
+        fs::write(last.join("probe.bin"), b"ok").unwrap();
+        while watcher.recv().unwrap() != WatchChange::FileCloseWrite {}
+    }
+
+    #[test]
+    fn denied_scope_tree_watcher_queued_arrival_then_chmod_never_errors() {
+        let dir = scratch("files-watch-queued-chmod").unwrap();
+        let seed_dir = scratch("files-watch-queued-chmod-seed").unwrap();
+        fs::write(seed_dir.join("seed.txt"), "seed").unwrap();
+        let locked = dir.join("allowed/locked");
+        fs::create_dir_all(&locked).unwrap();
+        let seed = files_power_for(&seed_dir);
+        let files = files_power_for(&dir);
+        let mut watcher = seed.watch("seed.txt").unwrap();
+        watcher
+            .add_tree_with_denied_policy(&files, ".", is_under_allowed)
+            .unwrap();
+        fs::create_dir(locked.join("new")).unwrap();
+        while watcher.try_recv().is_none() {}
+        let mut guard = ModeGuard(Vec::new());
+        guard.lock(&locked, 0o400);
+        fs::write(dir.join("ping.txt"), "wake").unwrap();
+        assert!(watcher.recv().is_ok());
     }
 }

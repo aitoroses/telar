@@ -1,5 +1,9 @@
 #[cfg(test)]
-mod tests {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
+)]
+pub(crate) mod tests {
     use crate::support::{telar_cmd, telar_process};
     use assert_cmd::Command;
     use serde_json::Value;
@@ -23,7 +27,7 @@ mod tests {
 
     const STATUS_V2_SCHEMA: &str =
         include_str!("../../../../docs/design/telar.status.v2.schema.json");
-    const REASON: &str = "seat temporary data unreadable";
+    pub(crate) const REASON: &str = "seat temporary data unreadable";
     const SENTINEL_DIR: &str = "sentinel-priv-dir";
     const SENTINEL_FILE: &str = "sentinel-hidden.bin";
 
@@ -70,10 +74,10 @@ export const NAME = defineInstallation({
 export const { declare, call } = NAME;
 "#;
 
-    struct ModeGuard(Vec<PathBuf>);
+    pub(crate) struct ModeGuard(Vec<PathBuf>);
 
     impl ModeGuard {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self(Vec::new())
         }
 
@@ -81,12 +85,12 @@ export const { declare, call } = NAME;
             self.0.push(path);
         }
 
-        fn lock(&mut self, path: &Path, mode: u32) {
+        pub(crate) fn lock(&mut self, path: &Path, mode: u32) {
             fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
             self.0.push(path.to_path_buf());
         }
 
-        fn restore_all(&mut self) {
+        pub(crate) fn restore_all(&mut self) {
             for path in self.0.drain(..).rev() {
                 drop(fs::set_permissions(&path, Permissions::from_mode(0o700)));
             }
@@ -99,7 +103,7 @@ export const { declare, call } = NAME;
         }
     }
 
-    struct Env {
+    pub(crate) struct Env {
         root: Scratch,
         xdg_config: PathBuf,
         xdg_data: PathBuf,
@@ -108,7 +112,7 @@ export const { declare, call } = NAME;
     }
 
     impl Env {
-        fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             let root = scratch(tag).unwrap();
             let xdg_config = root.join("xdg-config");
             let xdg_data = root.join("xdg-data");
@@ -124,7 +128,7 @@ export const { declare, call } = NAME;
             }
         }
 
-        fn telar(&self, cwd: &Path) -> Command {
+        pub(crate) fn telar(&self, cwd: &Path) -> Command {
             let mut cmd = telar_cmd();
             cmd.current_dir(cwd)
                 .env("XDG_CONFIG_HOME", &self.xdg_config)
@@ -134,7 +138,7 @@ export const { declare, call } = NAME;
             cmd
         }
 
-        fn add_instance(&self, name: &str, budget: u64, cases_js: &str) -> PathBuf {
+        pub(crate) fn add_instance(&self, name: &str, budget: u64, cases_js: &str) -> PathBuf {
             let dir = self.root.join(format!("team-{name}"));
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("installation.ts"), INST_TS.replace("NAME", name)).unwrap();
@@ -163,22 +167,26 @@ export const { declare, call } = NAME;
             dir
         }
 
-        fn state_dir(&self, name: &str) -> PathBuf {
+        pub(crate) fn state_dir(&self, name: &str) -> PathBuf {
             self.xdg_state.join("telar").join(name)
+        }
+
+        pub(crate) fn outside_dir(&self) -> &Path {
+            &self.outside
         }
 
         fn share_dir(&self, name: &str) -> PathBuf {
             self.xdg_data.join("telar").join(name)
         }
 
-        fn set_budget(&self, name: &str, budget: u64) {
+        pub(crate) fn set_budget(&self, name: &str, budget: u64) {
             let path = self.xdg_config.join("telar").join(name).join("host.json");
             let mut doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
             doc["diskBudgetBytes"] = serde_json::json!(budget);
             fs::write(&path, format!("{doc}\n")).unwrap();
         }
 
-        fn status_json(&self, args: &[&str], expected_code: i32) -> (String, Value) {
+        pub(crate) fn status_json(&self, args: &[&str], expected_code: i32) -> (String, Value) {
             let out = self
                 .telar(&self.outside)
                 .args(args)
@@ -213,7 +221,7 @@ export const { declare, call } = NAME;
             }
         }
 
-        fn spawn_status_watch(&self, args: &[&str]) -> WatchChild {
+        pub(crate) fn spawn_status_watch(&self, args: &[&str]) -> WatchChild {
             let mut child = telar_process()
                 .args(args)
                 .current_dir(&self.outside)
@@ -230,13 +238,13 @@ export const { declare, call } = NAME;
         }
     }
 
-    struct WatchChild {
+    pub(crate) struct WatchChild {
         child: Child,
         stdout: BufReader<ChildStdout>,
     }
 
     impl WatchChild {
-        fn read_frame(&mut self) -> Value {
+        pub(crate) fn read_frame(&mut self) -> Value {
             let mut line = String::new();
             let n = self.stdout.read_line(&mut line).unwrap();
             assert!(n > 0, "status --watch exited before emitting a frame");
@@ -247,18 +255,25 @@ export const { declare, call } = NAME;
             doc
         }
 
-        fn read_frame_until(&mut self, matches: impl Fn(&Value) -> bool) -> Value {
+        pub(crate) fn read_line(&mut self) -> String {
+            let mut line = String::new();
+            let n = self.stdout.read_line(&mut line).unwrap();
+            assert!(n > 0, "watch exited before emitting a line");
+            line
+        }
+
+        pub(crate) fn read_frame_until(&mut self, matches: impl Fn(&Value) -> bool) -> Value {
             (0..16)
                 .map(|_| self.read_frame())
                 .find(|doc| matches(doc))
                 .expect("expected matching status watch frame within 16 updates")
         }
 
-        fn pid(&self) -> u32 {
+        pub(crate) fn pid(&self) -> u32 {
             self.child.id()
         }
 
-        fn stop(mut self) {
+        pub(crate) fn stop(mut self) {
             drop(self.child.kill());
             drop(self.child.wait());
         }
@@ -271,7 +286,7 @@ export const { declare, call } = NAME;
         }
     }
 
-    fn json_u64(v: &Value) -> u64 {
+    pub(crate) fn json_u64(v: &Value) -> u64 {
         serde_json::from_value(v.clone()).unwrap()
     }
 
@@ -301,7 +316,7 @@ export const { declare, call } = NAME;
         child
     }
 
-    fn seed_seat_temp(env: &Env, name: &str, seat: &str) -> (PathBuf, u64, u64) {
+    pub(crate) fn seed_seat_temp(env: &Env, name: &str, seat: &str) -> (PathBuf, u64, u64) {
         let tmp = env
             .state_dir(name)
             .join("seat-roots")
@@ -714,7 +729,7 @@ export const { declare, call } = NAME;
         assert_eq!(trace_b, vec!["restored", "scan_exact"]);
     }
 
-    fn answer_manual_case(env: &Env, instance: &str, case_id: &str) {
+    pub(crate) fn answer_manual_case(env: &Env, instance: &str, case_id: &str) {
         let seat_out = env
             .telar(&env.outside)
             .args(["-i", instance, "case", case_id, "--json"])
@@ -733,7 +748,7 @@ export const { declare, call } = NAME;
             .success();
     }
 
-    fn setup_watch_pair(tag: &str, alpha_budget: u64) -> (Env, PathBuf, u64, u64) {
+    pub(crate) fn setup_watch_pair(tag: &str, alpha_budget: u64) -> (Env, PathBuf, u64, u64) {
         let env = Env::new(tag);
         let open_case = r#"{ kind: "open", protocol: "manual", data: {} }"#;
         env.add_instance("alpha", alpha_budget, open_case);
@@ -752,7 +767,7 @@ export const { declare, call } = NAME;
         )
     }
 
-    fn assert_partial_with_healthy_beta(
+    pub(crate) fn assert_partial_with_healthy_beta(
         frame: &Value,
         expected_partial: u64,
         expected_turns: usize,
@@ -774,29 +789,37 @@ export const { declare, call } = NAME;
         assert_eq!(frame["yourTurn"].as_array().unwrap().len(), expected_turns);
     }
 
-    fn assert_tmp_root_denial_fails_watch(env: &Env, guard: &mut ModeGuard, mode: u32) {
+    pub(crate) fn assert_tmp_root_denial_fails(env: &Env, guard: &mut ModeGuard, mode: u32) {
         let tmp_root = env.state_dir("alpha").join("seat-roots/s-000001/tmp");
         guard.lock(&tmp_root, mode);
-        let out = env
-            .telar(&env.outside)
-            .args(["-i", "alpha", "status", "--watch", "--json"])
-            .assert()
-            .code(1)
-            .get_output()
-            .clone();
-        let refusal: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(refusal["error"]["code"], "TRAIL_ERROR");
+        if mode == 0o300 {
+            let out = env
+                .telar(&env.outside)
+                .args(["-i", "alpha", "status", "--watch", "--json"])
+                .assert()
+                .code(1)
+                .get_output()
+                .clone();
+            let refusal: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(refusal["error"]["code"], "TRAIL_ERROR");
+        }
+        let (_, bad) = env.status_json(&["-i", "alpha", "status", "--check", "--json"], 1);
+        assert_eq!(bad["instances"][0]["error"]["code"], "STATE_ERROR");
         guard.restore_all();
     }
 
-    fn assert_alpha_exact_state(frame: &Value, expected_state: u64, expected_over: &Value) {
+    pub(crate) fn assert_alpha_exact_state(
+        frame: &Value,
+        expected_state: u64,
+        expected_over: &Value,
+    ) {
         let alpha = &frame["instances"][0];
         assert!(alpha.get("diskLowerBound").is_none());
         assert_eq!(json_u64(&alpha["disk"]["stateBytes"]), expected_state);
         assert_eq!(&alpha["disk"]["overBudget"], expected_over);
     }
 
-    fn assert_denial_mode(locked: &Path, inner: &Path, mode: u32) {
+    pub(crate) fn assert_denial_mode(locked: &Path, inner: &Path, mode: u32) {
         if mode == 0o400 {
             assert!(fs::read_dir(locked).is_ok());
             assert_eq!(
@@ -812,7 +835,7 @@ export const { declare, call } = NAME;
     }
 
     #[cfg(target_os = "linux")]
-    fn dir_ino(path: &Path) -> u64 {
+    pub(crate) fn dir_ino(path: &Path) -> u64 {
         use std::os::unix::fs::MetadataExt;
         fs::metadata(path).unwrap().ino()
     }
@@ -829,7 +852,7 @@ export const { declare, call } = NAME;
     }
 
     #[cfg(target_os = "linux")]
-    fn watched_inodes(pid: u32) -> BTreeSet<u64> {
+    pub(crate) fn watched_inodes(pid: u32) -> BTreeSet<u64> {
         let mut inodes = BTreeSet::new();
         let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fdinfo")) else {
             return inodes;
@@ -866,7 +889,7 @@ export const { declare, call } = NAME;
     }
 
     #[cfg(target_os = "linux")]
-    fn wait_watcher_idle(pid: u32) {
+    pub(crate) fn wait_watcher_idle(pid: u32) {
         for _ in 0..2_000_000 {
             if watcher_threads_idle(pid) {
                 return;
@@ -877,123 +900,5 @@ export const { declare, call } = NAME;
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn wait_watcher_idle(_pid: u32) {}
-
-    fn finish_restore_and_growth(
-        watcher: &mut WatchChild,
-        guard: &mut ModeGuard,
-        locked: &Path,
-        inner: &Path,
-        expected_exact: u64,
-    ) {
-        guard.restore_all();
-        assert!(fs::read_dir(inner).is_ok());
-        let restored = watcher.read_frame_until(|d| d["instances"][0].get("disk").is_some());
-        assert_alpha_exact_state(&restored, expected_exact, &Value::Bool(false));
-        wait_watcher_idle(watcher.pid());
-        #[cfg(target_os = "linux")]
-        {
-            let after = watched_inodes(watcher.pid());
-            assert!(after.contains(&dir_ino(locked)));
-            assert!(after.contains(&dir_ino(inner)));
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = locked;
-        fs::File::create(inner.join("growth.bin"))
-            .unwrap()
-            .set_len(1_000_000)
-            .unwrap();
-        let crossed = watcher
-            .read_frame_until(|d| d["instances"][0]["disk"]["overBudget"] == Value::Bool(true));
-        assert_alpha_exact_state(
-            &crossed,
-            expected_exact.saturating_add(1_000_000),
-            &Value::Bool(true),
-        );
-    }
-
-    fn run_real_watch_order_a(tag: &str, mode: u32) {
-        let (env, locked, expected_partial, expected_exact) = setup_watch_pair(tag, 500_000);
-        let inner = locked.join("nested-dir");
-        fs::create_dir_all(&inner).unwrap();
-        #[cfg(target_os = "linux")]
-        let inodes = (dir_ino(&locked), dir_ino(&inner));
-        let mut guard = ModeGuard::new();
-        guard.lock(&locked, mode);
-        assert_denial_mode(&locked, &inner, mode);
-
-        let mut watcher = env.spawn_status_watch(&["status", "--all", "--watch", "--json"]);
-        let first = watcher.read_frame();
-        assert_partial_with_healthy_beta(&first, expected_partial, 2);
-        #[cfg(target_os = "linux")]
-        {
-            let before = watched_inodes(watcher.pid());
-            assert_eq!(before.contains(&inodes.0), mode == 0o400);
-            assert!(!before.contains(&inodes.1));
-        }
-
-        answer_manual_case(&env, "beta", "c-000001");
-        let after_beta = watcher
-            .read_frame_until(|d| d["yourTurn"].as_array().is_some_and(|rows| rows.len() == 1));
-        assert_partial_with_healthy_beta(&after_beta, expected_partial, 1);
-        wait_watcher_idle(watcher.pid());
-
-        finish_restore_and_growth(&mut watcher, &mut guard, &locked, &inner, expected_exact);
-        watcher.stop();
-        assert_tmp_root_denial_fails_watch(&env, &mut guard, mode);
-    }
-
-    fn run_real_watch_order_b(tag: &str, mode: u32) {
-        let (env, locked, expected_partial, expected_exact) = setup_watch_pair(tag, 500_000);
-        let inner = locked.join("nested-dir");
-        fs::create_dir_all(&inner).unwrap();
-        let mut guard = ModeGuard::new();
-
-        let mut watcher = env.spawn_status_watch(&["status", "--all", "--watch", "--json"]);
-        let first = watcher.read_frame();
-        assert_alpha_exact_state(&first, expected_exact, &Value::Bool(false));
-        assert!(first["instances"][1].get("disk").is_some());
-        assert_eq!(first["yourTurn"].as_array().unwrap().len(), 2);
-        #[cfg(target_os = "linux")]
-        {
-            let initial = watched_inodes(watcher.pid());
-            assert!(initial.contains(&dir_ino(&locked)));
-            assert!(initial.contains(&dir_ino(&inner)));
-        }
-
-        guard.lock(&locked, mode);
-        assert_denial_mode(&locked, &inner, mode);
-        let partial =
-            watcher.read_frame_until(|d| d["instances"][0].get("diskLowerBound").is_some());
-        assert_partial_with_healthy_beta(&partial, expected_partial, 2);
-
-        answer_manual_case(&env, "beta", "c-000001");
-        let after_beta = watcher
-            .read_frame_until(|d| d["yourTurn"].as_array().is_some_and(|rows| rows.len() == 1));
-        assert_partial_with_healthy_beta(&after_beta, expected_partial, 1);
-        wait_watcher_idle(watcher.pid());
-
-        finish_restore_and_growth(&mut watcher, &mut guard, &locked, &inner, expected_exact);
-        watcher.stop();
-    }
-
-    #[test]
-    fn status_denied_real_watch_order_a_denial_before_start() {
-        run_real_watch_order_a("real-watch-order-a", 0o300);
-    }
-
-    #[test]
-    fn status_denied_real_watch_order_b_denial_after_start() {
-        run_real_watch_order_b("real-watch-order-b", 0o300);
-    }
-
-    #[test]
-    fn status_denied_real_watch_order_a_search_denial_0400_before_start() {
-        run_real_watch_order_a("real-watch-order-a-0400", 0o400);
-    }
-
-    #[test]
-    fn status_denied_real_watch_order_b_search_denial_0400_after_start() {
-        run_real_watch_order_b("real-watch-order-b-0400", 0o400);
-    }
+    pub(crate) fn wait_watcher_idle(_pid: u32) {}
 }

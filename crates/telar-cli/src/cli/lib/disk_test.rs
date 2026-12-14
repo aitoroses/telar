@@ -409,4 +409,37 @@ mod tests {
         assert_exact_over_budget_120(&first);
         assert_eq!(trace, vec!["restored", "scan_exact"]);
     }
+
+    #[test]
+    fn disk_0400_on_tmp_root_with_nested_entry_fails_hard_while_0400_on_child_is_lower_bound() {
+        let (_root, home) = isolated_home("disk-0400-boundary");
+        fs::create_dir_all(&home.share_dir).unwrap();
+        fs::write(home.share_dir.join("share.bin"), vec![0_u8; 10]).unwrap();
+        let tmp = home.state_dir.join("seat-roots/s-000001/tmp");
+        let child = tmp.join("c1");
+        fs::create_dir_all(child.join("n")).unwrap();
+        fs::write(child.join("n/hidden.bin"), vec![1_u8; 40]).unwrap();
+        fs::write(tmp.join("open.bin"), vec![2_u8; 20]).unwrap();
+
+        let mut guard = PermGuard(Vec::new());
+        guard.lock(&tmp, 0o400);
+        let err = measure_disk_usage(&home, 100).unwrap_err();
+        assert!(err.contains("state directory"), "{err}");
+        guard.restore_all();
+
+        guard.lock(&child, 0o400);
+        let partial = measure_disk_usage(&home, 100).unwrap();
+        assert!(!partial.is_complete());
+        assert_eq!(
+            partial.report(),
+            DiskInput::LowerBound(DiskLowerBoundInput {
+                total_bytes_at_least: 30,
+                share_bytes: 10,
+                state_bytes_at_least: 20,
+                budget_bytes: 100,
+                over_budget: LowerBoundOverBudget::Unknown,
+                reason: String::from(SEAT_TEMP_UNREADABLE_REASON),
+            })
+        );
+    }
 }

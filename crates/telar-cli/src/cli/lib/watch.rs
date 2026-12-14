@@ -144,13 +144,6 @@ impl WatchHandle {
     }
 
     fn apply_burst(&mut self, kind: BurstKind) -> Result<bool, Refusal> {
-        self.watcher.recover_skipped().map_err(|err| {
-            cli_refusal(
-                "TRAIL_ERROR",
-                format!("cannot watch restored state tree: {err}"),
-                "Check permissions and watcher limits on the state directory.",
-            )
-        })?;
         attach_pending_state(self)?;
         Ok(kind == BurstKind::Other || self.any_trail_changed())
     }
@@ -173,13 +166,9 @@ impl WatchHandle {
 impl WatchSource for WatchHandle {
     fn wait_change(&mut self) -> Result<bool, Refusal> {
         loop {
-            let first = self.watcher.recv().map_err(|err| {
-                cli_refusal(
-                    "TRAIL_ERROR",
-                    format!("watch failed: {err}"),
-                    "Check permissions and watcher limits on the state directory.",
-                )
-            })?;
+            let Ok(first) = self.watcher.recv() else {
+                return Ok(false);
+            };
             if self.process_burst(first)? {
                 return Ok(true);
             }

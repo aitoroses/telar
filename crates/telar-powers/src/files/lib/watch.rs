@@ -1,3 +1,4 @@
+use super::size::allow_child_meta_denial;
 use super::{
     FilesError, FilesPower, SQLITE_SIDECARS, canonical_root_dir, canonical_root_if_present,
     check_sqlite_and_sidecars, parse_relative_path, reject_if_symlink, resolve_entry_under_root,
@@ -5,21 +6,15 @@ use super::{
 };
 use core::fmt;
 use core::time::Duration;
-use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RenameMode};
+use notify::event::{AccessKind, AccessMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
 
 type WatchTarget = (PathBuf, Vec<OsString>);
-type AllowDenied = Box<dyn Fn(&Path) -> bool + Send>;
-type AllowDeniedRef<'a> = &'a dyn Fn(&Path) -> bool;
-
-const MAX_SKIPPED_SUBTREES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchChange {
@@ -28,34 +23,29 @@ pub enum WatchChange {
     Dir,
 }
 
-#[derive(Default)]
-struct SkippedState {
-    watched: BTreeSet<PathBuf>,
-    parents: BTreeSet<PathBuf>,
-    pending: BTreeSet<PathBuf>,
-    created: BTreeSet<PathBuf>,
+#[derive(Clone, Copy)]
+struct ScopedRoot<'a> {
+    canonical_root: &'a Path,
+    subtree: &'a Path,
 }
 
-struct ScopedTree {
-    watcher: RecommendedWatcher,
-    canonical_root: PathBuf,
-    allow_denied: AllowDenied,
-    skipped: BTreeMap<PathBuf, PathBuf>,
-    shared: Arc<Mutex<SkippedState>>,
+#[derive(Clone, Copy)]
+struct BranchStep<'a> {
+    parent: &'a Path,
+    parent_rel: &'a Path,
+    skip_name: &'a OsStr,
 }
 
 pub struct FileWatcher {
     watchers: Vec<RecommendedWatcher>,
-    scoped_trees: Mutex<Vec<ScopedTree>>,
     tx: Sender<WatchChange>,
     rx: Receiver<WatchChange>,
 }
 
 impl fmt::Debug for FileWatcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let scoped = self.scoped_trees.lock().map_or(0, |trees| trees.len());
         f.debug_struct("FileWatcher")
-            .field("watchers", &self.watchers.len().saturating_add(scoped))
+            .field("watchers", &self.watchers.len())
             .finish_non_exhaustive()
     }
 }
@@ -66,7 +56,6 @@ impl FileWatcher {
         let watcher = build_file_watcher(root, relative_path, tx.clone())?;
         Ok(Self {
             watchers: vec![watcher],
-            scoped_trees: Mutex::new(Vec::new()),
             tx,
             rx,
         })
@@ -98,51 +87,26 @@ impl FileWatcher {
         &mut self,
         files: &FilesPower,
         relative_path: &str,
-        allow_denied: impl Fn(&Path) -> bool + Send + 'static,
+        allow_denied: impl Fn(&Path) -> bool,
     ) -> Result<(), FilesError> {
         let tx = self.tx.clone();
-        let tree = build_scoped_tree_watcher(
-            files.root(),
-            relative_path,
-            Box::new(allow_denied),
-            move |event| {
+        let watcher =
+            build_tree_watcher(files.root(), relative_path, &allow_denied, move |event| {
                 dispatch_tree_event(event, &tx);
-            },
-        )?;
-        self.scoped_trees
-            .get_mut()
-            .map_err(|err| FilesError::Io {
-                message: format!("file watcher state poisoned: {err}"),
-            })?
-            .push(tree);
-        Ok(())
-    }
-
-    pub fn recover_skipped(&self) -> Result<(), FilesError> {
-        let mut trees = self.scoped_trees.lock().map_err(|err| FilesError::Io {
-            message: format!("file watcher state poisoned: {err}"),
-        })?;
-        for tree in trees.iter_mut() {
-            recover_tree(tree)?;
-        }
-        drop(trees);
+            })?;
+        self.watchers.push(watcher);
         Ok(())
     }
 
     pub fn recv(&self) -> Result<WatchChange, FilesError> {
-        let change = self.rx.recv().map_err(|err| FilesError::Io {
+        self.rx.recv().map_err(|err| FilesError::Io {
             message: err.to_string(),
-        })?;
-        self.recover_skipped()?;
-        Ok(change)
+        })
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Option<WatchChange>, FilesError> {
         match self.rx.recv_timeout(timeout) {
-            Ok(change) => {
-                self.recover_skipped()?;
-                Ok(Some(change))
-            }
+            Ok(change) => Ok(Some(change)),
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(FilesError::Io {
                 message: String::from("file watcher disconnected"),
@@ -305,12 +269,12 @@ fn matches_json_dir_event(event: &Event, dir: &Path, subdirs: &[OsString]) -> bo
     })
 }
 
-fn build_scoped_tree_watcher(
+fn build_tree_watcher(
     root: &Path,
     relative_path: &str,
-    allow_denied: AllowDenied,
+    allow_denied: &impl Fn(&Path) -> bool,
     dispatch: impl Fn(&Event) + Send + 'static,
-) -> Result<ScopedTree, FilesError> {
+) -> Result<RecommendedWatcher, FilesError> {
     let Some(canonical_root) = canonical_root_if_present(root)? else {
         return Err(FilesError::NotFound {
             path: relative_path.to_owned(),
@@ -322,203 +286,49 @@ fn build_scoped_tree_watcher(
             message: format!("{} is not a directory", target.display()),
         });
     }
-    let start_rel = target
-        .strip_prefix(&canonical_root)
-        .map_or_else(|_| PathBuf::new(), Path::to_path_buf);
-    let shared = Arc::new(Mutex::new(SkippedState::default()));
-    let shared_cb = Arc::clone(&shared);
-    let root_cb = canonical_root.clone();
     let config = Config::default().with_follow_symlinks(false);
     let mut watcher = RecommendedWatcher::new(
         move |res: notify::Result<Event>| {
             if let Ok(event) = res {
-                note_recovery_candidates(&event, &root_cb, &shared_cb);
                 dispatch(&event);
             }
         },
         config,
     )
     .map_err(|err| watch_err(&err))?;
-    let mut skipped = BTreeMap::new();
-    register_tree_scoped(
-        &mut watcher,
-        (target, start_rel),
-        &*allow_denied,
-        &mut skipped,
-    )?;
-    let tree = ScopedTree {
-        watcher,
-        canonical_root,
-        allow_denied,
-        skipped,
-        shared,
-    };
-    sync_skipped_state(&tree)?;
-    Ok(tree)
+    register_tree_scoped(&mut watcher, &canonical_root, target, allow_denied)?;
+    Ok(watcher)
 }
 
-const fn is_dir_arrival(kind: EventKind) -> bool {
-    matches!(
-        kind,
-        EventKind::Create(CreateKind::Folder | CreateKind::Any)
-            | EventKind::Modify(ModifyKind::Name(
-                RenameMode::To | RenameMode::Both | RenameMode::Any
-            ))
-    )
-}
-
-fn note_recovery_candidates(
-    event: &Event,
-    canonical_root: &Path,
-    shared: &Arc<Mutex<SkippedState>>,
-) {
-    if is_ignored_access(event.kind) {
-        return;
-    }
-    let Ok(mut state) = shared.lock() else {
-        return;
-    };
-    if is_dir_arrival(event.kind) {
-        for path in &event.paths {
-            if path.starts_with(canonical_root) && state.created.len() < MAX_SKIPPED_SUBTREES {
-                state.created.insert(path.clone());
-            }
-        }
-    }
-    if state.watched.is_empty() {
-        return;
-    }
-    if event.need_rescan() {
-        let all: Vec<PathBuf> = state.watched.iter().cloned().collect();
-        state.pending.extend(all);
-        return;
-    }
-    for path in &event.paths {
-        if state.watched.contains(path) {
-            state.pending.insert(path.clone());
-        }
-        if state.parents.contains(path) {
-            let children: Vec<PathBuf> = state
-                .watched
-                .iter()
-                .filter(|skipped| skipped.parent() == Some(path.as_path()))
-                .cloned()
-                .collect();
-            state.pending.extend(children);
-        }
-    }
-}
-
-fn sync_skipped_state(tree: &ScopedTree) -> Result<(), FilesError> {
-    let mut state = tree.shared.lock().map_err(|err| FilesError::Io {
-        message: format!("file watcher state poisoned: {err}"),
-    })?;
-    state.watched.clear();
-    state.parents.clear();
-    for abs in tree.skipped.keys() {
-        state.watched.insert(abs.clone());
-        if let Some(parent) = abs.parent() {
-            state.parents.insert(parent.to_path_buf());
-        }
-    }
-    drop(state);
-    Ok(())
-}
-
-fn recover_tree(tree: &mut ScopedTree) -> Result<(), FilesError> {
-    let (candidates, created): (Vec<PathBuf>, Vec<PathBuf>) = {
-        let mut state = tree.shared.lock().map_err(|err| FilesError::Io {
-            message: format!("file watcher state poisoned: {err}"),
-        })?;
-        if state.pending.is_empty() && state.created.is_empty() {
-            return Ok(());
-        }
-        let pending = state.pending.iter().cloned().collect();
-        let arrived = state.created.iter().cloned().collect();
-        state.pending.clear();
-        state.created.clear();
-        drop(state);
-        (pending, arrived)
-    };
-    for abs in candidates {
-        let Some(rel) = tree.skipped.remove(&abs) else {
-            continue;
-        };
-        retry_skipped_subtree(tree, abs, rel)?;
-    }
-    for abs in created {
-        if let Ok(rel) = abs.strip_prefix(&tree.canonical_root)
-            && !rel.as_os_str().is_empty()
-        {
-            retry_skipped_subtree(tree, abs.clone(), rel.to_path_buf())?;
-        }
-    }
-    sync_skipped_state(tree)
-}
-
-fn retry_skipped_subtree(
-    tree: &mut ScopedTree,
-    abs: PathBuf,
-    rel: PathBuf,
-) -> Result<(), FilesError> {
-    let checked = match walk_existing_without_symlinks(&tree.canonical_root, &rel) {
-        Ok(path) => path,
-        Err(FilesError::SymlinkRejected { .. } | FilesError::NotFound { .. }) => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    let meta = match fs::symlink_metadata(&checked) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied && (tree.allow_denied)(&rel) => {
-            return record_skipped(&mut tree.skipped, abs, rel);
-        }
-        Err(err) => {
-            return Err(FilesError::Io {
-                message: err.to_string(),
-            });
-        }
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Ok(());
-    }
-    register_tree_scoped(
-        &mut tree.watcher,
-        (checked, rel),
-        &*tree.allow_denied,
-        &mut tree.skipped,
-    )
-}
-
-fn record_skipped(
-    skipped: &mut BTreeMap<PathBuf, PathBuf>,
-    abs: PathBuf,
-    rel: PathBuf,
-) -> Result<(), FilesError> {
-    if !skipped.contains_key(&abs) && skipped.len() >= MAX_SKIPPED_SUBTREES {
-        return Err(FilesError::Io {
-            message: String::from("too many skipped watch subtrees"),
-        });
-    }
-    skipped.insert(abs, rel);
-    Ok(())
+fn has_only_normal_components(rel: &Path) -> bool {
+    rel.components()
+        .all(|comp| matches!(comp, Component::Normal(_)))
 }
 
 fn register_tree_scoped(
     watcher: &mut RecommendedWatcher,
-    start: (PathBuf, PathBuf),
-    allow_denied: AllowDeniedRef<'_>,
-    skipped: &mut BTreeMap<PathBuf, PathBuf>,
+    canonical_root: &Path,
+    start: PathBuf,
+    allow_denied: &impl Fn(&Path) -> bool,
 ) -> Result<(), FilesError> {
-    let start_abs = start.0.clone();
+    let start_abs = start.clone();
     let mut stack = vec![start];
-    while let Some((abs, rel)) = stack.pop() {
-        match watcher.watch(&abs, RecursiveMode::NonRecursive) {
-            Ok(()) => push_child_dirs(&abs, &rel, &mut stack, allow_denied, skipped)?,
+    while let Some(abs) = stack.pop() {
+        match watcher.watch(&abs, RecursiveMode::Recursive) {
+            Ok(()) => {}
             Err(err) if abs != start_abs && is_watch_not_found(&err) => {}
-            Err(err) if is_watch_permission_denied(&err) && allow_denied(&rel) => {
-                record_skipped(skipped, abs, rel)?;
+            Err(err) => {
+                let scope = ScopedRoot {
+                    canonical_root,
+                    subtree: &abs,
+                };
+                let Some(denied_path) = scoped_denied_path(&err, scope, allow_denied) else {
+                    return Err(watch_err(&err));
+                };
+                if denied_path != abs {
+                    enqueue_failing_branch_siblings(scope, denied_path, &mut stack, allow_denied)?;
+                }
             }
-            Err(err) => return Err(watch_err(&err)),
         }
     }
     Ok(())
@@ -532,51 +342,171 @@ fn is_watch_not_found(err: &notify::Error) -> bool {
         )
 }
 
-fn is_watch_permission_denied(err: &notify::Error) -> bool {
-    matches!(
-        &err.kind,
-        notify::ErrorKind::Io(io_err) if io_err.kind() == ErrorKind::PermissionDenied
-    )
+fn scoped_denied_path<'a>(
+    err: &'a notify::Error,
+    scope: ScopedRoot<'_>,
+    allow_denied: &impl Fn(&Path) -> bool,
+) -> Option<&'a Path> {
+    let notify::ErrorKind::Io(io_err) = &err.kind else {
+        return None;
+    };
+    if io_err.kind() != ErrorKind::PermissionDenied {
+        return None;
+    }
+    let [path] = err.paths.as_slice() else {
+        return None;
+    };
+    let within_subtree = path.strip_prefix(scope.subtree).ok()?;
+    if !has_only_normal_components(within_subtree) {
+        return None;
+    }
+    let rel = path.strip_prefix(scope.canonical_root).ok()?;
+    if rel.as_os_str().is_empty() || !has_only_normal_components(rel) {
+        return None;
+    }
+    allow_denied(rel).then_some(path.as_path())
 }
 
-fn push_child_dirs(
-    abs: &Path,
-    rel: &Path,
-    stack: &mut Vec<(PathBuf, PathBuf)>,
-    allow_denied: AllowDeniedRef<'_>,
-    skipped: &mut BTreeMap<PathBuf, PathBuf>,
+fn enqueue_failing_branch_siblings(
+    scope: ScopedRoot<'_>,
+    denied_path: &Path,
+    stack: &mut Vec<PathBuf>,
+    allow_denied: &impl Fn(&Path) -> bool,
 ) -> Result<(), FilesError> {
+    let mut current = denied_path;
+    while current != scope.subtree {
+        let Some(parent) = current.parent() else {
+            return Err(FilesError::PathEscape {
+                path: denied_path.display().to_string(),
+            });
+        };
+        let Some(skip_name) = current.file_name() else {
+            return Err(FilesError::PathEscape {
+                path: denied_path.display().to_string(),
+            });
+        };
+        let parent_rel = checked_rel(scope.canonical_root, parent)?;
+        let step = BranchStep {
+            parent,
+            parent_rel,
+            skip_name,
+        };
+        push_sibling_dirs(scope, step, stack, allow_denied)?;
+        current = parent;
+    }
+    Ok(())
+}
+
+fn checked_rel<'a>(canonical_root: &Path, path: &'a Path) -> Result<&'a Path, FilesError> {
+    let rel = path
+        .strip_prefix(canonical_root)
+        .map_err(|_err| FilesError::PathEscape {
+            path: path.display().to_string(),
+        })?;
+    if !has_only_normal_components(rel) {
+        return Err(FilesError::PathEscape {
+            path: path.display().to_string(),
+        });
+    }
+    Ok(rel)
+}
+
+fn open_sibling_dir(
+    scope: ScopedRoot<'_>,
+    step: BranchStep<'_>,
+    allow_denied: &impl Fn(&Path) -> bool,
+) -> Result<Option<fs::ReadDir>, FilesError> {
     let io = |err: io::Error| FilesError::Io {
         message: err.to_string(),
     };
-    let entries = match fs::read_dir(abs) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied && allow_denied(rel) => {
-            return record_skipped(skipped, abs.to_path_buf(), rel.to_path_buf());
+    let meta = match fs::symlink_metadata(step.parent) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound && step.parent != scope.subtree => {
+            return Ok(None);
+        }
+        Err(err) if err.kind() == ErrorKind::PermissionDenied && allow_denied(step.parent_rel) => {
+            return Ok(None);
         }
         Err(err) => return Err(io(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(FilesError::SymlinkRejected {
+            path: step.parent_rel.display().to_string(),
+        });
+    }
+    match fs::read_dir(step.parent) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(err) if err.kind() == ErrorKind::NotFound && step.parent != scope.subtree => Ok(None),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied && allow_denied(step.parent_rel) => {
+            Ok(None)
+        }
+        Err(err) => Err(io(err)),
+    }
+}
+
+fn checked_sibling_dir(
+    scope: ScopedRoot<'_>,
+    step: BranchStep<'_>,
+    entry: &fs::DirEntry,
+    allow_denied: &impl Fn(&Path) -> bool,
+) -> Result<Option<PathBuf>, FilesError> {
+    let name = entry.file_name();
+    if name == step.skip_name {
+        return Ok(None);
+    }
+    let meta = match entry.metadata() {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err)
+            if err.kind() == ErrorKind::PermissionDenied
+                && allow_child_meta_denial(step.parent, step.parent_rel, &name, allow_denied) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(FilesError::Io {
+                message: err.to_string(),
+            });
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(None);
+    }
+    let child_abs = entry.path();
+    let child_rel = checked_rel(scope.canonical_root, &child_abs)?;
+    if child_abs.strip_prefix(scope.subtree).is_err() || child_rel != step.parent_rel.join(&name) {
+        return Err(FilesError::PathEscape {
+            path: child_abs.display().to_string(),
+        });
+    }
+    Ok(Some(child_abs))
+}
+
+fn push_sibling_dirs(
+    scope: ScopedRoot<'_>,
+    step: BranchStep<'_>,
+    stack: &mut Vec<PathBuf>,
+    allow_denied: &impl Fn(&Path) -> bool,
+) -> Result<(), FilesError> {
+    let Some(entries) = open_sibling_dir(scope, step, allow_denied)? else {
+        return Ok(());
     };
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
-            Err(err) if err.kind() == ErrorKind::PermissionDenied && allow_denied(rel) => {
-                record_skipped(skipped, abs.to_path_buf(), rel.to_path_buf())?;
+            Err(err)
+                if err.kind() == ErrorKind::PermissionDenied && allow_denied(step.parent_rel) =>
+            {
                 break;
             }
-            Err(err) => return Err(io(err)),
-        };
-        let meta = match entry.metadata() {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) if err.kind() == ErrorKind::PermissionDenied && allow_denied(rel) => {
-                record_skipped(skipped, abs.to_path_buf(), rel.to_path_buf())?;
-                break;
+            Err(err) => {
+                return Err(FilesError::Io {
+                    message: err.to_string(),
+                });
             }
-            Err(err) => return Err(io(err)),
         };
-        if !meta.file_type().is_symlink() && meta.is_dir() {
-            stack.push((entry.path(), rel.join(entry.file_name())));
+        if let Some(child_abs) = checked_sibling_dir(scope, step, &entry, allow_denied)? {
+            stack.push(child_abs);
         }
     }
     Ok(())
@@ -603,16 +533,21 @@ fn watch_err(err: &notify::Error) -> FilesError {
 #[cfg(test)]
 mod tests {
     use super::{
-        WatchChange, build_scoped_tree_watcher, dispatch_file_event, dispatch_tree_event,
-        is_ignored_access, matches_file_event, matches_json_dir_event,
+        ScopedRoot, WatchChange, build_tree_watcher, dispatch_file_event, dispatch_tree_event,
+        is_ignored_access, matches_file_event, matches_json_dir_event, scoped_denied_path,
     };
     use notify::event::{AccessKind, AccessMode, DataChange, ModifyKind};
-    use notify::{Event, EventKind};
+    use notify::{Config, Event, EventKind, Watcher};
+    #[cfg(unix)]
+    use std::collections::BTreeSet;
     use std::ffi::OsString;
-    use std::fs;
-    use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
-    use std::sync::mpsc;
+    use std::fs::{self, Permissions};
+    use std::io::{Error as IoError, ErrorKind};
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
     use telar_scratch::scratch;
 
     #[test]
@@ -628,7 +563,7 @@ mod tests {
         symlink(outside.join("missing.txt"), root.join("dangling")).unwrap();
 
         let (tx, rx) = mpsc::channel();
-        let _watcher = build_scoped_tree_watcher(&root, ".", Box::new(|_| false), move |event| {
+        let _watcher = build_tree_watcher(&root, ".", &|_| false, move |event| {
             if !is_ignored_access(event.kind) {
                 drop(tx.send(event.paths.clone()));
             }
@@ -719,5 +654,230 @@ mod tests {
         use notify::{RecommendedWatcher, Watcher, WatcherKind};
 
         assert_ne!(RecommendedWatcher::kind(), WatcherKind::Kqueue);
+    }
+
+    #[test]
+    fn scoped_denied_path_accepts_only_single_contained_typed_permission_denial() {
+        let root = PathBuf::from("/state");
+        let subtree = root.join("seat-roots");
+        let scope = ScopedRoot {
+            canonical_root: &root,
+            subtree: &subtree,
+        };
+        let allow = |rel: &Path| {
+            let mut comps = rel.components();
+            comps.next().is_some_and(|c| c.as_os_str() == "seat-roots")
+                && comps.next().is_some_and(|c| c.as_os_str() == "s-000001")
+                && comps.next().is_some_and(|c| c.as_os_str() == "tmp")
+                && comps.next().is_some()
+        };
+        let ok = root.join("seat-roots/s-000001/tmp/locked");
+        let denied = || notify::Error::io(IoError::from(ErrorKind::PermissionDenied));
+        assert_eq!(
+            scoped_denied_path(&denied().add_path(ok.clone()), scope, &allow),
+            Some(ok.as_path())
+        );
+        for err in [
+            notify::Error::new(notify::ErrorKind::MaxFilesWatch).add_path(ok.clone()),
+            notify::Error::path_not_found().add_path(ok.clone()),
+            notify::Error::generic("Permission denied").add_path(ok.clone()),
+            notify::Error::io(IoError::from(ErrorKind::Other)).add_path(ok.clone()),
+            denied(),
+            denied()
+                .add_path(ok)
+                .add_path(root.join("seat-roots/s-000001/tmp/other")),
+            denied().add_path(root.join("other/locked")),
+            denied().add_path(PathBuf::from("/elsewhere/seat-roots/s-000001/tmp/locked")),
+            denied().add_path(root.join("seat-roots/s-000001/tmp/../tmp/locked")),
+            denied().add_path(root.join("seat-roots/s-000001/tmp")),
+            denied().add_path(root.join("seat-roots/s-000001/work/locked")),
+        ] {
+            assert_eq!(scoped_denied_path(&err, scope, &allow), None, "{err:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    struct TestModeGuard(Vec<PathBuf>);
+
+    #[cfg(unix)]
+    impl TestModeGuard {
+        fn lock(&mut self, path: &Path, mode: u32) {
+            fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+            self.0.push(path.to_path_buf());
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestModeGuard {
+        fn drop(&mut self) {
+            for path in self.0.drain(..).rev() {
+                drop(fs::set_permissions(&path, Permissions::from_mode(0o700)));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn allow_under_allowed(rel: &Path) -> bool {
+        let mut comps = rel.components();
+        comps.next().is_some_and(|c| c.as_os_str() == "allowed") && comps.next().is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parse_inotify_inodes(raw: &str, watched: &mut BTreeSet<u64>) {
+        watched.extend(
+            raw.lines()
+                .filter(|line| line.starts_with("inotify "))
+                .flat_map(str::split_whitespace)
+                .filter_map(|tok| tok.strip_prefix("ino:"))
+                .filter_map(|hex| u64::from_str_radix(hex, 16).ok()),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_dirs_have_inotify_marks(dirs: &[PathBuf]) {
+        use std::os::unix::fs::MetadataExt;
+        let mut watched = BTreeSet::new();
+        for entry in fs::read_dir("/proc/self/fdinfo").unwrap().flatten() {
+            if let Ok(raw) = fs::read_to_string(entry.path()) {
+                parse_inotify_inodes(&raw, &mut watched);
+            }
+        }
+        for sub in dirs {
+            let ino = fs::metadata(sub).unwrap().ino();
+            assert!(
+                watched.contains(&ino),
+                "missing watch mark on {}",
+                sub.display()
+            );
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn assert_dirs_have_inotify_marks(_dirs: &[PathBuf]) {}
+
+    #[cfg(unix)]
+    fn create_burst_and_move_in(healthy: &Path, outside: &Path) -> Vec<PathBuf> {
+        let mut created = Vec::with_capacity(261);
+        for i in 0..260 {
+            let sub = healthy.join(format!("d{i:03}"));
+            fs::create_dir(&sub).unwrap();
+            created.push(sub);
+        }
+        let moved_src = outside.join("moved-in");
+        fs::create_dir_all(&moved_src).unwrap();
+        let moved_dst = healthy.join("moved-in");
+        fs::rename(&moved_src, &moved_dst).unwrap();
+        created.push(moved_dst);
+        created
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BurstMode {
+        HealthyOnly,
+        BesideDenial,
+    }
+
+    #[cfg(unix)]
+    fn assert_burst_keeps_all_coverage(tag: &str, mode: BurstMode) {
+        let dir = scratch(tag).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let outside = scratch(&format!("{tag}-move")).unwrap();
+        let healthy = root.join("allowed/healthy");
+        fs::create_dir_all(&healthy).unwrap();
+        let mut guard = TestModeGuard(Vec::new());
+        if mode == BurstMode::BesideDenial {
+            let locked = root.join("allowed/locked");
+            fs::create_dir_all(&locked).unwrap();
+            guard.lock(&locked, 0o300);
+        }
+        let observed = Arc::new(Mutex::new(BTreeSet::new()));
+        let observed_cb = Arc::clone(&observed);
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = build_tree_watcher(&root, ".", &allow_under_allowed, move |event| {
+            if is_ignored_access(event.kind) {
+                return;
+            }
+            if let Ok(mut seen) = observed_cb.lock() {
+                seen.extend(event.paths.iter().cloned());
+            }
+            drop(tx.send(event.paths.clone()));
+        })
+        .unwrap();
+
+        let created = create_burst_and_move_in(&healthy, &outside);
+        let moved_dst = created.last().unwrap().clone();
+        while !observed.lock().unwrap().contains(&moved_dst) {
+            thread::yield_now();
+        }
+        drop(watcher.configure(Config::default()));
+        assert_dirs_have_inotify_marks(&created);
+        while rx.try_recv().is_ok() {}
+        let last_file = healthy.join("d259/last.bin");
+        fs::write(&last_file, b"last").unwrap();
+        let mut paths = rx.into_iter().flatten();
+        assert!(paths.any(|p| p == last_file));
+        let moved_file = moved_dst.join("after-move.bin");
+        fs::write(&moved_file, b"moved").unwrap();
+        assert!(paths.any(|p| p == moved_file));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tree_watcher_burst_over_256_dirs_and_move_in_before_drain_keeps_coverage() {
+        assert_burst_keeps_all_coverage("watch-burst-healthy", BurstMode::HealthyOnly);
+        assert_burst_keeps_all_coverage("watch-burst-beside-denial", BurstMode::BesideDenial);
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DrainOrder {
+        ChmodFirst,
+        DrainFirst,
+    }
+
+    #[cfg(unix)]
+    fn run_queued_arrival_chmod_case(tag: &str, order: DrainOrder) {
+        let dir = scratch(tag).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let locked = root.join("allowed/locked");
+        let sibling = root.join("allowed/sibling");
+        fs::create_dir_all(&locked).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        let saw_new = Arc::new(Mutex::new(false));
+        let saw_new_cb = Arc::clone(&saw_new);
+        let arrival = locked.join("new");
+        let arrival_cb = arrival.clone();
+        let (tx, rx) = mpsc::channel();
+        let _watcher = build_tree_watcher(&root, ".", &allow_under_allowed, move |event| {
+            if is_ignored_access(event.kind) {
+                return;
+            }
+            if event.paths.iter().any(|p| p == &arrival_cb) {
+                *saw_new_cb.lock().unwrap() = true;
+            }
+            drop(tx.send(event.paths.clone()));
+        })
+        .unwrap();
+        fs::create_dir(&arrival).unwrap();
+        while !*saw_new.lock().unwrap() {
+            thread::yield_now();
+        }
+        if order == DrainOrder::DrainFirst {
+            while rx.try_recv().is_ok() {}
+        }
+        let mut guard = TestModeGuard(Vec::new());
+        guard.lock(&locked, 0o400);
+        while rx.try_recv().is_ok() {}
+        let sibling_file = sibling.join("ok.bin");
+        fs::write(&sibling_file, b"ok").unwrap();
+        assert!(rx.into_iter().flatten().any(|p| p == sibling_file));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tree_watcher_queued_arrival_then_chmod_keeps_sibling_coverage() {
+        run_queued_arrival_chmod_case("watch-race-chmod-first", DrainOrder::ChmodFirst);
+        run_queued_arrival_chmod_case("watch-race-drain-first", DrainOrder::DrainFirst);
     }
 }
