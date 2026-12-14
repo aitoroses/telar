@@ -2,8 +2,8 @@
 mod tests {
     use crate::acp_runtime::tests::{read_acp_log, write_exec, write_fake_acp};
     use crate::attach::tests::{
-        READ_ROOTS, acp_turns, assert_replay_ok, combined_out, hold_file_path, install_ctx,
-        latest_seat_held, two_answering_turns, wait_for_trail_hold,
+        READ_ROOTS, acp_turns, assert_replay_ok, attach_targets, combined_out, hold_file_path,
+        install_ctx, latest_seat_held, two_answering_turns, wait_for_trail_hold,
     };
     use crate::host_runners::tests::World;
     use serde_json::{Value, json};
@@ -378,6 +378,28 @@ for op in cfg["ops"]:
         json!([{ "offsetMs": 1, "id": format!("msg-{model}"), "uuid": format!("u-{model}"), "model": model, "usage": u }])
     }
 
+    fn assert_ambiguous_role(w: &World) {
+        let targets = attach_targets(w);
+        assert!(targets.iter().all(|target| target != "reviewer"));
+        assert!(targets.iter().any(|target| target == "s-000001"));
+        assert!(targets.iter().any(|target| target == "s-000002"));
+        let before = w.payloads("seat-bound");
+        let out = w
+            .telar()
+            .args(["attach", "acme/reviewer", "--now"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let err = combined_out(&out);
+        assert!(
+            err.contains("AMBIGUOUS_SEAT") && err.contains("reviewer"),
+            "{err}"
+        );
+        assert!(err.contains("acme/s-000001 (c-000001)"), "{err}");
+        assert!(err.contains("acme/s-000002 (c-000002)"), "{err}");
+        assert_eq!(w.payloads("seat-bound"), before);
+    }
+
     #[test]
     fn claude_attach_prices_two_worktrees_sharing_a_profile_each_from_its_own_file() {
         let turn = |w: &World| {
@@ -395,6 +417,7 @@ for op in cfg["ops"]:
         let two = format!("{one}, {}", one.replace("Review PR", "Review PR 2"));
         fs::write(c.w.dir.join("telar.config.ts"), config.replace(one, &two)).unwrap();
         c.w.host_once();
+        assert_ambiguous_role(&c.w);
         let root = c.root.display().to_string();
         c.seat_ops(
             "s-000001",

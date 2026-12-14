@@ -32,7 +32,7 @@ use telar_std::host::{SeatRef, format_utc_iso, recorded_ref};
 
 #[derive(Args)]
 pub(super) struct AttachArgs {
-    #[arg(value_name = "SEAT", add = ArgValueCandidates::new(completion::seats), help = "The seat (<seat> or <instance>/<seat>)")]
+    #[arg(value_name = "SEAT", add = ArgValueCandidates::new(completion::attach_targets), help = "Seat id or role with one active seat, optionally prefixed by <instance>/")]
     pub seat: String,
     #[arg(long, help = "Cancel the seat's running turn instead of waiting")]
     pub now: bool,
@@ -94,6 +94,40 @@ fn resolve_target(raw: &str, cli: &CliEnv) -> Result<Target, String> {
     let ctx = Context::resolve(&env).map_err(rr)?;
     let home = ctx.home(&env).map_err(rr)?;
     Ok((home, ctx.require_config_dir(&env).map_err(rr)?, sid))
+}
+
+fn select_seat(trail: &OpenedTrail, instance: &str, target: SeatId) -> Result<SeatId, String> {
+    let seats = trail.engine.seats();
+    if seats.contains_key(&target) {
+        return Ok(target);
+    }
+    let matches: Vec<_> = seats
+        .iter()
+        .filter(|(_, seat)| {
+            seat.phase() == SeatPhase::Active && seat.role().as_str() == target.as_str()
+        })
+        .collect();
+    match matches.as_slice() {
+        [] => Err(format!("UNKNOWN_SEAT: {target}")),
+        [(id, _)] => Ok((*id).clone()),
+        _ => {
+            let choices = matches
+                .into_iter()
+                .map(|(id, seat)| {
+                    let address = format!("{instance}/{id}");
+                    if let SeatKey::Case { case_id } = seat.binding() {
+                        format!("{address} ({case_id})")
+                    } else {
+                        address
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "AMBIGUOUS_SEAT: {target} has several active seats. Choose one of {choices}"
+            ))
+        }
+    }
 }
 
 fn prepare_attach(
@@ -199,14 +233,16 @@ fn run_attach<E: Write>(args: &AttachArgs, env: &CliEnv, err: &mut E) -> Result<
         RunnerRegistry::new(&loaded.config, &home),
         mint_clock_power()?,
     );
-    let ac = AttachCtx {
-        reg: &reg,
-        cfg: &loaded.config,
-        home: &home,
-        sid: &sid,
-        wall: &wall,
-    };
-    let res = attach_held(&ac, &mut trail, args);
+    let res = select_seat(&trail, &home.name, sid).and_then(|sid| {
+        let ac = AttachCtx {
+            reg: &reg,
+            cfg: &loaded.config,
+            home: &home,
+            sid: &sid,
+            wall: &wall,
+        };
+        attach_held(&ac, &mut trail, args)
+    });
     close_plugins(&trail.plugins, err).map_err(|e| e.to_string())?;
     res
 }
