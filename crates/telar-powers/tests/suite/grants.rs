@@ -212,8 +212,6 @@ mod tests {
         let outside = telar_scratch::scratch("files-watch-tree-outside").unwrap();
         let outside_file = outside.join("target.txt");
         fs::write(&outside_file, "before").unwrap();
-        share_files.write_string("trail.sqlite", "init").unwrap();
-        fs::create_dir_all(&state_dir).unwrap();
         symlink(Path::new("/"), state_dir.join("loop")).unwrap();
         symlink(&outside, state_dir.join("outside-link")).unwrap();
         symlink(&outside_file, state_dir.join("outside-file-link")).unwrap();
