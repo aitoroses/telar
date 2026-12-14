@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.47.0](https://github.com/aitoroses/telar/compare/v6.46.1...v6.47.0) (2026-12-14)
+
+
+### Features
+
+* **conversation:** add the authenticated conversation endpoint library ([#544](https://github.com/aitoroses/telar/issues/544) Part 10.2b-1) ([#701](https://github.com/aitoroses/telar/issues/701)) ([11fe6e3](https://github.com/aitoroses/telar/commit/11fe6e3c6124984b9a04ffd2fa9346410b2852b6))
+* **conversation:** serve the conversation endpoint from telar host ([#544](https://github.com/aitoroses/telar/issues/544) Part 10.2b-2) ([#690](https://github.com/aitoroses/telar/issues/690)) ([7989724](https://github.com/aitoroses/telar/commit/79897246338b5c84e5e0524663c5b55b9c71ce59))
+
 ## [6.46.1](https://github.com/aitoroses/telar/compare/v6.46.0...v6.46.1) (2026-12-14)
 
 
