@@ -70,15 +70,29 @@ type Rec = Readonly<Record<string, unknown>>;
 type Check = (v: unknown) => boolean;
 type Shape = Readonly<Record<string, Check>>;
 const isRec = (v: unknown): v is Rec => typeof v === "object" && v !== null && !Array.isArray(v);
+const NON_ASCII = /[\u0080-\uffff]/;
 const utf8Bytes = (s: string): number | undefined => {
+  if (!NON_ASCII.test(s)) return s.length;
   let n = 0;
   for (let i = 0; i < s.length; i += 1) {
     const c = s.charCodeAt(i);
-    const hi = c >= 0xd800 && c <= 0xdbff;
-    const lo = (j: number) => s.charCodeAt(j) >= 0xdc00 && s.charCodeAt(j) <= 0xdfff;
-    if (hi && lo(i + 1)) i += 1;
-    else if (hi || (c >= 0xdc00 && c <= 0xdfff)) return undefined;
-    n += hi ? 4 : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+    if (c < 0x80) {
+      n += 1;
+    } else if (c < 0x800) {
+      n += 2;
+    } else if (c >= 0xd800 && c <= 0xdbff) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+        n += 4;
+      } else {
+        return undefined;
+      }
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return undefined;
+    } else {
+      n += 3;
+    }
   }
   return n;
 };
