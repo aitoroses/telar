@@ -159,6 +159,7 @@ mod tests {
         )
         .unwrap();
         let (mut ui, snap) = registered(&rig.chat, None);
+        assert_eq!(snap["kind"], json!("snapshot"), "{snap}");
         ui.send(
             "ack",
             &json!({ "requestId": "r-1", "cursor": snap["cursor"] }),

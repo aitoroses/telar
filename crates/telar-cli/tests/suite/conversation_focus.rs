@@ -329,6 +329,60 @@ mod endpoint {
         ui.send(&ui.frame("error", &refusal));
         let err = rig.finish(focus).unwrap_err();
         assert!(err.starts_with("CONVERSATION_UI_UNAVAILABLE"), "{err}");
+        let second = rig.focus(WAIT);
+        let (lead2, page2) = focused(&mut rig, &mut ui);
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead["requestId"], "cursor": page2["cursor"] }),
+        ));
+        assert_eq!(ui.recv(&mut rig).unwrap()["code"], "REFUSED");
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead2["requestId"], "cursor": page2["cursor"] }),
+        ));
+        rig.finish(second).unwrap();
+    }
+
+    #[test]
+    fn a_timed_out_or_disconnected_focus_frees_the_client_for_the_next_operator() {
+        let mut rig = Rig::new("ep-retire", Some(history(2)));
+        let mut ui = rig.registered();
+        let first = rig.focus(WAIT);
+        let (lead1, page1) = focused(&mut rig, &mut ui);
+        rig.now = rig.now.checked_add(10_001).unwrap();
+        let err = rig.finish(first).unwrap_err();
+        assert!(err.starts_with("CONVERSATION_TIMEOUT"), "{err}");
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead1["requestId"], "cursor": page1["cursor"] }),
+        ));
+        assert_eq!(ui.recv(&mut rig).unwrap()["code"], "REFUSED");
+        let second = rig.focus(WAIT);
+        let (lead2, page2) = focused(&mut rig, &mut ui);
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead2["requestId"], "cursor": page2["cursor"] }),
+        ));
+        rig.finish(second).unwrap();
+        let mut op = rig.ui();
+        op.handshake(&mut rig, "operator", OPERATOR_KEY);
+        let lead3 = ui.recv(&mut rig).unwrap();
+        let page3 = ui.recv(&mut rig).unwrap();
+        assert_eq!(lead3["kind"], "focus");
+        drop(op);
+        rig.settle();
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead3["requestId"], "cursor": page3["cursor"] }),
+        ));
+        assert_eq!(ui.recv(&mut rig).unwrap()["code"], "REFUSED");
+        let third = rig.focus(WAIT);
+        let (lead4, page4) = focused(&mut rig, &mut ui);
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead4["requestId"], "cursor": page4["cursor"] }),
+        ));
+        rig.finish(third).unwrap();
     }
 
     #[test]
@@ -377,8 +431,14 @@ mod endpoint {
             ui.send(&ui.frame("ack", &ack));
             match (round % 3, focus.map(|f| rig.finish(f))) {
                 (0, Some(got)) => assert_eq!(got, Ok(())),
-                (1, Some(got)) => assert!(got.unwrap_err().starts_with("CONVERSATION_TIMEOUT")),
-                (_, got) => assert!(got.is_none()),
+                (1, Some(got)) => {
+                    assert!(got.unwrap_err().starts_with("CONVERSATION_TIMEOUT"));
+                    assert_eq!(ui.recv(&mut rig).unwrap()["code"], "REFUSED");
+                }
+                (_, got) => {
+                    assert!(got.is_none());
+                    assert_eq!(ui.recv(&mut rig).unwrap()["code"], "REFUSED");
+                }
             }
             assert!(ui.open(&mut rig));
             assert_eq!(rig.cursors(), baseline, "round {round}");

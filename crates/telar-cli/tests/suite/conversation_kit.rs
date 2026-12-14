@@ -284,13 +284,18 @@ pub(crate) fn recv(io: &mut BufReader<UnixStream>) -> String {
 }
 
 pub(crate) type Asked = Arc<Mutex<Vec<Option<Value>>>>;
+pub(crate) type Released = Arc<Mutex<Vec<Binding>>>;
 
-pub(crate) struct Pages(pub(crate) Asked, pub(crate) Option<Vec<Page>>);
+pub(crate) struct Pages(
+    pub(crate) Asked,
+    pub(crate) Released,
+    pub(crate) Option<Vec<Page>>,
+);
 
 impl SnapshotSource for Pages {
-    fn page(&mut self, _: &Binding, from: Option<&Value>) -> Paged {
+    fn page(&mut self, _: &Binding, _: &str, from: Option<&Value>) -> Paged {
         self.0.lock().unwrap().push(from.cloned());
-        let Some(pages) = self.1.as_ref() else {
+        let Some(pages) = self.2.as_ref() else {
             return Paged::Unavailable;
         };
         let after = pages
@@ -300,6 +305,10 @@ impl SnapshotSource for Pages {
             .get(after.map_or(0, |at| at.saturating_add(1)))
             .cloned()
             .map_or(Paged::Unavailable, Paged::Ready)
+    }
+
+    fn release(&mut self, binding: &Binding) {
+        self.1.lock().unwrap().push(binding.clone());
     }
 }
 
@@ -319,6 +328,7 @@ pub(crate) struct Rig {
     pub(crate) state: PathBuf,
     pub(crate) now: i64,
     pub(crate) asked: Asked,
+    pub(crate) released: Released,
 }
 
 impl Rig {
@@ -326,7 +336,8 @@ impl Rig {
         let dir = socket_dir(tag).unwrap();
         let keys = Keys::new(tag);
         let asked = Asked::default();
-        let source = Box::new(Pages(Arc::clone(&asked), pages));
+        let released = Released::default();
+        let source = Box::new(Pages(Arc::clone(&asked), Arc::clone(&released), pages));
         let ep = ConversationEndpoint::open(&dir, &keys.host, authority("gen-1"), source).unwrap();
         Self {
             state: dir.to_path_buf(),
@@ -335,6 +346,7 @@ impl Rig {
             ep,
             now: 1_000,
             asked,
+            released,
         }
     }
 

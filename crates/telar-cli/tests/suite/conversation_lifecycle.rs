@@ -103,7 +103,7 @@ mod tests {
 pub(crate) mod host {
     use crate::attach_conversation::tests::CHAT;
     use crate::attach_conversation::tests::install_chat;
-    use crate::conversation_kit::{Asked, Keys, Pages, authority, key_path, private_dir};
+    use crate::conversation_kit::{Asked, Keys, Pages, Released, authority, key_path, private_dir};
     use crate::conversation_progress::tests::{Chat, connect};
     use crate::host_runners::tests::World;
     use serde_json::{Value, json};
@@ -117,7 +117,7 @@ pub(crate) mod host {
     use telar_scratch::socket_dir;
 
     fn open(dir: &Path, keys: &Keys) -> Result<ConversationEndpoint, String> {
-        let none = Pages(Asked::default(), None);
+        let none = Pages(Asked::default(), Released::default(), None);
         ConversationEndpoint::open(dir, &keys.host, authority("gen-1"), Box::new(none))
     }
 

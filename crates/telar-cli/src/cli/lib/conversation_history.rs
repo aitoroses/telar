@@ -20,6 +20,7 @@ const PAGE_BYTES: usize = 524_288;
 const READS: usize = 3;
 const MAX_BYTES: u64 = 67_108_864;
 const MAX_LOG: usize = 256;
+const MAX_DETACHED: usize = 32;
 const POLL: u32 = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +35,16 @@ struct Route {
 
 type Installed = Arc<(HostConfig, InstallationHome)>;
 type Found = (Route, (u64, Installed));
+type StreamKey = (String, String);
+
+fn stream_key(b: &Binding) -> StreamKey {
+    (b.surface.clone(), b.seat.clone())
+}
+
+fn frame_bytes(binding: &Binding, request: &str, cursor: &Value, body: usize) -> usize {
+    let head = json!({ "format": "telar.conversation/1", "kind": "snapshot", "instance": binding.instance, "surface": binding.surface, "seat": binding.seat, "generation": binding.generation, "requestId": request, "cursor": cursor, "items": [], "complete": true });
+    head.to_string().len().saturating_add(body)
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Mailbox {
@@ -119,7 +130,9 @@ struct Stream {
     sent: u64,
     log: VecDeque<(u64, Value)>,
     pages: Vec<Page>,
+    last_cursor: Option<Value>,
     idle: u32,
+    touched: u64,
 }
 
 impl Stream {
@@ -127,41 +140,51 @@ impl Stream {
         json!({ "epoch": self.epoch, "offset": offset })
     }
 
+    fn offset_of(&self, from: &Value) -> Option<u64> {
+        let floor = self
+            .log
+            .front()
+            .map_or(self.sent, |(o, _)| o.saturating_sub(1));
+        (floor..=self.sent).find(|o| *from == self.cursor(*o))
+    }
+
     fn diff(&mut self, items: Vec<Value>) -> Option<Upserts> {
-        let mut out = Vec::new();
+        if items.len() < self.items.len() {
+            return None;
+        }
+        let mut changed = Vec::new();
         for (n, item) in items.iter().enumerate() {
             let was = self.items.get(n);
             if was.is_some_and(|w| w.get("id") != item.get("id")) {
                 return None;
             }
             if was != Some(item) {
-                self.sent = self.sent.saturating_add(1);
-                self.log.push_back((self.sent, item.get("id")?.clone()));
-                out.push((self.cursor(self.sent), item.clone()));
+                let r = item.get("revision").cloned().unwrap_or(Value::Null);
+                let rev = serde_json::from_value::<u64>(r).unwrap_or(0);
+                changed.push((rev, n, item));
             }
         }
-        while self.log.len() > MAX_LOG {
-            self.log.pop_front();
+        changed.sort_by_key(|(rev, n, _)| (*rev, *n));
+        let mut out = Vec::with_capacity(changed.len());
+        for (_, _, item) in changed {
+            self.sent = self.sent.saturating_add(1);
+            self.log.push_back((self.sent, item.get("id")?.clone()));
+            out.push((self.cursor(self.sent), item.clone()));
         }
-        (items.len() >= self.items.len()).then(|| self.items = items)?;
+        self.log.drain(..self.log.len().saturating_sub(MAX_LOG));
+        self.items = items;
         Some(out)
     }
 
-    fn since(&self, from: &Value) -> Option<Page> {
-        let floor = self
-            .log
-            .front()
-            .map_or(self.sent, |(o, _)| o.saturating_sub(1));
-        let k = (floor..=self.sent).find(|o| *from == self.cursor(*o))?;
-        let ids: Vec<&Value> = self.log.iter().filter(|e| e.0 > k).map(|e| &e.1).collect();
-        let items: Vec<Value> = self
-            .items
-            .iter()
-            .filter(|i| i.get("id").is_some_and(|id| ids.contains(&id)))
-            .cloned()
-            .collect();
-        (items.iter().map(|i| i.to_string().len()).sum::<usize>() <= PAGE_BYTES).then(|| Page {
-            cursor: self.cursor(self.sent),
+    fn since(&self, binding: &Binding, request: &str, k: u64) -> Option<Page> {
+        let ids: Vec<_> = self.log.iter().filter(|e| e.0 > k).map(|e| &e.1).collect();
+        let keep = |i: &&Value| i.get("id").is_some_and(|x| ids.contains(&x));
+        let items: Vec<_> = self.items.iter().filter(keep).cloned().collect();
+        let (cursor, n) = (self.cursor(self.sent), items.len().saturating_sub(1));
+        let len: usize = items.iter().map(|i| i.to_string().len()).sum();
+        let ok = frame_bytes(binding, request, &cursor, len.saturating_add(n)) <= PAGE_BYTES;
+        ok.then_some(Page {
+            cursor,
             items,
             complete: true,
         })
@@ -171,7 +194,8 @@ impl Stream {
 pub(super) struct NativeHistory {
     routes: Routes,
     world: Option<(u64, InstallationWorld)>,
-    streams: BTreeMap<String, Stream>,
+    streams: BTreeMap<StreamKey, Stream>,
+    clock: u64,
 }
 
 impl NativeHistory {
@@ -180,7 +204,13 @@ impl NativeHistory {
             routes,
             world: None,
             streams: BTreeMap::new(),
+            clock: 0,
         }
+    }
+
+    const fn tick(&mut self) -> u64 {
+        self.clock = self.clock.saturating_add(1);
+        self.clock
     }
 
     fn route(&self, binding: &Binding) -> Result<Found, Paged> {
@@ -207,7 +237,7 @@ impl NativeHistory {
         route: &Route,
         (version, installed): (u64, Installed),
         b: &[u8],
-    ) -> Option<Value> {
+    ) -> Option<Vec<Value>> {
         let transcript = str::from_utf8(b).ok()?;
         if self.world.as_ref().is_none_or(|(v, _)| *v != version) {
             self.world = Some((
@@ -217,16 +247,29 @@ impl NativeHistory {
         }
         let (_, world) = self.world.as_mut()?;
         let args = json!({ "runtime": route.profile.get("runtime"), "profile": route.profile, "session": route.session, "context": { "cwd": route.cwd }, "transcript": transcript });
-        world.exchange("runtime:history", args).ok()
+        world
+            .exchange("runtime:history", args)
+            .ok()?
+            .as_array()
+            .cloned()
     }
 
-    fn cut(&mut self, seat: &str, items: &[Value]) -> Option<Page> {
-        let epoch = self.streams.get(seat)?.epoch.clone();
+    fn cut(binding: &Binding, request: &str, epoch: &str, items: &[Value]) -> Option<Vec<Page>> {
         let mut pages: Vec<Page> = Vec::new();
         let mut size = 0_usize;
         for (n, item) in items.iter().enumerate() {
             let len = item.to_string().len();
-            if pages.last().is_none() || size.saturating_add(len) > PAGE_BYTES {
+            let cursor = json!({ "epoch": epoch, "offset": n.saturating_add(1) });
+            let tail = usize::from(n.saturating_add(1) < items.len());
+            if frame_bytes(binding, request, &cursor, tail.saturating_add(len)) > PAGE_BYTES {
+                return None;
+            }
+            let next = len
+                .saturating_add(size)
+                .saturating_add(usize::from(size > 0));
+            if pages.is_empty()
+                || frame_bytes(binding, request, &cursor, tail.saturating_add(next)) > PAGE_BYTES
+            {
                 pages.push(Page {
                     cursor: Value::Null,
                     items: Vec::new(),
@@ -234,14 +277,18 @@ impl NativeHistory {
                 });
                 size = 0;
             }
-            size = size.saturating_add(len);
+            size = if size == 0 { len } else { next };
             let page = pages.last_mut()?;
             page.items.push(item.clone());
-            page.cursor = json!({ "epoch": epoch, "offset": n.saturating_add(1) });
+            page.cursor = cursor;
         }
         if pages.is_empty() {
+            let cursor = json!({ "epoch": epoch, "offset": 0 });
+            if frame_bytes(binding, request, &cursor, 0) > PAGE_BYTES {
+                return None;
+            }
             pages.push(Page {
-                cursor: json!({ "epoch": epoch, "offset": 0 }),
+                cursor,
                 items: Vec::new(),
                 complete: false,
             });
@@ -250,82 +297,89 @@ impl NativeHistory {
             last.complete = true;
         }
         pages.reverse();
-        let first = pages.pop()?;
-        self.streams.get_mut(seat)?.pages = pages;
-        Some(first)
+        Some(pages)
     }
 
-    fn next(&mut self, seat: &str, from: &Value) -> Option<Page> {
-        let s = self.streams.get_mut(seat)?;
-        (from.get("epoch") == Some(&json!(s.epoch))).then(|| s.pages.pop())?
-    }
-
-    fn open(&mut self, binding: &Binding) -> Option<Page> {
-        let (route, installed) = self.route(binding).ok()?;
+    fn open(&mut self, binding: &Binding, request: &str, (route, inst): Found) -> Option<Page> {
         let at = Transcript::locate(&route.root, &route.path)?;
         let watch = at.watch()?;
         let read = read_complete(&at, &watch)?;
-        let projected = self.project(&route, installed.clone(), &read.bytes)?;
-        let items = projected.as_array()?;
+        let items = self.project(&route, inst.clone(), &read.bytes)?;
+        let epoch = nonce_hex().ok()?;
+        let mut pages = Self::cut(binding, request, &epoch, &items)?;
+        let first = pages.pop()?;
         let stream = Stream {
             route,
-            version: installed.0,
-            epoch: nonce_hex().ok()?,
+            version: inst.0,
+            epoch,
             at,
             watch: Some(watch),
             id: read.id,
             end: read.bytes.len(),
             digest: sha256_bytes_hex(&read.bytes),
-            items: items.clone(),
             sent: u64::try_from(items.len()).ok()?,
+            items,
             log: VecDeque::new(),
-            pages: Vec::new(),
+            last_cursor: (!first.complete).then(|| first.cursor.clone()),
+            pages,
             idle: POLL,
+            touched: self.tick(),
         };
-        self.streams.insert(binding.seat.clone(), stream);
-        self.cut(&binding.seat, items)
+        self.streams.insert(stream_key(binding), stream);
+        self.evict();
+        Some(first)
     }
 
-    fn advance(&mut self, seat: &str) -> Option<Upserts> {
-        let mut s = self.streams.remove(seat)?;
-        let installed = lock(&self.routes)
+    fn resume(&mut self, binding: &Binding, request: &str, from: &Value) -> Option<Page> {
+        let k = stream_key(binding);
+        let mut s = self.streams.remove(&k)?;
+        if s.route.generation != binding.generation || s.watch.is_some() {
+            self.streams.insert(k, s);
+            return None;
+        }
+        let inst = lock(&self.routes)
             .installed
             .clone()
             .filter(|(v, _)| *v == s.version)?;
-        let woke = iter::from_fn(|| s.watch.as_ref()?.try_recv()).count() > 0;
-        s.idle = s.idle.saturating_add(1);
-        let mut out = Vec::new();
-        if woke || s.idle >= POLL {
-            s.idle = 0;
-            let read = read_complete(&s.at, s.watch.as_ref()?).filter(|r| r.id == s.id)?;
-            if sha256_bytes_hex(read.bytes.get(..s.end)?) != s.digest {
-                return None;
-            }
-            if read.bytes.len() > s.end {
-                let items = self
-                    .project(&s.route, installed, &read.bytes)?
-                    .as_array()?
-                    .clone();
-                out = s.diff(items)?;
-                (s.end, s.digest) = (read.bytes.len(), sha256_bytes_hex(&read.bytes));
-                s.idle = POLL;
-            }
+        let (offset, watch) = (s.offset_of(from)?, s.at.watch()?);
+        let read = check_read(&s, &watch)?;
+        s.items = self.project(&s.route, inst.clone(), read.bytes.get(..s.end)?)?;
+        if read.bytes.len() > s.end {
+            s.diff(self.project(&s.route, inst, &read.bytes)?)?;
+            (s.end, s.digest) = (read.bytes.len(), sha256_bytes_hex(&read.bytes));
         }
-        self.streams.insert(seat.to_owned(), s);
-        Some(out)
+        let page = s.since(binding, request, offset)?;
+        (s.watch, s.idle, s.touched) = (Some(watch), POLL, self.tick());
+        self.streams.insert(k, s);
+        Some(page)
     }
 
-    fn resume(&mut self, binding: &Binding, from: &Value) -> Option<Page> {
-        let s = self.streams.get_mut(&binding.seat)?;
-        if s.route.generation != binding.generation || !s.pages.is_empty() {
-            return None;
+    fn evict(&mut self) {
+        let m = lock(&self.routes);
+        let ver = m.installed.as_ref().map(|(v, _)| *v);
+        let live = |s: &str, g: &str| {
+            m.routes
+                .get(s)
+                .and_then(Option::as_ref)
+                .is_some_and(|r| r.generation == g)
+        };
+        self.streams.retain(|(_, s), x| {
+            x.watch.is_some() || Some(x.version) == ver && live(s, &x.route.generation)
+        });
+        drop(m);
+        while self.streams.values().filter(|s| s.watch.is_none()).count() > MAX_DETACHED {
+            let old = self.streams.iter().filter(|(_, s)| s.watch.is_none());
+            let Some(k) = old.min_by_key(|(_, s)| s.touched).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            self.streams.remove(&k);
         }
-        if s.watch.is_none() {
-            (s.watch, s.idle) = (Some(s.at.watch()?), POLL);
-        }
-        self.advance(&binding.seat)?;
-        self.streams.get(&binding.seat)?.since(from)
     }
+}
+
+fn check_read(s: &Stream, watch: &FileWatcher) -> Option<Stable> {
+    let read = read_complete(&s.at, watch).filter(|r| r.id == s.id)?;
+    (sha256_bytes_hex(read.bytes.get(..s.end)?) == s.digest).then_some(read)
 }
 
 fn read_complete(at: &Transcript, watch: &FileWatcher) -> Option<Stable> {
@@ -348,30 +402,73 @@ fn read_complete(at: &Transcript, watch: &FileWatcher) -> Option<Stable> {
 }
 
 impl SnapshotSource for NativeHistory {
-    fn page(&mut self, binding: &Binding, from: Option<&Value>) -> Paged {
-        if let Some(page) = from.and_then(|c| {
-            self.next(&binding.seat, c)
-                .or_else(|| self.resume(binding, c))
-        }) {
+    fn page(&mut self, binding: &Binding, request: &str, from: Option<&Value>) -> Paged {
+        if let Some(page) = from.and_then(|c| self.resume(binding, request, c)) {
             return Paged::Ready(page);
         }
-        self.streams.remove(&binding.seat);
-        if let Err(paged) = self.route(binding) {
-            return paged;
+        self.streams.remove(&stream_key(binding));
+        let found = match self.route(binding) {
+            Ok(found) => found,
+            Err(paged) => return paged,
+        };
+        self.open(binding, request, found)
+            .map_or(Paged::Unavailable, Paged::Ready)
+    }
+
+    fn next(&mut self, binding: &Binding, from: &Value) -> Paged {
+        let Some(s) = self.streams.get_mut(&stream_key(binding)) else {
+            return Paged::Unavailable;
+        };
+        let ok = s.route.generation == binding.generation
+            && s.watch.is_some()
+            && s.last_cursor.as_ref() == Some(from);
+        let Some(p) = ok.then(|| s.pages.pop()).flatten() else {
+            return Paged::Unavailable;
+        };
+        s.last_cursor = (!p.complete).then(|| p.cursor.clone());
+        Paged::Ready(p)
+    }
+
+    fn drain(&mut self, binding: &Binding) {
+        if let Some(s) = self.streams.get_mut(&stream_key(binding))
+            && iter::from_fn(|| s.watch.as_ref()?.try_recv()).count() > 0
+        {
+            s.idle = POLL;
         }
-        self.open(binding).map_or(Paged::Unavailable, Paged::Ready)
     }
 
     fn changes(&mut self, binding: &Binding) -> Option<Upserts> {
-        let s = self.streams.get(&binding.seat)?;
-        let live =
-            s.route.generation == binding.generation && s.watch.is_some() && s.pages.is_empty();
-        live.then(|| self.advance(&binding.seat))?
+        let k = stream_key(binding);
+        let mut s = self.streams.remove(&k)?;
+        let ok = s.route.generation == binding.generation && s.watch.is_some();
+        let inst = lock(&self.routes)
+            .installed
+            .clone()
+            .filter(|(v, _)| ok && *v == s.version)?;
+        s.pages.clear();
+        s.last_cursor = None;
+        let woke = iter::from_fn(|| s.watch.as_ref()?.try_recv()).count() > 0;
+        s.idle = s.idle.saturating_add(1);
+        let mut out = Vec::new();
+        if woke || s.idle >= POLL {
+            s.idle = 0;
+            let read = check_read(&s, s.watch.as_ref()?)?;
+            if read.bytes.len() > s.end {
+                out = s.diff(self.project(&s.route, inst, &read.bytes)?)?;
+                (s.end, s.digest, s.idle) = (read.bytes.len(), sha256_bytes_hex(&read.bytes), POLL);
+            }
+        }
+        self.streams.insert(k, s);
+        Some(out)
     }
 
     fn release(&mut self, binding: &Binding) {
-        if let Some(s) = self.streams.get_mut(&binding.seat) {
-            s.watch = None;
+        let (k, touched) = (stream_key(binding), self.tick());
+        if let Some(s) = self.streams.get_mut(&k) {
+            (s.watch, s.last_cursor, s.touched) = (None, None, touched);
+            s.items.clear();
+            s.pages.clear();
         }
+        self.evict();
     }
 }

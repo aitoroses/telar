@@ -134,6 +134,46 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_client_releases_its_subscription_on_close() {
+        let mut rig = Rig::new("reg-malformed-rel", Some(history(2)));
+        let mut ui = rig.registered();
+        assert_eq!(rig.released.lock().unwrap().len(), 0);
+        ui.send("{not valid json");
+        assert_eq!(ui.recv(&mut rig).unwrap()["code"], "INVALID_FRAME");
+        assert!(ui.closed(&mut rig));
+        assert_eq!(rig.released.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_dead_client_never_blocks_reconnect_or_releases_a_new_registration() {
+        let mut rig = Rig::new("reg-dead-race", Some(history(2)));
+        let first = rig.registered();
+        let mut second = rig.ui();
+        second.handshake(&mut rig, "surface", UI_KEY);
+        drop(first);
+        second.send(&second.frame("register", &json!({ "requestId": "r-2" })));
+        let snap = second.recv(&mut rig).unwrap();
+        assert_eq!(snap["kind"], json!("snapshot"), "{snap}");
+        assert_eq!(rig.released.lock().unwrap().len(), 0);
+        second.send(&second.frame(
+            "ack",
+            &json!({ "requestId": "r-2", "cursor": snap["cursor"] }),
+        ));
+        rig.settle();
+        let focus = rig.focus(Duration::from_secs(20));
+        let lead = second.recv(&mut rig).unwrap();
+        let page = second.recv(&mut rig).unwrap();
+        second.send(&second.frame(
+            "ack",
+            &json!({ "requestId": lead["requestId"], "cursor": page["cursor"] }),
+        ));
+        rig.finish(focus).unwrap();
+        drop(second);
+        rig.settle();
+        assert_eq!(rig.released.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn an_absent_projection_is_capability_unavailable_not_empty_history() {
         let mut rig = Rig::new("reg-absent", None);
         let mut ui = rig.ui();

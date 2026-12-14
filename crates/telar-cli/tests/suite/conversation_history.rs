@@ -6,7 +6,7 @@
 pub(crate) mod tests {
     use crate::attach::tests::hold_file_path;
     use crate::attach_conversation::tests::{CHAT, install_chat, methods};
-    use crate::conversation_kit::{UI_KEY, hex, mac, recv, send};
+    use crate::conversation_kit::{UI_KEY, hex, mac, recv, send, write_key};
     use crate::conversation_lifecycle::host::term;
     use crate::conversation_progress::tests::{Chat, connect};
     use crate::host_runners::tests::World;
@@ -18,6 +18,64 @@ pub(crate) mod tests {
     use std::process::Child;
 
     pub(crate) const SESSION: &str = "sess-chat-1";
+    const CHAT2: &str = "acme/surface/chat2/1";
+    const UI_KEY2: [u8; 32] = [11; 32];
+
+    const TWO_SURFACE_INST: &str = concat!(
+        "import { answer, contract, defineClass, defineInstallation, defineSurface, fields, installation, protocol, role, step, t } from \"telar/spec\";\n",
+        "import { acpRuntime, terminalSurface } from \"telar/std\";\n",
+        "const reviewer = role(\"reviewer\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [reviewer] });\n",
+        "const empty = contract(\"empty\", {});\n",
+        "const review = protocol(\"review\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(reviewer, empty)] })] });\n",
+        "const chat = defineSurface({ id: \"acme/surface/chat/1\", mode: \"conversation\", conversation: 1, cfg: terminalSurface.cfg, inbox: terminalSurface.inbox, attach: () => ({ mode: \"conversation\" }) });\n",
+        "const chat2 = defineSurface({ id: \"acme/surface/chat2/1\", mode: \"conversation\", conversation: 1, cfg: terminalSurface.cfg, inbox: terminalSurface.inbox, attach: () => ({ mode: \"conversation\" }) });\n",
+        "export const acme = defineInstallation({ name: \"acme\", runtimes: [acpRuntime], surfaces: [chat, chat2], spec: () => installation({ name: \"acme\", roles: [reviewer], classes: [ops], protocols: [review], root: review, roster: { seating: {}, caps: {}, bindings: { reviewer: { by: \"case\" } } } }) });\n",
+        "export const { declare, call } = acme;\n",
+    );
+
+    fn install_two_surfaces(w: &World, cfg: &Value) {
+        let mut cfg = cfg.clone();
+        cfg["env"] = json!({ "CLAUDE_CONFIG_DIR": w.dir.join("claude").display().to_string() });
+        cfg["transcriptLayout"] = json!("claude-project");
+        fs::write(w.dir.join("installation.ts"), TWO_SURFACE_INST).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", pollIntervalMs: 250, initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Chat\" }} }}], surfaces: {{ \"{CHAT}\": {{}}, \"{CHAT2}\": {{}} }}, seating: {{ roles: {{ reviewer: {{ mode: \"turn\", surface: \"{CHAT}\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-rev\", cfg: {cfg} }} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+    }
+
+    fn install_many_surfaces(w: &World, cfg: &Value) {
+        let mut cfg = cfg.clone();
+        cfg["env"] = json!({ "CLAUDE_CONFIG_DIR": w.dir.join("claude").display().to_string() });
+        cfg["transcriptLayout"] = json!("claude-project");
+        let defs: Vec<String> = (0..33)
+            .map(|i| format!("const s{i} = defineSurface({{ id: \"acme/surface/s{i}/1\", mode: \"conversation\", conversation: 1, cfg: terminalSurface.cfg, inbox: terminalSurface.inbox, attach: () => ({{ mode: \"conversation\" }}) }});"))
+            .collect();
+        let list: Vec<String> = (0..33).map(|i| format!("s{i}")).collect();
+        let map: Vec<String> = (0..33)
+            .map(|i| format!("\"acme/surface/s{i}/1\": {{}}"))
+            .collect();
+        let inst = format!(
+            "import {{ answer, contract, defineClass, defineInstallation, defineSurface, fields, installation, protocol, role, step, t }} from \"telar/spec\";\nimport {{ acpRuntime, terminalSurface }} from \"telar/std\";\nconst reviewer = role(\"reviewer\", {{ view: \"all\" }});\nconst ops = defineClass(\"ops\", {{ authorized: [reviewer] }});\nconst empty = contract(\"empty\", {{}});\nconst review = protocol(\"review\", {{ data: fields({{ title: t.string({{ nonEmpty: true }}) }}), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", {{ from: \"open\", to: \"done\", needs: [answer(reviewer, empty)] }})] }});\n{}\nexport const acme = defineInstallation({{ name: \"acme\", runtimes: [acpRuntime], surfaces: [{}], spec: () => installation({{ name: \"acme\", roles: [reviewer], classes: [ops], protocols: [review], root: review, roster: {{ seating: {{}}, caps: {{}}, bindings: {{ reviewer: {{ by: \"case\" }} }} }} }}) }});\nexport const {{ declare, call }} = acme;\n",
+            defs.join("\n"),
+            list.join(", ")
+        );
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", pollIntervalMs: 250, initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Chat\" }} }}], surfaces: {{ {} }}, seating: {{ roles: {{ reviewer: {{ mode: \"turn\", surface: \"acme/surface/s0/1\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-rev\", cfg: {cfg} }} }} }} }} }} as never);\n",
+            map.join(", ")
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+    }
 
     pub(crate) fn install_claude(w: &World, cfg: &Value) {
         let mut cfg = cfg.clone();
@@ -85,19 +143,19 @@ pub(crate) mod tests {
         format!("{user}\n{think}\n{said}\n{{\"type\":\"user\",\"uuid\":\"u-2\",\"mess")
     }
 
-    fn surface(chat: &Chat) -> (BufReader<UnixStream>, Value) {
+    fn surface_as(chat: &Chat, surface: &str, key: [u8; 32]) -> (BufReader<UnixStream>, Value) {
         let passes = chat.passes();
         let nonce = hex(&[3_u8; 32]);
         loop {
             let mut io = BufReader::new(connect(&chat.socket()));
-            let hello = json!({ "auth": "telar.conversation-auth/1", "purpose": "surface", "surface": CHAT, "seat": "s-000001", "nonce": nonce });
+            let hello = json!({ "auth": "telar.conversation-auth/1", "purpose": "surface", "surface": surface, "seat": "s-000001", "nonce": nonce });
             send(&mut io, &hello);
             let offer: Value = serde_json::from_str(&recv(&mut io)).unwrap();
             if offer["refused"] == json!("UNKNOWN_BINDING") {
                 passes.recv().unwrap();
                 continue;
             }
-            let proof = mac(UI_KEY, "peer", "surface", &offer, &nonce);
+            let proof = mac(key, "peer", "surface", &offer, &nonce);
             send(&mut io, &json!({ "proof": proof }));
             assert_eq!(recv(&mut io).trim(), r#"{"accepted":true}"#);
             return (io, offer["binding"].clone());
@@ -150,8 +208,12 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn registered(chat: &Chat, cursor: Option<&Value>) -> (Client, Value) {
-        let (io, binding) = surface(chat);
+    fn registered_as(
+        chat: &Chat,
+        (surface, key): (&str, [u8; 32]),
+        cursor: Option<&Value>,
+    ) -> (Client, Value) {
+        let (io, binding) = surface_as(chat, surface, key);
         let mut ui = Client {
             io,
             binding,
@@ -164,6 +226,10 @@ pub(crate) mod tests {
         ui.send("register", &body);
         let reply = ui.recv();
         (ui, reply)
+    }
+
+    pub(crate) fn registered(chat: &Chat, cursor: Option<&Value>) -> (Client, Value) {
+        registered_as(chat, (CHAT, UI_KEY), cursor)
     }
 
     fn register(chat: &Chat) -> Value {
@@ -257,8 +323,8 @@ pub(crate) mod tests {
         );
         append_bytes(&path, head);
         let expected = [
-            item("assistant:m:msg-1:1", (1, 5), "assistant", "Hi there!"),
             item("user:u:u-2:0", (2, 3), "user", "hello"),
+            item("assistant:m:msg-1:1", (1, 5), "assistant", "Hi there!"),
             item("assistant:m:msg-2:0", (3, 6), "assistant", "Hi there!"),
         ];
         for (n, want) in expected.iter().enumerate() {
@@ -448,5 +514,210 @@ pub(crate) mod tests {
         );
         assert_eq!(methods(&plain.w, "session/prompt"), 1);
         host.stop(&plain);
+    }
+
+    #[test]
+    fn conversation_history_scopes_streams_per_surface_and_verifies_partial_reconnect() {
+        let chat = Chat::with("conv-hist-two", install_two_surfaces, |t| vec![t]);
+        write_key(&chat.keys.host, "surface", CHAT2, UI_KEY2);
+        let host = chat.spawn(&["host"], Some(&chat.keys.host));
+        let (held, _) = chat.hold.accept().unwrap();
+        let host = Running(Some(host), Some(held));
+        chat.wait_socket();
+        let cwd = physical_work(&chat);
+        let path = transcript(&chat, &cwd);
+        fs::write(&path, format!("{}\n", user_row(&cwd, "u-1", "hi"))).unwrap();
+        let (mut ui1, s1) = registered_as(&chat, (CHAT, UI_KEY), None);
+        let (mut ui2, s2) = registered_as(&chat, (CHAT2, UI_KEY2), None);
+        assert_ne!(s1["cursor"]["epoch"], s2["cursor"]["epoch"]);
+        ui1.send(
+            "ack",
+            &json!({ "requestId": "r-1", "cursor": s1["cursor"] }),
+        );
+        ui2.send(
+            "ack",
+            &json!({ "requestId": "r-1", "cursor": s2["cursor"] }),
+        );
+        append(&path, &format!("{}\n", user_row(&cwd, "u-2", "both")));
+        assert_eq!(ui1.recv()["item"]["id"], json!("user:u:u-2:0"));
+        assert_eq!(ui2.recv()["item"]["id"], json!("user:u:u-2:0"));
+        drop(ui1);
+        append(
+            &path,
+            &format!("{}\n", user_row(&cwd, "u-3", "second-only")),
+        );
+        assert_eq!(ui2.recv()["item"]["id"], json!("user:u:u-3:0"));
+        drop(ui2);
+        let big = "y".repeat(280_000);
+        let two = format!(
+            "{}\n{}\n",
+            user_row(&cwd, "u-b1", &big),
+            said_at(&cwd, ("a-b1", "msg-b1", 0), &big)
+        );
+        replace_file(&path, &two);
+        let (ui_part, p1) = registered_as(&chat, (CHAT, UI_KEY), None);
+        assert_eq!(p1["complete"], json!(false), "{p1}");
+        drop(ui_part);
+        replace_file(&path, &format!("{}\n", user_row(&cwd, "u-new", "fresh")));
+        let (_ui_re, fresh) = registered_as(&chat, (CHAT, UI_KEY), Some(&p1["cursor"]));
+        assert_ne!(fresh["cursor"]["epoch"], p1["cursor"]["epoch"]);
+        assert_eq!(fresh["complete"], json!(true));
+        assert_eq!(fresh["items"][0]["id"], json!("user:u:u-new:0"));
+        host.stop(&chat);
+    }
+
+    fn replace_file(path: &Path, text: &str) {
+        let next = path.with_extension("next");
+        fs::write(&next, text).unwrap();
+        fs::rename(&next, path).unwrap();
+    }
+
+    #[test]
+    fn conversation_history_orders_live_upserts_by_revision_and_resumes_between_them() {
+        let (chat, host) = started("conv-hist-revorder", install_claude);
+        let cwd = physical_work(&chat);
+        let path = transcript(&chat, &cwd);
+        fs::write(&path, rows(&cwd)).unwrap();
+        let (mut ui, snap) = registered(&chat, None);
+        let epoch = snap["cursor"]["epoch"].clone();
+        let edit = said_at(&cwd, ("a-2b", "msg-1", 1), "Later edit");
+        append(&path, &format!("{}{edit}\n", user_tail(&cwd, "earlier")));
+        ui.send(
+            "ack",
+            &json!({ "requestId": "r-1", "cursor": snap["cursor"] }),
+        );
+        let first = ui.recv();
+        let second = ui.recv();
+        assert_eq!(
+            (
+                &first["item"]["id"],
+                &first["item"]["revision"],
+                &first["cursor"]["offset"]
+            ),
+            (&json!("user:u:u-2:0"), &json!(3), &json!(3))
+        );
+        assert_eq!(
+            (
+                &second["item"]["id"],
+                &second["item"]["revision"],
+                &second["cursor"]["offset"]
+            ),
+            (&json!("assistant:m:msg-1:1"), &json!(4), &json!(4))
+        );
+        drop(ui);
+        let (_ui2, resumed) = registered(&chat, Some(&first["cursor"]));
+        assert_eq!(resumed["cursor"], json!({ "epoch": epoch, "offset": 4 }));
+        assert_eq!(
+            resumed["items"],
+            json!([item(
+                "assistant:m:msg-1:1",
+                (1, 4),
+                "assistant",
+                "Later edit"
+            )])
+        );
+        host.stop(&chat);
+    }
+
+    #[test]
+    fn conversation_history_enforces_encoded_page_limit_at_boundary_and_gaps_oversized_item() {
+        let (chat, host) = started("conv-hist-limit", install_claude);
+        let cwd = physical_work(&chat);
+        let path = transcript(&chat, &cwd);
+        fs::write(&path, format!("{}\n", user_row(&cwd, "u-0", "seed"))).unwrap();
+        let (ui0, seed) = registered(&chat, None);
+        let base_frame = json!({
+            "format": "telar.conversation/1",
+            "kind": "snapshot",
+            "instance": seed["instance"],
+            "surface": seed["surface"],
+            "seat": seed["seat"],
+            "generation": seed["generation"],
+            "requestId": "r-1",
+            "cursor": { "epoch": seed["cursor"]["epoch"], "offset": 1 },
+            "items": [item("user:u:u-fit:0", (0, 0), "user", "")],
+            "complete": true
+        })
+        .to_string()
+        .len();
+        drop(ui0);
+        let exact = "a".repeat(524_288_usize.checked_sub(base_frame).unwrap());
+        let next = path.with_extension("fit");
+        fs::write(&next, format!("{}\n", user_row(&cwd, "u-fit", &exact))).unwrap();
+        fs::rename(&next, &path).unwrap();
+        let (ui_fit, fit) = registered(&chat, None);
+        assert_eq!(fit["kind"], json!("snapshot"), "{fit}");
+        assert_eq!(fit["complete"], json!(true));
+        assert!(fit.to_string().len() <= 524_288);
+        drop(ui_fit);
+        let too_big = "a".repeat(524_289_usize.checked_sub(base_frame).unwrap());
+        let big = path.with_extension("big");
+        fs::write(&big, format!("{}\n", user_row(&cwd, "u-fit", &too_big))).unwrap();
+        fs::rename(&big, &path).unwrap();
+        let (mut ui_big, err) = registered(&chat, None);
+        assert_eq!(
+            (&err["kind"], &err["code"], &err["requestId"]),
+            (
+                &json!("error"),
+                &json!("CAPABILITY_UNAVAILABLE"),
+                &json!("r-1")
+            )
+        );
+        assert_eq!(ui_big.recv(), Value::Null);
+        host.stop(&chat);
+    }
+
+    #[test]
+    fn conversation_history_coalesces_pre_ack_writes_and_bounds_detached_checkpoints() {
+        let chat = Chat::with("conv-hist-bound", install_many_surfaces, |t| vec![t]);
+        let key = |i: u8| [i.wrapping_add(20); 32];
+        for i in 0..33_u8 {
+            write_key(
+                &chat.keys.host,
+                "surface",
+                &format!("acme/surface/s{i}/1"),
+                key(i),
+            );
+        }
+        let host = chat.spawn(&["host"], Some(&chat.keys.host));
+        let (held, _) = chat.hold.accept().unwrap();
+        let host = Running(Some(host), Some(held));
+        chat.wait_socket();
+        let cwd = physical_work(&chat);
+        let path = transcript(&chat, &cwd);
+        fs::write(&path, format!("{}\n", user_row(&cwd, "u-0", "seed"))).unwrap();
+        let (mut ui0, snap0) = registered_as(&chat, ("acme/surface/s0/1", key(0)), None);
+        for n in 1..=6 {
+            append(
+                &path,
+                &format!("{}\n", user_row(&cwd, &format!("u-{n}"), &format!("m{n}"))),
+            );
+        }
+        ui0.send(
+            "ack",
+            &json!({ "requestId": "r-1", "cursor": snap0["cursor"] }),
+        );
+        let mut last0 = snap0["cursor"].clone();
+        for n in 1..=6 {
+            let up = ui0.recv();
+            assert_eq!(up["item"]["id"], json!(format!("user:u:u-{n}:0")));
+            last0 = up["cursor"].clone();
+        }
+        drop(ui0);
+        let mut last32 = Value::Null;
+        for i in 1..=32_u8 {
+            let surface = format!("acme/surface/s{i}/1");
+            let (ui, snap) = registered_as(&chat, (&surface, key(i)), None);
+            last32 = snap["cursor"].clone();
+            drop(ui);
+        }
+        let (_ui0_re, fresh0) = registered_as(&chat, ("acme/surface/s0/1", key(0)), Some(&last0));
+        assert_ne!(fresh0["cursor"]["epoch"], last0["epoch"]);
+        assert_eq!(fresh0["items"].as_array().unwrap().len(), 7);
+        let (_ui32_re, kept32) =
+            registered_as(&chat, ("acme/surface/s32/1", key(32)), Some(&last32));
+        assert_eq!(kept32["cursor"], last32);
+        assert_eq!(kept32["items"], json!([]));
+        host.stop(&chat);
     }
 }
