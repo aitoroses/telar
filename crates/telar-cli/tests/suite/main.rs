@@ -32,7 +32,6 @@ mod conversation_kit;
 mod conversation_lifecycle;
 mod conversation_progress;
 mod conversation_register;
-mod conversation_release_boundary;
 mod conversation_transport;
 mod conversation_wire;
 mod disposable_caches_cli;

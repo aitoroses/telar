@@ -97,11 +97,18 @@ mod tests {
 
 #[cfg(test)]
 mod host {
-    use crate::conversation_kit::{Keys, authority, private_dir};
+    use crate::attach_conversation::tests::CHAT;
+    use crate::attach_conversation::tests::install_chat;
+    use crate::conversation_kit::{Keys, authority, key_path, private_dir};
+    use crate::conversation_progress::tests::{Chat, connect};
+    use crate::host_runners::tests::World;
+    use serde_json::{Value, json};
     use std::fs;
+    use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::path::Path;
+    use std::process::{Child, Command};
     use telar_cli::cli::{ConversationEndpoint, NoHistory};
     use telar_scratch::socket_dir;
 
@@ -128,5 +135,158 @@ mod host {
         fs::set_permissions(&conv, fs::Permissions::from_mode(0o755)).unwrap();
         let err = open(&dir, &keys).unwrap_err();
         assert!(err.contains("not a private directory"), "{err}");
+    }
+
+    fn term(host: &mut Child) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "delivers SIGTERM to the compiled host loop in an integration test"
+        )]
+        let sent = Command::new("kill")
+            .args(["-TERM", &host.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        assert!(host.wait().unwrap().success());
+    }
+
+    #[test]
+    fn stop_closes_the_endpoint_and_a_restart_needs_a_fresh_handshake() {
+        let chat = Chat::new("conv-life-restart", 3);
+        let mut host = chat.spawn(&["host"], Some(&chat.keys.host));
+        let (held, _) = chat.hold.accept().unwrap();
+        chat.wait_socket();
+        let mut before = connect(&chat.socket());
+        term(&mut host);
+        drop(held);
+        assert!(!chat.socket().exists());
+        assert_eq!(before.read(&mut [0_u8; 8]).unwrap(), 0);
+        let mut again = chat.spawn(&["host"], Some(&chat.keys.host));
+        let (held, _) = chat.hold.accept().unwrap();
+        chat.wait_socket();
+        let offer = chat.hello("surface", "s-000001");
+        assert!(offer.starts_with("{\"binding\""), "{offer}");
+        term(&mut again);
+        drop(held);
+    }
+
+    #[test]
+    fn a_terminal_only_instance_binds_nothing_and_unset_keys_are_visible() {
+        let chat = Chat::new("conv-life-terminal", 1);
+        let config = chat.w.dir.join("telar.config.ts");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(&config, text.replace(CHAT, "telar.std/surface/terminal/1")).unwrap();
+        chat.w.telar().arg("check").assert().code(0);
+        let mut host = chat.spawn(&["host"], Some(&chat.keys.host));
+        let (held, _) = chat.hold.accept().unwrap();
+        drop(held);
+        chat.wait_works(1);
+        assert!(!chat.socket().parent().unwrap().exists());
+        term(&mut host);
+        assert!(
+            !chat.host_err().contains("CONVERSATION"),
+            "{}",
+            chat.host_err()
+        );
+        let unset = Chat::new("conv-life-unset", 1);
+        let mut host = unset.spawn(&["host"], None);
+        let (held, _) = unset.hold.accept().unwrap();
+        unset.wait_err("CONVERSATION_UNAVAILABLE");
+        drop(held);
+        unset.wait_works(1);
+        assert!(!unset.socket().exists());
+        term(&mut host);
+    }
+
+    const RELAY: &str = concat!(
+        "import { answer, childrenEnded, contract, defineClass, defineInstallation, defineSurface, fields, installation, openChild, protocol, role, step, t } from \"telar/spec\";\n",
+        "import { acpRuntime, terminalSurface } from \"telar/std\";\n",
+        "const writer = role(\"writer\", { view: \"all\" });\n",
+        "const reviewer = role(\"reviewer\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [writer, reviewer] });\n",
+        "const empty = contract(\"empty\", {});\n",
+        "const title = fields({ title: t.string({ nonEmpty: true }) });\n",
+        "const review = protocol(\"review\", { data: title, states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(reviewer, empty)] })] });\n",
+        "const draft = protocol(\"draft\", { data: title, states: [\"open\", \"waiting\", \"done\"], start: \"open\", final: [\"done\"], children: [review], steps: [step(\"draft\", { from: \"open\", to: \"waiting\", needs: [answer(writer, empty)], then: [openChild(review, { for: reviewer, data: { title: \"Review\" } })] }), step(\"close\", { from: \"waiting\", to: \"done\", needs: [childrenEnded({ allowEmpty: false })] })] });\n",
+        "const chat = defineSurface({ id: \"acme/surface/chat/1\", mode: \"conversation\", conversation: 1, cfg: terminalSurface.cfg, inbox: terminalSurface.inbox, attach: () => ({ mode: \"conversation\" }) });\n",
+        "export const acme = defineInstallation({ name: \"acme\", runtimes: [acpRuntime], surfaces: [chat], spec: () => installation({ name: \"acme\", roles: [writer, reviewer], classes: [ops], protocols: [draft, review], root: draft, roster: { seating: {}, caps: {}, bindings: {} } }) });\n",
+        "export const { declare, call } = acme;\n",
+    );
+
+    fn install_relay(w: &World, cfg: &Value) {
+        fs::write(w.dir.join("installation.ts"), RELAY).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let seat = |surface: &str| {
+            format!(
+                "{{ mode: \"turn\", surface: \"{surface}\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-rev\", cfg: {cfg} }} }}"
+            )
+        };
+        let roles = format!(
+            "{{ writer: {}, reviewer: {} }}",
+            seat("telar.std/surface/terminal/1"),
+            seat(CHAT)
+        );
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", pollIntervalMs: 250, initialCases: [{{ kind: \"open\", protocol: \"draft\", data: {{ title: \"Chat\" }} }}], seating: {{ roles: {roles} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+    }
+
+    #[test]
+    fn a_conversation_role_seated_after_a_terminal_role_opens_the_endpoint_without_a_reload() {
+        let chat = Chat::with("conv-life-later", install_relay, |writer| {
+            let review = json!({ "sessionId": "sess-chat-2", "currentModelId": "model-a", "usage": writer["usage"] });
+            vec![writer, review]
+        });
+        let mut host = chat.spawn(&["host"], Some(&chat.keys.host));
+        let (writer, _) = chat.hold.accept().unwrap();
+        assert_eq!(chat.w.payloads("seat-bound").len(), 1);
+        drop(writer);
+        chat.wait_works(2);
+        chat.wait_socket();
+        let offer = chat.bound_hello("surface", "s-000002");
+        assert!(offer.starts_with("{\"binding\""), "{offer}");
+        term(&mut host);
+    }
+
+    #[test]
+    fn a_missing_surface_key_reports_unavailable_once_across_a_reload_and_keeps_the_operator_route()
+    {
+        let chat = Chat::with("conv-life-nokey", install_chat, |turn| {
+            vec![
+                json!({ "sessionId": "sess-chat-1", "currentModelId": "model-a", "usage": turn["usage"] }),
+            ]
+        });
+        fs::remove_file(key_path(&chat.keys.host, "surface", CHAT)).unwrap();
+        let mut host = chat.spawn(&["host"], Some(&chat.keys.host));
+        chat.wait_socket();
+        chat.wait_works(1);
+        for _ in 0..2 {
+            let refused = chat.bound_hello("surface", "s-000001");
+            assert!(refused.contains("UNAUTHORIZED"), "{refused}");
+        }
+        let offer = chat.bound_hello("operator", "s-000001");
+        assert!(offer.starts_with("{\"binding\""), "{offer}");
+        let config = chat.w.dir.join("telar.config.ts");
+        let text = fs::read_to_string(&config).unwrap();
+        let passes = chat.passes();
+        fs::write(
+            &config,
+            text.replace("pollIntervalMs: 250", "pollIntervalMs: 200"),
+        )
+        .unwrap();
+        chat.wait_passes(&passes, 3);
+        let offer = chat.bound_hello("operator", "s-000001");
+        assert!(offer.starts_with("{\"binding\""), "{offer}");
+        let refused = chat.bound_hello("surface", "s-000001");
+        assert!(refused.contains("UNAUTHORIZED"), "{refused}");
+        let err = chat.host_err();
+        assert_eq!(err.matches("CONVERSATION_UNAVAILABLE").count(), 1, "{err}");
+        assert!(err.contains(&format!("{CHAT} has no usable key")), "{err}");
+        assert!(!err.contains("not set"), "{err}");
+        term(&mut host);
     }
 }

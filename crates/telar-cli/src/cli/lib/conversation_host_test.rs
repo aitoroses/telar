@@ -60,7 +60,8 @@ pub(in crate::cli::lib) mod kit {
             peers: Vec::new(),
         };
         let clock = Box::new(ManualClock::new(TimestampMs::new(0)));
-        session.conversation = Some(ConversationService::start(Box::new(echo), clock).unwrap());
+        session.conversation.service =
+            Some(ConversationService::start(Box::new(echo), clock).unwrap());
     }
 
     pub(in crate::cli::lib) fn ping(state: &Path, word: &str) -> String {

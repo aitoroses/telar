@@ -1,5 +1,6 @@
 use super::Streams;
 use super::context::refuse_seat_host;
+use super::conversation_host::Keys;
 use super::exe_watch::{ExeWatch, ExecGate};
 use super::home::{
     CliEnv, HostLastError, InstallationHome, PauseState, RegisteredEntry, RegisteredInstance,
@@ -411,12 +412,12 @@ fn run_instance_pass(
         inst.home
             .record_disk_budget(loaded.config.disk_budget_bytes)?;
         ensure_trail_initialized(&loaded.config, &loaded.plugins, &inst.home)?;
-        inst.session = Some(HostSession::from_loaded(
-            inst.config_dir.clone(),
-            loaded,
-            inst.home.clone(),
-            None,
-        ));
+        let mut session =
+            HostSession::from_loaded(inst.config_dir.clone(), loaded, inst.home.clone(), None);
+        if policy.0 == HostMode::Loop {
+            session.serve_conversation(Keys::from_env());
+        }
+        inst.session = Some(session);
     }
     let Some(session) = inst.session.as_mut() else {
         return Err(String::from("HOST_ERROR: host state failed to load"));
