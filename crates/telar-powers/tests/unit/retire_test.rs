@@ -1,13 +1,16 @@
-use super::census::{Census, Ident, Node, Pinned, open_as};
+use super::census::{Census, Ident, Node, Pinned, checked_mode, open_as};
 use super::{Chain, Observation, RetireError};
-use rustix::fs::{FileType, OFlags};
+use rustix::fs::{FileType, OFlags, RawMode};
+use rustix::io::Errno;
 use rustix::process::geteuid;
-use std::fs::File;
+use std::fs::{self, File, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use telar_scratch::scratch;
 
-const DIR: u32 = 0o040_700;
-const FILE: u32 = 0o100_600;
+const DIR: RawMode = 0o040_700;
+const FILE: RawMode = 0o100_600;
 
-fn node(ino: u64, mode: u32, size: u64, links: u64) -> Node {
+fn node(ino: u64, mode: RawMode, size: u64, links: u64) -> Node {
     let (ident, uid) = (Ident(1, ino), geteuid().as_raw());
     Node {
         ident,
@@ -51,6 +54,29 @@ fn retire_admit_refuses_a_foreign_owner_another_mount_and_another_type() {
         let refused = entry.admit(mount, FileType::from_raw_mode(kind));
         assert!(matches!(refused, Err(RetireError::Rejected(_))));
     }
+}
+
+#[test]
+fn retire_node_keeps_the_full_mode_of_a_real_directory_and_file() {
+    let dir = scratch("retire-mode").unwrap();
+    let path = dir.join("f.bin");
+    fs::write(&path, [9_u8; 5]).unwrap();
+    fs::set_permissions(&*dir, Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+    let held = Node::of(File::open(&*dir).unwrap()).unwrap();
+    assert_eq!((held.mode, held.links, held.size), (DIR, 0, 0));
+    let file = Node::of(File::open(&path).unwrap()).unwrap();
+    assert_eq!((file.mode, file.links, file.size), (FILE, 1, 5));
+}
+
+#[test]
+fn retire_mode_conversion_refuses_a_mode_wider_than_the_target() {
+    let widest = u64::from(RawMode::MAX);
+    assert_eq!(checked_mode(widest), Ok(RawMode::MAX));
+    assert_eq!(
+        checked_mode(widest.checked_add(1).unwrap()),
+        Err(Errno::OVERFLOW)
+    );
 }
 
 #[test]
