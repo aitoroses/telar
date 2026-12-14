@@ -53,6 +53,13 @@ expect "" "none"
   CARGO_BUILD_BUILD_DIR="$cache-other" refuses
   CARGO_TARGET_DIR="$cache" refuses
   test ! -e "$cache/missing"
+  export GITHUB_ACTIONS=true GITHUB_WORKSPACE="$XDG_STATE_HOME/checkout" TELAR_SEAT=ci/s-000000
+  export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+  mkdir -p "$CARGO_TARGET_DIR/darwin-check"
+  test "$("$check" test)" = "$CARGO_TARGET_DIR"
+  "$check" lint --target-dir "$CARGO_TARGET_DIR/darwin-check" >/dev/null
+  refuses --target-dir "$cache-other"
+  TELAR_SEAT=sample/s-000001 refuses
 )
 
 test_recipe="$(awk '/^test /{found=1; next} found && /^    /{sub(/^    /, ""); print; next} found{exit}' justfile)"

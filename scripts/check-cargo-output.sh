@@ -41,10 +41,15 @@ if [[ -n "$target" ]]; then
   [[ "$explicit" == "$(physical "$resolved")" ]] || fail
 fi
 target="$resolved"
+allow_root=0
+if [[ "${GITHUB_ACTIONS:-}" == true && "$TELAR_SEAT" == ci/s-000000 ]]; then
+  cache="${GITHUB_WORKSPACE:?}/target"
+  allow_root=1
+fi
 [[ ! -L "$cache" ]] || fail
 root="$(physical "$cache")" || fail
 for dir in "$target" "$build"; do
   path="$(physical "$dir")" || fail
-  [[ "$path" == "$root/"* ]] || fail
+  [[ "$path" == "$root/"* || ( "$allow_root" == 1 && "$path" == "$root" ) ]] || fail
 done
 printf '%s\n' "$target"
