@@ -1,4 +1,4 @@
-use super::super::cursor::CursorItem;
+use super::super::cursor::{CursorItem, ScopedDenial};
 use super::super::{FileIdentity, FilesError};
 use super::anchor::{
     ChildPinMode, PinOutcome, PinnedDir, SearchProbe, VerifyOutcome, classify_child_denial,
@@ -299,7 +299,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             ChildRecheck::SkipContinue => return Ok(ScanStep::Continue),
             ChildRecheck::AbortScan => return Ok(ScanStep::Finished),
         }
-        self.resolve_wd_ownership(wd, meta.rel)?;
+        self.resolve_wd_ownership(wd, meta.rel, pinned.identity())?;
         self.commit_child_node(scan, meta, pinned, wd)
     }
 
@@ -432,20 +432,30 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
         Ok(ScanStep::Continue)
     }
 
-    fn resolve_wd_ownership(&mut self, wd: i32, new_rel: &Path) -> Result<(), FilesError> {
+    fn resolve_wd_ownership(
+        &mut self,
+        wd: i32,
+        new_rel: &Path,
+        new_identity: FileIdentity,
+    ) -> Result<(), FilesError> {
         let Some(&old_id) = self.wd_to_node.get(&wd) else {
             return Ok(());
         };
-        let Some((old_rel, old_identity)) = self
+        let Some((old_rel, old_identity, old_parent)) = self
             .nodes
             .get(&old_id)
-            .map(|node| (node.rel.clone(), node.identity))
+            .map(|node| (node.rel.clone(), node.identity, node.parent))
         else {
             self.wd_to_node.remove(&wd);
             return Ok(());
         };
         if old_rel == new_rel {
             return Ok(());
+        }
+        if self.root_id == Some(old_id) || old_identity != new_identity {
+            return Err(FilesError::Io {
+                message: String::from("ambiguous directory watch ownership"),
+            });
         }
         match verify_node_anchor(
             &self.canonical_root,
@@ -459,9 +469,35 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
                 self.schedule_retire(old_id, RetirePolicy::KeepWatch);
                 Ok(())
             }
-            VerifyOutcome::Matched(_) | VerifyOutcome::ScopedDenied(_) => Err(FilesError::Io {
+            VerifyOutcome::ScopedDenied(denial) => {
+                self.retire_moved_owner_after_denial(old_id, old_parent, denial);
+                Ok(())
+            }
+            VerifyOutcome::Matched(_) => Err(FilesError::Io {
                 message: String::from("ambiguous directory watch ownership"),
             }),
+        }
+    }
+
+    fn retire_moved_owner_after_denial(
+        &mut self,
+        old_id: NodeId,
+        old_parent: Option<NodeId>,
+        denial: ScopedDenial,
+    ) {
+        let _ = self.detach_from_parent(old_id);
+        self.schedule_retire(old_id, RetirePolicy::KeepWatch);
+        if let Some(pid) = old_parent
+            && let Some(pgen) = self.nodes.get(&pid).map(|node| node.generation)
+        {
+            self.publish_scoped_denial(pid, pgen, denial);
+            if let Some(parent) = self.nodes.get_mut(&pid)
+                && parent.generation == pgen
+                && parent.pending == PendingState::Idle
+                && parent.state != BranchState::Retired
+            {
+                parent.state = BranchState::Blocked;
+            }
         }
     }
 

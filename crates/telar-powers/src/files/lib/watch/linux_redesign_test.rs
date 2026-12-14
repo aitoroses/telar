@@ -550,4 +550,164 @@ mod tests {
             },
         );
     }
+
+    struct MovedChildFixture {
+        _dir: telar_scratch::Scratch,
+        engine: super::super::linux_test::tests::RealEngine,
+        rx: mpsc::Receiver<WatchSignal>,
+        sticky: Arc<Mutex<Option<super::super::super::FilesError>>>,
+        locked: PathBuf,
+        moved: PathBuf,
+        sibling: PathBuf,
+        child_wd: i32,
+        child_dev_ino: (u64, u64),
+        guard: ModeGuard,
+        before_events: u64,
+    }
+
+    fn setup_moved_child_behind_64_events(tag: &str, locked_rel: &str) -> MovedChildFixture {
+        let dir = scratch(tag).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let locked = root.join(locked_rel);
+        let child = locked.join("child");
+        let healthy = root.join("ordinary/healthy");
+        let sibling = healthy.join("sibling");
+        let filler = root.join("ordinary/filler");
+        for p in [&child, &sibling, &filler] {
+            fs::create_dir_all(p).unwrap();
+        }
+        let (mut engine, rx, sticky) = real_engine(&root);
+        engine.initialize().unwrap();
+        let child_rel = format!("{locked_rel}/child");
+        let old_node = node_id_for(&engine, &child_rel);
+        let child_wd = engine.nodes[&old_node].wd;
+        let child_dev_ino = dir_dev_ino(&child);
+
+        fs::create_dir(healthy.join("trigger")).unwrap();
+        for i in 1..=63 {
+            fs::create_dir(filler.join(format!("f{i:02}"))).unwrap();
+        }
+        let moved = healthy.join("moved");
+        fs::rename(&child, &moved).unwrap();
+        let mut guard = ModeGuard::new();
+        guard.lock(&locked, 0o400);
+        assert_eq!(
+            fs::symlink_metadata(&child).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        let before_events = engine.metrics.events_ingested;
+        MovedChildFixture {
+            _dir: dir,
+            engine,
+            rx,
+            sticky,
+            locked,
+            moved,
+            sibling,
+            child_wd,
+            child_dev_ino,
+            guard,
+            before_events,
+        }
+    }
+
+    fn assert_moved_child_denied_phase(fx: &mut MovedChildFixture) {
+        drain_engine(&mut fx.engine);
+        assert!(!fx.engine.has_pending_work());
+        assert!(fx.engine.dirty_queue.is_empty());
+        assert!(fx.engine.active_scans.is_empty());
+        assert_eq!(
+            node_state_for(&fx.engine, "allowed/locked"),
+            Some(BranchState::Blocked)
+        );
+        assert_eq!(
+            node_state_for(&fx.engine, "ordinary/healthy/moved"),
+            Some(BranchState::Covered)
+        );
+        assert!(node_state_for(&fx.engine, "allowed/locked/child").is_none());
+        let reruns_idle = fx.engine.metrics.reruns;
+        fx.engine.step_turn().unwrap();
+        assert_eq!(fx.engine.metrics.reruns, reruns_idle);
+        assert!(!fx.engine.has_pending_work());
+
+        for target in [fx.moved.join("moved.bin"), fx.sibling.join("sib.bin")] {
+            drop(drain_rx(&fx.rx));
+            fs::write(target, b"while-denied").unwrap();
+            drain_engine(&mut fx.engine);
+            assert_eq!(drain_rx(&fx.rx), vec![WatchChange::Dir]);
+        }
+    }
+
+    fn assert_moved_child_restored_phase(fx: &mut MovedChildFixture, moved_node: NodeId) {
+        fx.guard.restore();
+        drain_engine(&mut fx.engine);
+        assert!(!fx.engine.has_pending_work());
+        assert_eq!(
+            node_state_for(&fx.engine, "allowed/locked"),
+            Some(BranchState::Covered)
+        );
+        assert_eq!(
+            node_state_for(&fx.engine, "ordinary/healthy/moved"),
+            Some(BranchState::Covered)
+        );
+        assert!(node_state_for(&fx.engine, "allowed/locked/child").is_none());
+        assert_eq!(fx.engine.wd_to_node.get(&fx.child_wd), Some(&moved_node));
+        let owner_count = fx
+            .engine
+            .nodes
+            .values()
+            .filter(|n| n.identity.dev_ino() == fx.child_dev_ino)
+            .count();
+        assert_eq!(owner_count, 1);
+
+        for target in [fx.locked.join("after.bin"), fx.moved.join("after.bin")] {
+            drop(drain_rx(&fx.rx));
+            fs::write(target, b"after-restore").unwrap();
+            drain_engine(&mut fx.engine);
+            assert_eq!(drain_rx(&fx.rx), vec![WatchChange::Dir]);
+        }
+    }
+
+    #[test]
+    fn linux_watch_burst_pending_arrivals_moved_child_old_parent_denied() {
+        let mut fx = setup_moved_child_behind_64_events("lx-moved-old-denied", "allowed/locked");
+        let res = fx.engine.step_turn();
+        assert_eq!(
+            fx.engine
+                .metrics
+                .events_ingested
+                .saturating_sub(fx.before_events),
+            64
+        );
+        assert!(
+            res.is_ok(),
+            "moved child with denied old parent failed fatally: {res:?}"
+        );
+        assert_eq!(fx.engine.sub_state, SubState::Active);
+        assert!(fx.sticky.lock().unwrap().is_none());
+        assert!(fx.engine.metrics.scoped_denials >= 1);
+        let moved_node = node_id_for(&fx.engine, "ordinary/healthy/moved");
+        assert_eq!(fx.engine.nodes[&moved_node].wd, fx.child_wd);
+        assert_eq!(fx.engine.wd_to_node.get(&fx.child_wd), Some(&moved_node));
+        assert_moved_child_denied_phase(&mut fx);
+        assert_moved_child_restored_phase(&mut fx, moved_node);
+    }
+
+    #[test]
+    fn linux_watch_control_moved_child_out_of_scope_old_parent_denied_fails_closed() {
+        let mut fx =
+            setup_moved_child_behind_64_events("lx-moved-out-of-scope-denied", "ordinary/locked");
+        let err = fx.engine.step_turn().unwrap_err();
+        assert_eq!(
+            fx.engine
+                .metrics
+                .events_ingested
+                .saturating_sub(fx.before_events),
+            64
+        );
+        assert!(
+            matches!(err, super::super::super::FilesError::Io { .. }),
+            "{err:?}"
+        );
+    }
 }
