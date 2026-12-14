@@ -9,7 +9,7 @@ use core::time::Duration;
 use core::{fmt, mem};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use telar_powers::files::{Lines, PeerRead, UnixEndpoint, UnixPeer};
@@ -50,8 +50,22 @@ pub enum Paged {
     Unavailable,
 }
 
+pub(super) type Upserts = Vec<(Value, Value)>;
+
 pub trait SnapshotSource: Send {
-    fn page(&mut self, binding: &Binding, from: Option<&Value>) -> Paged;
+    fn page(&mut self, binding: &Binding, request: &str, from: Option<&Value>) -> Paged;
+    fn focus(&mut self, binding: &Binding, request: &str) -> Paged {
+        self.page(binding, request, None)
+    }
+    fn next(&mut self, binding: &Binding, from: &Value) -> Paged {
+        self.page(binding, "", Some(from))
+    }
+    fn commit_focus(&mut self, _: &Binding) {}
+    fn abort_focus(&mut self, _: &Binding) {}
+    fn changes(&mut self, _: &Binding) -> Option<Upserts> {
+        Some(Vec::new())
+    }
+    fn release(&mut self, _: &Binding) {}
 }
 
 struct Proving {
@@ -62,30 +76,25 @@ struct Proving {
     challenge: String,
 }
 
+type Catchup = (String, Value, u64);
+
 struct Client {
     binding: Binding,
     key: Key,
     register: Option<String>,
     pending: Option<i64>,
+    feed: Option<(String, Value, bool)>,
+    catchup: Option<Catchup>,
+    focused: Option<Catchup>,
+    ready: bool,
+    activity: Option<Value>,
 }
-
-struct Held {
-    cursor: Value,
-    _count: Arc<()>,
-}
-
-type Out<'a> = (
-    &'a mut Decoder,
-    &'a mut (dyn SnapshotSource + 'static),
-    &'a Arc<()>,
-);
 
 struct Waiter {
     request: String,
     client: u64,
     deadline: i64,
-    end: u64,
-    cursor: Held,
+    _held: Arc<()>,
 }
 
 struct Operator {
@@ -129,6 +138,9 @@ type Scoped<'a> = (Purpose, &'a Binding, &'a Key);
 struct Peer {
     io: UnixPeer,
     lines: Lines,
+    in_marks: VecDeque<u64>,
+    partial_mark: Option<u64>,
+    seen: u64,
     out: Vec<u8>,
     written: u64,
     queued: u64,
@@ -170,13 +182,25 @@ impl Peer {
         }
     }
 
+    fn stamp(&mut self, data: &[u8]) {
+        for &b in data {
+            let mark = *self.partial_mark.get_or_insert(self.written);
+            if b == b'\n' {
+                self.in_marks.push_back(mark);
+                self.partial_mark = None;
+            }
+        }
+    }
+
     fn read(&mut self, now: i64) -> usize {
         let mut total = 0_usize;
         let mut chunk = [0_u8; 8192];
         while total < READ_BUDGET && !self.dead {
             match self.io.read_some(&mut chunk) {
                 Ok(PeerRead::Data(n)) => {
-                    self.lines.feed(chunk.get(..n).unwrap_or_default(), now);
+                    let data = chunk.get(..n).unwrap_or_default();
+                    self.stamp(data);
+                    self.lines.feed(data, now);
                     total = total.saturating_add(n);
                 }
                 Ok(PeerRead::Pending) => break,
@@ -258,7 +282,11 @@ impl ConversationEndpoint {
     }
 
     fn current(&self, id: u64) -> bool {
-        let Some((purpose, binding, key)) = self.peers.get(&id).and_then(Peer::binding) else {
+        self.peers.get(&id).is_none_or(|p| self.authorized(p))
+    }
+
+    fn authorized(&self, peer: &Peer) -> bool {
+        let Some((purpose, binding, key)) = peer.binding() else {
             return true;
         };
         let live = self.authority.binding(&binding.surface, &binding.seat);
@@ -274,6 +302,8 @@ impl ConversationEndpoint {
     }
 
     fn revoke(&mut self, id: u64) {
+        let w = self.peers.get(&id).and_then(|p| p.stage.waiter());
+        let retired = w.map(|w| (w.client, w.request.clone()));
         let Some(peer) = self.peers.get_mut(&id) else {
             return;
         };
@@ -281,6 +311,9 @@ impl ConversationEndpoint {
             finish(peer, "REVOKED");
         } else {
             peer.dead = true;
+        }
+        if let Some((client, request)) = retired {
+            self.retire_focus(client, &request);
         }
     }
 
@@ -304,6 +337,9 @@ impl ConversationEndpoint {
             let peer = Peer {
                 io,
                 lines: Lines::default(),
+                in_marks: VecDeque::new(),
+                partial_mark: None,
+                seen: 0,
                 out: Vec::new(),
                 written: 0,
                 queued: 0,
@@ -332,8 +368,14 @@ impl ConversationEndpoint {
             }
             match peer.lines.next_line(peer.max_line(), now) {
                 None => break,
-                Some(Err(_)) => self.malformed(&mut peer, "INVALID_FRAME"),
-                Some(Ok(line)) => self.handle(id, &mut peer, &line, now),
+                Some(Err(_)) => {
+                    peer.in_marks.pop_front();
+                    self.malformed(&mut peer, "INVALID_FRAME");
+                }
+                Some(Ok(line)) => {
+                    peer.seen = peer.in_marks.pop_front().unwrap_or(0);
+                    self.handle(id, &mut peer, &line, now);
+                }
             }
             work = work.saturating_add(1);
         }
@@ -352,6 +394,7 @@ impl ConversationEndpoint {
                 if let Some(line) = error {
                     peer.queue(&line);
                 }
+                self.release(peer);
                 peer.stage = Stage::Closing;
             }
             Stage::Hello | Stage::Proving(_) => peer.refuse("INVALID_PREFACE"),
@@ -367,7 +410,13 @@ impl ConversationEndpoint {
                 peer.stage = Stage::Client(c);
                 self.client((id, now), peer, line);
             }
-            Stage::Operator(_) | Stage::Closing => peer.dead = true,
+            Stage::Operator(o) => {
+                if let Some(w) = o.waiting {
+                    self.retire_focus(w.client, &w.request);
+                }
+                peer.dead = true;
+            }
+            Stage::Closing => peer.dead = true,
         }
     }
 
@@ -437,6 +486,11 @@ impl ConversationEndpoint {
             key,
             register: None,
             pending: None,
+            feed: None,
+            catchup: None,
+            focused: None,
+            ready: false,
+            activity: None,
         };
         peer.stage = Stage::Client(Box::new(client));
     }
@@ -447,35 +501,95 @@ impl ConversationEndpoint {
         };
         let binding = o.binding.clone();
         let target = self.peers.iter().find_map(|(id, p)| {
-            let c = p.stage.client()?;
-            let ready = c.register.is_some() && c.pending.is_none();
-            (c.binding == binding && ready).then_some(*id)
+            let c = (!p.dead).then(|| p.stage.client()).flatten()?;
+            (c.binding == binding && c.ready && c.feed.is_none() && c.focused.is_none())
+                .then_some(*id)
         });
         let Some(client) = target else {
             return finish(op, "NO_CLIENT");
         };
-        let Paged::Ready(first) = self.source.page(&binding, None) else {
-            return finish(op, "CAPABILITY_UNAVAILABLE");
-        };
         let Ok(request) = nonce_hex() else {
             return finish(op, "CAPACITY");
         };
-        let out = (&mut self.decoder, &mut *self.source, &self.held);
-        let peer = self.peers.get_mut(&client);
-        let Some((end, cursor)) =
-            peer.and_then(|p| deliver(out, p, (&request, Some("focus")), first))
-        else {
+        let Paged::Ready(first) = self.source.focus(&binding, &request) else {
+            return finish(op, "CAPABILITY_UNAVAILABLE");
+        };
+        let Some(mut peer) = self.peers.remove(&client) else {
+            self.source.abort_focus(&binding);
             return finish(op, "CAPACITY");
         };
+        let body = json!({ "requestId": request });
+        if let Some(lead) = self.decoder.encode(&binding, "focus", &body) {
+            peer.queue(&lead);
+            self.offer(&mut peer, (&request, true), first);
+        }
+        let idle = |c: &Client| c.focused.is_none() && c.feed.is_none();
+        let lost = peer.dead || peer.stage.client().is_none_or(idle);
+        self.peers.insert(client, peer);
+        if lost {
+            self.source.abort_focus(&binding);
+            return finish(op, "CAPACITY");
+        }
         if let Stage::Operator(o) = &mut op.stage {
             let deadline = now.saturating_add(FOCUS_MS);
             o.waiting = Some(Waiter {
                 request,
                 client,
                 deadline,
-                end,
-                cursor,
+                _held: Arc::clone(&self.held),
             });
+        }
+    }
+
+    fn offer(&mut self, peer: &mut Peer, (request, focus): (&str, bool), page: Page) {
+        let Some(binding) = peer.stage.client().map(|c| c.binding.clone()) else {
+            return;
+        };
+        let body = json!({ "requestId": request, "cursor": page.cursor, "items": page.items, "complete": page.complete });
+        let Some(line) = self.decoder.encode(&binding, "snapshot", &body) else {
+            return self.gap(peer, request);
+        };
+        peer.queue(&line);
+        let end = peer.queued;
+        let Stage::Client(c) = &mut peer.stage else {
+            return;
+        };
+        let req = request.to_owned();
+        c.feed = (!page.complete).then(|| (req.clone(), page.cursor.clone(), focus));
+        if page.complete {
+            let slot = if focus {
+                &mut c.focused
+            } else {
+                &mut c.catchup
+            };
+            *slot = Some((req, page.cursor, end));
+        }
+    }
+
+    fn gap(&mut self, peer: &mut Peer, request: &str) {
+        self.reply_error(peer, request, "CAPABILITY_UNAVAILABLE");
+        self.release(peer);
+        peer.stage = Stage::Closing;
+    }
+
+    fn has_live(&self, binding: &Binding) -> bool {
+        let owned = |o: &Client| o.binding == *binding && o.register.is_some();
+        self.peers
+            .values()
+            .any(|p| !p.dead && p.stage.client().is_some_and(owned))
+    }
+
+    fn release(&mut self, peer: &Peer) {
+        if let Some(c) = peer.stage.client().filter(|c| c.register.is_some())
+            && !self.has_live(&c.binding)
+        {
+            self.source.release(&c.binding);
+        }
+    }
+
+    fn retire_focus(&mut self, client: u64, request: &str) {
+        if let Some(peer) = self.peers.get_mut(&client) {
+            retire_peer(&mut *self.source, peer, request);
         }
     }
 
@@ -492,7 +606,7 @@ impl ConversationEndpoint {
         let request = text("requestId").unwrap_or_default();
         match text("kind").as_deref() {
             Some("register") => self.register((peer, now), &request, frame.get("cursor")),
-            Some("ack") => self.ack(id, peer.written, &request, frame.get("cursor")),
+            Some("ack") => self.ack(id, peer, &request, frame.get("cursor")),
             Some("error") => {
                 let code = text("code").unwrap_or_default();
                 let result = if code == "CAPABILITY_UNAVAILABLE" {
@@ -500,7 +614,8 @@ impl ConversationEndpoint {
                 } else {
                     "REFUSED"
                 };
-                self.complete(id, &request, result);
+                retire_peer(&mut *self.source, peer, &request);
+                let _ = self.complete(id, &request, result);
             }
             _ => self.reply_error(peer, &request, "CAPABILITY_UNAVAILABLE"),
         }
@@ -517,20 +632,34 @@ impl ConversationEndpoint {
     }
 
     fn register(&mut self, (peer, now): (&mut Peer, i64), request: &str, cursor: Option<&Value>) {
-        let Stage::Client(c) = &mut peer.stage else {
+        let Some(c) = peer.stage.client() else {
             return;
         };
         let binding = c.binding.clone();
-        let owned = self.peers.values().any(|p| {
-            let o = p.stage.client();
-            o.is_some_and(|o| o.binding == binding && o.register.is_some())
-        });
-        if c.register.is_some() || owned {
+        if c.register.is_some() || self.has_live(&binding) {
             return self.reply_error(peer, request, "CONFLICT");
         }
-        c.register = Some(request.to_owned());
-        c.pending = Some(now.saturating_add(FOCUS_MS));
+        self.detach_dead(&binding);
+        if let Stage::Client(c) = &mut peer.stage {
+            c.register = Some(request.to_owned());
+            c.pending = Some(now.saturating_add(FOCUS_MS));
+        }
         self.registering(peer, now, cursor);
+    }
+
+    fn detach_dead(&mut self, binding: &Binding) {
+        let mut detached = false;
+        for peer in self.peers.values_mut().filter(|p| p.dead) {
+            if let Stage::Client(c) = &mut peer.stage
+                && c.binding == *binding
+                && c.register.take().is_some()
+            {
+                detached = true;
+            }
+        }
+        if detached {
+            self.source.release(binding);
+        }
     }
 
     fn registering(&mut self, peer: &mut Peer, now: i64, cursor: Option<&Value>) {
@@ -539,60 +668,127 @@ impl ConversationEndpoint {
         };
         let (binding, request) = (c.binding.clone(), c.register.clone().unwrap_or_default());
         let late = c.pending.is_some_and(|deadline| now > deadline);
-        let first = match self.source.page(&binding, cursor) {
+        let first = match self.source.page(&binding, &request, cursor) {
             Paged::Pending if !late => return,
             Paged::Ready(first) => first,
-            Paged::Pending | Paged::Unavailable => {
-                self.reply_error(peer, &request, "CAPABILITY_UNAVAILABLE");
-                return set_pending(peer, None);
-            }
+            Paged::Pending | Paged::Unavailable => return self.gap(peer, &request),
         };
         set_pending(peer, None);
-        let out = (&mut self.decoder, &mut *self.source, &self.held);
-        if deliver(out, peer, (&request, None), first).is_none() {
-            peer.dead = true;
-        }
+        self.offer(peer, (&request, false), first);
     }
 
-    fn resume(&mut self, now: i64) {
+    fn pump(&mut self, now: i64) -> usize {
         let waiting: Vec<u64> = self
             .peers
             .iter()
-            .filter(|(_, p)| p.stage.client().is_some_and(|c| c.pending.is_some()))
+            .filter(|(_, p)| !p.dead && p.stage.client().is_some_and(|c| c.register.is_some()))
             .map(|(id, _)| *id)
             .collect();
+        let mut work = 0_usize;
         for id in &waiting {
             if let Some(mut peer) = self.peers.remove(id) {
-                self.registering(&mut peer, now, None);
-                peer.flush();
+                work = work
+                    .saturating_add(self.step(&mut peer, now))
+                    .saturating_add(peer.flush());
                 self.peers.insert(*id, peer);
             }
         }
+        work
     }
 
-    fn ack(&mut self, id: u64, written: u64, request: &str, cursor: Option<&Value>) {
-        let mut waiters = self.peers.values().filter_map(|p| p.stage.waiter());
-        let due = |w: &Waiter| w.client == id && w.request == request && w.end <= written;
-        if waiters.any(|w| due(w) && Some(&w.cursor.cursor) == cursor) {
-            self.complete(id, request, "FOCUSED");
+    fn step(&mut self, peer: &mut Peer, now: i64) -> usize {
+        let Stage::Client(c) = &mut peer.stage else {
+            return 0;
+        };
+        let (binding, request) = (c.binding.clone(), c.register.clone().unwrap_or_default());
+        let (pending, streamable) = (c.pending.is_some(), c.ready && c.focused.is_none());
+        let feed = if pending { None } else { c.feed.take() };
+        let shown = self.authority.activity.get(&binding.seat).cloned();
+        let shown = shown.unwrap_or_else(|| json!({ "state": "idle" }));
+        let update = c.activity.replace(shown.clone()).as_ref() != Some(&shown);
+        if update && let Some(line) = self.decoder.encode(&binding, "activity", &shown) {
+            peer.queue(&line);
+        }
+        if pending {
+            self.registering(peer, now, None);
+            return 0;
+        }
+        let Some((asked, cursor, focus)) = feed else {
+            if streamable {
+                return self.stream(peer, &binding, &request);
+            }
+            return 0;
+        };
+        match self.source.next(&binding, &cursor) {
+            Paged::Ready(p) if p.cursor.get("epoch") == cursor.get("epoch") => {
+                self.offer(peer, (&asked, focus), p);
+            }
+            Paged::Ready(_) | Paged::Pending | Paged::Unavailable => self.gap(peer, &asked),
+        }
+        1
+    }
+
+    fn stream(&mut self, peer: &mut Peer, binding: &Binding, request: &str) -> usize {
+        let Some(upserts) = self.source.changes(binding) else {
+            self.gap(peer, request);
+            return 1;
+        };
+        let count = upserts.len();
+        for (cursor, item) in upserts {
+            let body = json!({ "cursor": cursor, "item": item });
+            let fit = |l: &String| peer.out.len().saturating_add(l.len()) < OUT_BYTES;
+            let Some(line) = self.decoder.encode(binding, "upsert", &body).filter(fit) else {
+                self.gap(peer, request);
+                break;
+            };
+            peer.queue(&line);
+        }
+        count
+    }
+
+    fn ack(&mut self, id: u64, peer: &mut Peer, request: &str, cursor: Option<&Value>) {
+        let (written, authorized) = (peer.seen, self.authorized(peer));
+        let Stage::Client(c) = &mut peer.stage else {
+            return;
+        };
+        let due = |k: &Option<Catchup>| {
+            k.as_ref().is_some_and(|(r, c, e)| {
+                authorized && r == request && Some(c) == cursor && *e <= written
+            })
+        };
+        if due(&c.catchup) {
+            (c.catchup, c.ready) = (None, true);
+        } else if due(&c.focused) {
+            let binding = c.binding.clone();
+            c.focused = None;
+            if self.complete(id, request, "FOCUSED") {
+                self.source.commit_focus(&binding);
+            } else {
+                self.source.abort_focus(&binding);
+            }
+        } else {
+            self.reply_error(peer, request, "REFUSED");
         }
     }
 
-    fn complete(&mut self, client: u64, request: &str, result: &str) {
+    fn complete(&mut self, client: u64, request: &str, result: &str) -> bool {
         let waiting = self.peers.iter().find_map(|(id, p)| {
             let w = p.stage.waiter()?;
             (w.client == client && w.request == request).then_some(*id)
         });
         let Some(op) = waiting else {
-            return;
+            return false;
         };
-        let result = if self.current(op) { result } else { "REVOKED" };
+        let ok = self.current(op);
         if let Some(peer) = self.peers.get_mut(&op) {
-            finish(peer, result);
+            finish(peer, if ok { result } else { "REVOKED" });
         }
+        self.retire_focus(client, request);
+        ok
     }
 
     fn expire(&mut self, now: i64) {
+        let mut timed = Vec::new();
         for peer in self.peers.values_mut() {
             let age = now.saturating_sub(peer.opened);
             let unregistered = peer.stage.client().is_some_and(|c| c.register.is_none());
@@ -602,10 +798,13 @@ impl ConversationEndpoint {
             {
                 peer.dead = true;
             }
-            let late = peer.stage.waiter().is_some_and(|w| now > w.deadline);
-            if late {
+            if let Some(w) = peer.stage.waiter().filter(|w| now > w.deadline) {
+                timed.push((w.client, w.request.clone()));
                 finish(peer, "TIMEOUT");
             }
+        }
+        for (client, request) in timed {
+            self.retire_focus(client, &request);
         }
     }
 
@@ -616,9 +815,12 @@ impl ConversationEndpoint {
             .filter(|(_, p)| p.dead || matches!(p.stage, Stage::Closing) && p.out.is_empty())
             .map(|(id, _)| *id)
             .collect();
+        let mut retired = Vec::new();
         for id in gone {
             if let Some(mut peer) = self.peers.remove(&id) {
                 peer.flush();
+                retired.extend(peer.stage.waiter().map(|w| (w.client, w.request.clone())));
+                self.release(&peer);
             }
             let waiting: Vec<String> = self
                 .peers
@@ -627,8 +829,11 @@ impl ConversationEndpoint {
                 .map(|w| w.request.clone())
                 .collect();
             for request in waiting {
-                self.complete(id, &request, "DISCONNECTED");
+                let _ = self.complete(id, &request, "DISCONNECTED");
             }
+        }
+        for (client, request) in retired {
+            self.retire_focus(client, &request);
         }
     }
 }
@@ -653,6 +858,27 @@ impl ConversationDriver for ConversationEndpoint {
         }
     }
 
+    fn authority_gap(&mut self) {
+        let ids: Vec<u64> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| !p.dead && p.stage.client().is_some_and(|c| c.register.is_some()))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(mut peer) = self.peers.remove(&id) {
+                let req = peer
+                    .stage
+                    .client()
+                    .and_then(|c| c.register.clone())
+                    .unwrap_or_default();
+                self.gap(&mut peer, &req);
+                peer.flush();
+                self.peers.insert(id, peer);
+            }
+        }
+    }
+
     fn turn(&mut self, now_ms: i64) -> usize {
         let mut work = self.accept(now_ms);
         self.expire(now_ms);
@@ -660,7 +886,7 @@ impl ConversationDriver for ConversationEndpoint {
         for id in ids {
             work = work.saturating_add(self.service(id, now_ms));
         }
-        self.resume(now_ms);
+        work = work.saturating_add(self.pump(now_ms));
         self.reap();
         work
     }
@@ -683,58 +909,21 @@ fn set_pending(peer: &mut Peer, pending: Option<i64>) {
     }
 }
 
+fn retire_peer(source: &mut dyn SnapshotSource, peer: &mut Peer, request: &str) {
+    if let Stage::Client(c) = &mut peer.stage
+        && (c.focused.take_if(|(r, _, _)| r == request).is_some()
+            | c.feed.take_if(|(r, _, f)| *f && r == request).is_some())
+    {
+        source.abort_focus(&c.binding);
+    }
+}
+
 fn finish(peer: &mut Peer, result: &str) {
     if let Stage::Operator(o) = &mut peer.stage {
         o.waiting = None;
     }
     peer.queue(&json!({ "result": result }).to_string());
     peer.stage = Stage::Closing;
-}
-
-fn deliver(
-    (decoder, source, count): Out<'_>,
-    peer: &mut Peer,
-    (request, lead): (&str, Option<&str>),
-    first: Page,
-) -> Option<(u64, Held)> {
-    let binding = peer.stage.client()?.binding.clone();
-    let encode = |d: &mut Decoder, p: &Page| {
-        let body = json!({ "requestId": request, "cursor": p.cursor, "items": p.items, "complete": p.complete });
-        d.encode(&binding, "snapshot", &body)
-    };
-    let head = match lead {
-        Some(kind) => decoder.encode(&binding, kind, &json!({ "requestId": request }))?,
-        None => String::new(),
-    };
-    let mut line = encode(decoder, &first)?;
-    if !head.is_empty() {
-        peer.queue(&head);
-    }
-    let mut page = first;
-    loop {
-        peer.queue(&line);
-        if peer.dead {
-            return None;
-        }
-        if page.complete {
-            return Some((
-                peer.queued,
-                Held {
-                    cursor: page.cursor,
-                    _count: Arc::clone(count),
-                },
-            ));
-        }
-        let Paged::Ready(next) = source.page(&binding, Some(&page.cursor)) else {
-            peer.dead = true;
-            return None;
-        };
-        let Some(next) = encode(decoder, &next).map(|l| (next, l)) else {
-            peer.dead = true;
-            return None;
-        };
-        (page, line) = next;
-    }
 }
 
 fn strict<T: DeserializeOwned>(line: &str) -> Option<T> {

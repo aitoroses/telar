@@ -1,6 +1,6 @@
 use super::home::files_for_dir;
 use std::path::{Component, Path};
-use telar_powers::files::{EntryKind, FileIdentity, FileWatcher, FilesError, FilesPower};
+use telar_powers::files::{EntryKind, FileDirty, FileIdentity, FilesError, FilesPower};
 
 pub(super) struct Stable {
     pub(super) id: FileIdentity,
@@ -46,16 +46,16 @@ impl Transcript {
         }
     }
 
-    pub(super) fn watch(&self) -> Option<FileWatcher> {
-        self.files.watch(&self.rel).ok()
+    pub(super) fn watch(&self) -> Option<FileDirty> {
+        self.files.watch_dirty(&self.rel).ok()
     }
 
-    pub(super) fn read(&self) -> Option<Stable> {
+    pub(super) fn read(&self, max: u64) -> Option<Stable> {
         let id = self
             .files
             .entry_identity(&self.rel, EntryKind::RegularFile)
             .ok()?;
-        let bytes = self.files.read_bytes(&self.rel).ok()?;
+        let bytes = self.files.read_bytes_at_most(&self.rel, max).ok()?;
         let same = self
             .files
             .entry_identity(&self.rel, EntryKind::RegularFile)
@@ -69,7 +69,7 @@ impl Snapshot {
     pub(super) fn capture(root: &str, path: &str) -> Option<Self> {
         let at = Transcript::locate(root, path)?;
         let before = if at.present()? {
-            Some(at.read()?)
+            Some(at.read(u64::MAX)?)
         } else {
             None
         };
@@ -80,7 +80,7 @@ impl Snapshot {
     }
 
     pub(super) fn appended(&self) -> Option<Appended> {
-        let now = self.at.read()?;
+        let now = self.at.read(u64::MAX)?;
         let prior_lines = match &self.before {
             None => 0,
             Some(was) if was.id == now.id && now.bytes.starts_with(&was.bytes) => {

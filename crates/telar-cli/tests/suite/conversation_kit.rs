@@ -5,6 +5,7 @@
 )]
 use crate::attach::tests::files_at;
 use core::fmt::Write as _;
+use core::mem;
 use core::time::Duration;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
@@ -129,6 +130,7 @@ pub(crate) fn authority(generation: &str) -> Authority {
         instance: INSTANCE.into(),
         surfaces: [CHAT.to_owned()].into(),
         seats: [(SEAT.to_owned(), generation.to_owned())].into(),
+        ..Authority::default()
     }
 }
 
@@ -139,6 +141,7 @@ pub(crate) struct Echo {
     io: UnixEndpoint,
     peers: Vec<(UnixPeer, Lines)>,
     pub(crate) seen: Seen,
+    pub(crate) gaps: Arc<Mutex<usize>>,
     pub(crate) gate: Option<Gate>,
     pub(crate) busy: bool,
 }
@@ -149,6 +152,7 @@ impl Echo {
             io: UnixEndpoint::bind(&files_at(state), "conversation", "host.sock").unwrap(),
             peers: Vec::new(),
             seen: Seen::default(),
+            gaps: Arc::default(),
             gate: None,
             busy: false,
         }
@@ -199,6 +203,11 @@ impl ConversationDriver for Echo {
 
     fn set_authority(&mut self, authority: Authority) {
         self.seen.lock().unwrap().push(authority);
+    }
+
+    fn authority_gap(&mut self) {
+        let mut n = self.gaps.lock().unwrap();
+        *n = n.saturating_add(1);
     }
 }
 
@@ -282,13 +291,18 @@ pub(crate) fn recv(io: &mut BufReader<UnixStream>) -> String {
 }
 
 pub(crate) type Asked = Arc<Mutex<Vec<Option<Value>>>>;
+pub(crate) type Released = Arc<Mutex<Vec<Binding>>>;
 
-pub(crate) struct Pages(pub(crate) Asked, pub(crate) Option<Vec<Page>>);
+pub(crate) struct Pages(
+    pub(crate) Asked,
+    pub(crate) Released,
+    pub(crate) Option<Vec<Page>>,
+);
 
 impl SnapshotSource for Pages {
-    fn page(&mut self, _: &Binding, from: Option<&Value>) -> Paged {
+    fn page(&mut self, _: &Binding, _: &str, from: Option<&Value>) -> Paged {
         self.0.lock().unwrap().push(from.cloned());
-        let Some(pages) = self.1.as_ref() else {
+        let Some(pages) = self.2.as_ref() else {
             return Paged::Unavailable;
         };
         let after = pages
@@ -298,6 +312,10 @@ impl SnapshotSource for Pages {
             .get(after.map_or(0, |at| at.saturating_add(1)))
             .cloned()
             .map_or(Paged::Unavailable, Paged::Ready)
+    }
+
+    fn release(&mut self, binding: &Binding) {
+        self.1.lock().unwrap().push(binding.clone());
     }
 }
 
@@ -317,6 +335,7 @@ pub(crate) struct Rig {
     pub(crate) state: PathBuf,
     pub(crate) now: i64,
     pub(crate) asked: Asked,
+    pub(crate) released: Released,
 }
 
 impl Rig {
@@ -324,7 +343,8 @@ impl Rig {
         let dir = socket_dir(tag).unwrap();
         let keys = Keys::new(tag);
         let asked = Asked::default();
-        let source = Box::new(Pages(Arc::clone(&asked), pages));
+        let released = Released::default();
+        let source = Box::new(Pages(Arc::clone(&asked), Arc::clone(&released), pages));
         let ep = ConversationEndpoint::open(&dir, &keys.host, authority("gen-1"), source).unwrap();
         Self {
             state: dir.to_path_buf(),
@@ -333,6 +353,19 @@ impl Rig {
             ep,
             now: 1_000,
             asked,
+            released,
+        }
+    }
+
+    pub(crate) fn from_parts(dir: Scratch, keys: Keys, ep: ConversationEndpoint) -> Self {
+        Self {
+            state: dir.to_path_buf(),
+            _dir: dir,
+            keys,
+            ep,
+            now: 1_000,
+            asked: Asked::default(),
+            released: Released::default(),
         }
     }
 
@@ -415,6 +448,7 @@ pub(crate) struct Ui {
     buf: Vec<u8>,
     pub(crate) binding: Value,
     pub(crate) last_proof: String,
+    pub(crate) activity: Vec<Value>,
 }
 
 impl Ui {
@@ -426,6 +460,7 @@ impl Ui {
             buf: Vec::new(),
             binding: Value::Null,
             last_proof: String::new(),
+            activity: Vec::new(),
         }
     }
 
@@ -475,9 +510,8 @@ impl Ui {
         for _ in 0..4_000 {
             rig.settle();
             let open = self.pull();
-            if let Some(at) = self.buf.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = self.buf.drain(..=at).collect();
-                return Some(serde_json::from_slice(&line).unwrap());
+            if let Some(frame) = self.take() {
+                return Some(frame);
             }
             if !open {
                 return None;
@@ -485,6 +519,29 @@ impl Ui {
             rig.ep.wait(Duration::from_millis(5));
         }
         None
+    }
+
+    fn take(&mut self) -> Option<Value> {
+        while let Some(at) = self.buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=at).collect();
+            let frame: Value = serde_json::from_slice(&line).unwrap();
+            if frame["kind"] != "activity" {
+                return Some(frame);
+            }
+            self.activity.push(frame);
+        }
+        None
+    }
+
+    pub(crate) fn frames(&mut self, rig: &mut Rig) -> Vec<Value> {
+        rig.settle();
+        self.pull();
+        let mut frames = mem::take(&mut self.activity);
+        while let Some(at) = self.buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=at).collect();
+            frames.push(serde_json::from_slice(&line).unwrap());
+        }
+        frames
     }
 
     pub(crate) fn open(&mut self, rig: &mut Rig) -> bool {

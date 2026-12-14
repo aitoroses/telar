@@ -4,6 +4,7 @@ use super::{
     walk_existing_without_symlinks,
 };
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use notify::event::{AccessKind, AccessMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -11,6 +12,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 
 type WatchTarget = (PathBuf, Vec<OsString>);
@@ -93,6 +95,35 @@ impl FileWatcher {
     }
 }
 
+#[derive(Debug)]
+pub struct FileDirty {
+    _watcher: RecommendedWatcher,
+    dirty: Arc<AtomicBool>,
+}
+
+impl FileDirty {
+    pub(super) fn for_file(root: &Path, rel: &str) -> Result<Self, FilesError> {
+        let (parent, names) = resolve_watch_target(root, rel)?;
+        let dirty = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&dirty);
+        let cb = move |res: notify::Result<Event>| {
+            if let Ok(event) = res {
+                dispatch_dirty_event(&event, &names, &flag);
+            }
+        };
+        let cfg = Config::default().with_follow_symlinks(false);
+        let mut w = RecommendedWatcher::new(cb, cfg).map_err(|e| watch_err(&e))?;
+        w.watch(&parent, RecursiveMode::NonRecursive)
+            .map_err(|e| watch_err(&e))?;
+        Ok(Self { _watcher: w, dirty })
+    }
+
+    #[must_use]
+    pub fn take(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
+    }
+}
+
 fn resolve_watch_target(root: &Path, relative_path: &str) -> Result<WatchTarget, FilesError> {
     let rel = parse_relative_path(relative_path)?;
     reject_if_symlink(root)?;
@@ -164,6 +195,12 @@ const fn is_close_write(kind: EventKind) -> bool {
 
 const fn is_ignored_access(kind: EventKind) -> bool {
     matches!(kind, EventKind::Access(_)) && !is_close_write(kind)
+}
+
+fn dispatch_dirty_event(event: &Event, names: &[OsString], dirty: &AtomicBool) {
+    if matches_file_event(event, names) {
+        dirty.store(true, Ordering::Release);
+    }
 }
 
 fn dispatch_file_event(event: &Event, names: &[OsString], tx: &Sender<WatchChange>) {
@@ -378,5 +415,41 @@ mod tests {
         use notify::{RecommendedWatcher, Watcher, WatcherKind};
 
         assert_ne!(RecommendedWatcher::kind(), WatcherKind::Kqueue);
+    }
+
+    #[test]
+    fn dirty_event_coalesces_burst_into_one_flag_and_ignores_reads_and_siblings() {
+        use super::dispatch_dirty_event;
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use notify::event::Flag;
+
+        let (names, target) = (
+            vec![OsString::from("history.jsonl")],
+            PathBuf::from("data/history.jsonl"),
+        );
+        let dirty = AtomicBool::new(false);
+        for ev in [
+            Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any)))
+                .add_path(target.clone()),
+            Event::new(EventKind::Access(AccessKind::Close(AccessMode::Read)))
+                .add_path(target.clone()),
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                .add_path(PathBuf::from("data/other.jsonl")),
+        ] {
+            dispatch_dirty_event(&ev, &names, &dirty);
+        }
+        assert!(!dirty.swap(false, Ordering::AcqRel));
+        let matching = [
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                .add_path(target.clone()),
+            Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write))).add_path(target),
+            Event::new(EventKind::Any).set_flag(Flag::Rescan),
+        ];
+        for _ in 0..100 {
+            for i in 0..1_000_usize {
+                dispatch_dirty_event(&matching[i % matching.len()], &names, &dirty);
+            }
+            assert!(dirty.swap(false, Ordering::AcqRel) && !dirty.swap(false, Ordering::AcqRel));
+        }
     }
 }

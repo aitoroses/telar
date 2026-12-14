@@ -156,6 +156,32 @@ mod tests {
     }
 
     #[test]
+    fn files_dirty_watcher_wakes_on_write_and_rejects_escape() {
+        let (_dir, files) = granted_files("files-watch-dirty");
+        files.write_string("history.jsonl", "seed\n").unwrap();
+        let dirty = files.watch_dirty("history.jsonl").unwrap();
+        let queue = files.watch("history.jsonl").unwrap();
+        let _was = dirty.take();
+        while queue.try_recv().is_some() {}
+        let mut woke = false;
+        for i in 0..50 {
+            files
+                .append_string("history.jsonl", &format!("line-{i}\n"))
+                .unwrap();
+            queue.recv().unwrap();
+            if dirty.take() {
+                woke = true;
+                break;
+            }
+        }
+        assert!(woke, "watch_dirty wakes on target file write");
+        assert!(
+            files.watch_dirty("../escape.jsonl").is_err(),
+            "watch_dirty rejects path escape"
+        );
+    }
+
+    #[test]
     fn files_watcher_add_tree_wakes_on_non_json_shm_and_nested_files() {
         let (_share_dir, share_files) = granted_files("files-watch-tree-share");
         let (state_dir, state_files) = granted_files("files-watch-tree-state");
