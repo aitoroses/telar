@@ -127,7 +127,7 @@ impl Credentials {
             surface
         };
         let name = sha256_hex(&format!("{instance}\0{}\0{scope}", purpose.label()));
-        let raw = read_private(&self.files, &name).map_err(|e| {
+        let raw = read_private(&self.files, &name, 65).map_err(|e| {
             if matches!(e, FilesError::NotFound { .. }) {
                 format!("no {} credential", purpose.label())
             } else {

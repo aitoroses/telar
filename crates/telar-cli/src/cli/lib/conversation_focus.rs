@@ -35,17 +35,17 @@ pub fn request_focus(env: &FocusEnv<'_>, target: &FocusTarget<'_>) -> Result<(),
     let key = Credentials::open(dir)
         .and_then(|c| c.key(target.instance, Purpose::Operator, ""))
         .map_err(|e| unauthorized(&e))?;
-    let files = files_for_dir(env.state_dir).map_err(|e| offline(&e))?;
-    let mut io = UnixPeer::connect(&files, SOCKET, env.wait).map_err(|e| offline(&e))?;
     let nonce = nonce_hex()?;
-    let hello = Hello {
+    let hello = preface(&json!(Hello {
         auth: AUTH_FORMAT.into(),
         purpose: Purpose::Operator,
         surface: target.surface.into(),
         seat: target.seat.into(),
         nonce: nonce.clone(),
-    };
-    let reply = exchange(&mut io, Some(&json!(hello)))?;
+    }))?;
+    let files = files_for_dir(env.state_dir).map_err(|e| offline(&e))?;
+    let mut io = UnixPeer::connect(&files, SOCKET, env.wait).map_err(|e| offline(&e))?;
+    let reply = exchange(&mut io, Some(&hello))?;
     let offer: Offer = serde_json::from_str(&reply)
         .ok()
         .ok_or_else(|| refusal(&reply))?;
@@ -70,7 +70,7 @@ pub fn request_focus(env: &FocusEnv<'_>, target: &FocusTarget<'_>) -> Result<(),
 }
 
 fn await_focus(io: &mut UnixPeer, proof: &Proof) -> Result<(), String> {
-    let accepted = exchange(io, Some(&json!(proof)))?;
+    let accepted = exchange(io, Some(&preface(&json!(proof))?))?;
     if serde_json::from_str::<Value>(&accepted).ok() != Some(json!({ "accepted": true })) {
         return Err(refusal(&accepted));
     }
@@ -83,9 +83,20 @@ fn await_focus(io: &mut UnixPeer, proof: &Proof) -> Result<(), String> {
     }
 }
 
-fn exchange(io: &mut UnixPeer, line: Option<&Value>) -> Result<String, String> {
+fn preface(value: &Value) -> Result<String, String> {
+    let line = value.to_string();
+    if line.len() > PREFACE_BYTES {
+        let len = line.len();
+        return Err(format!(
+            "CONVERSATION_INVALID_PREFACE: the line holds {len} bytes, over {PREFACE_BYTES}"
+        ));
+    }
+    Ok(line)
+}
+
+fn exchange(io: &mut UnixPeer, line: Option<&str>) -> Result<String, String> {
     if let Some(line) = line {
-        io.send_line(&line.to_string()).map_err(|e| offline(&e))?;
+        io.send_line(line).map_err(|e| offline(&e))?;
     }
     io.recv_line(PREFACE_BYTES).map_err(|e| offline(&e))
 }

@@ -1,7 +1,7 @@
 use super::{FilesError, FilesPower};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags, open};
-use rustix::io::Errno;
+use rustix::io::{Errno, FdFlags, fcntl_setfd, ioctl_fionbio};
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
 use rustix::process::geteuid;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions};
@@ -121,9 +121,15 @@ fn child(root: &Path, name: &str) -> Result<PathBuf, FilesError> {
     })
 }
 
+#[cfg(target_vendor = "apple")]
+const ATOMIC: SocketFlags = SocketFlags::empty();
+#[cfg(not(target_vendor = "apple"))]
+const ATOMIC: SocketFlags = SocketFlags::NONBLOCK.union(SocketFlags::CLOEXEC);
+
 fn connect_now(path: &Path) -> io::Result<UnixStream> {
-    let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
-    let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None)?;
+    let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, ATOMIC, None)?;
+    fcntl_setfd(&fd, FdFlags::CLOEXEC)?;
+    ioctl_fionbio(&fd, true)?;
     connect(&fd, &SocketAddrUnix::new(path)?)?;
     Ok(UnixStream::from(fd))
 }
@@ -265,14 +271,16 @@ impl UnixPeer {
         let left = self
             .deadline
             .map(|d| d.saturating_duration_since(Instant::now()));
-        if left == Some(Duration::ZERO) {
-            return Err(refused(Path::new("peer"), "timed out"));
-        }
-        let set = |s: &UnixStream| {
-            s.set_read_timeout(left)
-                .and_then(|()| s.set_write_timeout(left))
+        let s = &self.stream;
+        let armed = match left {
+            None => Ok(()),
+            Some(Duration::ZERO) => s.set_nonblocking(true),
+            Some(left) => s
+                .set_nonblocking(false)
+                .and_then(|()| s.set_read_timeout(Some(left)))
+                .and_then(|()| s.set_write_timeout(Some(left))),
         };
-        set(&self.stream).map_err(|e| io_err(&e))
+        armed.map_err(|e| io_err(&e))
     }
 
     pub fn send_line(&mut self, line: &str) -> Result<(), FilesError> {
@@ -299,19 +307,18 @@ impl UnixPeer {
             let mut chunk = [0_u8; CHUNK];
             match self.read_some(&mut chunk)? {
                 PeerRead::Data(n) => self.lines.feed(chunk.get(..n).unwrap_or_default(), 0),
-                PeerRead::Pending | PeerRead::Closed => {
-                    return Err(refused(Path::new("peer"), "closed or timed out"));
-                }
+                PeerRead::Pending => return Err(refused(Path::new("peer"), "timed out")),
+                PeerRead::Closed => return Err(refused(Path::new("peer"), "closed")),
             }
         }
     }
 }
 
-pub fn read_private(files: &FilesPower, name: &str) -> Result<Vec<u8>, FilesError> {
+pub fn read_private(files: &FilesPower, name: &str, max: u64) -> Result<Vec<u8>, FilesError> {
     private_dir(files.root())?;
     let path = child(files.root(), name)?;
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut file = open(&path, flags, Mode::empty())
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = open(&path, flags, Mode::empty())
         .map(File::from)
         .map_err(|e| {
             if e == Errno::NOENT {
@@ -327,7 +334,10 @@ pub fn read_private(files: &FilesPower, name: &str) -> Result<Vec<u8>, FilesErro
         return Err(refused(&path, "is not a private file of this user"));
     }
     let mut raw = Vec::new();
-    io::copy(&mut file, &mut raw).map_err(|e| io_err(&e))?;
+    io::copy(&mut file.take(max.saturating_add(1)), &mut raw).map_err(|e| io_err(&e))?;
+    if u64::try_from(raw.len()).map_or(true, |n| n > max) {
+        return Err(refused(&path, "is larger than a key may be"));
+    }
     Ok(raw)
 }
 

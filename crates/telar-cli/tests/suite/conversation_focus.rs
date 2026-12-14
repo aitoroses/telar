@@ -130,13 +130,58 @@ mod tests {
         let keys = Keys::new("focus-silent");
         let silent: Script = Box::new(|io, _| Some(recv(io)));
         let host = Responder::serve("focus-silent", silent);
-        let short = env(&host.state, &keys.operator, Duration::from_millis(50));
+        let short = env(&host.state, &keys.operator, Duration::ZERO);
         let err = request_focus(&short, &TARGET).unwrap_err();
-        assert!(err.starts_with("CONVERSATION_HOST_OFFLINE"), "{err}");
-        assert_eq!(host.join()[1], "");
+        assert!(
+            err.starts_with("CONVERSATION_HOST_OFFLINE") && err.contains("timed out"),
+            "{err}"
+        );
+        let heard = host.join();
+        assert_eq!(
+            serde_json::from_str::<Value>(&heard[0]).unwrap()["seat"],
+            SEAT
+        );
+        assert_eq!(heard[1], "");
         let empty = socket_dir("focus-absent").unwrap();
         let err = request_focus(&env(&empty, &keys.operator, WAIT), &TARGET).unwrap_err();
         assert!(err.starts_with("CONVERSATION_HOST_OFFLINE"), "{err}");
+    }
+
+    fn surface_for(len: usize) -> String {
+        let empty = json!({ "auth": "telar.conversation-auth/1", "purpose": "operator", "surface": "", "seat": SEAT, "nonce": "0".repeat(64) });
+        let room = len.checked_sub(empty.to_string().len()).unwrap();
+        let quotes = room.checked_div(4).unwrap();
+        let plain = room.checked_sub(quotes.checked_mul(2).unwrap()).unwrap();
+        format!("{}{}", "\"".repeat(quotes), "x".repeat(plain))
+    }
+
+    #[test]
+    fn a_preface_of_exactly_4096_bytes_is_sent_and_one_more_is_refused_before_connecting() {
+        let keys = Keys::new("focus-preface");
+        let refuse: Script = Box::new(|io, _| {
+            send(io, &json!({ "refused": "UNKNOWN_BINDING" }));
+            None
+        });
+        let host = Responder::serve("focus-preface", refuse);
+        let exact = surface_for(4096);
+        let target = FocusTarget {
+            surface: &exact,
+            ..TARGET
+        };
+        let err = request_focus(&env(&host.state, &keys.operator, WAIT), &target).unwrap_err();
+        assert!(err.starts_with("CONVERSATION_UNKNOWN_BINDING"), "{err}");
+        assert_eq!(host.join()[0].len(), 4097);
+        let state = socket_dir("focus-over").unwrap();
+        private_dir(&state.join("conversation"));
+        let listener = UnixListener::bind(socket(&state)).unwrap();
+        let over = surface_for(4097);
+        let target = FocusTarget {
+            surface: &over,
+            ..TARGET
+        };
+        let err = request_focus(&env(&state, &keys.operator, WAIT), &target).unwrap_err();
+        assert!(err.starts_with("CONVERSATION_INVALID_PREFACE"), "{err}");
+        assert!(untouched(&listener));
     }
 
     fn untouched(listener: &UnixListener) -> bool {

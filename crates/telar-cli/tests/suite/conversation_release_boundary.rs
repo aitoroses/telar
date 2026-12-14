@@ -133,8 +133,9 @@ mod tests {
         assert!(out.status.success(), "{}", combined_out(&out));
         drop(held);
         rig.wait_works(2);
-        rig.assert_no_route_and_no_credential();
+        assert!(!rig.w.xdg[2].join("telar/acme/conversation").exists());
         stop(host);
+        rig.assert_no_route_and_no_credential();
     }
 
     fn answered(tag: &str, surface: &str, args: &[&str]) {
@@ -147,8 +148,9 @@ mod tests {
         let (held, _) = rig.hold.accept().unwrap();
         drop(held);
         rig.wait_works(1);
-        rig.assert_no_route_and_no_credential();
+        assert!(!rig.w.xdg[2].join("telar/acme/conversation").exists());
         stop(host);
+        rig.assert_no_route_and_no_credential();
         assert!(!Path::new(&rig.w.xdg[2].join("telar/acme/conversation")).exists());
     }
 

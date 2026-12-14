@@ -726,8 +726,8 @@ fn spawn_verified(
         reason = "ProcessPower is the sole A3 process execution boundary"
     )]
     let mut cmd = Command::new(executable);
-    cmd.env_remove(PRIVATE_ENV)
-        .envs(env.iter().map(|(k, v)| (k, v)));
+    cmd.envs(env.iter().map(|(k, v)| (k, v)))
+        .env_remove(PRIVATE_ENV);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }

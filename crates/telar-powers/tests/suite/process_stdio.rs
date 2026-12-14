@@ -270,6 +270,46 @@ mod tests {
     }
 
     #[test]
+    fn conversation_credentials_never_reach_a_child_even_when_a_request_sets_them() {
+        let dir = scratch("powers-private-env").unwrap();
+        let out = dir.join("inherited.txt");
+        let show = "printf '%s|%s\\n' \"${TELAR_CONVERSATION_CREDENTIALS-unset}\" \"$KEEP\"";
+        let to_file = format!("{show} > '{}'", out.display());
+        let (piped, filed) = (sh_args(show), sh_args(&to_file));
+        let power = process_power(vec![
+            AllowedCommand::new("/bin/sh", piped.clone()).unwrap(),
+            AllowedCommand::new("/bin/sh", filed.clone()).unwrap(),
+        ]);
+        let env = vec![
+            (
+                String::from("TELAR_CONVERSATION_CREDENTIALS"),
+                String::from("fixture-dir"),
+            ),
+            (String::from("KEEP"), String::from("kept")),
+        ];
+        let stdio = StdioRequest {
+            executable: String::from("/bin/sh"),
+            args: piped.clone(),
+            cwd: None,
+            env: env.clone(),
+        };
+        let mut child = power.spawn_stdio_with(&stdio).unwrap();
+        assert_eq!(child.read_line().unwrap().unwrap(), "unset|kept");
+        drop(child.close_stdin_and_wait().unwrap());
+        let one_shot = CommandRequest::new("/bin/sh", piped).with_env(env.clone());
+        assert_eq!(
+            power.run_command(&one_shot).unwrap().stdout(),
+            "unset|kept\n"
+        );
+        let inherited = CommandRequest::new("/bin/sh", filed).with_env(env);
+        assert_eq!(
+            power.pipe_to_inherited(&inherited).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(fs::read_to_string(&out).unwrap(), "unset|kept\n");
+    }
+
+    #[test]
     fn poll_line_returns_pending_without_killing_child_then_reads_line() {
         let args = sh_args("while IFS= read -r line; do printf 'got:%s\\n' \"$line\"; done");
         let power = process_power(vec![AllowedCommand::new("/bin/sh", args.clone()).unwrap()]);

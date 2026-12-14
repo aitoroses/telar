@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::attach::tests::files_at;
+    use crate::attach::tests::{files_at, mkfifo};
     use crate::conversation_kit::{private_dir, socket};
     use core::time::Duration;
     use std::fs;
@@ -192,8 +192,8 @@ mod tests {
         let dir = socket_dir("tr-silent").unwrap();
         let files = files_at(&dir);
         let _host = UnixEndpoint::bind(&files, "conversation", "host.sock").unwrap();
-        let short = Duration::from_millis(50);
-        let mut client = UnixPeer::connect(&files, ("conversation", "host.sock"), short).unwrap();
+        let expired = Duration::ZERO;
+        let mut client = UnixPeer::connect(&files, ("conversation", "host.sock"), expired).unwrap();
         let err = client.recv_line(PREFACE).unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");
     }
@@ -206,14 +206,19 @@ mod tests {
         let files = files_at(&keys);
         fs::write(keys.join("k"), "secret").unwrap();
         fs::set_permissions(keys.join("k"), fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(read_private(&files, "k").unwrap(), b"secret");
+        assert_eq!(read_private(&files, "k", 6).unwrap(), b"secret");
         symlink(keys.join("k"), keys.join("link")).unwrap();
-        assert!(read_private(&files, "link").is_err());
-        assert!(read_private(&files, "missing").is_err());
+        assert!(read_private(&files, "link", 6).is_err());
+        assert!(read_private(&files, "missing", 6).is_err());
+        let big = read_private(&files, "k", 5).unwrap_err();
+        assert!(big.to_string().contains("larger than a key"), "{big}");
+        mkfifo(&keys.join("fifo"));
+        let fifo = read_private(&files, "fifo", 6).unwrap_err();
+        assert!(fifo.to_string().contains("not a private file"), "{fifo}");
         fs::set_permissions(keys.join("k"), fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(read_private(&files, "k").is_err());
+        assert!(read_private(&files, "k", 6).is_err());
         fs::set_permissions(keys.join("k"), fs::Permissions::from_mode(0o600)).unwrap();
         fs::set_permissions(&keys, fs::Permissions::from_mode(0o750)).unwrap();
-        assert!(read_private(&files, "k").is_err());
+        assert!(read_private(&files, "k", 6).is_err());
     }
 }
