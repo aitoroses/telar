@@ -10,6 +10,8 @@ The User wants to start in a bb thread, continue in a terminal and return to the
 
 ## Decision
 
+**Start in the terminal.** The User chose the terminal as the primary route on 2026-12-14. An operator can name a seat or a role in the selected installation. An exact seat id takes precedence, including a closed seat. A role must resolve to one active seat before a hold or interruption. If several match, list the seat ids and their cases for the operator to choose. The same selection applies to every surface. Native bb remains optional and subject to [ADR 0087](0087-native-conversation-surface-contract.md).
+
 **One attach action.** The selected surface opens the seat's existing conversation in its own interface. A terminal such as Rex runs the runtime's native CLI. In bb, attach opens or focuses a native thread with the conversation history and a working composer. Repeating attach finds the same thread for the same installation, seat and session. A missing session or unavailable surface gives a visible error. Opening a terminal inside bb cannot satisfy a bb attach.
 
 **One writer.** Reading history, following activity and leaving a thread open never take a hold, start a model turn or interrupt work. Several surfaces may observe at once. The host serializes interaction with work on the seat. A request to intervene waits for the current turn by default. Only an explicit interruption can cancel it. A terminal handoff keeps the exclusive hold and release rules of ADR 0074. A chat window's lifetime never determines who controls the seat.

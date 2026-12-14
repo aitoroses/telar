@@ -12,7 +12,7 @@ use clap_complete::CompleteEnv;
 use clap_complete::engine::{CompletionCandidate, ValueCompleter};
 use clap_complete::env::{Bash, EnvCompleter, Zsh};
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsStr;
 use std::io::{self, Write};
@@ -396,6 +396,32 @@ pub(super) fn roles() -> Vec<CompletionCandidate> {
             .map(CompletionCandidate::new)
             .collect()
     })
+}
+
+pub(super) fn attach_targets() -> Vec<CompletionCandidate> {
+    let Some((home, Principal::Installation)) = resolve_principal(&completion_env()) else {
+        return Vec::new();
+    };
+    let Some(opened) = open_completion_engine(&home) else {
+        return Vec::new();
+    };
+    let mut roles = BTreeMap::new();
+    let mut seats = Vec::new();
+    for (id, seat) in opened.engine.seats() {
+        if seat.phase() != SeatPhase::Active {
+            continue;
+        }
+        let role = seat.role().as_str();
+        roles
+            .entry(role)
+            .and_modify(|id| *id = None)
+            .or_insert(Some(id));
+        seats.push(CompletionCandidate::new(id.as_str()).help(Some(role.to_owned().into())));
+    }
+    seats.extend(roles.into_iter().filter_map(|(role, id)| {
+        Some(CompletionCandidate::new(role).help(Some(id?.as_str().to_owned().into())))
+    }));
+    seats
 }
 
 pub(super) fn seats() -> Vec<CompletionCandidate> {

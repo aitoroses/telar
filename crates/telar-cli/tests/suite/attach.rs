@@ -152,6 +152,21 @@ sys.exit(cfg.get("exitCode", 0))
         text.lines().skip(1).map(ToOwned::to_owned).collect()
     }
 
+    pub(crate) fn attach_targets(w: &World) -> Vec<String> {
+        let out = w
+            .telar()
+            .env("COMPLETE", "fish")
+            .args(["--", "telar", "attach", ""])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", combined_out(&out));
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split('\t').next().map(str::to_owned))
+            .collect()
+    }
+
     pub(crate) fn latest_seat_held(w: &World) -> Option<String> {
         w.payloads("seat-bound")
             .last()
@@ -607,7 +622,8 @@ sys.exit(cfg.get("exitCode", 0))
         w.host_once();
         fs::create_dir_all(&tdir).unwrap();
         fs::write(tdir.join("sess-cost-1.jsonl"), "{\"atMs\":1000,\"model\":\"model-a\",\"usage\":{\"input_tokens\":9999,\"output_tokens\":9999}}\n").unwrap();
-        w.telar().args(["attach", "s-000001"]).assert().code(0);
+        assert!(attach_targets(&w).iter().any(|target| target == "reviewer"));
+        w.telar().args(["attach", "reviewer"]).assert().code(0);
         let works = w.payloads("work-recorded");
         assert_eq!(works.len(), 2);
         assert_eq!(works[1]["session"], json!("sess-cost-1"));

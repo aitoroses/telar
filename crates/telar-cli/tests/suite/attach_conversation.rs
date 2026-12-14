@@ -85,7 +85,7 @@ pub(crate) mod tests {
             let host = s.spawn(|| w.host_once());
             drop(listener.accept().unwrap());
             assert_refused_unchanged(&w, &["attach", "s-000001"]);
-            assert_refused_unchanged(&w, &["attach", "s-000001", "--now"]);
+            assert_refused_unchanged(&w, &["attach", "reviewer", "--now"]);
             assert_refused_unchanged(&w, &["attach", "s-000001", "--surface", CHAT, "--now"]);
             let out = w
                 .telar()
