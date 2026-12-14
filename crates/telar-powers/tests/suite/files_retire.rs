@@ -264,6 +264,47 @@ mod tests {
         let scope = RetireScope::new(&power(&fx.output), &state, target("real/cache", "op1"));
         assert!(is_rejected(&scope.unwrap().select().unwrap_err()));
         assert!(fx.output.join("real/cache/a.bin").exists());
+        assert!(!inside.join("retire").exists());
+    }
+
+    #[test]
+    fn retire_detach_rejects_a_subtree_made_ineligible_after_selection() {
+        let fx = Fixture::new("retire-reject-late");
+        let keep = sentinel(&fx);
+        let cache = fx.cache("cache");
+        let selection = fx.scope("cache").select().unwrap();
+        symlink(&keep, cache.join("deps/late-link")).unwrap();
+        assert!(is_rejected(&selection.detach().unwrap_err()));
+        assert!(cache.join("a.bin").exists() && cache.join("deps/late-link").exists());
+        assert!(!fx.slot().exists());
+        assert_eq!(fx.receipts(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn retire_swap_of_the_state_directory_after_selection_moves_nothing() {
+        let fx = Fixture::new("retire-swap-state");
+        let cache = fx.cache("cache");
+        let selection = fx.scope("cache").select().unwrap();
+        fs::rename(fx.state.join("retire"), fx.state.join("previous")).unwrap();
+        fs::create_dir(fx.state.join("retire")).unwrap();
+        assert!(is_conflict(&selection.detach().unwrap_err()));
+        assert!(cache.join("a.bin").exists() && !fx.slot().exists());
+        assert_eq!(fs::read_dir(fx.state.join("previous")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn retire_recover_with_an_intent_copied_to_another_state_deletes_nothing() {
+        let fx = Fixture::new("retire-recover-copied");
+        fx.cache("cache");
+        drop(fx.scope("cache").select().unwrap().detach().unwrap());
+        let other = scratch("retire-recover-copied-state").unwrap();
+        fs::create_dir(other.join("retire")).unwrap();
+        let intent = fx.state.join("retire/op1.intent");
+        fs::copy(&intent, other.join("retire/op1.intent")).unwrap();
+        let copied = RetireScope::new(&power(&fx.output), &power(&other), target("cache", "op1"));
+        assert!(is_conflict(&copied.unwrap().recover().unwrap_err()));
+        assert!(fx.slot().join("tree/a.bin").exists() && intent.exists());
+        assert!(other.join("retire/op1.intent").exists());
     }
 
     #[test]

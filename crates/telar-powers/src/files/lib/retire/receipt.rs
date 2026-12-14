@@ -1,11 +1,11 @@
 use super::super::FilesPower;
-use super::super::remove::open_root_no_follow;
 use super::tree::{Ident, Node, open_dir};
 use super::{Checked, MAX_INSTANCE, MAX_KEY, MAX_OPERATION, MAX_RELATIVE, RetireTarget};
-use super::{conflict, deferred, io_error, rejected};
+use super::{conflict, deferred, io_error, open_root, rejected};
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags, RenameFlags};
 use rustix::fs::{flock, fsync, mkdirat, openat, renameat_with, unlinkat};
 use rustix::io::Errno;
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -16,30 +16,11 @@ const MAGIC: &[u8] = b"telar.retire/1\n";
 const MAX_RECEIPT: u64 = 4096;
 const PRIVATE: Mode = Mode::RUSR.union(Mode::WUSR);
 const OPEN: OFlags = OFlags::NOFOLLOW.union(OFlags::CLOEXEC);
-const PHASES: [Phase; 4] = [
-    Phase::Prepared,
-    Phase::Detached,
-    Phase::Drained,
-    Phase::Complete,
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Phase {
-    Prepared,
-    Detached,
-    Drained,
-    Complete,
-}
-
-impl Phase {
-    fn byte(self) -> u8 {
-        PHASES
-            .iter()
-            .zip(1..)
-            .find(|(phase, _)| **phase == self)
-            .map_or(0, |(_, byte)| byte)
-    }
-}
+pub(super) type Phase = u8;
+pub(super) const PREPARED: Phase = 1;
+pub(super) const DETACHED: Phase = 2;
+pub(super) const DRAINED: Phase = 3;
+pub(super) const COMPLETE: Phase = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Receipt {
@@ -51,12 +32,14 @@ pub(super) struct Receipt {
     pub(super) leaf: Ident,
     pub(super) tag: Ident,
     pub(super) slot: Ident,
+    pub(super) state_root: Ident,
+    pub(super) state: Ident,
 }
 
 impl Receipt {
     fn encode(&self) -> Checked<Vec<u8>> {
         let mut out = MAGIC.to_vec();
-        out.push(self.phase.byte());
+        out.push(self.phase);
         let target = &self.target;
         for text in [
             &target.instance,
@@ -68,7 +51,15 @@ impl Receipt {
             out.extend(len.to_be_bytes().iter().chain(text.as_bytes()));
         }
         out.extend(self.mount.to_be_bytes());
-        for id in [self.root, self.parent, self.leaf, self.tag, self.slot] {
+        for id in [
+            self.root,
+            self.parent,
+            self.leaf,
+            self.tag,
+            self.slot,
+            self.state_root,
+            self.state,
+        ] {
             out.extend(id.dev.to_be_bytes().iter().chain(&id.ino.to_be_bytes()));
         }
         Ok(out)
@@ -76,9 +67,9 @@ impl Receipt {
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let mut input = Reader(bytes.strip_prefix(MAGIC)?);
-        let byte = *input.take(1)?.first()?;
+        let phase = *input.take(1)?.first()?;
         let receipt = Self {
-            phase: PHASES.into_iter().find(|phase| phase.byte() == byte)?,
+            phase: Some(phase).filter(|phase| (PREPARED..=COMPLETE).contains(phase))?,
             target: RetireTarget {
                 instance: input.text(MAX_INSTANCE)?,
                 key: input.text(MAX_KEY)?,
@@ -91,6 +82,8 @@ impl Receipt {
             leaf: input.ident()?,
             tag: input.ident()?,
             slot: input.ident()?,
+            state_root: input.ident()?,
+            state: input.ident()?,
         };
         input.0.is_empty().then_some(receipt)
     }
@@ -116,11 +109,8 @@ impl<'bytes> Reader<'bytes> {
     }
 
     fn ident(&mut self) -> Option<Ident> {
-        let dev = self.u64()?;
-        Some(Ident {
-            dev,
-            ino: self.u64()?,
-        })
+        let (dev, ino) = (self.u64()?, self.u64()?);
+        Some(Ident { dev, ino })
     }
 }
 
@@ -132,25 +122,34 @@ pub(super) struct StateDir {
 }
 
 impl StateDir {
-    pub(super) fn open(state: &FilesPower, uid: u32) -> Checked<Self> {
-        let root = open_root_no_follow(state.root())?
-            .ok_or_else(|| deferred("the state root does not exist"))?;
-        match mkdirat(&root, STATE_DIR, Mode::RWXU) {
-            Ok(()) | Err(Errno::EXIST) => {}
+    pub(super) fn open(
+        state: &FilesPower,
+        uid: u32,
+        inside: &BTreeSet<Ident>,
+        along: &[Ident],
+    ) -> Checked<Self> {
+        let root_fd = open_root(state)?;
+        let root = Node::of_fd(&root_fd)?.ident;
+        let overlap = || rejected("the directory overlaps the retirement state");
+        if inside.contains(&root) {
+            return Err(overlap());
+        }
+        match mkdirat(&root_fd, STATE_DIR, Mode::RWXU) {
+            Ok(()) => fsync(&root_fd).map_err(io_error)?,
+            Err(Errno::EXIST) => {}
             Err(err) => return Err(io_error(err)),
         }
-        let fd = open_dir(&root, OsStr::new(STATE_DIR))?
+        let fd = open_dir(&root_fd, OsStr::new(STATE_DIR))?
             .ok_or_else(|| conflict("the retirement state vanished"))?;
         let node = Node::of_fd(&fd)?;
+        if inside.contains(&node.ident) || along.contains(&node.ident) {
+            return Err(overlap());
+        }
         if node.uid != uid {
             return Err(rejected("the retirement state has another owner"));
         }
-        let root = Node::of_fd(&root)?.ident;
-        Ok(Self {
-            fd,
-            ident: node.ident,
-            root,
-        })
+        let ident = node.ident;
+        Ok(Self { fd, ident, root })
     }
 
     pub(super) fn lock(&self, operation: &str) -> Checked<OwnedFd> {

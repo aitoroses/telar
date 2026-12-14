@@ -5,13 +5,14 @@ mod tree;
 #[path = "retire_test.rs"]
 mod tests;
 
-use self::receipt::{Phase, Receipt, StateDir};
+use self::receipt::{COMPLETE, DETACHED, DRAINED, PREPARED, Phase, Receipt, StateDir};
 use self::tree::{Census, Drain, Ident, Node, TAG, open_dir, tag_ident, walk};
+use super::FilesPower;
 use super::remove::{dir_names, open_root_no_follow};
-use super::{FilesError, FilesPower};
 use rustix::fs::{AtFlags, Mode, RenameFlags, fsync, mkdirat, renameat_with, unlinkat};
 use rustix::io::Errno;
 use rustix::process::geteuid;
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::os::fd::OwnedFd;
@@ -122,40 +123,45 @@ impl RetireScope {
 
     pub fn select(&self) -> Checked<RetireSelection> {
         let chain = self.open_chain()?;
-        let [root, _, leaf] = chain.nodes;
-        if leaf.uid != self.uid {
-            return Err(rejected("the directory has another owner"));
-        }
-        let state = StateDir::open(&self.state, self.uid)?;
         let tag = tag_ident(&chain.leaf)?;
-        let mut census = Census::default();
-        census.known.insert(leaf.ident);
-        walk(&chain.leaf, self.uid, root.mount, &mut census)?;
-        let known = census.closed()?;
-        let inside = known.contains(&state.ident) || known.contains(&state.root);
-        if inside || chain.path.contains(&state.ident) {
-            return Err(rejected("the directory overlaps the retirement state"));
-        }
+        let known = self.survey(&chain)?;
+        let state = StateDir::open(&self.state, self.uid, &known, &chain.path)?;
+        let scope = self.clone();
         Ok(RetireSelection {
-            scope: self.clone(),
+            scope,
             chain,
             tag,
             state,
         })
     }
 
+    fn survey(&self, chain: &Chain) -> Checked<BTreeSet<Ident>> {
+        let [root, _, leaf] = chain.nodes;
+        if leaf.uid != self.uid {
+            return Err(rejected("the directory has another owner"));
+        }
+        let mut census = Census::default();
+        census.known.insert(leaf.ident);
+        walk(&chain.leaf, self.uid, root.mount, &mut census)?;
+        census.closed()
+    }
+
+    fn state(&self) -> Checked<StateDir> {
+        StateDir::open(&self.state, self.uid, &BTreeSet::new(), &[])
+    }
+
     pub fn recover(&self) -> Checked<Reclaimed> {
-        let state = StateDir::open(&self.state, self.uid)?;
+        let state = self.state()?;
         let lock = state.lock(&self.target.operation)?;
         let Some(receipt) = state.read(&self.target.operation)? else {
             state.forget(&self.target.operation)?;
             return Ok(Reclaimed::Absent);
         };
-        if receipt.target != self.target {
+        let bound = (receipt.state_root, receipt.state) == (state.root, state.ident);
+        if receipt.target != self.target || !bound {
             return Err(conflict("the intent belongs to another scope"));
         }
-        let root = open_root_no_follow(self.output.root())?
-            .ok_or_else(|| deferred("the output root does not exist"))?;
+        let root = open_root(&self.output)?;
         if Node::of_fd(&root)?.ident != receipt.root {
             return Err(deferred("the output grant names another root"));
         }
@@ -167,15 +173,14 @@ impl RetireScope {
             receipt,
             _lock: lock,
         };
-        if work.receipt.phase == Phase::Prepared {
+        if work.receipt.phase == PREPARED {
             work.promote()?;
         }
         Ok(work.finish())
     }
 
     fn open_chain(&self) -> Checked<Chain> {
-        let root = open_root_no_follow(self.output.root())?
-            .ok_or_else(|| rejected("the output root does not exist"))?;
+        let root = open_root(&self.output)?;
         let root_node = Node::of_fd(&root)?;
         let mut path = vec![root_node.ident];
         let (mut parent, mut parent_node) = (root.try_clone().map_err(io_error)?, root_node);
@@ -211,6 +216,11 @@ impl RetireSelection {
         if idents(fresh.nodes) != idents(self.chain.nodes) || !same_tag {
             return Err(conflict("the directory changed after selection"));
         }
+        self.scope.survey(&fresh)?;
+        let state = self.scope.state()?;
+        if (state.root, state.ident) != (self.state.root, self.state.ident) {
+            return Err(conflict("the retirement state changed after selection"));
+        }
         let lock = self.state.lock(&self.scope.target.operation)?;
         let (slot, receipt) = self.prepare()?;
         let mut work = Work {
@@ -235,7 +245,7 @@ impl RetireSelection {
         let slot = open_dir(&self.chain.root, OsStr::new(&name))?.ok_or_else(slot_missing)?;
         let slot_node = Node::of_fd(&slot)?;
         let receipt = Receipt {
-            phase: Phase::Prepared,
+            phase: PREPARED,
             target: self.scope.target.clone(),
             mount: root.mount,
             root: root.ident,
@@ -243,9 +253,12 @@ impl RetireSelection {
             leaf: leaf.ident,
             tag: self.tag,
             slot: slot_node.ident,
+            state_root: self.state.root,
+            state: self.state.ident,
         };
         let recorded = if slot_node.mount == root.mount {
-            self.state.publish(&receipt, RenameFlags::NOREPLACE)
+            let synced = fsync(&self.chain.root).map_err(io_error);
+            synced.and_then(|()| self.state.publish(&receipt, RenameFlags::NOREPLACE))
         } else {
             Err(deferred("the private slot is on another mount"))
         };
@@ -279,14 +292,12 @@ impl Work {
             return Err(conflict("another directory moved in its place"));
         }
         fsync(parent).and_then(|()| fsync(slot)).map_err(io_error)?;
-        self.advance(Phase::Detached)
+        self.advance(DETACHED)
     }
 
     fn advance(&mut self, phase: Phase) -> Checked<()> {
-        let next = Receipt {
-            phase,
-            ..self.receipt.clone()
-        };
+        let mut next = self.receipt.clone();
+        next.phase = phase;
         self.state.publish(&next, RenameFlags::empty())?;
         self.receipt = next;
         Ok(())
@@ -301,7 +312,7 @@ impl Work {
             return Err(conflict("the slot holds another directory"));
         }
         fsync(&slot).map_err(io_error)?;
-        self.advance(Phase::Detached)
+        self.advance(DETACHED)
     }
 
     fn finish(mut self) -> Reclaimed {
@@ -316,13 +327,13 @@ impl Work {
     }
 
     fn complete(&mut self, removed: &mut u64) -> Checked<()> {
-        if self.receipt.phase == Phase::Detached {
+        if self.receipt.phase == DETACHED {
             self.drain_payload(removed)?;
-            self.advance(Phase::Drained)?;
+            self.advance(DRAINED)?;
         }
-        if self.receipt.phase == Phase::Drained {
+        if self.receipt.phase == DRAINED {
             self.remove_tree(removed)?;
-            self.advance(Phase::Complete)?;
+            self.advance(COMPLETE)?;
         }
         if self.slot()?.is_some() {
             let name = self.scope.slot_name();
@@ -333,9 +344,7 @@ impl Work {
     }
 
     fn drain_payload(&self, removed: &mut u64) -> Checked<()> {
-        let tree = self
-            .tree()?
-            .ok_or_else(|| conflict("the retired directory is missing"))?;
+        let tree = self.tree()?.ok_or_else(|| conflict("no retired tree"))?;
         if tag_ident(&tree).ok() != Some(self.receipt.tag) {
             return Err(conflict("the retired directory lost its tag"));
         }
@@ -416,16 +425,9 @@ fn check_text(text: &str, max: usize) -> Checked<()> {
     Ok(())
 }
 
-impl From<FilesError> for RetireError {
-    fn from(err: FilesError) -> Self {
-        match err {
-            FilesError::InvalidRoot { .. } => Self::Invalid(err.to_string()),
-            FilesError::PathEscape { .. }
-            | FilesError::SymlinkRejected { .. }
-            | FilesError::NotFound { .. } => Self::Rejected(err.to_string()),
-            FilesError::Io { .. } | FilesError::Sqlite { .. } => Self::Io(err.to_string()),
-        }
-    }
+fn open_root(power: &FilesPower) -> Checked<OwnedFd> {
+    let root = open_root_no_follow(power.root()).map_err(|err| rejected(err.to_string()))?;
+    root.ok_or_else(|| deferred("a granted root does not exist"))
 }
 
 fn slot_missing() -> RetireError {

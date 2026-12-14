@@ -1,3 +1,4 @@
+use self::tree::Visit;
 use super::*;
 use std::fs;
 use std::path::Path;
@@ -75,7 +76,7 @@ fn retire_restart_after_the_drained_phase_removes_only_the_tag() {
     let mut work = detached(&scope);
     let mut removed = 0;
     work.drain_payload(&mut removed).unwrap();
-    work.advance(Phase::Drained).unwrap();
+    work.advance(DRAINED).unwrap();
     drop(work);
     assert_eq!(removed, 20);
     let removed_bytes = 43;
@@ -88,7 +89,7 @@ fn retire_restart_during_final_cleanup_clears_the_receipt_once_and_counts_nothin
     let mut work = detached(&scope);
     let mut removed = 0;
     work.drain_payload(&mut removed).unwrap();
-    work.advance(Phase::Drained).unwrap();
+    work.advance(DRAINED).unwrap();
     work.remove_tree(&mut removed).unwrap();
     drop(work);
     assert_eq!(removed, 20 + 43);
@@ -99,4 +100,25 @@ fn retire_restart_during_final_cleanup_clears_the_receipt_once_and_counts_nothin
     assert!(!output.join(".telar-retire-op1").exists());
     assert_eq!(fs::read_dir(state.join("retire")).unwrap().count(), 0);
     assert_eq!(scope.recover(), Ok(Reclaimed::Absent));
+}
+
+#[test]
+fn retire_drain_keeps_a_directory_that_replaced_a_verified_child_before_its_removal() {
+    let (output, _state, scope) = fixture("retire-drain-swap");
+    let chain = scope.open_chain().unwrap();
+    let verified = Node::at(&chain.leaf, OsStr::new("sub"))
+        .unwrap()
+        .unwrap()
+        .ident;
+    fs::rename(output.join("cache/sub"), output.join("cache/old-sub")).unwrap();
+    fs::create_dir(output.join("cache/sub")).unwrap();
+    let known = BTreeSet::from([verified]);
+    let mut drain = Drain {
+        known: &known,
+        tag: verified,
+        removed: 0,
+    };
+    let left = drain.left(&chain.leaf, OsStr::new("sub"), verified);
+    assert!(matches!(left, Err(RetireError::Conflict(_))));
+    assert!(output.join("cache/sub").is_dir());
 }

@@ -8,10 +8,10 @@ use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
-#[cfg(not(target_os = "linux"))]
-use rustix::fs::{Stat, fstat, major, minor, statat};
 #[cfg(target_os = "linux")]
 use rustix::fs::{StatxFlags, statx};
+#[cfg(not(target_os = "linux"))]
+use rustix::fs::{fstat, major, minor, statat};
 
 pub(super) const TAG: &str = "CACHEDIR.TAG";
 const TAG_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
@@ -34,11 +34,11 @@ pub(super) struct Node {
 
 impl Node {
     pub(super) fn of_fd(fd: impl AsFd) -> Checked<Self> {
-        stat_fd(fd.as_fd()).map_err(stat_error)
+        stat(fd.as_fd(), None).map_err(stat_error)
     }
 
     pub(super) fn at(dir: impl AsFd, name: &OsStr) -> Checked<Option<Self>> {
-        match stat_at(dir.as_fd(), name) {
+        match stat(dir.as_fd(), Some(name)) {
             Ok(node) => Ok(Some(node)),
             Err(Errno::NOENT) => Ok(None),
             Err(err) => Err(stat_error(err)),
@@ -62,26 +62,17 @@ fn dev_pair(major: u32, minor: u32) -> u64 {
 const STATX_WANT: StatxFlags = StatxFlags::BASIC_STATS.union(StatxFlags::MNT_ID);
 
 #[cfg(target_os = "linux")]
-fn stat_fd(fd: BorrowedFd<'_>) -> Result<Node, Errno> {
-    stat_linux(fd, OsStr::new(""), AtFlags::EMPTY_PATH)
-}
-
-#[cfg(target_os = "linux")]
-fn stat_at(dir: BorrowedFd<'_>, name: &OsStr) -> Result<Node, Errno> {
-    stat_linux(dir, name, AtFlags::SYMLINK_NOFOLLOW)
-}
-
-#[cfg(target_os = "linux")]
-fn stat_linux(dir: BorrowedFd<'_>, name: &OsStr, flags: AtFlags) -> Result<Node, Errno> {
-    let st = statx(dir, name, flags, STATX_WANT)?;
+fn stat(dir: BorrowedFd<'_>, name: Option<&OsStr>) -> Result<Node, Errno> {
+    let st = match name {
+        None => statx(dir, "", AtFlags::EMPTY_PATH, STATX_WANT)?,
+        Some(name) => statx(dir, name, AtFlags::SYMLINK_NOFOLLOW, STATX_WANT)?,
+    };
     if !StatxFlags::from_bits_retain(st.stx_mask).contains(STATX_WANT) {
         return Err(Errno::NOTSUP);
     }
+    let (dev, ino) = (dev_pair(st.stx_dev_major, st.stx_dev_minor), st.stx_ino);
     Ok(Node {
-        ident: Ident {
-            dev: dev_pair(st.stx_dev_major, st.stx_dev_minor),
-            ino: st.stx_ino,
-        },
+        ident: Ident { dev, ino },
         mount: st.stx_mnt_id,
         kind: FileType::from_raw_mode(u32::from(st.stx_mode)),
         uid: st.stx_uid,
@@ -91,23 +82,14 @@ fn stat_linux(dir: BorrowedFd<'_>, name: &OsStr, flags: AtFlags) -> Result<Node,
 }
 
 #[cfg(not(target_os = "linux"))]
-fn stat_fd(fd: BorrowedFd<'_>) -> Result<Node, Errno> {
-    from_stat(&fstat(fd)?)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn stat_at(dir: BorrowedFd<'_>, name: &OsStr) -> Result<Node, Errno> {
-    from_stat(&statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn from_stat(st: &Stat) -> Result<Node, Errno> {
-    let dev = dev_pair(major(st.st_dev), minor(st.st_dev));
+fn stat(dir: BorrowedFd<'_>, name: Option<&OsStr>) -> Result<Node, Errno> {
+    let st = match name {
+        None => fstat(dir)?,
+        Some(name) => statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?,
+    };
+    let (dev, ino) = (dev_pair(major(st.st_dev), minor(st.st_dev)), st.st_ino);
     Ok(Node {
-        ident: Ident {
-            dev,
-            ino: st.st_ino,
-        },
+        ident: Ident { dev, ino },
         mount: dev,
         kind: FileType::from_raw_mode(st.st_mode),
         uid: st.st_uid,
@@ -145,7 +127,7 @@ pub(super) fn tag_ident(dir: &OwnedFd) -> Checked<Ident> {
 pub(super) trait Visit {
     fn dir(&mut self, node: Node) -> Checked<()>;
     fn file(&mut self, dir: &OwnedFd, name: &OsStr, node: Node) -> Checked<()>;
-    fn left(&mut self, _parent: &OwnedFd, _name: &OsStr) -> Checked<()> {
+    fn left(&mut self, _parent: &OwnedFd, _name: &OsStr, _ident: Ident) -> Checked<()> {
         Ok(())
     }
 }
@@ -153,6 +135,7 @@ pub(super) trait Visit {
 #[derive(Debug)]
 struct Frame {
     fd: OwnedFd,
+    ident: Ident,
     name: OsString,
     names: Vec<OsString>,
 }
@@ -169,7 +152,11 @@ pub(super) fn walk(top: &OwnedFd, uid: u32, mount: u64, visit: &mut impl Visit) 
             stack.extend(step(dir, name, uid, mount, visit)?);
         } else if let Some(done) = stack.pop() {
             drop(done.fd);
-            visit.left(stack.last().map_or(top, |frame| &frame.fd), &done.name)?;
+            visit.left(
+                stack.last().map_or(top, |frame| &frame.fd),
+                &done.name,
+                done.ident,
+            )?;
         } else {
             return Ok(());
         }
@@ -200,7 +187,12 @@ fn step(
                 return Err(conflict("a directory changed while it was opened"));
             }
             let names = sorted_names(&fd)?;
-            Ok(Some(Frame { fd, name, names }))
+            Ok(Some(Frame {
+                fd,
+                ident: node.ident,
+                name,
+                names,
+            }))
         }
         FileType::Symlink
         | FileType::Fifo
@@ -281,7 +273,10 @@ impl Visit for Drain<'_> {
         Ok(())
     }
 
-    fn left(&mut self, parent: &OwnedFd, name: &OsStr) -> Checked<()> {
+    fn left(&mut self, parent: &OwnedFd, name: &OsStr, ident: Ident) -> Checked<()> {
+        if Node::at(parent, name)?.map(|node| node.ident) != Some(ident) {
+            return Err(conflict("a directory was replaced before its removal"));
+        }
         unlinkat(parent, name, AtFlags::REMOVEDIR).map_err(io_error)
     }
 }
