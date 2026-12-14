@@ -1,7 +1,9 @@
 use super::super::FilesError;
-use super::anchor::{VerifyOutcome, errno_io, verify_node_anchor};
+use super::anchor::{ChildPinMode, VerifyOutcome, errno_io, verify_node_anchor};
 use super::backend::{InotifyBackend, RawInotifyEvent};
-use super::engine::{EVENT_BUDGET, Engine, InitPhase, NodeId, RetirePolicy, SubState};
+use super::engine::{
+    BranchState, EVENT_BUDGET, Engine, InitPhase, NodeId, PendingState, RetirePolicy, SubState,
+};
 use rustix::fs::inotify::ReadFlags;
 use std::path::Path;
 
@@ -101,16 +103,32 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
                 message: String::from("watched root directory was moved"),
             });
         }
-        let Some((rel, identity)) = self
+        let Some((rel, identity, generation)) = self
             .nodes
             .get(&node_id)
-            .map(|node| (node.rel.clone(), node.identity))
+            .map(|node| (node.rel.clone(), node.identity, node.generation))
         else {
             return Ok(());
         };
-        match verify_node_anchor(&self.canonical_root, &rel, identity, &self.allow_denied)? {
-            VerifyOutcome::Matched(_) | VerifyOutcome::ScopedDenied(_) => {
+        match verify_node_anchor(
+            &self.canonical_root,
+            &rel,
+            identity,
+            &self.allow_denied,
+            ChildPinMode::Strict,
+        )? {
+            VerifyOutcome::Matched(_) => {
                 self.mark_dirty(node_id);
+            }
+            VerifyOutcome::ScopedDenied(denial) => {
+                self.publish_scoped_denial(node_id, generation, denial);
+                if let Some(node) = self.nodes.get_mut(&node_id)
+                    && node.generation == generation
+                    && node.pending == PendingState::Idle
+                    && node.state != BranchState::Retired
+                {
+                    node.state = BranchState::Blocked;
+                }
             }
             VerifyOutcome::ReplacedOrGone => {
                 let parent_id = self.detach_from_parent(node_id);

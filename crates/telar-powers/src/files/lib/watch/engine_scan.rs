@@ -83,6 +83,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             &scan.rel,
             scan.identity,
             &self.allow_denied,
+            ChildPinMode::Strict,
         )? {
             VerifyOutcome::Matched(_) => Ok(true),
             VerifyOutcome::ReplacedOrGone => {
@@ -90,8 +91,8 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
                 Ok(false)
             }
             VerifyOutcome::ScopedDenied(denial) => {
-                self.record_scoped_denial(denial);
-                self.mark_node_blocked(scan.node_id, scan.target_gen);
+                self.publish_scoped_denial(scan.node_id, scan.generation, denial);
+                self.abort_scan_blocked(scan.node_id, scan.generation, scan.target_gen);
                 Ok(false)
             }
         }
@@ -176,7 +177,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             }
             CursorItem::ScopedDenied(denial) => {
                 scan.block_state = ScanBlockState::SawBlocked;
-                self.record_scoped_denial(denial);
+                self.publish_scoped_denial(scan.node_id, scan.generation, denial);
                 Ok(ScanStep::Continue)
             }
             CursorItem::Dir {
@@ -266,7 +267,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
                     return self.register_child(scan, meta, RecheckPolicy::NoRetry);
                 }
                 scan.block_state = ScanBlockState::SawBlocked;
-                self.record_scoped_denial(denial);
+                self.publish_scoped_denial(scan.node_id, scan.generation, denial);
                 Ok(ScanStep::Continue)
             }
             PinOutcome::Pinned(pinned) => self.attach_pinned_child(scan, meta, &pinned),
@@ -309,11 +310,16 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
         pinned: &PinnedDir,
         pending: PendingWatch,
     ) -> Result<ChildRecheck, FilesError> {
+        let final_mode = match self.phase {
+            InitPhase::Initial => ChildPinMode::Strict,
+            InitPhase::Live => ChildPinMode::Live,
+        };
         let verified = match verify_node_anchor(
             &self.canonical_root,
             meta.rel,
             pinned.identity(),
             &self.allow_denied,
+            final_mode,
         ) {
             Ok(outcome) => outcome,
             Err(err) => {
@@ -334,7 +340,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             VerifyOutcome::ScopedDenied(denial) => {
                 self.unwind_watch_if_new(pending);
                 scan.block_state = ScanBlockState::SawBlocked;
-                self.record_scoped_denial(denial);
+                self.publish_scoped_denial(scan.node_id, scan.generation, denial);
                 Ok(ChildRecheck::SkipContinue)
             }
         }
@@ -367,7 +373,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             )? {
                 PinOutcome::ScopedDenied(denial) => {
                     scan.block_state = ScanBlockState::SawBlocked;
-                    self.record_scoped_denial(denial);
+                    self.publish_scoped_denial(scan.node_id, scan.generation, denial);
                     Ok(None)
                 }
                 PinOutcome::Disappeared => Ok(None),
@@ -387,12 +393,16 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
         let probe = match probe_searchable_fd(pinned.as_fd(), meta.rel, &self.allow_denied) {
             Ok(probe) => probe,
             Err(err) => {
-                self.remove_and_quarantine(wd);
+                if !self.wd_to_node.contains_key(&wd) {
+                    self.remove_and_quarantine(wd);
+                }
                 return Err(err);
             }
         };
         if matches!(probe, SearchProbe::Disappeared) {
-            self.remove_and_quarantine(wd);
+            if !self.wd_to_node.contains_key(&wd) {
+                self.remove_and_quarantine(wd);
+            }
             return Ok(ScanStep::Continue);
         }
         let child_id = self.insert_node(NewNode {
@@ -404,6 +414,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             identity: pinned.identity(),
             last_seen_epoch: scan.scan_epoch,
         });
+        let child_gen = self.nodes.get(&child_id).map_or(0, |node| node.generation);
         if let Some(parent) = self.nodes.get_mut(&meta.parent_id) {
             parent.children.insert(meta.name.to_os_string(), child_id);
         }
@@ -413,8 +424,8 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
                 if scan.block_state == ScanBlockState::Clear {
                     scan.block_state = ScanBlockState::SawIncompleteChild;
                 }
-                self.record_scoped_denial(denial);
-                self.mark_node_blocked(child_id, 0);
+                self.publish_scoped_denial(child_id, child_gen, denial);
+                self.abort_scan_blocked(child_id, child_gen, 0);
             }
             SearchProbe::Disappeared => {}
         }
@@ -441,6 +452,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             &old_rel,
             old_identity,
             &self.allow_denied,
+            ChildPinMode::Strict,
         )? {
             VerifyOutcome::ReplacedOrGone => {
                 let _ = self.detach_from_parent(old_id);
@@ -468,29 +480,33 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
         } else {
             CoverageState::Complete
         };
-        let mut emit_post_attach = false;
-        let mut parent_id = None;
-        let mut keep_frontier = scan.block_state != ScanBlockState::Clear;
-        if let Some(node) = self.nodes.get_mut(&scan.node_id) {
-            let was_incomplete = node.coverage != CoverageState::Complete;
-            let frontier_updated = node.frontier_gen != scan.start_frontier_gen;
-            keep_frontier |= frontier_updated;
-            node.state = new_state;
-            node.coverage = new_coverage;
-            node.frontier = if keep_frontier {
-                BlockedFrontier::HasBlockedChildren
-            } else {
-                BlockedFrontier::Clear
-            };
-            node.scanned_gen = scan.target_gen;
-            node.pending = PendingState::Idle;
-            parent_id = node.parent;
-            if self.phase == InitPhase::Live && !saw_blocked && was_incomplete {
-                emit_post_attach = true;
-            }
-        }
+        let Some((parent_id, keep_descendant_frontier, emit_post_attach)) =
+            self.nodes.get_mut(&scan.node_id).and_then(|node| {
+                if node.generation != scan.generation || node.state == BranchState::Retired {
+                    return None;
+                }
+                let was_incomplete = node.coverage != CoverageState::Complete;
+                let frontier_updated = node.frontier_gen != scan.start_frontier_gen;
+                let keep_descendant = scan.block_state == ScanBlockState::SawIncompleteChild
+                    || frontier_updated
+                    || (saw_blocked && node.frontier == BlockedFrontier::HasBlockedChildren);
+                node.state = new_state;
+                node.coverage = new_coverage;
+                node.frontier = if keep_descendant {
+                    BlockedFrontier::HasBlockedChildren
+                } else {
+                    BlockedFrontier::Clear
+                };
+                node.scanned_gen = scan.target_gen;
+                node.pending = PendingState::Idle;
+                let emit = self.phase == InitPhase::Live && !saw_blocked && was_incomplete;
+                Some((node.parent, keep_descendant, emit))
+            })
+        else {
+            return Ok(());
+        };
         self.record_transition();
-        if saw_blocked || keep_frontier {
+        if saw_blocked || keep_descendant_frontier {
             self.propagate_blocked_frontier(parent_id);
         }
         self.requeue_if_dirty_again(scan.node_id, scan.target_gen);

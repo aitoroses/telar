@@ -413,6 +413,36 @@ pub(super) mod tests {
         assert_eq!(engine.dirty_queue.len(), 1);
     }
 
+    fn assert_burst_settled(
+        engine: &mut RecordingEngine,
+        expected_dirs: &[PathBuf],
+        mode: BurstMode,
+    ) {
+        drain_engine(engine);
+        assert_eq!(engine.sub_state, SubState::Active);
+        assert!(!engine.has_pending_work());
+        assert!(engine.dirty_queue.is_empty());
+        assert!(engine.active_scans.is_empty());
+        assert!(engine.metrics.active_cursors_high_water <= 4);
+        assert!(engine.metrics.marks >= expected_dirs.len());
+        if mode == BurstMode::BesideDenial {
+            let reruns_idle = engine.metrics.reruns;
+            engine.step_turn().unwrap();
+            assert_eq!(engine.metrics.reruns, reruns_idle);
+            assert!(!engine.has_pending_work());
+            assert!(engine.dirty_queue.is_empty());
+            assert!(engine.active_scans.is_empty());
+        }
+        let watched = watched_identities(engine);
+        for sub in expected_dirs {
+            assert!(
+                watched.contains(&dir_dev_ino(sub)),
+                "missing mark on {}",
+                sub.display()
+            );
+        }
+    }
+
     fn verify_burst_scenario(tag: &str, branch: &str, mode: BurstMode) {
         let dir = scratch(tag).unwrap();
         let root = dir.canonicalize().unwrap();
@@ -439,33 +469,22 @@ pub(super) mod tests {
 
         let (expected_dirs, moved_dst) = seed_burst_300_dirs(&parent, &outside);
         drain_and_assert_burst_queued(&mut engine);
-
-        drain_engine(&mut engine);
-        assert_eq!(engine.sub_state, SubState::Active);
-        assert!(engine.metrics.active_cursors_high_water <= 4);
-        assert!(engine.metrics.marks >= expected_dirs.len());
-        let watched = watched_identities(&engine);
-        for sub in &expected_dirs {
-            assert!(
-                watched.contains(&dir_dev_ino(sub)),
-                "missing mark on {}",
-                sub.display()
-            );
-        }
+        assert_burst_settled(&mut engine, &expected_dirs, mode);
 
         drop(drain_rx(&rx));
+        assert_eq!(drain_rx(&rx), Vec::new());
         fs::write(parent.join("d300/probe.bin"), b"300").unwrap();
         drain_engine(&mut engine);
-        assert_ne!(drain_rx(&rx), Vec::new());
+        assert_eq!(drain_rx(&rx), vec![WatchChange::Dir]);
 
         drop(drain_rx(&rx));
         fs::write(moved_dst.join("nest-a/nest-b/leaf.bin"), b"leaf").unwrap();
         drain_engine(&mut engine);
-        assert_ne!(drain_rx(&rx), Vec::new());
+        assert_eq!(drain_rx(&rx), vec![WatchChange::Dir]);
     }
 
     #[test]
-    fn linux_watch_burst_300_and_moved_in_subtree_healthy_and_beside_denial() {
+    fn linux_watch_burst_pending_arrivals_300_and_moved_in_subtree() {
         verify_burst_scenario("lx-burst-temp-healthy", "allowed/burst", BurstMode::Healthy);
         verify_burst_scenario(
             "lx-burst-temp-denied",
@@ -485,7 +504,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn linux_watch_burst_consumer_held_without_overflow_progresses_independently() {
+    fn linux_watch_burst_pending_arrivals_consumer_held_without_overflow() {
         let dir = scratch("lx-burst-consumer-held").unwrap();
         let root = dir.canonicalize().unwrap();
         let seed_dir = scratch("lx-burst-consumer-held-seed").unwrap();

@@ -38,6 +38,13 @@ pub(super) enum ChildPinMode {
     Live,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ChildTarget<'a> {
+    pub(super) parent_fd: BorrowedFd<'a>,
+    pub(super) parent_rel: &'a Path,
+    pub(super) name: &'a OsStr,
+}
+
 pub(super) enum PinOutcome {
     Pinned(PinnedDir),
     Disappeared,
@@ -138,30 +145,69 @@ pub(super) fn pin_direct_child(
     allow_denied: &impl Fn(&Path) -> bool,
     mode: ChildPinMode,
 ) -> Result<PinOutcome, FilesError> {
+    let target = ChildTarget {
+        parent_fd,
+        parent_rel,
+        name,
+    };
     let fd = match openat(parent_fd, name, dir_open_flags(), Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return Ok(PinOutcome::Disappeared),
         Err(Errno::LOOP) => return Err(symlink_rejected(parent_rel, name, allow_denied)),
         Err(Errno::NOTDIR) => {
-            if is_symlink_entry(parent_fd, name) {
-                return Err(symlink_rejected(parent_rel, name, allow_denied));
-            }
-            if mode == ChildPinMode::Live {
-                return Ok(PinOutcome::Disappeared);
-            }
-            return Err(errno_io(Errno::NOTDIR));
+            return classify_notdir_stat(
+                statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW),
+                target,
+                allow_denied,
+                mode,
+            );
         }
         Err(err) if is_permission_denied(err) => {
             return classify_child_denial(parent_fd, parent_rel, name, err, allow_denied);
         }
         Err(err) => return Err(errno_io(err)),
     };
-    confirm_child_identity(parent_fd, parent_rel, name, fd, allow_denied)
+    confirm_child_identity(target, fd, allow_denied, mode)
 }
 
-fn is_symlink_entry(parent_fd: BorrowedFd<'_>, name: &OsStr) -> bool {
-    statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW)
-        .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Symlink)
+pub(super) fn classify_notdir_stat(
+    stat_res: Result<Stat, Errno>,
+    target: ChildTarget<'_>,
+    allow_denied: &impl Fn(&Path) -> bool,
+    mode: ChildPinMode,
+) -> Result<PinOutcome, FilesError> {
+    match stat_res {
+        Ok(st) => {
+            let file_type = FileType::from_raw_mode(st.st_mode);
+            if file_type == FileType::Symlink {
+                return Err(symlink_rejected(
+                    target.parent_rel,
+                    target.name,
+                    allow_denied,
+                ));
+            }
+            if mode == ChildPinMode::Live
+                && matches!(file_type, FileType::RegularFile | FileType::Directory)
+            {
+                return Ok(PinOutcome::Disappeared);
+            }
+            Err(errno_io(Errno::NOTDIR))
+        }
+        Err(Errno::NOENT) => Ok(PinOutcome::Disappeared),
+        Err(Errno::LOOP) => Err(symlink_rejected(
+            target.parent_rel,
+            target.name,
+            allow_denied,
+        )),
+        Err(err) if is_permission_denied(err) => classify_child_denial(
+            target.parent_fd,
+            target.parent_rel,
+            target.name,
+            err,
+            allow_denied,
+        ),
+        Err(err) => Err(errno_io(err)),
+    }
 }
 
 fn symlink_rejected(
@@ -179,23 +225,38 @@ fn symlink_rejected(
 }
 
 pub(super) fn confirm_child_identity(
-    parent_fd: BorrowedFd<'_>,
-    parent_rel: &Path,
-    name: &OsStr,
+    target: ChildTarget<'_>,
     fd: OwnedFd,
     allow_denied: &impl Fn(&Path) -> bool,
+    mode: ChildPinMode,
 ) -> Result<PinOutcome, FilesError> {
     let fd_stat = fstat(&fd).map_err(errno_io)?;
-    let entry_stat = match statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+    let entry_stat = match statat(target.parent_fd, target.name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => st,
         Err(Errno::NOENT) => return Ok(PinOutcome::Disappeared),
         Err(err) if is_permission_denied(err) => {
-            return classify_child_denial(parent_fd, parent_rel, name, err, allow_denied);
+            return classify_child_denial(
+                target.parent_fd,
+                target.parent_rel,
+                target.name,
+                err,
+                allow_denied,
+            );
         }
         Err(err) => return Err(errno_io(err)),
     };
+    if FileType::from_raw_mode(entry_stat.st_mode) == FileType::Symlink {
+        return Err(symlink_rejected(
+            target.parent_rel,
+            target.name,
+            allow_denied,
+        ));
+    }
     let identity = stat_identity(&fd_stat);
     if identity != stat_identity(&entry_stat) {
+        if mode == ChildPinMode::Live {
+            return Ok(PinOutcome::Disappeared);
+        }
         return Err(FilesError::Io {
             message: String::from("directory identity changed during watch registration"),
         });
@@ -242,22 +303,23 @@ pub(super) fn pin_dir_from_root(
     rel: &Path,
     allow_denied: &impl Fn(&Path) -> bool,
     mode: PinMode,
+    final_mode: ChildPinMode,
 ) -> Result<PinOutcome, FilesError> {
     let mut current = open_canonical_root(canonical_root)?;
     let mut current_rel = PathBuf::new();
-    for comp in rel.components() {
+    let mut comps = rel.components().peekable();
+    while let Some(comp) = comps.next() {
         let Component::Normal(name) = comp else {
             return Err(FilesError::PathEscape {
                 path: rel.display().to_string(),
             });
         };
-        match pin_direct_child(
-            current.as_fd(),
-            &current_rel,
-            name,
-            allow_denied,
-            ChildPinMode::Strict,
-        )? {
+        let step_mode = if comps.peek().is_none() {
+            final_mode
+        } else {
+            ChildPinMode::Strict
+        };
+        match pin_direct_child(current.as_fd(), &current_rel, name, allow_denied, step_mode)? {
             PinOutcome::Pinned(next) => {
                 current = next;
                 current_rel.push(name);
@@ -279,8 +341,15 @@ pub(super) fn verify_node_anchor(
     rel: &Path,
     expected: FileIdentity,
     allow_denied: &impl Fn(&Path) -> bool,
+    final_mode: ChildPinMode,
 ) -> Result<VerifyOutcome, FilesError> {
-    match pin_dir_from_root(canonical_root, rel, allow_denied, PinMode::ExistingNode)? {
+    match pin_dir_from_root(
+        canonical_root,
+        rel,
+        allow_denied,
+        PinMode::ExistingNode,
+        final_mode,
+    )? {
         PinOutcome::Pinned(pinned) if pinned.identity() == expected => {
             Ok(VerifyOutcome::Matched(pinned))
         }

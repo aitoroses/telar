@@ -717,6 +717,8 @@ mod linux_controls_test;
 #[cfg(all(test, target_os = "linux"))]
 mod linux_reconcile_test;
 #[cfg(all(test, target_os = "linux"))]
+mod linux_redesign_test;
+#[cfg(all(test, target_os = "linux"))]
 mod linux_test;
 #[cfg(all(test, not(target_os = "linux")))]
 mod non_linux_test;

@@ -51,7 +51,7 @@ mod tests {
     }
 
     #[test]
-    fn control_queue_truncation_after_256_is_detected() {
+    fn linux_watch_control_queue_truncation_after_256_is_detected() {
         let dir = scratch("ctl-trunc-256").unwrap();
         let root = dir.canonicalize().unwrap();
         let burst = root.join("allowed/burst");
@@ -79,7 +79,7 @@ mod tests {
     }
 
     #[test]
-    fn control_erased_typed_denial_is_detected() {
+    fn linux_watch_control_erased_typed_denial_is_detected() {
         let rel = Path::new("allowed");
         let name = OsStr::new("locked");
         let typed = classify_denial(
@@ -120,7 +120,7 @@ mod tests {
     }
 
     #[test]
-    fn control_no_descent_below_0400_mark_is_detected() {
+    fn linux_watch_control_no_descent_below_0400_mark_is_detected() {
         let dir = scratch("ctl-0400-descent").unwrap();
         let root = dir.canonicalize().unwrap();
         let locked = root.join("allowed/locked");
@@ -150,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn control_omitted_d300_mark_is_detected() {
+    fn linux_watch_control_omitted_d300_mark_is_detected() {
         let dir = scratch("ctl-omit-d300").unwrap();
         let root = dir.canonicalize().unwrap();
         let burst = root.join("ordinary/burst");
@@ -354,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn control_late_unrelated_event_cannot_satisfy_causal_oracle() {
+    fn linux_watch_control_late_unrelated_event_cannot_satisfy_causal_oracle() {
         let dir = scratch("ctl-late-unrelated").unwrap();
         let root = dir.canonicalize().unwrap();
         let locked = root.join("allowed/locked");
@@ -413,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn control_missing_fixture_and_ineffective_denial_are_detected() {
+    fn linux_watch_control_missing_fixture_and_ineffective_denial_are_detected() {
         let dir = scratch("ctl-missing-fixture").unwrap();
         let missing = dir.join("does-not-exist");
         let nested = missing.join("nested");

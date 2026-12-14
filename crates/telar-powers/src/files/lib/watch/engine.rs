@@ -2,8 +2,8 @@ use super::super::cursor::{DirCursor, OpenCursor, ScopedDenial};
 use super::super::{FileIdentity, FilesError};
 use super::WatchSink;
 use super::anchor::{
-    PinMode, PinOutcome, PinnedDir, SearchProbe, VerifyOutcome, errno_io, pin_dir_from_root,
-    probe_searchable_fd, verify_node_anchor,
+    ChildPinMode, PinMode, PinOutcome, PinnedDir, SearchProbe, VerifyOutcome, errno_io,
+    pin_dir_from_root, probe_searchable_fd, verify_node_anchor,
 };
 use super::backend::{InotifyBackend, PollOutcome};
 use rustix::fs::inotify::WatchFlags;
@@ -257,6 +257,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             &self.start_rel,
             &self.allow_denied,
             PinMode::StrictRoot,
+            ChildPinMode::Strict,
         )? {
             PinOutcome::Pinned(pinned) => Ok(pinned),
             PinOutcome::Disappeared => Err(FilesError::NotFound {
@@ -482,12 +483,13 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             &start.rel,
             start.identity,
             &self.allow_denied,
+            ChildPinMode::Strict,
         )? {
             VerifyOutcome::Matched(pinned) => self.begin_pinned_scan(pinned, start),
             VerifyOutcome::ReplacedOrGone => self.handle_vanished_scan_node(node_id),
             VerifyOutcome::ScopedDenied(denial) => {
-                self.record_scoped_denial(denial);
-                self.mark_node_blocked(node_id, start.target_gen);
+                self.publish_scoped_denial(node_id, start.generation, denial);
+                self.abort_scan_blocked(node_id, start.generation, start.target_gen);
                 Ok(())
             }
         }
@@ -498,8 +500,8 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             SearchProbe::Searchable => {}
             SearchProbe::Disappeared => return self.handle_vanished_scan_node(start.node_id),
             SearchProbe::ScopedDenied(denial) => {
-                self.record_scoped_denial(denial);
-                self.mark_node_blocked(start.node_id, start.target_gen);
+                self.publish_scoped_denial(start.node_id, start.generation, denial);
+                self.abort_scan_blocked(start.node_id, start.generation, start.target_gen);
                 return Ok(());
             }
         }
@@ -507,7 +509,12 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
         match DirCursor::open_from(&read_path, start.abs, start.rel.clone(), &self.allow_denied)? {
             OpenCursor::Ready(cursor) => {
                 let scan_epoch = self.next_scan_epoch;
-                self.next_scan_epoch = self.next_scan_epoch.saturating_add(1);
+                let Some(next_epoch) = scan_epoch.checked_add(1) else {
+                    return Err(FilesError::Io {
+                        message: String::from("watch scan epoch counter exhausted"),
+                    });
+                };
+                self.next_scan_epoch = next_epoch;
                 self.active_scans.push_back(ActiveScan {
                     node_id: start.node_id,
                     generation: start.generation,
@@ -524,8 +531,8 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             }
             OpenCursor::Disappeared => self.handle_vanished_scan_node(start.node_id),
             OpenCursor::ScopedDenied(denial) => {
-                self.record_scoped_denial(denial);
-                self.mark_node_blocked(start.node_id, start.target_gen);
+                self.publish_scoped_denial(start.node_id, start.generation, denial);
+                self.abort_scan_blocked(start.node_id, start.generation, start.target_gen);
                 Ok(())
             }
         }
@@ -545,29 +552,71 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
         Ok(())
     }
 
-    pub(super) fn mark_node_blocked(&mut self, node_id: NodeId, target_gen: u64) {
-        let parent_id = self.nodes.get_mut(&node_id).map(|node| {
+    fn bump_counter(&mut self, value: u64, label: &str) -> Option<u64> {
+        value.checked_add(1).map_or_else(
+            || {
+                self.fail_fatal(FilesError::Io {
+                    message: format!("watch {label} counter exhausted"),
+                });
+                None
+            },
+            Some,
+        )
+    }
+
+    pub(super) fn publish_scoped_denial(
+        &mut self,
+        node_id: NodeId,
+        generation: u64,
+        denial: ScopedDenial,
+    ) {
+        let Some(parent_id) = self.nodes.get_mut(&node_id).and_then(|node| {
+            if node.generation != generation || node.state == BranchState::Retired {
+                return None;
+            }
+            node.coverage = CoverageState::Blocked;
+            Some(node.parent)
+        }) else {
+            return;
+        };
+        self.record_scoped_denial(denial);
+        self.propagate_blocked_frontier(parent_id);
+    }
+
+    pub(super) fn abort_scan_blocked(&mut self, node_id: NodeId, generation: u64, target_gen: u64) {
+        let updated = self.nodes.get_mut(&node_id).is_some_and(|node| {
+            if node.generation != generation || node.state == BranchState::Retired {
+                return false;
+            }
             node.state = BranchState::Blocked;
             node.coverage = CoverageState::Blocked;
             node.scanned_gen = target_gen;
             node.pending = PendingState::Idle;
-            node.parent
+            true
         });
-        self.record_transition();
-        if let Some(pid) = parent_id {
-            self.propagate_blocked_frontier(pid);
+        if !updated {
+            return;
         }
+        self.record_transition();
         self.requeue_if_dirty_again(node_id, target_gen);
     }
 
     pub(super) fn propagate_blocked_frontier(&mut self, mut current: Option<NodeId>) {
         while let Some(id) = current {
-            let Some(node) = self.nodes.get_mut(&id) else {
+            let Some((parent, frontier_gen)) = self.nodes.get(&id).and_then(|node| {
+                (node.state != BranchState::Retired).then_some((node.parent, node.frontier_gen))
+            }) else {
                 break;
             };
-            node.frontier = BlockedFrontier::HasBlockedChildren;
-            node.frontier_gen = node.frontier_gen.saturating_add(1);
-            current = node.parent;
+            let Some(next_frontier_gen) = self.bump_counter(frontier_gen, "frontier generation")
+            else {
+                break;
+            };
+            if let Some(node) = self.nodes.get_mut(&id) {
+                node.frontier = BlockedFrontier::HasBlockedChildren;
+                node.frontier_gen = next_frontier_gen;
+            }
+            current = parent;
         }
     }
 
@@ -590,9 +639,13 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
 
     pub(super) fn insert_node(&mut self, spec: NewNode) -> NodeId {
         let id = NodeId(self.next_node_id);
-        self.next_node_id = self.next_node_id.saturating_add(1);
+        if let Some(next_id) = self.bump_counter(self.next_node_id, "node id") {
+            self.next_node_id = next_id;
+        }
         let generation = self.next_generation;
-        self.next_generation = self.next_generation.saturating_add(1);
+        if let Some(next_gen) = self.bump_counter(self.next_generation, "node generation") {
+            self.next_generation = next_gen;
+        }
         self.nodes.insert(
             id,
             WatchNode {
@@ -621,13 +674,20 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
     }
 
     pub(super) fn mark_dirty(&mut self, node_id: NodeId) {
+        let Some(current_dirty) = self
+            .nodes
+            .get(&node_id)
+            .and_then(|node| (node.state != BranchState::Retired).then_some(node.dirty_gen))
+        else {
+            return;
+        };
+        let Some(next_dirty) = self.bump_counter(current_dirty, "dirty generation") else {
+            return;
+        };
         let Some(node) = self.nodes.get_mut(&node_id) else {
             return;
         };
-        if node.state == BranchState::Retired {
-            return;
-        }
-        node.dirty_gen = node.dirty_gen.saturating_add(1);
+        node.dirty_gen = next_dirty;
         if matches!(
             node.state,
             BranchState::Registering | BranchState::Covered | BranchState::Blocked
