@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.48.2](https://github.com/aitoroses/telar/compare/v6.48.1...v6.48.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **attach:** bind resume to the recorded session across profile changes ([#715](https://github.com/aitoroses/telar/issues/715)) ([fff8601](https://github.com/aitoroses/telar/commit/fff8601de575209bc1eda2f74c98707bb9e3f012)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.48.1](https://github.com/aitoroses/telar/compare/v6.48.0...v6.48.1) (2026-12-14)
 
 
