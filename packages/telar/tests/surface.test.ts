@@ -646,6 +646,7 @@ const toClient: readonly Record<string, unknown>[] = [
   { kind: "upsert", cursor, item: { ...item, role: "assistant", revision: 2 } },
   { kind: "activity", state: "idle" },
   { kind: "activity", state: "running", attemptId: "a-1" },
+  { kind: "activity", state: "held" },
   { kind: "status", requestId: "r-2", state: "pending" },
   { kind: "status", requestId: "r-2", state: "indeterminate" },
   { kind: "status", requestId: "r-2", state: "settled", workId: "w-1" },
@@ -802,6 +803,7 @@ describe("telar.conversation/1 frames", () => {
     const bad = [
       { kind: "activity", state: "running" },
       { kind: "activity", state: "idle", attemptId: "a-1" },
+      { kind: "activity", state: "held", attemptId: "a-1" },
       { kind: "status", requestId: "r", state: "settled" },
       { kind: "status", requestId: "r", state: "pending", workId: "w-1" },
       { kind: "status", requestId: "r", state: "done" },
@@ -910,9 +912,12 @@ describe("runtime:history", () => {
   });
 
   it("refuses visibly when no runtime supports history, even an old dispatcher", () => {
-    const plain = acme({ runtimes: [acpRuntime] });
+    expect(acme({ runtimes: [acpRuntime] }).declare.fills).toContain("runtime:history");
+    const { id: _i, admitCfg: _a, dispatch: _d, history: _h, ...rest } = acpRuntime;
+    const bare = defineRuntime({ ...rest, id: "acme/runtime/bare/1" });
+    const plain = acme({ runtimes: [bare] });
     expect(plain.declare.fills).not.toContain("runtime:history");
-    const args = { ...historyArgs(), runtime: ACP_RUNTIME_ID };
+    const args = { ...historyArgs(), runtime: bare.id };
     expect(call(plain, "runtime:history", args)).toMatchObject({ code: "HISTORY_UNSUPPORTED" });
     const calls: string[] = [];
     const old: AnyRuntime = {

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. 2026-12-13, outcome c-000711 for telar#544 (design f-028447, accepted by the lead in f-028468). Amends [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) (`telar attach`), [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md) (the runtime port), [ADR 0074](0074-surface-plugins-and-interactive-seats-amend-the-verb-set.md) (the surface port and `--now`) and [ADR 0086](0086-attach-opens-the-existing-conversation-in-the-chosen-interface.md) (how a chat surface opens the conversation). The capability is inactive. Amended 2026-12-14 by [ADR 0089](0089-the-operator-provisions-conversation-keys-and-the-host-authenticates-each-connection.md).
+Accepted. 2026-12-13, outcome c-000711 for telar#544 (design f-028447, accepted by the lead in f-028468). Amends [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) (`telar attach`), [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md) (the runtime port), [ADR 0074](0074-surface-plugins-and-interactive-seats-amend-the-verb-set.md) (the surface port and `--now`) and [ADR 0086](0086-attach-opens-the-existing-conversation-in-the-chosen-interface.md) (how a chat surface opens the conversation). The capability is inactive. Amended 2026-12-14 by [ADR 0089](0089-the-operator-provisions-conversation-keys-and-the-host-authenticates-each-connection.md) and [ADR 0090](0090-a-conversation-shows-a-held-seat-as-held-activity.md).
 
 ## Context
 
@@ -31,3 +31,5 @@ Accepted. 2026-12-13, outcome c-000711 for telar#544 (design f-028447, accepted 
 ## Amended
 
 2026-12-14, [ADR 0089](0089-the-operator-provisions-conversation-keys-and-the-host-authenticates-each-connection.md): section 7's grants come from operator-provisioned keys. The host issues each connection's grant after a mutual HMAC-SHA256 proof, before any `telar.conversation/1` frame, and the grant never leaves that connection.
+
+2026-12-14, [ADR 0090](0090-a-conversation-shows-a-held-seat-as-held-activity.md): section 4's `activity` frame also says `held`, with no `attemptId`, while the seat's checked hold is claimed and no turn is running.

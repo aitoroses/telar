@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use telar_cli::cli::{
     Authority, Binding, ConversationDriver, ConversationEndpoint, FocusEnv, FocusTarget, Page,
-    SnapshotSource, request_focus,
+    Paged, SnapshotSource, request_focus,
 };
 use telar_powers::files::{Lines, PeerRead, UnixEndpoint, UnixPeer};
 use telar_powers::process::{Monotonic, Stopwatch};
@@ -286,15 +286,18 @@ pub(crate) type Asked = Arc<Mutex<Vec<Option<Value>>>>;
 pub(crate) struct Pages(pub(crate) Asked, pub(crate) Option<Vec<Page>>);
 
 impl SnapshotSource for Pages {
-    fn page(&mut self, _: &Binding, from: Option<&Value>) -> Option<Page> {
+    fn page(&mut self, _: &Binding, from: Option<&Value>) -> Paged {
         self.0.lock().unwrap().push(from.cloned());
-        let pages = self.1.as_ref()?;
+        let Some(pages) = self.1.as_ref() else {
+            return Paged::Unavailable;
+        };
         let after = pages
             .iter()
             .position(|p| !p.complete && Some(&p.cursor) == from);
         pages
             .get(after.map_or(0, |at| at.saturating_add(1)))
             .cloned()
+            .map_or(Paged::Unavailable, Paged::Ready)
     }
 }
 
