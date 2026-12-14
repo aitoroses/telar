@@ -29,6 +29,20 @@ Repeat the sequence with `live` and `turn`. Start an isolated instance, run one 
 
 In each run the fixture saw one session creation, two host prompts and four native resumes. The JSON event log from `bb thread log --all --json` for one thread contained all four external inputs as user items and all six replies once, in reply order, excluding the connection message. Catching up only after the new reply put the last two replies in the wrong order. Catching up on provider resume fixed reply order.
 
+## Can bb create the first thread without a message?
+
+On 2026-12-14 an isolated bb 0.52.0 server ran a second test with a disposable project and a registered provider. The provider reported each `turn/start` and the text it received back to the test thread. It never invoked a model. The plugin called `bb.sdk.threads.spawn` three times with the same project, host, provider and model, varying only the initial input.
+
+| Initial input | Result |
+| --- | --- |
+| `input: []` | HTTP 400, `input must contain at least one entry`. No thread was created. |
+| `prompt: ""` | bb created a thread and dispatched `turn/start` with an empty string. |
+| `prompt: "Control message"` | bb created a thread and dispatched `turn/start` with the control text. |
+
+For each created id, the plugin called `bb.sdk.threads.open({ threadId, file: null })` twice. Both calls reported delivery. The project still had two threads. `bb thread log <id> --all --json` showed the provider's report for each. Delivery alone cannot verify which thread a user sees.
+
+[ADR 0087](../adr/0087-native-conversation-surface-contract.md) requires opening a conversation without a prompt. An empty prompt still starts a bb turn. To verify a future client, start with a seat that has history and no bb thread. Open it twice and check for one visible thread, both sides of the history in order, a ready composer and zero new prompts or model work.
+
 ## What remains unproved
 
 The compact bb log omitted external user text and displayed the returning user's request before the offline reply. The test read events through bb's CLI. It did not verify the sidebar, composer, message order on screen or opening a thread without a synthetic first message. The fixture used a scripted terminal and a local transcript. It did not test Rex itself, real adapter history, cost reconciliation, overlapping interventions or disconnect recovery during a write. The acceptance check must exercise these paths with the shipped binaries.
