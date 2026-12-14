@@ -447,10 +447,12 @@ impl Ui {
         }
     }
 
-    pub(crate) fn offer(&mut self, bytes: &[u8]) -> usize {
-        let mut sent = 0_usize;
+    pub(crate) fn offer(&mut self, bytes: &[u8], mut sent: usize) -> usize {
         let at = |sent: usize| sent.checked_rem(bytes.len()).unwrap();
         while let Ok(n) = self.stream.write(&bytes[at(sent)..]) {
+            if n == 0 {
+                break;
+            }
             sent = sent.checked_add(n).unwrap();
         }
         sent

@@ -151,7 +151,8 @@ pub(crate) mod tests {
 
         pub(crate) fn wait_works(&self, n: usize) {
             let data = files_at(&self.w.xdg[1].join("telar/acme"));
-            let watch = data.watch("trail.sqlite").unwrap();
+            let mut watch = data.watch("trail.sqlite").unwrap();
+            watch.add_tree(&files_at(&self.w.xdg[2]), ".").unwrap();
             while self.works() < n {
                 watch.recv().unwrap();
             }

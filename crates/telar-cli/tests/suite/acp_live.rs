@@ -29,7 +29,7 @@ pub(crate) mod tests {
 
     const LIVE_ACP_PY: &str = r#"#!/usr/bin/env python3
 import json, os, socket, subprocess, sys
-KEEPER_PY = "import os, signal, sys\nc = os.fork()\nif c == 0:\n    signal.pause()\n    os._exit(0)\nos.setpgid(c, int(sys.argv[1]))\nprint('joined', flush=True)\nopen(sys.argv[2]).read()\nos.waitpid(c, 0)\nopen(sys.argv[3], 'w').close()\n"
+KEEPER_PY = "import os, signal, sys\nos.setpgid(0, 0)\nc = os.fork()\nif c == 0:\n    signal.pause()\n    os._exit(0)\nos.setpgid(c, int(sys.argv[1]))\nprint('joined', flush=True)\nopen(sys.argv[2]).read()\nos.waitpid(c, 0)\nopen(sys.argv[3], 'w').close()\n"
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 def log(entry):
     with open(cfg["log"], "a", encoding="utf-8") as f:
@@ -51,7 +51,7 @@ if cfg.get("spawnFifo"):
     open(cfg["spawnFifo"], "w").close()
 if fresh and cfg.get("zombieKeeper"):
     zk = cfg["zombieKeeper"]
-    keeper = subprocess.Popen([sys.executable, "-c", KEEPER_PY, str(os.getpgid(0)), zk["release"], zk["reaped"]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, process_group=0)
+    keeper = subprocess.Popen([sys.executable, "-c", KEEPER_PY, str(os.getpgid(0)), zk["release"], zk["reaped"]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     keeper.stdout.readline()
 session, prompts = cfg.get("sessionId", "sess-live"), 0
 for raw in sys.stdin:
@@ -281,7 +281,8 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
     fn wait_for_trail(w: &World, done: impl Fn(&World) -> bool) {
         let files = files_at(&w.xdg[1].join("telar/acme"));
         let mut watcher = files.watch("trail.sqlite").unwrap();
-        drop(watcher.add_dir_json(&files, ".", &[]));
+        watcher.add_tree(&files_at(&w.xdg[2]), ".").unwrap();
+        watcher.add_tree(&files, ".").unwrap();
         while !done(w) {
             watcher.recv().unwrap();
         }
@@ -613,12 +614,11 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
     }
 
     fn wait_for_unlock(w: &World) {
-        let watcher = files_at(&w.xdg[2].join("telar/acme"))
-            .watch("host.lock")
+        let file = OpenOptions::new()
+            .write(true)
+            .open(w.xdg[2].join("telar/acme/host.lock"))
             .unwrap();
-        while host_locked(w) {
-            watcher.recv().unwrap();
-        }
+        file.lock().unwrap();
     }
 
     fn swap_in_probe(l: &Live, exe: &Path, (adapter, round): (u32, &str)) -> PathBuf {

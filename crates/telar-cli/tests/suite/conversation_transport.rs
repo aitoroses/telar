@@ -136,16 +136,26 @@ mod tests {
     #[test]
     fn conversation_transport_recv_line_refuses_over_limit_and_invalid_utf8() {
         let (_dir, _host, mut client, mut served) = pair("tr-limit");
-        let mut wire = line_of(PREFACE);
-        wire.extend(line_of(PREFACE + 1));
-        push(&mut served, &wire);
+        push(&mut served, &line_of(PREFACE));
         assert_eq!(client.recv_line(PREFACE).unwrap().len(), PREFACE);
+        push(&mut served, &line_of(PREFACE + 1));
         let err = client.recv_line(PREFACE).unwrap_err();
         assert!(err.to_string().contains("oversized"), "{err}");
         let (_dir, _host, mut client, mut served) = pair("tr-utf8");
         push(&mut served, b"\xff\xfe\n");
         let err = client.recv_line(PREFACE).unwrap_err();
         assert!(err.to_string().contains("not UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn conversation_transport_drains_complete_replies_after_peer_exit() {
+        let (_dir, _host, mut client, mut served) = pair("tr-exit");
+        push(&mut served, b"one\ntwo\npartial");
+        drop(served);
+        assert_eq!(client.recv_line(PREFACE).unwrap(), "one");
+        assert_eq!(client.recv_line(PREFACE).unwrap(), "two");
+        let err = client.recv_line(PREFACE).unwrap_err();
+        assert!(err.to_string().contains("closed"), "{err}");
     }
 
     #[test]
