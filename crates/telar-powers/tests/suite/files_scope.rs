@@ -965,6 +965,9 @@ mod tests {
 
         guard.restore();
         assert!(scoped.recv().is_ok());
+        while scoped.try_recv().is_some() {}
+        fs::write(dir.join("allowed/locked/after-restore.bin"), b"grown").unwrap();
+        assert!(scoped.recv().is_ok());
 
         guard.lock(&dir.join("allowed"), 0o300);
         assert!(matches!(

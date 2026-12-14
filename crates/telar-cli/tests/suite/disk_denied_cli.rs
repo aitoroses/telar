@@ -725,10 +725,10 @@ export const { declare, call } = NAME;
             .success();
     }
 
-    fn setup_watch_pair(tag: &str) -> (Env, PathBuf, u64, u64) {
+    fn setup_watch_pair(tag: &str, alpha_budget: u64) -> (Env, PathBuf, u64, u64) {
         let env = Env::new(tag);
         let open_case = r#"{ kind: "open", protocol: "manual", data: {} }"#;
-        env.add_instance("alpha", 1_000_000_000, open_case);
+        env.add_instance("alpha", alpha_budget, open_case);
         env.add_instance("beta", 1_000_000_000, open_case);
         let (_, base) = env.status_json(&["-i", "alpha", "status", "--json"], 0);
         let base_state = json_u64(&base["instances"][0]["disk"]["stateBytes"]);
@@ -766,10 +766,31 @@ export const { declare, call } = NAME;
         assert_eq!(frame["yourTurn"].as_array().unwrap().len(), expected_turns);
     }
 
+    fn assert_tmp_root_denial_fails_watch(env: &Env, guard: &mut ModeGuard) {
+        let tmp_root = env.state_dir("alpha").join("seat-roots/s-000001/tmp");
+        guard.lock(&tmp_root, 0o300);
+        let out = env
+            .telar(&env.outside)
+            .args(["-i", "alpha", "status", "--watch", "--json"])
+            .assert()
+            .code(1)
+            .get_output()
+            .clone();
+        let refusal: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(refusal["error"]["code"], "TRAIL_ERROR");
+    }
+
+    fn assert_alpha_exact_state(frame: &Value, expected_state: u64, expected_over: &Value) {
+        let alpha = &frame["instances"][0];
+        assert!(alpha.get("diskLowerBound").is_none());
+        assert_eq!(json_u64(&alpha["disk"]["stateBytes"]), expected_state);
+        assert_eq!(&alpha["disk"]["overBudget"], expected_over);
+    }
+
     #[test]
     fn status_denied_real_watch_order_a_denial_before_start() {
         let (env, locked, expected_partial, expected_exact) =
-            setup_watch_pair("real-watch-order-a");
+            setup_watch_pair("real-watch-order-a", 500_000);
         let mut guard = ModeGuard::new();
         guard.lock(&locked, 0o300);
         assert!(fs::read_dir(&locked).is_err());
@@ -790,12 +811,19 @@ export const { declare, call } = NAME;
         assert!(fs::read_dir(&locked).is_ok());
         trace.push("restored");
         let restored = watcher.read_frame_until(|d| d["instances"][0].get("disk").is_some());
-        assert!(restored["instances"][0].get("diskLowerBound").is_none());
-        assert_eq!(
-            json_u64(&restored["instances"][0]["disk"]["stateBytes"]),
-            expected_exact
-        );
+        assert_alpha_exact_state(&restored, expected_exact, &Value::Bool(false));
         trace.push("frame_exact_restored");
+
+        fs::write(locked.join("growth.bin"), vec![7_u8; 1_000_000]).unwrap();
+        trace.push("restored_subtree_growth");
+        let crossed = watcher
+            .read_frame_until(|d| d["instances"][0]["disk"]["overBudget"] == Value::Bool(true));
+        assert_alpha_exact_state(
+            &crossed,
+            expected_exact.saturating_add(1_000_000),
+            &Value::Bool(true),
+        );
+        trace.push("frame_over_budget_restored_subtree");
         watcher.stop();
         assert_eq!(
             trace,
@@ -805,26 +833,17 @@ export const { declare, call } = NAME;
                 "frame_beta_advanced",
                 "restored",
                 "frame_exact_restored",
+                "restored_subtree_growth",
+                "frame_over_budget_restored_subtree",
             ]
         );
-
-        let tmp_root = env.state_dir("alpha").join("seat-roots/s-000001/tmp");
-        guard.lock(&tmp_root, 0o300);
-        let out = env
-            .telar(&env.outside)
-            .args(["-i", "alpha", "status", "--watch", "--json"])
-            .assert()
-            .code(1)
-            .get_output()
-            .clone();
-        let refusal: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(refusal["error"]["code"], "TRAIL_ERROR");
+        assert_tmp_root_denial_fails_watch(&env, &mut guard);
     }
 
     #[test]
     fn status_denied_real_watch_order_b_denial_after_start() {
         let (env, locked, expected_partial, expected_exact) =
-            setup_watch_pair("real-watch-order-b");
+            setup_watch_pair("real-watch-order-b", 1_000_000_000);
         let mut guard = ModeGuard::new();
         let mut trace = Vec::new();
 
