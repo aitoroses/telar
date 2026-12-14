@@ -1,40 +1,148 @@
 use super::attach::{admit_surface, pick_session};
 use super::config::HostConfig;
-use super::conversation_auth::{Credentials, Purpose, generation};
+use super::conversation_auth::{Credentials, Purpose, generation, nonce_hex};
 use super::conversation_endpoint::ConversationEndpoint;
 use super::conversation_history::{NativeHistory, Routes, answer, reinstall};
+use super::conversation_lifecycle::{
+    ActivityEvent, AuthorityUpdate, LivePermissions, Permissions, lock_perms,
+};
 use super::draft::OpenedTrail;
 use super::home::{InstallationHome, read_env};
 use super::host::mint_clock_power;
 use super::runner_impl::RunnerRegistry;
-use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use core::{fmt, mem};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use telar_core::protocol::sha256_bytes_hex;
 use telar_core::seat::SeatPhase;
 use telar_core::world::Clock;
 use telar_powers::process::PRIVATE_ENV;
+use telar_std::host::seat_held_surface;
 
 const TICK: Duration = Duration::from_millis(100);
+const MAX_OFFERS: usize = 64;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Authority {
     pub instance: String,
     pub surfaces: BTreeSet<String>,
     pub seats: BTreeMap<String, String>,
+    pub activity: BTreeMap<String, Value>,
 }
 
 pub trait ConversationDriver: Send {
     fn turn(&mut self, now_ms: i64) -> usize;
     fn wait(&self, timeout: Duration);
     fn set_authority(&mut self, authority: Authority);
+    fn authority_gap(&mut self) {}
+    fn attach_live(&mut self, _: LivePermissions) {}
+    fn apply_update(&mut self, update: AuthorityUpdate) {
+        if !update.overflow_seats.is_empty() {
+            self.authority_gap();
+        }
+        if update.events.is_empty() {
+            self.set_authority(update.permissions.to_authority());
+            return;
+        }
+        let base = update.permissions.to_authority();
+        for ev in update.events {
+            let mut snap = base.clone();
+            snap.activity.insert(ev.seat, ev.activity);
+            self.set_authority(snap);
+        }
+    }
 }
 
-type Slot = Arc<Mutex<Option<Authority>>>;
+struct Handoff {
+    live: LivePermissions,
+    dirty: bool,
+    events: VecDeque<ActivityEvent>,
+    overflow_seats: BTreeSet<(String, u64)>,
+}
+
+impl Handoff {
+    const fn new(live: LivePermissions) -> Self {
+        Self {
+            live,
+            dirty: false,
+            events: VecDeque::new(),
+            overflow_seats: BTreeSet::new(),
+        }
+    }
+
+    fn push(&mut self, next: Authority) {
+        let mut perms = lock_perms(&self.live);
+        let prev_seats = perms.seats.clone();
+        let next_has_activity = next.activity.clone();
+        let transitions = perms.apply(next);
+        let current = perms.clone();
+        drop(perms);
+
+        self.dirty = true;
+        self.events
+            .retain(|ev| current.seat_matches(&ev.seat, ev.seat_token));
+        self.overflow_seats
+            .retain(|(seat, tok)| current.seat_matches(seat, *tok));
+
+        let mut incoming = Vec::new();
+        for (seat, (_, tok)) in &current.seats {
+            if !prev_seats.contains_key(seat)
+                && let Some(act) = next_has_activity.get(seat)
+            {
+                incoming.push(ActivityEvent {
+                    seat: seat.clone(),
+                    seat_token: *tok,
+                    activity: act.clone(),
+                });
+            }
+        }
+        incoming.extend(transitions);
+        for ev in incoming {
+            self.queue_event(ev);
+        }
+    }
+
+    fn queue_event(&mut self, ev: ActivityEvent) {
+        let key = (ev.seat.clone(), ev.seat_token);
+        if self.overflow_seats.contains(&key) {
+            return;
+        }
+        if self.events.len() < MAX_OFFERS {
+            self.events.push_back(ev);
+            return;
+        }
+        self.events
+            .retain(|q| q.seat != key.0 || q.seat_token != key.1);
+        self.overflow_seats.insert(key);
+    }
+
+    fn pop(&mut self) -> Option<AuthorityUpdate> {
+        if !self.dirty && self.events.is_empty() && self.overflow_seats.is_empty() {
+            return None;
+        }
+        self.dirty = false;
+        let permissions = lock_perms(&self.live).clone();
+        let events = mem::take(&mut self.events).into_iter().collect();
+        let overflow_seats = mem::take(&mut self.overflow_seats);
+        Some(AuthorityUpdate {
+            permissions,
+            events,
+            overflow_seats,
+        })
+    }
+
+    fn mark_stopped(&self) {
+        lock_perms(&self.live).mark_stopped();
+    }
+}
+
+type Slot = Arc<Mutex<Handoff>>;
 
 pub struct ConversationService {
     latest: Slot,
@@ -52,10 +160,12 @@ impl fmt::Debug for ConversationService {
 
 impl ConversationService {
     pub fn start(
-        driver: Box<dyn ConversationDriver>,
+        mut driver: Box<dyn ConversationDriver>,
         clock: Box<dyn Clock + Send>,
     ) -> Result<Self, String> {
-        let latest = Slot::default();
+        let live = Arc::new(Mutex::new(Permissions::default()));
+        driver.attach_live(Arc::clone(&live));
+        let latest = Arc::new(Mutex::new(Handoff::new(live)));
         let stop = Arc::new(AtomicBool::new(false));
         let (slot, stopped) = (Arc::clone(&latest), Arc::clone(&stop));
         let worker = thread::Builder::new()
@@ -71,22 +181,27 @@ impl ConversationService {
 
     pub fn offer(&self, authority: Authority) {
         let mut slot = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
-        *slot = Some(authority);
+        slot.push(authority);
     }
 }
 
 fn serve(
     mut driver: Box<dyn ConversationDriver>,
     clock: &dyn Clock,
-    slot: &Mutex<Option<Authority>>,
+    slot: &Mutex<Handoff>,
     stopped: &AtomicBool,
 ) {
     while !stopped.load(Ordering::Acquire) {
-        let next = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(authority) = next {
-            driver.set_authority(authority);
+        let update = slot.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        if let Some(update) = update {
+            driver.apply_update(update);
         }
-        if driver.turn(clock.now_utc_ms().as_i64()) == 0 {
+        let work = driver.turn(clock.now_utc_ms().as_i64());
+        let pending = {
+            let s = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            s.dirty || !s.events.is_empty() || !s.overflow_seats.is_empty()
+        };
+        if work == 0 && !pending {
             driver.wait(TICK);
         }
     }
@@ -95,6 +210,10 @@ fn serve(
 impl Drop for ConversationService {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        {
+            let slot = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.mark_stopped();
+        }
         if let Some(worker) = self.worker.take() {
             drop(worker.join());
         }
@@ -125,12 +244,14 @@ pub(super) struct ConversationLink {
     reported: Option<String>,
     keyless: Surfaces,
     routes: Routes,
+    nonce: String,
 }
 
 impl ConversationLink {
     pub(super) fn serve(&mut self, keys: Keys) {
         *self = Self {
             keys,
+            nonce: nonce_hex().unwrap_or_default(),
             ..Self::default()
         };
     }
@@ -146,6 +267,7 @@ impl ConversationLink {
     pub(super) fn refresh(
         &mut self,
         (cfg, home, t): (&HostConfig, &InstallationHome, &OpenedTrail),
+        attempts: &[(String, u64)],
         err: &mut impl Write,
     ) {
         if self.keys == Keys::Off {
@@ -162,7 +284,12 @@ impl ConversationLink {
         if surfaces.is_empty() {
             return self.close();
         }
-        let authority = authority(cfg, home, t, surfaces);
+        let mut authority = authority(cfg, home, t, surfaces);
+        let running = attempts.iter().map(|(seat, n)| {
+            let id = sha256_bytes_hex(format!("{}:{seat}:{n}", self.nonce).as_bytes());
+            (seat.as_str(), id)
+        });
+        authority.activity = activity((home, t), &authority.seats, &running.collect());
         answer(&self.routes, (cfg, home, t), &authority.seats);
         if let Some(service) = &self.service {
             return service.offer(authority);
@@ -256,5 +383,28 @@ fn authority(
         instance: cfg.name.clone(),
         surfaces,
         seats,
+        activity: BTreeMap::new(),
     }
+}
+
+fn activity(
+    (home, t): (&InstallationHome, &OpenedTrail),
+    seats: &BTreeMap<String, String>,
+    running: &BTreeMap<&str, String>,
+) -> BTreeMap<String, Value> {
+    let held = |s: &str| {
+        t.engine
+            .seats()
+            .iter()
+            .any(|(id, r)| id.as_str() == s && seat_held_surface(r).is_some())
+            || home
+                .read_seat_hold(s)
+                .map_or(true, |f| f.is_some_and(|h| h.holder_alive()))
+    };
+    let state = |seat: &str| match running.get(seat) {
+        Some(attempt) => json!({ "state": "running", "attemptId": attempt }),
+        None if held(seat) => json!({ "state": "held" }),
+        None => json!({ "state": "idle" }),
+    };
+    seats.keys().map(|s| (s.clone(), state(s))).collect()
 }

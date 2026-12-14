@@ -264,9 +264,14 @@ mod tests {
 
 #[cfg(test)]
 mod endpoint {
-    use crate::conversation_kit::{OPERATOR_KEY, Rig, UI_KEY, Ui, history};
+    use crate::conversation_kit::{
+        Keys, OPERATOR_KEY, Rig, UI_KEY, Ui, WRONG_KEY, authority, history, write_key,
+    };
     use core::time::Duration;
     use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    use telar_cli::cli::{Binding, ConversationEndpoint, Page, Paged, SnapshotSource, StreamOwner};
+    use telar_scratch::socket_dir;
 
     const WAIT: Duration = Duration::from_secs(20);
 
@@ -291,7 +296,11 @@ mod endpoint {
         ];
         for ack in stale {
             ui.send(&ui.frame("ack", &ack));
-            rig.settle();
+            let reply = ui.recv(&mut rig).unwrap();
+            assert_eq!(
+                (&reply["code"], &reply["requestId"]),
+                (&json!("REFUSED"), &ack["requestId"])
+            );
             assert!(!focus.is_finished());
         }
         ui.send(&ui.frame(
@@ -303,7 +312,7 @@ mod endpoint {
             "ack",
             &json!({ "requestId": lead["requestId"], "cursor": page["cursor"] }),
         ));
-        rig.settle();
+        assert_eq!(ui.recv(&mut rig).unwrap()["code"], "REFUSED");
         let second = rig.focus(WAIT);
         let (again, _) = focused(&mut rig, &mut ui);
         assert_ne!(again["requestId"], lead["requestId"]);
@@ -325,6 +334,83 @@ mod endpoint {
         ui.send(&ui.frame("error", &refusal));
         let err = rig.finish(focus).unwrap_err();
         assert!(err.starts_with("CONVERSATION_UI_UNAVAILABLE"), "{err}");
+        let second = rig.focus(WAIT);
+        let (lead2, page2) = focused(&mut rig, &mut ui);
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead["requestId"], "cursor": page2["cursor"] }),
+        ));
+        assert_eq!(ui.recv(&mut rig).unwrap()["code"], "REFUSED");
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead2["requestId"], "cursor": page2["cursor"] }),
+        ));
+        rig.finish(second).unwrap();
+    }
+
+    #[test]
+    fn a_timed_out_or_disconnected_focus_frees_the_client_for_the_next_operator() {
+        let mut rig = Rig::new("ep-retire", Some(history(2)));
+        let mut ui = rig.registered();
+        let first = rig.focus(WAIT);
+        let (lead1, page1) = focused(&mut rig, &mut ui);
+        rig.now = rig.now.checked_add(10_001).unwrap();
+        let err = rig.finish(first).unwrap_err();
+        assert!(err.starts_with("CONVERSATION_TIMEOUT"), "{err}");
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead1["requestId"], "cursor": page1["cursor"] }),
+        ));
+        assert_eq!(ui.recv(&mut rig).unwrap()["code"], "REFUSED");
+        let second = rig.focus(WAIT);
+        let (lead2, page2) = focused(&mut rig, &mut ui);
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead2["requestId"], "cursor": page2["cursor"] }),
+        ));
+        rig.finish(second).unwrap();
+        let mut op = rig.ui();
+        op.handshake(&mut rig, "operator", OPERATOR_KEY);
+        let lead3 = ui.recv(&mut rig).unwrap();
+        let page3 = ui.recv(&mut rig).unwrap();
+        assert_eq!(lead3["kind"], "focus");
+        drop(op);
+        rig.settle();
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead3["requestId"], "cursor": page3["cursor"] }),
+        ));
+        assert_eq!(ui.recv(&mut rig).unwrap()["code"], "REFUSED");
+        let third = rig.focus(WAIT);
+        let (lead4, page4) = focused(&mut rig, &mut ui);
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead4["requestId"], "cursor": page4["cursor"] }),
+        ));
+        rig.finish(third).unwrap();
+    }
+
+    #[test]
+    fn an_extra_operator_line_retires_focus_for_the_next_operator() {
+        let mut rig = Rig::new("ep-op-extra", Some(history(2)));
+        let mut ui = rig.registered();
+        let mut op = rig.ui();
+        op.handshake(&mut rig, "operator", OPERATOR_KEY);
+        let (lead1, page1) = focused(&mut rig, &mut ui);
+        op.send("unexpected-extra-line");
+        rig.settle();
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead1["requestId"], "cursor": page1["cursor"] }),
+        ));
+        assert_eq!(ui.recv(&mut rig).unwrap()["code"], "REFUSED");
+        let next = rig.focus(WAIT);
+        let (lead2, page2) = focused(&mut rig, &mut ui);
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead2["requestId"], "cursor": page2["cursor"] }),
+        ));
+        rig.finish(next).unwrap();
     }
 
     #[test]
@@ -373,8 +459,14 @@ mod endpoint {
             ui.send(&ui.frame("ack", &ack));
             match (round % 3, focus.map(|f| rig.finish(f))) {
                 (0, Some(got)) => assert_eq!(got, Ok(())),
-                (1, Some(got)) => assert!(got.unwrap_err().starts_with("CONVERSATION_TIMEOUT")),
-                (_, got) => assert!(got.is_none()),
+                (1, Some(got)) => {
+                    assert!(got.unwrap_err().starts_with("CONVERSATION_TIMEOUT"));
+                    assert_eq!(ui.recv(&mut rig).unwrap()["code"], "REFUSED");
+                }
+                (_, got) => {
+                    assert!(got.is_none());
+                    assert_eq!(ui.recv(&mut rig).unwrap()["code"], "REFUSED");
+                }
             }
             assert!(ui.open(&mut rig));
             assert_eq!(rig.cursors(), baseline, "round {round}");
@@ -401,11 +493,9 @@ mod endpoint {
         ui.handshake(&mut rig, "surface", UI_KEY);
         ui.send(&ui.frame("register", &json!({ "requestId": "r-1" })));
         assert_eq!(ui.recv(&mut rig).unwrap()["code"], "CAPABILITY_UNAVAILABLE");
+        assert!(ui.closed(&mut rig));
         let err = rig.finish(rig.focus(WAIT)).unwrap_err();
-        assert!(
-            err.starts_with("CONVERSATION_CAPABILITY_UNAVAILABLE"),
-            "{err}"
-        );
+        assert!(err.starts_with("CONVERSATION_NO_CLIENT"), "{err}");
     }
 
     #[test]
@@ -419,5 +509,103 @@ mod endpoint {
         let err = focus.join().unwrap().unwrap_err();
         assert!(err.starts_with("CONVERSATION_HOST_STOPPED"), "{err}");
         assert!(!socket.exists());
+    }
+
+    struct StagedFocus {
+        active: String,
+        staged: Option<String>,
+        committed: Arc<Mutex<usize>>,
+        aborted: Arc<Mutex<usize>>,
+        emit: Arc<Mutex<bool>>,
+    }
+
+    impl SnapshotSource for StagedFocus {
+        fn page(&mut self, _: &Binding, _: StreamOwner, _: &str, _: Option<&Value>) -> Paged {
+            Paged::Ready(Page {
+                cursor: json!({ "epoch": self.active, "offset": 1 }),
+                items: vec![
+                    json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "reg" }),
+                ],
+                complete: true,
+            })
+        }
+        fn focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> Paged {
+            self.staged = Some(String::from("e-focus"));
+            Paged::Ready(Page {
+                cursor: json!({ "epoch": "e-focus", "offset": 1 }),
+                items: vec![
+                    json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "foc" }),
+                ],
+                complete: true,
+            })
+        }
+        fn commit_focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> bool {
+            if let Some(ep) = self.staged.take() {
+                self.active = ep;
+                let mut n = self.committed.lock().unwrap();
+                *n = n.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        }
+        fn abort_focus(&mut self, _: &Binding, _: StreamOwner, _: &str) {
+            if self.staged.take().is_some() {
+                let mut n = self.aborted.lock().unwrap();
+                *n = n.saturating_add(1);
+            }
+        }
+        fn changes(&mut self, _: &Binding, _: StreamOwner) -> Option<Vec<(Value, Value)>> {
+            let mut emit = self.emit.lock().unwrap();
+            if !*emit {
+                return Some(Vec::new());
+            }
+            *emit = false;
+            drop(emit);
+            Some(vec![(
+                json!({ "epoch": self.active, "offset": 2 }),
+                json!({ "id": "m1", "order": 1, "revision": 1, "role": "user", "text": "next" }),
+            )])
+        }
+    }
+
+    #[test]
+    fn a_revoked_operator_focus_ack_never_commits_staged_history() {
+        let dir = socket_dir("focus-revoked-ack").unwrap();
+        let keys = Keys::new("focus-revoked-ack");
+        let committed = Arc::new(Mutex::new(0_usize));
+        let aborted = Arc::new(Mutex::new(0_usize));
+        let emit = Arc::new(Mutex::new(false));
+        let src = Box::new(StagedFocus {
+            active: String::from("e-reg"),
+            staged: None,
+            committed: Arc::clone(&committed),
+            aborted: Arc::clone(&aborted),
+            emit: Arc::clone(&emit),
+        });
+        let ep = ConversationEndpoint::open(&dir, &keys.host, authority("gen-1"), src).unwrap();
+        let mut rig = Rig::from_parts(dir, keys, ep);
+        let mut ui = rig.registered();
+        let focus = rig.focus(WAIT);
+        let (lead, page) = focused(&mut rig, &mut ui);
+        assert_eq!(page["cursor"]["epoch"], json!("e-focus"));
+        write_key(&rig.keys.host, "operator", "", WRONG_KEY);
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead["requestId"], "cursor": page["cursor"] }),
+        ));
+        let err = rig.finish(focus).unwrap_err();
+        assert!(err.starts_with("CONVERSATION_REVOKED"), "{err}");
+        assert_eq!(*committed.lock().unwrap(), 0);
+        assert_eq!(*aborted.lock().unwrap(), 1);
+        let refused = ui.recv(&mut rig).unwrap();
+        assert_eq!(
+            (&refused["kind"], &refused["code"], &refused["requestId"]),
+            (&json!("error"), &json!("REFUSED"), &lead["requestId"])
+        );
+        *emit.lock().unwrap() = true;
+        let upsert = ui.recv(&mut rig).unwrap();
+        assert_eq!(upsert["kind"], json!("upsert"));
+        assert_eq!(upsert["cursor"]["epoch"], json!("e-reg"));
     }
 }
