@@ -414,9 +414,7 @@ fn run_instance_pass(
         ensure_trail_initialized(&loaded.config, &loaded.plugins, &inst.home)?;
         let mut session =
             HostSession::from_loaded(inst.config_dir.clone(), loaded, inst.home.clone(), None);
-        if policy.0 == HostMode::Loop {
-            session.serve_conversation(Keys::from_env());
-        }
+        session.serve_conversation(Keys::from_env(), policy.0);
         inst.session = Some(session);
     }
     let Some(session) = inst.session.as_mut() else {

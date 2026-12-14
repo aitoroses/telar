@@ -36,7 +36,10 @@ pub fn request_focus(env: &FocusEnv<'_>, target: &FocusTarget<'_>) -> Result<(),
         .credentials
         .ok_or_else(|| unauthorized("TELAR_CONVERSATION_CREDENTIALS is not set"))?;
     let key = Credentials::open(dir)
-        .and_then(|c| c.key(target.instance, Purpose::Operator, ""))
+        .and_then(|c| {
+            c.key(target.instance, Purpose::Operator, "")
+                .map_err(|e| e.message().to_owned())
+        })
         .map_err(|e| unauthorized(&e))?;
     let nonce = nonce_hex()?;
     let hello = preface(&json!(Hello {

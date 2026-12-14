@@ -9,7 +9,7 @@ use super::host_runner::{attach_ok, granted_process};
 use super::refusal::render_refusal;
 use super::runner_impl::RunnerRegistry;
 use super::seat_hold::{SeatHoldFile, claim_seat_hold, release_seat_hold, with_trail};
-use super::seat_state::{SeatGuard, guard_seat, is_seat_busy};
+use super::seat_state::{SeatGuard, guard_seat, is_seat_busy, read_seat_state_opt};
 use super::{Streams, completion};
 use clap::Args;
 use clap_complete::engine::ArgValueCandidates;
@@ -28,7 +28,7 @@ use telar_core::world::Clock;
 use telar_powers::files::FilesError;
 use telar_powers::process::{CommandRequest, ExitCode, current_pid};
 use telar_scenario::plugin::PluginHost;
-use telar_std::host::{SeatRef, format_utc_iso};
+use telar_std::host::{SeatRef, SeatRunnerState, format_utc_iso};
 
 #[derive(Args)]
 pub(super) struct AttachArgs {
@@ -192,6 +192,16 @@ pub(super) fn pick_session(
     t: &OpenedTrail,
     (sid, role): (&SeatId, &str),
 ) -> Result<(ProfileConfig, String), String> {
+    let state = read_seat_state_opt(home, sid.as_str())?;
+    pick_session_from(cfg, t, (sid, role), state.as_ref())
+}
+
+pub(super) fn pick_session_from(
+    cfg: &HostConfig,
+    t: &OpenedTrail,
+    (sid, role): (&SeatId, &str),
+    state: Option<&SeatRunnerState>,
+) -> Result<(ProfileConfig, String), String> {
     let profiles = cfg.seating.effective_profiles(role);
     let seat = t
         .engine
@@ -205,16 +215,18 @@ pub(super) fn pick_session(
             .map(NonEmptyString::as_str)
     };
     let session = value("ref").ok_or_else(|| format!("NO_SESSION: {sid} has no session"))?;
-    let saved = home.read_seat_state(sid.as_str())?.profile_sessions;
+    let saved = state.map(|s| &s.profile_sessions);
     let owner = (value("runtime"), value("account"));
     let mut matching = profiles.iter().filter(|p| {
-        let legacy = saved.is_empty() && profiles.len() == 1;
-        let agrees = saved.get(&p.key()).is_some_and(|s| s == session);
+        let legacy = saved.is_none_or(BTreeMap::is_empty) && profiles.len() == 1;
+        let agrees = saved
+            .and_then(|m| m.get(&p.key()))
+            .is_some_and(|s| s == session);
         match owner {
             (Some(runtime), Some(account)) => {
                 p.runtime == runtime && p.account == account && (agrees || legacy)
             }
-            (None, None) => legacy || (agrees && saved.len() == 1),
+            (None, None) => legacy || (agrees && saved.is_some_and(|m| m.len() == 1)),
             _ => false,
         }
     });

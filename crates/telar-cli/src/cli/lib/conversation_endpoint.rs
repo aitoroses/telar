@@ -1,6 +1,6 @@
 use super::conversation_auth::{
-    AUTH_FORMAT, Binding, Credentials, Hello, Key, Offer, PREFACE_BYTES, Proof, Purpose, SOCKET,
-    Transcript, is_nonce, nonce_hex,
+    AUTH_FORMAT, Binding, Credentials, Hello, Key, KeyError, Offer, PREFACE_BYTES, Proof, Purpose,
+    SOCKET, Transcript, is_nonce, nonce_hex,
 };
 use super::conversation_host::{Authority, ConversationDriver};
 use super::conversation_wire::{Decoder, Direction, MAX_LINE};
@@ -267,7 +267,7 @@ impl ConversationEndpoint {
         live.as_ref() == Some(binding) && fresh.as_ref() == Some(key)
     }
 
-    fn scoped_key(&self, purpose: Purpose, surface: &str) -> Result<Key, String> {
+    fn scoped_key(&self, purpose: Purpose, surface: &str) -> Result<Key, KeyError> {
         let a = &self.authority;
         let surfaces = a.surfaces.iter().cloned();
         self.creds

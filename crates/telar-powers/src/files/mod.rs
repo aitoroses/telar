@@ -6,3 +6,5 @@ pub use self::lib::{
     RetireTarget, StatementAudit, UnixEndpoint, UnixPeer, WatchChange, fresh_nonce,
     list_private_names, read_durable_private, read_private, remove_private, replace_private,
 };
+#[cfg(any(test, feature = "fixture"))]
+pub use self::lib::{DurableFault, DurablePoint};

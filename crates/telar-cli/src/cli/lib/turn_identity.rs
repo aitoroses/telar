@@ -2,7 +2,8 @@ pub(in super::super) use self::turn_settle::displaced_after_settling;
 use self::turn_settle::{Settle, settle_saving};
 pub(super) use self::turn_stage::stage_collected;
 use super::super::acp_client::turn_work_id;
-use super::super::seat_state::{guard_seat, is_seat_local, read_held};
+use super::super::conversation_requests::ConversationRequests;
+use super::super::seat_state::{deferred, guard_seat, is_seat_local, read_held};
 use super::super::turn_completion::{Ready, Staged, completion_conflict as conflict, load};
 use super::turn_pass::mark_turn_exit_unproven;
 use super::{
@@ -488,6 +489,14 @@ fn cleared_for_removal(
     Ok(state.lease.is_none())
 }
 
+fn finish_seat_local(err: &mut impl Write, seat: &str, e: String) -> Result<(), String> {
+    if is_seat_local(&e) {
+        deferred(err, seat, &e);
+        return Ok(());
+    }
+    Err(e)
+}
+
 pub(in super::super) fn sweep_ended_seats(
     engine: &Engine<SqliteTrailStore, ManualClock>,
     home: &InstallationHome,
@@ -502,10 +511,17 @@ pub(in super::super) fn sweep_ended_seats(
     for seat in seats.iter().filter(ended) {
         let swept = guard_seat(home, seat).and_then(|_held| {
             match cleared_for_removal(engine, home, (seat, all, &mut *err)) {
-                Ok(true) if all => home.clean_seat_private_state(seat),
-                Ok(true) => home.remove_seat_root(seat),
+                Ok(true) if all => match ConversationRequests::for_home(home).end(seat, err) {
+                    Ok(()) => home.clean_seat_private_state(seat),
+                    Err(e) => finish_seat_local(err, seat, e),
+                },
+                Ok(true) => match ConversationRequests::for_home(home).reserved(seat) {
+                    Ok(false) => home.remove_seat_root(seat),
+                    Ok(true) => Ok(()),
+                    Err(e) => finish_seat_local(err, seat, e),
+                },
                 Ok(false) => Ok(()),
-                Err(e) => report_seat_failure(err, seat, &e),
+                Err(e) => finish_seat_local(err, seat, e),
             }
         });
         if let Err(e) = swept
@@ -578,7 +594,15 @@ pub(super) fn recover_dispatched_turn(
         ctx.turns.settle_recovery(seat);
     }
     host_lease::release(ctx.home, seat, &mut state)?;
+    if ConversationRequests::for_home(ctx.home).reserved(seat)? {
+        return Ok(None);
+    }
     Ok(Some(state))
+}
+
+pub(super) fn is_reserved(home: &InstallationHome, seat: &str) -> Result<bool, String> {
+    let _held = guard_seat(home, seat)?;
+    ConversationRequests::for_home(home).reserved(seat)
 }
 
 pub(in super::super) fn hold_seat_recovery(

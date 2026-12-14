@@ -28,6 +28,8 @@ mod socket;
 mod wal_snapshot;
 mod watch;
 pub use self::identity::{EntryKind, FileIdentity};
+#[cfg(any(test, feature = "fixture"))]
+pub use self::private::{DurableFault, DurablePoint};
 pub use self::private::{
     list_private_names, read_durable_private, remove_private, replace_private,
 };
@@ -525,13 +527,10 @@ impl FilesPower {
                 fs::set_permissions(temporary.path(), Permissions::from_mode(EXECUTABLE_MODE))
                     .map_err(io_error)?;
             }
-            PublishMode::Durable => temporary.as_file().sync_all().map_err(io_error)?,
+            PublishMode::Durable => return private::publish_durable(temporary, &target, parent),
             PublishMode::Replace => {}
         }
         temporary.persist(&target).map_err(|e| io_error(e.error))?;
-        if matches!(mode, PublishMode::Durable) {
-            private::sync_dir(parent)?;
-        }
         Ok(true)
     }
 

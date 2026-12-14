@@ -427,7 +427,7 @@ pub fn host_once_with_clock<O: Write, E: Write>(
     let mut streams = Streams::new(out, err, super::args::Format::Text);
     let run = || -> Result<(), String> {
         let mut session = HostSession::open(env)?.join_turns();
-        let outcome = session.run_loaded_pass_with_clock(clock, streams.err);
+        let outcome = session.run_pass_with_clock(clock, streams.err);
         drop(session.close(streams.err));
         outcome.map(|_| ())
     };

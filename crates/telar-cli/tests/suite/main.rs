@@ -33,6 +33,8 @@ mod conversation_lifecycle;
 mod conversation_progress;
 mod conversation_register;
 mod conversation_requests;
+mod conversation_requests_host;
+mod conversation_requests_reconcile;
 mod conversation_transport;
 mod conversation_wire;
 mod disk_denied_cli;

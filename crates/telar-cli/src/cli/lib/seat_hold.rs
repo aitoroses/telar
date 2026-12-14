@@ -1,3 +1,4 @@
+use super::conversation_requests::ConversationRequests;
 use super::draft::{OpenedTrail, engine_err};
 use super::home::{InstallationHome, state_err};
 use super::seat_state::{is_seat_local, write_seat_state};
@@ -81,7 +82,7 @@ pub(super) fn with_trail<T>(
         .inspect_err(|_| t.rollback())
 }
 
-fn live_seat_hold(
+pub(super) fn live_seat_hold(
     t: &mut OpenedTrail,
     h: &InstallationHome,
     sid: &SeatId,
@@ -115,7 +116,8 @@ pub(super) fn mark_working_unless_held(
 ) -> Result<bool, String> {
     let sid = SeatId::new(seat).map_err(|e| format!("HOST_ERROR: {e}"))?;
     with_trail(t, cs, |tr| {
-        let free = live_seat_hold(tr, h, &sid)?.is_none();
+        let free = live_seat_hold(tr, h, &sid)?.is_none()
+            && !ConversationRequests::for_home(h).reserved(seat)?;
         if free {
             (state.last_state, state.in_flight_cases) = (RunnerState::Working, cases);
             write_seat_state(h, seat, state)?;
@@ -133,6 +135,9 @@ pub(super) fn claim_seat_hold(
     with_trail(t, cs, |tr| {
         if has_slot(h, sid.as_str())? {
             return Err(format!("ATTACH_BLOCKED: {sid} has a completion record"));
+        }
+        if ConversationRequests::for_home(h).reserved(sid.as_str())? {
+            return Err(format!("ATTACH_BLOCKED: {sid} has a conversation request"));
         }
         if let Some(by) = live_seat_hold(tr, h, sid)? {
             return Err(format!("SEAT_HELD: {sid} is held by {by}"));
