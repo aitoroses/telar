@@ -115,11 +115,17 @@ fn lock_of(txn: &Txn, row: &mut PathRow, nonce: &[u8]) -> Checked<()> {
 }
 
 pub(super) fn enroll(txn: &mut Txn, set: &[Reserve], nonce: &[u8]) -> Checked<()> {
+    let live = live_rows(&txn.state, &[]);
+    let unestablished = live
+        .iter()
+        .any(|&i| txn.state.paths.get(i).is_none_or(|r| !is_established(r)));
     let mut walks = Vec::new();
     let mut rows = txn.state.paths.clone();
-    for row in &mut rows {
+    for (idx, row) in rows.iter_mut().enumerate() {
         let seen = verify(row, &row.chain)?;
-        row.chain.clone_from(&seen.chain);
+        if !unestablished && !live.contains(&idx) {
+            row.chain.clone_from(&seen.chain);
+        }
         walks.push(seen);
     }
     for item in set {
@@ -243,53 +249,101 @@ enum Target {
     Concrete,
 }
 
+fn live_rows(state: &State, exclude: &[usize]) -> BTreeSet<usize> {
+    let pending = state.pending.iter().flat_map(|p| &p.paths);
+    state
+        .uses
+        .iter()
+        .map(|b| &b.path)
+        .chain(pending)
+        .filter_map(|p| state.row(p).ok().filter(|at| !exclude.contains(at)))
+        .collect()
+}
+
+fn is_established(row: &PathRow) -> bool {
+    row.chain.len() == row.relative.split('/').count()
+}
+
+struct LiveLeaves {
+    all: BTreeSet<Ident>,
+    missing: BTreeSet<Ident>,
+}
+
 pub(super) fn establish(state: &mut State, rows: &[usize], check: Check) -> Checked<()> {
-    let (mut leaves, mut target) = (Vec::new(), Target::Absent);
+    let (mut walks, mut target_leaves, mut target) = (Vec::new(), BTreeSet::new(), Target::Absent);
     for &at in rows {
         let row = state.paths.get_mut(at).ok_or(Deferred("a row vanished"))?;
         let seen = verify(row, &row.chain)?;
         if seen.chain.len() > row.chain.len() || (check == Check::Admit && seen.leaf.is_some()) {
             target = Target::Concrete;
         }
-        row.chain = seen.chain;
-        leaves.extend(seen.leaf.map(|fd| (fd, seen.mount)));
-    }
-    let missing = check_live_rows(state, rows, target)?;
-    state.check()?;
-    if check == Check::Admit && !missing.is_empty() {
-        for (fd, mount) in leaves {
-            forbid_inside(fd, mount, &missing)?;
+        row.chain.clone_from(&seen.chain);
+        if seen.leaf.is_some() {
+            target_leaves.extend(seen.chain.last().copied());
         }
+        walks.push(seen);
+    }
+    state.check()?;
+    if check == Check::Admit {
+        let live = check_live_rows(state, rows, target, &target_leaves)?;
+        check_containment(walks, &live)?;
     }
     Ok(())
 }
 
-fn check_live_rows(state: &mut State, rows: &[usize], target: Target) -> Checked<BTreeSet<Ident>> {
-    let pending = state.pending.iter().flat_map(|p| &p.paths);
-    let live: BTreeSet<usize> = state
-        .uses
-        .iter()
-        .map(|b| &b.path)
-        .chain(pending)
-        .filter_map(|p| state.row(p).ok().filter(|at| !rows.contains(at)))
-        .collect();
-    let mut missing = BTreeSet::new();
-    for other in live {
-        let row = state.paths.get_mut(other).ok_or(Deferred("row vanished"))?;
-        let parts = row.relative.split('/').count();
+fn check_live_rows(
+    state: &State,
+    rows: &[usize],
+    target: Target,
+    target_leaves: &BTreeSet<Ident>,
+) -> Checked<LiveLeaves> {
+    let (mut all, mut missing) = (BTreeSet::new(), BTreeSet::new());
+    for other in live_rows(state, rows) {
+        let row = state.paths.get(other).ok_or(Deferred("row vanished"))?;
+        if !is_established(row) {
+            if target == Target::Concrete {
+                return Err(Deferred("an active reservation has an unestablished leaf"));
+            }
+            continue;
+        }
+        let leaf = row.chain.last().copied().ok_or(Deferred("row vanished"))?;
+        all.insert(leaf);
         match verify(row, &row.chain) {
             Ok(seen) => {
-                row.chain = seen.chain;
-                if row.chain.len() < parts && target == Target::Concrete {
-                    return Err(Deferred("an active reservation has an unestablished leaf"));
+                let crosses = seen
+                    .above
+                    .iter()
+                    .chain(&seen.chain)
+                    .any(|id| target_leaves.contains(id));
+                if crosses {
+                    return Err(Deferred("a requested path contains a reserved directory"));
                 }
             }
-            Err(_) if row.chain.len() == parts => missing.extend(row.chain.last().copied()),
-            Err(_) if target == Target::Concrete => return Err(Deferred("active path changed")),
-            Err(_) => {}
+            Err(_) => {
+                missing.insert(leaf);
+            }
         }
     }
-    Ok(missing)
+    Ok(LiveLeaves { all, missing })
+}
+
+fn check_containment(walks: Vec<Walk>, live: &LiveLeaves) -> Checked<()> {
+    for seen in walks {
+        let crosses = seen
+            .above
+            .iter()
+            .chain(&seen.chain)
+            .any(|id| live.all.contains(id));
+        if crosses {
+            return Err(Deferred("a requested path lies under a reserved directory"));
+        }
+        if !live.missing.is_empty()
+            && let Some(fd) = seen.leaf
+        {
+            forbid_inside(fd, seen.mount, &live.missing)?;
+        }
+    }
+    Ok(())
 }
 
 fn forbid_inside(root: OwnedFd, mount: u64, missing: &BTreeSet<Ident>) -> Checked<()> {

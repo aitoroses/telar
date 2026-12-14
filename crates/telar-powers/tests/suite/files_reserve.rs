@@ -976,11 +976,7 @@ mod tests {
         let reopened = fx.reopened();
         let ho = reopened.try_handoff(&fx.set(&["b"]), "op1");
         let batch = reopened.try_handoff(&fx.set(&["a0", "b"]), "op2");
-        if mode == "extend" {
-            assert!(rejected(&ho) && rejected(&batch), "{ho:?} {batch:?}");
-        } else {
-            assert!(deferred(&ho) && deferred(&batch), "{ho:?} {batch:?}");
-        }
+        assert!(deferred(&ho) && deferred(&batch), "{ho:?} {batch:?}");
         assert_unchanged_and_free(&fx, &payload, &before, "use");
         fs::rename(fx.out.join("b"), fx.out.join("a")).unwrap();
         assert!(deferred(&fx.owner.try_handoff(&fx.set(&["a"]), "op1")));
