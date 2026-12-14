@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.48.3](https://github.com/aitoroses/telar/compare/v6.48.2...v6.48.3) (2026-12-14)
+
+
+### Bug Fixes
+
+* **build:** check seat output directories before compiling ([#718](https://github.com/aitoroses/telar/issues/718)) ([b2f8f70](https://github.com/aitoroses/telar/commit/b2f8f7078db6436120f1b633b6b518c5463dea72))
+* **conversation:** drain replies and preserve busy listeners on macOS ([#720](https://github.com/aitoroses/telar/issues/720)) ([db275c8](https://github.com/aitoroses/telar/commit/db275c83942ba6c65b4762dd730fcc4b0e878a44)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.48.2](https://github.com/aitoroses/telar/compare/v6.48.1...v6.48.2) (2026-12-14)
 
 
