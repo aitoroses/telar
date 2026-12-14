@@ -105,6 +105,10 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
                 self.advance_listing_item(scan, item)
             }
             ScanPhase::SweepingStale { after } => {
+                if scan.block_state == ScanBlockState::SawBlocked {
+                    self.finish_scan(scan)?;
+                    return Ok(ScanStep::Finished);
+                }
                 let cursor_after = after.clone();
                 let next_name = self.sweep_one_stale_child(scan, cursor_after.as_deref());
                 if let Some(name) = next_name {
@@ -505,29 +509,29 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
         if !self.verify_scan_anchor(scan)? {
             return Ok(());
         }
-        let saw_blocked = scan.block_state == ScanBlockState::SawBlocked;
-        let new_state = if saw_blocked {
-            BranchState::Blocked
-        } else {
-            BranchState::Covered
-        };
-        let new_coverage = if saw_blocked {
-            CoverageState::Blocked
-        } else {
-            CoverageState::Complete
-        };
-        let Some((parent_id, keep_descendant_frontier, emit_post_attach)) =
+        let Some((parent_id, saw_blocked, keep_descendant_frontier, emit_post_attach)) =
             self.nodes.get_mut(&scan.node_id).and_then(|node| {
                 if node.generation != scan.generation || node.state == BranchState::Retired {
                     return None;
                 }
                 let was_incomplete = node.coverage != CoverageState::Complete;
+                let coverage_updated = node.coverage_gen != scan.start_coverage_gen;
+                let saw_blocked =
+                    scan.block_state == ScanBlockState::SawBlocked || coverage_updated;
                 let frontier_updated = node.frontier_gen != scan.start_frontier_gen;
                 let keep_descendant = scan.block_state == ScanBlockState::SawIncompleteChild
                     || frontier_updated
                     || (saw_blocked && node.frontier == BlockedFrontier::HasBlockedChildren);
-                node.state = new_state;
-                node.coverage = new_coverage;
+                node.state = if saw_blocked {
+                    BranchState::Blocked
+                } else {
+                    BranchState::Covered
+                };
+                node.coverage = if saw_blocked {
+                    CoverageState::Blocked
+                } else {
+                    CoverageState::Complete
+                };
                 node.frontier = if keep_descendant {
                     BlockedFrontier::HasBlockedChildren
                 } else {
@@ -536,7 +540,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
                 node.scanned_gen = scan.target_gen;
                 node.pending = PendingState::Idle;
                 let emit = self.phase == InitPhase::Live && !saw_blocked && was_incomplete;
-                Some((node.parent, keep_descendant, emit))
+                Some((node.parent, saw_blocked, keep_descendant, emit))
             })
         else {
             return Ok(());

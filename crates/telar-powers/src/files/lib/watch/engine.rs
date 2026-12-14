@@ -111,6 +111,7 @@ pub(super) struct WatchNode {
     pub(super) generation: u64,
     pub(super) state: BranchState,
     pub(super) coverage: CoverageState,
+    pub(super) coverage_gen: u64,
     pub(super) dirty_gen: u64,
     pub(super) scanned_gen: u64,
     pub(super) last_seen_epoch: u64,
@@ -130,6 +131,7 @@ pub(super) struct ActiveScan {
     pub(super) generation: u64,
     pub(super) target_gen: u64,
     pub(super) scan_epoch: u64,
+    pub(super) start_coverage_gen: u64,
     pub(super) start_frontier_gen: u64,
     pub(super) identity: FileIdentity,
     pub(super) rel: PathBuf,
@@ -142,6 +144,7 @@ struct ScanStart {
     node_id: NodeId,
     generation: u64,
     target_gen: u64,
+    start_coverage_gen: u64,
     start_frontier_gen: u64,
     identity: FileIdentity,
     abs: PathBuf,
@@ -477,6 +480,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
                 node_id,
                 generation: node.generation,
                 target_gen: node.dirty_gen,
+                start_coverage_gen: node.coverage_gen,
                 start_frontier_gen: node.frontier_gen,
                 identity: node.identity,
                 abs: node.abs.clone(),
@@ -528,6 +532,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
                     generation: start.generation,
                     target_gen: start.target_gen,
                     scan_epoch,
+                    start_coverage_gen: start.start_coverage_gen,
                     start_frontier_gen: start.start_frontier_gen,
                     identity: start.identity,
                     rel: start.rel,
@@ -578,15 +583,26 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
         generation: u64,
         denial: ScopedDenial,
     ) {
-        let Some(parent_id) = self.nodes.get_mut(&node_id).and_then(|node| {
+        let Some((parent_id, coverage_gen)) = self.nodes.get(&node_id).and_then(|node| {
             if node.generation != generation || node.state == BranchState::Retired {
                 return None;
             }
-            node.coverage = CoverageState::Blocked;
-            Some(node.parent)
+            Some((node.parent, node.coverage_gen))
         }) else {
             return;
         };
+        let Some(next_coverage_gen) = self.bump_counter(coverage_gen, "coverage generation") else {
+            return;
+        };
+        if let Some(node) = self.nodes.get_mut(&node_id) {
+            node.coverage = CoverageState::Blocked;
+            node.coverage_gen = next_coverage_gen;
+        }
+        for scan in &mut self.active_scans {
+            if scan.node_id == node_id && scan.generation == generation {
+                scan.block_state = ScanBlockState::SawBlocked;
+            }
+        }
         self.record_scoped_denial(denial);
         self.propagate_blocked_frontier(parent_id);
     }
@@ -666,6 +682,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
                 generation,
                 state: BranchState::Registering,
                 coverage: CoverageState::Pending,
+                coverage_gen: 0,
                 dirty_gen: 0,
                 scanned_gen: 0,
                 last_seen_epoch: spec.last_seen_epoch,
