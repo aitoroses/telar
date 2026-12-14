@@ -1,3 +1,4 @@
+use super::super::conversation_host::Keys;
 use super::super::exe_watch::{ExeWatch, ExecGate};
 use super::super::turn_pool::{CancelReason, NewTurns, unproven_groups};
 use super::{
@@ -18,6 +19,7 @@ pub(super) fn run_loop<O: Write, E: Write>(
         Err(msg) => return streams.failed(&msg),
     };
     let mut watch = ExeWatch::start(&cli_env.argv);
+    session.serve_conversation(Keys::from_env());
     while !stop.requested() {
         if let Some(watch) = watch.as_mut() {
             let held = watch.reexec_if_replaced(streams.err, &mut session)?;
@@ -87,8 +89,19 @@ impl HostSession {
         clock: &dyn Clock,
         err: &mut impl Write,
     ) -> Result<PassStats, String> {
-        let _ = self.reload_if_changed(err)?;
-        self.run_loaded_pass_with_clock(clock, err)
+        if self.reload_if_changed(err)? {
+            self.conversation.reset();
+        }
+        let stats = self.run_loaded_pass_with_clock(clock, err)?;
+        if let Some(opened) = self.opened.as_ref() {
+            let cx = (&self.loaded.config, &self.home, opened);
+            self.conversation.refresh(cx, err);
+        }
+        Ok(stats)
+    }
+
+    pub(in super::super) fn serve_conversation(&mut self, keys: Keys) {
+        self.conversation.serve(keys);
     }
 
     #[must_use]
@@ -193,6 +206,6 @@ impl ExecGate for HostSession {
     }
 
     fn close_conversation(&mut self) {
-        drop(self.conversation.take());
+        self.conversation.close();
     }
 }

@@ -175,6 +175,10 @@ pub(super) fn is_nonce(text: &str) -> bool {
     text.len() == 64 && unhex(text).is_some()
 }
 
+pub(super) fn generation(profile: &str, session: &str) -> String {
+    sha256_hex(&format!("{profile}\0{session}"))
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes
         .iter()

@@ -62,11 +62,11 @@ impl AttachCtx<'_> {
         self.reg
             .call_runtime(&t.engine, self.sid.as_str(), point, args)
     }
+}
 
-    fn surface_cfg(&self, id: Option<&str>) -> Value {
-        let cfg = id.and_then(|id| self.cfg.surfaces.get(id));
-        cfg.map_or_else(|| json!({}), data_map_to_value)
-    }
+fn surface_cfg(cfg: &HostConfig, id: Option<&str>) -> Value {
+    let cfg = id.and_then(|id| cfg.surfaces.get(id));
+    cfg.map_or_else(|| json!({}), data_map_to_value)
 }
 
 pub(super) fn cmd_attach<O: Write, E: Write>(
@@ -78,6 +78,7 @@ pub(super) fn cmd_attach<O: Write, E: Write>(
 }
 
 type Target = (InstallationHome, PathBuf, SeatId);
+pub(super) type Admitted = (String, Option<String>);
 
 fn resolve_target(raw: &str, cli: &CliEnv) -> Result<Target, String> {
     let rr = |r| render_refusal(&r);
@@ -118,36 +119,49 @@ fn prepare_attach(
         role,
         binding: r.binding().clone(),
     };
-    let args = json!({ "surface": surface, "cfg": ac.surface_cfg(surface) });
-    let res = ac.call(t, "install:surface-admit", args)?;
+    let (id, mode) = admit_surface(ac.reg, t, (ac.cfg, sid.as_str()), surface)?;
+    match mode.as_deref() {
+        None | Some("inherited-tty") => Ok((sref, id)),
+        Some(mode) => Err(format!(
+            "ATTACH_UNSUPPORTED: {id} opens a {mode} surface, which telar attach does not open yet"
+        )),
+    }
+}
+
+pub(super) fn admit_surface(
+    reg: &RunnerRegistry<'_>,
+    t: &OpenedTrail,
+    (cfg, sid): (&HostConfig, &str),
+    surface: Option<&str>,
+) -> Result<Admitted, String> {
+    let args = json!({ "surface": surface, "cfg": surface_cfg(cfg, surface) });
+    let res = reg.call_runtime(&t.engine, sid, "install:surface-admit", args)?;
     let issues = res.get("issues").unwrap_or(&res);
     let mode = res.get("mode").map(Value::as_str);
     let ok = res.get("ok") == Some(&Value::Bool(true));
     match (res.get("surface").and_then(Value::as_str), mode) {
-        (Some(id), None | Some(Some("inherited-tty"))) if ok => Ok((sref, id.to_owned())),
-        (Some(id), Some(Some(mode))) if ok => Err(format!(
-            "ATTACH_UNSUPPORTED: {id} opens a {mode} surface, which telar attach does not open yet"
-        )),
+        (Some(id), None) if ok => Ok((id.to_owned(), None)),
+        (Some(id), Some(Some(mode))) if ok => Ok((id.to_owned(), Some(mode.to_owned()))),
         _ => Err(format!("INVALID_SURFACE: {issues}")),
     }
 }
 
-fn pick_session(
-    ac: &AttachCtx<'_>,
+pub(super) fn pick_session(
+    (cfg, home): (&HostConfig, &InstallationHome),
     t: &OpenedTrail,
-    role: &str,
+    (sid, role): (&SeatId, &str),
 ) -> Result<(ProfileConfig, String), String> {
-    let state = ac.home.read_seat_state(ac.sid.as_str())?;
-    let profiles = ac.cfg.seating.effective_profiles(role);
+    let state = home.read_seat_state(sid.as_str())?;
+    let profiles = cfg.seating.effective_profiles(role);
     let idx = state.active_profile_index.checked_rem(profiles.len());
     let p = profiles
         .get(idx.unwrap_or(0))
         .ok_or("ATTACH_UNSUPPORTED: no runtime profile")?;
     let legacy = (profiles.len() == 1 && state.profile_sessions.is_empty())
-        .then(|| recorded_ref(&t.engine, ac.sid))
+        .then(|| recorded_ref(&t.engine, sid))
         .flatten();
     let sess = state.profile_sessions.get(&p.key()).cloned().or(legacy);
-    let sess = sess.ok_or_else(|| format!("NO_SESSION: {} has no session", ac.sid))?;
+    let sess = sess.ok_or_else(|| format!("NO_SESSION: {sid} has no session"))?;
     Ok((p.clone(), sess))
 }
 
@@ -225,7 +239,7 @@ fn run_held(
     hold: &mut SeatHoldFile,
 ) -> Result<(), String> {
     drop(authorized(ac, t, hold.pid)?);
-    let (p, sess) = pick_session(ac, t, &at.0.role)?;
+    let (p, sess) = pick_session((ac.cfg, ac.home), t, (ac.sid, &at.0.role))?;
     let after = ac.wall.now_utc_ms().as_i64();
     hold.attached_at_ms = Some(after);
     let pv =
@@ -286,7 +300,7 @@ fn surface_command(
             resume_root,
         }
     });
-    let (cfg, ws) = (ac.surface_cfg(Some(surface)), base.get("workspace"));
+    let (cfg, ws) = (surface_cfg(ac.cfg, Some(surface)), base.get("workspace"));
     let sa = json!({ "surface": surface, "cfg": cfg, "seat": sref, "session": base.get("session"), "workspace": ws, "resumeCmd": res });
     let raw = ac.call(t, "surface:attach", sa)?;
     let mut cmd: AttachCmd =

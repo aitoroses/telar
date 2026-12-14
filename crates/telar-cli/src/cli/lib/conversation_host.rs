@@ -1,10 +1,22 @@
+use super::attach::{admit_surface, pick_session};
+use super::config::HostConfig;
+use super::conversation_auth::{Credentials, Purpose, generation};
+use super::conversation_endpoint::{ConversationEndpoint, NoHistory};
+use super::draft::OpenedTrail;
+use super::home::{InstallationHome, read_env};
+use super::host::mint_clock_power;
+use super::runner_impl::RunnerRegistry;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use telar_core::seat::SeatPhase;
 use telar_core::world::Clock;
+use telar_powers::process::PRIVATE_ENV;
 
 const TICK: Duration = Duration::from_millis(100);
 
@@ -85,5 +97,161 @@ impl Drop for ConversationService {
         if let Some(worker) = self.worker.take() {
             drop(worker.join());
         }
+    }
+}
+
+type Surfaces = BTreeSet<String>;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) enum Keys {
+    #[default]
+    Off,
+    Unset,
+    At(PathBuf),
+}
+
+impl Keys {
+    pub(super) fn from_env() -> Self {
+        read_env(PRIVATE_ENV).map_or(Self::Unset, |d| Self::At(PathBuf::from(d)))
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ConversationLink {
+    keys: Keys,
+    surfaces: Option<Surfaces>,
+    pub(super) service: Option<ConversationService>,
+    reported: Option<String>,
+    keyless: Surfaces,
+}
+
+impl ConversationLink {
+    pub(super) fn serve(&mut self, keys: Keys) {
+        *self = Self {
+            keys,
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.surfaces = None;
+    }
+
+    pub(super) fn close(&mut self) {
+        self.service = None;
+    }
+
+    pub(super) fn refresh(
+        &mut self,
+        (cfg, home, t): (&HostConfig, &InstallationHome, &OpenedTrail),
+        err: &mut impl Write,
+    ) {
+        if self.keys == Keys::Off {
+            return;
+        }
+        if self.surfaces.is_none() {
+            self.surfaces = admitted(cfg, home, t);
+            if let (Keys::At(dir), Some(surfaces)) = (&self.keys, &self.surfaces) {
+                self.keyless = report_keyless(dir, &cfg.name, (surfaces, &self.keyless), err);
+            }
+        }
+        let surfaces = self.surfaces.clone().unwrap_or_default();
+        if surfaces.is_empty() {
+            return self.close();
+        }
+        let authority = authority(cfg, home, t, surfaces);
+        if let Some(service) = &self.service {
+            return service.offer(authority);
+        }
+        let started = match &self.keys {
+            Keys::At(dir) => {
+                ConversationEndpoint::open(&home.state_dir, dir, authority, Box::new(NoHistory))
+                    .and_then(|ep| {
+                        ConversationService::start(Box::new(ep), Box::new(mint_clock_power()?))
+                    })
+            }
+            Keys::Off | Keys::Unset => Err(String::from(
+                "CONVERSATION_UNAVAILABLE: TELAR_CONVERSATION_CREDENTIALS is not set; conversation surfaces have no route to this host",
+            )),
+        };
+        match started {
+            Ok(service) => (self.service, self.reported) = (Some(service), None),
+            Err(msg) if self.reported.as_ref() != Some(&msg) => {
+                drop(writeln!(err, "{msg}"));
+                self.reported = Some(msg);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+fn report_keyless(
+    dir: &Path,
+    instance: &str,
+    (surfaces, reported): (&Surfaces, &Surfaces),
+    err: &mut impl Write,
+) -> Surfaces {
+    let Ok(creds) = Credentials::open(dir) else {
+        return reported.clone();
+    };
+    let keyless = surfaces
+        .iter()
+        .filter_map(|s| Some((s, creds.key(instance, Purpose::Surface, s).err()?)));
+    let mut now = Surfaces::new();
+    for (surface, e) in keyless {
+        if !reported.contains(surface) {
+            drop(writeln!(
+                err,
+                "CONVERSATION_UNAVAILABLE: {surface} has no usable key ({e}); its connections are refused"
+            ));
+        }
+        now.insert(surface.clone());
+    }
+    now
+}
+
+fn admitted(cfg: &HostConfig, home: &InstallationHome, t: &OpenedTrail) -> Option<Surfaces> {
+    let seats = t.engine.seats();
+    let (sid, _) = seats.iter().find(|(_, r)| r.phase() == SeatPhase::Active)?;
+    let roles = cfg
+        .seating
+        .roles
+        .values()
+        .filter_map(|r| r.surface.as_deref());
+    let candidates: BTreeSet<&str> = cfg
+        .surfaces
+        .keys()
+        .map(String::as_str)
+        .chain(roles)
+        .collect();
+    let reg = RunnerRegistry::new(cfg, home);
+    let admit = |id: &str| admit_surface(&reg, t, (cfg, sid.as_str()), Some(id)).ok();
+    let conversation = candidates
+        .into_iter()
+        .filter_map(admit)
+        .filter(|(_, mode)| mode.as_deref() == Some("conversation"));
+    Some(conversation.map(|(id, _)| id).collect())
+}
+
+fn authority(
+    cfg: &HostConfig,
+    home: &InstallationHome,
+    t: &OpenedTrail,
+    surfaces: Surfaces,
+) -> Authority {
+    let seats = t
+        .engine
+        .seats()
+        .iter()
+        .filter(|(_, r)| r.phase() == SeatPhase::Active)
+        .filter_map(|(sid, r)| {
+            let (p, sess) = pick_session((cfg, home), t, (sid, r.role().as_str())).ok()?;
+            Some((sid.as_str().to_owned(), generation(&p.key(), &sess)))
+        })
+        .collect();
+    Authority {
+        instance: cfg.name.clone(),
+        surfaces,
+        seats,
     }
 }
