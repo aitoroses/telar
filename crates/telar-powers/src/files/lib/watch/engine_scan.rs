@@ -83,7 +83,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             &scan.rel,
             scan.identity,
             &self.allow_denied,
-            ChildPinMode::Strict,
+            self.live_node_pin_mode(scan.node_id),
         )? {
             VerifyOutcome::Matched(_) => Ok(true),
             VerifyOutcome::ReplacedOrGone => {
@@ -452,7 +452,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             &old_rel,
             old_identity,
             &self.allow_denied,
-            ChildPinMode::Strict,
+            self.live_node_pin_mode(old_id),
         )? {
             VerifyOutcome::ReplacedOrGone => {
                 let _ = self.detach_from_parent(old_id);

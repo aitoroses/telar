@@ -1,5 +1,5 @@
 use super::super::FilesError;
-use super::anchor::{ChildPinMode, VerifyOutcome, errno_io, verify_node_anchor};
+use super::anchor::{VerifyOutcome, errno_io, verify_node_anchor};
 use super::backend::{InotifyBackend, RawInotifyEvent};
 use super::engine::{
     BranchState, EVENT_BUDGET, Engine, InitPhase, NodeId, PendingState, RetirePolicy, SubState,
@@ -115,7 +115,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             &rel,
             identity,
             &self.allow_denied,
-            ChildPinMode::Strict,
+            self.live_node_pin_mode(node_id),
         )? {
             VerifyOutcome::Matched(_) => {
                 self.mark_dirty(node_id);

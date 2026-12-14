@@ -458,6 +458,14 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
         self.dirty_queue.pop_front()
     }
 
+    pub(super) fn live_node_pin_mode(&self, node_id: NodeId) -> ChildPinMode {
+        if self.phase == InitPhase::Live && self.root_id != Some(node_id) {
+            ChildPinMode::Live
+        } else {
+            ChildPinMode::Strict
+        }
+    }
+
     fn start_scan(&mut self, node_id: NodeId) -> Result<(), FilesError> {
         let Some(start) = self.nodes.get_mut(&node_id).and_then(|node| {
             if node.state == BranchState::Retired {
@@ -483,7 +491,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             &start.rel,
             start.identity,
             &self.allow_denied,
-            ChildPinMode::Strict,
+            self.live_node_pin_mode(node_id),
         )? {
             VerifyOutcome::Matched(pinned) => self.begin_pinned_scan(pinned, start),
             VerifyOutcome::ReplacedOrGone => self.handle_vanished_scan_node(node_id),

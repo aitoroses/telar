@@ -744,8 +744,31 @@ pub(super) mod tests {
         engine.step_reconciliation().unwrap_err()
     }
 
+    fn assert_strict_root_file_swap_fails() {
+        let root_dir = scratch("lx-swap-root-file").unwrap();
+        let root_canon = root_dir.canonicalize().unwrap();
+        let subroot = root_canon.join("subroot");
+        fs::create_dir_all(&subroot).unwrap();
+        let (backend, _stop) = RealInotify::new().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut engine = Engine::new(
+            backend,
+            root_canon,
+            PathBuf::from("subroot"),
+            allow_under_allowed,
+            WatchSink::new(tx, Arc::new(Mutex::new(None))),
+        );
+        engine.initialize().unwrap();
+        let root_id = engine.root_id.unwrap();
+        engine.mark_dirty(root_id);
+        fs::remove_dir_all(&subroot).unwrap();
+        fs::write(&subroot, b"root-file").unwrap();
+        let err_root = engine.step_reconciliation().unwrap_err();
+        assert!(matches!(err_root, FilesError::Io { .. }), "{err_root:?}");
+    }
+
     #[test]
-    fn linux_watch_rejects_queued_symlink_and_ancestor_and_file_swaps() {
+    fn linux_watch_rejects_queued_symlink_and_ancestor_file_swaps() {
         let outside = scratch("lx-swap-symlink-out").unwrap();
         fs::create_dir_all(outside.join("leaf")).unwrap();
 
@@ -767,11 +790,15 @@ pub(super) mod tests {
             "{err_ancestor:?}"
         );
 
-        let err_file = run_queued_swap_error("lx-swap-file", |_sub, child| {
-            fs::remove_dir_all(child).unwrap();
-            fs::write(child, b"regular-file").unwrap();
+        let err_ancestor_file = run_queued_swap_error("lx-swap-ancestor-file", |sub, _child| {
+            fs::remove_dir_all(sub).unwrap();
+            fs::write(sub, b"regular-file").unwrap();
         });
-        assert!(matches!(err_file, FilesError::Io { .. }), "{err_file:?}");
+        assert!(
+            matches!(err_ancestor_file, FilesError::Io { .. }),
+            "{err_ancestor_file:?}"
+        );
+        assert_strict_root_file_swap_fails();
     }
 
     #[test]

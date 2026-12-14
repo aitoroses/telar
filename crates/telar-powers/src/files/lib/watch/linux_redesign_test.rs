@@ -10,6 +10,7 @@ mod tests {
         real_engine, watched_identities,
     };
     use super::super::{WatchChange, WatchSignal, WatchSink};
+    use rustix::fs::FileType;
     use rustix::fs::inotify::WatchFlags;
     use rustix::io::Errno;
     use std::ffi::OsString;
@@ -424,5 +425,129 @@ mod tests {
         engine.mark_dirty(sub_id);
         assert_eq!(engine.sub_state, SubState::Fatal);
         assert!(sticky.lock().unwrap().is_some());
+    }
+
+    struct ReplacedLeaf<'a> {
+        sib_node: NodeId,
+        old_sib_id: (u64, u64),
+        keep: &'a Path,
+    }
+
+    fn assert_leaf_file_retired_and_sibling_wakes(
+        engine: &mut super::super::linux_test::tests::RealEngine,
+        rx: &mpsc::Receiver<WatchSignal>,
+        sticky: &Arc<Mutex<Option<super::super::super::FilesError>>>,
+        leaf: &ReplacedLeaf<'_>,
+    ) {
+        assert_eq!(engine.sub_state, SubState::Active);
+        assert!(sticky.lock().unwrap().is_none());
+        assert!(!engine.wd_to_node.values().any(|&id| id == leaf.sib_node));
+        assert!(matches!(
+            node_state_for(engine, "allowed/sub/sib"),
+            Some(BranchState::Retired) | None
+        ));
+
+        drain_engine(engine);
+        assert!(!engine.has_pending_work());
+        assert!(!watched_identities(engine).contains(&leaf.old_sib_id));
+        assert_eq!(
+            node_state_for(engine, "allowed/sub"),
+            Some(BranchState::Covered)
+        );
+        assert_eq!(
+            node_state_for(engine, "allowed/sub/keep"),
+            Some(BranchState::Covered)
+        );
+        assert!(node_state_for(engine, "allowed/sub/sib").is_none());
+
+        drop(drain_rx(rx));
+        fs::write(leaf.keep.join("alive.bin"), b"sibling-ok").unwrap();
+        drain_engine(engine);
+        assert_eq!(drain_rx(rx), vec![WatchChange::Dir]);
+    }
+
+    #[test]
+    fn linux_watch_final_leaf_replaced_by_file_in_queued_scan() {
+        let dir = scratch("lx-queued-leaf-file").unwrap();
+        let root = dir.canonicalize().unwrap();
+        let sub = root.join("allowed/sub");
+        let sib = sub.join("sib");
+        let keep = sub.join("keep");
+        fs::create_dir_all(&sib).unwrap();
+        fs::create_dir_all(&keep).unwrap();
+
+        let (mut engine, rx, sticky) = real_engine(&root);
+        engine.initialize().unwrap();
+        let sib_node = node_id_for(&engine, "allowed/sub/sib");
+        let old_sib_id = dir_dev_ino(&sib);
+        engine.mark_dirty(sib_node);
+        fs::remove_dir_all(&sib).unwrap();
+        fs::write(&sib, b"regular-file").unwrap();
+        assert_eq!(
+            FileType::from_raw_mode(fs::symlink_metadata(&sib).unwrap().mode()),
+            FileType::RegularFile
+        );
+
+        let res = engine.step_reconciliation();
+        assert!(
+            res.is_ok(),
+            "queued live leaf replaced by regular file failed fatally: {res:?}"
+        );
+        assert_leaf_file_retired_and_sibling_wakes(
+            &mut engine,
+            &rx,
+            &sticky,
+            &ReplacedLeaf {
+                sib_node,
+                old_sib_id,
+                keep: &keep,
+            },
+        );
+    }
+
+    #[test]
+    fn linux_watch_final_leaf_replaced_by_file_in_resumed_scan() {
+        let dir = scratch("lx-resumed-leaf-file").unwrap();
+        let root = dir.canonicalize().unwrap();
+        let sub = root.join("allowed/sub");
+        let sib = sub.join("sib");
+        let keep = sub.join("keep");
+        fs::create_dir_all(&sib).unwrap();
+        fs::create_dir_all(&keep).unwrap();
+        for i in 1..=100 {
+            fs::write(sib.join(format!("f{i:03}.bin")), b"x").unwrap();
+        }
+
+        let (mut engine, rx, sticky) = real_engine(&root);
+        engine.initialize().unwrap();
+        let sib_node = node_id_for(&engine, "allowed/sub/sib");
+        let old_sib_id = dir_dev_ino(&sib);
+        engine.mark_dirty(sib_node);
+        engine.step_reconciliation().unwrap();
+        assert!(engine.active_scans.iter().any(|s| s.node_id == sib_node));
+
+        fs::remove_dir_all(&sib).unwrap();
+        fs::write(&sib, b"regular-file").unwrap();
+        assert_eq!(
+            FileType::from_raw_mode(fs::symlink_metadata(&sib).unwrap().mode()),
+            FileType::RegularFile
+        );
+
+        let res = engine.step_reconciliation();
+        assert!(
+            res.is_ok(),
+            "resumed live leaf replaced by regular file failed fatally: {res:?}"
+        );
+        assert!(engine.active_scans.is_empty());
+        assert_leaf_file_retired_and_sibling_wakes(
+            &mut engine,
+            &rx,
+            &sticky,
+            &ReplacedLeaf {
+                sib_node,
+                old_sib_id,
+                keep: &keep,
+            },
+        );
     }
 }
