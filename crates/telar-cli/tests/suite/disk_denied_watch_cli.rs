@@ -160,6 +160,35 @@ mod tests {
         assert_tmp_root_denial_fails(&env, &mut guard, mode);
     }
 
+    fn assert_sibling_write_transition_while_denied(
+        watcher: &mut WatchChild,
+        tmp_root: &Path,
+        expected_partial: u64,
+    ) {
+        let sibling_file = tmp_root.join("ok-sibling.bin");
+        fs::File::create(&sibling_file)
+            .unwrap()
+            .set_len(1_000_000)
+            .unwrap();
+        let over = watcher.read_frame_until(|d| {
+            d["instances"][0]["diskLowerBound"]["overBudget"] == Value::Bool(true)
+        });
+        assert_eq!(
+            json_u64(&over["instances"][0]["diskLowerBound"]["stateBytesAtLeast"]),
+            expected_partial.saturating_add(1_000_000)
+        );
+        assert!(over["instances"][1].get("disk").is_some());
+        wait_watcher_idle(watcher.pid());
+        fs::remove_file(&sibling_file).unwrap();
+        let back = watcher
+            .read_frame_until(|d| d["instances"][0]["diskLowerBound"]["overBudget"].is_null());
+        assert_eq!(
+            json_u64(&back["instances"][0]["diskLowerBound"]["stateBytesAtLeast"]),
+            expected_partial
+        );
+        wait_watcher_idle(watcher.pid());
+    }
+
     fn run_real_watch_order_b(tag: &str, mode: u32) {
         let (env, locked, expected_partial, expected_exact) = setup_watch_pair(tag, 500_000);
         let inner = locked.join("nested-dir");
@@ -189,6 +218,11 @@ mod tests {
             .read_frame_until(|d| d["yourTurn"].as_array().is_some_and(|rows| rows.len() == 1));
         assert_partial_with_healthy_beta(&after_beta, expected_partial, 1);
         wait_watcher_idle(watcher.pid());
+        assert_sibling_write_transition_while_denied(
+            &mut watcher,
+            locked.parent().unwrap(),
+            expected_partial,
+        );
 
         guard.restore_all();
         assert!(fs::read_dir(&inner).is_ok());
