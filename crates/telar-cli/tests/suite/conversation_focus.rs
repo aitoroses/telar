@@ -386,6 +386,29 @@ mod endpoint {
     }
 
     #[test]
+    fn an_extra_operator_line_retires_focus_for_the_next_operator() {
+        let mut rig = Rig::new("ep-op-extra", Some(history(2)));
+        let mut ui = rig.registered();
+        let mut op = rig.ui();
+        op.handshake(&mut rig, "operator", OPERATOR_KEY);
+        let (lead1, page1) = focused(&mut rig, &mut ui);
+        op.send("unexpected-extra-line");
+        rig.settle();
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead1["requestId"], "cursor": page1["cursor"] }),
+        ));
+        assert_eq!(ui.recv(&mut rig).unwrap()["code"], "REFUSED");
+        let next = rig.focus(WAIT);
+        let (lead2, page2) = focused(&mut rig, &mut ui);
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead2["requestId"], "cursor": page2["cursor"] }),
+        ));
+        rig.finish(next).unwrap();
+    }
+
+    #[test]
     fn an_ack_read_after_the_deadline_times_out_even_when_it_was_ready_or_partial() {
         for (tag, split) in [("focus-ready", 0), ("focus-partial", 20)] {
             let mut rig = Rig::new(tag, Some(history(2)));

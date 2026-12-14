@@ -54,10 +54,14 @@ pub(super) type Upserts = Vec<(Value, Value)>;
 
 pub trait SnapshotSource: Send {
     fn page(&mut self, binding: &Binding, request: &str, from: Option<&Value>) -> Paged;
+    fn focus(&mut self, binding: &Binding, request: &str) -> Paged {
+        self.page(binding, request, None)
+    }
     fn next(&mut self, binding: &Binding, from: &Value) -> Paged {
         self.page(binding, "", Some(from))
     }
-    fn drain(&mut self, _: &Binding) {}
+    fn commit_focus(&mut self, _: &Binding) {}
+    fn abort_focus(&mut self, _: &Binding) {}
     fn changes(&mut self, _: &Binding) -> Option<Upserts> {
         Some(Vec::new())
     }
@@ -382,7 +386,13 @@ impl ConversationEndpoint {
                 peer.stage = Stage::Client(c);
                 self.client((id, now), peer, line);
             }
-            Stage::Operator(_) | Stage::Closing => peer.dead = true,
+            Stage::Operator(o) => {
+                if let Some(w) = o.waiting {
+                    self.retire_focus(w.client, &w.request);
+                }
+                peer.dead = true;
+            }
+            Stage::Closing => peer.dead = true,
         }
     }
 
@@ -477,16 +487,15 @@ impl ConversationEndpoint {
         let Ok(request) = nonce_hex() else {
             return finish(op, "CAPACITY");
         };
-        let Paged::Ready(first) = self.source.page(&binding, &request, None) else {
+        let Paged::Ready(first) = self.source.focus(&binding, &request) else {
             return finish(op, "CAPABILITY_UNAVAILABLE");
         };
         let Some(mut peer) = self.peers.remove(&client) else {
+            self.source.abort_focus(&binding);
             return finish(op, "CAPACITY");
         };
-        if let Some(lead) = self
-            .decoder
-            .encode(&binding, "focus", &json!({ "requestId": request }))
-        {
+        let body = json!({ "requestId": request });
+        if let Some(lead) = self.decoder.encode(&binding, "focus", &body) {
             peer.queue(&lead);
             self.offer(&mut peer, (&request, true), first);
         }
@@ -494,6 +503,7 @@ impl ConversationEndpoint {
         let lost = peer.dead || peer.stage.client().is_none_or(idle);
         self.peers.insert(client, peer);
         if lost {
+            self.source.abort_focus(&binding);
             return finish(op, "CAPACITY");
         }
         if let Stage::Operator(o) = &mut op.stage {
@@ -521,17 +531,15 @@ impl ConversationEndpoint {
             return;
         };
         let req = request.to_owned();
-        if !page.complete {
-            c.feed = Some((req, page.cursor, focus));
-            return;
+        c.feed = (!page.complete).then(|| (req.clone(), page.cursor.clone(), focus));
+        if page.complete {
+            let slot = if focus {
+                &mut c.focused
+            } else {
+                &mut c.catchup
+            };
+            *slot = Some((req, page.cursor, end));
         }
-        c.feed = None;
-        let done = Some((req, page.cursor, end));
-        *(if focus {
-            &mut c.focused
-        } else {
-            &mut c.catchup
-        }) = done;
     }
 
     fn gap(&mut self, peer: &mut Peer, request: &str) {
@@ -557,7 +565,7 @@ impl ConversationEndpoint {
 
     fn retire_focus(&mut self, client: u64, request: &str) {
         if let Some(peer) = self.peers.get_mut(&client) {
-            clear_focus(peer, request);
+            retire_peer(&mut *self.source, peer, request);
         }
     }
 
@@ -582,7 +590,7 @@ impl ConversationEndpoint {
                 } else {
                     "REFUSED"
                 };
-                clear_focus(peer, &request);
+                retire_peer(&mut *self.source, peer, &request);
                 self.complete(id, &request, result);
             }
             _ => self.reply_error(peer, &request, "CAPABILITY_UNAVAILABLE"),
@@ -628,19 +636,19 @@ impl ConversationEndpoint {
     }
 
     fn pump(&mut self, now: i64) -> usize {
-        let registered: Vec<u64> = self
+        let waiting: Vec<u64> = self
             .peers
             .iter()
-            .filter(|(_, p)| p.stage.client().is_some_and(|c| c.register.is_some()))
+            .filter(|(_, p)| !p.dead && p.stage.client().is_some_and(|c| c.register.is_some()))
             .map(|(id, _)| *id)
             .collect();
         let mut work = 0_usize;
-        for id in registered {
-            if let Some(mut peer) = self.peers.remove(&id) {
+        for id in &waiting {
+            if let Some(mut peer) = self.peers.remove(id) {
                 work = work
                     .saturating_add(self.step(&mut peer, now))
                     .saturating_add(peer.flush());
-                self.peers.insert(id, peer);
+                self.peers.insert(*id, peer);
             }
         }
         work
@@ -651,7 +659,7 @@ impl ConversationEndpoint {
             return 0;
         };
         let (binding, request) = (c.binding.clone(), c.register.clone().unwrap_or_default());
-        let (pending, ready) = (c.pending.is_some(), c.ready);
+        let (pending, streamable) = (c.pending.is_some(), c.ready && c.focused.is_none());
         let feed = if pending { None } else { c.feed.take() };
         let shown = self.authority.activity.get(&binding.seat).cloned();
         let shown = shown.unwrap_or_else(|| json!({ "state": "idle" }));
@@ -664,10 +672,9 @@ impl ConversationEndpoint {
             return 0;
         }
         let Some((asked, cursor, focus)) = feed else {
-            if ready {
+            if streamable {
                 return self.stream(peer, &binding, &request);
             }
-            self.source.drain(&binding);
             return 0;
         };
         match self.source.next(&binding, &cursor) {
@@ -688,12 +695,11 @@ impl ConversationEndpoint {
         for (cursor, item) in upserts {
             let body = json!({ "cursor": cursor, "item": item });
             let fit = |l: &String| peer.out.len().saturating_add(l.len()) < OUT_BYTES;
-            if let Some(line) = self.decoder.encode(binding, "upsert", &body).filter(fit) {
-                peer.queue(&line);
-            } else {
+            let Some(line) = self.decoder.encode(binding, "upsert", &body).filter(fit) else {
                 self.gap(peer, request);
                 break;
-            }
+            };
+            peer.queue(&line);
         }
         count
     }
@@ -712,6 +718,7 @@ impl ConversationEndpoint {
             (c.catchup, c.ready) = (None, true);
         } else if due(&c.focused) {
             c.focused = None;
+            self.source.commit_focus(&c.binding);
             self.complete(id, request, "FOCUSED");
         } else {
             self.reply_error(peer, request, "REFUSED");
@@ -834,10 +841,12 @@ fn set_pending(peer: &mut Peer, pending: Option<i64>) {
     }
 }
 
-fn clear_focus(peer: &mut Peer, request: &str) {
-    if let Stage::Client(c) = &mut peer.stage {
-        c.focused.take_if(|(r, _, _)| r == request);
-        c.feed.take_if(|(r, _, f)| *f && r == request);
+fn retire_peer(source: &mut dyn SnapshotSource, peer: &mut Peer, request: &str) {
+    if let Stage::Client(c) = &mut peer.stage
+        && (c.focused.take_if(|(r, _, _)| r == request).is_some()
+            | c.feed.take_if(|(r, _, f)| *f && r == request).is_some())
+    {
+        source.abort_focus(&c.binding);
     }
 }
 

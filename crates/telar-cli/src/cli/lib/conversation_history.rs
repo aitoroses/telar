@@ -6,13 +6,13 @@ use super::conversation_endpoint::{Page, Paged, SnapshotSource, Upserts};
 use super::draft::OpenedTrail;
 use super::home::InstallationHome;
 use super::runner_impl::{InstallationWorld, RunnerRegistry};
-use core::{iter, mem};
+use core::mem;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use telar_core::protocol::{data_map_to_value, sha256_bytes_hex};
 use telar_core::seat::SeatId;
-use telar_powers::files::{FileIdentity, FileWatcher};
+use telar_powers::files::{FileDirty, FileIdentity};
 use telar_std::host::SeatRef;
 
 const MAX_DEMAND: usize = 16;
@@ -122,15 +122,12 @@ struct Stream {
     version: u64,
     epoch: String,
     at: Transcript,
-    watch: Option<FileWatcher>,
-    id: FileIdentity,
-    end: usize,
-    digest: String,
+    watch: Option<FileDirty>,
+    file: (FileIdentity, usize, String),
     items: Vec<Value>,
     sent: u64,
-    log: VecDeque<(u64, Value)>,
-    pages: Vec<Page>,
-    last_cursor: Option<Value>,
+    log: VecDeque<Value>,
+    pages: (Vec<Page>, Option<Value>),
     idle: u32,
     touched: u64,
 }
@@ -140,12 +137,13 @@ impl Stream {
         json!({ "epoch": self.epoch, "offset": offset })
     }
 
+    fn base(&self) -> u64 {
+        self.sent
+            .saturating_sub(u64::try_from(self.log.len()).unwrap_or(u64::MAX))
+    }
+
     fn offset_of(&self, from: &Value) -> Option<u64> {
-        let floor = self
-            .log
-            .front()
-            .map_or(self.sent, |(o, _)| o.saturating_sub(1));
-        (floor..=self.sent).find(|o| *from == self.cursor(*o))
+        (self.base()..=self.sent).find(|o| *from == self.cursor(*o))
     }
 
     fn diff(&mut self, items: Vec<Value>) -> Option<Upserts> {
@@ -160,15 +158,19 @@ impl Stream {
             }
             if was != Some(item) {
                 let r = item.get("revision").cloned().unwrap_or(Value::Null);
-                let rev = serde_json::from_value::<u64>(r).unwrap_or(0);
-                changed.push((rev, n, item));
+                let rev: u64 = serde_json::from_value(r).unwrap_or(0);
+                let id = item.get("id").and_then(Value::as_str);
+                let slot = id
+                    .and_then(|s| s.rsplit_once(':'))
+                    .and_then(|(_, x)| x.parse().ok());
+                changed.push((rev, slot.unwrap_or(u64::MAX), n, item));
             }
         }
-        changed.sort_by_key(|(rev, n, _)| (*rev, *n));
+        changed.sort_by_key(|(rev, slot, n, _)| (*rev, *slot, *n));
         let mut out = Vec::with_capacity(changed.len());
-        for (_, _, item) in changed {
+        for (_, _, _, item) in changed {
             self.sent = self.sent.saturating_add(1);
-            self.log.push_back((self.sent, item.get("id")?.clone()));
+            self.log.push_back(item.get("id")?.clone());
             out.push((self.cursor(self.sent), item.clone()));
         }
         self.log.drain(..self.log.len().saturating_sub(MAX_LOG));
@@ -177,17 +179,27 @@ impl Stream {
     }
 
     fn since(&self, binding: &Binding, request: &str, k: u64) -> Option<Page> {
-        let ids: Vec<_> = self.log.iter().filter(|e| e.0 > k).map(|e| &e.1).collect();
+        let skip = usize::try_from(k.saturating_sub(self.base())).unwrap_or(self.log.len());
+        let ids: Vec<_> = self.log.iter().skip(skip).collect();
         let keep = |i: &&Value| i.get("id").is_some_and(|x| ids.contains(&x));
         let items: Vec<_> = self.items.iter().filter(keep).cloned().collect();
         let (cursor, n) = (self.cursor(self.sent), items.len().saturating_sub(1));
         let len: usize = items.iter().map(|i| i.to_string().len()).sum();
-        let ok = frame_bytes(binding, request, &cursor, len.saturating_add(n)) <= PAGE_BYTES;
-        ok.then_some(Page {
+        let p = Page {
             cursor,
             items,
             complete: true,
-        })
+        };
+        (frame_bytes(binding, request, &p.cursor, len.saturating_add(n)) <= PAGE_BYTES).then_some(p)
+    }
+
+    fn pop(&mut self, generation: &str, from: &Value) -> Option<Page> {
+        let ok = self.route.generation == generation
+            && self.watch.is_some()
+            && self.pages.1.as_ref() == Some(from);
+        let p = ok.then(|| self.pages.0.pop()).flatten()?;
+        self.pages.1 = (!p.complete).then(|| p.cursor.clone());
+        Some(p)
     }
 }
 
@@ -195,6 +207,7 @@ pub(super) struct NativeHistory {
     routes: Routes,
     world: Option<(u64, InstallationWorld)>,
     streams: BTreeMap<StreamKey, Stream>,
+    focuses: BTreeMap<StreamKey, Stream>,
     clock: u64,
 }
 
@@ -204,6 +217,7 @@ impl NativeHistory {
             routes,
             world: None,
             streams: BTreeMap::new(),
+            focuses: BTreeMap::new(),
             clock: 0,
         }
     }
@@ -211,6 +225,13 @@ impl NativeHistory {
     const fn tick(&mut self) -> u64 {
         self.clock = self.clock.saturating_add(1);
         self.clock
+    }
+
+    fn inst(&self, ver: u64) -> Option<(u64, Installed)> {
+        lock(&self.routes)
+            .installed
+            .clone()
+            .filter(|(v, _)| *v == ver)
     }
 
     fn route(&self, binding: &Binding) -> Result<Found, Paged> {
@@ -247,11 +268,8 @@ impl NativeHistory {
         }
         let (_, world) = self.world.as_mut()?;
         let args = json!({ "runtime": route.profile.get("runtime"), "profile": route.profile, "session": route.session, "context": { "cwd": route.cwd }, "transcript": transcript });
-        world
-            .exchange("runtime:history", args)
-            .ok()?
-            .as_array()
-            .cloned()
+        let out = world.exchange("runtime:history", args).ok()?;
+        out.as_array().cloned()
     }
 
     fn cut(binding: &Binding, request: &str, epoch: &str, items: &[Value]) -> Option<Vec<Page>> {
@@ -264,9 +282,8 @@ impl NativeHistory {
             if frame_bytes(binding, request, &cursor, tail.saturating_add(len)) > PAGE_BYTES {
                 return None;
             }
-            let next = len
-                .saturating_add(size)
-                .saturating_add(usize::from(size > 0));
+            let sep = usize::from(size > 0);
+            let next = len.saturating_add(size).saturating_add(sep);
             if pages.is_empty()
                 || frame_bytes(binding, request, &cursor, tail.saturating_add(next)) > PAGE_BYTES
             {
@@ -284,9 +301,7 @@ impl NativeHistory {
         }
         if pages.is_empty() {
             let cursor = json!({ "epoch": epoch, "offset": 0 });
-            if frame_bytes(binding, request, &cursor, 0) > PAGE_BYTES {
-                return None;
-            }
+            (frame_bytes(binding, request, &cursor, 0) <= PAGE_BYTES).then_some(())?;
             pages.push(Page {
                 cursor,
                 items: Vec::new(),
@@ -300,7 +315,12 @@ impl NativeHistory {
         Some(pages)
     }
 
-    fn open(&mut self, binding: &Binding, request: &str, (route, inst): Found) -> Option<Page> {
+    fn open(
+        &mut self,
+        binding: &Binding,
+        request: &str,
+        (route, inst): Found,
+    ) -> Option<(Page, Stream)> {
         let at = Transcript::locate(&route.root, &route.path)?;
         let watch = at.watch()?;
         let read = read_complete(&at, &watch)?;
@@ -314,20 +334,20 @@ impl NativeHistory {
             epoch,
             at,
             watch: Some(watch),
-            id: read.id,
-            end: read.bytes.len(),
-            digest: sha256_bytes_hex(&read.bytes),
+            file: (read.id, read.bytes.len(), sha256_bytes_hex(&read.bytes)),
             sent: u64::try_from(items.len()).ok()?,
-            items,
             log: VecDeque::new(),
-            last_cursor: (!first.complete).then(|| first.cursor.clone()),
-            pages,
+            items,
+            pages: (pages, (!first.complete).then(|| first.cursor.clone())),
             idle: POLL,
             touched: self.tick(),
         };
-        self.streams.insert(stream_key(binding), stream);
-        self.evict();
-        Some(first)
+        Some((first, stream))
+    }
+
+    fn start(&mut self, binding: &Binding, request: &str) -> Result<(Page, Stream), Paged> {
+        let found = self.route(binding)?;
+        self.open(binding, request, found).ok_or(Paged::Unavailable)
     }
 
     fn resume(&mut self, binding: &Binding, request: &str, from: &Value) -> Option<Page> {
@@ -337,18 +357,14 @@ impl NativeHistory {
             self.streams.insert(k, s);
             return None;
         }
-        let inst = lock(&self.routes)
-            .installed
-            .clone()
-            .filter(|(v, _)| *v == s.version)?;
-        let (offset, watch) = (s.offset_of(from)?, s.at.watch()?);
+        let (inst, _, watch) = (self.inst(s.version)?, s.offset_of(from)?, s.at.watch()?);
         let read = check_read(&s, &watch)?;
-        s.items = self.project(&s.route, inst.clone(), read.bytes.get(..s.end)?)?;
-        if read.bytes.len() > s.end {
+        s.items = self.project(&s.route, inst.clone(), read.bytes.get(..s.file.1)?)?;
+        if read.bytes.len() > s.file.1 {
             s.diff(self.project(&s.route, inst, &read.bytes)?)?;
-            (s.end, s.digest) = (read.bytes.len(), sha256_bytes_hex(&read.bytes));
+            (s.file.1, s.file.2) = (read.bytes.len(), sha256_bytes_hex(&read.bytes));
         }
-        let page = s.since(binding, request, offset)?;
+        let page = s.since(binding, request, s.offset_of(from)?)?;
         (s.watch, s.idle, s.touched) = (Some(watch), POLL, self.tick());
         self.streams.insert(k, s);
         Some(page)
@@ -357,34 +373,30 @@ impl NativeHistory {
     fn evict(&mut self) {
         let m = lock(&self.routes);
         let ver = m.installed.as_ref().map(|(v, _)| *v);
-        let live = |s: &str, g: &str| {
-            m.routes
-                .get(s)
-                .and_then(Option::as_ref)
-                .is_some_and(|r| r.generation == g)
-        };
         self.streams.retain(|(_, s), x| {
-            x.watch.is_some() || Some(x.version) == ver && live(s, &x.route.generation)
+            let r = m.routes.get(s).and_then(Option::as_ref);
+            x.watch.is_some()
+                || Some(x.version) == ver && r.is_some_and(|r| r.generation == x.route.generation)
         });
         drop(m);
         while self.streams.values().filter(|s| s.watch.is_none()).count() > MAX_DETACHED {
             let old = self.streams.iter().filter(|(_, s)| s.watch.is_none());
-            let Some(k) = old.min_by_key(|(_, s)| s.touched).map(|(k, _)| k.clone()) else {
-                break;
-            };
-            self.streams.remove(&k);
+            if let Some(k) = old.min_by_key(|(_, s)| s.touched).map(|(k, _)| k.clone()) {
+                self.streams.remove(&k);
+            }
         }
     }
 }
 
-fn check_read(s: &Stream, watch: &FileWatcher) -> Option<Stable> {
-    let read = read_complete(&s.at, watch).filter(|r| r.id == s.id)?;
-    (sha256_bytes_hex(read.bytes.get(..s.end)?) == s.digest).then_some(read)
+fn check_read(s: &Stream, watch: &FileDirty) -> Option<Stable> {
+    let read = read_complete(&s.at, watch).filter(|r| r.id == s.file.0)?;
+    (sha256_bytes_hex(read.bytes.get(..s.file.1)?) == s.file.2).then_some(read)
 }
 
-fn read_complete(at: &Transcript, watch: &FileWatcher) -> Option<Stable> {
+fn read_complete(at: &Transcript, watch: &FileDirty) -> Option<Stable> {
     let mut text = None;
-    for _ in 0..READS {
+    for attempt in 0..READS {
+        let _was = watch.take();
         let mut stable = at.read(MAX_BYTES)?;
         let end = stable
             .bytes
@@ -393,10 +405,9 @@ fn read_complete(at: &Transcript, watch: &FileWatcher) -> Option<Stable> {
             .map_or(0, |i| i.saturating_add(1));
         stable.bytes.truncate(end);
         text = Some(stable);
-        if watch.try_recv().is_none() {
+        if attempt.saturating_add(1) < READS && !watch.take() {
             break;
         }
-        while watch.try_recv().is_some() {}
     }
     text
 }
@@ -406,56 +417,64 @@ impl SnapshotSource for NativeHistory {
         if let Some(page) = from.and_then(|c| self.resume(binding, request, c)) {
             return Paged::Ready(page);
         }
-        self.streams.remove(&stream_key(binding));
-        let found = match self.route(binding) {
-            Ok(found) => found,
-            Err(paged) => return paged,
+        let k = stream_key(binding);
+        self.streams.remove(&k);
+        self.focuses.remove(&k);
+        let (first, s) = match self.start(binding, request) {
+            Ok(v) => v,
+            Err(p) => return p,
         };
-        self.open(binding, request, found)
-            .map_or(Paged::Unavailable, Paged::Ready)
+        self.streams.insert(k, s);
+        self.evict();
+        Paged::Ready(first)
+    }
+
+    fn focus(&mut self, binding: &Binding, request: &str) -> Paged {
+        let k = stream_key(binding);
+        self.focuses.remove(&k);
+        let (first, s) = match self.start(binding, request) {
+            Ok(v) => v,
+            Err(p) => return p,
+        };
+        self.focuses.insert(k, s);
+        Paged::Ready(first)
     }
 
     fn next(&mut self, binding: &Binding, from: &Value) -> Paged {
-        let Some(s) = self.streams.get_mut(&stream_key(binding)) else {
-            return Paged::Unavailable;
-        };
-        let ok = s.route.generation == binding.generation
-            && s.watch.is_some()
-            && s.last_cursor.as_ref() == Some(from);
-        let Some(p) = ok.then(|| s.pages.pop()).flatten() else {
-            return Paged::Unavailable;
-        };
-        s.last_cursor = (!p.complete).then(|| p.cursor.clone());
-        Paged::Ready(p)
+        let (k, g) = (stream_key(binding), binding.generation.as_str());
+        let f = self.focuses.get_mut(&k).and_then(|s| s.pop(g, from));
+        f.or_else(|| self.streams.get_mut(&k).and_then(|s| s.pop(g, from)))
+            .map_or(Paged::Unavailable, Paged::Ready)
     }
 
-    fn drain(&mut self, binding: &Binding) {
-        if let Some(s) = self.streams.get_mut(&stream_key(binding))
-            && iter::from_fn(|| s.watch.as_ref()?.try_recv()).count() > 0
-        {
-            s.idle = POLL;
+    fn commit_focus(&mut self, binding: &Binding) {
+        let k = stream_key(binding);
+        if let Some(stream) = self.focuses.remove(&k) {
+            self.streams.insert(k, stream);
+            self.evict();
         }
+    }
+
+    fn abort_focus(&mut self, binding: &Binding) {
+        self.focuses.remove(&stream_key(binding));
     }
 
     fn changes(&mut self, binding: &Binding) -> Option<Upserts> {
         let k = stream_key(binding);
         let mut s = self.streams.remove(&k)?;
         let ok = s.route.generation == binding.generation && s.watch.is_some();
-        let inst = lock(&self.routes)
-            .installed
-            .clone()
-            .filter(|(v, _)| ok && *v == s.version)?;
-        s.pages.clear();
-        s.last_cursor = None;
-        let woke = iter::from_fn(|| s.watch.as_ref()?.try_recv()).count() > 0;
+        let inst = ok.then(|| self.inst(s.version)).flatten()?;
+        s.pages = (Vec::new(), None);
+        let woke = s.watch.as_ref().is_some_and(FileDirty::take);
         s.idle = s.idle.saturating_add(1);
         let mut out = Vec::new();
         if woke || s.idle >= POLL {
             s.idle = 0;
             let read = check_read(&s, s.watch.as_ref()?)?;
-            if read.bytes.len() > s.end {
+            if read.bytes.len() > s.file.1 {
                 out = s.diff(self.project(&s.route, inst, &read.bytes)?)?;
-                (s.end, s.digest, s.idle) = (read.bytes.len(), sha256_bytes_hex(&read.bytes), POLL);
+                (s.file.1, s.file.2, s.idle) =
+                    (read.bytes.len(), sha256_bytes_hex(&read.bytes), POLL);
             }
         }
         self.streams.insert(k, s);
@@ -464,10 +483,10 @@ impl SnapshotSource for NativeHistory {
 
     fn release(&mut self, binding: &Binding) {
         let (k, touched) = (stream_key(binding), self.tick());
+        self.focuses.remove(&k);
         if let Some(s) = self.streams.get_mut(&k) {
-            (s.watch, s.last_cursor, s.touched) = (None, None, touched);
-            s.items.clear();
-            s.pages.clear();
+            (s.watch, s.touched, s.items, s.pages) =
+                (None, touched, Vec::new(), (Vec::new(), None));
         }
         self.evict();
     }

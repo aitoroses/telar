@@ -350,6 +350,18 @@ impl Rig {
         }
     }
 
+    pub(crate) fn from_parts(dir: Scratch, keys: Keys, ep: ConversationEndpoint) -> Self {
+        Self {
+            state: dir.to_path_buf(),
+            _dir: dir,
+            keys,
+            ep,
+            now: 1_000,
+            asked: Asked::default(),
+            released: Released::default(),
+        }
+    }
+
     pub(crate) fn settle(&mut self) -> usize {
         let mut total = 0_usize;
         for _ in 0..256 {

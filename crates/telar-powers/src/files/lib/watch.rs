@@ -4,6 +4,7 @@ use super::{
     walk_existing_without_symlinks,
 };
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use notify::event::{AccessKind, AccessMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -11,6 +12,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 
 type WatchTarget = (PathBuf, Vec<OsString>);
@@ -90,6 +92,35 @@ impl FileWatcher {
     #[must_use]
     pub fn try_recv(&self) -> Option<WatchChange> {
         self.rx.try_recv().ok()
+    }
+}
+
+#[derive(Debug)]
+pub struct FileDirty {
+    _watcher: RecommendedWatcher,
+    dirty: Arc<AtomicBool>,
+}
+
+impl FileDirty {
+    pub(super) fn for_file(root: &Path, rel: &str) -> Result<Self, FilesError> {
+        let (parent, names) = resolve_watch_target(root, rel)?;
+        let dirty = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&dirty);
+        let cb = move |res: notify::Result<Event>| {
+            if res.is_ok_and(|e| matches_file_event(&e, &names)) {
+                flag.store(true, Ordering::Release);
+            }
+        };
+        let cfg = Config::default().with_follow_symlinks(false);
+        let mut w = RecommendedWatcher::new(cb, cfg).map_err(|e| watch_err(&e))?;
+        w.watch(&parent, RecursiveMode::NonRecursive)
+            .map_err(|e| watch_err(&e))?;
+        Ok(Self { _watcher: w, dirty })
+    }
+
+    #[must_use]
+    pub fn take(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
     }
 }
 

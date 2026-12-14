@@ -1,6 +1,6 @@
 use super::home::files_for_dir;
 use std::path::{Component, Path};
-use telar_powers::files::{EntryKind, FileIdentity, FileWatcher, FilesError, FilesPower};
+use telar_powers::files::{EntryKind, FileDirty, FileIdentity, FilesError, FilesPower};
 
 pub(super) struct Stable {
     pub(super) id: FileIdentity,
@@ -46,8 +46,8 @@ impl Transcript {
         }
     }
 
-    pub(super) fn watch(&self) -> Option<FileWatcher> {
-        self.files.watch(&self.rel).ok()
+    pub(super) fn watch(&self) -> Option<FileDirty> {
+        self.files.watch_dirty(&self.rel).ok()
     }
 
     pub(super) fn read(&self, max: u64) -> Option<Stable> {

@@ -1,4 +1,4 @@
-use super::{FilesError, FilesPower, socket};
+use super::{FileDirty, FilesError, FilesPower, socket};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -126,6 +126,10 @@ impl FilesPower {
         ok.then_some(bytes).ok_or_else(|| FilesError::Io {
             message: format!("{path} is larger than {max} bytes"),
         })
+    }
+
+    pub fn watch_dirty(&self, relative_path: &str) -> Result<FileDirty, FilesError> {
+        FileDirty::for_file(&self.root, relative_path)
     }
 }
 

@@ -6,7 +6,7 @@
 pub(crate) mod tests {
     use crate::attach::tests::hold_file_path;
     use crate::attach_conversation::tests::{CHAT, install_chat, methods};
-    use crate::conversation_kit::{UI_KEY, hex, mac, recv, send, write_key};
+    use crate::conversation_kit::{OPERATOR_KEY, UI_KEY, hex, mac, recv, send, write_key};
     use crate::conversation_lifecycle::host::term;
     use crate::conversation_progress::tests::{Chat, connect};
     use crate::host_runners::tests::World;
@@ -718,6 +718,193 @@ pub(crate) mod tests {
             registered_as(&chat, ("acme/surface/s32/1", key(32)), Some(&last32));
         assert_eq!(kept32["cursor"], last32);
         assert_eq!(kept32["items"], json!([]));
+        host.stop(&chat);
+    }
+
+    fn begin_operator(chat: &Chat) -> (BufReader<UnixStream>, String) {
+        let mut io = BufReader::new(connect(&chat.socket()));
+        let nonce = hex(&[7; 32]);
+        let hello = json!({ "auth": "telar.conversation-auth/1", "purpose": "operator", "surface": CHAT, "seat": "s-000001", "nonce": nonce });
+        send(&mut io, &hello);
+        let offer: Value = serde_json::from_str(&recv(&mut io)).unwrap();
+        let proof = mac(OPERATOR_KEY, "peer", "operator", &offer, &nonce);
+        (io, proof)
+    }
+
+    #[test]
+    fn conversation_history_rolls_over_checkpoint_window_at_256_and_257_changes() {
+        let (chat, host) = started("conv-hist-roll", install_claude);
+        let cwd = physical_work(&chat);
+        let path = transcript(&chat, &cwd);
+        fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                user_row(&cwd, "u-0", "zero"),
+                user_row(&cwd, "u-1", "one")
+            ),
+        )
+        .unwrap();
+        let (mut ui, snap) = registered(&chat, None);
+        let e1 = snap["cursor"]["epoch"].clone();
+        ui.send(
+            "ack",
+            &json!({ "requestId": "r-1", "cursor": snap["cursor"] }),
+        );
+        drop(ui);
+        let batch = |prefix: &str, count: usize| {
+            let lines: Vec<String> = (1..=count)
+                .map(|i| user_row(&cwd, &format!("{prefix}-{i}"), &format!("m{i}")))
+                .collect();
+            format!("{}\n", lines.join("\n"))
+        };
+        append(&path, &batch("a", 256));
+        let (ui2, s2) = registered(&chat, Some(&snap["cursor"]));
+        assert_eq!(s2["cursor"], json!({ "epoch": e1, "offset": 258 }), "{s2}");
+        assert_eq!(s2["items"].as_array().unwrap().len(), 256);
+        assert_eq!(s2["items"][0]["id"], json!("user:u:a-1:0"));
+        drop(ui2);
+        let (ui3, s3) = registered(&chat, Some(&snap["cursor"]));
+        assert_eq!(s3["cursor"], json!({ "epoch": e1, "offset": 258 }));
+        assert_eq!(s3["items"].as_array().unwrap().len(), 256);
+        drop(ui3);
+        append(&path, &format!("{}\n", user_row(&cwd, "a-257", "over")));
+        let (ui4, s4) = registered(&chat, Some(&snap["cursor"]));
+        let e2 = s4["cursor"]["epoch"].clone();
+        assert_ne!(e2, e1, "cursor past floor must roll over to new epoch");
+        assert_eq!(s4["items"].as_array().unwrap().len(), 259);
+        drop(ui4);
+        append(&path, &batch("b", 257));
+        let (_ui5, s5) = registered(&chat, Some(&s4["cursor"]));
+        assert_ne!(s5["cursor"]["epoch"], e2, "257 appends must roll over");
+        assert_eq!(s5["items"].as_array().unwrap().len(), 516);
+        host.stop(&chat);
+    }
+
+    #[test]
+    fn conversation_history_breaks_tied_revisions_by_native_block_order_and_resumes_between_them() {
+        let (chat, host) = started("conv-hist-tie", install_claude);
+        let cwd = physical_work(&chat);
+        let path = transcript(&chat, &cwd);
+        fs::write(
+            &path,
+            format!("{}\n", said_at(&cwd, ("a-0", "msg-1", 1), "seed 1")),
+        )
+        .unwrap();
+        let (mut ui, snap) = registered(&chat, None);
+        let epoch = snap["cursor"]["epoch"].clone();
+        ui.send(
+            "ack",
+            &json!({ "requestId": "r-1", "cursor": snap["cursor"] }),
+        );
+        let both = rec(
+            &cwd,
+            &json!({ "type": "assistant", "uuid": "a-1", "apiBlockIndex": 0, "message": { "id": "msg-1", "role": "assistant", "content": [{ "type": "text", "text": "block 0" }, { "type": "text", "text": "block 1 edit" }] } }),
+        );
+        append(&path, &format!("{both}\n"));
+        let first = ui.recv();
+        let second = ui.recv();
+        assert_eq!(
+            (
+                &first["item"]["id"],
+                &first["item"]["revision"],
+                &first["cursor"]["offset"]
+            ),
+            (&json!("assistant:m:msg-1:0"), &json!(1), &json!(2))
+        );
+        assert_eq!(
+            (
+                &second["item"]["id"],
+                &second["item"]["revision"],
+                &second["cursor"]["offset"]
+            ),
+            (&json!("assistant:m:msg-1:1"), &json!(1), &json!(3))
+        );
+        drop(ui);
+        let (_ui2, resumed) = registered(&chat, Some(&first["cursor"]));
+        assert_eq!(resumed["cursor"], json!({ "epoch": epoch, "offset": 3 }));
+        assert_eq!(
+            resumed["items"],
+            json!([item(
+                "assistant:m:msg-1:1",
+                (0, 1),
+                "assistant",
+                "block 1 edit"
+            )])
+        );
+        host.stop(&chat);
+    }
+
+    fn next_upsert(ui: &mut Client) -> Value {
+        let mut frame = ui.recv();
+        while frame["kind"] == "snapshot" {
+            frame = ui.recv();
+        }
+        frame
+    }
+
+    fn assert_upsert(frame: &Value, epoch: &Value, id: &str) {
+        assert_eq!(
+            (
+                &frame["kind"],
+                &frame["cursor"]["epoch"],
+                &frame["item"]["id"]
+            ),
+            (&json!("upsert"), epoch, &json!(id)),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn conversation_history_aborted_focus_preserves_ready_stream_and_pending_append() {
+        let (chat, host) = started("conv-hist-abort-focus", install_claude);
+        let cwd = physical_work(&chat);
+        let path = transcript(&chat, &cwd);
+        let big = "z".repeat(280_000);
+        let two = format!(
+            "{}\n{}\n",
+            user_row(&cwd, "u-b1", &big),
+            said_at(&cwd, ("a-b1", "msg-b1", 0), &big)
+        );
+        fs::write(&path, two).unwrap();
+        let (mut ui, p1) = registered(&chat, None);
+        let p2 = ui.recv();
+        assert_eq!(
+            (&p1["complete"], &p2["complete"]),
+            (&json!(false), &json!(true))
+        );
+        let e1 = p2["cursor"]["epoch"].clone();
+        ui.send(
+            "ack",
+            &json!({ "requestId": "r-1", "cursor": p2["cursor"] }),
+        );
+        let (mut op, proof) = begin_operator(&chat);
+        append(
+            &path,
+            &format!("{}\n", user_row(&cwd, "u-tail", "must arrive")),
+        );
+        send(&mut op, &json!({ "proof": proof }));
+        assert_eq!(recv(&mut op).trim(), r#"{"accepted":true}"#);
+        let mut lead = ui.recv();
+        let seen_tail = lead["kind"] == "upsert" && lead["item"]["id"] == "user:u:u-tail:0";
+        if seen_tail {
+            assert_eq!(lead["cursor"]["epoch"], e1);
+            lead = ui.recv();
+        }
+        let fp1 = ui.recv();
+        assert_eq!(
+            (&lead["kind"], &fp1["complete"]),
+            (&json!("focus"), &json!(false))
+        );
+        drop(op);
+        if !seen_tail {
+            assert_upsert(&next_upsert(&mut ui), &e1, "user:u:u-tail:0");
+        }
+        append(
+            &path,
+            &format!("{}\n", user_row(&cwd, "u-after", "also e1")),
+        );
+        assert_upsert(&next_upsert(&mut ui), &e1, "user:u:u-after:0");
         host.stop(&chat);
     }
 }

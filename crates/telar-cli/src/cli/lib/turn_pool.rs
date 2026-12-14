@@ -477,11 +477,10 @@ impl TurnPool {
     }
 
     pub(super) fn attempts(&self) -> Vec<(String, u64)> {
-        self.turns
-            .iter()
-            .filter(|(_, t)| matches!(t.job, Job::Turn(_)))
-            .map(|(seat, t)| (seat.clone(), t.attempt))
-            .collect()
+        let turn = |(s, t): (&String, &InFlight)| {
+            matches!(t.job, Job::Turn(_)).then(|| (s.clone(), t.attempt))
+        };
+        self.turns.iter().filter_map(turn).collect()
     }
 
     pub(super) fn leases_mut(&mut self) -> impl Iterator<Item = (&str, &mut ActiveLease)> {

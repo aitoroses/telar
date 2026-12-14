@@ -1,10 +1,13 @@
 #[cfg(test)]
 mod tests {
-    use crate::conversation_kit::{CHAT, Rig, SEAT, UI_KEY, Ui, hex, history};
+    use crate::conversation_kit::{CHAT, Keys, Rig, SEAT, UI_KEY, Ui, authority, hex, history};
     use core::time::Duration;
     use serde_json::{Value, json};
-    use telar_cli::cli::ConversationDriver;
-    use telar_cli::cli::Page;
+    use std::sync::{Arc, Mutex};
+    use telar_cli::cli::{
+        Binding, ConversationDriver, ConversationEndpoint, Page, Paged, SnapshotSource,
+    };
+    use telar_scratch::socket_dir;
 
     #[test]
     fn a_connection_registers_once_and_catches_up_on_the_sent_page() {
@@ -171,6 +174,78 @@ mod tests {
         drop(second);
         rig.settle();
         assert_eq!(rig.released.lock().unwrap().len(), 1);
+    }
+
+    struct MultiPage {
+        pages: Vec<Page>,
+        polled: Arc<Mutex<usize>>,
+    }
+
+    impl SnapshotSource for MultiPage {
+        fn page(&mut self, _: &Binding, _: &str, _: Option<&Value>) -> Paged {
+            let item = |i: u64| json!({ "id": format!("m{i}"), "order": i, "revision": 0, "role": "user", "text": format!("p{i}") });
+            self.pages = vec![Page {
+                cursor: json!({ "epoch": "e2", "offset": 2 }),
+                items: vec![item(1)],
+                complete: true,
+            }];
+            Paged::Ready(Page {
+                cursor: json!({ "epoch": "e2", "offset": 1 }),
+                items: vec![item(0)],
+                complete: false,
+            })
+        }
+        fn next(&mut self, _: &Binding, _: &Value) -> Paged {
+            self.pages.pop().map_or(Paged::Unavailable, Paged::Ready)
+        }
+        fn changes(&mut self, _: &Binding) -> Option<Vec<(Value, Value)>> {
+            let mut n = self.polled.lock().unwrap();
+            *n = n.saturating_add(1);
+            drop(n);
+            self.pages.clear();
+            Some(Vec::new())
+        }
+    }
+
+    #[test]
+    fn a_dead_peer_never_polls_changes_or_breaks_a_multi_page_replacement() {
+        let dir = socket_dir("reg-dead-multi").unwrap();
+        let keys = Keys::new("reg-dead-multi");
+        let polled = Arc::new(Mutex::new(0_usize));
+        let src = Box::new(MultiPage {
+            pages: Vec::new(),
+            polled: Arc::clone(&polled),
+        });
+        let ep = ConversationEndpoint::open(&dir, &keys.host, authority("gen-1"), src).unwrap();
+        let mut rig = Rig::from_parts(dir, keys, ep);
+        let mut first = rig.ui();
+        first.handshake(&mut rig, "surface", UI_KEY);
+        first.send(&first.frame("register", &json!({ "requestId": "r-1" })));
+        let _p1 = first.recv(&mut rig).unwrap();
+        let p2 = first.recv(&mut rig).unwrap();
+        first.send(&first.frame(
+            "ack",
+            &json!({ "requestId": "r-1", "cursor": p2["cursor"] }),
+        ));
+        rig.settle();
+        let mut second = rig.ui();
+        second.handshake(&mut rig, "surface", UI_KEY);
+        *polled.lock().unwrap() = 0;
+        drop(first);
+        second.send(&second.frame("register", &json!({ "requestId": "r-2" })));
+        let r1 = second.recv(&mut rig).unwrap();
+        let r2 = second.recv(&mut rig).unwrap();
+        assert_eq!(
+            (&r1["kind"], &r1["complete"]),
+            (&json!("snapshot"), &json!(false)),
+            "{r1}"
+        );
+        assert_eq!(
+            (&r2["kind"], &r2["complete"]),
+            (&json!("snapshot"), &json!(true)),
+            "{r2}"
+        );
+        assert_eq!(*polled.lock().unwrap(), 0);
     }
 
     #[test]
