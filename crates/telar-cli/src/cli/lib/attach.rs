@@ -28,7 +28,7 @@ use telar_core::world::Clock;
 use telar_powers::files::FilesError;
 use telar_powers::process::{CommandRequest, ExitCode, current_pid};
 use telar_scenario::plugin::PluginHost;
-use telar_std::host::{SeatRef, format_utc_iso, recorded_ref};
+use telar_std::host::{SeatRef, format_utc_iso};
 
 #[derive(Args)]
 pub(super) struct AttachArgs {
@@ -192,18 +192,38 @@ pub(super) fn pick_session(
     t: &OpenedTrail,
     (sid, role): (&SeatId, &str),
 ) -> Result<(ProfileConfig, String), String> {
-    let state = home.read_seat_state(sid.as_str())?;
     let profiles = cfg.seating.effective_profiles(role);
-    let idx = state.active_profile_index.checked_rem(profiles.len());
-    let p = profiles
-        .get(idx.unwrap_or(0))
-        .ok_or("ATTACH_UNSUPPORTED: no runtime profile")?;
-    let legacy = (profiles.len() == 1 && state.profile_sessions.is_empty())
-        .then(|| recorded_ref(&t.engine, sid))
-        .flatten();
-    let sess = state.profile_sessions.get(&p.key()).cloned().or(legacy);
-    let sess = sess.ok_or_else(|| format!("NO_SESSION: {sid} has no session"))?;
-    Ok((p.clone(), sess))
+    let seat = t
+        .engine
+        .seats()
+        .get(sid)
+        .ok_or_else(|| format!("UNKNOWN_SEAT: {sid}"))?;
+    let value = |name: &str| {
+        NonEmptyString::new(name)
+            .ok()
+            .and_then(|key| seat.holder().get(&key))
+            .map(NonEmptyString::as_str)
+    };
+    let session = value("ref").ok_or_else(|| format!("NO_SESSION: {sid} has no session"))?;
+    let saved = home.read_seat_state(sid.as_str())?.profile_sessions;
+    let owner = (value("runtime"), value("account"));
+    let mut matching = profiles.iter().filter(|p| {
+        let legacy = saved.is_empty() && profiles.len() == 1;
+        let agrees = saved.get(&p.key()).is_some_and(|s| s == session);
+        match owner {
+            (Some(runtime), Some(account)) => {
+                p.runtime == runtime && p.account == account && (agrees || legacy)
+            }
+            (None, None) => legacy || (agrees && saved.len() == 1),
+            _ => false,
+        }
+    });
+    match (matching.next(), matching.next(), value("runner")) {
+        (Some(profile), None, None) => Ok((profile.clone(), session.to_owned())),
+        _ => Err(format!(
+            "NO_SESSION: {sid} has no unique configured profile for its recorded session"
+        )),
+    }
 }
 
 fn hold_ready(h: &InstallationHome, sid: &SeatId, pid: u32) -> Result<bool, String> {
