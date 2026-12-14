@@ -3,13 +3,15 @@ mod tests {
     use crate::support::{telar_cmd, telar_process};
     use assert_cmd::Command;
     use serde_json::Value;
-    use std::collections::VecDeque;
+    use std::collections::{BTreeSet, VecDeque};
     use std::fs::{self, Permissions};
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, ErrorKind};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdout, Stdio};
+    #[cfg(target_os = "linux")]
+    use std::thread;
     use telar_cli::cli::{WatchEnv, WatchSource, host_once_with_clock, watch_status_with_source};
     use telar_core::case::Refusal;
     use telar_core::protocol::{parse_exact_json, validate_json_schema};
@@ -248,6 +250,10 @@ export const { declare, call } = NAME;
                 .map(|_| self.read_frame())
                 .find(|doc| matches(doc))
                 .expect("expected matching status watch frame within 16 updates")
+        }
+
+        fn pid(&self) -> u32 {
+            self.child.id()
         }
 
         fn stop(mut self) {
@@ -766,9 +772,9 @@ export const { declare, call } = NAME;
         assert_eq!(frame["yourTurn"].as_array().unwrap().len(), expected_turns);
     }
 
-    fn assert_tmp_root_denial_fails_watch(env: &Env, guard: &mut ModeGuard) {
+    fn assert_tmp_root_denial_fails_watch(env: &Env, guard: &mut ModeGuard, mode: u32) {
         let tmp_root = env.state_dir("alpha").join("seat-roots/s-000001/tmp");
-        guard.lock(&tmp_root, 0o300);
+        guard.lock(&tmp_root, mode);
         let out = env
             .telar(&env.outside)
             .args(["-i", "alpha", "status", "--watch", "--json"])
@@ -778,6 +784,7 @@ export const { declare, call } = NAME;
             .clone();
         let refusal: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(refusal["error"]["code"], "TRAIL_ERROR");
+        guard.restore_all();
     }
 
     fn assert_alpha_exact_state(frame: &Value, expected_state: u64, expected_over: &Value) {
@@ -787,35 +794,113 @@ export const { declare, call } = NAME;
         assert_eq!(&alpha["disk"]["overBudget"], expected_over);
     }
 
-    #[test]
-    fn status_denied_real_watch_order_a_denial_before_start() {
-        let (env, locked, expected_partial, expected_exact) =
-            setup_watch_pair("real-watch-order-a", 500_000);
-        let mut guard = ModeGuard::new();
-        guard.lock(&locked, 0o300);
-        assert!(fs::read_dir(&locked).is_err());
-        let mut trace = vec!["denial_applied"];
+    fn assert_denial_mode(locked: &Path, inner: &Path, mode: u32) {
+        if mode == 0o400 {
+            assert!(fs::read_dir(locked).is_ok());
+            assert_eq!(
+                fs::symlink_metadata(inner).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+        } else {
+            assert_eq!(
+                fs::read_dir(locked).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+        }
+    }
 
-        let mut watcher = env.spawn_status_watch(&["status", "--all", "--watch", "--json"]);
-        let first = watcher.read_frame();
-        assert_partial_with_healthy_beta(&first, expected_partial, 2);
-        trace.push("frame_partial_initial");
+    #[cfg(target_os = "linux")]
+    fn dir_ino(path: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).unwrap().ino()
+    }
 
-        answer_manual_case(&env, "beta", "c-000001");
-        let after_beta = watcher
-            .read_frame_until(|d| d["yourTurn"].as_array().is_some_and(|rows| rows.len() == 1));
-        assert_partial_with_healthy_beta(&after_beta, expected_partial, 1);
-        trace.push("frame_beta_advanced");
+    #[cfg(target_os = "linux")]
+    fn parse_inotify_inodes(raw: &str, inodes: &mut BTreeSet<u64>) {
+        inodes.extend(
+            raw.lines()
+                .filter(|line| line.starts_with("inotify "))
+                .flat_map(str::split_whitespace)
+                .filter_map(|token| token.strip_prefix("ino:"))
+                .filter_map(|hex| u64::from_str_radix(hex, 16).ok()),
+        );
+    }
 
+    #[cfg(target_os = "linux")]
+    fn watched_inodes(pid: u32) -> BTreeSet<u64> {
+        let mut inodes = BTreeSet::new();
+        let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fdinfo")) else {
+            return inodes;
+        };
+        for entry in entries.flatten() {
+            if let Ok(raw) = fs::read_to_string(entry.path()) {
+                parse_inotify_inodes(&raw, &mut inodes);
+            }
+        }
+        inodes
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watcher_threads_idle(pid: u32) -> bool {
+        let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            return false;
+        };
+        let (mut saw_futex, mut saw_epoll) = (false, false);
+        for entry in entries.flatten() {
+            let Ok(wchan) = fs::read_to_string(entry.path().join("wchan")) else {
+                return false;
+            };
+            let sym = wchan.trim();
+            if sym.is_empty() || sym == "0" {
+                return false;
+            }
+            if sym.contains("futex") {
+                saw_futex = true;
+            } else if sym.contains("epoll") || sym.contains("poll") {
+                saw_epoll = true;
+            }
+        }
+        saw_futex && saw_epoll
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_watcher_idle(pid: u32) {
+        for _ in 0..2_000_000 {
+            if watcher_threads_idle(pid) {
+                return;
+            }
+            thread::yield_now();
+        }
+        panic!("watcher pid {pid} did not reach idle futex+epoll state");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn wait_watcher_idle(_pid: u32) {}
+
+    fn finish_restore_and_growth(
+        watcher: &mut WatchChild,
+        guard: &mut ModeGuard,
+        locked: &Path,
+        inner: &Path,
+        expected_exact: u64,
+    ) {
         guard.restore_all();
-        assert!(fs::read_dir(&locked).is_ok());
-        trace.push("restored");
+        assert!(fs::read_dir(inner).is_ok());
         let restored = watcher.read_frame_until(|d| d["instances"][0].get("disk").is_some());
         assert_alpha_exact_state(&restored, expected_exact, &Value::Bool(false));
-        trace.push("frame_exact_restored");
-
-        fs::write(locked.join("growth.bin"), vec![7_u8; 1_000_000]).unwrap();
-        trace.push("restored_subtree_growth");
+        wait_watcher_idle(watcher.pid());
+        #[cfg(target_os = "linux")]
+        {
+            let after = watched_inodes(watcher.pid());
+            assert!(after.contains(&dir_ino(locked)));
+            assert!(after.contains(&dir_ino(inner)));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = locked;
+        fs::File::create(inner.join("growth.bin"))
+            .unwrap()
+            .set_len(1_000_000)
+            .unwrap();
         let crossed = watcher
             .read_frame_until(|d| d["instances"][0]["disk"]["overBudget"] == Value::Bool(true));
         assert_alpha_exact_state(
@@ -823,72 +908,90 @@ export const { declare, call } = NAME;
             expected_exact.saturating_add(1_000_000),
             &Value::Bool(true),
         );
-        trace.push("frame_over_budget_restored_subtree");
-        watcher.stop();
-        assert_eq!(
-            trace,
-            vec![
-                "denial_applied",
-                "frame_partial_initial",
-                "frame_beta_advanced",
-                "restored",
-                "frame_exact_restored",
-                "restored_subtree_growth",
-                "frame_over_budget_restored_subtree",
-            ]
-        );
-        assert_tmp_root_denial_fails_watch(&env, &mut guard);
     }
 
-    #[test]
-    fn status_denied_real_watch_order_b_denial_after_start() {
-        let (env, locked, expected_partial, expected_exact) =
-            setup_watch_pair("real-watch-order-b", 1_000_000_000);
+    fn run_real_watch_order_a(tag: &str, mode: u32) {
+        let (env, locked, expected_partial, expected_exact) = setup_watch_pair(tag, 500_000);
+        let inner = locked.join("nested-dir");
+        fs::create_dir_all(&inner).unwrap();
+        #[cfg(target_os = "linux")]
+        let inodes = (dir_ino(&locked), dir_ino(&inner));
         let mut guard = ModeGuard::new();
-        let mut trace = Vec::new();
+        guard.lock(&locked, mode);
+        assert_denial_mode(&locked, &inner, mode);
 
         let mut watcher = env.spawn_status_watch(&["status", "--all", "--watch", "--json"]);
         let first = watcher.read_frame();
-        assert!(first["instances"][0].get("disk").is_some());
-        assert!(first["instances"][1].get("disk").is_some());
-        assert_eq!(first["yourTurn"].as_array().unwrap().len(), 2);
-        trace.push("frame_exact_initial");
-
-        guard.lock(&locked, 0o300);
-        assert!(fs::read_dir(&locked).is_err());
-        trace.push("denial_applied");
-        let partial =
-            watcher.read_frame_until(|d| d["instances"][0].get("diskLowerBound").is_some());
-        assert_partial_with_healthy_beta(&partial, expected_partial, 2);
-        trace.push("frame_partial_after_denial");
+        assert_partial_with_healthy_beta(&first, expected_partial, 2);
+        #[cfg(target_os = "linux")]
+        {
+            let before = watched_inodes(watcher.pid());
+            assert_eq!(before.contains(&inodes.0), mode == 0o400);
+            assert!(!before.contains(&inodes.1));
+        }
 
         answer_manual_case(&env, "beta", "c-000001");
         let after_beta = watcher
             .read_frame_until(|d| d["yourTurn"].as_array().is_some_and(|rows| rows.len() == 1));
         assert_partial_with_healthy_beta(&after_beta, expected_partial, 1);
-        trace.push("frame_beta_advanced");
+        wait_watcher_idle(watcher.pid());
 
-        guard.restore_all();
-        assert!(fs::read_dir(&locked).is_ok());
-        trace.push("restored");
-        let restored = watcher.read_frame_until(|d| d["instances"][0].get("disk").is_some());
-        assert!(restored["instances"][0].get("diskLowerBound").is_none());
-        assert_eq!(
-            json_u64(&restored["instances"][0]["disk"]["stateBytes"]),
-            expected_exact
-        );
-        trace.push("frame_exact_restored");
+        finish_restore_and_growth(&mut watcher, &mut guard, &locked, &inner, expected_exact);
         watcher.stop();
-        assert_eq!(
-            trace,
-            vec![
-                "frame_exact_initial",
-                "denial_applied",
-                "frame_partial_after_denial",
-                "frame_beta_advanced",
-                "restored",
-                "frame_exact_restored",
-            ]
-        );
+        assert_tmp_root_denial_fails_watch(&env, &mut guard, mode);
+    }
+
+    fn run_real_watch_order_b(tag: &str, mode: u32) {
+        let (env, locked, expected_partial, expected_exact) = setup_watch_pair(tag, 500_000);
+        let inner = locked.join("nested-dir");
+        fs::create_dir_all(&inner).unwrap();
+        let mut guard = ModeGuard::new();
+
+        let mut watcher = env.spawn_status_watch(&["status", "--all", "--watch", "--json"]);
+        let first = watcher.read_frame();
+        assert_alpha_exact_state(&first, expected_exact, &Value::Bool(false));
+        assert!(first["instances"][1].get("disk").is_some());
+        assert_eq!(first["yourTurn"].as_array().unwrap().len(), 2);
+        #[cfg(target_os = "linux")]
+        {
+            let initial = watched_inodes(watcher.pid());
+            assert!(initial.contains(&dir_ino(&locked)));
+            assert!(initial.contains(&dir_ino(&inner)));
+        }
+
+        guard.lock(&locked, mode);
+        assert_denial_mode(&locked, &inner, mode);
+        let partial =
+            watcher.read_frame_until(|d| d["instances"][0].get("diskLowerBound").is_some());
+        assert_partial_with_healthy_beta(&partial, expected_partial, 2);
+
+        answer_manual_case(&env, "beta", "c-000001");
+        let after_beta = watcher
+            .read_frame_until(|d| d["yourTurn"].as_array().is_some_and(|rows| rows.len() == 1));
+        assert_partial_with_healthy_beta(&after_beta, expected_partial, 1);
+        wait_watcher_idle(watcher.pid());
+
+        finish_restore_and_growth(&mut watcher, &mut guard, &locked, &inner, expected_exact);
+        watcher.stop();
+    }
+
+    #[test]
+    fn status_denied_real_watch_order_a_denial_before_start() {
+        run_real_watch_order_a("real-watch-order-a", 0o300);
+    }
+
+    #[test]
+    fn status_denied_real_watch_order_b_denial_after_start() {
+        run_real_watch_order_b("real-watch-order-b", 0o300);
+    }
+
+    #[test]
+    fn status_denied_real_watch_order_a_search_denial_0400_before_start() {
+        run_real_watch_order_a("real-watch-order-a-0400", 0o400);
+    }
+
+    #[test]
+    fn status_denied_real_watch_order_b_search_denial_0400_after_start() {
+        run_real_watch_order_b("real-watch-order-b-0400", 0o400);
     }
 }

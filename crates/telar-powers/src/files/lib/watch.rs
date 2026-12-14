@@ -5,7 +5,7 @@ use super::{
 };
 use core::fmt;
 use core::time::Duration;
-use notify::event::{AccessKind, AccessMode};
+use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RenameMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -33,6 +33,7 @@ struct SkippedState {
     watched: BTreeSet<PathBuf>,
     parents: BTreeSet<PathBuf>,
     pending: BTreeSet<PathBuf>,
+    created: BTreeSet<PathBuf>,
 }
 
 struct ScopedTree {
@@ -326,11 +327,12 @@ fn build_scoped_tree_watcher(
         .map_or_else(|_| PathBuf::new(), Path::to_path_buf);
     let shared = Arc::new(Mutex::new(SkippedState::default()));
     let shared_cb = Arc::clone(&shared);
+    let root_cb = canonical_root.clone();
     let config = Config::default().with_follow_symlinks(false);
     let mut watcher = RecommendedWatcher::new(
         move |res: notify::Result<Event>| {
             if let Ok(event) = res {
-                note_recovery_candidates(&event, &shared_cb);
+                note_recovery_candidates(&event, &root_cb, &shared_cb);
                 dispatch(&event);
             }
         },
@@ -340,7 +342,6 @@ fn build_scoped_tree_watcher(
     let mut skipped = BTreeMap::new();
     register_tree_scoped(
         &mut watcher,
-        &canonical_root,
         (target, start_rel),
         &*allow_denied,
         &mut skipped,
@@ -356,13 +357,34 @@ fn build_scoped_tree_watcher(
     Ok(tree)
 }
 
-fn note_recovery_candidates(event: &Event, shared: &Arc<Mutex<SkippedState>>) {
+const fn is_dir_arrival(kind: EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Create(CreateKind::Folder | CreateKind::Any)
+            | EventKind::Modify(ModifyKind::Name(
+                RenameMode::To | RenameMode::Both | RenameMode::Any
+            ))
+    )
+}
+
+fn note_recovery_candidates(
+    event: &Event,
+    canonical_root: &Path,
+    shared: &Arc<Mutex<SkippedState>>,
+) {
     if is_ignored_access(event.kind) {
         return;
     }
     let Ok(mut state) = shared.lock() else {
         return;
     };
+    if is_dir_arrival(event.kind) {
+        for path in &event.paths {
+            if path.starts_with(canonical_root) && state.created.len() < MAX_SKIPPED_SUBTREES {
+                state.created.insert(path.clone());
+            }
+        }
+    }
     if state.watched.is_empty() {
         return;
     }
@@ -404,22 +426,32 @@ fn sync_skipped_state(tree: &ScopedTree) -> Result<(), FilesError> {
 }
 
 fn recover_tree(tree: &mut ScopedTree) -> Result<(), FilesError> {
-    let candidates: Vec<PathBuf> = {
+    let (candidates, created): (Vec<PathBuf>, Vec<PathBuf>) = {
         let mut state = tree.shared.lock().map_err(|err| FilesError::Io {
             message: format!("file watcher state poisoned: {err}"),
         })?;
-        if state.pending.is_empty() {
+        if state.pending.is_empty() && state.created.is_empty() {
             return Ok(());
         }
-        let items = state.pending.iter().cloned().collect();
+        let pending = state.pending.iter().cloned().collect();
+        let arrived = state.created.iter().cloned().collect();
         state.pending.clear();
-        items
+        state.created.clear();
+        drop(state);
+        (pending, arrived)
     };
     for abs in candidates {
         let Some(rel) = tree.skipped.remove(&abs) else {
             continue;
         };
         retry_skipped_subtree(tree, abs, rel)?;
+    }
+    for abs in created {
+        if let Ok(rel) = abs.strip_prefix(&tree.canonical_root)
+            && !rel.as_os_str().is_empty()
+        {
+            retry_skipped_subtree(tree, abs.clone(), rel.to_path_buf())?;
+        }
     }
     sync_skipped_state(tree)
 }
@@ -451,7 +483,6 @@ fn retry_skipped_subtree(
     }
     register_tree_scoped(
         &mut tree.watcher,
-        &tree.canonical_root,
         (checked, rel),
         &*tree.allow_denied,
         &mut tree.skipped,
@@ -474,7 +505,6 @@ fn record_skipped(
 
 fn register_tree_scoped(
     watcher: &mut RecommendedWatcher,
-    canonical_root: &Path,
     start: (PathBuf, PathBuf),
     allow_denied: AllowDeniedRef<'_>,
     skipped: &mut BTreeMap<PathBuf, PathBuf>,
@@ -482,20 +512,13 @@ fn register_tree_scoped(
     let start_abs = start.0.clone();
     let mut stack = vec![start];
     while let Some((abs, rel)) = stack.pop() {
-        match watcher.watch(&abs, RecursiveMode::Recursive) {
-            Ok(()) => {}
+        match watcher.watch(&abs, RecursiveMode::NonRecursive) {
+            Ok(()) => push_child_dirs(&abs, &rel, &mut stack, allow_denied, skipped)?,
             Err(err) if abs != start_abs && is_watch_not_found(&err) => {}
-            Err(err) => {
-                let Some(denied_path) = scoped_denied_path(&err, canonical_root, allow_denied)
-                else {
-                    return Err(watch_err(&err));
-                };
-                if denied_path == abs {
-                    record_skipped(skipped, abs, rel)?;
-                } else {
-                    push_child_dirs(&abs, &rel, &mut stack, allow_denied, skipped)?;
-                }
+            Err(err) if is_watch_permission_denied(&err) && allow_denied(&rel) => {
+                record_skipped(skipped, abs, rel)?;
             }
+            Err(err) => return Err(watch_err(&err)),
         }
     }
     Ok(())
@@ -509,22 +532,11 @@ fn is_watch_not_found(err: &notify::Error) -> bool {
         )
 }
 
-fn scoped_denied_path<'a>(
-    err: &'a notify::Error,
-    canonical_root: &Path,
-    allow_denied: AllowDeniedRef<'_>,
-) -> Option<&'a Path> {
-    let notify::ErrorKind::Io(io_err) = &err.kind else {
-        return None;
-    };
-    if io_err.kind() != ErrorKind::PermissionDenied {
-        return None;
-    }
-    let [path] = err.paths.as_slice() else {
-        return None;
-    };
-    let rel = path.strip_prefix(canonical_root).ok()?;
-    allow_denied(rel).then_some(path.as_path())
+fn is_watch_permission_denied(err: &notify::Error) -> bool {
+    matches!(
+        &err.kind,
+        notify::ErrorKind::Io(io_err) if io_err.kind() == ErrorKind::PermissionDenied
+    )
 }
 
 fn push_child_dirs(
@@ -557,13 +569,9 @@ fn push_child_dirs(
         let meta = match entry.metadata() {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                let child_rel = rel.join(entry.file_name());
-                if allow_denied(&child_rel) {
-                    record_skipped(skipped, entry.path(), child_rel)?;
-                    continue;
-                }
-                return Err(io(err));
+            Err(err) if err.kind() == ErrorKind::PermissionDenied && allow_denied(rel) => {
+                record_skipped(skipped, abs.to_path_buf(), rel.to_path_buf())?;
+                break;
             }
             Err(err) => return Err(io(err)),
         };
