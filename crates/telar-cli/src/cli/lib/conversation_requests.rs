@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use telar_powers::files::{
-    FilesError, FilesPower, read_durable_private, remove_private, replace_private,
+    FilesError, FilesPower, list_private_names, read_durable_private, remove_private,
+    replace_private,
 };
 
 const FORMAT: &str = "telar.conversation-requests/1";
@@ -121,8 +122,19 @@ fn is_seat(seat: &str) -> bool {
     !seat.is_empty() && seat.len() <= ID_MAX && seat.chars().all(plain)
 }
 
-fn blocked(seat: &str, detail: &str) -> String {
+pub(super) fn blocked(seat: &str, detail: &str) -> String {
     format!("REQUESTS_BLOCKED: seat {seat}: {detail}; its requests stay blocked")
+}
+
+pub(super) fn refusal_note(seat: &str, reason: Reason) -> String {
+    let why = match reason {
+        Reason::SeatEnded => "the seat ended",
+        Reason::Revoked => "its surface authority was revoked",
+        Reason::SessionChanged => "its session changed",
+        Reason::Held => "a terminal holds the seat",
+        Reason::SecondPending => "another request is live",
+    };
+    format!("seat {seat}: its conversation request is refused: {why}")
 }
 
 fn conflict() -> String {
@@ -470,22 +482,21 @@ impl ConversationRequests {
     pub(super) fn seats(&self) -> Result<Vec<String>, String> {
         let state = files_for_dir(&self.state_dir)?;
         let listed = match state.probe_exists(DIR) {
-            Ok(true) => state.list_files(DIR),
+            Ok(true) => list_private_names(&self.files()?),
             Ok(false) => Ok(Vec::new()),
             Err(e) => Err(e),
         };
-        let names = listed.map_err(|e| format!("REQUESTS_BLOCKED: {e}"))?;
+        let names = listed.map_err(|_err| {
+            String::from("REQUESTS_BLOCKED: the requests directory is unreadable")
+        })?;
         let seats = names.iter().filter_map(|n| n.strip_suffix(".json"));
         Ok(seats.filter(|s| is_seat(s)).map(str::to_owned).collect())
     }
 
     pub(super) fn end(&self, seat: &str, err: &mut impl Write) -> Result<(), String> {
         if self.refuse_pending(seat, Reason::SeatEnded)? {
-            writeln!(
-                err,
-                "seat {seat}: its conversation request is refused: the seat ended"
-            )
-            .map_err(|e| e.to_string())?;
+            writeln!(err, "{}", refusal_note(seat, Reason::SeatEnded))
+                .map_err(|e| e.to_string())?;
         }
         self.close(seat)
     }

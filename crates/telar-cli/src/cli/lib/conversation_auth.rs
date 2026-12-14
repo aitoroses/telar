@@ -118,6 +118,20 @@ impl Key {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum KeyError {
+    Invalid(String),
+    Unavailable(String),
+}
+
+impl KeyError {
+    pub(super) fn message(&self) -> &str {
+        match self {
+            Self::Invalid(m) | Self::Unavailable(m) => m,
+        }
+    }
+}
+
 pub(super) struct Credentials {
     files: FilesPower,
 }
@@ -132,19 +146,23 @@ impl Credentials {
         instance: &str,
         purpose: Purpose,
         surface: &str,
-    ) -> Result<Key, String> {
+    ) -> Result<Key, KeyError> {
         let scope = if purpose == Purpose::Operator {
             ""
         } else {
             surface
         };
         let name = sha256_hex(&format!("{instance}\0{}\0{scope}", purpose.label()));
-        let raw = read_private(&self.files, &name, 65).map_err(|e| {
-            if matches!(e, FilesError::NotFound { .. }) {
-                format!("no {} credential", purpose.label())
-            } else {
-                e.to_string()
+        let raw = read_private(&self.files, &name, 65).map_err(|e| match e {
+            FilesError::NotFound { .. } => {
+                KeyError::Invalid(format!("no {} credential", purpose.label()))
             }
+            FilesError::Io { .. } | FilesError::Sqlite { .. } => {
+                KeyError::Unavailable(e.to_string())
+            }
+            FilesError::InvalidRoot { .. }
+            | FilesError::PathEscape { .. }
+            | FilesError::SymlinkRejected { .. } => KeyError::Invalid(e.to_string()),
         })?;
         let text = raw.strip_suffix(b"\n").unwrap_or(&raw);
         let bytes = str::from_utf8(text)
@@ -152,8 +170,12 @@ impl Credentials {
             .filter(|t| t.len() == 64)
             .and_then(unhex);
         let key = bytes.and_then(|b| <[u8; 32]>::try_from(b).ok());
-        key.map(Key)
-            .ok_or_else(|| format!("the {} credential is not 64 hex digits", purpose.label()))
+        key.map(Key).ok_or_else(|| {
+            KeyError::Invalid(format!(
+                "the {} credential is not 64 hex digits",
+                purpose.label()
+            ))
+        })
     }
 
     pub(super) fn distinct_key(
@@ -161,17 +183,21 @@ impl Credentials {
         instance: &str,
         (purpose, surface): (Purpose, &str),
         surfaces: impl Iterator<Item = String>,
-    ) -> Result<Key, String> {
+    ) -> Result<Key, KeyError> {
         let key = self.key(instance, purpose, surface)?;
         let others = surfaces.filter(|s| purpose == Purpose::Operator || s != surface);
-        let mut scopes = others.map(|s| (Purpose::Surface, s));
+        let scopes = others.map(|s| (Purpose::Surface, s));
         let operator = (purpose == Purpose::Surface).then(|| (Purpose::Operator, String::new()));
-        if scopes
-            .by_ref()
-            .chain(operator)
-            .any(|(p, s)| self.key(instance, p, &s).ok().as_ref() == Some(&key))
-        {
-            return Err(String::from("a credential is reused across scopes"));
+        for (p, s) in scopes.chain(operator) {
+            match self.key(instance, p, &s) {
+                Ok(other) if other == key => {
+                    return Err(KeyError::Invalid(String::from(
+                        "a credential is reused across scopes",
+                    )));
+                }
+                Err(KeyError::Unavailable(e)) => return Err(KeyError::Unavailable(e)),
+                Ok(_) | Err(KeyError::Invalid(_)) => {}
+            }
         }
         Ok(key)
     }

@@ -582,7 +582,15 @@ pub(super) fn recover_dispatched_turn(
         ctx.turns.settle_recovery(seat);
     }
     host_lease::release(ctx.home, seat, &mut state)?;
+    if ConversationRequests::for_home(ctx.home).reserved(seat)? {
+        return Ok(None);
+    }
     Ok(Some(state))
+}
+
+pub(super) fn is_reserved(home: &InstallationHome, seat: &str) -> Result<bool, String> {
+    let _held = guard_seat(home, seat)?;
+    ConversationRequests::for_home(home).reserved(seat)
 }
 
 pub(in super::super) fn hold_seat_recovery(

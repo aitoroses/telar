@@ -101,8 +101,9 @@ impl HostSession {
             let cx = (&self.loaded.config, &self.home, opened);
             self.conversation.refresh(cx, err);
         }
-        if let (Some(t), Some(dir)) = (self.opened.as_mut(), self.conversation.credentials()) {
-            reconcile((&self.loaded.config, &self.home, &dir), t, err)?;
+        if let Some(t) = self.opened.as_mut() {
+            let keys = self.conversation.keys();
+            reconcile((&self.loaded.config, &self.home, keys), t, err)?;
         }
         Ok(stats)
     }

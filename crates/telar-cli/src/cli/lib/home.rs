@@ -1,4 +1,5 @@
 use super::config::{is_valid_shared_cache_name, parse_disk_budget_bytes};
+use super::conversation_requests::ConversationRequests;
 use super::refusal::cli_refusal;
 use super::seat_state::remove_seat_state;
 use anstream::ColorChoice;
@@ -1150,6 +1151,10 @@ impl InstallationHome {
     }
 
     pub(super) fn clean_seat_private_state(&self, seat: &str) -> Result<(), String> {
+        let reqs = ConversationRequests::for_home(self);
+        if reqs.reserved(seat).unwrap_or(true) {
+            return Ok(());
+        }
         [
             self.remove_turn(seat),
             self.remove_seat_hold(seat),
@@ -1166,31 +1171,26 @@ impl InstallationHome {
     pub(super) fn tracked_seat_state_ids(&self) -> Result<BTreeSet<String>, String> {
         let mut ids = BTreeSet::new();
         let state = self.state_files()?;
-        for dir in ["seats", "turns", "holds", "requests"] {
+        for dir in ["seats", "turns", "holds"] {
             if state.probe_exists(dir).map_err(state_err)? {
                 let files = state.list_files(dir).map_err(state_err)?;
-                ids.extend(
-                    files
-                        .iter()
-                        .filter_map(|n| n.strip_suffix(".json").map(ToOwned::to_owned)),
-                );
+                let strip = |n: &String| n.strip_suffix(".json").map(ToOwned::to_owned);
+                ids.extend(files.iter().filter_map(strip));
             }
         }
-        ids.extend(
-            self.load_stuck_notices()?
-                .raw
-                .into_keys()
-                .filter_map(|key| {
-                    key.strip_prefix("runner:")
-                        .map(ToOwned::to_owned)
-                        .or_else(|| (!key.starts_with("gate:")).then_some(key))
-                }),
-        );
+        let reqs = ConversationRequests::for_home(self);
+        ids.extend(reqs.seats().unwrap_or_default());
+        ids.extend(self.load_stuck_notices()?.raw.into_keys().filter_map(|k| {
+            k.strip_prefix("runner:")
+                .map(ToOwned::to_owned)
+                .or_else(|| (!k.starts_with("gate:")).then_some(k))
+        }));
         ids.extend(
             self.read_state_map::<RunnerErrorRecord>(RUNNER_ERRORS)?
                 .into_keys(),
         );
-        ids.extend(self.read_seat_runners()?.into_keys());
+        let runners = self.read_seat_runners()?;
+        ids.extend(runners.into_keys());
         Ok(ids)
     }
 
