@@ -1,4 +1,5 @@
 use super::config::is_valid_shared_cache_name;
+use core::cmp::Ordering;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::protocol::{FilesGrantMode, GranteeGrants};
@@ -10,6 +11,7 @@ const KEY_VERSION: &str = "disposable-cache/1";
 const FIELDS: [&str; 4] = ["grantee", "root", "path", "owner"];
 const SEAT_MAX_DIGITS: u8 = 20;
 const SEAT_MIN_DIGITS: u8 = 6;
+const SEAT_MAX_COUNTER: &[u8] = b"18446744073709551615";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisposableOwner {
@@ -149,7 +151,11 @@ fn canonical_seat(middle: &str) -> Option<SeatId> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum SeatPos {
     Before(usize),
-    Digits { count: u8, zero_first: bool },
+    Digits {
+        count: u8,
+        zero_first: bool,
+        versus_max: Ordering,
+    },
     After(usize),
 }
 
@@ -168,8 +174,14 @@ impl SeatPattern {
 
     fn closure(pos: SeatPos) -> Vec<SeatPos> {
         match pos {
-            SeatPos::Digits { count, zero_first }
-                if count == SEAT_MIN_DIGITS || (count > SEAT_MIN_DIGITS && !zero_first) =>
+            SeatPos::Digits {
+                count,
+                zero_first,
+                versus_max,
+            } if count == SEAT_MIN_DIGITS
+                || (count > SEAT_MIN_DIGITS
+                    && !zero_first
+                    && (count < SEAT_MAX_DIGITS || versus_max != Ordering::Greater)) =>
             {
                 vec![pos, SeatPos::After(0)]
             }
@@ -194,17 +206,27 @@ impl SeatPattern {
                     SeatPos::Digits {
                         count: 0,
                         zero_first: false,
+                        versus_max: Ordering::Equal,
                     }
                 } else {
                     SeatPos::Before(next)
                 }
             }),
-            SeatPos::Digits { count, zero_first } => {
-                (count < SEAT_MAX_DIGITS && byte.is_ascii_digit()).then(|| SeatPos::Digits {
-                    count: count.saturating_add(1),
-                    zero_first: if count == 0 { byte == b'0' } else { zero_first },
-                })
-            }
+            SeatPos::Digits {
+                count,
+                zero_first,
+                versus_max,
+            } => (count < SEAT_MAX_DIGITS && byte.is_ascii_digit()).then(|| SeatPos::Digits {
+                count: count.saturating_add(1),
+                zero_first: if count == 0 { byte == b'0' } else { zero_first },
+                versus_max: if versus_max == Ordering::Equal {
+                    SEAT_MAX_COUNTER
+                        .get(usize::from(count))
+                        .map_or(Ordering::Greater, |max| byte.cmp(max))
+                } else {
+                    versus_max
+                },
+            }),
             SeatPos::After(i) => {
                 (self.after.get(i) == Some(&byte)).then(|| SeatPos::After(i.saturating_add(1)))
             }

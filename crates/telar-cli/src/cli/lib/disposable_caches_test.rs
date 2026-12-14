@@ -191,6 +191,10 @@ mod tests {
             ("build/{seat}-x-s-000002/child", "build/s-000001-x-{seat}"),
             ("a-{seat}-b-s-000001", "a-s-1234567-b-{seat}"),
             ("{seat}", "{seat}"),
+            (
+                "build/{seat}-x-s-000002",
+                "build/s-18446744073709551615-x-{seat}",
+            ),
         ];
         for (first, second) in pairs {
             refused(
@@ -203,6 +207,14 @@ mod tests {
         }
         let disjoint = [
             ("build/{seat}-x-s-000002", "build/s-000001-y-{seat}"),
+            (
+                "build/{seat}-x-s-000002",
+                "build/s-18446744073709551616-x-{seat}",
+            ),
+            (
+                "build/{seat}-x-s-000002",
+                "build/s-99999999999999999999-x-{seat}",
+            ),
             ("build/{seat}-x", "build/s-000001-{seat}"),
             ("a-{seat}", "a-{seat}-b"),
             ("a-{seat}-b", "a-s-1234567-b-{seat}-b"),
