@@ -26,6 +26,7 @@ mod cli_plugin_check;
 mod cli_plugins;
 mod cli_scenarios;
 mod context_cli;
+mod disposable_caches_cli;
 mod explore_cli;
 mod gate_incidents;
 mod host_actions;

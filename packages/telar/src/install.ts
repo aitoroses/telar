@@ -71,6 +71,13 @@ export interface CheckWarnPowers {
   readonly network?: (req: WorldNetworkRequest) => WorldNetworkResponse;
 }
 
+export interface DisposableCache {
+  readonly grantee: string;
+  readonly root: string;
+  readonly path: string;
+  readonly owner: "shared" | "ended-seat";
+}
+
 export interface InstallationConfigBase<
   Runners extends readonly AnyRunner[] = readonly [],
   Sources extends readonly AnySource[] = readonly [],
@@ -82,6 +89,7 @@ export interface InstallationConfigBase<
   readonly slots?: TelarSpecV1["roster"]["slots"];
   readonly diskBudgetBytes?: number | undefined;
   readonly sharedCaches?: Readonly<Record<string, { readonly maxBytes: number }>> | undefined;
+  readonly disposableCaches?: readonly DisposableCache[] | undefined;
 }
 
 interface ViewTrailProof<Row = unknown, A extends QueryArgs = QueryArgs> {
@@ -224,15 +232,7 @@ function isRec(value: unknown): value is Rec {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-interface RuntimeConfigBase {
-  readonly name: string;
-  readonly seating?: Seating<readonly AnyRunner[]> | undefined;
-  readonly surfaces?: Readonly<Record<string, Readonly<Record<string, unknown>>>> | undefined;
-  readonly sources?: SourcesConfig<readonly AnySource[]> | undefined;
-  readonly slots?: TelarSpecV1["roster"]["slots"];
-  readonly diskBudgetBytes?: number | undefined;
-  readonly sharedCaches?: Readonly<Record<string, { readonly maxBytes: number }>> | undefined;
-}
+type RuntimeConfigBase = InstallationConfigBase<readonly AnyRunner[], readonly AnySource[]>;
 
 function isConfigBase(value: unknown): value is RuntimeConfigBase {
   return isRec(value) && typeof value["name"] === "string";

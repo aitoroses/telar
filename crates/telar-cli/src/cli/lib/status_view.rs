@@ -3,6 +3,7 @@ use super::args::Format;
 use super::case_moves::pinned_rows;
 use super::case_view::{emit, layout, now};
 use super::context::{Context, authorize_cross_instance};
+use super::disk::measure_disk_usage;
 use super::draft::{TrailMode, close_plugins, open_trail_from};
 use super::home::{
     CliEnv, ErrorRecord, GateFaultMap, HostLastError, InstallationHome, LastPassRecord, PauseState,
@@ -560,28 +561,6 @@ fn inspect_disk(
         },
         DiskBudgetState::Unverified(reason) => (DiskInspect::Unverified(reason), None),
     }
-}
-
-fn measure_disk_usage(
-    home: &InstallationHome,
-    budget_bytes: u64,
-) -> Result<DiskUsageInput, String> {
-    let share_bytes = home
-        .share_files()?
-        .dir_size_bytes(".")
-        .map_err(|e| format!("share directory: {e}"))?;
-    let state_bytes = home
-        .state_files()?
-        .dir_size_bytes(".")
-        .map_err(|e| format!("state directory: {e}"))?;
-    let total_bytes = share_bytes.saturating_add(state_bytes);
-    Ok(DiskUsageInput {
-        total_bytes,
-        share_bytes,
-        state_bytes,
-        budget_bytes,
-        over_budget: total_bytes > budget_bytes,
-    })
 }
 
 fn build_instance_checks(

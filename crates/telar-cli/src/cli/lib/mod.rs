@@ -26,6 +26,12 @@ mod configuration;
 mod context;
 #[cfg(test)]
 mod crash_seam_test;
+mod disk;
+#[cfg(test)]
+mod disk_test;
+mod disposable_caches;
+#[cfg(test)]
+mod disposable_caches_test;
 mod draft;
 mod exe_watch;
 mod explore;
@@ -103,6 +109,10 @@ use self::context::{
     Context, describe, pause_instance, resume_instance, seat_address, unresolved_names,
     use_instance,
 };
+pub use self::disk::{
+    MeasuredDisk, ReclaimCandidate, ReclaimClass, ReclaimPlan, ReclaimRefusal, plan_reclaim,
+};
+pub use self::disposable_caches::{DisposableCache, DisposableOwner};
 use self::draft::{SeatAnswerArgs, cmd_answer};
 use self::explore::{ExploreArgs, cmd_explore};
 use self::home::{CliEnv, Terminal};
