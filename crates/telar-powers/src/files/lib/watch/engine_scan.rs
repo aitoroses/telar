@@ -15,6 +15,25 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum WatchOrigin {
+    NewlyInstalled,
+    ExistingOwner,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PendingWatch {
+    wd: i32,
+    origin: WatchOrigin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildRecheck {
+    Valid,
+    SkipContinue,
+    AbortScan,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum RecheckPolicy {
     AllowOnce,
     NoRetry,
@@ -266,14 +285,65 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
         let Some(wd) = self.install_child_watch(scan, meta, pinned)? else {
             return Ok(ScanStep::Continue);
         };
-        if !self.verify_scan_anchor(scan)? {
-            if !self.wd_to_node.contains_key(&wd) {
-                self.remove_and_quarantine(wd);
-            }
-            return Ok(ScanStep::Finished);
+        let pending = PendingWatch {
+            wd,
+            origin: if self.wd_to_node.contains_key(&wd) {
+                WatchOrigin::ExistingOwner
+            } else {
+                WatchOrigin::NewlyInstalled
+            },
+        };
+        match self.revalidate_child_after_watch(scan, meta, pinned, pending)? {
+            ChildRecheck::Valid => {}
+            ChildRecheck::SkipContinue => return Ok(ScanStep::Continue),
+            ChildRecheck::AbortScan => return Ok(ScanStep::Finished),
         }
         self.resolve_wd_ownership(wd, meta.rel)?;
         self.commit_child_node(scan, meta, pinned, wd)
+    }
+
+    fn revalidate_child_after_watch(
+        &mut self,
+        scan: &mut ActiveScan,
+        meta: &ChildMeta<'_>,
+        pinned: &PinnedDir,
+        pending: PendingWatch,
+    ) -> Result<ChildRecheck, FilesError> {
+        let verified = match verify_node_anchor(
+            &self.canonical_root,
+            meta.rel,
+            pinned.identity(),
+            &self.allow_denied,
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.unwind_watch_if_new(pending);
+                return Err(err);
+            }
+        };
+        match verified {
+            VerifyOutcome::Matched(_) => Ok(ChildRecheck::Valid),
+            VerifyOutcome::ReplacedOrGone => {
+                self.unwind_watch_if_new(pending);
+                if !self.verify_scan_anchor(scan)? {
+                    return Ok(ChildRecheck::AbortScan);
+                }
+                self.mark_dirty(scan.node_id);
+                Ok(ChildRecheck::SkipContinue)
+            }
+            VerifyOutcome::ScopedDenied(denial) => {
+                self.unwind_watch_if_new(pending);
+                scan.block_state = ScanBlockState::SawBlocked;
+                self.record_scoped_denial(denial);
+                Ok(ChildRecheck::SkipContinue)
+            }
+        }
+    }
+
+    fn unwind_watch_if_new(&mut self, pending: PendingWatch) {
+        if pending.origin == WatchOrigin::NewlyInstalled {
+            self.remove_and_quarantine(pending.wd);
+        }
     }
 
     fn install_child_watch(
@@ -398,18 +468,20 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
         } else {
             CoverageState::Complete
         };
-        let new_frontier = if scan.block_state == ScanBlockState::Clear {
-            BlockedFrontier::Clear
-        } else {
-            BlockedFrontier::HasBlockedChildren
-        };
         let mut emit_post_attach = false;
         let mut parent_id = None;
+        let mut keep_frontier = scan.block_state != ScanBlockState::Clear;
         if let Some(node) = self.nodes.get_mut(&scan.node_id) {
             let was_incomplete = node.coverage != CoverageState::Complete;
+            let frontier_updated = node.frontier_gen != scan.start_frontier_gen;
+            keep_frontier |= frontier_updated;
             node.state = new_state;
             node.coverage = new_coverage;
-            node.frontier = new_frontier;
+            node.frontier = if keep_frontier {
+                BlockedFrontier::HasBlockedChildren
+            } else {
+                BlockedFrontier::Clear
+            };
             node.scanned_gen = scan.target_gen;
             node.pending = PendingState::Idle;
             parent_id = node.parent;
@@ -418,7 +490,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             }
         }
         self.record_transition();
-        if saw_blocked {
+        if saw_blocked || keep_frontier {
             self.propagate_blocked_frontier(parent_id);
         }
         self.requeue_if_dirty_again(scan.node_id, scan.target_gen);

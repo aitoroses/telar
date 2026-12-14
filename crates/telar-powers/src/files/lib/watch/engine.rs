@@ -116,6 +116,7 @@ pub(super) struct WatchNode {
     pub(super) last_seen_epoch: u64,
     pub(super) pending: PendingState,
     pub(super) frontier: BlockedFrontier,
+    pub(super) frontier_gen: u64,
     pub(super) children: BTreeMap<OsString, NodeId>,
 }
 
@@ -129,6 +130,7 @@ pub(super) struct ActiveScan {
     pub(super) generation: u64,
     pub(super) target_gen: u64,
     pub(super) scan_epoch: u64,
+    pub(super) start_frontier_gen: u64,
     pub(super) identity: FileIdentity,
     pub(super) rel: PathBuf,
     pub(super) pinned: PinnedDir,
@@ -140,6 +142,7 @@ struct ScanStart {
     node_id: NodeId,
     generation: u64,
     target_gen: u64,
+    start_frontier_gen: u64,
     identity: FileIdentity,
     abs: PathBuf,
     rel: PathBuf,
@@ -465,6 +468,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
                 node_id,
                 generation: node.generation,
                 target_gen: node.dirty_gen,
+                start_frontier_gen: node.frontier_gen,
                 identity: node.identity,
                 abs: node.abs.clone(),
                 rel: node.rel.clone(),
@@ -509,6 +513,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
                     generation: start.generation,
                     target_gen: start.target_gen,
                     scan_epoch,
+                    start_frontier_gen: start.start_frontier_gen,
                     identity: start.identity,
                     rel: start.rel,
                     pinned,
@@ -561,6 +566,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
                 break;
             };
             node.frontier = BlockedFrontier::HasBlockedChildren;
+            node.frontier_gen = node.frontier_gen.saturating_add(1);
             current = node.parent;
         }
     }
@@ -604,6 +610,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
                 last_seen_epoch: spec.last_seen_epoch,
                 pending: PendingState::Idle,
                 frontier: BlockedFrontier::Clear,
+                frontier_gen: 0,
                 children: BTreeMap::new(),
             },
         );

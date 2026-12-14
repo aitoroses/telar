@@ -14,6 +14,8 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     use std::io::Read;
     use std::io::{BufRead, BufReader, ErrorKind};
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsFd;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -26,6 +28,8 @@ pub(crate) mod tests {
     use telar_core::case::Refusal;
     use telar_core::protocol::{parse_exact_json, validate_json_schema};
     use telar_core::world::{AllowedCommand, GrantIssuer, ManualClock, PowerKind, TimestampMs};
+    #[cfg(target_os = "linux")]
+    use telar_powers::process::fd_is_readable;
     use telar_powers::process::{ExitCode, GrantedStdioProcess, ProcessPower};
     use telar_scratch::{Scratch, scratch};
 
@@ -274,8 +278,8 @@ export const { declare, call } = NAME;
         }
 
         #[cfg(target_os = "linux")]
-        pub(crate) fn stdout_buffer_empty(&self) -> bool {
-            self.stdout.buffer().is_empty()
+        pub(crate) fn stdout_is_drained(&self) -> bool {
+            self.stdout.buffer().is_empty() && !fd_is_readable(self.stdout.get_ref().as_fd())
         }
 
         #[cfg(target_os = "linux")]
@@ -900,7 +904,7 @@ export const { declare, call } = NAME;
     }
 
     #[cfg(target_os = "linux")]
-    fn classify_thread_idle(
+    pub(crate) fn classify_thread_idle(
         tid: &str,
         pid_str: &str,
         comm: &str,
@@ -921,19 +925,12 @@ export const { declare, call } = NAME;
     }
 
     #[cfg(target_os = "linux")]
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum IdleScope {
-        AnyWatch,
-        RequireLinuxWorker,
-    }
-
-    #[cfg(target_os = "linux")]
-    fn watcher_threads_idle(pid: u32, scope: IdleScope) -> bool {
+    fn watcher_threads_idle(pid: u32) -> bool {
         let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) else {
             return false;
         };
         let pid_str = pid.to_string();
-        let (mut saw_main, mut saw_poll, mut saw_linux_worker) = (false, false, false);
+        let (mut saw_main, mut saw_poll) = (false, false);
         for entry in entries.flatten() {
             let tid = entry.file_name();
             let Ok(wchan) = fs::read_to_string(entry.path().join("wchan")) else {
@@ -942,38 +939,26 @@ export const { declare, call } = NAME;
             let Ok(comm) = fs::read_to_string(entry.path().join("comm")) else {
                 return false;
             };
-            let Some((main_ok, poll_ok, linux_ok)) =
+            let Some((main_ok, poll_ok, _)) =
                 classify_thread_idle(&tid.to_string_lossy(), &pid_str, comm.trim(), wchan.trim())
             else {
                 return false;
             };
             saw_main |= main_ok;
             saw_poll |= poll_ok;
-            saw_linux_worker |= linux_ok;
         }
-        saw_main && saw_poll && (scope == IdleScope::AnyWatch || saw_linux_worker)
+        saw_main && saw_poll
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn wait_watcher_idle(pid: u32) {
         for _ in 0..2_000_000 {
-            if watcher_threads_idle(pid, IdleScope::AnyWatch) {
+            if watcher_threads_idle(pid) {
                 return;
             }
             thread::yield_now();
         }
         panic!("watcher pid {pid} did not reach idle futex+poll state");
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn wait_linux_watcher_idle(pid: u32) {
-        for _ in 0..2_000_000 {
-            if watcher_threads_idle(pid, IdleScope::RequireLinuxWorker) {
-                return;
-            }
-            thread::yield_now();
-        }
-        panic!("watcher pid {pid} linux worker did not reach idle poll state");
     }
 
     #[cfg(not(target_os = "linux"))]

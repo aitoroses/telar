@@ -1,13 +1,13 @@
 #[cfg(test)]
 mod tests {
     use super::super::super::cursor::{CursorOp, DenialContext, classify_denial};
-    use super::super::backend::RawInotifyEvent;
+    use super::super::backend::{InotifyBackend, RawInotifyEvent};
     use super::super::engine::Engine;
     use super::super::linux_test::tests::{
         ModeGuard, RecordingBackend, allow_under_allowed, dir_dev_ino, drain_engine, drain_rx,
         real_engine, watched_identities,
     };
-    use super::super::{WatchChange, WatchSignal, WatchSink};
+    use super::super::{WatchSignal, WatchSink};
     use rustix::fs::inotify::ReadFlags;
     use std::collections::BTreeSet;
     use std::ffi::OsStr;
@@ -175,27 +175,49 @@ mod tests {
         assert!(err.contains("d300"), "{err}");
     }
 
-    fn assert_causal_probe_delivery(
-        events: &[RawInotifyEvent],
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum WakeProduced {
+        No,
+        Yes,
+    }
+
+    struct DispatchedRecord {
+        event: RawInotifyEvent,
+        woke: WakeProduced,
+    }
+
+    fn assert_causal_probe_crossing(
+        steps: &[DispatchedRecord],
         expected_wd: Option<i32>,
         probe_name: &OsStr,
-        wakes: &[WatchChange],
+        observed_bytes: u64,
+        budget_bytes: u64,
     ) -> Result<(), String> {
         let Some(wd) = expected_wd else {
             return Err(String::from("missing watch descriptor for probe directory"));
         };
-        let matched = events.iter().any(|ev| {
-            ev.wd == wd
-                && ev.flags.intersects(ReadFlags::MODIFY | ReadFlags::ATTRIB)
-                && ev.name.as_deref() == Some(probe_name)
-        });
-        if !matched {
-            return Err(String::from(
-                "wake arrived without matching probe directory event",
-            ));
+        if observed_bytes <= budget_bytes {
+            return Err(String::from("probe write did not cross disk budget"));
         }
-        if wakes.is_empty() {
-            return Err(String::from("matching event produced no consumer wake"));
+        let mut saw_matching_wake = false;
+        for step in steps {
+            let is_probe = step.event.wd == wd
+                && step
+                    .event
+                    .flags
+                    .intersects(ReadFlags::MODIFY | ReadFlags::ATTRIB)
+                && step.event.name.as_deref() == Some(probe_name);
+            if !is_probe && step.woke == WakeProduced::Yes {
+                return Err(String::from("unrelated event supplied the consumer wake"));
+            }
+            if is_probe && step.woke == WakeProduced::Yes {
+                saw_matching_wake = true;
+            }
+        }
+        if !saw_matching_wake {
+            return Err(String::from(
+                "probe event did not directly produce a consumer wake",
+            ));
         }
         Ok(())
     }
@@ -210,24 +232,95 @@ mod tests {
             .map(|n| n.wd)
     }
 
-    fn assert_unrelated_write_rejected(
+    fn dispatch_with_wake_trace(
         engine: &mut RecordingEngine,
         rx: &mpsc::Receiver<WatchSignal>,
-        sibling_file: &Path,
-        deeper_wd: Option<i32>,
-    ) -> String {
-        engine.backend.recorded.clear();
-        fs::write(sibling_file, b"noise").unwrap();
+    ) -> Vec<DispatchedRecord> {
+        let mut trace = Vec::new();
+        while let Some(ev) = engine.backend.try_read_event().unwrap() {
+            engine.handle_raw_event(&ev).unwrap();
+            let woke = if drain_rx(rx).is_empty() {
+                WakeProduced::No
+            } else {
+                WakeProduced::Yes
+            };
+            trace.push(DispatchedRecord { event: ev, woke });
+        }
         drain_engine(engine);
-        let wakes = drain_rx(rx);
-        assert_eq!(wakes, vec![WatchChange::Dir]);
-        assert_causal_probe_delivery(
-            &engine.backend.recorded,
+        trace
+    }
+
+    fn swallow_probe_events_without_dispatch(
+        engine: &mut RecordingEngine,
+    ) -> Vec<DispatchedRecord> {
+        let mut dropped = Vec::new();
+        while let Some(ev) = engine.backend.try_read_event().unwrap() {
+            dropped.push(DispatchedRecord {
+                event: ev,
+                woke: WakeProduced::No,
+            });
+        }
+        dropped
+    }
+
+    fn assert_dropped_probe_with_late_sibling_fails(
+        engine: &mut RecordingEngine,
+        rx: &mpsc::Receiver<WatchSignal>,
+        deeper: &Path,
+        sibling: &Path,
+        deeper_wd: Option<i32>,
+    ) {
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(deeper.join("probe.bin"))
+            .unwrap();
+        probe.set_len(1_000_000).unwrap();
+        let mut trace = swallow_probe_events_without_dispatch(engine);
+        assert!(
+            trace.iter().any(|rec| Some(rec.event.wd) == deeper_wd
+                && rec.event.name.as_deref() == Some(OsStr::new("probe.bin"))),
+            "expected real kernel events from probe set_len before swallowing"
+        );
+        assert_eq!(drain_rx(rx), Vec::new());
+
+        let observed = fs::metadata(deeper.join("probe.bin")).unwrap().len();
+        let err_dropped = assert_causal_probe_crossing(
+            &trace,
             deeper_wd,
             OsStr::new("probe.bin"),
-            &wakes,
+            observed,
+            500_000,
         )
-        .unwrap_err()
+        .unwrap_err();
+        assert!(
+            err_dropped.contains("did not directly produce"),
+            "{err_dropped}"
+        );
+
+        fs::write(sibling.join("late-after-drop.bin"), b"noise").unwrap();
+        let sibling_trace = dispatch_with_wake_trace(engine, rx);
+        assert!(
+            sibling_trace
+                .iter()
+                .any(|rec| rec.woke == WakeProduced::Yes),
+            "expected sibling write to supply a real wake"
+        );
+        trace.extend(sibling_trace);
+        let err_late = assert_causal_probe_crossing(
+            &trace,
+            deeper_wd,
+            OsStr::new("probe.bin"),
+            observed,
+            500_000,
+        )
+        .unwrap_err();
+        assert!(err_late.contains("unrelated event supplied"), "{err_late}");
+
+        probe.set_len(0).unwrap();
+        drop(probe);
+        drain_engine(engine);
+        drop(drain_rx(rx));
     }
 
     fn assert_probe_set_len_passes(
@@ -236,21 +329,23 @@ mod tests {
         deeper: &Path,
         deeper_wd: Option<i32>,
     ) {
-        engine.backend.recorded.clear();
+        assert!(!engine.has_pending_work());
+        assert_eq!(drain_rx(rx), Vec::new());
         let probe = OpenOptions::new()
             .read(true)
             .write(true)
             .open(deeper.join("probe.bin"))
             .unwrap();
         probe.set_len(1_000_000).unwrap();
-        drain_engine(engine);
-        let probe_wakes = drain_rx(rx);
+        let trace = dispatch_with_wake_trace(engine, rx);
+        let observed = fs::metadata(deeper.join("probe.bin")).unwrap().len();
         assert!(
-            assert_causal_probe_delivery(
-                &engine.backend.recorded,
+            assert_causal_probe_crossing(
+                &trace,
                 deeper_wd,
                 OsStr::new("probe.bin"),
-                &probe_wakes,
+                observed,
+                500_000,
             )
             .is_ok()
         );
@@ -286,13 +381,16 @@ mod tests {
         drop(drain_rx(&rx));
 
         let deeper_rel = "allowed/locked/nested/deeper";
-        let deeper_wd_before = wd_for_rel(&engine, deeper_rel);
-        let err_before = assert_unrelated_write_rejected(
-            &mut engine,
-            &rx,
-            &sibling.join("late-unrelated.bin"),
-            deeper_wd_before,
-        );
+        fs::write(sibling.join("late-unrelated.bin"), b"noise").unwrap();
+        let before_trace = dispatch_with_wake_trace(&mut engine, &rx);
+        let err_before = assert_causal_probe_crossing(
+            &before_trace,
+            wd_for_rel(&engine, deeper_rel),
+            OsStr::new("probe.bin"),
+            1_000_000,
+            500_000,
+        )
+        .unwrap_err();
         assert!(
             err_before.contains("missing watch descriptor"),
             "{err_before}"
@@ -304,13 +402,13 @@ mod tests {
         let deeper_wd = wd_for_rel(&engine, deeper_rel);
         assert!(deeper_wd.is_some());
 
-        let err_after = assert_unrelated_write_rejected(
+        assert_dropped_probe_with_late_sibling_fails(
             &mut engine,
             &rx,
-            &sibling.join("still-unrelated.bin"),
+            &deeper,
+            &sibling,
             deeper_wd,
         );
-        assert!(err_after.contains("without matching probe"), "{err_after}");
         assert_probe_set_len_passes(&mut engine, &rx, &deeper, deeper_wd);
     }
 

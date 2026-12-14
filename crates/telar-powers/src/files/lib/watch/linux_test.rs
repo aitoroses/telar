@@ -8,6 +8,7 @@ pub(super) mod tests {
     use rustix::fs::inotify::{ReadFlags, WatchFlags};
     use rustix::io::Errno;
     use std::collections::{BTreeSet, VecDeque};
+    use std::ffi::OsString;
     use std::fs::{self, Permissions};
     use std::io::ErrorKind;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -168,6 +169,7 @@ pub(super) mod tests {
         injected_events: VecDeque<RawInotifyEvent>,
         fail_add_watch: Option<Errno>,
         fail_read: Option<Errno>,
+        fail_poll: Option<Errno>,
     }
 
     impl FaultBackend {
@@ -178,6 +180,7 @@ pub(super) mod tests {
                 injected_events: VecDeque::new(),
                 fail_add_watch: None,
                 fail_read: None,
+                fail_poll: None,
             }
         }
     }
@@ -213,7 +216,10 @@ pub(super) mod tests {
         }
 
         fn poll_wait(&mut self) -> Result<PollOutcome, Errno> {
-            if self.has_buffered() {
+            if let Some(err) = self.fail_poll.take() {
+                return Err(err);
+            }
+            if self.has_buffered() || self.fail_read.is_some() {
                 return Ok(PollOutcome::Ready);
             }
             Ok(PollOutcome::StopRequested)
@@ -526,6 +532,53 @@ pub(super) mod tests {
         })
     }
 
+    type FaultEngine = Engine<FaultBackend, fn(&Path) -> bool>;
+
+    fn assert_live_fault_sticky_refusal(
+        tag: &str,
+        expect_substr: &str,
+        inject: impl FnOnce(&mut FaultEngine, &Path),
+    ) {
+        let dir = scratch(tag).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let backend = FaultBackend::new();
+        let (tx, rx) = mpsc::channel();
+        let sticky = Arc::new(Mutex::new(None));
+        let sink = WatchSink::new(tx.clone(), Arc::clone(&sticky));
+        let policy: fn(&Path) -> bool = allow_under_allowed;
+        let mut engine = Engine::new(backend, root.clone(), PathBuf::new(), policy, sink);
+        engine.initialize().unwrap();
+        engine.sink.wake_dir();
+        inject(&mut engine, &root);
+        engine.run_loop();
+        assert_eq!(engine.sub_state, SubState::Fatal);
+
+        let watcher = FileWatcher {
+            watchers: Vec::new(),
+            linux_trees: Vec::new(),
+            tx,
+            rx,
+            sticky_error: sticky,
+        };
+        assert_eq!(watcher.try_recv(), None);
+        assert!(matches!(
+            watcher.recv(),
+            Err(FilesError::Io { message }) if message.contains(expect_substr)
+        ));
+        assert!(matches!(
+            FileWatcher::recv_timeout(&watcher, Duration::ZERO),
+            Err(FilesError::Io { message }) if message.contains(expect_substr)
+        ));
+    }
+
+    fn fault_event_wd(engine: &FaultEngine, flags: ReadFlags) -> i32 {
+        if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
+            -1
+        } else {
+            engine.nodes.values().next().unwrap().wd
+        }
+    }
+
     #[test]
     fn linux_watch_fatal_queue_overflow_and_mark_loss_and_unmount_and_io() {
         for (tag, flags, expect_substr) in [
@@ -533,51 +586,24 @@ pub(super) mod tests {
             ("lx-fatal-unmount", ReadFlags::UNMOUNT, "unmounted"),
             ("lx-fatal-ignored", ReadFlags::IGNORED, "unexpected"),
         ] {
-            let dir = scratch(tag).unwrap();
-            let root = dir.canonicalize().unwrap();
-            let backend = FaultBackend::new();
-            let (tx, rx) = mpsc::channel();
-            let sticky = Arc::new(Mutex::new(None));
-            let sink = WatchSink::new(tx.clone(), Arc::clone(&sticky));
-            let mut engine = Engine::new(backend, root, PathBuf::new(), allow_under_allowed, sink);
-            engine.initialize().unwrap();
-            let target_wd = if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
-                -1
-            } else {
-                engine.nodes.values().next().unwrap().wd
-            };
-            engine.sink.wake_dir();
-            engine.backend.injected_events.push_back(RawInotifyEvent {
-                wd: target_wd,
-                flags,
-                cookie: 0,
-                name: None,
+            assert_live_fault_sticky_refusal(tag, expect_substr, |engine, _| {
+                let target_wd = fault_event_wd(engine, flags);
+                engine.backend.injected_events.push_back(RawInotifyEvent {
+                    wd: target_wd,
+                    flags,
+                    cookie: 0,
+                    name: None,
+                });
             });
-            engine.run_loop();
-            assert_eq!(engine.sub_state, SubState::Fatal);
-
-            let watcher = FileWatcher {
-                watchers: Vec::new(),
-                linux_trees: Vec::new(),
-                tx,
-                rx,
-                sticky_error: sticky,
-            };
-            assert_eq!(watcher.try_recv(), None);
-            assert!(matches!(
-                watcher.recv(),
-                Err(FilesError::Io { message }) if message.contains(expect_substr)
-            ));
-            assert!(matches!(
-                FileWatcher::recv_timeout(&watcher, Duration::ZERO),
-                Err(FilesError::Io { message }) if message.contains(expect_substr)
-            ));
         }
+        assert_live_fault_sticky_refusal("lx-fatal-poll-io", "os error 5", |engine, _| {
+            engine.backend.fail_poll = Some(Errno::IO);
+        });
     }
 
     #[test]
     fn linux_watch_fatal_resource_exhaustion_and_read_io_surface_error() {
-        let dir = scratch("lx-fatal-enospc").unwrap();
+        let dir = scratch("lx-fatal-startup-enospc").unwrap();
         let root = dir.canonicalize().unwrap();
         let mut backend = FaultBackend::new();
         backend.fail_add_watch = Some(Errno::NOSPC);
@@ -592,30 +618,21 @@ pub(super) mod tests {
         );
         assert!(matches!(engine.initialize(), Err(FilesError::Io { .. })));
 
-        let dir_io = scratch("lx-fatal-read-io").unwrap();
-        let root_io = dir_io.canonicalize().unwrap();
-        let backend_io = FaultBackend::new();
-        let (tx2, rx2) = mpsc::channel();
-        let sticky2 = Arc::new(Mutex::new(None));
-        let mut engine2 = Engine::new(
-            backend_io,
-            root_io,
-            PathBuf::new(),
-            allow_under_allowed,
-            WatchSink::new(tx2.clone(), Arc::clone(&sticky2)),
-        );
-        engine2.initialize().unwrap();
-        engine2.backend.fail_read = Some(Errno::IO);
-        let err = engine2.step_turn().unwrap_err();
-        engine2.fail_fatal(err);
-        let watcher = FileWatcher {
-            watchers: Vec::new(),
-            linux_trees: Vec::new(),
-            tx: tx2,
-            rx: rx2,
-            sticky_error: sticky2,
-        };
-        assert!(matches!(watcher.recv(), Err(FilesError::Io { .. })));
+        assert_live_fault_sticky_refusal("lx-fatal-live-enospc", "os error 28", |engine, root| {
+            let root_wd = engine.nodes.values().next().unwrap().wd;
+            fs::create_dir(root.join("live-child")).unwrap();
+            engine.backend.fail_add_watch = Some(Errno::NOSPC);
+            engine.backend.injected_events.push_back(RawInotifyEvent {
+                wd: root_wd,
+                flags: ReadFlags::CREATE | ReadFlags::ISDIR,
+                cookie: 0,
+                name: Some(OsString::from("live-child")),
+            });
+        });
+
+        assert_live_fault_sticky_refusal("lx-fatal-read-io", "os error 5", |engine, _| {
+            engine.backend.fail_read = Some(Errno::IO);
+        });
     }
 
     fn assert_repeat_denial_recovers(engine: &mut RealEngine, locked: &Path) {

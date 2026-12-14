@@ -8,11 +8,11 @@ mod tests {
         json_u64, seed_seat_temp, setup_watch_pair, wait_watcher_idle,
     };
     #[cfg(target_os = "linux")]
-    use crate::disk_denied_cli::tests::{
-        dir_sdev_ino, wait_linux_watcher_idle, watched_dev_inodes,
-    };
+    use crate::disk_denied_cli::tests::{classify_thread_idle, dir_sdev_ino, watched_dev_inodes};
     use core::slice;
     use serde_json::Value;
+    #[cfg(target_os = "linux")]
+    use std::collections::BTreeMap;
     use std::fs::{self, File, OpenOptions};
     use std::path::{Path, PathBuf};
     #[cfg(target_os = "linux")]
@@ -99,17 +99,75 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     fn wait_pid_watches_all(_pid: u32, _dirs: &[PathBuf]) {}
 
+    #[cfg(target_os = "linux")]
+    fn parse_ctxt_switches(status: &str) -> Option<(u64, u64)> {
+        let mut voluntary = None;
+        let mut nonvoluntary = None;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("voluntary_ctxt_switches:") {
+                voluntary = rest.trim().parse().ok();
+            } else if let Some(rest) = line.strip_prefix("nonvoluntary_ctxt_switches:") {
+                nonvoluntary = rest.trim().parse().ok();
+            }
+        }
+        voluntary.zip(nonvoluntary)
+    }
+
+    #[cfg(target_os = "linux")]
+    type IdleSnapshot = BTreeMap<String, (u64, u64)>;
+
+    #[cfg(target_os = "linux")]
+    fn linux_idle_snapshot(pid: u32) -> Option<IdleSnapshot> {
+        let entries = fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+        let pid_str = pid.to_string();
+        let (mut saw_main, mut saw_linux_worker) = (false, false);
+        let mut snapshot = BTreeMap::new();
+        for entry in entries.flatten() {
+            let tid = entry.file_name().to_string_lossy().into_owned();
+            let wchan = fs::read_to_string(entry.path().join("wchan")).ok()?;
+            let comm = fs::read_to_string(entry.path().join("comm")).ok()?;
+            let status = fs::read_to_string(entry.path().join("status")).ok()?;
+            let (main_ok, _, linux_ok) =
+                classify_thread_idle(&tid, &pid_str, comm.trim(), wchan.trim())?;
+            let switches = parse_ctxt_switches(&status)?;
+            saw_main |= main_ok;
+            saw_linux_worker |= linux_ok;
+            snapshot.insert(tid, switches);
+        }
+        (saw_main && saw_linux_worker).then_some(snapshot)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_linux_watcher_drained(watcher: &WatchChild) {
+        let pid = watcher.pid();
+        for _ in 0..2_000_000 {
+            let Some(first) = linux_idle_snapshot(pid) else {
+                thread::yield_now();
+                continue;
+            };
+            let drained_mid = watcher.stdout_is_drained();
+            let Some(second) = linux_idle_snapshot(pid) else {
+                thread::yield_now();
+                continue;
+            };
+            if first == second {
+                assert!(
+                    drained_mid && watcher.stdout_is_drained(),
+                    "unexpected unread output in watcher stdout buffer or kernel pipe before causal write"
+                );
+                return;
+            }
+            thread::yield_now();
+        }
+        panic!("watcher pid {pid} did not reach stable drained futex+poll barrier");
+    }
+
     fn wait_ready(watcher: &WatchChild, required_dirs: &[PathBuf]) {
         wait_pid_watches_all(watcher.pid(), required_dirs);
         #[cfg(target_os = "linux")]
-        wait_linux_watcher_idle(watcher.pid());
+        wait_linux_watcher_drained(watcher);
         #[cfg(not(target_os = "linux"))]
         wait_watcher_idle(watcher.pid());
-        #[cfg(target_os = "linux")]
-        assert!(
-            watcher.stdout_buffer_empty(),
-            "unexpected buffered output before causal write"
-        );
     }
 
     fn seed_nested_depths(locked: &Path) -> [PathBuf; 3] {
@@ -885,6 +943,33 @@ mod tests {
             expected_partial.saturating_add(1_000_000)
         );
         assert!(crossed["instances"][1].get("disk").is_some());
+        watcher.stop();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn status_denied_watch_drain_barrier_detects_unread_pipe_frame() {
+        let (env, locked, _, expected_exact) = setup_watch_pair("watch-drain-barrier", 500_000);
+        let mut watcher = env.spawn_status_watch(&["status", "--all", "--watch", "--json"]);
+        let pid = watcher.pid();
+        let mut saw_unread_pipe = false;
+        for _ in 0..2_000_000 {
+            if let Some(first) = linux_idle_snapshot(pid)
+                && linux_idle_snapshot(pid).as_ref() == Some(&first)
+            {
+                saw_unread_pipe = !watcher.stdout_is_drained();
+                break;
+            }
+            thread::yield_now();
+        }
+        assert!(
+            saw_unread_pipe,
+            "expected kernel pipe readiness check to detect unread initial frame"
+        );
+        let first = watcher.read_frame();
+        assert_instance_exact_disk(&first, "alpha", expected_exact, &Value::Bool(false));
+        wait_ready(&watcher, slice::from_ref(&locked));
+        assert!(watcher.stdout_is_drained());
         watcher.stop();
     }
 }

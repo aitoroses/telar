@@ -16,8 +16,9 @@ mod tests {
     use rustix::fs::{CWD, Mode, OFlags, Stat, fstat, openat};
     use rustix::io::Errno;
     use std::ffi::{OsStr, OsString};
-    use std::fs;
+    use std::fs::{self, Permissions};
     use std::io::ErrorKind;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, mpsc};
     use telar_scratch::scratch;
@@ -332,5 +333,187 @@ mod tests {
             ran_entries <= ran_turns.saturating_mul(u64::try_from(STEP_BUDGET).unwrap()),
             "entries {ran_entries} exceeded {ran_turns} * {STEP_BUDGET}"
         );
+    }
+
+    #[test]
+    fn linux_watch_paused_intermediate_scan_preserves_newer_blocked_descendant_frontier() {
+        let dir = scratch("lx-stale-frontier-interleave").unwrap();
+        let root = dir.canonicalize().unwrap();
+        let locked = root.join("allowed/locked");
+        let mid = locked.join("mid");
+        let nested = mid.join("nested");
+        let other = root.join("other");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        for i in 1..=31 {
+            fs::create_dir(mid.join(format!("s{i:02}"))).unwrap();
+        }
+
+        let (mut engine, rx, _sticky) = real_engine(&root);
+        engine.initialize().unwrap();
+        fs::set_permissions(&mid, Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&other, Permissions::from_mode(0o700)).unwrap();
+        engine.step_turn().unwrap();
+        assert!(
+            !engine.active_scans.is_empty(),
+            "expected mid scan to remain paused across turn boundary"
+        );
+
+        let arrival = nested.join("new");
+        fs::create_dir(&arrival).unwrap();
+        let mut guard = ModeGuard::new();
+        guard.lock(&locked, 0o400);
+        engine.step_turn().unwrap();
+        drain_engine(&mut engine);
+        assert_eq!(
+            node_state_for(&engine, "allowed/locked/mid/nested"),
+            Some(BranchState::Blocked)
+        );
+        assert!(!engine.has_pending_work());
+
+        guard.restore();
+        drain_engine(&mut engine);
+        for rel in [
+            "allowed/locked/mid",
+            "allowed/locked/mid/nested",
+            "allowed/locked/mid/nested/new",
+        ] {
+            assert_eq!(node_state_for(&engine, rel), Some(BranchState::Covered));
+        }
+
+        drop(drain_rx(&rx));
+        fs::write(arrival.join("probe.bin"), b"ok").unwrap();
+        drain_engine(&mut engine);
+        assert_eq!(drain_rx(&rx), vec![WatchChange::Dir]);
+    }
+
+    struct MoveTrap {
+        target_id: (u64, u64),
+        src: PathBuf,
+        dst: PathBuf,
+    }
+
+    struct MoveDuringAddBackend {
+        inner: RealInotify,
+        armed: Option<MoveTrap>,
+        intercepted_wds: Vec<i32>,
+        removed_wds: Vec<i32>,
+    }
+
+    fn trigger_move_trap(armed: &mut Option<MoveTrap>, path: &Path) -> bool {
+        let matched = armed.as_ref().is_some_and(|trap| {
+            fs::metadata(path).is_ok_and(|meta| (meta.dev(), meta.ino()) == trap.target_id)
+        });
+        if !matched {
+            return false;
+        }
+        let Some(trap) = armed.take() else {
+            return false;
+        };
+        assert!(fs::rename(&trap.src, &trap.dst).is_ok());
+        true
+    }
+
+    impl InotifyBackend for MoveDuringAddBackend {
+        fn add_watch(&mut self, path: &Path, flags: WatchFlags) -> Result<i32, Errno> {
+            let moved = trigger_move_trap(&mut self.armed, path);
+            let wd = self.inner.add_watch(path, flags)?;
+            if moved {
+                self.intercepted_wds.push(wd);
+            }
+            Ok(wd)
+        }
+
+        fn remove_watch(&mut self, wd: i32) -> Result<(), Errno> {
+            self.removed_wds.push(wd);
+            self.inner.remove_watch(wd)
+        }
+
+        fn try_read_event(&mut self) -> Result<Option<RawInotifyEvent>, Errno> {
+            next_unfiltered_event(&mut self.inner)
+        }
+
+        fn has_buffered(&self) -> bool {
+            self.inner.has_buffered()
+        }
+
+        fn stop_requested(&self) -> bool {
+            self.inner.stop_requested()
+        }
+
+        fn poll_wait(&mut self) -> Result<PollOutcome, Errno> {
+            self.inner.poll_wait()
+        }
+    }
+
+    fn next_unfiltered_event(inner: &mut RealInotify) -> Result<Option<RawInotifyEvent>, Errno> {
+        while let Some(ev) = inner.try_read_event()? {
+            let withheld = ev
+                .flags
+                .intersects(ReadFlags::MOVED_FROM | ReadFlags::DELETE)
+                && ev.name.as_deref() == Some(OsStr::new("escaping"));
+            if !withheld {
+                return Ok(Some(ev));
+            }
+        }
+        Ok(None)
+    }
+
+    #[test]
+    fn linux_watch_child_moved_out_during_add_watch_is_rejected_and_unwound() {
+        let dir = scratch("lx-move-during-add").unwrap();
+        let root = dir.canonicalize().unwrap();
+        let outside = scratch("lx-move-during-add-out").unwrap();
+        let parent = root.join("ordinary/parent");
+        let keep = parent.join("keep");
+        fs::create_dir_all(&keep).unwrap();
+
+        let (inner, _stop) = RealInotify::new().unwrap();
+        let backend = MoveDuringAddBackend {
+            inner,
+            armed: None,
+            intercepted_wds: Vec::new(),
+            removed_wds: Vec::new(),
+        };
+        let (tx, rx) = mpsc::channel();
+        let mut engine = Engine::new(
+            backend,
+            root,
+            PathBuf::new(),
+            allow_under_allowed,
+            WatchSink::new(tx, Arc::new(Mutex::new(None))),
+        );
+        engine.initialize().unwrap();
+
+        let escaping = parent.join("escaping");
+        let escaped = outside.join("escaped");
+        fs::create_dir(&escaping).unwrap();
+        let escaped_id = dir_dev_ino(&escaping);
+        engine.backend.armed = Some(MoveTrap {
+            target_id: escaped_id,
+            src: escaping,
+            dst: escaped.clone(),
+        });
+
+        engine.step_turn().unwrap();
+        assert_eq!(engine.backend.intercepted_wds.len(), 1);
+        let leaked_wd = engine.backend.intercepted_wds[0];
+        assert!(engine.backend.removed_wds.contains(&leaked_wd));
+        assert!(!watched_identities(&engine).contains(&escaped_id));
+        assert!(node_state_for(&engine, "ordinary/parent/escaping").is_none());
+        assert_eq!(
+            node_state_for(&engine, "ordinary/parent/keep"),
+            Some(BranchState::Covered)
+        );
+
+        drain_engine(&mut engine);
+        drop(drain_rx(&rx));
+        fs::write(escaped.join("silent.bin"), b"outside").unwrap();
+        drain_engine(&mut engine);
+        assert_eq!(drain_rx(&rx), Vec::new());
+
+        fs::write(keep.join("alive.bin"), b"inside").unwrap();
+        drain_engine(&mut engine);
+        assert_eq!(drain_rx(&rx), vec![WatchChange::Dir]);
     }
 }
