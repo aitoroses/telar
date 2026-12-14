@@ -608,7 +608,10 @@ mod tests {
     fn setup_two_seat_diag_world(tag: &str) -> (World, HostSession, ManualClock) {
         let fail = json!({ "sessionId": SESSION, "currentModelId": "model-a", "failReason": "overloaded" });
         let idle = json!({ "sessionId": SESSION, "currentModelId": "model-a", "usage": { "inputTokens": 3, "outputTokens": 1 } });
-        setup_two_seat_host_with_turns(tag, &json!([fail, fail, idle, idle]))
+        let (w, host, clock) =
+            setup_two_seat_host_with_turns(tag, &json!([fail, fail, idle, idle]));
+        fs::write(w.dir.join("turn.cnt"), "2").unwrap();
+        (w, host, clock)
     }
 
     fn check_failed_diag_reservation_and_end_order(
