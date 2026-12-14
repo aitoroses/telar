@@ -18,10 +18,11 @@ use rustix::fs::{fstat, major, minor, statat};
 pub(super) type Pinned = (OwnedFd, Node);
 
 const OVERFLOW: RetireError = Deferred("the byte count overflows");
+const MAX_ANCESTRY: usize = 4096;
 const TAG: &str = "CACHEDIR.TAG";
 const SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
 const OPEN_DIR: OFlags = NOFOLLOW_DIR.union(OFlags::NONBLOCK);
-const OPEN_TAG: OFlags = OFlags::RDONLY
+const OPEN_FILE: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NONBLOCK)
     .union(OFlags::CLOEXEC);
@@ -130,29 +131,45 @@ pub(super) fn open_dir(dir: &OwnedFd, name: &OsStr, mount: u64) -> Checked<Optio
         return Ok(None);
     };
     let named = named.admit(mount, FileType::Directory)?;
-    let fd = openat(dir, name, OPEN_DIR, Mode::empty()).map_err(|err| match err {
+    Ok(Some((open_as(dir, name, named, OPEN_DIR)?, named)))
+}
+
+pub(super) fn open_as(dir: &OwnedFd, name: &OsStr, named: Node, flags: OFlags) -> Checked<OwnedFd> {
+    let fd = openat(dir, name, flags, Mode::empty()).map_err(|err| match err {
         Errno::NOENT | Errno::LOOP | Errno::NOTDIR => changed(),
         other => errno(other),
     })?;
     if Node::of(&fd)? != named {
         return Err(changed());
     }
-    Ok(Some((fd, named)))
+    Ok(fd)
 }
 
 pub(super) fn open_tag(leaf: &OwnedFd, mount: u64) -> Checked<Pinned> {
     let named = Node::at(leaf, OsStr::new(TAG))?.ok_or(Rejected("CACHEDIR.TAG is missing"))?;
     let named = named.admit(mount, FileType::RegularFile)?;
-    let file = File::from(openat(leaf, TAG, OPEN_TAG, Mode::empty()).map_err(errno)?);
+    let file = File::from(open_as(leaf, OsStr::new(TAG), named, OPEN_FILE)?);
     let mut head = [0_u8; 43];
     let signed = file.read_exact_at(&mut head, 0).is_ok() && &head == SIGNATURE;
-    if Node::of(&file)? != named {
-        return Err(changed());
-    }
     if named.links != 1 || !signed {
         return Err(Rejected("CACHEDIR.TAG is not a private standard tag"));
     }
     Ok((OwnedFd::from(file), named))
+}
+
+pub(super) fn ancestry(fd: &OwnedFd) -> Checked<Vec<Ident>> {
+    let (mut up, mut idents) = (String::from(".."), vec![Node::of(fd)?.ident]);
+    while up.len() < MAX_ANCESTRY {
+        let node = Node::at(fd, OsStr::new(&up))?.ok_or(changed())?;
+        if idents.last() == Some(&node.ident) {
+            return Ok(idents);
+        }
+        idents.push(node.ident);
+        up.push_str("/..");
+    }
+    Err(Deferred(
+        "the candidate is too deep to prove its separation",
+    ))
 }
 
 const fn changed() -> RetireError {
@@ -174,7 +191,7 @@ struct Frame {
 }
 
 impl Census {
-    pub(super) fn take(leaf: &OwnedFd, node: Node) -> Checked<Self> {
+    pub(super) fn take(leaf: &OwnedFd, node: Node, tag: Node) -> Checked<Self> {
         let mut census = Self::default();
         census.dirs.insert(node.ident);
         let mut top = sorted_names(leaf)?;
@@ -188,9 +205,16 @@ impl Census {
                 let next = census.visit(dir, parent, name, node.mount)?;
                 stack.extend(next);
             } else if stack.pop().is_none() {
-                return census.closed();
+                break;
             }
         }
+        if !census
+            .entries
+            .contains(&(node.ident, OsString::from(TAG), tag))
+        {
+            return Err(changed());
+        }
+        census.closed()
     }
 
     fn visit(
@@ -205,15 +229,29 @@ impl Census {
         }
         let node = Node::at(dir, &name)?.ok_or(Conflict("an entry vanished during the census"))?;
         let frame = if FileType::from_raw_mode(node.mode) == FileType::Directory {
-            let (fd, opened) = open_dir(dir, &name, mount)?.ok_or(changed())?;
-            if !self.dirs.insert(opened.ident) {
+            let fd = open_as(
+                dir,
+                &name,
+                node.admit(mount, FileType::Directory)?,
+                OPEN_DIR,
+            )?;
+            if !self.dirs.insert(node.ident) {
                 return Err(Rejected("a directory repeats in the tree"));
             }
             let names = sorted_names(&fd)?;
-            let ident = opened.ident;
-            Some(Frame { fd, ident, names })
+            Some(Frame {
+                fd,
+                ident: node.ident,
+                names,
+            })
         } else {
-            self.file(node.admit(mount, FileType::RegularFile)?)?;
+            drop(open_as(
+                dir,
+                &name,
+                node.admit(mount, FileType::RegularFile)?,
+                OPEN_FILE,
+            )?);
+            self.file(node)?;
             None
         };
         self.entries.push((parent, name, node));
@@ -222,13 +260,11 @@ impl Census {
 
     pub(super) fn file(&mut self, node: Node) -> Checked<()> {
         self.bytes = self.bytes.checked_add(node.size).ok_or(OVERFLOW)?;
-        if node.links > 1 {
-            let (seen, links) = self.aliases.entry(node.ident).or_insert((0, node.links));
-            if *links != node.links {
-                return Err(Conflict("a link count changed during the census"));
-            }
-            *seen = seen.checked_add(1).ok_or(OVERFLOW)?;
+        let (seen, links) = self.aliases.entry(node.ident).or_insert((0, node.links));
+        if *links != node.links {
+            return Err(Conflict("a link count changed during the census"));
         }
+        *seen = seen.checked_add(1).ok_or(OVERFLOW)?;
         Ok(())
     }
 

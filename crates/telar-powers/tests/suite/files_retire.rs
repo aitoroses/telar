@@ -91,7 +91,7 @@ mod tests {
                 .into_os_string()
                 .into_encoded_bytes()
         } else if meta.is_file() {
-            fs::read(path).unwrap()
+            fs::read(path).unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -302,6 +302,10 @@ mod tests {
         let locked = cache.join("deps/inner");
         let mode = |bits| fs::set_permissions(&locked, Permissions::from_mode(bits)).unwrap();
         refuse(&fx, || mode(0o000), || mode(0o700), rejected);
+        let unreadable = cache.join("deps/b.bin");
+        let file_mode =
+            |bits| fs::set_permissions(&unreadable, Permissions::from_mode(bits)).unwrap();
+        refuse(&fx, || file_mode(0o000), || file_mode(0o600), rejected);
         assert_eq!(fx.select("cache").unwrap().logical_bytes(), CACHE_BYTES);
         assert_eq!(fs::read_to_string(keep).unwrap(), "keep");
     }

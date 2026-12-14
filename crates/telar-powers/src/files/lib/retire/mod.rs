@@ -1,10 +1,10 @@
 mod census;
 
 #[cfg(test)]
-#[path = "retire_test.rs"]
+#[path = "../../../../tests/unit/retire_test.rs"]
 mod tests;
 
-use self::census::{Census, Node, Pinned, open_dir, open_tag};
+use self::census::{Census, Ident, Node, Pinned, ancestry, open_dir, open_tag};
 use super::FilesPower;
 use super::remove::open_root_no_follow;
 use RetireError::{Conflict, Deferred, Invalid, Rejected};
@@ -72,6 +72,7 @@ struct Chain {
 struct Observation {
     chain: Chain,
     census: Census,
+    ancestry: Vec<Ident>,
 }
 
 impl RetireScope {
@@ -112,7 +113,8 @@ impl RetireScope {
         let path = self.open_path(&out.0, out.1.mount)?;
         let (leaf, leaf_node) = path.last().ok_or(Invalid("empty path"))?;
         let tag = open_tag(leaf, out.1.mount)?;
-        let census = Census::take(leaf, *leaf_node)?;
+        let census = Census::take(leaf, *leaf_node, tag.1)?;
+        let ancestry = ancestry(leaf)?;
         let chain = Chain {
             out,
             state,
@@ -120,7 +122,11 @@ impl RetireScope {
             tag,
             private,
         };
-        let seen = Observation { chain, census };
+        let seen = Observation {
+            chain,
+            census,
+            ancestry,
+        };
         seen.separate()?;
         Ok(seen)
     }
@@ -170,12 +176,9 @@ impl Chain {
 
 impl Observation {
     fn separate(&self) -> Checked<()> {
-        let chain = &self.chain;
-        let private = chain.private.as_ref().map(|(_, node)| node.ident);
-        let under_private = iter::once(&chain.out)
-            .chain(&chain.path)
-            .any(|(_, node)| Some(node.ident) == private);
-        let holds_state = iter::once(chain.state.1.ident)
+        let private = self.chain.private.as_ref().map(|(_, node)| node.ident);
+        let under_private = private.is_some_and(|ident| self.ancestry.contains(&ident));
+        let holds_state = iter::once(self.chain.state.1.ident)
             .chain(private)
             .any(|ident| self.census.dirs.contains(&ident));
         if under_private || holds_state {
