@@ -109,3 +109,6 @@ fn retire_census_defers_on_byte_overflow_and_on_unmatched_aliases() {
     aliased.file(node(3, FILE, 5, 2)).unwrap();
     assert!(matches!(aliased.closed(), Err(RetireError::Deferred(_))));
 }
+
+#[path = "retire_b_test.rs"]
+mod b;

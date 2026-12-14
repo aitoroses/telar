@@ -8,7 +8,7 @@ mod tests {
     use std::slice;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
     use telar_powers::files::{
-        FilesPower, RetireError, RetireScope, RetireSelection, RetireTarget,
+        FilesPower, Reclaimed, RetireError, RetireScope, RetireSelection, RetireTarget,
     };
     use telar_powers::process::ProcessPower;
     use telar_scratch::{Scratch, scratch, socket_dir};
@@ -76,6 +76,25 @@ mod tests {
             fs::hard_link(dir.join("a.bin"), dir.join("deps/a-alias.bin")).unwrap();
             fs::write(self.outside.join("sentinel.txt"), "keep").unwrap();
             dir
+        }
+
+        fn slot(&self) -> PathBuf {
+            self.output.join(".telar-retire-op1")
+        }
+
+        fn receipts(&self) -> Vec<String> {
+            let Ok(entries) = fs::read_dir(self.state.join("retire")) else {
+                return Vec::new();
+            };
+            let mut names: Vec<String> = entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+
+        fn scope_for(&self, target: RetireTarget) -> RetireScope {
+            RetireScope::new(&power(&self.output), &power(&self.state), target).unwrap()
         }
 
         fn snapshot(&self) -> Snapshot {
@@ -511,5 +530,287 @@ mod tests {
             undo();
             assert_eq!(fx.select("cache").unwrap().recheck(), Ok(()));
         }
+    }
+
+    fn complete(removed_bytes: u64) -> Reclaimed {
+        Reclaimed::Complete { removed_bytes }
+    }
+
+    fn sentinel_kept(fx: &Fixture) -> bool {
+        fs::read_to_string(fx.outside.join("sentinel.txt")).unwrap() == "keep"
+    }
+
+    #[test]
+    fn retire_happy_detach_then_drain_counts_logical_bytes_and_clears_the_intent_last() {
+        let fx = Fixture::new("retire-happy");
+        let cache = fx.cache("target/cache");
+        fs::create_dir_all(fx.output.join("target/cache-2")).unwrap();
+        fs::write(fx.output.join("target/cache-2/keep.txt"), "sibling").unwrap();
+        let retired = fx.select("target/cache").unwrap().detach().unwrap();
+        assert!(!cache.exists());
+        assert!(fx.slot().join("tree/a.bin").exists());
+        assert_eq!(fx.receipts(), ["op1.intent"]);
+        assert_eq!(retired.drain(), complete(CACHE_BYTES));
+        assert!(!fx.slot().exists());
+        assert_eq!(fx.receipts(), Vec::<String>::new());
+        let sibling = fs::read_to_string(fx.output.join("target/cache-2/keep.txt")).unwrap();
+        assert_eq!(sibling, "sibling");
+        assert!(sentinel_kept(&fx));
+        assert_eq!(fx.scope("target/cache").recover(), Ok(Reclaimed::Absent));
+    }
+
+    #[test]
+    fn retire_detach_frees_the_name_for_immediate_recreation_that_drain_never_touches() {
+        let fx = Fixture::new("retire-recreate");
+        let cache = fx.cache("cache");
+        let retired = fx.select("cache").unwrap().detach().unwrap();
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join("fresh.txt"), "new build").unwrap();
+        assert_eq!(retired.drain(), complete(CACHE_BYTES));
+        assert_eq!(
+            fs::read_to_string(cache.join("fresh.txt")).unwrap(),
+            "new build"
+        );
+    }
+
+    #[test]
+    fn retire_detach_after_a_leaf_parent_root_or_link_swap_moves_nothing() {
+        let fx = Fixture::new("retire-detach-swap");
+        let cache = fx.cache("a/cache");
+        let selection = fx.select("a/cache").unwrap();
+        fs::rename(&cache, fx.output.join("a/moved-away")).unwrap();
+        fx.cache("a/cache");
+        fs::write(cache.join("replacement.txt"), "mine").unwrap();
+        assert!(conflict(&selection.detach().unwrap_err()));
+        assert!(fx.output.join("a/moved-away/a.bin").exists());
+        assert!(cache.join("replacement.txt").exists());
+        assert!(!fx.slot().exists() && fx.receipts().is_empty());
+        let selection = fx.select("a/cache").unwrap();
+        fs::rename(fx.output.join("a"), fx.output.join("a-old")).unwrap();
+        fx.cache("a/cache");
+        assert!(conflict(&selection.detach().unwrap_err()));
+        assert!(fx.output.join("a-old/cache/a.bin").exists() && cache.join("a.bin").exists());
+        let selection = fx.select("a/cache").unwrap();
+        fs::rename(&cache, fx.output.join("a/cache-old")).unwrap();
+        symlink(&*fx.outside, &cache).unwrap();
+        assert!(conflict(&selection.detach().unwrap_err()));
+        assert!(sentinel_kept(&fx));
+        fs::remove_file(&cache).unwrap();
+        fs::rename(fx.output.join("a/cache-old"), &cache).unwrap();
+        let selection = fx.select("a/cache").unwrap();
+        let held = fx.output.with_extension("held");
+        fs::rename(&*fx.output, &held).unwrap();
+        fs::create_dir(&*fx.output).unwrap();
+        fs::create_dir(fx.output.join("a")).unwrap();
+        fs::rename(held.join("a/cache"), &cache).unwrap();
+        assert!(conflict(&selection.detach().unwrap_err()));
+        assert!(cache.join("a.bin").exists() && !fx.slot().exists());
+        fs::remove_dir_all(held).unwrap();
+    }
+
+    #[test]
+    fn retire_detach_after_a_late_link_child_tag_or_state_swap_moves_nothing() {
+        let fx = Fixture::new("retire-detach-late");
+        let cache = fx.cache("cache");
+        let selection = fx.select("cache").unwrap();
+        symlink(fx.outside.join("sentinel.txt"), cache.join("deps/late")).unwrap();
+        assert!(conflict(&selection.detach().unwrap_err()));
+        assert!(cache.join("a.bin").exists() && cache.join("deps/late").exists());
+        fs::remove_file(cache.join("deps/late")).unwrap();
+        let selection = fx.select("cache").unwrap();
+        fs::rename(cache.join("deps/b.bin"), fx.outside.join("b.bin")).unwrap();
+        fs::write(cache.join("deps/b.bin"), [9_u8; 30]).unwrap();
+        assert!(conflict(&selection.detach().unwrap_err()));
+        let selection = fx.select("cache").unwrap();
+        fs::rename(cache.join("CACHEDIR.TAG"), fx.outside.join("tag")).unwrap();
+        fs::write(cache.join("CACHEDIR.TAG"), tag_text()).unwrap();
+        assert!(conflict(&selection.detach().unwrap_err()));
+        let private = fx.state.join("retire");
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, Permissions::from_mode(0o700)).unwrap();
+        let selection = fx.select("cache").unwrap();
+        fs::rename(&private, fx.state.join("previous")).unwrap();
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, Permissions::from_mode(0o700)).unwrap();
+        assert!(conflict(&selection.detach().unwrap_err()));
+        assert_eq!(fs::read_dir(fx.state.join("previous")).unwrap().count(), 0);
+        assert!(cache.join("a.bin").exists() && !fx.slot().exists() && fx.receipts().is_empty());
+    }
+
+    #[test]
+    fn retire_detach_defers_on_a_failed_move_or_an_existing_slot_and_leaves_the_source() {
+        let fx = Fixture::new("retire-detach-defer");
+        let cache = fx.cache("parent/cache");
+        let parent = fx.output.join("parent");
+        fs::set_permissions(&parent, Permissions::from_mode(0o500)).unwrap();
+        let failed = fx.select("parent/cache").unwrap().detach();
+        fs::set_permissions(&parent, Permissions::from_mode(0o700)).unwrap();
+        assert!(deferred(&failed.unwrap_err()));
+        assert!(cache.join("a.bin").exists());
+        assert!(!fx.slot().exists() && fx.receipts().is_empty());
+        fs::create_dir(fx.slot()).unwrap();
+        let before = fx.snapshot();
+        let occupied = fx.select("parent/cache").unwrap().detach();
+        assert!(deferred(&occupied.unwrap_err()));
+        assert_eq!(fx.snapshot(), before);
+    }
+
+    #[test]
+    fn retire_drain_or_recover_of_a_substituted_tree_records_a_conflict_and_deletes_nothing() {
+        let fx = Fixture::new("retire-tree-swap");
+        fx.cache("cache");
+        let retired = fx.select("cache").unwrap().detach().unwrap();
+        fs::rename(fx.slot().join("tree"), fx.output.join("evidence")).unwrap();
+        fx.cache("other");
+        fs::write(fx.output.join("other/mine.txt"), "keep").unwrap();
+        fs::rename(fx.output.join("other"), fx.slot().join("tree")).unwrap();
+        let Reclaimed::Partial {
+            removed_bytes: 0,
+            error,
+        } = retired.drain()
+        else {
+            panic!("drain must stop at the substituted tree");
+        };
+        assert!(conflict(&error));
+        assert!(conflict(&fx.scope("cache").recover().unwrap_err()));
+        fs::rename(fx.slot().join("tree"), fx.output.join("other")).unwrap();
+        fs::rename(fx.output.join("evidence"), fx.slot().join("tree")).unwrap();
+        assert!(conflict(&fx.scope("cache").recover().unwrap_err()));
+        assert!(fx.slot().join("tree/a.bin").exists());
+        assert_eq!(
+            fs::read_to_string(fx.output.join("other/mine.txt")).unwrap(),
+            "keep"
+        );
+        assert_eq!(fx.receipts(), ["op1.intent"]);
+    }
+
+    #[test]
+    fn retire_recover_of_a_tree_swapped_before_restart_records_a_conflict() {
+        let fx = Fixture::new("retire-restart-swap");
+        fx.cache("cache");
+        drop(fx.select("cache").unwrap().detach().unwrap());
+        fs::rename(fx.slot().join("tree"), fx.output.join("evidence")).unwrap();
+        fx.cache("other");
+        fs::rename(fx.output.join("other"), fx.slot().join("tree")).unwrap();
+        let Ok(Reclaimed::Partial {
+            removed_bytes: 0,
+            error,
+        }) = fx.scope("cache").recover()
+        else {
+            panic!("recovery must stop before removing a substituted tree");
+        };
+        assert!(conflict(&error));
+        assert!(fx.slot().join("tree/a.bin").exists());
+        assert!(fx.output.join("evidence/a.bin").exists());
+        assert_eq!(fx.receipts(), ["op1.intent"]);
+    }
+
+    #[test]
+    fn retire_drain_after_the_output_grant_changed_removes_nothing() {
+        let fx = Fixture::new("retire-drain-regrant");
+        fx.cache("cache");
+        let retired = fx.select("cache").unwrap().detach().unwrap();
+        let previous = fx.output.with_extension("previous");
+        fs::rename(&*fx.output, &previous).unwrap();
+        fs::create_dir(&*fx.output).unwrap();
+        let Reclaimed::Partial {
+            removed_bytes: 0,
+            error,
+        } = retired.drain()
+        else {
+            panic!("drain must refuse a changed grant");
+        };
+        assert!(deferred(&error));
+        assert!(previous.join(".telar-retire-op1/tree/a.bin").exists());
+        assert_eq!(fx.receipts(), ["op1.intent"]);
+        fs::remove_dir_all(previous).unwrap();
+    }
+
+    #[test]
+    fn retire_recover_after_restart_finishes_with_fresh_grants_and_a_repeat_is_absent() {
+        let fx = Fixture::new("retire-recover-restart");
+        fx.cache("cache");
+        drop(fx.select("cache").unwrap().detach().unwrap());
+        assert_eq!(fx.scope("cache").recover(), Ok(complete(CACHE_BYTES)));
+        assert_eq!(fx.scope("cache").recover(), Ok(Reclaimed::Absent));
+        assert!(!fx.slot().exists() && fx.receipts().is_empty());
+        assert!(sentinel_kept(&fx));
+    }
+
+    #[test]
+    fn retire_recover_with_a_wrong_scope_revoked_grant_or_copied_intent_deletes_nothing() {
+        let fx = Fixture::new("retire-recover-wrong");
+        fx.cache("cache");
+        drop(fx.select("cache").unwrap().detach().unwrap());
+        let before = fx.snapshot();
+        let wrong = [
+            RetireTarget {
+                key: "disposable-cache/1:other".to_owned(),
+                ..target("cache")
+            },
+            RetireTarget {
+                instance: "other".to_owned(),
+                ..target("cache")
+            },
+            target("elsewhere"),
+        ];
+        for wrong in wrong {
+            assert!(deferred(&fx.scope_for(wrong).recover().unwrap_err()));
+        }
+        let op2 = RetireTarget {
+            operation: "op2".to_owned(),
+            ..target("cache")
+        };
+        assert_eq!(fx.scope_for(op2).recover(), Ok(Reclaimed::Absent));
+        let elsewhere = scratch("retire-recover-revoked").unwrap();
+        let revoked = RetireScope::new(&power(&elsewhere), &power(&fx.state), target("cache"));
+        assert!(deferred(&revoked.unwrap().recover().unwrap_err()));
+        let other = scratch("retire-recover-copied").unwrap();
+        fs::create_dir(other.join("retire")).unwrap();
+        fs::set_permissions(other.join("retire"), Permissions::from_mode(0o700)).unwrap();
+        let copy = other.join("retire/op1.intent");
+        fs::copy(fx.state.join("retire/op1.intent"), &copy).unwrap();
+        let copied = RetireScope::new(&power(&fx.output), &power(&other), target("cache"));
+        assert!(deferred(&copied.unwrap().recover().unwrap_err()));
+        assert!(copy.exists());
+        assert_eq!(fx.snapshot(), before);
+        assert_eq!(fx.scope("cache").recover(), Ok(complete(CACHE_BYTES)));
+    }
+
+    #[test]
+    fn retire_recover_defers_while_the_live_operation_holds_its_intent() {
+        let fx = Fixture::new("retire-recover-busy");
+        fx.cache("cache");
+        let retired = fx.select("cache").unwrap().detach().unwrap();
+        let before = fx.snapshot();
+        assert!(deferred(&fx.scope("cache").recover().unwrap_err()));
+        assert_eq!(fx.snapshot(), before);
+        assert_eq!(retired.drain(), complete(CACHE_BYTES));
+    }
+
+    #[test]
+    fn retire_interrupted_drain_keeps_the_intent_and_a_retry_counts_only_remaining_unlinks() {
+        let fx = Fixture::new("retire-interrupt-drain");
+        let cache = fx.cache("cache");
+        fs::create_dir(cache.join("zz-locked")).unwrap();
+        fs::write(cache.join("zz-locked/d.bin"), [4_u8; 11]).unwrap();
+        let retired = fx.select("cache").unwrap().detach().unwrap();
+        let locked = fx.slot().join("tree/zz-locked");
+        fs::set_permissions(&locked, Permissions::from_mode(0o500)).unwrap();
+        let Reclaimed::Partial {
+            removed_bytes,
+            error,
+        } = retired.drain()
+        else {
+            panic!("drain must stop at the locked directory");
+        };
+        assert!(rejected(&error), "{error:?}");
+        assert_eq!(removed_bytes, CACHE_BYTES - TAG_BYTES);
+        assert!(fx.slot().join("tree/CACHEDIR.TAG").exists());
+        assert!(locked.join("d.bin").exists());
+        assert_eq!(fx.receipts(), ["op1.intent"]);
+        fs::set_permissions(&locked, Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(fx.scope("cache").recover(), Ok(complete(11 + TAG_BYTES)));
+        assert_eq!(fx.scope("cache").recover(), Ok(Reclaimed::Absent));
     }
 }
