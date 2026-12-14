@@ -1,11 +1,13 @@
 #[cfg(test)]
 mod tests {
     use crate::support::TemporaryMode;
+    use serde_json::{Value, json};
     use std::fs::{self, File, Permissions};
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::panic::catch_unwind;
     use std::path::{Path, PathBuf};
     use telar_cli::cli::{Binding, Candidate, ConversationRequests, Reason, Receipt, Target};
+    use telar_core::protocol::{canonicalize_json, sha256_hex};
     use telar_scratch::{Scratch, scratch};
 
     const SEAT: &str = "s-000001";
@@ -367,10 +369,19 @@ mod tests {
                 .is_err_and(|e| e.starts_with("REFUSED"))
         );
         assert!(!rig.state.join("requests").exists());
-        for n in 0..255 {
-            let id = format!("r{n}");
-            assert!(rig.submit(&bb(), &id, "busy").is_ok());
+        assert!(rig.submit(&bb(), "r0", "busy").is_ok());
+        assert!(rig.submit(&bb(), "r1", "busy").is_ok());
+        let mut doc: Value =
+            serde_json::from_str(&fs::read_to_string(rig.journal()).unwrap()).unwrap();
+        let template = doc["body"]["requests"][1].clone();
+        let rows = doc["body"]["requests"].as_array_mut().unwrap();
+        for n in 2..255 {
+            let mut row = template.clone();
+            row["id"] = json!(format!("r{n}"));
+            rows.push(row);
         }
+        doc["checksum"] = json!(sha256_hex(&canonicalize_json(&doc["body"]).unwrap()));
+        fs::write(rig.journal(), doc.to_string()).unwrap();
         assert!(rig.submit(&bb(), "r255", TEXT).is_ok());
         let full = rig.submit(&bb(), "r256", TEXT);
         assert!(full.is_err_and(|e| e.starts_with("REFUSED")));

@@ -299,12 +299,8 @@ fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower, policy: Star
     if !acquire_lock(inst, clock) {
         return;
     }
-    let mut log = StampedLines::new(clock);
+    let mut log = StampedLines::new(clock).with_home(inst.home.clone());
     let result = run_instance_pass(inst, &mut log, policy);
-    if !log.buf.is_empty() {
-        let text = String::from_utf8_lossy(&log.buf);
-        drop(inst.home.append_host_log(&text));
-    }
     match result {
         Ok(poll_ms) => {
             inst.consecutive_errors = 0;
@@ -325,6 +321,7 @@ fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower, policy: Star
 struct StampedLines<'c> {
     buf: Vec<u8>,
     clock: &'c ClockPower,
+    home: Option<InstallationHome>,
     at_line_start: bool,
 }
 
@@ -333,8 +330,14 @@ impl<'c> StampedLines<'c> {
         Self {
             buf: Vec::new(),
             clock,
+            home: None,
             at_line_start: true,
         }
+    }
+
+    fn with_home(mut self, home: InstallationHome) -> Self {
+        self.home = Some(home);
+        self
     }
 }
 
@@ -349,10 +352,20 @@ impl Write for StampedLines<'_> {
             self.buf.extend_from_slice(line);
             self.at_line_start = line.ends_with(b"\n");
         }
+        if self.home.is_some() && self.at_line_start {
+            self.flush()?;
+        }
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if let Some(home) = &self.home
+            && !self.buf.is_empty()
+        {
+            let res = home.append_host_log(&String::from_utf8_lossy(&self.buf));
+            self.buf.clear();
+            return res.map_err(io::Error::other);
+        }
         Ok(())
     }
 }

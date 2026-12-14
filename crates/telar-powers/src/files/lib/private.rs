@@ -3,9 +3,9 @@ use super::socket::{
 };
 use super::{FilesError, FilesPower, PublishMode};
 use std::fs::{self, DirBuilder, File};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 pub(super) fn stage(parent: &Path, target: &Path) -> io::Result<NamedTempFile> {
@@ -44,7 +44,7 @@ fn sweep(root: &Path, name: &str) -> Result<(), FilesError> {
     Ok(())
 }
 
-pub fn replace_private(files: &FilesPower, name: &str, content: &[u8]) -> Result<(), FilesError> {
+fn prepare_private(files: &FilesPower, name: &str) -> Result<PathBuf, FilesError> {
     let root = files.root();
     let target = child(root, name)?;
     match DirBuilder::new().mode(0o700).create(root) {
@@ -55,8 +55,27 @@ pub fn replace_private(files: &FilesPower, name: &str, content: &[u8]) -> Result
     private_dir(root)?;
     sync_dir(root.parent().unwrap_or(root))?;
     sweep(root, name)?;
-    private_file(&target)?;
+    private_file(&target).map(|_| target)
+}
+
+pub fn replace_private(files: &FilesPower, name: &str, content: &[u8]) -> Result<(), FilesError> {
+    drop(prepare_private(files, name)?);
     files.publish(name, content, PublishMode::Durable).map(drop)
+}
+
+pub fn replace_private_on(
+    files: &FilesPower,
+    name: &str,
+    content: &[u8],
+    before_persist: impl FnOnce() -> Result<(), FilesError>,
+) -> Result<(), FilesError> {
+    let target = prepare_private(files, name)?;
+    let mut staged = stage(files.root(), &target).map_err(|e| io_err(&e))?;
+    staged.write_all(content).map_err(|e| io_err(&e))?;
+    staged.as_file().sync_all().map_err(|e| io_err(&e))?;
+    before_persist()?;
+    staged.persist(&target).map_err(|e| io_err(&e.error))?;
+    sync_dir(files.root())
 }
 
 pub fn read_durable_private(

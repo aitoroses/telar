@@ -10,7 +10,10 @@ mod tests {
     };
     use crate::support::{TemporaryMode, telar_process};
     use std::fs;
-    use std::path::Path;
+    use std::io::{self, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
     use telar_cli::cli::{ConversationRequests, Reason, Receipt};
 
     const REVOKED_NOTE: &str =
@@ -269,9 +272,200 @@ mod tests {
         check_one_shot_mode("req-host-all-once", &["host", "--all", "--once"]);
     }
 
+    struct FlipModeWriter {
+        inner: Vec<u8>,
+        dir: PathBuf,
+        guard: Option<TemporaryMode>,
+    }
+
+    impl Write for FlipModeWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.inner.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.guard.is_none() {
+                self.guard = Some(TemporaryMode::set(&self.dir, 0o300));
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     fn conversation_requests_restart_preserves_ended_seat_root_until_resolved() {
         check_restart_preserves_root("req-host-restart-exec", Receipt::Executing);
         check_restart_preserves_root("req-host-restart-indet", Receipt::Indeterminate);
+    }
+
+    #[test]
+    fn conversation_requests_single_profile_missing_state_preserves_pending_and_blocks_writers() {
+        let mut rig = rig("req-host-single-missing");
+        let seat_path = rig.state().join(format!("seats/{SEAT}.json"));
+        let saved = fs::read_to_string(&seat_path).unwrap();
+        let b = binding(SESSION);
+        assert_eq!(rig.submit(&b, "r1"), Ok(Receipt::Pending));
+        fs::remove_file(&seat_path).unwrap();
+        assert!(
+            rig.launch_logged()
+                .is_err_and(|e| e.starts_with("REQUESTS_BLOCKED"))
+        );
+        let pass_err = rig.pass();
+        assert!(pass_err.contains("REQUESTS_BLOCKED"), "{pass_err}");
+        assert!(
+            !pass_err.contains("conversation request is refused"),
+            "{pass_err}"
+        );
+        assert_eq!(rig.prompts(), 1);
+        assert!(!seat_path.exists());
+        let attach_out = rig.attach(&[]);
+        assert!(attach_out.contains("ATTACH_BLOCKED"), "{attach_out}");
+        assert!(!hold_file_path(&rig.w).exists());
+        let journal = ConversationRequests::open(&rig.state(), "acme");
+        assert_eq!(journal.status(&b, "r1"), Ok(Some(Receipt::Pending)));
+        fs::write(&seat_path, &saved).unwrap();
+        assert_eq!(
+            rig.launch_logged(),
+            Ok((Some(String::from(TEXT)), String::new()))
+        );
+        fs::write(&seat_path, saved.replace(SESSION, "sess-moved")).unwrap();
+        let (found, err) = rig.launch_logged().unwrap();
+        assert_eq!(found, None);
+        let note = "seat s-000001: its conversation request is refused: its session changed";
+        assert_eq!(err.matches(note).count(), 1, "{err}");
+        assert_eq!(
+            journal.status(&b, "r1"),
+            Ok(Some(Receipt::Refused(Reason::SessionChanged)))
+        );
+    }
+
+    #[test]
+    fn conversation_requests_multi_profile_restoration_during_selection_never_refuses() {
+        let (w, machine_dir, mut machine_host, mut host, mut clock) =
+            setup_machine_policy_world("req-host-multi-race");
+        let (keys, b) = prefer_profile_b(&w, &machine_dir, &mut machine_host, &mut clock);
+        assert_eq!(
+            host.submit_request(&keys.host, (&b, "r1"), TEXT),
+            Ok(Receipt::Pending)
+        );
+        let state_dir = w.xdg[2].join("telar/acme");
+        let seat_path = state_dir.join(format!("seats/{SEAT}.json"));
+        let saved = Arc::new(fs::read(&seat_path).unwrap());
+        let journal = ConversationRequests::open(&state_dir, "acme");
+        for _ in 0..24 {
+            fs::remove_file(&seat_path).unwrap();
+            let barrier = Arc::new(Barrier::new(2));
+            let (b2, p2, bytes) = (Arc::clone(&barrier), seat_path.clone(), Arc::clone(&saved));
+            let restorer = thread::spawn(move || {
+                b2.wait();
+                fs::write(&p2, &*bytes).unwrap();
+            });
+            barrier.wait();
+            let mut err = Vec::new();
+            let res = host.launch_request(&keys.host, SEAT, &mut err);
+            restorer.join().unwrap();
+            assert_eq!(err, b"");
+            match res {
+                Ok(Some(c)) => assert_eq!(c.text, TEXT),
+                Err(e) => assert!(e.starts_with("REQUESTS_BLOCKED"), "{e}"),
+                Ok(None) => panic!("restoring seat state during selection refused request"),
+            }
+            assert_eq!(journal.status(&b, "r1"), Ok(Some(Receipt::Pending)));
+        }
+        let mut final_err = Vec::new();
+        let recovered = host
+            .launch_request(&keys.host, SEAT, &mut final_err)
+            .unwrap()
+            .map(|c| c.text);
+        assert_eq!(recovered, Some(String::from(TEXT)));
+        assert_eq!(final_err, b"");
+    }
+
+    #[test]
+    fn conversation_requests_zero_cap_writer_keeps_notice_and_blocks_until_delivered() {
+        let mut rig = rig("req-host-zero-cap");
+        assert_eq!(rig.submit(&binding(SESSION), "r1"), Ok(Receipt::Pending));
+        write_key(&rig.keys.host, "surface", CHAT, [0x99; 32]);
+        let keys = rig.keys.host.clone();
+        let mut sink = [0_u8; 0];
+        let failed = rig
+            .host()
+            .launch_request(&keys, SEAT, &mut sink.as_mut_slice());
+        assert!(failed.is_err_and(|e| e.starts_with("REQUESTS_BLOCKED")));
+        let raw = fs::read_to_string(rig.state().join(format!("requests/{SEAT}.json"))).unwrap();
+        assert!(!raw.contains(TEXT), "{raw}");
+        assert_eq!(rig.status("r1"), Some(Receipt::Refused(Reason::Revoked)));
+        let attach_out = rig.attach(&[]);
+        assert!(attach_out.contains("ATTACH_BLOCKED"), "{attach_out}");
+        assert!(!hold_file_path(&rig.w).exists());
+        rig.open();
+        let p1 = rig.pass();
+        assert_eq!(p1.matches(REVOKED_NOTE).count(), 1, "{p1}");
+        assert!(!p1.contains(TEXT) && !p1.contains("r1"), "{p1}");
+        let (found, err) = rig.launch_logged().unwrap();
+        assert_eq!(found, None);
+        assert_eq!(err, "");
+        let p2 = rig.pass();
+        assert!(!p2.contains("conversation request is refused"), "{p2}");
+        assert_eq!(rig.prompts(), 2);
+    }
+
+    #[test]
+    fn conversation_requests_readonly_host_log_preserves_refusal_notice_until_restored() {
+        let mut rig = rig("req-host-ro-log");
+        rig.w.telar().args(["resume", "acme"]).assert().code(0);
+        assert_eq!(rig.submit(&binding(SESSION), "r1"), Ok(Receipt::Pending));
+        rig.host = None;
+        let log_path = rig.state().join("host.log");
+        fs::write(&log_path, "").unwrap();
+        let guard = TemporaryMode::set(&log_path, 0o400);
+        let (_, log0) = run_once_cli(&rig, &["host", "--all", "--once"], None);
+        assert_eq!(log0.matches(REVOKED_NOTE).count(), 0, "{log0}");
+        let raw = fs::read_to_string(rig.state().join(format!("requests/{SEAT}.json"))).unwrap();
+        assert!(!raw.contains(TEXT), "{raw}");
+        assert_eq!(rig.status("r1"), Some(Receipt::Refused(Reason::Revoked)));
+        assert_eq!(rig.prompts(), 1);
+        let attach_out = rig.attach(&[]);
+        assert!(attach_out.contains("ATTACH_BLOCKED"), "{attach_out}");
+        drop(guard);
+        let (_, log1) = run_once_cli(&rig, &["host", "--all", "--once"], None);
+        assert_eq!(log1.matches(REVOKED_NOTE).count(), 1, "{log1}");
+        assert!(!log1.contains(TEXT) && !log1.contains("r1"), "{log1}");
+        let (_, log2) = run_once_cli(&rig, &["host", "--all", "--once"], None);
+        assert_eq!(log2.matches(REVOKED_NOTE).count(), 1, "{log2}");
+        assert_eq!(rig.prompts(), 2);
+    }
+
+    #[test]
+    fn conversation_requests_post_rename_sync_failure_on_notice_clear_preserves_single_notice() {
+        let mut rig = rig("req-host-clear-sync");
+        assert_eq!(rig.submit(&binding(SESSION), "r1"), Ok(Receipt::Pending));
+        write_key(&rig.keys.host, "surface", CHAT, [0x99; 32]);
+        let keys = rig.keys.host.clone();
+        let mut writer = FlipModeWriter {
+            inner: Vec::new(),
+            dir: rig.state().join("requests"),
+            guard: None,
+        };
+        let failed = rig.host().launch_request(&keys, SEAT, &mut writer);
+        assert!(failed.is_err_and(|e| e.starts_with("REQUESTS_BLOCKED")));
+        assert!(writer.guard.is_some());
+        rig.open();
+        let blocked = rig.pass();
+        assert!(blocked.contains("REQUESTS_BLOCKED"), "{blocked}");
+        assert!(
+            !blocked.contains("conversation request is refused"),
+            "{blocked}"
+        );
+        assert_eq!(rig.prompts(), 1);
+        drop(writer.guard.take());
+        rig.open();
+        let p1 = rig.pass();
+        let p2 = rig.pass();
+        let all = format!("{}{p1}{p2}", String::from_utf8_lossy(&writer.inner));
+        assert_eq!(all.matches(REVOKED_NOTE).count(), 1, "{all}");
+        assert!(!all.contains(TEXT) && !all.contains("r1"), "{all}");
+        assert_eq!(rig.status("r1"), Some(Receipt::Refused(Reason::Revoked)));
+        assert_eq!(rig.prompts(), 2);
     }
 }

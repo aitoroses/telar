@@ -1,4 +1,4 @@
-use super::attach::pick_session;
+use super::attach::pick_session_from;
 use super::config::HostConfig;
 use super::conversation_auth::{Binding, Credentials, KeyError, Purpose, generation};
 use super::conversation_host::{Keys, admitted};
@@ -8,7 +8,7 @@ use super::conversation_requests::{
 use super::draft::OpenedTrail;
 use super::home::InstallationHome;
 use super::seat_hold::{live_seat_hold, with_trail};
-use super::seat_state::{deferred, is_seat_local};
+use super::seat_state::{deferred, is_seat_local, read_seat_state_opt};
 use std::io::Write;
 use std::path::Path;
 use telar_core::seat::{SeatId, SeatPhase};
@@ -20,13 +20,6 @@ enum Check {
     Unchecked,
     Invalid(Reason),
     Uncertain(String),
-}
-
-fn has_seat_state(home: &InstallationHome, seat: &str) -> bool {
-    let rel = format!("seats/{seat}.json");
-    home.state_files()
-        .and_then(|s| s.probe_exists(&rel).map_err(|e| e.to_string()))
-        .unwrap_or(false)
 }
 
 fn check_key(
@@ -82,19 +75,15 @@ fn current_target(
             return Check::Uncertain(blocked(&b.seat, "its surface authority cannot be checked"));
         }
     };
-    let (profile, session) = match pick_session((cfg, home), t, (&sid, &role)) {
-        Ok(pair) => pair,
-        Err(e) if e.starts_with("STATE_ERROR") => {
-            return Check::Uncertain(blocked(&b.seat, "its seat state is unreadable"));
-        }
-        Err(e)
-            if matches!(scope, Scope::Recheck)
-                && e.starts_with("NO_SESSION")
-                && !has_seat_state(home, &b.seat) =>
-        {
-            return Check::Uncertain(blocked(&b.seat, "its seat state is unreadable"));
-        }
-        Err(_) => return Check::Invalid(Reason::SessionChanged),
+    let unread = || Check::Uncertain(blocked(&b.seat, "its seat state is unreadable"));
+    let Ok(state) = read_seat_state_opt(home, &b.seat) else {
+        return unread();
+    };
+    if matches!(scope, Scope::Recheck) && state.is_none() {
+        return unread();
+    }
+    let Ok((profile, session)) = pick_session_from(cfg, t, (&sid, &role), state.as_ref()) else {
+        return Check::Invalid(Reason::SessionChanged);
     };
     let profile = profile.key();
     if generation(&profile, &session) != b.generation {
@@ -117,17 +106,9 @@ pub(super) fn admit(
     with_trail(t, cfg.spec.cases(), |tr| {
         let target = match current_target((cfg, home, &keys), tr, binding, Scope::Admit) {
             Check::Valid(target) => target,
-            Check::Invalid(r) => {
-                return Err(format!(
-                    "STALE_BINDING: the binding is no longer current ({r:?})"
-                ));
-            }
+            Check::Invalid(r) => return Err(format!("STALE_BINDING: binding not current ({r:?})")),
             Check::Uncertain(err) => return Err(err),
-            Check::Unchecked => {
-                return Err(String::from(
-                    "STALE_BINDING: the binding cannot be verified",
-                ));
-            }
+            Check::Unchecked => return Err(String::from("STALE_BINDING: cannot verify binding")),
         };
         let held = live_seat_hold(tr, home, &sid)?.is_some();
         journal.record((binding, id), &target, text, held.then_some(Reason::Held))
@@ -159,10 +140,7 @@ fn recheck_seat(
             journal.refuse_and_notify(seat, reason, err)?;
             return Ok(None);
         }
-        if live_seat_hold(tr, host.1, &sid)?.is_some() {
-            return Ok(None);
-        }
-        Ok(Some(found))
+        Ok(live_seat_hold(tr, host.1, &sid)?.is_none().then_some(found))
     })
 }
 

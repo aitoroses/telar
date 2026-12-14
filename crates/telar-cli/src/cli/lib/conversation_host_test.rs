@@ -183,7 +183,7 @@ mod tests {
     fn conversation_requests_sync_failure_refusal_recovers_notice_once() {
         use crate::cli::lib::conversation_auth::Binding;
         use crate::cli::lib::conversation_requests::{
-            ConversationRequests, Notice, Reason, Receipt, Target,
+            ConversationRequests, Reason, Receipt, Target,
         };
 
         let root = scratch("conv-req-sync-refusal").unwrap();
@@ -202,7 +202,7 @@ mod tests {
             Ok(Receipt::Pending)
         );
         assert_eq!(
-            journal.refuse_pending_with("s-000001", Reason::SessionChanged, Notice::Emit),
+            journal.refuse_unnotified("s-000001", Reason::SessionChanged),
             Ok(true)
         );
         let req_dir = home.state_dir.join("requests");
@@ -226,6 +226,54 @@ mod tests {
             journal.status(&b, "r1"),
             Ok(Some(Receipt::Refused(Reason::SessionChanged)))
         );
+        let err3 = pass_err(&mut second, &clock);
+        assert!(!err3.contains("conversation request is refused"), "{err3}");
+        assert_eq!(work_recorded(&home), 1);
+    }
+
+    #[test]
+    fn conversation_requests_readonly_requests_dir_does_not_duplicate_notice() {
+        use crate::cli::lib::conversation_auth::Binding;
+        use crate::cli::lib::conversation_requests::{
+            ConversationRequests, Reason, Receipt, Target,
+        };
+
+        let root = scratch("conv-req-ro-dir").unwrap();
+        let (team, home, _) = gated_team(&root, &test_cli_env(&root));
+        let journal = ConversationRequests::open(&home.state_dir, &home.name);
+        let b = Binding {
+            instance: home.name.clone(),
+            surface: "acme/surface/chat/1".into(),
+            seat: "s-000001".into(),
+            generation: "gen-1".into(),
+        };
+        let text = "secret composer payload";
+        let target = Target::new("p", "s", "a");
+        assert_eq!(
+            journal.submit(&b, "r1", &target, text),
+            Ok(Receipt::Pending)
+        );
+        assert_eq!(
+            journal.refuse_unnotified("s-000001", Reason::SessionChanged),
+            Ok(true)
+        );
+        let req_dir = home.state_dir.join("requests");
+        let guard = RestoreMode::set(&req_dir, 0o500);
+        let clock = ManualClock::new(TimestampMs::new(NOW));
+        let mut first = session(&team, &home);
+        let err1 = pass_err(&mut first, &clock);
+        assert!(err1.contains("REQUESTS_BLOCKED"), "{err1}");
+        assert!(!err1.contains("conversation request is refused"), "{err1}");
+        assert_eq!(work_recorded(&home), 0);
+        assert_eq!(journal.reserved("s-000001"), Ok(true));
+        drop(first);
+        drop(guard);
+        let mut second = session(&team, &home);
+        let err2 = pass_err(&mut second, &clock);
+        let note = "seat s-000001: its conversation request is refused: its session changed";
+        assert_eq!(err2.matches(note).count(), 1, "{err2}");
+        assert!(!err2.contains(text) && !err2.contains("r1"), "{err2}");
+        assert_eq!(journal.reserved("s-000001"), Ok(false));
         let err3 = pass_err(&mut second, &clock);
         assert!(!err3.contains("conversation request is refused"), "{err3}");
         assert_eq!(work_recorded(&home), 1);

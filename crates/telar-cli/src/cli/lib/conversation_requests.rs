@@ -5,11 +5,11 @@ use super::seat_state::guard_seat_in;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use telar_powers::files::{
     FilesError, FilesPower, list_private_names, read_durable_private, remove_private,
-    replace_private,
+    replace_private, replace_private_on,
 };
 
 const FORMAT: &str = "telar.conversation-requests/1";
@@ -80,24 +80,12 @@ struct Row {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 enum State {
-    Pending {
-        text: String,
-    },
-    Executing {
-        launch: String,
-    },
-    Settled {
-        launch: String,
-        work: String,
-    },
-    Refused {
-        reason: Reason,
-        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
-        notice: bool,
-    },
-    Indeterminate {
-        launch: String,
-    },
+    Pending { text: String },
+    Executing { launch: String },
+    Settled { launch: String, work: String },
+    Refused { reason: Reason },
+    Refusing { reason: Reason },
+    Indeterminate { launch: String },
 }
 
 fn digest(fields: &[&str]) -> String {
@@ -157,7 +145,7 @@ fn conflict() -> String {
 impl State {
     fn links(&self) -> Vec<&str> {
         match self {
-            Self::Pending { .. } | Self::Refused { .. } => Vec::new(),
+            Self::Pending { .. } | Self::Refused { .. } | Self::Refusing { .. } => Vec::new(),
             Self::Executing { launch } | Self::Indeterminate { launch } => vec![launch],
             Self::Settled { launch, work } => vec![launch, work],
         }
@@ -175,7 +163,7 @@ impl Row {
             State::Pending { .. }
                 | State::Executing { .. }
                 | State::Indeterminate { .. }
-                | State::Refused { notice: true, .. }
+                | State::Refusing { .. }
         )
     }
 
@@ -184,7 +172,7 @@ impl Row {
             State::Pending { .. } => Receipt::Pending,
             State::Executing { .. } => Receipt::Executing,
             State::Settled { work, .. } => Receipt::Settled { work: work.clone() },
-            State::Refused { reason, .. } => Receipt::Refused(*reason),
+            State::Refused { reason } | State::Refusing { reason } => Receipt::Refused(*reason),
             State::Indeterminate { .. } => Receipt::Indeterminate,
         }
     }
@@ -249,12 +237,6 @@ impl Journal {
 
 fn slot(seat: &str) -> String {
     format!("{seat}.json")
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Notice {
-    Silent,
-    Emit,
 }
 
 #[derive(Debug, Clone)]
@@ -375,10 +357,7 @@ impl ConversationRequests {
             || State::Pending {
                 text: text.to_owned(),
             },
-            |reason| State::Refused {
-                reason,
-                notice: false,
-            },
+            |reason| State::Refused { reason },
         );
         let row = Row {
             surface: binding.surface.clone(),
@@ -487,15 +466,14 @@ impl ConversationRequests {
     }
 
     pub fn refuse_pending(&self, seat: &str, reason: Reason) -> Result<bool, String> {
-        self.refuse_pending_with(seat, reason, Notice::Silent)
+        self.refuse_state(seat, State::Refused { reason })
     }
 
-    pub(super) fn refuse_pending_with(
-        &self,
-        seat: &str,
-        reason: Reason,
-        notice: Notice,
-    ) -> Result<bool, String> {
+    pub(super) fn refuse_unnotified(&self, seat: &str, reason: Reason) -> Result<bool, String> {
+        self.refuse_state(seat, State::Refusing { reason })
+    }
+
+    fn refuse_state(&self, seat: &str, next: State) -> Result<bool, String> {
         let _guard = self.guard(seat)?;
         let mut journal = self.load(seat)?;
         let pending = journal
@@ -505,10 +483,7 @@ impl ConversationRequests {
         let Some(row) = pending else {
             return Ok(false);
         };
-        row.state = State::Refused {
-            reason,
-            notice: notice == Notice::Emit,
-        };
+        row.state = next;
         self.store(&journal, 0).map(|()| true)
     }
 
@@ -517,21 +492,25 @@ impl ConversationRequests {
         let mut journal = self.load(seat)?;
         let mut notes = Vec::new();
         for row in &mut journal.requests {
-            if let State::Refused { reason, notice } = &mut row.state
-                && *notice
-            {
-                notes.push(*reason);
-                *notice = false;
+            if let State::Refusing { reason } = row.state {
+                notes.push(reason);
+                row.state = State::Refused { reason };
             }
         }
         if notes.is_empty() {
             return Ok(());
         }
-        self.store(&journal, 0)?;
-        for reason in notes {
-            writeln!(err, "{}", refusal_note(seat, reason)).map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        let text = seal(FORMAT, &journal)?;
+        replace_private_on(&self.files()?, &slot(seat), text.as_bytes(), || {
+            let io = |e: io::Error| FilesError::Io {
+                message: e.to_string(),
+            };
+            for reason in &notes {
+                writeln!(err, "{}", refusal_note(seat, *reason)).map_err(io)?;
+            }
+            err.flush().map_err(io)
+        })
+        .map_err(|_err| blocked(seat, "its journal cannot be written"))
     }
 
     pub(super) fn refuse_and_notify(
@@ -540,7 +519,7 @@ impl ConversationRequests {
         reason: Reason,
         err: &mut impl Write,
     ) -> Result<(), String> {
-        let _ = self.refuse_pending_with(seat, reason, Notice::Emit)?;
+        let _ = self.refuse_unnotified(seat, reason)?;
         self.flush_notices(seat, err)
     }
 

@@ -3,7 +3,7 @@ use core::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use telar_powers::files::HeldLock;
+use telar_powers::files::{FilesError, HeldLock};
 use telar_std::host::SeatRunnerState;
 
 const SEAT_BUSY: &str = "SEAT_BUSY";
@@ -52,6 +52,21 @@ pub(super) fn guard_seat_in(state_dir: &Path, seat: &str) -> Result<SeatGuard, S
     })?;
     HELD.with_borrow_mut(|h| h.insert(key.clone()));
     Ok(SeatGuard(Some((held, key))))
+}
+
+pub(super) fn read_seat_state_opt(
+    home: &InstallationHome,
+    seat: &str,
+) -> Result<Option<SeatRunnerState>, String> {
+    let state = home.state_files()?;
+    let rel = format!("seats/{seat}.json");
+    match state.read_to_string(&rel) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| format!("STATE_ERROR: invalid seat state {rel}: {e}")),
+        Err(FilesError::NotFound { .. }) => Ok(None),
+        Err(_) => Err(format!("STATE_ERROR: unreadable seat state {rel}")),
+    }
 }
 
 pub(super) fn read_held(

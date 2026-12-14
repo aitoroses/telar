@@ -82,3 +82,59 @@ fn durable_replace_sync_failure_after_rename_blocks_recovery_until_dir_syncs() {
         b"two"
     );
 }
+
+#[test]
+fn durable_replace_private_on_guards_delivery_and_post_rename_sync() {
+    use super::replace_private_on;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    let state = scratch("files-durable-on").unwrap();
+    let req = state.join("requests");
+    let power = files_at(&req);
+    replace_private(&power, "s-1.json", b"one").unwrap();
+
+    let called = AtomicUsize::new(0);
+    let armed = FailSync::arm(&state);
+    assert!(
+        replace_private_on(&power, "s-1.json", b"two", || {
+            called.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .is_err()
+    );
+    drop(armed);
+    assert_eq!(called.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        read_durable_private(&power, "s-1.json", 16).unwrap(),
+        b"one"
+    );
+
+    assert!(
+        replace_private_on(&power, "s-1.json", b"two", || {
+            Err(FilesError::Io {
+                message: String::from("sink failed"),
+            })
+        })
+        .is_err()
+    );
+    assert_eq!(
+        read_durable_private(&power, "s-1.json", 16).unwrap(),
+        b"one"
+    );
+
+    let armed = FailSync::arm(&req);
+    assert!(
+        replace_private_on(&power, "s-1.json", b"two", || {
+            called.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .is_err()
+    );
+    assert_eq!(called.load(Ordering::SeqCst), 1);
+    assert!(read_durable_private(&power, "s-1.json", 16).is_err());
+    drop(armed);
+    assert_eq!(
+        read_durable_private(&power, "s-1.json", 16).unwrap(),
+        b"two"
+    );
+}
