@@ -1,4 +1,5 @@
 use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, Ordering};
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
@@ -30,15 +31,18 @@ pub(super) trait InotifyBackend {
     fn remove_watch(&mut self, wd: i32) -> Result<(), Errno>;
     fn try_read_event(&mut self) -> Result<Option<RawInotifyEvent>, Errno>;
     fn has_buffered(&self) -> bool;
+    fn stop_requested(&self) -> bool;
     fn poll_wait(&mut self) -> Result<PollOutcome, Errno>;
 }
 
 pub(super) struct StopSignal {
+    flag: Arc<AtomicBool>,
     fd: Arc<OwnedFd>,
 }
 
 impl StopSignal {
     pub(super) fn notify(&self) {
+        self.flag.store(true, Ordering::Release);
         let one = 1_u64.to_ne_bytes();
         if write(&self.fd, &one).is_err() {}
     }
@@ -46,6 +50,7 @@ impl StopSignal {
 
 pub(super) struct RealInotify {
     inotify_fd: OwnedFd,
+    stop_flag: Arc<AtomicBool>,
     stop_fd: Arc<OwnedFd>,
     buffered: VecDeque<RawInotifyEvent>,
 }
@@ -53,12 +58,15 @@ pub(super) struct RealInotify {
 impl RealInotify {
     pub(super) fn new() -> Result<(Self, StopSignal), Errno> {
         let inotify_fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)?;
+        let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_fd = Arc::new(eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC)?);
         let signal = StopSignal {
+            flag: Arc::clone(&stop_flag),
             fd: Arc::clone(&stop_fd),
         };
         let backend = Self {
             inotify_fd,
+            stop_flag,
             stop_fd,
             buffered: VecDeque::new(),
         };
@@ -79,6 +87,18 @@ impl RealInotify {
             self.buffered.push_back(convert_event(&ev));
         }
         Ok(())
+    }
+
+    fn poll_result(&self, fds: &[PollFd<'_>; 2]) -> PollOutcome {
+        if self.stop_requested()
+            || fds
+                .get(1)
+                .is_some_and(|fd| fd.revents().contains(PollFlags::IN))
+        {
+            PollOutcome::StopRequested
+        } else {
+            PollOutcome::Ready
+        }
     }
 }
 
@@ -115,7 +135,14 @@ impl InotifyBackend for RealInotify {
         !self.buffered.is_empty()
     }
 
+    fn stop_requested(&self) -> bool {
+        self.stop_flag.load(Ordering::Acquire)
+    }
+
     fn poll_wait(&mut self) -> Result<PollOutcome, Errno> {
+        if self.stop_requested() {
+            return Ok(PollOutcome::StopRequested);
+        }
         if !self.buffered.is_empty() {
             return Ok(PollOutcome::Ready);
         }
@@ -126,21 +153,13 @@ impl InotifyBackend for RealInotify {
                 PollFd::new(&stop_fd, PollFlags::IN),
             ];
             match poll(&mut fds, None) {
-                Ok(_) => return Ok(poll_result(&fds)),
+                Ok(_) => return Ok(self.poll_result(&fds)),
+                Err(Errno::INTR) if self.stop_requested() => {
+                    return Ok(PollOutcome::StopRequested);
+                }
                 Err(Errno::INTR) => {}
                 Err(err) => return Err(err),
             }
         }
-    }
-}
-
-fn poll_result(fds: &[PollFd<'_>; 2]) -> PollOutcome {
-    if fds
-        .get(1)
-        .is_some_and(|fd| fd.revents().contains(PollFlags::IN))
-    {
-        PollOutcome::StopRequested
-    } else {
-        PollOutcome::Ready
     }
 }

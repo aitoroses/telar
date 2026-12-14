@@ -85,7 +85,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
         let count = self.quarantined_wds.entry(wd).or_insert(0);
         *count = count.saturating_add(1);
         let parent_id = self.detach_from_parent(node_id);
-        self.retire_one(node_id, RetirePolicy::KeepWatch);
+        self.schedule_retire(node_id, RetirePolicy::KeepWatch);
         if let Some(pid) = parent_id {
             self.mark_dirty(pid);
         }
@@ -114,7 +114,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             }
             VerifyOutcome::ReplacedOrGone => {
                 let parent_id = self.detach_from_parent(node_id);
-                self.retire_one(node_id, RetirePolicy::RemoveWatch);
+                self.schedule_retire(node_id, RetirePolicy::RemoveWatch);
                 if let Some(pid) = parent_id {
                     self.mark_dirty(pid);
                 }
@@ -141,7 +141,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             {
                 node.children.remove(name);
             }
-            self.retire_one(child_id, RetirePolicy::RemoveWatch);
+            self.schedule_retire(child_id, RetirePolicy::RemoveWatch);
             self.mark_dirty(node_id);
         }
         if ev.flags.intersects(STRUCTURAL_INBOUND) && (is_dir || named_child.is_some()) {

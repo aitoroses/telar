@@ -97,10 +97,7 @@ pub(super) mod tests {
         engine
             .nodes
             .values()
-            .map(|node| {
-                let meta = fs::metadata(&node.abs).unwrap();
-                (meta.dev(), meta.ino())
-            })
+            .map(|node| node.identity.dev_ino())
             .collect()
     }
 
@@ -119,6 +116,51 @@ pub(super) mod tests {
     pub(in super::super) fn dir_dev_ino(path: &Path) -> (u64, u64) {
         let meta = fs::metadata(path).unwrap();
         (meta.dev(), meta.ino())
+    }
+
+    pub(in super::super) struct RecordingBackend {
+        pub(in super::super) inner: RealInotify,
+        pub(in super::super) recorded: Vec<RawInotifyEvent>,
+    }
+
+    impl RecordingBackend {
+        pub(in super::super) fn new() -> Self {
+            let (inner, _stop) = RealInotify::new().unwrap();
+            Self {
+                inner,
+                recorded: Vec::new(),
+            }
+        }
+    }
+
+    impl InotifyBackend for RecordingBackend {
+        fn add_watch(&mut self, path: &Path, flags: WatchFlags) -> Result<i32, Errno> {
+            self.inner.add_watch(path, flags)
+        }
+
+        fn remove_watch(&mut self, wd: i32) -> Result<(), Errno> {
+            self.inner.remove_watch(wd)
+        }
+
+        fn try_read_event(&mut self) -> Result<Option<RawInotifyEvent>, Errno> {
+            let ev = self.inner.try_read_event()?;
+            if let Some(ref item) = ev {
+                self.recorded.push(item.clone());
+            }
+            Ok(ev)
+        }
+
+        fn has_buffered(&self) -> bool {
+            self.inner.has_buffered()
+        }
+
+        fn stop_requested(&self) -> bool {
+            self.inner.stop_requested()
+        }
+
+        fn poll_wait(&mut self) -> Result<PollOutcome, Errno> {
+            self.inner.poll_wait()
+        }
     }
 
     struct FaultBackend {
@@ -164,6 +206,10 @@ pub(super) mod tests {
 
         fn has_buffered(&self) -> bool {
             !self.injected_events.is_empty() || self.inner.has_buffered()
+        }
+
+        fn stop_requested(&self) -> bool {
+            self.inner.stop_requested()
         }
 
         fn poll_wait(&mut self) -> Result<PollOutcome, Errno> {
@@ -312,22 +358,7 @@ pub(super) mod tests {
         BesideDenial,
     }
 
-    fn verify_burst_scenario(tag: &str, branch: &str, mode: BurstMode) {
-        let dir = scratch(tag).unwrap();
-        let root = dir.canonicalize().unwrap();
-        let outside = scratch(&format!("{tag}-out")).unwrap();
-        let parent = root.join(branch);
-        fs::create_dir_all(&parent).unwrap();
-        let mut guard = ModeGuard::new();
-        if mode == BurstMode::BesideDenial {
-            let locked = root.join("allowed/locked");
-            fs::create_dir_all(&locked).unwrap();
-            guard.lock(&locked, 0o300);
-        }
-
-        let (mut engine, rx, _sticky) = real_engine(&root);
-        engine.initialize().unwrap();
-
+    fn seed_burst_300_dirs(parent: &Path, outside: &Path) -> (Vec<PathBuf>, PathBuf) {
         let mut expected_dirs = Vec::with_capacity(303);
         for i in 1..=300 {
             let sub = parent.join(format!("d{i:03}"));
@@ -341,10 +372,67 @@ pub(super) mod tests {
         expected_dirs.push(moved_dst.clone());
         expected_dirs.push(moved_dst.join("nest-a"));
         expected_dirs.push(moved_dst.join("nest-a/nest-b"));
+        (expected_dirs, moved_dst)
+    }
 
-        engine.drain_events_bounded().unwrap();
-        assert!(engine.metrics.events_ingested > 0);
-        assert!(engine.dirty_queue.len() <= 2);
+    type RecordingEngine = Engine<RecordingBackend, fn(&Path) -> bool>;
+
+    fn drain_and_assert_burst_queued(engine: &mut RecordingEngine) {
+        for _ in 0..16 {
+            let before = engine.metrics.events_ingested;
+            engine.drain_events_bounded().unwrap();
+            if engine.metrics.events_ingested == before {
+                break;
+            }
+        }
+        let queued_names: BTreeSet<String> = engine
+            .backend
+            .recorded
+            .iter()
+            .filter_map(|ev| {
+                ev.name
+                    .as_deref()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
+            })
+            .collect();
+        for i in 1..=300 {
+            let want = format!("d{i:03}");
+            assert!(
+                queued_names.contains(&want),
+                "missing queued arrival {want} before reconciliation"
+            );
+        }
+        assert!(queued_names.contains("moved-in"));
+        assert_eq!(engine.dirty_queue.len(), 1);
+    }
+
+    fn verify_burst_scenario(tag: &str, branch: &str, mode: BurstMode) {
+        let dir = scratch(tag).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let outside = scratch(&format!("{tag}-out")).unwrap();
+        let parent = root.join(branch);
+        fs::create_dir_all(&parent).unwrap();
+        let mut guard = ModeGuard::new();
+        if mode == BurstMode::BesideDenial {
+            let locked = root.join("allowed/locked");
+            fs::create_dir_all(&locked).unwrap();
+            guard.lock(&locked, 0o300);
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let policy: fn(&Path) -> bool = allow_under_allowed;
+        let mut engine = Engine::new(
+            RecordingBackend::new(),
+            root,
+            PathBuf::new(),
+            policy,
+            WatchSink::new(tx, Arc::new(Mutex::new(None))),
+        );
+        engine.initialize().unwrap();
+
+        let (expected_dirs, moved_dst) = seed_burst_300_dirs(&parent, &outside);
+        drain_and_assert_burst_queued(&mut engine);
 
         drain_engine(&mut engine);
         assert_eq!(engine.sub_state, SubState::Active);

@@ -1,15 +1,20 @@
 #[cfg(test)]
 mod tests {
     use super::super::super::cursor::{CursorOp, DenialContext, classify_denial};
+    use super::super::backend::RawInotifyEvent;
+    use super::super::engine::Engine;
     use super::super::linux_test::tests::{
-        ModeGuard, allow_under_allowed, dir_dev_ino, drain_engine, real_engine, watched_identities,
+        ModeGuard, RecordingBackend, allow_under_allowed, dir_dev_ino, drain_engine, drain_rx,
+        real_engine, watched_identities,
     };
-    use core::slice;
+    use super::super::{WatchChange, WatchSignal, WatchSink};
+    use rustix::fs::inotify::ReadFlags;
     use std::collections::BTreeSet;
     use std::ffi::OsStr;
-    use std::fs;
+    use std::fs::{self, File, OpenOptions};
     use std::io::ErrorKind;
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, mpsc};
     use telar_scratch::scratch;
 
     fn assert_all_marked(
@@ -170,6 +175,89 @@ mod tests {
         assert!(err.contains("d300"), "{err}");
     }
 
+    fn assert_causal_probe_delivery(
+        events: &[RawInotifyEvent],
+        expected_wd: Option<i32>,
+        probe_name: &OsStr,
+        wakes: &[WatchChange],
+    ) -> Result<(), String> {
+        let Some(wd) = expected_wd else {
+            return Err(String::from("missing watch descriptor for probe directory"));
+        };
+        let matched = events.iter().any(|ev| {
+            ev.wd == wd
+                && ev.flags.intersects(ReadFlags::MODIFY | ReadFlags::ATTRIB)
+                && ev.name.as_deref() == Some(probe_name)
+        });
+        if !matched {
+            return Err(String::from(
+                "wake arrived without matching probe directory event",
+            ));
+        }
+        if wakes.is_empty() {
+            return Err(String::from("matching event produced no consumer wake"));
+        }
+        Ok(())
+    }
+
+    type RecordingEngine = Engine<RecordingBackend, fn(&Path) -> bool>;
+
+    fn wd_for_rel(engine: &RecordingEngine, rel: &str) -> Option<i32> {
+        engine
+            .nodes
+            .values()
+            .find(|n| n.rel == Path::new(rel))
+            .map(|n| n.wd)
+    }
+
+    fn assert_unrelated_write_rejected(
+        engine: &mut RecordingEngine,
+        rx: &mpsc::Receiver<WatchSignal>,
+        sibling_file: &Path,
+        deeper_wd: Option<i32>,
+    ) -> String {
+        engine.backend.recorded.clear();
+        fs::write(sibling_file, b"noise").unwrap();
+        drain_engine(engine);
+        let wakes = drain_rx(rx);
+        assert_eq!(wakes, vec![WatchChange::Dir]);
+        assert_causal_probe_delivery(
+            &engine.backend.recorded,
+            deeper_wd,
+            OsStr::new("probe.bin"),
+            &wakes,
+        )
+        .unwrap_err()
+    }
+
+    fn assert_probe_set_len_passes(
+        engine: &mut RecordingEngine,
+        rx: &mpsc::Receiver<WatchSignal>,
+        deeper: &Path,
+        deeper_wd: Option<i32>,
+    ) {
+        engine.backend.recorded.clear();
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(deeper.join("probe.bin"))
+            .unwrap();
+        probe.set_len(1_000_000).unwrap();
+        drain_engine(engine);
+        let probe_wakes = drain_rx(rx);
+        assert!(
+            assert_causal_probe_delivery(
+                &engine.backend.recorded,
+                deeper_wd,
+                OsStr::new("probe.bin"),
+                &probe_wakes,
+            )
+            .is_ok()
+        );
+        drop(probe);
+        assert!(assert_all_marked(&watched_identities(engine), &[deeper.to_path_buf()]).is_ok());
+    }
+
     #[test]
     fn control_late_unrelated_event_cannot_satisfy_causal_oracle() {
         let dir = scratch("ctl-late-unrelated").unwrap();
@@ -179,25 +267,51 @@ mod tests {
         let sibling = root.join("allowed/sibling");
         fs::create_dir_all(&deeper).unwrap();
         fs::create_dir_all(&sibling).unwrap();
+        File::create(deeper.join("probe.bin")).unwrap();
 
         let mut guard = ModeGuard::new();
         guard.lock(&locked, 0o300);
         verify_fixture_denial(&locked, &deeper, 0o300).unwrap();
 
-        let (mut engine, _rx, _sticky) = real_engine(&root);
+        let (tx, rx) = mpsc::channel();
+        let policy: fn(&Path) -> bool = allow_under_allowed;
+        let mut engine = Engine::new(
+            RecordingBackend::new(),
+            root,
+            PathBuf::new(),
+            policy,
+            WatchSink::new(tx, Arc::new(Mutex::new(None))),
+        );
         engine.initialize().unwrap();
+        drop(drain_rx(&rx));
+
+        let deeper_rel = "allowed/locked/nested/deeper";
+        let deeper_wd_before = wd_for_rel(&engine, deeper_rel);
+        let err_before = assert_unrelated_write_rejected(
+            &mut engine,
+            &rx,
+            &sibling.join("late-unrelated.bin"),
+            deeper_wd_before,
+        );
+        assert!(
+            err_before.contains("missing watch descriptor"),
+            "{err_before}"
+        );
+
         guard.restore();
-
-        let before_reconcile = watched_identities(&engine);
-        let sibling_id = dir_dev_ino(&sibling);
-        let deeper_id = dir_dev_ino(&deeper);
-        assert!(before_reconcile.contains(&sibling_id));
-        assert!(!before_reconcile.contains(&deeper_id));
-        assert!(assert_all_marked(&before_reconcile, slice::from_ref(&deeper)).is_err());
-
         drain_engine(&mut engine);
-        let after_reconcile = watched_identities(&engine);
-        assert!(assert_all_marked(&after_reconcile, slice::from_ref(&deeper)).is_ok());
+        drop(drain_rx(&rx));
+        let deeper_wd = wd_for_rel(&engine, deeper_rel);
+        assert!(deeper_wd.is_some());
+
+        let err_after = assert_unrelated_write_rejected(
+            &mut engine,
+            &rx,
+            &sibling.join("still-unrelated.bin"),
+            deeper_wd,
+        );
+        assert!(err_after.contains("without matching probe"), "{err_after}");
+        assert_probe_set_len_passes(&mut engine, &rx, &deeper, deeper_wd);
     }
 
     #[test]

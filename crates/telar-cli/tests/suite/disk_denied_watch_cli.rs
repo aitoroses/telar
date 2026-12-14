@@ -8,7 +8,9 @@ mod tests {
         json_u64, seed_seat_temp, setup_watch_pair, wait_watcher_idle,
     };
     #[cfg(target_os = "linux")]
-    use crate::disk_denied_cli::tests::{dir_sdev_ino, watched_dev_inodes};
+    use crate::disk_denied_cli::tests::{
+        dir_sdev_ino, wait_linux_watcher_idle, watched_dev_inodes,
+    };
     use core::slice;
     use serde_json::Value;
     use std::fs::{self, File, OpenOptions};
@@ -99,6 +101,9 @@ mod tests {
 
     fn wait_ready(watcher: &WatchChild, required_dirs: &[PathBuf]) {
         wait_pid_watches_all(watcher.pid(), required_dirs);
+        #[cfg(target_os = "linux")]
+        wait_linux_watcher_idle(watcher.pid());
+        #[cfg(not(target_os = "linux"))]
         wait_watcher_idle(watcher.pid());
         #[cfg(target_os = "linux")]
         assert!(
@@ -159,9 +164,6 @@ mod tests {
         let probe = open_probe(depth);
         wait_ready(watcher, all_depths);
 
-        probe.set_len(128).unwrap();
-        wait_ready(watcher, all_depths);
-
         probe.set_len(1_000_000).unwrap();
         let crossed = watcher.read_frame();
         assert_eq!(watcher.pid(), pid_before);
@@ -177,6 +179,20 @@ mod tests {
         let back = watcher.read_frame();
         assert_eq!(watcher.pid(), pid_before);
         assert_instance_exact_disk(&back, instance_name, expected_exact, &Value::Bool(false));
+        drop(probe);
+    }
+
+    fn assert_below_budget_write_suppressed(
+        watcher: &WatchChild,
+        depth: &Path,
+        all_depths: &[PathBuf],
+    ) {
+        let probe = open_probe(depth);
+        wait_ready(watcher, all_depths);
+        probe.set_len(128).unwrap();
+        wait_ready(watcher, all_depths);
+        probe.set_len(0).unwrap();
+        wait_ready(watcher, all_depths);
         drop(probe);
     }
 
@@ -312,6 +328,7 @@ mod tests {
         for depth in &depths {
             assert_isolated_depth_crossing(&mut watcher, "alpha", depth, &depths, expected_exact);
         }
+        assert_below_budget_write_suppressed(&watcher, &depths[2], &depths);
         watcher.stop();
     }
 
@@ -647,9 +664,13 @@ mod tests {
             first["instances"][0]["disk"]["overBudget"],
             Value::Bool(true)
         );
-        wait_watcher_idle(pid);
-
+        wait_ready(&watcher, slice::from_ref(&burst_root));
+        #[cfg(target_os = "linux")]
+        let stop_guard = ChildStopGuard::stop(pid);
         let (dirs, moved_leaf) = seed_burst_300_and_moved_subtree(&env, &burst_root);
+        assert_eq!(dirs.len(), 303);
+        #[cfg(target_os = "linux")]
+        stop_guard.resume();
         let expected_base = if denial == BurstDenial::BesideDenial {
             expected_partial
         } else {
@@ -695,16 +716,32 @@ mod tests {
         run_cli_burst_case("cli-burst-ord-denied", BurstPlacement::OrdinaryBesideDenial);
     }
 
+    #[cfg(target_os = "linux")]
+    fn assert_restored_single_depth(
+        watcher: &mut WatchChild,
+        pid: u32,
+        probe_dir: &Path,
+        required: &[PathBuf],
+        expected_exact: u64,
+    ) {
+        let restored = watcher.read_frame_until(|d| d["instances"][0].get("disk").is_some());
+        assert_eq!(watcher.pid(), pid);
+        assert_instance_exact_disk(&restored, "alpha", expected_exact, &Value::Bool(false));
+        assert_isolated_depth_crossing(watcher, "alpha", probe_dir, required, expected_exact);
+    }
+
     #[test]
     fn status_denied_watch_queued_arrival_then_search_removal_recovers_on_same_pid() {
         let (env, locked, expected_partial, expected_exact) =
             setup_watch_pair("cli-watch-queued-chmod", 500_000);
-        let inner = locked.join("new");
+        let nested = locked.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let inner = nested.join("new");
         let mut watcher = env.spawn_status_watch(&["status", "--all", "--watch", "--json"]);
         let pid = watcher.pid();
         let first = watcher.read_frame();
         assert_instance_exact_disk(&first, "alpha", expected_exact, &Value::Bool(false));
-        wait_ready(&watcher, slice::from_ref(&locked));
+        wait_ready(&watcher, &[locked.clone(), nested.clone()]);
 
         let mut guard = ModeGuard::new();
         #[cfg(target_os = "linux")]
@@ -712,14 +749,13 @@ mod tests {
         fs::create_dir(&inner).unwrap();
         File::create(inner.join("probe.bin")).unwrap();
         guard.lock(&locked, 0o400);
-        assert_denial_mode(&locked, &inner, 0o400);
+        assert_denial_mode(&locked, &nested, 0o400);
         #[cfg(target_os = "linux")]
         stop_guard.resume();
 
         let partial =
             watcher.read_frame_until(|d| d["instances"][0].get("diskLowerBound").is_some());
         assert_partial_with_healthy_beta(&partial, expected_partial, 2);
-
         answer_manual_case(&env, "beta", "c-000001");
         let after_beta = watcher
             .read_frame_until(|d| d["yourTurn"].as_array().is_some_and(|rows| rows.len() == 1));
@@ -727,19 +763,13 @@ mod tests {
 
         guard.restore_all();
         #[cfg(target_os = "linux")]
-        {
-            let restored = watcher.read_frame_until(|d| d["instances"][0].get("disk").is_some());
-            assert_eq!(watcher.pid(), pid);
-            assert_instance_exact_disk(&restored, "alpha", expected_exact, &Value::Bool(false));
-            let required = vec![locked.clone(), inner.clone()];
-            assert_isolated_depth_crossing(
-                &mut watcher,
-                "alpha",
-                &inner,
-                &required,
-                expected_exact,
-            );
-        }
+        assert_restored_single_depth(
+            &mut watcher,
+            pid,
+            &inner,
+            &[locked, nested, inner.clone()],
+            expected_exact,
+        );
         #[cfg(not(target_os = "linux"))]
         let _ = (pid, &inner);
         watcher.stop();

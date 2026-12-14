@@ -25,6 +25,8 @@ mod engine;
 #[cfg(target_os = "linux")]
 mod engine_events;
 #[cfg(target_os = "linux")]
+mod engine_scan;
+#[cfg(target_os = "linux")]
 mod handle;
 #[cfg(not(target_os = "linux"))]
 mod non_linux;
@@ -712,6 +714,8 @@ mod tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod linux_controls_test;
+#[cfg(all(test, target_os = "linux"))]
+mod linux_reconcile_test;
 #[cfg(all(test, target_os = "linux"))]
 mod linux_test;
 #[cfg(all(test, not(target_os = "linux")))]

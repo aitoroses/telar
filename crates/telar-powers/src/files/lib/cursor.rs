@@ -12,6 +12,8 @@ pub(super) enum CursorOp {
     OpenDir,
     ReadEntry,
     EntryMetadata,
+    #[cfg(target_os = "linux")]
+    SearchProbe,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +48,8 @@ pub(super) fn classify_denial(
     }
     let allowed = match (ctx.op, ctx.component) {
         (CursorOp::OpenDir | CursorOp::ReadEntry, None) => allow_denied(ctx.parent_rel),
+        #[cfg(target_os = "linux")]
+        (CursorOp::SearchProbe, _) => allow_denied(ctx.parent_rel),
         (CursorOp::OpenDir | CursorOp::ReadEntry | CursorOp::EntryMetadata, Some(name)) => {
             allow_denied(ctx.parent_rel)
                 || (allow_denied(&ctx.parent_rel.join(name)) && parent_searchable())

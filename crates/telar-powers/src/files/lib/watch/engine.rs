@@ -1,17 +1,15 @@
-use super::super::cursor::{CursorItem, DirCursor, OpenCursor, ScopedDenial};
+use super::super::cursor::{DirCursor, OpenCursor, ScopedDenial};
 use super::super::{FileIdentity, FilesError};
 use super::WatchSink;
 use super::anchor::{
-    ChildPinMode, PinMode, PinOutcome, PinnedDir, VerifyOutcome, allow_child_denial_fd, errno_io,
-    is_permission_denied, is_searchable_fd, pin_dir_from_root, pin_direct_child,
-    verify_node_anchor,
+    PinMode, PinOutcome, PinnedDir, SearchProbe, VerifyOutcome, errno_io, pin_dir_from_root,
+    probe_searchable_fd, verify_node_anchor,
 };
 use super::backend::{InotifyBackend, PollOutcome};
-use core::mem;
 use rustix::fs::inotify::WatchFlags;
 use rustix::io::Errno;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ffi::{OsStr, OsString};
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 pub(super) const EVENT_BUDGET: usize = 64;
@@ -42,6 +40,13 @@ pub(super) enum BranchState {
     Dirty,
     Blocked,
     Retired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CoverageState {
+    Pending,
+    Blocked,
+    Complete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,9 +81,10 @@ pub(super) enum RetirePolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RecheckPolicy {
-    AllowOnce,
-    NoRetry,
+pub(super) enum ScanBlockState {
+    Clear,
+    SawBlocked,
+    SawIncompleteChild,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -104,35 +110,37 @@ pub(super) struct WatchNode {
     pub(super) identity: FileIdentity,
     pub(super) generation: u64,
     pub(super) state: BranchState,
+    pub(super) coverage: CoverageState,
     pub(super) dirty_gen: u64,
     pub(super) scanned_gen: u64,
+    pub(super) last_seen_epoch: u64,
     pub(super) pending: PendingState,
     pub(super) frontier: BlockedFrontier,
     pub(super) children: BTreeMap<OsString, NodeId>,
 }
 
-enum ScanPhase {
+pub(super) enum ScanPhase {
     Listing { cursor: DirCursor },
-    SweepingStale { stale: VecDeque<OsString> },
+    SweepingStale { after: Option<OsString> },
 }
 
 pub(super) struct ActiveScan {
     pub(super) node_id: NodeId,
     pub(super) generation: u64,
     pub(super) target_gen: u64,
-    pub(super) prior_state: BranchState,
-    pinned: PinnedDir,
-    remaining_stale: BTreeSet<OsString>,
-    saw_blocked: bool,
-    phase: ScanPhase,
+    pub(super) scan_epoch: u64,
+    pub(super) identity: FileIdentity,
+    pub(super) rel: PathBuf,
+    pub(super) pinned: PinnedDir,
+    pub(super) block_state: ScanBlockState,
+    pub(super) phase: ScanPhase,
 }
 
 struct ScanStart {
     node_id: NodeId,
     generation: u64,
     target_gen: u64,
-    prior_state: BranchState,
-    remaining_stale: BTreeSet<OsString>,
+    identity: FileIdentity,
     abs: PathBuf,
     rel: PathBuf,
 }
@@ -144,14 +152,7 @@ pub(super) struct NewNode {
     pub(super) rel: PathBuf,
     pub(super) abs: PathBuf,
     pub(super) identity: FileIdentity,
-}
-
-struct ChildMeta<'a> {
-    parent_id: NodeId,
-    name: &'a OsStr,
-    abs: &'a Path,
-    rel: &'a Path,
-    identity: FileIdentity,
+    pub(super) last_seen_epoch: u64,
 }
 
 pub(super) struct Engine<B, F> {
@@ -164,6 +165,7 @@ pub(super) struct Engine<B, F> {
     pub(super) sub_state: SubState,
     pub(super) next_node_id: u64,
     pub(super) next_generation: u64,
+    pub(super) next_scan_epoch: u64,
     pub(super) root_id: Option<NodeId>,
     pub(super) nodes: BTreeMap<NodeId, WatchNode>,
     pub(super) wd_to_node: BTreeMap<i32, NodeId>,
@@ -193,6 +195,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             sub_state: SubState::Active,
             next_node_id: 1,
             next_generation: 1,
+            next_scan_epoch: 1,
             root_id: None,
             nodes: BTreeMap::new(),
             wd_to_node: BTreeMap::new(),
@@ -206,28 +209,19 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
     }
 
     pub(super) fn initialize(&mut self) -> Result<(), FilesError> {
-        let pinned = match pin_dir_from_root(
-            &self.canonical_root,
-            &self.start_rel,
-            &self.allow_denied,
-            PinMode::StrictRoot,
-        )? {
-            PinOutcome::Pinned(pinned) => pinned,
-            PinOutcome::Disappeared => {
+        let pinned = self.pin_strict_root()?;
+        match probe_searchable_fd(pinned.as_fd(), &self.start_rel, &|_| false)? {
+            SearchProbe::Searchable => {}
+            SearchProbe::Disappeared => {
                 return Err(FilesError::NotFound {
                     path: self.start_rel.display().to_string(),
                 });
             }
-            PinOutcome::ScopedDenied(_) => {
+            SearchProbe::ScopedDenied(_) => {
                 return Err(FilesError::Io {
-                    message: String::from("watch root directory is not accessible"),
+                    message: String::from("watch root directory is not searchable"),
                 });
             }
-        };
-        if !is_searchable_fd(pinned.as_fd()) {
-            return Err(FilesError::Io {
-                message: String::from("watch root directory is not searchable"),
-            });
         }
         let wd = self
             .backend
@@ -245,12 +239,30 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             rel: self.start_rel.clone(),
             abs: start_abs,
             identity: pinned.identity(),
+            last_seen_epoch: 0,
         });
         self.root_id = Some(root_id);
         self.mark_dirty(root_id);
         self.run_initial_cut()?;
         self.phase = InitPhase::Live;
         Ok(())
+    }
+
+    fn pin_strict_root(&self) -> Result<PinnedDir, FilesError> {
+        match pin_dir_from_root(
+            &self.canonical_root,
+            &self.start_rel,
+            &self.allow_denied,
+            PinMode::StrictRoot,
+        )? {
+            PinOutcome::Pinned(pinned) => Ok(pinned),
+            PinOutcome::Disappeared => Err(FilesError::NotFound {
+                path: self.start_rel.display().to_string(),
+            }),
+            PinOutcome::ScopedDenied(_) => Err(FilesError::Io {
+                message: String::from("watch root directory is not accessible"),
+            }),
+        }
     }
 
     fn run_initial_cut(&mut self) -> Result<(), FilesError> {
@@ -277,7 +289,13 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
 
     pub(super) fn run_loop(&mut self) {
         while self.sub_state == SubState::Active {
+            if self.backend.stop_requested() {
+                return;
+            }
             if !self.has_pending_work() && !self.wait_for_events() {
+                return;
+            }
+            if self.backend.stop_requested() {
                 return;
             }
             if let Err(err) = self.step_turn() {
@@ -320,11 +338,13 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
     pub(super) fn step_reconciliation(&mut self) -> Result<(), FilesError> {
         let mut budget = STEP_BUDGET;
         budget = self.process_retire_queue(budget);
-        self.refill_active_scans()?;
+        self.refill_active_scans(&mut budget)?;
         if budget == 0 {
+            self.sync_cursor_metrics();
             return Ok(());
         }
         let Some(mut scan) = self.active_scans.pop_front() else {
+            self.sync_cursor_metrics();
             return Ok(());
         };
         let keep = self.advance_scan(&mut scan, budget)?;
@@ -335,7 +355,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
         Ok(())
     }
 
-    fn sync_cursor_metrics(&mut self) {
+    pub(super) fn sync_cursor_metrics(&mut self) {
         self.metrics.active_cursors = self.active_scans.len();
         self.metrics.active_cursors_high_water = self
             .metrics
@@ -349,29 +369,57 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
             let Some(node_id) = self.retire_queue.pop_front() else {
                 break;
             };
-            budget = budget.saturating_sub(1);
-            self.retire_one(node_id, RetirePolicy::RemoveWatch);
+            budget = self.retire_step(node_id, budget);
         }
         self.sync_cursor_metrics();
         budget
     }
 
-    pub(super) fn retire_one(&mut self, node_id: NodeId, policy: RetirePolicy) {
-        let Some(mut node) = self.nodes.remove(&node_id) else {
-            return;
-        };
-        node.state = BranchState::Retired;
-        self.record_transition();
-        self.active_scans.retain(|scan| scan.node_id != node_id);
-        if self.wd_to_node.get(&node.wd) == Some(&node_id) {
-            self.wd_to_node.remove(&node.wd);
-            if policy == RetirePolicy::RemoveWatch {
-                self.remove_and_quarantine(node.wd);
-            }
-        }
-        for (_, child_id) in node.children {
+    fn retire_step(&mut self, node_id: NodeId, mut budget: usize) -> usize {
+        self.detach_watch_for_retirement(node_id, RetirePolicy::RemoveWatch);
+        while budget > 0 {
+            let next_child = self
+                .nodes
+                .get_mut(&node_id)
+                .and_then(|node| node.children.pop_first().map(|(_, child)| child));
+            let Some(child_id) = next_child else {
+                self.nodes.remove(&node_id);
+                return budget.saturating_sub(1);
+            };
+            budget = budget.saturating_sub(1);
             self.retire_queue.push_back(child_id);
         }
+        if self.nodes.contains_key(&node_id) {
+            self.retire_queue.push_front(node_id);
+        }
+        budget
+    }
+
+    pub(super) fn schedule_retire(&mut self, node_id: NodeId, policy: RetirePolicy) {
+        self.detach_watch_for_retirement(node_id, policy);
+        self.retire_queue.push_back(node_id);
+    }
+
+    fn detach_watch_for_retirement(&mut self, node_id: NodeId, policy: RetirePolicy) {
+        let Some((wd, already_retired)) = self.nodes.get_mut(&node_id).map(|node| {
+            let was = node.state == BranchState::Retired;
+            node.state = BranchState::Retired;
+            node.pending = PendingState::Idle;
+            (node.wd, was)
+        }) else {
+            return;
+        };
+        if !already_retired {
+            self.record_transition();
+        }
+        self.active_scans.retain(|scan| scan.node_id != node_id);
+        if self.wd_to_node.get(&wd) == Some(&node_id) {
+            self.wd_to_node.remove(&wd);
+            if policy == RetirePolicy::RemoveWatch {
+                self.remove_and_quarantine(wd);
+            }
+        }
+        self.metrics.marks = self.wd_to_node.len();
     }
 
     pub(super) fn remove_and_quarantine(&mut self, wd: i32) {
@@ -383,45 +431,44 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
         }
     }
 
-    fn refill_active_scans(&mut self) -> Result<(), FilesError> {
-        while self.active_scans.len() < MAX_ACTIVE_CURSORS {
+    fn refill_active_scans(&mut self, budget: &mut usize) -> Result<(), FilesError> {
+        while *budget > 0 && self.active_scans.len() < MAX_ACTIVE_CURSORS {
             let Some(node_id) = self.pop_next_dirty() else {
                 break;
             };
+            *budget = budget.saturating_sub(1);
             self.start_scan(node_id)?;
         }
-        self.sync_cursor_metrics();
         Ok(())
     }
 
     fn pop_next_dirty(&mut self) -> Option<NodeId> {
         if self.phase == InitPhase::Initial {
-            let pos = self
-                .dirty_queue
-                .iter()
-                .position(|id| self.nodes.get(id).is_some_and(|node| node.scanned_gen == 0))?;
+            let pos = self.dirty_queue.iter().position(|id| {
+                self.nodes
+                    .get(id)
+                    .is_some_and(|node| node.scanned_gen == 0 && node.state != BranchState::Retired)
+            })?;
             return self.dirty_queue.remove(pos);
         }
         self.dirty_queue.pop_front()
     }
 
     fn start_scan(&mut self, node_id: NodeId) -> Result<(), FilesError> {
-        let Some((identity, start)) = self.nodes.get_mut(&node_id).map(|node| {
-            let prior_state = node.state;
+        let Some(start) = self.nodes.get_mut(&node_id).and_then(|node| {
+            if node.state == BranchState::Retired {
+                return None;
+            }
             node.pending = PendingState::Scanning;
             node.state = BranchState::Enumerating;
-            (
-                node.identity,
-                ScanStart {
-                    node_id,
-                    generation: node.generation,
-                    target_gen: node.dirty_gen,
-                    prior_state,
-                    remaining_stale: node.children.keys().cloned().collect(),
-                    abs: node.abs.clone(),
-                    rel: node.rel.clone(),
-                },
-            )
+            Some(ScanStart {
+                node_id,
+                generation: node.generation,
+                target_gen: node.dirty_gen,
+                identity: node.identity,
+                abs: node.abs.clone(),
+                rel: node.rel.clone(),
+            })
         }) else {
             return Ok(());
         };
@@ -429,7 +476,7 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
         match verify_node_anchor(
             &self.canonical_root,
             &start.rel,
-            identity,
+            start.identity,
             &self.allow_denied,
         )? {
             VerifyOutcome::Matched(pinned) => self.begin_pinned_scan(pinned, start),
@@ -443,26 +490,29 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
     }
 
     fn begin_pinned_scan(&mut self, pinned: PinnedDir, start: ScanStart) -> Result<(), FilesError> {
-        if !is_searchable_fd(pinned.as_fd()) {
-            if (self.allow_denied)(&start.rel) {
+        match probe_searchable_fd(pinned.as_fd(), &start.rel, &self.allow_denied)? {
+            SearchProbe::Searchable => {}
+            SearchProbe::Disappeared => return self.handle_vanished_scan_node(start.node_id),
+            SearchProbe::ScopedDenied(denial) => {
+                self.record_scoped_denial(denial);
                 self.mark_node_blocked(start.node_id, start.target_gen);
                 return Ok(());
             }
-            return Err(FilesError::Io {
-                message: String::from("watched directory is not searchable"),
-            });
         }
         let read_path = pinned.proc_fd_path();
-        match DirCursor::open_from(&read_path, start.abs, start.rel, &self.allow_denied)? {
+        match DirCursor::open_from(&read_path, start.abs, start.rel.clone(), &self.allow_denied)? {
             OpenCursor::Ready(cursor) => {
+                let scan_epoch = self.next_scan_epoch;
+                self.next_scan_epoch = self.next_scan_epoch.saturating_add(1);
                 self.active_scans.push_back(ActiveScan {
                     node_id: start.node_id,
                     generation: start.generation,
                     target_gen: start.target_gen,
-                    prior_state: start.prior_state,
+                    scan_epoch,
+                    identity: start.identity,
+                    rel: start.rel,
                     pinned,
-                    remaining_stale: start.remaining_stale,
-                    saw_blocked: false,
+                    block_state: ScanBlockState::Clear,
                     phase: ScanPhase::Listing { cursor },
                 });
                 Ok(())
@@ -476,327 +526,49 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
         }
     }
 
-    fn handle_vanished_scan_node(&mut self, node_id: NodeId) -> Result<(), FilesError> {
+    pub(super) fn handle_vanished_scan_node(&mut self, node_id: NodeId) -> Result<(), FilesError> {
         if self.root_id == Some(node_id) {
             return Err(FilesError::Io {
                 message: String::from("watched root directory disappeared or was replaced"),
             });
         }
         let parent_id = self.detach_from_parent(node_id);
-        self.retire_one(node_id, RetirePolicy::RemoveWatch);
+        self.schedule_retire(node_id, RetirePolicy::RemoveWatch);
         if let Some(pid) = parent_id {
             self.mark_dirty(pid);
         }
         Ok(())
     }
 
-    fn mark_node_blocked(&mut self, node_id: NodeId, target_gen: u64) {
-        self.metrics.scoped_denials = self.metrics.scoped_denials.saturating_add(1);
+    pub(super) fn mark_node_blocked(&mut self, node_id: NodeId, target_gen: u64) {
         let parent_id = self.nodes.get_mut(&node_id).map(|node| {
             node.state = BranchState::Blocked;
+            node.coverage = CoverageState::Blocked;
             node.scanned_gen = target_gen;
             node.pending = PendingState::Idle;
             node.parent
         });
         self.record_transition();
-        if let Some(Some(pid)) = parent_id
-            && let Some(parent) = self.nodes.get_mut(&pid)
-        {
-            parent.frontier = BlockedFrontier::HasBlockedChildren;
+        if let Some(pid) = parent_id {
+            self.propagate_blocked_frontier(pid);
         }
         self.requeue_if_dirty_again(node_id, target_gen);
     }
 
-    fn advance_scan(
-        &mut self,
-        scan: &mut ActiveScan,
-        mut budget: usize,
-    ) -> Result<bool, FilesError> {
-        let alive = self
-            .nodes
-            .get(&scan.node_id)
-            .is_some_and(|node| node.generation == scan.generation);
-        if !alive {
-            return Ok(false);
-        }
-        while budget > 0 {
-            budget = budget.saturating_sub(1);
-            if !self.advance_scan_once(scan)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    fn advance_scan_once(&mut self, scan: &mut ActiveScan) -> Result<bool, FilesError> {
-        match &mut scan.phase {
-            ScanPhase::Listing { cursor } => {
-                let item = cursor.next_item(&self.allow_denied)?;
-                self.advance_listing_item(scan, item)
-            }
-            ScanPhase::SweepingStale { stale } => {
-                let Some(name) = stale.pop_front() else {
-                    self.finish_scan(scan);
-                    return Ok(false);
-                };
-                self.retire_stale_child(scan.node_id, &name);
-                Ok(true)
-            }
+    pub(super) fn propagate_blocked_frontier(&mut self, mut current: Option<NodeId>) {
+        while let Some(id) = current {
+            let Some(node) = self.nodes.get_mut(&id) else {
+                break;
+            };
+            node.frontier = BlockedFrontier::HasBlockedChildren;
+            current = node.parent;
         }
     }
 
-    fn advance_listing_item(
-        &mut self,
-        scan: &mut ActiveScan,
-        item: Option<CursorItem>,
-    ) -> Result<bool, FilesError> {
-        let Some(item) = item else {
-            if scan.saw_blocked || scan.remaining_stale.is_empty() {
-                self.finish_scan(scan);
-                return Ok(false);
-            }
-            let stale = mem::take(&mut scan.remaining_stale).into_iter().collect();
-            scan.phase = ScanPhase::SweepingStale { stale };
-            return Ok(true);
-        };
-        self.metrics.entries_scanned = self.metrics.entries_scanned.saturating_add(1);
-        self.handle_cursor_item(scan, item)?;
-        Ok(true)
-    }
-
-    fn handle_cursor_item(
-        &mut self,
-        scan: &mut ActiveScan,
-        item: CursorItem,
-    ) -> Result<(), FilesError> {
-        match item {
-            CursorItem::File { .. } | CursorItem::Disappeared | CursorItem::SkippedSymlink => {
-                Ok(())
-            }
-            CursorItem::ScopedDenied(denial) => {
-                scan.saw_blocked = true;
-                self.record_scoped_denial(denial);
-                Ok(())
-            }
-            CursorItem::Dir {
-                abs,
-                rel,
-                name,
-                identity,
-            } => {
-                scan.remaining_stale.remove(&name);
-                let meta = ChildMeta {
-                    parent_id: scan.node_id,
-                    name: &name,
-                    abs: &abs,
-                    rel: &rel,
-                    identity,
-                };
-                self.reconcile_child(scan, &meta)
-            }
-        }
-    }
-
-    fn reconcile_child(
-        &mut self,
-        scan: &mut ActiveScan,
-        meta: &ChildMeta<'_>,
-    ) -> Result<(), FilesError> {
-        let existing = self
-            .nodes
-            .get(&meta.parent_id)
-            .and_then(|parent| parent.children.get(meta.name).copied());
-        if let Some(child_id) = existing {
-            let same_identity = self
-                .nodes
-                .get(&child_id)
-                .is_some_and(|child| child.identity == meta.identity);
-            if same_identity {
-                return Ok(());
-            }
-            if let Some(parent) = self.nodes.get_mut(&meta.parent_id) {
-                parent.children.remove(meta.name);
-            }
-            self.retire_one(child_id, RetirePolicy::RemoveWatch);
-        }
-        self.register_child(scan, meta, RecheckPolicy::AllowOnce)
-    }
-
-    fn register_child(
-        &mut self,
-        scan: &mut ActiveScan,
-        meta: &ChildMeta<'_>,
-        recheck: RecheckPolicy,
-    ) -> Result<(), FilesError> {
-        let parent_rel = self
-            .nodes
-            .get(&meta.parent_id)
-            .map_or_default(|n| n.rel.clone());
-        let child_mode = match self.phase {
-            InitPhase::Initial => ChildPinMode::Strict,
-            InitPhase::Live => ChildPinMode::Live,
-        };
-        let outcome = pin_direct_child(
-            scan.pinned.as_fd(),
-            &parent_rel,
-            meta.name,
-            &self.allow_denied,
-            child_mode,
-        )?;
-        match outcome {
-            PinOutcome::Disappeared => Ok(()),
-            PinOutcome::ScopedDenied(denial) => {
-                if recheck == RecheckPolicy::AllowOnce {
-                    return self.register_child(scan, meta, RecheckPolicy::NoRetry);
-                }
-                scan.saw_blocked = true;
-                self.record_scoped_denial(denial);
-                Ok(())
-            }
-            PinOutcome::Pinned(pinned) => {
-                self.attach_pinned_child(scan, meta, &parent_rel, &pinned)
-            }
-        }
-    }
-
-    fn attach_pinned_child(
-        &mut self,
-        scan: &mut ActiveScan,
-        meta: &ChildMeta<'_>,
-        parent_rel: &Path,
-        pinned: &PinnedDir,
-    ) -> Result<(), FilesError> {
-        let wd = match self
-            .backend
-            .add_watch(&pinned.proc_fd_path(), dir_watch_flags())
-        {
-            Ok(wd) => wd,
-            Err(Errno::NOENT) => return Ok(()),
-            Err(err)
-                if is_permission_denied(err)
-                    && allow_child_denial_fd(
-                        scan.pinned.as_fd(),
-                        parent_rel,
-                        meta.name,
-                        &self.allow_denied,
-                    ) =>
-            {
-                scan.saw_blocked = true;
-                self.metrics.scoped_denials = self.metrics.scoped_denials.saturating_add(1);
-                return Ok(());
-            }
-            Err(err) => return Err(errno_io(err)),
-        };
-        self.resolve_wd_ownership(wd, meta.rel)?;
-        let searchable = is_searchable_fd(pinned.as_fd());
-        if !searchable && !(self.allow_denied)(meta.rel) {
-            self.remove_and_quarantine(wd);
-            return Err(FilesError::Io {
-                message: String::from("watched child directory is not searchable"),
-            });
-        }
-        let child_id = self.insert_node(NewNode {
-            wd,
-            parent: Some(meta.parent_id),
-            name: meta.name.to_os_string(),
-            rel: meta.rel.to_path_buf(),
-            abs: meta.abs.to_path_buf(),
-            identity: pinned.identity(),
+    pub(super) fn requeue_if_dirty_again(&mut self, node_id: NodeId, scanned_gen: u64) {
+        let needs_rerun = self.nodes.get(&node_id).is_some_and(|node| {
+            node.state != BranchState::Retired && node.dirty_gen != scanned_gen
         });
-        if let Some(parent) = self.nodes.get_mut(&meta.parent_id) {
-            parent.children.insert(meta.name.to_os_string(), child_id);
-        }
-        if searchable {
-            self.mark_dirty(child_id);
-        } else {
-            self.mark_node_blocked(child_id, 0);
-        }
-        Ok(())
-    }
-
-    fn resolve_wd_ownership(&mut self, wd: i32, new_rel: &Path) -> Result<(), FilesError> {
-        let Some(&old_id) = self.wd_to_node.get(&wd) else {
-            return Ok(());
-        };
-        let Some((old_rel, old_identity)) = self
-            .nodes
-            .get(&old_id)
-            .map(|node| (node.rel.clone(), node.identity))
-        else {
-            self.wd_to_node.remove(&wd);
-            return Ok(());
-        };
-        if old_rel == new_rel {
-            return Ok(());
-        }
-        match verify_node_anchor(
-            &self.canonical_root,
-            &old_rel,
-            old_identity,
-            &self.allow_denied,
-        )? {
-            VerifyOutcome::ReplacedOrGone => {
-                let _ = self.detach_from_parent(old_id);
-                self.retire_one(old_id, RetirePolicy::KeepWatch);
-                Ok(())
-            }
-            VerifyOutcome::Matched(_) | VerifyOutcome::ScopedDenied(_) => Err(FilesError::Io {
-                message: String::from("ambiguous directory watch ownership"),
-            }),
-        }
-    }
-
-    fn retire_stale_child(&mut self, parent_id: NodeId, name: &OsStr) {
-        let child_id = self
-            .nodes
-            .get_mut(&parent_id)
-            .and_then(|parent| parent.children.remove(name));
-        if let Some(id) = child_id {
-            self.retire_one(id, RetirePolicy::RemoveWatch);
-        }
-    }
-
-    fn finish_scan(&mut self, scan: &ActiveScan) {
-        let new_state = if scan.saw_blocked {
-            BranchState::Blocked
-        } else {
-            BranchState::Covered
-        };
-        let new_frontier = if scan.saw_blocked {
-            BlockedFrontier::HasBlockedChildren
-        } else {
-            BlockedFrontier::Clear
-        };
-        let mut emit_post_attach = false;
-        if let Some(node) = self.nodes.get_mut(&scan.node_id) {
-            let was_new_or_blocked = node.scanned_gen == 0
-                || matches!(
-                    scan.prior_state,
-                    BranchState::Registering | BranchState::Enumerating | BranchState::Blocked
-                );
-            node.state = new_state;
-            node.frontier = new_frontier;
-            node.scanned_gen = scan.target_gen;
-            node.pending = PendingState::Idle;
-            if self.phase == InitPhase::Live
-                && new_state == BranchState::Covered
-                && was_new_or_blocked
-            {
-                emit_post_attach = true;
-            }
-        }
-        self.record_transition();
-        self.requeue_if_dirty_again(scan.node_id, scan.target_gen);
-        if emit_post_attach {
-            self.sink.wake_dir();
-        }
-    }
-
-    fn requeue_if_dirty_again(&mut self, node_id: NodeId, scanned_gen: u64) {
-        let needs_rerun = self
-            .nodes
-            .get(&node_id)
-            .is_some_and(|node| node.dirty_gen != scanned_gen);
         if needs_rerun {
             self.metrics.reruns = self.metrics.reruns.saturating_add(1);
             if let Some(node) = self.nodes.get_mut(&node_id) {
@@ -826,8 +598,10 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
                 identity: spec.identity,
                 generation,
                 state: BranchState::Registering,
+                coverage: CoverageState::Pending,
                 dirty_gen: 0,
                 scanned_gen: 0,
+                last_seen_epoch: spec.last_seen_epoch,
                 pending: PendingState::Idle,
                 frontier: BlockedFrontier::Clear,
                 children: BTreeMap::new(),
@@ -843,6 +617,9 @@ impl<B: InotifyBackend, F: Fn(&Path) -> bool> Engine<B, F> {
         let Some(node) = self.nodes.get_mut(&node_id) else {
             return;
         };
+        if node.state == BranchState::Retired {
+            return;
+        }
         node.dirty_gen = node.dirty_gen.saturating_add(1);
         if matches!(
             node.state,

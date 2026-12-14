@@ -900,37 +900,80 @@ export const { declare, call } = NAME;
     }
 
     #[cfg(target_os = "linux")]
-    fn watcher_threads_idle(pid: u32) -> bool {
+    fn classify_thread_idle(
+        tid: &str,
+        pid_str: &str,
+        comm: &str,
+        sym: &str,
+    ) -> Option<(bool, bool, bool)> {
+        if sym.is_empty() || sym == "0" {
+            return None;
+        }
+        let waiting_futex = sym.contains("futex");
+        let waiting_poll = sym.contains("poll");
+        if tid == pid_str {
+            return waiting_futex.then_some((true, false, false));
+        }
+        if comm.starts_with("telar-linux-wat") {
+            return (waiting_poll && !sym.contains("epoll")).then_some((false, true, true));
+        }
+        (waiting_futex || waiting_poll).then_some((false, waiting_poll, false))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum IdleScope {
+        AnyWatch,
+        RequireLinuxWorker,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watcher_threads_idle(pid: u32, scope: IdleScope) -> bool {
         let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) else {
             return false;
         };
-        let (mut saw_futex, mut saw_epoll) = (false, false);
+        let pid_str = pid.to_string();
+        let (mut saw_main, mut saw_poll, mut saw_linux_worker) = (false, false, false);
         for entry in entries.flatten() {
+            let tid = entry.file_name();
             let Ok(wchan) = fs::read_to_string(entry.path().join("wchan")) else {
                 return false;
             };
-            let sym = wchan.trim();
-            if sym.is_empty() || sym == "0" {
+            let Ok(comm) = fs::read_to_string(entry.path().join("comm")) else {
                 return false;
-            }
-            if sym.contains("futex") {
-                saw_futex = true;
-            } else if sym.contains("epoll") || sym.contains("poll") {
-                saw_epoll = true;
-            }
+            };
+            let Some((main_ok, poll_ok, linux_ok)) =
+                classify_thread_idle(&tid.to_string_lossy(), &pid_str, comm.trim(), wchan.trim())
+            else {
+                return false;
+            };
+            saw_main |= main_ok;
+            saw_poll |= poll_ok;
+            saw_linux_worker |= linux_ok;
         }
-        saw_futex && saw_epoll
+        saw_main && saw_poll && (scope == IdleScope::AnyWatch || saw_linux_worker)
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn wait_watcher_idle(pid: u32) {
         for _ in 0..2_000_000 {
-            if watcher_threads_idle(pid) {
+            if watcher_threads_idle(pid, IdleScope::AnyWatch) {
                 return;
             }
             thread::yield_now();
         }
-        panic!("watcher pid {pid} did not reach idle futex+epoll state");
+        panic!("watcher pid {pid} did not reach idle futex+poll state");
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wait_linux_watcher_idle(pid: u32) {
+        for _ in 0..2_000_000 {
+            if watcher_threads_idle(pid, IdleScope::RequireLinuxWorker) {
+                return;
+            }
+            thread::yield_now();
+        }
+        panic!("watcher pid {pid} linux worker did not reach idle poll state");
     }
 
     #[cfg(not(target_os = "linux"))]
