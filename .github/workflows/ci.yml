@@ -71,6 +71,8 @@ jobs:
         with:
           toolchain: "1.100.0"
           components: clippy, rustfmt
+      - if: steps.affected.outputs.code == 'true' && matrix.recipe == 'lint'
+        run: rustup target add --toolchain 1.100.0 aarch64-apple-darwin
       - if: steps.affected.outputs.code == 'true'
         uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
         with:
@@ -89,6 +91,7 @@ jobs:
           TELAR_EXPLORE_WORKERS="$(nproc)" just ${{ matrix.recipe }} ${ALL:+--all}
         env:
           ALL: ${{ matrix.recipe == 'test' && github.event_name != 'pull_request' && 'true' || '' }}
+          TELAR_CHECK_DARWIN: ${{ matrix.recipe == 'lint' && '1' || '' }}
           TELAR_SEAT: ci/s-000000
 
   check-guild:
