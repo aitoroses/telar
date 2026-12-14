@@ -1,5 +1,7 @@
 mod lib;
 
+#[cfg(all(target_os = "linux", feature = "fixture"))]
+pub use self::lib::fd_is_readable;
 pub use self::lib::{
     CallDeadline, CommandOutput, CommandRequest, DEFAULT_CALL_TIMEOUT, ExitCode,
     GrantedStdioProcess, GroupExit, LinePoll, LiveGroup, Monotonic, PRIVATE_ENV, ProcessError,

@@ -5,6 +5,7 @@ use super::disk::is_managed_seat_temp_descendant;
 use super::home::{CliEnv, InstallationHome, RegisteredEntry, TRAIL_FILE, Terminal, files_for_dir};
 use super::query::open_readonly_store;
 use super::refusal::cli_refusal;
+use core::time::Duration;
 use std::io::{self, ErrorKind, Write};
 use std::path::PathBuf;
 use telar_core::case::Refusal;
@@ -132,6 +133,16 @@ enum BurstKind {
     Other,
 }
 
+const MAX_BURST_DRAIN: usize = 64;
+
+fn watch_runtime_refusal(err: &FilesError) -> Refusal {
+    cli_refusal(
+        "TRAIL_ERROR",
+        format!("file watcher failed: {err}"),
+        "Restart telar status --watch and check permissions and watcher limits.",
+    )
+}
+
 impl WatchHandle {
     fn any_trail_changed(&mut self) -> bool {
         let mut changed = false;
@@ -154,8 +165,15 @@ impl WatchHandle {
         } else {
             BurstKind::Other
         };
-        while let Some(next) = self.watcher.try_recv() {
-            if next != WatchChange::FileCloseWrite {
+        for _ in 0..MAX_BURST_DRAIN {
+            let next = self
+                .watcher
+                .recv_timeout(Duration::ZERO)
+                .map_err(|err| watch_runtime_refusal(&err))?;
+            let Some(change) = next else {
+                break;
+            };
+            if change != WatchChange::FileCloseWrite {
                 kind = BurstKind::Other;
             }
         }
@@ -166,9 +184,10 @@ impl WatchHandle {
 impl WatchSource for WatchHandle {
     fn wait_change(&mut self) -> Result<bool, Refusal> {
         loop {
-            let Ok(first) = self.watcher.recv() else {
-                return Ok(false);
-            };
+            let first = self
+                .watcher
+                .recv()
+                .map_err(|err| watch_runtime_refusal(&err))?;
             if self.process_burst(first)? {
                 return Ok(true);
             }
@@ -893,5 +912,45 @@ mod tests {
             status_key(&lb_over).unwrap(),
             status_key(&complete(true)).unwrap()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watch_handle_fatal_error_surfaces_trail_error_refusal_instead_of_success() {
+        let dir = telar_scratch::scratch("watch-fatal-refusal").unwrap();
+        let home = InstallationHome {
+            name: String::from("fatal"),
+            config_dir: dir.join("cfg"),
+            share_dir: dir.join("share"),
+            state_dir: dir.join("state"),
+        };
+        let _writer = open_rw_trail(&home);
+        fs::create_dir_all(&home.state_dir).unwrap();
+        let target = [WatchTarget {
+            home: &home,
+            state: StateWatch::FullTrees,
+        }];
+        let handle = open_watcher(&target).unwrap().unwrap();
+        fs::remove_dir_all(&home.state_dir).unwrap();
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut streams = Streams::new(&mut out, &mut err, Format::Json);
+        let code = run_loop_with(
+            Some(handle),
+            Format::Json,
+            &Terminal::default(),
+            &mut streams,
+            |_err| {
+                Ok(Ok(WatchFrame {
+                    key: String::from("k1"),
+                    output: b"{\"frame\":1}\n".to_vec(),
+                    flow: WatchFlow::Continue,
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::FAILURE);
+        let text = str::from_utf8(&out).unwrap();
+        assert!(text.contains("TRAIL_ERROR"), "{text}");
     }
 }

@@ -121,9 +121,30 @@ mod tests {
 
     fn wait_for_write(watcher: &FileWatcher) {
         #[cfg(target_os = "linux")]
-        while watcher.recv().unwrap() != WatchChange::FileCloseWrite {}
+        assert!(matches!(
+            watcher.recv().unwrap(),
+            WatchChange::Dir | WatchChange::FileCloseWrite
+        ));
         #[cfg(not(target_os = "linux"))]
         assert!(watcher.recv().is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_same_watch_recovers_inner(
+        scoped: &FileWatcher,
+        locked_ino: u64,
+        inner_ino: u64,
+        inner: &Path,
+    ) {
+        while !self_watched_inodes().contains(&inner_ino) {
+            thread::yield_now();
+        }
+        let recovered = self_watched_inodes();
+        assert!(recovered.contains(&locked_ino));
+        assert!(recovered.contains(&inner_ino));
+        while scoped.try_recv().is_some() {}
+        fs::write(inner.join("same-watch.bin"), b"same-watch").unwrap();
+        wait_for_write(scoped);
     }
 
     fn assert_startup_denial_and_explicit_restart(tag: &str, mode: u32) {
@@ -174,7 +195,7 @@ mod tests {
         }
         guard.restore();
         #[cfg(target_os = "linux")]
-        assert!(!self_watched_inodes().contains(&inodes.1));
+        assert_same_watch_recovers_inner(&scoped, inodes.0, inodes.1, &inner);
         drop(scoped);
         assert_restarted_watcher_covers_inner(&seed, &files, &locked, &inner);
     }

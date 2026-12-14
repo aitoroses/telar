@@ -8,6 +8,10 @@ pub use self::stop::StopRequest;
 
 use core::fmt;
 use core::time::Duration;
+#[cfg(all(target_os = "linux", feature = "fixture"))]
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+#[cfg(all(target_os = "linux", feature = "fixture"))]
+use rustix::fd::BorrowedFd;
 use rustix::io::Errno;
 use rustix::process::{Pid, test_kill_process, test_kill_process_group};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
@@ -828,4 +832,18 @@ fn read_bounded_stderr(mut pipe: impl Read, shared: &Mutex<Vec<u8>>) {
             guard.extend_from_slice(slice);
         }
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "fixture"))]
+#[must_use]
+pub fn fd_is_readable(fd: BorrowedFd<'_>) -> bool {
+    let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    matches!(poll(&mut fds, Some(&zero)), Ok(n) if n > 0)
+        && fds
+            .first()
+            .is_some_and(|slot| slot.revents().intersects(PollFlags::IN | PollFlags::HUP))
 }
