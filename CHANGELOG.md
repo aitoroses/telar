@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.49.1](https://github.com/aitoroses/telar/compare/v6.49.0...v6.49.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **powers,view,cli,docs:** report disk lower bound and tolerate scoped seat-temp watch denial ([#728](https://github.com/aitoroses/telar/issues/728)) ([a0c9d02](https://github.com/aitoroses/telar/commit/a0c9d02a728a032080f0edb26563ad691f6f31a4))
+
 ## [6.49.0](https://github.com/aitoroses/telar/compare/v6.48.3...v6.49.0) (2026-12-14)
 
 
