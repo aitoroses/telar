@@ -52,7 +52,7 @@ impl Node {
         stat(fd.as_fd(), None).map_err(errno)
     }
 
-    fn at(dir: &OwnedFd, name: &OsStr) -> Checked<Option<Self>> {
+    pub(super) fn at(dir: &OwnedFd, name: &OsStr) -> Checked<Option<Self>> {
         match stat(dir.as_fd(), Some(name)) {
             Ok(node) => Ok(Some(node)),
             Err(Errno::NOENT) => Ok(None),
