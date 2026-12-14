@@ -80,6 +80,8 @@ fn current_target(
         return unread();
     };
     if matches!(scope, Scope::Recheck) && state.is_none() {
+        #[cfg(test)]
+        admit_seam::on_absent(home, &b.seat);
         return unread();
     }
     let Ok((profile, session)) = pick_session_from(cfg, t, (&sid, &role), state.as_ref()) else {
@@ -125,7 +127,7 @@ fn recheck_seat(
     let _guard = journal.guard(seat)?;
     let sid = SeatId::new(seat).map_err(|e| format!("HOST_ERROR: {e}"))?;
     with_trail(t, host.0.spec.cases(), |tr| {
-        journal.flush_notices(seat, err)?;
+        journal.resume_refusals(seat, Some(err))?;
         let Some(found) = journal.candidate(seat)? else {
             return Ok(None);
         };
@@ -137,7 +139,7 @@ fn recheck_seat(
             Check::Uncertain(msg) => return Err(msg),
         };
         if let Some(reason) = invalid {
-            journal.refuse_and_notify(seat, reason, err)?;
+            let _ = journal.refuse_pending_with(seat, reason, Some(err))?;
             return Ok(None);
         }
         Ok(live_seat_hold(tr, host.1, &sid)?.is_none().then_some(found))
@@ -173,3 +175,7 @@ pub(super) fn reconcile(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "conversation_admit_test.rs"]
+mod admit_seam;

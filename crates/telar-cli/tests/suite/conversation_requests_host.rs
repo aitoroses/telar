@@ -260,11 +260,18 @@ pub(crate) mod tests {
         assert!(out.status.success(), "{}", combined_out(&out));
         assert_eq!(rig.status("r1"), Some(Receipt::Pending));
         let swept = rig.pass();
+        assert!(swept.contains("host-refusals/"), "{swept}");
         assert!(
-            swept.contains("its conversation request is refused: the seat ended"),
+            !swept.contains("conversation request is refused"),
             "{swept}"
         );
         assert!(!swept.contains(TEXT) && !swept.contains("r1"), "{swept}");
+        let report =
+            fs::read_to_string(rig.state().join(format!("host-refusals/{SEAT}.0.log"))).unwrap();
+        assert_eq!(
+            report,
+            "seat s-000001: its conversation request is refused: the seat ended\n"
+        );
         assert!(!rig.state().join(format!("requests/{SEAT}.json")).exists());
         assert_eq!(rig.launch(), Ok(None));
         assert_eq!(rig.status("r1"), None);
@@ -411,9 +418,18 @@ pub(crate) mod tests {
         }
         fs::write(&path, seat.to_string()).unwrap();
         let first = rig.pass();
-        let notice = "seat s-000001: its conversation request is refused: its session changed";
-        assert_eq!(first.matches(notice).count(), 1, "{first}");
+        assert!(first.contains("host-refusals/"), "{first}");
+        assert!(
+            !first.contains("conversation request is refused"),
+            "{first}"
+        );
         assert!(!first.contains(TEXT) && !first.contains("r1"), "{first}");
+        let report =
+            fs::read_to_string(rig.state().join(format!("host-refusals/{SEAT}.0.log"))).unwrap();
+        assert_eq!(
+            report,
+            "seat s-000001: its conversation request is refused: its session changed\n"
+        );
         assert_eq!(
             rig.status("r1"),
             Some(Receipt::Refused(Reason::SessionChanged))
@@ -421,10 +437,7 @@ pub(crate) mod tests {
         let raw = fs::read_to_string(rig.state().join(format!("requests/{SEAT}.json"))).unwrap();
         assert!(!raw.contains(TEXT), "{raw}");
         let second = rig.pass();
-        assert!(
-            !second.contains("conversation request is refused"),
-            "{second}"
-        );
+        assert!(!second.contains("host-refusals/"), "{second}");
         assert_eq!(rig.prompts(), 2);
     }
 
@@ -449,6 +462,29 @@ pub(crate) mod tests {
         drop(guard);
         rig.pass();
         assert_eq!(rig.prompts(), 2);
+    }
+
+    fn assert_revoked_host_output(rig: &Rig, req_path: &Path, stderr: &str) {
+        assert_eq!(
+            rig.status("r1"),
+            Some(Receipt::Refused(Reason::Revoked)),
+            "{stderr}"
+        );
+        let raw = fs::read_to_string(req_path).unwrap();
+        assert!(!raw.contains(TEXT), "{raw}");
+        assert!(stderr.contains("host-refusals/"), "{stderr}");
+        assert!(
+            !stderr.contains("conversation request is refused"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(TEXT) && !stderr.contains("r1"), "{stderr}");
+        let report =
+            fs::read_to_string(rig.state().join(format!("host-refusals/{SEAT}.0.log"))).unwrap();
+        assert_eq!(
+            report,
+            "seat s-000001: its conversation request is refused: its surface authority was revoked\n"
+        );
+        assert!(rig.prompts() >= 2);
     }
 
     #[test]
@@ -490,18 +526,7 @@ pub(crate) mod tests {
         host.kill().unwrap();
         host.wait().unwrap();
         let stderr = fs::read_to_string(&err_path).unwrap();
-        assert_eq!(
-            rig.status("r1"),
-            Some(Receipt::Refused(Reason::Revoked)),
-            "{stderr}"
-        );
-        let raw = fs::read_to_string(&req_path).unwrap();
-        assert!(!raw.contains(TEXT), "{raw}");
-        let notice =
-            "seat s-000001: its conversation request is refused: its surface authority was revoked";
-        assert_eq!(stderr.matches(notice).count(), 1, "{stderr}");
-        assert!(!stderr.contains(TEXT) && !stderr.contains("r1"), "{stderr}");
-        assert!(rig.prompts() >= 2);
+        assert_revoked_host_output(&rig, &req_path, &stderr);
     }
 
     #[test]
@@ -538,19 +563,8 @@ pub(crate) mod tests {
         host.kill().unwrap();
         host.wait().unwrap();
         let stderr = fs::read_to_string(&err_path).unwrap();
-        assert_eq!(
-            rig.status("r1"),
-            Some(Receipt::Refused(Reason::Revoked)),
-            "{stderr}"
-        );
-        let raw = fs::read_to_string(&req_path).unwrap();
-        assert!(!raw.contains(TEXT), "{raw}");
-        let notice =
-            "seat s-000001: its conversation request is refused: its surface authority was revoked";
-        assert_eq!(stderr.matches(notice).count(), 1, "{stderr}");
-        assert!(!stderr.contains(TEXT) && !stderr.contains("r1"), "{stderr}");
+        assert_revoked_host_output(&rig, &req_path, &stderr);
         assert!(!rig.state().join("conversation/host.sock").exists());
-        assert!(rig.prompts() >= 2);
     }
 
     pub(crate) fn machine_case_count(w: &World, machine_dir: &Path) -> usize {

@@ -135,10 +135,11 @@ mod tests {
         assert_eq!(rig.submit(&bb(), "r1", TEXT), Ok(Receipt::Pending));
         let second = Receipt::Refused(Reason::SecondPending);
         let other = binding("cli", "g1");
-        assert_eq!(rig.submit(&other, "r2", "another"), Ok(second.clone()));
-        assert_eq!(rig.submit(&other, "r2", "another"), Ok(second.clone()));
+        let second_text = "distinct second payload";
+        assert_eq!(rig.submit(&other, "r2", second_text), Ok(second.clone()));
+        assert_eq!(rig.submit(&other, "r2", second_text), Ok(second.clone()));
         assert_eq!(rig.requests.status(&other, "r2"), Ok(Some(second)));
-        assert_eq!(rig.files_holding("another"), Vec::<PathBuf>::new());
+        assert_eq!(rig.files_holding(second_text), Vec::<PathBuf>::new());
         assert_eq!(rig.candidate().id, "r1");
         let cand = rig.candidate();
         rig.requests.begin(&cand, "turn-1").unwrap();

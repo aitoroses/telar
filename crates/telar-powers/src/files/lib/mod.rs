@@ -27,7 +27,7 @@ mod wal_snapshot;
 mod watch;
 pub use self::identity::{EntryKind, FileIdentity};
 pub use self::private::{
-    list_private_names, read_durable_private, remove_private, replace_private, replace_private_on,
+    list_private_names, read_durable_private, remove_private, replace_private,
 };
 pub use self::retire::{RetireError, RetireScope, RetireSelection, RetireTarget};
 pub use self::socket::{
