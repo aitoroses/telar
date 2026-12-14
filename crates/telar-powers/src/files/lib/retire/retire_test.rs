@@ -1,0 +1,69 @@
+use super::census::{Census, Ident, Node, Pinned};
+use super::{Chain, Observation, RetireError};
+use rustix::fs::FileType;
+use rustix::process::geteuid;
+use std::fs::File;
+
+const DIR: u32 = 0o040_700;
+const FILE: u32 = 0o100_600;
+
+fn node(ino: u64, mode: u32, size: u64, links: u64) -> Node {
+    let (ident, uid) = (Ident(1, ino), geteuid().as_raw());
+    Node {
+        ident,
+        mount: 7,
+        mode,
+        uid,
+        links,
+        size,
+    }
+}
+
+fn overlap(private: u64, state: u64, census_dirs: [u64; 2]) -> bool {
+    let pin = |ino| -> Pinned { (File::open(".").unwrap().into(), node(ino, DIR, 0, 0)) };
+    let mut census = Census::default();
+    census.dirs.extend(census_dirs.map(|ino| Ident(1, ino)));
+    let (out, path, tag) = (pin(1), vec![pin(2), pin(3)], pin(4));
+    let (state, private) = (pin(state), Some(pin(private)));
+    let chain = Chain {
+        out,
+        state,
+        path,
+        tag,
+        private,
+    };
+    matches!(
+        Observation { chain, census }.separate(),
+        Err(RetireError::Rejected(_))
+    )
+}
+
+#[test]
+fn retire_admit_refuses_a_foreign_owner_another_mount_and_another_type() {
+    let ours = node(1, DIR, 0, 0);
+    let mut foreign = ours;
+    foreign.uid = ours.uid.wrapping_add(1);
+    assert_eq!(ours.admit(7, FileType::Directory), Ok(ours));
+    for (entry, mount, kind) in [(foreign, 7, DIR), (ours, 8, DIR), (ours, 7, FILE)] {
+        let refused = entry.admit(mount, FileType::from_raw_mode(kind));
+        assert!(matches!(refused, Err(RetireError::Rejected(_))));
+    }
+}
+
+#[test]
+fn retire_separation_refuses_equivalent_state_and_private_paths_by_identity() {
+    assert!(!overlap(9, 8, [3, 5]));
+    assert!(overlap(2, 8, [3, 3]) && overlap(1, 8, [3, 3]) && overlap(9, 3, [3, 3]));
+    assert!(overlap(9, 8, [3, 8]) && overlap(9, 8, [3, 9]));
+}
+
+#[test]
+fn retire_census_defers_on_byte_overflow_and_on_unmatched_aliases() {
+    let mut census = Census::default();
+    census.file(node(1, FILE, u64::MAX, 1)).unwrap();
+    let overflow = census.file(node(2, FILE, 1, 1));
+    assert!(matches!(overflow, Err(RetireError::Deferred(_))));
+    let mut aliased = Census::default();
+    aliased.file(node(3, FILE, 5, 2)).unwrap();
+    assert!(matches!(aliased.closed(), Err(RetireError::Deferred(_))));
+}
