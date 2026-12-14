@@ -1,5 +1,17 @@
 # Changelog
 
+## [6.44.0](https://github.com/aitoroses/telar/compare/v6.43.0...v6.44.0) (2026-12-14)
+
+
+### Features
+
+* **config:** validate disposableCaches and plan disk reclamation, refused as inactive (ADR 0088) ([#686](https://github.com/aitoroses/telar/issues/686)) ([a68a811](https://github.com/aitoroses/telar/commit/a68a8117c46863938e8242d963422679cc7f74ee))
+
+
+### Bug Fixes
+
+* **acp:** classify the explicit weekly quota error as limited ([#687](https://github.com/aitoroses/telar/issues/687)) ([ae3841a](https://github.com/aitoroses/telar/commit/ae3841a6e1ad9b2055e4c09cccfa8162f67d6077)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.43.0](https://github.com/aitoroses/telar/compare/v6.42.1...v6.43.0) (2026-12-13)
 
 
