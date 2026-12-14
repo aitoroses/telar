@@ -10,7 +10,7 @@ use telar_core::case::Refusal;
 use telar_powers::files::{FileWatcher, FilesError, FilesPower, WatchChange};
 use telar_powers::process::ExitCode;
 use telar_store::sqlite::SqliteTrailStore;
-use telar_view::doc::{CaseDoc, CasesDoc, StatusDoc, StoryDoc};
+use telar_view::doc::{CaseDoc, CasesDoc, StatusDiskDoc, StatusDoc, StoryDoc};
 
 const CLEAR_HOME: &[u8] = b"\x1b[2J\x1b[H";
 
@@ -511,10 +511,18 @@ pub(super) fn status_key(doc: &StatusDoc) -> io::Result<String> {
         inst.last_pass_at = None;
         inst.last_pass_age_ms = None;
         let has_measured_disk = inst.disk.is_some();
-        if let Some(disk) = &mut inst.disk {
-            disk.total_bytes = 0;
-            disk.share_bytes = 0;
-            disk.state_bytes = 0;
+        match &mut inst.disk {
+            Some(StatusDiskDoc::Disk(disk)) => {
+                disk.total_bytes = 0;
+                disk.share_bytes = 0;
+                disk.state_bytes = 0;
+            }
+            Some(StatusDiskDoc::DiskLowerBound(lb)) => {
+                lb.total_bytes_at_least = 0;
+                lb.share_bytes = 0;
+                lb.state_bytes_at_least = 0;
+            }
+            None => {}
         }
         if has_measured_disk && let Some(checks) = &mut inst.checks {
             for check in checks.iter_mut().filter(|check| check.name == "disk") {
@@ -577,7 +585,10 @@ mod tests {
     use telar_powers::files::FilesPower;
     use telar_powers::process::ExitCode;
     use telar_store::sqlite::SqliteTrailStore;
-    use telar_view::doc::{DiskUsageDoc, StatusCheckDoc, StatusDoc, StatusInstanceDoc};
+    use telar_view::doc::{
+        DiskLowerBoundDoc, DiskUsageDoc, LowerBoundOverBudget, StatusCheckDoc, StatusDiskDoc,
+        StatusDoc, StatusInstanceDoc,
+    };
 
     fn open_rw_trail(home: &InstallationHome) -> SqliteTrailStore {
         fs::create_dir_all(&home.share_dir).unwrap();
@@ -747,7 +758,7 @@ mod tests {
         assert_eq!(lines, vec!["{\"seq\":null}", "{\"seq\":1}", "{\"seq\":2}"]);
     }
 
-    fn status_doc_for_key(disk: Option<DiskUsageDoc>, disk_check: StatusCheckDoc) -> StatusDoc {
+    fn status_doc_for_key(disk: Option<StatusDiskDoc>, disk_check: StatusCheckDoc) -> StatusDoc {
         StatusDoc {
             format: StatusDoc::FORMAT,
             multi_instance: false,
@@ -792,33 +803,33 @@ mod tests {
             detail: Some(detail.to_owned()),
         };
         let under_a = status_doc_for_key(
-            Some(DiskUsageDoc {
+            Some(StatusDiskDoc::Disk(DiskUsageDoc {
                 total_bytes: 1_000,
                 share_bytes: 900,
                 state_bytes: 100,
                 budget_bytes: 1_000_000,
                 over_budget: false,
-            }),
+            })),
             chk(true, "1.0 KiB / 976.6 KiB"),
         );
         let under_b = status_doc_for_key(
-            Some(DiskUsageDoc {
+            Some(StatusDiskDoc::Disk(DiskUsageDoc {
                 total_bytes: 100_000,
                 share_bytes: 900,
                 state_bytes: 99_100,
                 budget_bytes: 1_000_000,
                 over_budget: false,
-            }),
+            })),
             chk(true, "97.7 KiB / 976.6 KiB"),
         );
         let over = status_doc_for_key(
-            Some(DiskUsageDoc {
+            Some(StatusDiskDoc::Disk(DiskUsageDoc {
                 total_bytes: 2_000_000,
                 share_bytes: 900,
                 state_bytes: 1_999_100,
                 budget_bytes: 1_000_000,
                 over_budget: true,
-            }),
+            })),
             chk(false, "disk budget exceeded: 1.9 MiB / 976.6 KiB"),
         );
         assert_eq!(status_key(&under_a).unwrap(), status_key(&under_b).unwrap());
@@ -829,6 +840,57 @@ mod tests {
         assert_ne!(
             status_key(&unverified_a).unwrap(),
             status_key(&unverified_b).unwrap()
+        );
+    }
+
+    #[test]
+    fn status_key_tracks_disk_lower_bound_completeness_and_overage_transitions() {
+        let chk = |ok, detail: &str| StatusCheckDoc {
+            name: String::from("disk"),
+            ok,
+            detail: Some(detail.to_owned()),
+        };
+        let complete = |over_budget| {
+            status_doc_for_key(
+                Some(StatusDiskDoc::Disk(DiskUsageDoc {
+                    total_bytes: 1_000,
+                    share_bytes: 900,
+                    state_bytes: 100,
+                    budget_bytes: 1_000_000,
+                    over_budget,
+                })),
+                chk(!over_budget, "1.0 KiB / 976.6 KiB"),
+            )
+        };
+        let lower_bound = |total, over_budget, detail| {
+            status_doc_for_key(
+                Some(StatusDiskDoc::DiskLowerBound(DiskLowerBoundDoc {
+                    total_bytes_at_least: total,
+                    share_bytes: 900,
+                    state_bytes_at_least: total - 900,
+                    budget_bytes: 1_000_000,
+                    over_budget,
+                    reason: String::from("seat temporary data unreadable"),
+                })),
+                chk(false, detail),
+            )
+        };
+        let lb_a = lower_bound(1_000, LowerBoundOverBudget::Unknown, "unverified: 1000 B");
+        let lb_b = lower_bound(50_000, LowerBoundOverBudget::Unknown, "unverified: 50000 B");
+        let lb_over = lower_bound(
+            2_000_000,
+            LowerBoundOverBudget::Proven,
+            "exceeded: 2000000 B",
+        );
+        assert_eq!(status_key(&lb_a).unwrap(), status_key(&lb_b).unwrap());
+        assert_ne!(
+            status_key(&lb_a).unwrap(),
+            status_key(&complete(false)).unwrap()
+        );
+        assert_ne!(status_key(&lb_a).unwrap(), status_key(&lb_over).unwrap());
+        assert_ne!(
+            status_key(&lb_over).unwrap(),
+            status_key(&complete(true)).unwrap()
         );
     }
 }

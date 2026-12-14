@@ -3,7 +3,7 @@ use super::args::Format;
 use super::case_moves::pinned_rows;
 use super::case_view::{emit, layout, now};
 use super::context::{Context, authorize_cross_instance};
-use super::disk::measure_disk_usage;
+use super::disk::{DiskInspect, disk_check, inspect_disk, resolve_disk_budget};
 use super::draft::{TrailMode, close_plugins, open_trail_from};
 use super::home::{
     CliEnv, ErrorRecord, GateFaultMap, HostLastError, InstallationHome, LastPassRecord, PauseState,
@@ -40,16 +40,15 @@ use telar_std::host::{
 };
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{
-    DiskUsageInput, StatusCaseInput, StatusCaseKind, StatusInputs, StatusInstanceInput,
-    StatusSinceInput, case_title_with_spec, format_missing_need_with, parse_since, status,
+    StatusCaseInput, StatusCaseKind, StatusInputs, StatusInstanceInput, StatusSinceInput,
+    case_title_with_spec, format_missing_need_with, parse_since, status,
 };
-use telar_view::doc::StatusHeldDoc;
 use telar_view::doc::{
-    StatusCheckDoc, StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusInboxItemDoc,
-    StatusPinnedDoc, StatusRotatedDoc, StatusRunnerErrorDoc, StatusSeatKeyErrorDoc,
-    StatusUnobservableDoc,
+    StatusCheckDoc, StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusHeldDoc,
+    StatusInboxItemDoc, StatusPinnedDoc, StatusRotatedDoc, StatusRunnerErrorDoc,
+    StatusSeatKeyErrorDoc, StatusUnobservableDoc,
 };
-use telar_view::render::{self, format_bytes};
+use telar_view::render;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
 
@@ -514,52 +513,9 @@ pub(super) fn inspect_instance(
         rotated_seats: data.rotated_seats,
         held_seats: data.held_seats,
         checks,
-        disk: disk_inspect.into_usage(),
+        disk: disk_inspect.into_disk(),
         inbox: data.inbox,
         cases: data.cases,
-    }
-}
-
-enum DiskBudgetState {
-    Configured(u64),
-    Unverified(String),
-}
-
-enum DiskInspect {
-    Measured(DiskUsageInput),
-    Unverified(String),
-    Unreadable(String),
-}
-
-impl DiskInspect {
-    fn into_usage(self) -> Option<DiskUsageInput> {
-        match self {
-            Self::Measured(usage) => Some(usage),
-            Self::Unverified(_) | Self::Unreadable(_) => None,
-        }
-    }
-}
-
-fn resolve_disk_budget(disk_budget_bytes: Option<u64>) -> DiskBudgetState {
-    disk_budget_bytes.map_or_else(
-        || DiskBudgetState::Unverified(String::from("host.json has no recorded diskBudgetBytes")),
-        DiskBudgetState::Configured,
-    )
-}
-
-fn inspect_disk(
-    home: &InstallationHome,
-    budget: DiskBudgetState,
-) -> (DiskInspect, Option<StatusErrorDoc>) {
-    match budget {
-        DiskBudgetState::Configured(budget_bytes) => match measure_disk_usage(home, budget_bytes) {
-            Ok(usage) => (DiskInspect::Measured(usage), None),
-            Err(msg) => (
-                DiskInspect::Unreadable(msg.clone()),
-                Some(status_err("STATE_ERROR", msg)),
-            ),
-        },
-        DiskBudgetState::Unverified(reason) => (DiskInspect::Unverified(reason), None),
     }
 }
 
@@ -609,39 +565,6 @@ fn build_instance_checks(
         },
         disk_check(disk),
     ]
-}
-
-fn disk_check(disk: &DiskInspect) -> StatusCheckDoc {
-    match disk {
-        DiskInspect::Measured(d) if d.over_budget => StatusCheckDoc {
-            name: String::from("disk"),
-            ok: false,
-            detail: Some(format!(
-                "disk budget exceeded: {} / {}",
-                format_bytes(d.total_bytes),
-                format_bytes(d.budget_bytes)
-            )),
-        },
-        DiskInspect::Measured(d) => StatusCheckDoc {
-            name: String::from("disk"),
-            ok: true,
-            detail: Some(format!(
-                "{} / {}",
-                format_bytes(d.total_bytes),
-                format_bytes(d.budget_bytes)
-            )),
-        },
-        DiskInspect::Unverified(reason) => StatusCheckDoc {
-            name: String::from("disk"),
-            ok: false,
-            detail: Some(format!("disk budget unverified: {reason}")),
-        },
-        DiskInspect::Unreadable(reason) => StatusCheckDoc {
-            name: String::from("disk"),
-            ok: false,
-            detail: Some(format!("disk usage unreadable: {reason}")),
-        },
-    }
 }
 
 const fn empty_trail_inspect() -> TrailInspect {

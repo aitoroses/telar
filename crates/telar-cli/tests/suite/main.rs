@@ -34,6 +34,7 @@ mod conversation_progress;
 mod conversation_register;
 mod conversation_transport;
 mod conversation_wire;
+mod disk_denied_cli;
 mod disposable_caches_cli;
 mod explore_cli;
 mod gate_incidents;

@@ -2,10 +2,10 @@
 mod tests {
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use telar_core::world::{Clock, GrantIssuer, PowerKind};
     use telar_powers::clock::ClockPower;
-    use telar_powers::files::{EntryKind, FilesError, FilesPower, GrantedSqlite};
+    use telar_powers::files::{DirSize, EntryKind, FilesError, FilesPower, GrantedSqlite};
     use telar_scratch::scratch;
 
     fn files_power_for(root: &Path) -> FilesPower {
@@ -780,6 +780,159 @@ mod tests {
         assert_eq!(
             fs::read_to_string(outside.join("inner/target/keep.txt")).unwrap(),
             "safe"
+        );
+    }
+
+    struct ModeGuard(Vec<PathBuf>);
+
+    impl ModeGuard {
+        fn lock(&mut self, path: &Path, mode: u32) {
+            fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+            self.0.push(path.to_path_buf());
+        }
+
+        fn restore(&mut self) {
+            for path in self.0.drain(..).rev() {
+                drop(fs::set_permissions(&path, Permissions::from_mode(0o700)));
+            }
+        }
+    }
+
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            self.restore();
+        }
+    }
+
+    fn is_under_allowed(rel: &Path) -> bool {
+        let mut comps = rel.components();
+        comps.next().is_some_and(|c| c.as_os_str() == "allowed") && comps.next().is_some()
+    }
+
+    #[test]
+    fn denied_scope_keeps_known_bytes_siblings_and_restores_exact_total() {
+        let dir = scratch("files-denied-scope").unwrap();
+        let outside = scratch("files-denied-outside").unwrap();
+        fs::create_dir_all(dir.join("allowed/locked-dir")).unwrap();
+        fs::create_dir_all(dir.join("allowed/no-exec")).unwrap();
+        fs::create_dir_all(outside.join("secret")).unwrap();
+        fs::write(dir.join("top.bin"), vec![0_u8; 10]).unwrap();
+        fs::write(dir.join("allowed/a-before.bin"), vec![1_u8; 15]).unwrap();
+        fs::write(dir.join("allowed/locked-dir/hidden.bin"), vec![2_u8; 40]).unwrap();
+        fs::write(dir.join("allowed/no-exec/child.bin"), vec![3_u8; 25]).unwrap();
+        fs::write(dir.join("allowed/z-after.bin"), vec![4_u8; 20]).unwrap();
+        fs::write(outside.join("secret/huge.bin"), vec![5_u8; 5000]).unwrap();
+        symlink(outside.join("secret"), dir.join("allowed/link-out")).unwrap();
+
+        let files = files_power_for(&dir);
+        let mut guard = ModeGuard(Vec::new());
+        guard.lock(&dir.join("allowed/locked-dir"), 0o300);
+        guard.lock(&dir.join("allowed/no-exec"), 0o400);
+        guard.lock(&outside.join("secret"), 0o000);
+        assert!(fs::read_dir(dir.join("allowed/locked-dir")).is_err());
+
+        let partial = files
+            .dir_size_with_denied_policy(".", is_under_allowed)
+            .unwrap();
+        assert_eq!(
+            partial,
+            DirSize {
+                bytes: 45,
+                incomplete: true,
+            }
+        );
+        assert!(matches!(
+            files.dir_size_bytes("."),
+            Err(FilesError::Io { .. })
+        ));
+        guard.restore();
+        let exact = files
+            .dir_size_with_denied_policy(".", is_under_allowed)
+            .unwrap();
+        assert_eq!(
+            exact,
+            DirSize {
+                bytes: 110,
+                incomplete: false,
+            }
+        );
+    }
+
+    #[test]
+    fn denied_scope_rejects_out_of_scope_root_symlinks_and_preserves_not_found() {
+        let dir = scratch("files-denied-out-of-scope").unwrap();
+        let outside = scratch("files-denied-out-escape").unwrap();
+        fs::create_dir_all(dir.join("allowed/locked")).unwrap();
+        fs::create_dir_all(dir.join("forbidden/locked")).unwrap();
+        fs::write(dir.join("allowed/locked/a.bin"), vec![0_u8; 12]).unwrap();
+        fs::write(dir.join("forbidden/locked/b.bin"), vec![1_u8; 14]).unwrap();
+        symlink(&outside, dir.join("escape")).unwrap();
+
+        let files = files_power_for(&dir);
+        let mut guard = ModeGuard(Vec::new());
+        guard.lock(&dir.join("allowed"), 0o300);
+        assert!(matches!(
+            files.dir_size_with_denied_policy(".", is_under_allowed),
+            Err(FilesError::Io { .. })
+        ));
+        guard.restore();
+
+        guard.lock(&dir.join("allowed/locked"), 0o300);
+        guard.lock(&dir.join("forbidden/locked"), 0o300);
+        assert!(matches!(
+            files.dir_size_with_denied_policy(".", is_under_allowed),
+            Err(FilesError::Io { .. })
+        ));
+        guard.restore();
+
+        assert_eq!(
+            files
+                .dir_size_with_denied_policy("missing/path", is_under_allowed)
+                .unwrap(),
+            DirSize::ZERO
+        );
+        assert!(matches!(
+            files.dir_size_with_denied_policy("../outside", is_under_allowed),
+            Err(FilesError::PathEscape { .. })
+        ));
+        assert!(matches!(
+            files.dir_size_with_denied_policy("escape", is_under_allowed),
+            Err(FilesError::SymlinkRejected { .. })
+        ));
+    }
+
+    #[test]
+    fn denied_scope_wide_tree_counts_accessible_siblings_once_across_workers() {
+        let dir = scratch("files-denied-wide").unwrap();
+        let mut guard = ModeGuard(Vec::new());
+        for i in 0..24 {
+            let sub = dir.join(format!("allowed/sub-{i:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("data.bin"), vec![0_u8; 10]).unwrap();
+            if i == 5 || i == 17 {
+                guard.lock(&sub, 0o300);
+            }
+        }
+        let files = files_power_for(&dir);
+        let partial = files
+            .dir_size_with_denied_policy(".", is_under_allowed)
+            .unwrap();
+        assert_eq!(
+            partial,
+            DirSize {
+                bytes: 220,
+                incomplete: true,
+            }
+        );
+        guard.restore();
+        assert_eq!(
+            files
+                .dir_size_with_denied_policy(".", is_under_allowed)
+                .unwrap(),
+            DirSize {
+                bytes: 240,
+                incomplete: false,
+            }
         );
     }
 }

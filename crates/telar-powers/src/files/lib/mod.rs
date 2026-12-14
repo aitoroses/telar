@@ -21,6 +21,8 @@ mod identity;
 mod remove;
 mod retire;
 mod size;
+
+pub use self::size::DirSize;
 mod socket;
 mod wal_snapshot;
 mod watch;
@@ -379,19 +381,16 @@ impl FilesPower {
     }
 
     pub fn dir_size_bytes(&self, relative_path: &str) -> Result<u64, FilesError> {
-        let rel = if relative_path.is_empty() || relative_path == "." {
-            None
-        } else {
-            Some(parse_relative_path(relative_path)?)
-        };
-        let Some(canonical_root) = canonical_root_if_present(&self.root)? else {
-            return Ok(0);
-        };
-        let target = match rel {
-            None => canonical_root,
-            Some(ref path) => walk_existing_without_symlinks(&canonical_root, path)?,
-        };
-        size::sum_path_bytes(target)
+        self.dir_size_with_denied_policy(relative_path, |_| false)
+            .map(|size| size.bytes)
+    }
+
+    pub fn dir_size_with_denied_policy(
+        &self,
+        relative_path: &str,
+        allow_denied: impl Fn(&Path) -> bool + Sync,
+    ) -> Result<DirSize, FilesError> {
+        size::measure_dir(&self.root, relative_path, &allow_denied)
     }
 
     pub fn remove_file(&self, relative_path: &str) -> Result<bool, FilesError> {
