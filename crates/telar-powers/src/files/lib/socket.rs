@@ -100,17 +100,17 @@ pub(super) fn io_err(err: &io::Error) -> FilesError {
     }
 }
 
-fn refused(path: &Path, why: &str) -> FilesError {
+pub(super) fn refused(path: &Path, why: &str) -> FilesError {
     FilesError::InvalidRoot {
         message: format!("{} {why}", path.display()),
     }
 }
 
-fn owned_private(meta: &Metadata) -> bool {
+pub(super) fn owned_private(meta: &Metadata) -> bool {
     meta.uid() == geteuid().as_raw() && meta.mode() & GROUP_OR_OTHER == 0
 }
 
-fn private_dir(path: &Path) -> Result<(), FilesError> {
+pub(super) fn private_dir(path: &Path) -> Result<(), FilesError> {
     let meta = fs::symlink_metadata(path).map_err(|e| io_err(&e))?;
     if meta.is_dir() && owned_private(&meta) {
         return Ok(());
@@ -118,7 +118,7 @@ fn private_dir(path: &Path) -> Result<(), FilesError> {
     Err(refused(path, "is not a private directory of this user"))
 }
 
-fn child(root: &Path, name: &str) -> Result<PathBuf, FilesError> {
+pub(super) fn child(root: &Path, name: &str) -> Result<PathBuf, FilesError> {
     let plain = !name.is_empty() && !name.contains('/') && name != "." && name != "..";
     if plain {
         return Ok(root.join(name));
@@ -346,7 +346,7 @@ pub fn read_private(files: &FilesPower, name: &str, max: u64) -> Result<Vec<u8>,
             }
         })?;
     let meta = file.metadata().map_err(|e| io_err(&e))?;
-    if !meta.is_file() || !owned_private(&meta) {
+    if !meta.is_file() || meta.nlink() != 1 || !owned_private(&meta) {
         return Err(refused(&path, "is not a private file of this user"));
     }
     let mut raw = Vec::new();

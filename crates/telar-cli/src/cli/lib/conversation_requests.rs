@@ -1,0 +1,447 @@
+use super::conversation_auth::{Binding, hex};
+use super::home::files_for_dir;
+use super::sealed::{seal, unseal};
+use super::seat_state::guard_seat_in;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use telar_powers::files::{FilesError, FilesPower, read_private, remove_private, replace_private};
+
+const FORMAT: &str = "telar.conversation-requests/1";
+const TARGET: &str = "telar.conversation-target/1";
+const DIR: &str = "requests";
+const ID_MAX: usize = 128;
+const TEXT_MAX: usize = 1_048_576;
+const ROWS_MAX: usize = 256;
+const FILE_MAX: usize = 8_388_608;
+const RESERVE: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reason {
+    SecondPending,
+    SeatEnded,
+    Revoked,
+    SessionChanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Receipt {
+    Pending,
+    Executing,
+    Settled { work: String },
+    Refused(Reason),
+    Indeterminate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target(String);
+
+impl Target {
+    #[must_use]
+    pub fn new(profile: &str, session: &str, authority: &str) -> Self {
+        Self(digest(&[TARGET, profile, session, authority]))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub binding: Binding,
+    pub id: String,
+    pub target: Target,
+    pub text: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    instance: String,
+    seat: String,
+    requests: Vec<Row>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Row {
+    surface: String,
+    generation: String,
+    id: String,
+    target: String,
+    fingerprint: String,
+    state: State,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+enum State {
+    Pending { text: String },
+    Executing { launch: String },
+    Settled { launch: String, work: String },
+    Refused { reason: Reason },
+    Indeterminate { launch: String },
+}
+
+fn digest(fields: &[&str]) -> String {
+    let mut hash = Sha256::new();
+    for field in fields {
+        hash.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    hex(&hash.finalize())
+}
+
+fn fingerprint(b: &Binding, id: &str, target: &str, text: &str) -> String {
+    digest(&[
+        "telar.conversation-request/1",
+        &b.instance,
+        &b.surface,
+        &b.seat,
+        &b.generation,
+        id,
+        "submit",
+        target,
+        text,
+    ])
+}
+
+fn bounded(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= ID_MAX
+        && text.trim() == text
+        && !text.chars().any(char::is_control)
+}
+
+fn is_seat(seat: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    !seat.is_empty() && seat.len() <= ID_MAX && seat.chars().all(plain)
+}
+
+fn blocked(seat: &str, detail: &str) -> String {
+    format!("REQUESTS_BLOCKED: seat {seat}: {detail}; its requests stay blocked")
+}
+
+fn conflict() -> String {
+    String::from("CONFLICT: the request differs from the one recorded under its id")
+}
+
+impl State {
+    fn links(&self) -> Vec<&str> {
+        match self {
+            Self::Pending { .. } | Self::Refused { .. } => Vec::new(),
+            Self::Executing { launch } | Self::Indeterminate { launch } => vec![launch],
+            Self::Settled { launch, work } => vec![launch, work],
+        }
+    }
+}
+
+impl Row {
+    fn is(&self, binding: &Binding, id: &str) -> bool {
+        self.surface == binding.surface && self.generation == binding.generation && self.id == id
+    }
+
+    const fn live(&self) -> bool {
+        matches!(self.state, State::Pending { .. } | State::Executing { .. })
+    }
+
+    fn receipt(&self) -> Receipt {
+        match &self.state {
+            State::Pending { .. } => Receipt::Pending,
+            State::Executing { .. } => Receipt::Executing,
+            State::Settled { work, .. } => Receipt::Settled { work: work.clone() },
+            State::Refused { reason } => Receipt::Refused(*reason),
+            State::Indeterminate { .. } => Receipt::Indeterminate,
+        }
+    }
+}
+
+impl Journal {
+    fn binding(&self, row: &Row) -> Binding {
+        Binding {
+            instance: self.instance.clone(),
+            surface: row.surface.clone(),
+            seat: self.seat.clone(),
+            generation: row.generation.clone(),
+        }
+    }
+
+    fn check_row(&self, row: &Row) -> Result<(), String> {
+        let keys = [
+            &row.surface,
+            &row.generation,
+            &row.id,
+            &row.target,
+            &row.fingerprint,
+        ];
+        if !keys
+            .map(String::as_str)
+            .into_iter()
+            .chain(row.state.links())
+            .all(bounded)
+        {
+            return Err(String::from("it names an invalid request"));
+        }
+        let State::Pending { text } = &row.state else {
+            return Ok(());
+        };
+        let sealed = fingerprint(&self.binding(row), &row.id, &row.target, text);
+        if text.is_empty() || text.len() > TEXT_MAX || sealed != row.fingerprint {
+            return Err(String::from("its pending request fails its fingerprint"));
+        }
+        Ok(())
+    }
+
+    fn check(&self, instance: &str, seat: &str) -> Result<(), String> {
+        if self.instance != instance || self.seat != seat {
+            return Err(String::from("it names another installation or seat"));
+        }
+        if self.requests.len() > ROWS_MAX {
+            return Err(String::from("it holds more requests than allowed"));
+        }
+        let mut keys = BTreeSet::new();
+        for row in &self.requests {
+            self.check_row(row)?;
+            if !keys.insert((&row.surface, &row.generation, &row.id)) {
+                return Err(String::from("it records one request twice"));
+            }
+        }
+        if self.requests.iter().filter(|r| r.live()).count() > 1 {
+            return Err(String::from("it holds more than one live request"));
+        }
+        Ok(())
+    }
+}
+
+fn slot(seat: &str) -> String {
+    format!("{seat}.json")
+}
+
+#[derive(Debug, Clone)]
+pub struct ConversationRequests {
+    state_dir: PathBuf,
+    instance: String,
+}
+
+impl ConversationRequests {
+    #[must_use]
+    pub fn open(state_dir: &Path, instance: &str) -> Self {
+        Self {
+            state_dir: state_dir.to_path_buf(),
+            instance: instance.to_owned(),
+        }
+    }
+
+    fn files(&self) -> Result<FilesPower, String> {
+        files_for_dir(&self.state_dir.join(DIR))
+    }
+
+    fn load(&self, seat: &str) -> Result<Journal, String> {
+        let empty = Journal {
+            instance: self.instance.clone(),
+            seat: seat.to_owned(),
+            requests: Vec::new(),
+        };
+        let present = files_for_dir(&self.state_dir)?.probe_exists(DIR);
+        if !present.map_err(|e| blocked(seat, &e.to_string()))? {
+            return Ok(empty);
+        }
+        let limit = u64::try_from(FILE_MAX).unwrap_or(u64::MAX);
+        let raw = match read_private(&self.files()?, &slot(seat), limit) {
+            Ok(raw) => raw,
+            Err(FilesError::NotFound { .. }) => return Ok(empty),
+            Err(e) => return Err(blocked(seat, &format!("its journal is unreadable: {e}"))),
+        };
+        let raw = String::from_utf8(raw).map_err(|e| blocked(seat, &e.to_string()))?;
+        let journal: Journal = unseal(FORMAT, "journal", &raw).map_err(|d| blocked(seat, &d))?;
+        journal
+            .check(&self.instance, seat)
+            .map_err(|d| blocked(seat, &format!("its journal is invalid: {d}")))?;
+        Ok(journal)
+    }
+
+    fn store(&self, journal: &Journal, reserve: usize) -> Result<(), String> {
+        let seat = &journal.seat;
+        let text = seal(FORMAT, journal)?;
+        if text.len().saturating_add(reserve) > FILE_MAX {
+            return Err(format!(
+                "REFUSED: the request journal of seat {seat} is full"
+            ));
+        }
+        replace_private(&self.files()?, &slot(seat), text.as_bytes())
+            .map_err(|e| blocked(seat, &format!("its journal cannot be written: {e}")))
+    }
+
+    fn admissible(&self, binding: &Binding, id: &str) -> Result<(), String> {
+        let named = bounded(&binding.surface) && bounded(&binding.generation);
+        if binding.instance != self.instance || !is_seat(&binding.seat) || !named {
+            return Err(String::from(
+                "STALE_BINDING: the binding names no seat of this installation",
+            ));
+        }
+        if !bounded(id) {
+            return Err(String::from("REFUSED: the request id is invalid"));
+        }
+        Ok(())
+    }
+
+    pub fn submit(
+        &self,
+        binding: &Binding,
+        id: &str,
+        target: &Target,
+        text: &str,
+    ) -> Result<Receipt, String> {
+        self.admissible(binding, id)?;
+        if text.is_empty() || text.len() > TEXT_MAX {
+            return Err(String::from(
+                "REFUSED: the request text is empty or too long",
+            ));
+        }
+        let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
+        let mut journal = self.load(&binding.seat)?;
+        let fingerprint = fingerprint(binding, id, &target.0, text);
+        if let Some(row) = journal.requests.iter().find(|r| r.is(binding, id)) {
+            if row.target != target.0 || row.fingerprint != fingerprint {
+                return Err(conflict());
+            }
+            let receipt = row.receipt();
+            return self.store(&journal, 0).map(|()| receipt);
+        }
+        if journal.requests.len() >= ROWS_MAX {
+            return Err(String::from("REFUSED: the seat holds too many requests"));
+        }
+        let state = if journal.requests.iter().any(Row::live) {
+            State::Refused {
+                reason: Reason::SecondPending,
+            }
+        } else {
+            State::Pending {
+                text: text.to_owned(),
+            }
+        };
+        let row = Row {
+            surface: binding.surface.clone(),
+            generation: binding.generation.clone(),
+            id: id.to_owned(),
+            target: target.0.clone(),
+            fingerprint,
+            state,
+        };
+        let receipt = row.receipt();
+        journal.requests.push(row);
+        self.store(&journal, RESERVE).map(|()| receipt)
+    }
+
+    pub fn status(&self, binding: &Binding, id: &str) -> Result<Option<Receipt>, String> {
+        self.admissible(binding, id)?;
+        let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
+        let journal = self.load(&binding.seat)?;
+        let row = journal.requests.iter().find(|r| r.is(binding, id));
+        Ok(row.map(Row::receipt))
+    }
+
+    pub fn candidate(&self, seat: &str) -> Result<Option<Candidate>, String> {
+        let _guard = self.guard(seat)?;
+        let journal = self.load(seat)?;
+        let pending = journal.requests.iter().find_map(|row| {
+            let State::Pending { text } = &row.state else {
+                return None;
+            };
+            Some(Candidate {
+                binding: journal.binding(row),
+                id: row.id.clone(),
+                target: Target(row.target.clone()),
+                text: text.clone(),
+            })
+        });
+        Ok(pending)
+    }
+
+    pub fn begin(&self, candidate: &Candidate, launch: &str) -> Result<Receipt, String> {
+        let next = State::Executing {
+            launch: launch.to_owned(),
+        };
+        self.step(&candidate.binding, &candidate.id, next, |row| {
+            let State::Pending { text } = &row.state else {
+                return false;
+            };
+            row.target == candidate.target.0 && *text == candidate.text
+        })
+    }
+
+    pub fn resolve(
+        &self,
+        binding: &Binding,
+        id: &str,
+        launch: &str,
+        work: Option<&str>,
+    ) -> Result<Receipt, String> {
+        let (launch, work) = (launch.to_owned(), work.map(ToOwned::to_owned));
+        let from = State::Executing {
+            launch: launch.clone(),
+        };
+        let next = match work {
+            Some(work) => State::Settled { launch, work },
+            None => State::Indeterminate { launch },
+        };
+        self.step(binding, id, next, |row| row.state == from)
+    }
+
+    fn step(
+        &self,
+        binding: &Binding,
+        id: &str,
+        next: State,
+        from: impl FnOnce(&Row) -> bool,
+    ) -> Result<Receipt, String> {
+        self.admissible(binding, id)?;
+        if !next.links().into_iter().all(bounded) {
+            return Err(String::from("REFUSED: the launch or work id is invalid"));
+        }
+        let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
+        let mut journal = self.load(&binding.seat)?;
+        let row = journal.requests.iter_mut().find(|r| r.is(binding, id));
+        let row = row.ok_or_else(|| String::from("REFUSED: no such request"))?;
+        if row.state == next {
+            return Ok(row.receipt());
+        }
+        if !from(row) {
+            return Err(conflict());
+        }
+        row.state = next;
+        let receipt = row.receipt();
+        self.store(&journal, 0).map(|()| receipt)
+    }
+
+    fn guard(&self, seat: &str) -> Result<impl Drop, String> {
+        if !is_seat(seat) {
+            return Err(String::from("REFUSED: the seat id is invalid"));
+        }
+        guard_seat_in(&self.state_dir, seat)
+    }
+
+    pub fn refuse_pending(&self, seat: &str, reason: Reason) -> Result<bool, String> {
+        let _guard = self.guard(seat)?;
+        let mut journal = self.load(seat)?;
+        let pending = journal
+            .requests
+            .iter_mut()
+            .find(|r| matches!(r.state, State::Pending { .. }));
+        let Some(row) = pending else {
+            return Ok(false);
+        };
+        row.state = State::Refused { reason };
+        self.store(&journal, 0).map(|()| true)
+    }
+
+    pub fn close(&self, seat: &str) -> Result<(), String> {
+        let _guard = self.guard(seat)?;
+        let journal = self.load(seat)?;
+        if journal.requests.iter().any(Row::live) {
+            return Err(blocked(seat, "a live request stays until it is resolved"));
+        }
+        remove_private(&self.files()?, &slot(seat))
+            .map(drop)
+            .map_err(|e| blocked(seat, &format!("its journal cannot be removed: {e}")))
+    }
+}

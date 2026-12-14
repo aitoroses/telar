@@ -1,3 +1,4 @@
+mod files_durable;
 mod files_retire;
 mod files_scope;
 mod grants;

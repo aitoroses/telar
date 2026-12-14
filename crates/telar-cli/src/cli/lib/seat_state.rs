@@ -1,8 +1,8 @@
-use super::home::{InstallationHome, state_err};
+use super::home::{InstallationHome, files_for_dir, state_err};
 use core::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use telar_powers::files::HeldLock;
 use telar_std::host::SeatRunnerState;
 
@@ -35,8 +35,12 @@ impl Drop for SeatGuard {
 }
 
 pub(super) fn guard_seat(home: &InstallationHome, seat: &str) -> Result<SeatGuard, String> {
-    let (lock, state) = (format!("seats/{seat}.lock"), home.state_files()?);
-    let key = home.state_dir.join(&lock);
+    guard_seat_in(&home.state_dir, seat)
+}
+
+pub(super) fn guard_seat_in(state_dir: &Path, seat: &str) -> Result<SeatGuard, String> {
+    let (lock, state) = (format!("seats/{seat}.lock"), files_for_dir(state_dir)?);
+    let key = state_dir.join(&lock);
     if HELD.with_borrow(|held| held.contains(&key)) {
         return Ok(SeatGuard(None));
     }
