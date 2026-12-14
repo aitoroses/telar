@@ -11,7 +11,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     use std::thread;
     use telar_core::world::{GrantIssuer, PowerKind};
-    use telar_powers::files::{FilesError, FilesPower, WatchChange};
+    #[cfg(target_os = "linux")]
+    use telar_powers::files::WatchChange;
+    use telar_powers::files::{FileWatcher, FilesError, FilesPower};
     use telar_scratch::scratch;
 
     struct ModeGuard(Vec<PathBuf>);
@@ -117,6 +119,13 @@ mod tests {
         assert!(restarted.recv().is_ok());
     }
 
+    fn wait_for_write(watcher: &FileWatcher) {
+        #[cfg(target_os = "linux")]
+        while watcher.recv().unwrap() != WatchChange::FileCloseWrite {}
+        #[cfg(not(target_os = "linux"))]
+        assert!(watcher.recv().is_ok());
+    }
+
     fn assert_startup_denial_and_explicit_restart(tag: &str, mode: u32) {
         let dir = scratch(tag).unwrap();
         let seed_dir = scratch(&format!("{tag}-seed")).unwrap();
@@ -139,7 +148,7 @@ mod tests {
         let mut guard = ModeGuard(Vec::new());
         guard.lock(&locked, mode);
         assert_denial_mode(&locked, &inner, mode);
-        if mode == 0o300 {
+        if cfg!(target_os = "linux") && mode == 0o300 {
             let mut strict = seed.watch("seed.txt").unwrap();
             assert!(matches!(
                 strict.add_tree(&files, "."),
@@ -158,10 +167,11 @@ mod tests {
             assert!(before.contains(&inodes.2));
             assert!(before.contains(&inodes.3));
         }
-        fs::write(sibling.join("wake.bin"), b"ok").unwrap();
-        while scoped.recv().unwrap() != WatchChange::FileCloseWrite {}
-        fs::write(other.join("branch.bin"), b"ok").unwrap();
-        while scoped.recv().unwrap() != WatchChange::FileCloseWrite {}
+        for target in [sibling.join("wake.bin"), other.join("branch.bin")] {
+            while scoped.try_recv().is_some() {}
+            fs::write(target, b"ok").unwrap();
+            wait_for_write(&scoped);
+        }
         guard.restore();
         #[cfg(target_os = "linux")]
         assert!(!self_watched_inodes().contains(&inodes.1));
@@ -202,32 +212,38 @@ mod tests {
         scoped
             .add_tree_with_denied_policy(&files, ".", is_under_allowed)
             .unwrap();
-        fs::write(ok.join("a.bin"), b"ok").unwrap();
-        while scoped.recv().unwrap() != WatchChange::FileCloseWrite {}
-        fs::write(other_ok.join("b.bin"), b"ok").unwrap();
-        while scoped.recv().unwrap() != WatchChange::FileCloseWrite {}
+        for target in [ok.join("a.bin"), other_ok.join("b.bin")] {
+            while scoped.try_recv().is_some() {}
+            fs::write(target, b"ok").unwrap();
+            wait_for_write(&scoped);
+        }
         drop(scoped);
 
-        guard.lock(&forbidden, 0o300);
-        assert!(matches!(
-            seed.watch("seed.txt").unwrap().add_tree_with_denied_policy(
-                &files,
-                ".",
-                is_under_allowed
-            ),
-            Err(FilesError::Io { .. })
-        ));
-        guard.restore();
+        #[cfg(target_os = "linux")]
+        {
+            guard.lock(&forbidden, 0o300);
+            assert!(matches!(
+                seed.watch("seed.txt").unwrap().add_tree_with_denied_policy(
+                    &files,
+                    ".",
+                    is_under_allowed
+                ),
+                Err(FilesError::Io { .. })
+            ));
+            guard.restore();
 
-        guard.lock(&dir.join("allowed"), 0o300);
-        assert!(matches!(
-            seed.watch("seed.txt").unwrap().add_tree_with_denied_policy(
-                &files,
-                ".",
-                is_under_allowed
-            ),
-            Err(FilesError::Io { .. })
-        ));
+            guard.lock(&dir.join("allowed"), 0o300);
+            assert!(matches!(
+                seed.watch("seed.txt").unwrap().add_tree_with_denied_policy(
+                    &files,
+                    ".",
+                    is_under_allowed
+                ),
+                Err(FilesError::Io { .. })
+            ));
+        }
+        #[cfg(not(target_os = "linux"))]
+        drop(forbidden);
     }
 
     #[test]
@@ -259,7 +275,7 @@ mod tests {
         let _ = watcher.recv().unwrap();
         while watcher.try_recv().is_some() {}
         fs::write(last.join("probe.bin"), b"ok").unwrap();
-        while watcher.recv().unwrap() != WatchChange::FileCloseWrite {}
+        wait_for_write(&watcher);
     }
 
     #[test]

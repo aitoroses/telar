@@ -792,7 +792,7 @@ export const { declare, call } = NAME;
     pub(crate) fn assert_tmp_root_denial_fails(env: &Env, guard: &mut ModeGuard, mode: u32) {
         let tmp_root = env.state_dir("alpha").join("seat-roots/s-000001/tmp");
         guard.lock(&tmp_root, mode);
-        if mode == 0o300 {
+        if cfg!(target_os = "linux") && mode == 0o300 {
             let out = env
                 .telar(&env.outside)
                 .args(["-i", "alpha", "status", "--watch", "--json"])

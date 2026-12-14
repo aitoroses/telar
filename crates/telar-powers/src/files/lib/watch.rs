@@ -24,9 +24,9 @@ pub enum WatchChange {
 }
 
 #[derive(Clone, Copy)]
-struct ScopedRoot<'a> {
-    canonical_root: &'a Path,
-    subtree: &'a Path,
+pub(super) struct ScopedRoot<'a> {
+    pub(super) canonical_root: &'a Path,
+    pub(super) subtree: &'a Path,
 }
 
 #[derive(Clone, Copy)]
@@ -189,7 +189,7 @@ const fn is_close_write(kind: EventKind) -> bool {
     )
 }
 
-const fn is_ignored_access(kind: EventKind) -> bool {
+pub(super) const fn is_ignored_access(kind: EventKind) -> bool {
     matches!(kind, EventKind::Access(_)) && !is_close_write(kind)
 }
 
@@ -269,7 +269,7 @@ fn matches_json_dir_event(event: &Event, dir: &Path, subdirs: &[OsString]) -> bo
     })
 }
 
-fn build_tree_watcher(
+pub(super) fn build_tree_watcher(
     root: &Path,
     relative_path: &str,
     allow_denied: &impl Fn(&Path) -> bool,
@@ -305,33 +305,146 @@ fn has_only_normal_components(rel: &Path) -> bool {
         .all(|comp| matches!(comp, Component::Normal(_)))
 }
 
-fn register_tree_scoped(
+pub(super) fn register_tree_scoped(
     watcher: &mut RecommendedWatcher,
     canonical_root: &Path,
     start: PathBuf,
     allow_denied: &impl Fn(&Path) -> bool,
 ) -> Result<(), FilesError> {
+    register_tree_with(canonical_root, start, allow_denied, &mut |path, mode| {
+        watcher.watch(path, mode)
+    })
+}
+
+pub(super) fn register_tree_with(
+    canonical_root: &Path,
+    start: PathBuf,
+    allow_denied: &impl Fn(&Path) -> bool,
+    watch_path: &mut impl FnMut(&Path, RecursiveMode) -> notify::Result<()>,
+) -> Result<(), FilesError> {
     let start_abs = start.clone();
     let mut stack = vec![start];
     while let Some(abs) = stack.pop() {
-        match watcher.watch(&abs, RecursiveMode::Recursive) {
+        let is_continuation = abs != start_abs;
+        let checked = if is_continuation {
+            let Some(verified) = revalidate_queued_root(canonical_root, &abs, allow_denied)? else {
+                continue;
+            };
+            verified
+        } else {
+            abs
+        };
+        match watch_path(&checked, RecursiveMode::Recursive) {
             Ok(()) => {}
-            Err(err) if abs != start_abs && is_watch_not_found(&err) => {}
+            Err(err) if is_continuation && is_missing_queued_root(&err, &checked) => {}
             Err(err) => {
                 let scope = ScopedRoot {
                     canonical_root,
-                    subtree: &abs,
+                    subtree: &checked,
                 };
                 let Some(denied_path) = scoped_denied_path(&err, scope, allow_denied) else {
                     return Err(watch_err(&err));
                 };
-                if denied_path != abs {
+                if denied_path != checked {
                     enqueue_failing_branch_siblings(scope, denied_path, &mut stack, allow_denied)?;
                 }
             }
         }
     }
     Ok(())
+}
+
+fn check_dir_component(
+    parent: &Path,
+    parent_rel: &Path,
+    comp: Component<'_>,
+    allow_denied: &impl Fn(&Path) -> bool,
+) -> Result<bool, FilesError> {
+    let name = comp.as_os_str();
+    let current = parent.join(name);
+    let current_rel = parent_rel.join(name);
+    match fs::symlink_metadata(&current) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(FilesError::SymlinkRejected {
+            path: current_rel.display().to_string(),
+        }),
+        Ok(meta) if !meta.is_dir() => Err(FilesError::Io {
+            message: format!("{} is not a directory", current.display()),
+        }),
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err)
+            if err.kind() == ErrorKind::PermissionDenied
+                && allow_child_meta_denial(parent, parent_rel, name, allow_denied) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(FilesError::Io {
+            message: err.to_string(),
+        }),
+    }
+}
+
+fn verify_canonical_dir(
+    canonical_root: &Path,
+    rel: &Path,
+    current: PathBuf,
+    allow_denied: &impl Fn(&Path) -> bool,
+) -> Result<Option<PathBuf>, FilesError> {
+    match fs::canonicalize(&current) {
+        Ok(canon) if canon == current && canon.starts_with(canonical_root) => Ok(Some(current)),
+        Ok(_) => Err(FilesError::PathEscape {
+            path: current.display().to_string(),
+        }),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err)
+            if err.kind() == ErrorKind::PermissionDenied
+                && let (Some(parent), Some(parent_rel), Some(name)) =
+                    (current.parent(), rel.parent(), current.file_name())
+                && allow_child_meta_denial(parent, parent_rel, name, allow_denied) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(FilesError::Io {
+            message: err.to_string(),
+        }),
+    }
+}
+
+fn revalidate_queued_root(
+    canonical_root: &Path,
+    abs: &Path,
+    allow_denied: &impl Fn(&Path) -> bool,
+) -> Result<Option<PathBuf>, FilesError> {
+    let rel = checked_rel(canonical_root, abs)?;
+    if rel.as_os_str().is_empty() {
+        return Err(FilesError::PathEscape {
+            path: abs.display().to_string(),
+        });
+    }
+    let mut current = canonical_root.to_path_buf();
+    let mut current_rel = PathBuf::new();
+    for comp in rel.components() {
+        if !check_dir_component(&current, &current_rel, comp, allow_denied)? {
+            return Ok(None);
+        }
+        current.push(comp);
+        current_rel.push(comp);
+    }
+    verify_canonical_dir(canonical_root, rel, current, allow_denied)
+}
+
+fn is_missing_queued_root(err: &notify::Error, root_abs: &Path) -> bool {
+    if !is_watch_not_found(err) {
+        return false;
+    }
+    match err.paths.as_slice() {
+        [path] => path == root_abs,
+        [] => {
+            matches!(err.kind, notify::ErrorKind::PathNotFound)
+                && matches!(fs::symlink_metadata(root_abs), Err(io_err) if io_err.kind() == ErrorKind::NotFound)
+        }
+        _ => false,
+    }
 }
 
 fn is_watch_not_found(err: &notify::Error) -> bool {
@@ -342,7 +455,7 @@ fn is_watch_not_found(err: &notify::Error) -> bool {
         )
 }
 
-fn scoped_denied_path<'a>(
+pub(super) fn scoped_denied_path<'a>(
     err: &'a notify::Error,
     scope: ScopedRoot<'_>,
     allow_denied: &impl Fn(&Path) -> bool,
@@ -533,21 +646,16 @@ fn watch_err(err: &notify::Error) -> FilesError {
 #[cfg(test)]
 mod tests {
     use super::{
-        ScopedRoot, WatchChange, build_tree_watcher, dispatch_file_event, dispatch_tree_event,
-        is_ignored_access, matches_file_event, matches_json_dir_event, scoped_denied_path,
+        WatchChange, build_tree_watcher, dispatch_file_event, dispatch_tree_event,
+        is_ignored_access, matches_file_event, matches_json_dir_event,
     };
     use notify::event::{AccessKind, AccessMode, DataChange, ModifyKind};
-    use notify::{Config, Event, EventKind, Watcher};
-    #[cfg(unix)]
-    use std::collections::BTreeSet;
+    use notify::{Event, EventKind};
     use std::ffi::OsString;
-    use std::fs::{self, Permissions};
-    use std::io::{Error as IoError, ErrorKind};
-    #[cfg(unix)]
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex, mpsc};
-    use std::thread;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
     use telar_scratch::scratch;
 
     #[test]
@@ -655,229 +763,8 @@ mod tests {
 
         assert_ne!(RecommendedWatcher::kind(), WatcherKind::Kqueue);
     }
-
-    #[test]
-    fn scoped_denied_path_accepts_only_single_contained_typed_permission_denial() {
-        let root = PathBuf::from("/state");
-        let subtree = root.join("seat-roots");
-        let scope = ScopedRoot {
-            canonical_root: &root,
-            subtree: &subtree,
-        };
-        let allow = |rel: &Path| {
-            let mut comps = rel.components();
-            comps.next().is_some_and(|c| c.as_os_str() == "seat-roots")
-                && comps.next().is_some_and(|c| c.as_os_str() == "s-000001")
-                && comps.next().is_some_and(|c| c.as_os_str() == "tmp")
-                && comps.next().is_some()
-        };
-        let ok = root.join("seat-roots/s-000001/tmp/locked");
-        let denied = || notify::Error::io(IoError::from(ErrorKind::PermissionDenied));
-        assert_eq!(
-            scoped_denied_path(&denied().add_path(ok.clone()), scope, &allow),
-            Some(ok.as_path())
-        );
-        for err in [
-            notify::Error::new(notify::ErrorKind::MaxFilesWatch).add_path(ok.clone()),
-            notify::Error::path_not_found().add_path(ok.clone()),
-            notify::Error::generic("Permission denied").add_path(ok.clone()),
-            notify::Error::io(IoError::from(ErrorKind::Other)).add_path(ok.clone()),
-            denied(),
-            denied()
-                .add_path(ok)
-                .add_path(root.join("seat-roots/s-000001/tmp/other")),
-            denied().add_path(root.join("other/locked")),
-            denied().add_path(PathBuf::from("/elsewhere/seat-roots/s-000001/tmp/locked")),
-            denied().add_path(root.join("seat-roots/s-000001/tmp/../tmp/locked")),
-            denied().add_path(root.join("seat-roots/s-000001/tmp")),
-            denied().add_path(root.join("seat-roots/s-000001/work/locked")),
-        ] {
-            assert_eq!(scoped_denied_path(&err, scope, &allow), None, "{err:?}");
-        }
-    }
-
-    #[cfg(unix)]
-    struct TestModeGuard(Vec<PathBuf>);
-
-    #[cfg(unix)]
-    impl TestModeGuard {
-        fn lock(&mut self, path: &Path, mode: u32) {
-            fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
-            self.0.push(path.to_path_buf());
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for TestModeGuard {
-        fn drop(&mut self) {
-            for path in self.0.drain(..).rev() {
-                drop(fs::set_permissions(&path, Permissions::from_mode(0o700)));
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    fn allow_under_allowed(rel: &Path) -> bool {
-        let mut comps = rel.components();
-        comps.next().is_some_and(|c| c.as_os_str() == "allowed") && comps.next().is_some()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn parse_inotify_inodes(raw: &str, watched: &mut BTreeSet<u64>) {
-        watched.extend(
-            raw.lines()
-                .filter(|line| line.starts_with("inotify "))
-                .flat_map(str::split_whitespace)
-                .filter_map(|tok| tok.strip_prefix("ino:"))
-                .filter_map(|hex| u64::from_str_radix(hex, 16).ok()),
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    fn assert_dirs_have_inotify_marks(dirs: &[PathBuf]) {
-        use std::os::unix::fs::MetadataExt;
-        let mut watched = BTreeSet::new();
-        for entry in fs::read_dir("/proc/self/fdinfo").unwrap().flatten() {
-            if let Ok(raw) = fs::read_to_string(entry.path()) {
-                parse_inotify_inodes(&raw, &mut watched);
-            }
-        }
-        for sub in dirs {
-            let ino = fs::metadata(sub).unwrap().ino();
-            assert!(
-                watched.contains(&ino),
-                "missing watch mark on {}",
-                sub.display()
-            );
-        }
-    }
-
-    #[cfg(all(unix, not(target_os = "linux")))]
-    fn assert_dirs_have_inotify_marks(_dirs: &[PathBuf]) {}
-
-    #[cfg(unix)]
-    fn create_burst_and_move_in(healthy: &Path, outside: &Path) -> Vec<PathBuf> {
-        let mut created = Vec::with_capacity(261);
-        for i in 0..260 {
-            let sub = healthy.join(format!("d{i:03}"));
-            fs::create_dir(&sub).unwrap();
-            created.push(sub);
-        }
-        let moved_src = outside.join("moved-in");
-        fs::create_dir_all(&moved_src).unwrap();
-        let moved_dst = healthy.join("moved-in");
-        fs::rename(&moved_src, &moved_dst).unwrap();
-        created.push(moved_dst);
-        created
-    }
-
-    #[cfg(unix)]
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum BurstMode {
-        HealthyOnly,
-        BesideDenial,
-    }
-
-    #[cfg(unix)]
-    fn assert_burst_keeps_all_coverage(tag: &str, mode: BurstMode) {
-        let dir = scratch(tag).unwrap();
-        let root = dir.canonicalize().unwrap();
-        let outside = scratch(&format!("{tag}-move")).unwrap();
-        let healthy = root.join("allowed/healthy");
-        fs::create_dir_all(&healthy).unwrap();
-        let mut guard = TestModeGuard(Vec::new());
-        if mode == BurstMode::BesideDenial {
-            let locked = root.join("allowed/locked");
-            fs::create_dir_all(&locked).unwrap();
-            guard.lock(&locked, 0o300);
-        }
-        let observed = Arc::new(Mutex::new(BTreeSet::new()));
-        let observed_cb = Arc::clone(&observed);
-        let (tx, rx) = mpsc::channel();
-        let mut watcher = build_tree_watcher(&root, ".", &allow_under_allowed, move |event| {
-            if is_ignored_access(event.kind) {
-                return;
-            }
-            if let Ok(mut seen) = observed_cb.lock() {
-                seen.extend(event.paths.iter().cloned());
-            }
-            drop(tx.send(event.paths.clone()));
-        })
-        .unwrap();
-
-        let created = create_burst_and_move_in(&healthy, &outside);
-        let moved_dst = created.last().unwrap().clone();
-        while !observed.lock().unwrap().contains(&moved_dst) {
-            thread::yield_now();
-        }
-        drop(watcher.configure(Config::default()));
-        assert_dirs_have_inotify_marks(&created);
-        while rx.try_recv().is_ok() {}
-        let last_file = healthy.join("d259/last.bin");
-        fs::write(&last_file, b"last").unwrap();
-        let mut paths = rx.into_iter().flatten();
-        assert!(paths.any(|p| p == last_file));
-        let moved_file = moved_dst.join("after-move.bin");
-        fs::write(&moved_file, b"moved").unwrap();
-        assert!(paths.any(|p| p == moved_file));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn tree_watcher_burst_over_256_dirs_and_move_in_before_drain_keeps_coverage() {
-        assert_burst_keeps_all_coverage("watch-burst-healthy", BurstMode::HealthyOnly);
-        assert_burst_keeps_all_coverage("watch-burst-beside-denial", BurstMode::BesideDenial);
-    }
-
-    #[cfg(unix)]
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum DrainOrder {
-        ChmodFirst,
-        DrainFirst,
-    }
-
-    #[cfg(unix)]
-    fn run_queued_arrival_chmod_case(tag: &str, order: DrainOrder) {
-        let dir = scratch(tag).unwrap();
-        let root = dir.canonicalize().unwrap();
-        let locked = root.join("allowed/locked");
-        let sibling = root.join("allowed/sibling");
-        fs::create_dir_all(&locked).unwrap();
-        fs::create_dir_all(&sibling).unwrap();
-        let saw_new = Arc::new(Mutex::new(false));
-        let saw_new_cb = Arc::clone(&saw_new);
-        let arrival = locked.join("new");
-        let arrival_cb = arrival.clone();
-        let (tx, rx) = mpsc::channel();
-        let _watcher = build_tree_watcher(&root, ".", &allow_under_allowed, move |event| {
-            if is_ignored_access(event.kind) {
-                return;
-            }
-            if event.paths.iter().any(|p| p == &arrival_cb) {
-                *saw_new_cb.lock().unwrap() = true;
-            }
-            drop(tx.send(event.paths.clone()));
-        })
-        .unwrap();
-        fs::create_dir(&arrival).unwrap();
-        while !*saw_new.lock().unwrap() {
-            thread::yield_now();
-        }
-        if order == DrainOrder::DrainFirst {
-            while rx.try_recv().is_ok() {}
-        }
-        let mut guard = TestModeGuard(Vec::new());
-        guard.lock(&locked, 0o400);
-        while rx.try_recv().is_ok() {}
-        let sibling_file = sibling.join("ok.bin");
-        fs::write(&sibling_file, b"ok").unwrap();
-        assert!(rx.into_iter().flatten().any(|p| p == sibling_file));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn tree_watcher_queued_arrival_then_chmod_keeps_sibling_coverage() {
-        run_queued_arrival_chmod_case("watch-race-chmod-first", DrainOrder::ChmodFirst);
-        run_queued_arrival_chmod_case("watch-race-drain-first", DrainOrder::DrainFirst);
-    }
 }
+
+#[cfg(test)]
+#[path = "watch_test.rs"]
+mod watch_test;
