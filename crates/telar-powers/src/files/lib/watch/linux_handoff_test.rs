@@ -91,7 +91,7 @@ fn consume_setup_wakes(rx: &mpsc::Receiver<WatchSignal>) {
 }
 
 struct SweepHandoffFixture {
-    _dir: telar_scratch::Scratch,
+    guard: ModeGuard,
     engine: RealEngine,
     rx: mpsc::Receiver<WatchSignal>,
     sticky: Arc<Mutex<Option<FilesError>>>,
@@ -107,7 +107,7 @@ struct SweepHandoffFixture {
     locked_epoch: u64,
     before_events: u64,
     before_denials: u64,
-    guard: ModeGuard,
+    scratch_dir: telar_scratch::Scratch,
 }
 
 struct SweepTree {
@@ -269,7 +269,7 @@ fn setup_sweep_handoff_fixture(tag: &str, order: HandoffOrder) -> SweepHandoffFi
     let before_events = engine.metrics.events_ingested;
     let before_denials = engine.metrics.scoped_denials;
     SweepHandoffFixture {
-        _dir: tree.dir,
+        guard,
         engine,
         rx,
         sticky,
@@ -285,7 +285,7 @@ fn setup_sweep_handoff_fixture(tag: &str, order: HandoffOrder) -> SweepHandoffFi
         locked_epoch: staged.locked_epoch,
         before_events,
         before_denials,
-        guard,
+        scratch_dir: tree.dir,
     }
 }
 
@@ -647,6 +647,7 @@ fn linux_watch_control_handoff_completion_rejects_extra_wake() {
         "lx-sweep-handoff-extra-wake-ctl",
         HandoffOrder::HandoffBeforeSweepFinish,
     );
+    let scratch_root = fx.scratch_dir.to_path_buf();
     let _moved_node = run_forward_schedule_through_completion(&mut fx);
     fx.engine.sink.wake_dir();
     assert_eq!(
@@ -655,6 +656,12 @@ fn linux_watch_control_handoff_completion_rejects_extra_wake() {
         "silence assertion must reject an extra completion Dir wake"
     );
     assert_eq!(observe_silent_completion(&fx.rx), Ok(()));
+    drop(fx);
+    assert!(
+        !scratch_root.exists(),
+        "extra-wake control leaked scratch tree at {}",
+        scratch_root.display()
+    );
 }
 
 #[test]
