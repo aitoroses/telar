@@ -1,3 +1,4 @@
+mod files_durable;
 mod files_retire;
 mod files_scope;
 mod files_watch_scope;
