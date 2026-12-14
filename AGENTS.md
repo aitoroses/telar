@@ -4,6 +4,16 @@ telar is the engine, the only CLI and the only runtime for installations. An ins
 
 Never patch around missing engine ergonomics with ad-hoc external CLIs or wrapper scripts. Redesign `telar`'s generic core and single CLI for clean human and agent UX while keeping all installation concepts out of `telar`.
 
+## Start here
+
+Use the tools in [mise.toml](mise.toml) and the pinned Rust toolchain. Install the TypeScript dependencies with `pnpm --dir packages/telar install --frozen-lockfile`. Start with [the glossary](GLOSSARY.md) and the rules below. Build the CLI with `.claude/skills/verify/scripts/verify.sh build`. Run `just test --plan` to see the affected suite and `just check` before review. Include the command, revision and result with the change.
+
+### Cargo output
+
+In a seat, run [the output check](scripts/check-cargo-output.sh) before compiling. The lint, test, formal and verification build paths do this for you. For a direct command, first resolve the actual working directory, variables, flags and any script overrides. Run `scripts/check-cargo-output.sh 'cargo build --locked'` there, naming your actual step and passing its `--config` and `--target-dir` options separately. It uses `cargo metadata --offline --no-deps --format-version 1` and prints the target where you should find binaries.
+
+Both target and intermediate build directories must be writable and provisioned under the installation's measured cache. Keep them across subprocesses, fixtures and changes of directory. Wait on a busy target. Never redirect output to scratch or put a seat's path in a shared recipe. Use a reserved location for isolated proofs and other target triples. If either path is missing, conflicting or unverifiable, stop before compiling and report the command, effective paths and required allocation through your role. Keep all required checks and flags. See [ADR 0090](docs/adr/0090-the-repository-checks-its-own-build-outputs.md).
+
 ## The truth
 
 Decisions decide, and everything else derives from them: designs, issues, PR text and briefs. Before you design, write a ticket, or call a question open, search these, newest first:
