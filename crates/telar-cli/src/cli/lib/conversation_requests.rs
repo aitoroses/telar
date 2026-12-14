@@ -80,11 +80,24 @@ struct Row {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 enum State {
-    Pending { text: String },
-    Executing { launch: String },
-    Settled { launch: String, work: String },
-    Refused { reason: Reason },
-    Indeterminate { launch: String },
+    Pending {
+        text: String,
+    },
+    Executing {
+        launch: String,
+    },
+    Settled {
+        launch: String,
+        work: String,
+    },
+    Refused {
+        reason: Reason,
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        notice: bool,
+    },
+    Indeterminate {
+        launch: String,
+    },
 }
 
 fn digest(fields: &[&str]) -> String {
@@ -126,7 +139,7 @@ pub(super) fn blocked(seat: &str, detail: &str) -> String {
     format!("REQUESTS_BLOCKED: seat {seat}: {detail}; its requests stay blocked")
 }
 
-pub(super) fn refusal_note(seat: &str, reason: Reason) -> String {
+fn refusal_note(seat: &str, reason: Reason) -> String {
     let why = match reason {
         Reason::SeatEnded => "the seat ended",
         Reason::Revoked => "its surface authority was revoked",
@@ -159,7 +172,10 @@ impl Row {
     const fn live(&self) -> bool {
         matches!(
             self.state,
-            State::Pending { .. } | State::Executing { .. } | State::Indeterminate { .. }
+            State::Pending { .. }
+                | State::Executing { .. }
+                | State::Indeterminate { .. }
+                | State::Refused { notice: true, .. }
         )
     }
 
@@ -168,7 +184,7 @@ impl Row {
             State::Pending { .. } => Receipt::Pending,
             State::Executing { .. } => Receipt::Executing,
             State::Settled { work, .. } => Receipt::Settled { work: work.clone() },
-            State::Refused { reason } => Receipt::Refused(*reason),
+            State::Refused { reason, .. } => Receipt::Refused(*reason),
             State::Indeterminate { .. } => Receipt::Indeterminate,
         }
     }
@@ -233,6 +249,12 @@ impl Journal {
 
 fn slot(seat: &str) -> String {
     format!("{seat}.json")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Notice {
+    Silent,
+    Emit,
 }
 
 #[derive(Debug, Clone)]
@@ -353,7 +375,10 @@ impl ConversationRequests {
             || State::Pending {
                 text: text.to_owned(),
             },
-            |reason| State::Refused { reason },
+            |reason| State::Refused {
+                reason,
+                notice: false,
+            },
         );
         let row = Row {
             surface: binding.surface.clone(),
@@ -462,6 +487,15 @@ impl ConversationRequests {
     }
 
     pub fn refuse_pending(&self, seat: &str, reason: Reason) -> Result<bool, String> {
+        self.refuse_pending_with(seat, reason, Notice::Silent)
+    }
+
+    pub(super) fn refuse_pending_with(
+        &self,
+        seat: &str,
+        reason: Reason,
+        notice: Notice,
+    ) -> Result<bool, String> {
         let _guard = self.guard(seat)?;
         let mut journal = self.load(seat)?;
         let pending = journal
@@ -471,8 +505,43 @@ impl ConversationRequests {
         let Some(row) = pending else {
             return Ok(false);
         };
-        row.state = State::Refused { reason };
+        row.state = State::Refused {
+            reason,
+            notice: notice == Notice::Emit,
+        };
         self.store(&journal, 0).map(|()| true)
+    }
+
+    pub(super) fn flush_notices(&self, seat: &str, err: &mut impl Write) -> Result<(), String> {
+        let _guard = self.guard(seat)?;
+        let mut journal = self.load(seat)?;
+        let mut notes = Vec::new();
+        for row in &mut journal.requests {
+            if let State::Refused { reason, notice } = &mut row.state
+                && *notice
+            {
+                notes.push(*reason);
+                *notice = false;
+            }
+        }
+        if notes.is_empty() {
+            return Ok(());
+        }
+        self.store(&journal, 0)?;
+        for reason in notes {
+            writeln!(err, "{}", refusal_note(seat, reason)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn refuse_and_notify(
+        &self,
+        seat: &str,
+        reason: Reason,
+        err: &mut impl Write,
+    ) -> Result<(), String> {
+        let _ = self.refuse_pending_with(seat, reason, Notice::Emit)?;
+        self.flush_notices(seat, err)
     }
 
     pub(super) fn reserved(&self, seat: &str) -> Result<bool, String> {
@@ -494,10 +563,7 @@ impl ConversationRequests {
     }
 
     pub(super) fn end(&self, seat: &str, err: &mut impl Write) -> Result<(), String> {
-        if self.refuse_pending(seat, Reason::SeatEnded)? {
-            writeln!(err, "{}", refusal_note(seat, Reason::SeatEnded))
-                .map_err(|e| e.to_string())?;
-        }
+        self.refuse_and_notify(seat, Reason::SeatEnded, err)?;
         self.close(seat)
     }
 

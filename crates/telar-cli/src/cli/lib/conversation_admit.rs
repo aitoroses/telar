@@ -3,7 +3,7 @@ use super::config::HostConfig;
 use super::conversation_auth::{Binding, Credentials, KeyError, Purpose, generation};
 use super::conversation_host::{Keys, admitted};
 use super::conversation_requests::{
-    Candidate, ConversationRequests, Reason, Receipt, Target, blocked, refusal_note,
+    Candidate, ConversationRequests, Reason, Receipt, Target, blocked,
 };
 use super::draft::OpenedTrail;
 use super::home::InstallationHome;
@@ -22,10 +22,11 @@ enum Check {
     Uncertain(String),
 }
 
-enum Recheck {
-    Ready(Candidate),
-    None,
-    Refused(Reason),
+fn has_seat_state(home: &InstallationHome, seat: &str) -> bool {
+    let rel = format!("seats/{seat}.json");
+    home.state_files()
+        .and_then(|s| s.probe_exists(&rel).map_err(|e| e.to_string()))
+        .unwrap_or(false)
 }
 
 fn check_key(
@@ -54,7 +55,18 @@ fn check_key(
     }
 }
 
-fn current_target((cfg, home, keys): Host<'_>, t: &OpenedTrail, b: &Binding) -> Check {
+#[derive(Clone, Copy)]
+enum Scope {
+    Admit,
+    Recheck,
+}
+
+fn current_target(
+    (cfg, home, keys): Host<'_>,
+    t: &OpenedTrail,
+    b: &Binding,
+    scope: Scope,
+) -> Check {
     let Ok(sid) = SeatId::new(b.seat.as_str()) else {
         return Check::Invalid(Reason::SeatEnded);
     };
@@ -73,6 +85,13 @@ fn current_target((cfg, home, keys): Host<'_>, t: &OpenedTrail, b: &Binding) -> 
     let (profile, session) = match pick_session((cfg, home), t, (&sid, &role)) {
         Ok(pair) => pair,
         Err(e) if e.starts_with("STATE_ERROR") => {
+            return Check::Uncertain(blocked(&b.seat, "its seat state is unreadable"));
+        }
+        Err(e)
+            if matches!(scope, Scope::Recheck)
+                && e.starts_with("NO_SESSION")
+                && !has_seat_state(home, &b.seat) =>
+        {
             return Check::Uncertain(blocked(&b.seat, "its seat state is unreadable"));
         }
         Err(_) => return Check::Invalid(Reason::SessionChanged),
@@ -96,7 +115,7 @@ pub(super) fn admit(
     let sid = SeatId::new(binding.seat.as_str()).map_err(|e| format!("STALE_BINDING: {e}"))?;
     let keys = Keys::At(creds.to_path_buf());
     with_trail(t, cfg.spec.cases(), |tr| {
-        let target = match current_target((cfg, home, &keys), tr, binding) {
+        let target = match current_target((cfg, home, &keys), tr, binding, Scope::Admit) {
             Check::Valid(target) => target,
             Check::Invalid(r) => {
                 return Err(format!(
@@ -115,33 +134,35 @@ pub(super) fn admit(
     })
 }
 
-fn recheck_seat(host: Host<'_>, t: &mut OpenedTrail, seat: &str) -> Result<Recheck, String> {
+fn recheck_seat(
+    host: Host<'_>,
+    t: &mut OpenedTrail,
+    seat: &str,
+    err: &mut impl Write,
+) -> Result<Option<Candidate>, String> {
     let journal = ConversationRequests::for_home(host.1);
     let _guard = journal.guard(seat)?;
     let sid = SeatId::new(seat).map_err(|e| format!("HOST_ERROR: {e}"))?;
     with_trail(t, host.0.spec.cases(), |tr| {
+        journal.flush_notices(seat, err)?;
         let Some(found) = journal.candidate(seat)? else {
-            return Ok(Recheck::None);
+            return Ok(None);
         };
-        let invalid = match current_target(host, tr, &found.binding) {
+        let invalid = match current_target(host, tr, &found.binding, Scope::Recheck) {
             Check::Valid(now) if now == found.target => None,
             Check::Valid(_) => Some(Reason::Revoked),
             Check::Unchecked => None,
             Check::Invalid(reason) => Some(reason),
-            Check::Uncertain(err) => return Err(err),
+            Check::Uncertain(msg) => return Err(msg),
         };
         if let Some(reason) = invalid {
-            let changed = journal.refuse_pending(seat, reason)?;
-            return Ok(if changed {
-                Recheck::Refused(reason)
-            } else {
-                Recheck::None
-            });
+            journal.refuse_and_notify(seat, reason, err)?;
+            return Ok(None);
         }
         if live_seat_hold(tr, host.1, &sid)?.is_some() {
-            return Ok(Recheck::None);
+            return Ok(None);
         }
-        Ok(Recheck::Ready(found))
+        Ok(Some(found))
     })
 }
 
@@ -149,12 +170,10 @@ pub(super) fn recheck(
     (cfg, home, creds): (&HostConfig, &InstallationHome, &Path),
     t: &mut OpenedTrail,
     seat: &str,
+    err: &mut impl Write,
 ) -> Result<Option<Candidate>, String> {
     let keys = Keys::At(creds.to_path_buf());
-    match recheck_seat((cfg, home, &keys), t, seat)? {
-        Recheck::Ready(found) => Ok(Some(found)),
-        Recheck::None | Recheck::Refused(_) => Ok(None),
-    }
+    recheck_seat((cfg, home, &keys), t, seat, err)
 }
 
 pub(super) fn reconcile(
@@ -168,11 +187,8 @@ pub(super) fn reconcile(
         Err(e) => return Err(e),
     };
     for seat in seats {
-        match recheck_seat(host, t, &seat) {
-            Ok(Recheck::Refused(r)) => {
-                writeln!(err, "{}", refusal_note(&seat, r)).map_err(|e| e.to_string())?;
-            }
-            Ok(Recheck::Ready(_) | Recheck::None) => {}
+        match recheck_seat(host, t, &seat, err) {
+            Ok(_) => {}
             Err(e) if is_seat_local(&e) => deferred(err, &seat, &e)?,
             Err(e) => return Err(e),
         }

@@ -4,7 +4,7 @@ use super::conversation_auth::{Credentials, Purpose, generation};
 use super::conversation_endpoint::{ConversationEndpoint, NoHistory};
 use super::draft::OpenedTrail;
 use super::home::{InstallationHome, read_env};
-use super::host::mint_clock_power;
+use super::host::{HostMode, mint_clock_power};
 use super::runner_impl::RunnerRegistry;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -119,6 +119,7 @@ impl Keys {
 #[derive(Debug, Default)]
 pub(super) struct ConversationLink {
     keys: Keys,
+    serve: bool,
     surfaces: Option<Surfaces>,
     pub(super) service: Option<ConversationService>,
     reported: Option<String>,
@@ -126,9 +127,10 @@ pub(super) struct ConversationLink {
 }
 
 impl ConversationLink {
-    pub(super) fn serve(&mut self, keys: Keys) {
+    pub(super) fn serve(&mut self, keys: Keys, mode: HostMode) {
         *self = Self {
             keys,
+            serve: mode == HostMode::Loop,
             ..Self::default()
         };
     }
@@ -150,7 +152,7 @@ impl ConversationLink {
         (cfg, home, t): (&HostConfig, &InstallationHome, &OpenedTrail),
         err: &mut impl Write,
     ) {
-        if self.keys == Keys::Off {
+        if !self.serve || self.keys == Keys::Off {
             return;
         }
         if self.surfaces.is_none() {

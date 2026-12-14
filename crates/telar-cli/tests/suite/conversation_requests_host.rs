@@ -1,5 +1,9 @@
 #[cfg(test)]
-mod tests {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
+)]
+pub(crate) mod tests {
     use crate::acp_runtime::tests::{run_session_pass, world_watch_env, write_fake_acp};
     use crate::attach::tests::files_at;
     use crate::attach::tests::{
@@ -20,20 +24,20 @@ mod tests {
     use telar_core::protocol::sha256_hex;
     use telar_core::world::{ManualClock, TimestampMs};
 
-    const SEAT: &str = "s-000001";
-    const SESSION: &str = "sess-chat-1";
-    const TEXT: &str = "please rerun the failing check";
+    pub(crate) const SEAT: &str = "s-000001";
+    pub(crate) const SESSION: &str = "sess-chat-1";
+    pub(crate) const TEXT: &str = "please rerun the failing check";
 
-    struct Rig {
-        w: World,
-        keys: Keys,
-        host: Option<HostSession>,
-        clock: ManualClock,
-        at: i64,
-        fifos: (PathBuf, PathBuf),
+    pub(crate) struct Rig {
+        pub(crate) w: World,
+        pub(crate) keys: Keys,
+        pub(crate) host: Option<HostSession>,
+        pub(crate) clock: ManualClock,
+        pub(crate) at: i64,
+        pub(crate) fifos: (PathBuf, PathBuf),
     }
 
-    fn binding(session: &str) -> Binding {
+    pub(crate) fn binding(session: &str) -> Binding {
         let profile = "telar.std/runtime/acp/1@acct-rev";
         Binding {
             instance: String::from("acme"),
@@ -43,7 +47,7 @@ mod tests {
         }
     }
 
-    fn rig(tag: &str) -> Rig {
+    pub(crate) fn rig(tag: &str) -> Rig {
         let w = World::new(tag);
         let idle = json!({ "sessionId": SESSION, "currentModelId": "model-a", "usage": { "inputTokens": 3, "outputTokens": 1 } });
         let fail = json!({ "sessionId": SESSION, "currentModelId": "model-a", "failReason": "overloaded" });
@@ -74,44 +78,54 @@ mod tests {
         rig
     }
 
+    pub(crate) type LaunchLog = (Option<String>, String);
+
     impl Rig {
-        fn open(&mut self) {
+        pub(crate) fn open(&mut self) {
             self.host = None;
             let host = HostSession::open(world_watch_env(&self.w)).unwrap();
             self.host = Some(host.join_turns());
         }
 
-        fn host(&mut self) -> &mut HostSession {
+        pub(crate) fn host(&mut self) -> &mut HostSession {
             self.host.as_mut().unwrap()
         }
 
-        fn pass(&mut self) -> String {
+        pub(crate) fn pass(&mut self) -> String {
             self.at = self.at.checked_add(60_000).unwrap();
             let host = self.host.as_mut().unwrap();
             run_session_pass(host, &mut self.clock, self.at).1
         }
 
-        fn submit(&mut self, b: &Binding, id: &str) -> Result<Receipt, String> {
+        pub(crate) fn submit(&mut self, b: &Binding, id: &str) -> Result<Receipt, String> {
             let keys = self.keys.host.clone();
             self.host().submit_request(&keys, (b, id), TEXT)
         }
 
-        fn launch(&mut self) -> Result<Option<String>, String> {
-            let keys = self.keys.host.clone();
-            let found = self.host().launch_request(&keys, SEAT)?;
-            Ok(found.map(|c| c.text))
+        pub(crate) fn launch(&mut self) -> Result<Option<String>, String> {
+            self.launch_logged().map(|(text, _)| text)
         }
 
-        fn status(&self, id: &str) -> Option<Receipt> {
+        pub(crate) fn launch_logged(&mut self) -> Result<LaunchLog, String> {
+            let keys = self.keys.host.clone();
+            let mut err = Vec::new();
+            let found = self.host().launch_request(&keys, SEAT, &mut err)?;
+            Ok((
+                found.map(|c| c.text),
+                String::from_utf8_lossy(&err).into_owned(),
+            ))
+        }
+
+        pub(crate) fn status(&self, id: &str) -> Option<Receipt> {
             let journal = ConversationRequests::open(&self.state(), "acme");
             journal.status(&binding(SESSION), id).unwrap()
         }
 
-        fn state(&self) -> PathBuf {
+        pub(crate) fn state(&self) -> PathBuf {
             self.w.xdg[2].join("telar/acme")
         }
 
-        fn attach(&self, extra: &[&str]) -> String {
+        pub(crate) fn attach(&self, extra: &[&str]) -> String {
             let mut args = vec!["attach", SEAT, "--surface", TERMINAL];
             args.extend(extra);
             let out = self.w.telar().args(&args).output().unwrap();
@@ -119,7 +133,7 @@ mod tests {
             combined_out(&out)
         }
 
-        fn prompts(&self) -> usize {
+        pub(crate) fn prompts(&self) -> usize {
             methods(&self.w, "session/prompt")
         }
     }
@@ -539,7 +553,7 @@ mod tests {
         assert!(rig.prompts() >= 2);
     }
 
-    fn machine_case_count(w: &World, machine_dir: &Path) -> usize {
+    pub(crate) fn machine_case_count(w: &World, machine_dir: &Path) -> usize {
         let out = w
             .telar()
             .current_dir(machine_dir)
@@ -558,7 +572,7 @@ mod tests {
         fs::write(machine_dir.join("telar.config.ts"), cfg).unwrap();
     }
 
-    fn setup_machine_policy_world(
+    pub(crate) fn setup_machine_policy_world(
         tag: &str,
     ) -> (World, PathBuf, HostSession, HostSession, ManualClock) {
         let w = World::new(tag);
@@ -604,7 +618,7 @@ mod tests {
         (w, machine_dir, machine_host, host, clock)
     }
 
-    fn prefer_profile_b(
+    pub(crate) fn prefer_profile_b(
         w: &World,
         machine_dir: &Path,
         machine_host: &mut HostSession,
@@ -659,7 +673,7 @@ mod tests {
         let journal = ConversationRequests::open(&state_dir, "acme");
         assert_eq!(journal.status(&b, "r1"), Ok(Some(Receipt::Pending)));
         assert_eq!(
-            host.launch_request(&keys.host, SEAT)
+            host.launch_request(&keys.host, SEAT, &mut Vec::new())
                 .unwrap()
                 .map(|c| c.text),
             Some(String::from(TEXT))
@@ -671,7 +685,7 @@ mod tests {
         assert_eq!(methods(&w, "session/prompt"), 2);
     }
 
-    fn setup_two_seat_host(tag: &str) -> (World, HostSession, ManualClock) {
+    pub(crate) fn setup_two_seat_host(tag: &str) -> (World, HostSession, ManualClock) {
         let w = World::new(tag);
         let fail = json!({ "sessionId": SESSION, "currentModelId": "model-a", "failReason": "overloaded" });
         let idle = json!({ "sessionId": SESSION, "currentModelId": "model-a", "usage": { "inputTokens": 3, "outputTokens": 1 } });

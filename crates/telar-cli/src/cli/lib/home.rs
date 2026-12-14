@@ -1068,13 +1068,13 @@ impl InstallationHome {
         let rel = format!("seats/{seat}.json");
         if !state
             .probe_exists(&rel)
-            .map_err(|e| format!("STATE_ERROR: {e}"))?
+            .map_err(|_err| format!("STATE_ERROR: unreadable seat state {rel}"))?
         {
             return Ok(SeatRunnerState::default());
         }
         let raw = state
             .read_to_string(&rel)
-            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+            .map_err(|_err| format!("STATE_ERROR: unreadable seat state {rel}"))?;
         serde_json::from_str(&raw)
             .map_err(|e| format!("STATE_ERROR: invalid seat state {rel}: {e}"))
     }

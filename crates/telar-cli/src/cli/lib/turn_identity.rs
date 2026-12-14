@@ -507,7 +507,11 @@ pub(in super::super) fn sweep_ended_seats(
                     Ok(()) => home.clean_seat_private_state(seat),
                     Err(e) => report_seat_failure(err, seat, &e),
                 },
-                Ok(true) => home.remove_seat_root(seat),
+                Ok(true) => match ConversationRequests::for_home(home).reserved(seat) {
+                    Ok(false) => home.remove_seat_root(seat),
+                    Ok(true) => Ok(()),
+                    Err(e) => report_seat_failure(err, seat, &e),
+                },
                 Ok(false) => Ok(()),
                 Err(e) => report_seat_failure(err, seat, &e),
             }
