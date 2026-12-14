@@ -4,7 +4,7 @@ mod tests {
     use super::super::args::Format;
     use super::super::config_update::cmd_update;
     use super::super::conversation_auth::Binding;
-    use super::super::conversation_endpoint::{Page, Paged, SnapshotSource};
+    use super::super::conversation_endpoint::{Page, Paged, SnapshotSource, WitnessStatus};
     use super::super::conversation_history::{NativeHistory, Routes, reinstall, set_test_route};
     use super::super::conversation_history_index::HistoryMetrics;
     use super::super::conversation_lifecycle::StreamOwner;
@@ -162,7 +162,10 @@ mod tests {
         )
         .unwrap();
         fs::rename(&repl2, path).unwrap();
-        assert!(!hist.revalidate_before_send(b, StreamOwner(4), None));
+        assert_eq!(
+            hist.revalidate_before_send(b, StreamOwner(4), None),
+            WitnessStatus::Invalid
+        );
     }
 
     fn verify_unchanged_and_live_append(
@@ -288,6 +291,7 @@ mod tests {
             key_visits: a.key_visits.saturating_sub(b.key_visits),
             read_bytes: a.read_bytes.saturating_sub(b.read_bytes),
             hash_bytes: a.hash_bytes.saturating_sub(b.hash_bytes),
+            page_encode_bytes: a.page_encode_bytes.saturating_sub(b.page_encode_bytes),
             worst_pump_bytes: a.worst_pump_bytes,
         }
     }
@@ -459,5 +463,145 @@ mod tests {
             r8.input_bytes.saturating_add(r8.tail_input)
         );
         verify_two_seat_fairness();
+    }
+
+    fn verify_lazy_paging_4k(hist: &mut NativeHistory, b1: &Binding) {
+        let page1 = drain_open_page(hist, b1, StreamOwner(1), "r-1", None);
+        assert!(!page1.complete);
+        let (after_p1, _) = hist.metrics_snapshot();
+        assert!(
+            after_p1.page_encode_bytes <= 524_288,
+            "page 1 must build lazily without encoding all pages: {}",
+            after_p1.page_encode_bytes
+        );
+        let Paged::Ready(mut cur_page) = hist.next(b1, StreamOwner(1), &page1.cursor) else {
+            panic!("expected page 2");
+        };
+        let (after_p2, _) = hist.metrics_snapshot();
+        assert!(after_p2.page_encode_bytes > after_p1.page_encode_bytes);
+        while !cur_page.complete {
+            let Paged::Ready(next_p) = hist.next(b1, StreamOwner(1), &cur_page.cursor) else {
+                panic!("expected next page");
+            };
+            cur_page = next_p;
+        }
+    }
+
+    fn poll_seat2_once(hist: &mut NativeHistory, b2: &Binding, p2: &Path, cwd: &str) -> bool {
+        append_str(
+            p2,
+            &format!("{}\n", user_row("s2", cwd, "u-s2-live", "s2-during-verify")),
+        );
+        for _ in 0..8 {
+            let got = hist.changes(b2, StreamOwner(2)).unwrap();
+            if !got.is_empty() {
+                assert_eq!(got[0].1["text"], json!("s2-during-verify"));
+                return true;
+            }
+        }
+        false
+    }
+
+    fn drain_one_upsert(
+        hist: &mut NativeHistory,
+        b: &Binding,
+        owner: StreamOwner,
+    ) -> Vec<(Value, Value)> {
+        let mut out = Vec::new();
+        for _ in 0..16 {
+            out.extend(hist.changes(b, owner).unwrap());
+            if !out.is_empty() {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn proof_bounded_work_bursts_chunked_verify_lazy_paging_and_second_seat() {
+        let root = scratch("prf-chunk-ver").unwrap();
+        let (routes, cwd, path, _in_bytes) = write_scaling_fixture(&root, 8_192);
+        let p2 = root.join("tr/s2.jsonl");
+        fs::write(&p2, format!("{}\n", user_row("s2", &cwd, "u-s2", "seat-2"))).unwrap();
+        set_test_route(
+            &routes,
+            SEAT2,
+            "gen-2",
+            "s2",
+            (&cwd, &cwd, &p2.display().to_string()),
+        );
+        let mut hist = NativeHistory::new(Arc::clone(&routes));
+        let (b1, b2) = (binding_for(SEAT1, "gen-1"), binding_for(SEAT2, "gen-2"));
+        verify_lazy_paging_4k(&mut hist, &b1);
+        assert!(matches!(
+            hist.page(&b2, StreamOwner(2), "r-2", None),
+            Paged::Ready(_)
+        ));
+        append_str(
+            &path,
+            &format!("{}\n", user_row("s1", &cwd, "u-app", "after-4096")),
+        );
+        let mut seat2_progressed = false;
+        let mut delivered = Vec::new();
+        for _ in 0..32 {
+            let (before, _) = hist.metrics_snapshot();
+            let batch = hist.changes(&b1, StreamOwner(1)).unwrap();
+            let (after, _) = hist.metrics_snapshot();
+            let step_hash = after.hash_bytes.saturating_sub(before.hash_bytes);
+            assert!(step_hash <= 262_144, "step hashed {step_hash} bytes");
+            if !seat2_progressed && batch.is_empty() && hist.has_pending_work(&b1, StreamOwner(1)) {
+                seat2_progressed = poll_seat2_once(&mut hist, &b2, &p2, &cwd);
+            }
+            delivered.extend(batch);
+            if !delivered.is_empty() {
+                break;
+            }
+        }
+        assert!(seat2_progressed);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].1["text"], json!("after-4096"));
+    }
+
+    #[test]
+    fn proof_observation_free_and_catchup_incomplete_tail_idles_until_lf() {
+        let root = scratch("prf-idle-tail").unwrap();
+        let routes = install_acp_routes(&root);
+        let tdir = root.join("tr");
+        fs::create_dir_all(&tdir).unwrap();
+        let cwd = tdir.canonicalize().unwrap().display().to_string();
+        let path = tdir.join("s1.jsonl");
+        let seed = format!(
+            "{}\n{}\n{}\n{{",
+            user_row("s1", &cwd, "u-1", "one"),
+            user_row("s1", &cwd, "u-2", "two"),
+            user_row("s1", &cwd, "u-3", "three"),
+        );
+        fs::write(&path, seed).unwrap();
+        set_test_route(
+            &routes,
+            SEAT1,
+            "gen-1",
+            "s1",
+            (&cwd, &cwd, &path.display().to_string()),
+        );
+        let mut hist = NativeHistory::new(Arc::clone(&routes));
+        let b = binding_for(SEAT1, "gen-1");
+        let page = drain_open_page(&mut hist, &b, StreamOwner(1), "r-1", None);
+        assert_eq!(page.items.len(), 3);
+        assert!(!hist.has_pending_work(&b, StreamOwner(1)));
+        let (before, _) = hist.metrics_snapshot();
+        for _ in 0..100 {
+            assert_eq!(hist.changes(&b, StreamOwner(1)).unwrap(), Vec::new());
+            assert!(!hist.has_pending_work(&b, StreamOwner(1)));
+        }
+        let (after, _) = hist.metrics_snapshot();
+        assert!(after.read_bytes.saturating_sub(before.read_bytes) < 2_500);
+        let full = user_row("s1", &cwd, "u-4", "completed-after-lf");
+        append_str(&path, &format!("{}\n", full.trim_start_matches('{')));
+        let delivered = drain_one_upsert(&mut hist, &b, StreamOwner(1));
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].1["text"], json!("completed-after-lf"));
+        assert!(!hist.has_pending_work(&b, StreamOwner(1)));
+        assert_eq!(hist.changes(&b, StreamOwner(1)).unwrap(), Vec::new());
     }
 }

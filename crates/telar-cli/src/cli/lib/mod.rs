@@ -35,6 +35,7 @@ mod conversation_history;
 mod conversation_history_index;
 #[cfg(test)]
 mod conversation_history_proof_test;
+mod conversation_history_resume;
 mod conversation_history_state;
 #[cfg(test)]
 mod conversation_history_test;
@@ -129,7 +130,9 @@ use self::context::{
     use_instance,
 };
 pub use self::conversation_auth::Binding;
-pub use self::conversation_endpoint::{ConversationEndpoint, Page, Paged, SnapshotSource};
+pub use self::conversation_endpoint::{
+    ConversationEndpoint, Page, Paged, SnapshotSource, WitnessStatus,
+};
 pub use self::conversation_focus::{FocusEnv, FocusTarget, request_focus};
 pub use self::conversation_host::{Authority, ConversationDriver, ConversationService};
 pub use self::conversation_lifecycle::{

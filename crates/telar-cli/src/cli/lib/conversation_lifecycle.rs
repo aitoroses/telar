@@ -1,10 +1,73 @@
 use super::conversation_auth::{Binding, Key, Purpose};
 use super::conversation_delivery::{Peer, WitnessMode};
-use super::conversation_endpoint::{ConversationEndpoint, SnapshotSource};
+use super::conversation_endpoint::ConversationEndpoint;
 use super::conversation_host::Authority;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    pub cursor: Value,
+    pub items: Vec<Value>,
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Paged {
+    Ready(Page),
+    Pending,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WitnessStatus {
+    Valid,
+    Pending,
+    Invalid,
+}
+
+pub(super) type Upserts = Vec<(Value, Value)>;
+
+pub trait SnapshotSource: Send {
+    fn page(
+        &mut self,
+        binding: &Binding,
+        owner: StreamOwner,
+        request: &str,
+        from: Option<&Value>,
+    ) -> Paged;
+    fn focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> Paged {
+        self.page(binding, owner, request, None)
+    }
+    fn next(&mut self, binding: &Binding, owner: StreamOwner, from: &Value) -> Paged {
+        self.page(binding, owner, "", Some(from))
+    }
+    fn prepare_focus_commit(&mut self, _: &Binding, _: StreamOwner, _: &str) -> bool {
+        true
+    }
+    fn commit_focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> bool {
+        true
+    }
+    fn abort_focus(&mut self, _: &Binding, _: StreamOwner, _: &str) {}
+    fn cleanup_displaced(&mut self) {}
+    fn changes(&mut self, _: &Binding, _: StreamOwner) -> Option<Upserts> {
+        Some(Vec::new())
+    }
+    fn has_pending_work(&self, _: &Binding, _: StreamOwner) -> bool {
+        false
+    }
+    fn revalidate_before_send(
+        &mut self,
+        _: &Binding,
+        _: StreamOwner,
+        _: Option<&str>,
+    ) -> WitnessStatus {
+        WitnessStatus::Valid
+    }
+    fn release(&mut self, _: &Binding, _: StreamOwner) {}
+    fn prune_authority(&mut self, _: &BTreeSet<String>, _: &BTreeMap<String, String>) {}
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EndpointCounters {
@@ -29,6 +92,7 @@ pub(super) enum SeamKind {
 pub(super) enum DeliverySeamPoint {
     AfterPreflight,
     AfterLockedValidation,
+    AckPrepared,
 }
 
 #[cfg(test)]

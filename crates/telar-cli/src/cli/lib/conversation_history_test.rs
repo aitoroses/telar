@@ -278,6 +278,18 @@ mod tests {
             self.inner.lock().unwrap().next(binding, owner, from)
         }
 
+        fn prepare_focus_commit(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            request: &str,
+        ) -> bool {
+            self.inner
+                .lock()
+                .unwrap()
+                .prepare_focus_commit(binding, owner, request)
+        }
+
         fn commit_focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> bool {
             self.inner
                 .lock()
@@ -290,6 +302,22 @@ mod tests {
                 .lock()
                 .unwrap()
                 .abort_focus(binding, owner, request);
+        }
+
+        fn cleanup_displaced(&mut self) {
+            self.inner.lock().unwrap().cleanup_displaced();
+        }
+
+        fn revalidate_before_send(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            focus_req: Option<&str>,
+        ) -> super::super::conversation_endpoint::WitnessStatus {
+            self.inner
+                .lock()
+                .unwrap()
+                .revalidate_before_send(binding, owner, focus_req)
         }
 
         fn changes(

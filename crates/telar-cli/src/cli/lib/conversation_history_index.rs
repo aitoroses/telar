@@ -38,90 +38,203 @@ pub(super) fn frame_bytes(binding: &Binding, request: &str, cursor: &Value, body
     head.to_string().len().saturating_add(body)
 }
 
-pub(super) fn cut_pages(
+fn build_empty_page(
     binding: &Binding,
-    request: &str,
-    epoch: &str,
+    (request, epoch): (&str, &str),
+    metrics: &mut HistoryMetrics,
+) -> Option<(Page, usize)> {
+    let cursor = json!({ "epoch": epoch, "offset": 0 });
+    let head = frame_bytes(binding, request, &cursor, 0);
+    (head <= PAGE_BYTES).then_some(())?;
+    metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(head);
+    Some((
+        Page {
+            cursor,
+            items: Vec::new(),
+            complete: true,
+        },
+        0,
+    ))
+}
+
+pub(super) fn build_one_page(
+    binding: &Binding,
+    (request, epoch): (&str, &str),
     items: &[Value],
-) -> Option<Vec<Page>> {
-    let mut pages: Vec<Page> = Vec::new();
-    let mut size = 0_usize;
-    for (n, item) in items.iter().enumerate() {
+    start_index: usize,
+    metrics: &mut HistoryMetrics,
+) -> Option<(Page, usize)> {
+    if items.is_empty() && start_index == 0 {
+        return build_empty_page(binding, (request, epoch), metrics);
+    }
+    let slice = items.get(start_index..)?;
+    if slice.is_empty() {
+        return None;
+    }
+    let mut page_items = Vec::new();
+    let mut body_size = 0_usize;
+    let mut end_index = start_index;
+    for (rel, item) in slice.iter().enumerate() {
+        let idx = start_index.saturating_add(rel);
         let len = item.to_string().len();
-        let cursor = json!({ "epoch": epoch, "offset": n.saturating_add(1) });
-        let tail = usize::from(n.saturating_add(1) < items.len());
+        let next_idx = idx.saturating_add(1);
+        let cursor = json!({ "epoch": epoch, "offset": next_idx });
+        let tail = usize::from(next_idx < items.len());
         if frame_bytes(binding, request, &cursor, tail.saturating_add(len)) > PAGE_BYTES {
             return None;
         }
-        let sep = usize::from(size > 0);
-        let next = len.saturating_add(size).saturating_add(sep);
-        if pages.is_empty()
-            || frame_bytes(binding, request, &cursor, tail.saturating_add(next)) > PAGE_BYTES
+        let sep = usize::from(body_size > 0);
+        let next_body = body_size.saturating_add(len).saturating_add(sep);
+        if !page_items.is_empty()
+            && frame_bytes(binding, request, &cursor, tail.saturating_add(next_body)) > PAGE_BYTES
         {
-            pages.push(Page {
-                cursor: Value::Null,
-                items: Vec::new(),
-                complete: false,
-            });
-            size = 0;
+            break;
         }
-        size = if size == 0 { len } else { next };
-        let page = pages.last_mut()?;
-        page.items.push(item.clone());
-        page.cursor = cursor;
+        body_size = if body_size == 0 { len } else { next_body };
+        page_items.push(item.clone());
+        end_index = next_idx;
     }
-    if pages.is_empty() {
-        let cursor = json!({ "epoch": epoch, "offset": 0 });
-        (frame_bytes(binding, request, &cursor, 0) <= PAGE_BYTES).then_some(())?;
-        pages.push(Page {
+    let cursor = json!({ "epoch": epoch, "offset": end_index });
+    let complete = end_index >= items.len();
+    metrics.page_encode_bytes = metrics
+        .page_encode_bytes
+        .saturating_add(frame_bytes(binding, request, &cursor, body_size));
+    Some((
+        Page {
             cursor,
-            items: Vec::new(),
-            complete: false,
-        });
-    }
-    if let Some(last) = pages.last_mut() {
-        last.complete = true;
-    }
-    pages.reverse();
-    Some(pages)
+            items: page_items,
+            complete,
+        },
+        end_index,
+    ))
 }
 
-pub(super) fn verify_prefix_full(
+pub(super) fn item_id_order(item: &Value) -> Option<(String, usize)> {
+    let id = item.get("id")?.as_str()?.to_owned();
+    let order: usize = serde_json::from_value(item.get("order")?.clone()).ok()?;
+    Some((id, order))
+}
+
+pub(super) fn fold_one_item(
+    items: &mut Vec<Value>,
+    item: &Value,
+    id: &str,
+    order: usize,
+) -> Option<()> {
+    let len = items.len();
+    match items.get_mut(order) {
+        Some(slot) if slot.get("id").and_then(Value::as_str) == Some(id) => *slot = item.clone(),
+        None if order == len => items.push(item.clone()),
+        Some(_) | None => return None,
+    }
+    Some(())
+}
+
+pub(super) fn fold_snapshot_items(items: &mut Vec<Value>, changes: Vec<Value>) -> Option<()> {
+    for item in changes {
+        let (id, order) = item_id_order(&item)?;
+        fold_one_item(items, &item, &id, order)?;
+    }
+    Some(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VerifyOutcome {
+    Pending,
+    Verified(FileStamp),
+    Failed,
+}
+
+pub(super) struct VerifyPass {
+    start_stamp: FileStamp,
+    target_end: u64,
+    offset: u64,
+    hasher: Sha256,
+    retries: usize,
+}
+
+impl VerifyPass {
+    pub(super) fn new(start_stamp: FileStamp, target_end: u64) -> Self {
+        Self {
+            start_stamp,
+            target_end,
+            offset: 0,
+            hasher: Sha256::new(),
+            retries: 0,
+        }
+    }
+
+    pub(super) fn step(
+        &mut self,
+        at: &Transcript,
+        file_id: FileIdentity,
+        expected_digest: &str,
+        metrics: &mut HistoryMetrics,
+    ) -> VerifyOutcome {
+        if self.target_end == 0 {
+            return VerifyOutcome::Verified(self.start_stamp);
+        }
+        let rem = usize::try_from(self.target_end.saturating_sub(self.offset))
+            .unwrap_or(HASH_CHUNK_BYTES);
+        let want = rem.min(HASH_CHUNK_BYTES);
+        let chunk = at.read_range(self.offset, want, MAX_BYTES);
+        let Some(chunk) = chunk.filter(|c| c.stamp == self.start_stamp && c.bytes.len() == want)
+        else {
+            return self.restart_or_fail(at, file_id);
+        };
+        metrics.read_bytes = metrics.read_bytes.saturating_add(chunk.bytes.len());
+        metrics.hash_bytes = metrics.hash_bytes.saturating_add(chunk.bytes.len());
+        self.hasher.update(&chunk.bytes);
+        self.offset = self
+            .offset
+            .saturating_add(u64::try_from(chunk.bytes.len()).unwrap_or(u64::MAX));
+        if self.offset < self.target_end {
+            return VerifyOutcome::Pending;
+        }
+        if digest_hex(&self.hasher) == expected_digest {
+            VerifyOutcome::Verified(self.start_stamp)
+        } else {
+            VerifyOutcome::Failed
+        }
+    }
+
+    fn restart_or_fail(&mut self, at: &Transcript, file_id: FileIdentity) -> VerifyOutcome {
+        if self.retries.saturating_add(1) >= VERIFY_RETRIES {
+            return VerifyOutcome::Failed;
+        }
+        let Some(next) = at.stamp() else {
+            return VerifyOutcome::Failed;
+        };
+        if next.id() != file_id || next.size() < self.target_end || next.size() > MAX_BYTES {
+            return VerifyOutcome::Failed;
+        }
+        self.start_stamp = next;
+        self.offset = 0;
+        self.hasher = Sha256::new();
+        self.retries = self.retries.saturating_add(1);
+        VerifyOutcome::Pending
+    }
+}
+
+pub(super) fn verify_prefix_outside_lock(
     at: &Transcript,
     file_id: FileIdentity,
     target_end: u64,
     expected_digest: &str,
     metrics: &mut HistoryMetrics,
 ) -> Option<FileStamp> {
-    for _ in 0..VERIFY_RETRIES {
-        let start = at.stamp()?;
-        if start.id() != file_id || start.size() < target_end || start.size() > MAX_BYTES {
-            return None;
-        }
-        let mut hasher = Sha256::new();
-        let mut off = 0_u64;
-        let mut stable = true;
-        while off < target_end {
-            let rem = usize::try_from(target_end.saturating_sub(off)).unwrap_or(HASH_CHUNK_BYTES);
-            let want = rem.min(HASH_CHUNK_BYTES);
-            let Some(chunk) = at.read_range(off, want, MAX_BYTES) else {
-                stable = false;
-                break;
-            };
-            if chunk.stamp != start || chunk.bytes.len() != want {
-                stable = false;
-                break;
-            }
-            metrics.read_bytes = metrics.read_bytes.saturating_add(chunk.bytes.len());
-            metrics.hash_bytes = metrics.hash_bytes.saturating_add(chunk.bytes.len());
-            hasher.update(&chunk.bytes);
-            off = off.saturating_add(u64::try_from(chunk.bytes.len()).unwrap_or(u64::MAX));
-        }
-        if stable {
-            return (digest_hex(&hasher) == expected_digest).then_some(start);
+    let start = at.stamp()?;
+    if start.id() != file_id || start.size() < target_end || start.size() > MAX_BYTES {
+        return None;
+    }
+    let mut pass = VerifyPass::new(start, target_end);
+    loop {
+        match pass.step(at, file_id, expected_digest, metrics) {
+            VerifyOutcome::Pending => {}
+            VerifyOutcome::Verified(st) => return Some(st),
+            VerifyOutcome::Failed => return None,
         }
     }
-    None
 }
 
 pub(super) fn read_bounded_chunk(
@@ -321,6 +434,7 @@ pub(super) struct HistoryMetrics {
     pub(super) key_visits: usize,
     pub(super) read_bytes: usize,
     pub(super) hash_bytes: usize,
+    pub(super) page_encode_bytes: usize,
     pub(super) worst_pump_bytes: usize,
 }
 
@@ -335,6 +449,13 @@ impl HistoryMetrics {
         self.proj_calls = self.proj_calls.saturating_add(1);
         self.proj_wire_bytes = self.proj_wire_bytes.saturating_add(total);
         self.proj_state_bytes = self.proj_state_bytes.saturating_add(state_bytes);
+    }
+
+    pub(super) const fn total_work_bytes(&self) -> usize {
+        self.read_bytes
+            .saturating_add(self.hash_bytes)
+            .saturating_add(self.proj_wire_bytes)
+            .saturating_add(self.page_encode_bytes)
     }
 
     pub(super) const fn record_pump(&mut self, bytes: usize) {
@@ -463,34 +584,25 @@ struct ItemsQuery<'a> {
     aliases: &'a JsonMap,
 }
 
-struct TouchedItems {
-    items: JsonMap,
-    bytes: usize,
-}
-
 fn fetch_touched_items(
     world: &mut InstallationWorld,
     (profile, session, cwd, transcript): (&Value, &str, &str, &str),
     query: ItemsQuery<'_>,
     index: &HistoryIndex,
     metrics: &mut HistoryMetrics,
-) -> Option<TouchedItems> {
+) -> Option<JsonMap> {
     let req = json!({
         "phase": "items",
         "line": query.line,
         "seen": query.seen,
         "aliases": query.aliases
     });
-    let (items_out, bytes) =
-        call_reducer(world, (profile, session, cwd), transcript, &req, metrics)?;
+    let (items_out, _) = call_reducer(world, (profile, session, cwd), transcript, &req, metrics)?;
     if items_out.get("phase")?.as_str()? != "items" {
         return None;
     }
     let item_keys = read_str_list(items_out.get("itemKeys")?)?;
-    Some(TouchedItems {
-        items: index.lookup_items(&item_keys, metrics),
-        bytes,
-    })
+    Some(index.lookup_items(&item_keys, metrics))
 }
 
 pub(super) fn reduce_chunk(
@@ -503,17 +615,16 @@ pub(super) fn reduce_chunk(
     let transcript = str::from_utf8(chunk).ok()?;
     metrics.proj_input_bytes = metrics.proj_input_bytes.saturating_add(chunk.len());
     let keys_req = json!({ "phase": "keys", "line": index.line });
-    let (keys_out, b1) = call_reducer(world, route_meta, transcript, &keys_req, metrics)?;
+    let (keys_out, _) = call_reducer(world, route_meta, transcript, &keys_req, metrics)?;
     let keys = parse_keys_reply(&keys_out, expected_lines)?;
     if !keys.has_visible && keys.alias_keys.is_empty() {
         index.line = index.line.saturating_add(keys.lines);
-        metrics.record_pump(b1);
         return Some(Vec::new());
     }
     let seen = index.lookup_seen(&keys.replay_keys, metrics);
     let aliases = index.lookup_aliases(&keys.alias_keys, metrics);
-    let (items, b2) = if keys.has_visible {
-        let touched = fetch_touched_items(
+    let items = if keys.has_visible {
+        fetch_touched_items(
             world,
             (route_meta.0, route_meta.1, route_meta.2, transcript),
             ItemsQuery {
@@ -523,10 +634,9 @@ pub(super) fn reduce_chunk(
             },
             index,
             metrics,
-        )?;
-        (touched.items, touched.bytes)
+        )?
     } else {
-        (Map::new(), 0)
+        Map::new()
     };
     let req = json!({
         "phase": "reduce",
@@ -536,8 +646,7 @@ pub(super) fn reduce_chunk(
         "aliases": aliases,
         "items": items
     });
-    let (red_out, b3) = call_reducer(world, route_meta, transcript, &req, metrics)?;
-    metrics.record_pump(b1.saturating_add(b2).saturating_add(b3));
+    let (red_out, _) = call_reducer(world, route_meta, transcript, &req, metrics)?;
     apply_reduce_reply(index, &red_out, expected_lines)
 }
 

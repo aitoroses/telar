@@ -2,9 +2,9 @@ use super::attach::{SessionScope, claimed_transcript, pick_session_in_scope, res
 use super::attach_transcript::{Transcript, physical_dir};
 use super::config::HostConfig;
 use super::conversation_auth::{Binding, generation, nonce_hex};
-use super::conversation_endpoint::{Paged, SnapshotSource, Upserts};
+use super::conversation_endpoint::{Paged, SnapshotSource, Upserts, WitnessStatus};
 use super::conversation_history_index::HistoryMetrics;
-use super::conversation_history_state::{OpenStep, ResumeStep, Stream, StreamPhase, VerifyMode};
+use super::conversation_history_state::{OpenStep, ResumeStep, Stream, StreamPhase};
 use super::conversation_lifecycle::StreamOwner;
 use super::draft::OpenedTrail;
 use super::home::InstallationHome;
@@ -158,6 +158,7 @@ pub(super) struct NativeHistory {
     world: Option<(u64, InstallationWorld)>,
     streams: BTreeMap<StreamKey, Stream>,
     focuses: BTreeMap<FocusKey, Stream>,
+    displaced: Vec<Stream>,
     clock: u64,
     metrics: HistoryMetrics,
 }
@@ -169,6 +170,7 @@ impl NativeHistory {
             world: None,
             streams: BTreeMap::new(),
             focuses: BTreeMap::new(),
+            displaced: Vec::new(),
             clock: 0,
             metrics: HistoryMetrics {
                 proj_calls: 0,
@@ -178,6 +180,7 @@ impl NativeHistory {
                 key_visits: 0,
                 read_bytes: 0,
                 hash_bytes: 0,
+                page_encode_bytes: 0,
                 worst_pump_bytes: 0,
             },
         }
@@ -388,23 +391,14 @@ impl NativeHistory {
             OpenStep::Failed => Paged::Unavailable,
         }
     }
-}
 
-impl SnapshotSource for NativeHistory {
-    fn page(
+    fn page_open_or_resume(
         &mut self,
         binding: &Binding,
-        owner: StreamOwner,
-        request: &str,
+        (owner, request): (StreamOwner, &str),
         from: Option<&Value>,
+        k: StreamKey,
     ) -> Paged {
-        let k = stream_key(binding);
-        if self.streams.get(&k).is_some_and(|s| {
-            s.owner == Some(owner) && matches!(s.phase, StreamPhase::Opening { .. })
-        }) && let Some(s) = self.streams.remove(&k)
-        {
-            return self.step_existing_open(binding, k, s);
-        }
         if let Some(c) = from {
             match self.step_resume_entry(binding, owner, request, c) {
                 ResumeStep::Ready(page) => return Paged::Ready(page),
@@ -431,7 +425,7 @@ impl SnapshotSource for NativeHistory {
         }
     }
 
-    fn focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> Paged {
+    fn focus_step(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> Paged {
         let k = stream_key(binding);
         let ver = lock(&self.routes).version;
         let owns = self.streams.get(&k).is_some_and(|s| {
@@ -457,25 +451,74 @@ impl SnapshotSource for NativeHistory {
             Err(p) => p,
         }
     }
+}
 
-    fn next(&mut self, binding: &Binding, owner: StreamOwner, from: &Value) -> Paged {
-        let (k, g) = (stream_key(binding), binding.generation.as_str());
-        let ver = lock(&self.routes).version;
-        let f = self.focuses.iter_mut().find_map(|((fk, fowner, _), s)| {
-            (*fk == k && *fowner == owner && s.version == ver)
-                .then(|| s.pop_page(owner, g, from))
-                .flatten()
-        });
-        f.or_else(|| {
-            self.streams
-                .get_mut(&k)
-                .filter(|s| s.version == ver)
-                .and_then(|s| s.pop_page(owner, g, from))
-        })
-        .map_or(Paged::Unavailable, Paged::Ready)
+impl SnapshotSource for NativeHistory {
+    fn page(
+        &mut self,
+        binding: &Binding,
+        owner: StreamOwner,
+        request: &str,
+        from: Option<&Value>,
+    ) -> Paged {
+        let k = stream_key(binding);
+        if self
+            .streams
+            .get(&k)
+            .is_some_and(|s| s.owner == Some(owner) && matches!(s.phase, StreamPhase::Opening(_)))
+            && let Some(s) = self.streams.remove(&k)
+        {
+            let before = self.metrics.total_work_bytes();
+            let out = self.step_existing_open(binding, k, s);
+            self.metrics
+                .record_pump(self.metrics.total_work_bytes().saturating_sub(before));
+            return out;
+        }
+        let before = self.metrics.total_work_bytes();
+        let out = self.page_open_or_resume(binding, (owner, request), from, k);
+        self.metrics
+            .record_pump(self.metrics.total_work_bytes().saturating_sub(before));
+        out
     }
 
-    fn commit_focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> bool {
+    fn focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> Paged {
+        let before = self.metrics.total_work_bytes();
+        let out = self.focus_step(binding, owner, request);
+        self.metrics
+            .record_pump(self.metrics.total_work_bytes().saturating_sub(before));
+        out
+    }
+
+    fn next(&mut self, binding: &Binding, owner: StreamOwner, from: &Value) -> Paged {
+        let before = self.metrics.total_work_bytes();
+        let k = stream_key(binding);
+        let ver = lock(&self.routes).version;
+        let mut metrics = self.metrics;
+        let f = self.focuses.iter_mut().find_map(|((fk, fowner, _), s)| {
+            (*fk == k && *fowner == owner && s.version == ver)
+                .then(|| s.pop_page(owner, binding, from, &mut metrics))
+                .flatten()
+        });
+        let out = f
+            .or_else(|| {
+                self.streams
+                    .get_mut(&k)
+                    .filter(|s| s.version == ver)
+                    .and_then(|s| s.pop_page(owner, binding, from, &mut metrics))
+            })
+            .map_or(Paged::Unavailable, Paged::Ready);
+        self.metrics = metrics;
+        self.metrics
+            .record_pump(self.metrics.total_work_bytes().saturating_sub(before));
+        out
+    }
+
+    fn prepare_focus_commit(
+        &mut self,
+        binding: &Binding,
+        owner: StreamOwner,
+        request: &str,
+    ) -> bool {
         let k = stream_key(binding);
         let ver = lock(&self.routes).version;
         let owns = self.streams.get(&k).is_some_and(|s| {
@@ -484,26 +527,56 @@ impl SnapshotSource for NativeHistory {
         if !owns {
             return false;
         }
-        let Some(mut stream) = self.focuses.remove(&(k.clone(), owner, request.to_owned())) else {
+        let fkey = (k, owner, request.to_owned());
+        let Some(mut stream) = self.focuses.remove(&fkey) else {
             return false;
         };
-        if stream.route.generation != binding.generation || stream.version != ver {
+        let ok = stream.route.generation == binding.generation
+            && stream.version == ver
+            && self.route_matches(binding, &stream.route)
+            && stream.verify_witness_outside_lock(&mut self.metrics);
+        self.focuses.insert(fkey, stream);
+        ok
+    }
+
+    fn commit_focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> bool {
+        let k = stream_key(binding);
+        let owns = self
+            .streams
+            .get(&k)
+            .is_some_and(|s| s.owner == Some(owner) && s.route.generation == binding.generation);
+        if !owns {
             return false;
         }
-        if !stream.revalidate_witness(VerifyMode::OnStampChange, &mut self.metrics) {
+        let Some(stream) = self.focuses.remove(&(k.clone(), owner, request.to_owned())) else {
+            return false;
+        };
+        if stream.route.generation != binding.generation {
+            self.displaced.push(stream);
             return false;
         }
-        self.streams.insert(k, stream);
-        self.evict();
+        if let Some(old) = self.streams.insert(k, stream) {
+            self.displaced.push(old);
+        }
         true
     }
 
     fn abort_focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) {
-        self.focuses
-            .remove(&(stream_key(binding), owner, request.to_owned()));
+        if let Some(old) = self
+            .focuses
+            .remove(&(stream_key(binding), owner, request.to_owned()))
+        {
+            self.displaced.push(old);
+        }
+    }
+
+    fn cleanup_displaced(&mut self) {
+        self.displaced.clear();
+        self.evict();
     }
 
     fn changes(&mut self, binding: &Binding, owner: StreamOwner) -> Option<Upserts> {
+        let before = self.metrics.total_work_bytes();
         let k = stream_key(binding);
         let matches = self.streams.get(&k).is_some_and(|s| {
             s.owner == Some(owner)
@@ -524,6 +597,8 @@ impl SnapshotSource for NativeHistory {
             .ensure_world(inst)
             .and_then(|w| s.step_tail(w, &mut metrics));
         self.metrics = metrics;
+        self.metrics
+            .record_pump(self.metrics.total_work_bytes().saturating_sub(before));
         let out = out?;
         self.streams.insert(k, s);
         Some(out)
@@ -549,33 +624,39 @@ impl SnapshotSource for NativeHistory {
         binding: &Binding,
         owner: StreamOwner,
         focus_req: Option<&str>,
-    ) -> bool {
+    ) -> WitnessStatus {
         let k = stream_key(binding);
         let ver = lock(&self.routes).version;
         if let Some(req) = focus_req {
             let fkey = (k, owner, req.to_owned());
             let Some(mut s) = self.focuses.remove(&fkey) else {
-                return true;
+                return WitnessStatus::Valid;
             };
-            let ok = s.version == ver
+            let status = if s.version == ver
                 && s.route.generation == binding.generation
                 && self.route_matches(binding, &s.route)
-                && s.revalidate_witness(VerifyMode::OnStampChange, &mut self.metrics);
+            {
+                s.step_send_witness(&mut self.metrics)
+            } else {
+                WitnessStatus::Invalid
+            };
             self.focuses.insert(fkey, s);
-            return ok;
+            return status;
         }
         let Some(mut s) = self.streams.remove(&k) else {
-            return true;
+            return WitnessStatus::Valid;
         };
         if s.owner != Some(owner) || s.route.generation != binding.generation {
             self.streams.insert(k, s);
-            return true;
+            return WitnessStatus::Valid;
         }
-        let ok = s.version == ver
-            && self.route_matches(binding, &s.route)
-            && s.revalidate_witness(VerifyMode::OnStampChange, &mut self.metrics);
+        let status = if s.version == ver && self.route_matches(binding, &s.route) {
+            s.step_send_witness(&mut self.metrics)
+        } else {
+            WitnessStatus::Invalid
+        };
         self.streams.insert(k, s);
-        ok
+        status
     }
 
     fn release(&mut self, binding: &Binding, owner: StreamOwner) {
@@ -585,7 +666,7 @@ impl SnapshotSource for NativeHistory {
         let drop_uncommitted = self.streams.get(&k).is_some_and(|s| {
             s.owner == Some(owner)
                 && s.route.generation == binding.generation
-                && matches!(s.phase, StreamPhase::Opening { .. })
+                && matches!(s.phase, StreamPhase::Opening(_))
         });
         if drop_uncommitted {
             self.streams.remove(&k);

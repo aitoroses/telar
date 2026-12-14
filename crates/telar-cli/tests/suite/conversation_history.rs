@@ -892,9 +892,10 @@ pub(crate) mod tests {
             lead = ui.recv();
         }
         let fp1 = ui.recv();
+        let fp2 = ui.recv();
         assert_eq!(
-            (&lead["kind"], &fp1["complete"]),
-            (&json!("focus"), &json!(false))
+            (&lead["kind"], &fp1["complete"], &fp2["complete"]),
+            (&json!("focus"), &json!(false), &json!(true))
         );
         drop(op);
         if !seen_tail {

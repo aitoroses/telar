@@ -589,6 +589,7 @@ mod tests {
     struct ExactPrefixCtx {
         _root: telar_scratch::Scratch,
         _sock_dir: telar_scratch::Scratch,
+        creds: PathBuf,
         ep: ConversationEndpoint,
         st: Arc<Mutex<ScriptState>>,
         clock: ManualClock,
@@ -630,6 +631,7 @@ mod tests {
         ExactPrefixCtx {
             _root: root,
             _sock_dir: sock_dir,
+            creds,
             ep,
             st,
             clock,
@@ -706,5 +708,187 @@ mod tests {
         verify_exact_prefix_mode("prf-cls-rev-clean", "revoke", None);
         verify_exact_prefix_mode("prf-cls-mal-clean", "malformed", None);
         verify_exact_prefix_mode("prf-cls-gap-clean", "gap", None);
+    }
+
+    fn verify_operator_eof_preserves_unstarted_focus() {
+        let mut ctx = setup_exact_prefix_ep("prf-cls-op-zero");
+        let base_len = ctx.base_prefix.len();
+        ctx.ep.set_client_write_block(WriteBlock::BlockAlways);
+        let mut op = RawSock::connect(ctx.ep.socket());
+        handshake_ep(
+            &mut ctx.ep,
+            &ctx.clock,
+            &mut op,
+            ("operator", SEAT1),
+            &ctx.creds,
+        );
+        let _ = ctx.ep.turn_clock(&ctx.clock);
+        drop(op);
+        ctx.ep.set_client_write_block(WriteBlock::Open);
+        let _ = ctx.ep.turn_clock(&ctx.clock);
+        let _ = ctx.ui.pull();
+        assert_eq!(ctx.ui.raw.len(), base_len);
+        assert_eq!(ctx.st.lock().unwrap().aborted, 1);
+
+        ctx.st.lock().unwrap().upserts.push_back((
+            json!({ "epoch": "e-reg", "offset": 2 }),
+            json!({ "id": "live-ok", "order": 2, "revision": 2, "role": "assistant", "text": "still-alive" }),
+        ));
+        let _ = ctx.ep.turn_clock(&ctx.clock);
+        let (open, frames) = ctx.ui.drain_frames();
+        assert!(
+            open,
+            "healthy registration must survive unstarted focus abort"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["kind"] == json!("upsert") && f["item"]["text"] == json!("still-alive"))
+        );
+    }
+
+    #[test]
+    fn proof_closing_exact_prefix_operator_eof_after_short_focus_write() {
+        let mut ctx = setup_exact_prefix_ep("prf-cls-op-part");
+        let base_len = ctx.base_prefix.len();
+        ctx.ep.set_client_write_block(WriteBlock::BlockAlways);
+        let mut op = RawSock::connect(ctx.ep.socket());
+        handshake_ep(
+            &mut ctx.ep,
+            &ctx.clock,
+            &mut op,
+            ("operator", SEAT1),
+            &ctx.creds,
+        );
+        let _ = ctx.ep.turn_clock(&ctx.clock);
+        assert_eq!(
+            ctx.ep.client_written_bytes().unwrap(),
+            u64::try_from(base_len).unwrap()
+        );
+
+        let op_slot = Arc::new(Mutex::new(Some(op)));
+        let op_in_hook = Arc::clone(&op_slot);
+        ctx.ep
+            .set_delivery_seam(Some(Arc::new(move |point, kind, sent| {
+                if point == DeliverySeamPoint::AfterPreflight
+                    && kind == SeamKind::Focus
+                    && sent == 24
+                {
+                    drop(op_in_hook.lock().unwrap().take());
+                }
+            })));
+        ctx.ep.set_client_write_cap(Some(24));
+        ctx.ep.set_client_write_block(WriteBlock::Open);
+        let _ = ctx.ep.turn_clock(&ctx.clock);
+        let actual = drain_to_eof_ep(&mut ctx.ep, &ctx.clock, &mut ctx.ui);
+        assert_eq!(
+            actual.len(),
+            base_len.saturating_add(24),
+            "operator EOF after 24-byte short focus write must cut at exact 24 bytes"
+        );
+        assert_eq!(ctx.st.lock().unwrap().aborted, 1);
+        assert_eq!(ctx.st.lock().unwrap().committed, 0);
+        verify_operator_eof_preserves_unstarted_focus();
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AckSeamAction {
+        ResetBeforeLock,
+        CommitAfterOffer,
+    }
+
+    struct AckGatedSvc {
+        _root: telar_scratch::Scratch,
+        _sock_dir: telar_scratch::Scratch,
+        creds: PathBuf,
+        sock_path: PathBuf,
+        st: Arc<Mutex<ScriptState>>,
+        svc: Arc<ConversationService>,
+        entered_rx: mpsc::Receiver<()>,
+        release_tx: mpsc::Sender<()>,
+    }
+
+    fn open_ack_gated_service(tag: &str) -> AckGatedSvc {
+        let root = scratch(tag).unwrap();
+        let sock_dir = socket_dir(tag).unwrap();
+        let creds = setup_creds(&root);
+        let st = Arc::new(Mutex::new(ScriptState::default()));
+        let auth = auth_seats(&[(SEAT1, "gen-1")]);
+        let mut ep = ConversationEndpoint::open(
+            &sock_dir,
+            &creds,
+            auth.clone(),
+            Box::new(ScriptSource(Arc::clone(&st))),
+        )
+        .unwrap();
+        let sock_path = ep.socket().to_path_buf();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let rx = Arc::new(Mutex::new(release_rx));
+        let stage = Arc::new(AtomicU8::new(0));
+        ep.set_delivery_seam(Some(Arc::new(move |point, kind, _| {
+            if point == DeliverySeamPoint::AckPrepared
+                && kind == SeamKind::Focus
+                && stage
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let _sent = entered_tx.send(());
+                let _recvd = rx.lock().unwrap().recv();
+            }
+        })));
+        let clock = Box::new(SharedManualClock(Arc::new(Mutex::new(1_000))));
+        let svc = Arc::new(ConversationService::start(Box::new(ep), clock).unwrap());
+        svc.offer(auth);
+        AckGatedSvc {
+            _root: root,
+            _sock_dir: sock_dir,
+            creds,
+            sock_path,
+            st,
+            svc,
+            entered_rx,
+            release_tx,
+        }
+    }
+
+    fn run_ack_prepare_seam_case(tag: &str, action: AckSeamAction) {
+        let g = open_ack_gated_service(tag);
+        let (mut ui, _) = connect_registered_ui(&g.sock_path, &g.creds);
+        let mut op = RawSock::connect(&g.sock_path);
+        handshake_svc(&mut op, ("operator", SEAT1), &g.creds);
+        let foc_snap = loop {
+            let f = wait_one_frame(&mut ui);
+            if f["kind"] == json!("snapshot") {
+                break f;
+            }
+        };
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": foc_snap["requestId"], "cursor": foc_snap["cursor"] }),
+        ));
+        g.entered_rx.recv().unwrap();
+        g.svc.offer(auth_seats(&[(SEAT1, "gen-1")]));
+        if action == AckSeamAction::ResetBeforeLock {
+            g.svc.reset();
+        }
+        g.release_tx.send(()).unwrap();
+        let op_reply = wait_one_frame(&mut op);
+        if action == AckSeamAction::ResetBeforeLock {
+            assert_eq!(op_reply, json!({ "result": "REVOKED" }));
+            assert_eq!(g.st.lock().unwrap().committed, 0);
+            assert_eq!(g.st.lock().unwrap().aborted, 1);
+        } else {
+            assert_eq!(op_reply, json!({ "result": "FOCUSED" }));
+            assert_eq!(g.st.lock().unwrap().committed, 1);
+            assert_eq!(g.st.lock().unwrap().aborted, 0);
+        }
+        drop(g.svc);
+    }
+
+    #[test]
+    fn proof_delivery_ack_and_focus_revalidation_outside_lock_and_winning_reset() {
+        run_ack_prepare_seam_case("prf-ack-reset", AckSeamAction::ResetBeforeLock);
+        run_ack_prepare_seam_case("prf-ack-commit", AckSeamAction::CommitAfterOffer);
     }
 }

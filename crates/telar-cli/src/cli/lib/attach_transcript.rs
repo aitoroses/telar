@@ -119,3 +119,48 @@ impl Snapshot {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Snapshot, Transcript, physical_dir};
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+    use telar_scratch::scratch;
+
+    #[test]
+    fn attach_transcript_priced_worktree_range_stamp_and_no_symlink() {
+        let root = scratch("attach-transcript-unit").unwrap();
+        let dir = root.join("projects/work");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sess-1.jsonl");
+        fs::write(&file, "line-1\nline-2\n").unwrap();
+
+        let root_str = root.display().to_string();
+        let file_str = file.display().to_string();
+        assert_eq!(
+            physical_dir(&dir.display().to_string()),
+            Some(fs::canonicalize(&dir).unwrap().display().to_string())
+        );
+
+        let tr = Transcript::locate(&root_str, &file_str).unwrap();
+        let s1 = tr.stamp().unwrap();
+        assert_eq!(s1.size(), 14);
+        let r = tr.read_range(7, 7, 1024).unwrap();
+        assert_eq!(r.bytes, b"line-2\n");
+        assert_eq!(r.stamp, s1);
+
+        let snap = Snapshot::capture(&root_str, &file_str).unwrap();
+        let mut f = OpenOptions::new().append(true).open(&file).unwrap();
+        f.write_all(b"line-3\n").unwrap();
+        let app = snap.appended().unwrap();
+        assert_eq!(app.prior_lines, 2);
+        assert_eq!(app.text, "line-1\nline-2\nline-3\n");
+
+        let link = dir.join("link.jsonl");
+        symlink(&file, &link).unwrap();
+        let link_str = link.display().to_string();
+        let linked = Transcript::locate(&root_str, &link_str);
+        assert!(linked.is_none() || linked.unwrap().stamp().is_none());
+    }
+}

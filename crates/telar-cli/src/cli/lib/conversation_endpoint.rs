@@ -22,58 +22,14 @@ use super::home::files_for_dir;
 use core::time::Duration;
 use core::{fmt, mem};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use telar_core::world::{Clock, ManualClock, TimestampMs};
 use telar_powers::files::{UnixEndpoint, UnixPeer};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Page {
-    pub cursor: Value,
-    pub items: Vec<Value>,
-    pub complete: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Paged {
-    Ready(Page),
-    Pending,
-    Unavailable,
-}
-
-pub(super) type Upserts = Vec<(Value, Value)>;
-
-pub trait SnapshotSource: Send {
-    fn page(
-        &mut self,
-        binding: &Binding,
-        owner: StreamOwner,
-        request: &str,
-        from: Option<&Value>,
-    ) -> Paged;
-    fn focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> Paged {
-        self.page(binding, owner, request, None)
-    }
-    fn next(&mut self, binding: &Binding, owner: StreamOwner, from: &Value) -> Paged {
-        self.page(binding, owner, "", Some(from))
-    }
-    fn commit_focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> bool {
-        true
-    }
-    fn abort_focus(&mut self, _: &Binding, _: StreamOwner, _: &str) {}
-    fn changes(&mut self, _: &Binding, _: StreamOwner) -> Option<Upserts> {
-        Some(Vec::new())
-    }
-    fn has_pending_work(&self, _: &Binding, _: StreamOwner) -> bool {
-        false
-    }
-    fn revalidate_before_send(&mut self, _: &Binding, _: StreamOwner, _: Option<&str>) -> bool {
-        true
-    }
-    fn release(&mut self, _: &Binding, _: StreamOwner) {}
-    fn prune_authority(&mut self, _: &BTreeSet<String>, _: &BTreeMap<String, String>) {}
-}
+pub(super) use super::conversation_lifecycle::Upserts;
+pub use super::conversation_lifecycle::{Page, Paged, SnapshotSource, WitnessStatus};
 
 pub struct ConversationEndpoint {
     pub(super) io: UnixEndpoint,
@@ -258,11 +214,16 @@ impl ConversationEndpoint {
     }
 
     pub(super) fn abort_client_focus(&mut self, client_id: u64, owner: StreamOwner, request: &str) {
-        if let Some(peer) = self.peers.get_mut(&client_id)
-            && retire_peer_focus(&mut *self.source, peer, owner, request)
-        {
+        let Some(mut peer) = self.peers.remove(&client_id) else {
+            return;
+        };
+        if retire_peer_focus(&mut *self.source, &mut peer, owner, request) {
             self.counters.focus_aborted = self.counters.focus_aborted.saturating_add(1);
         }
+        if peer.dead {
+            self.release_peer(&mut peer);
+        }
+        self.peers.insert(client_id, peer);
     }
 
     pub(super) fn retire_client_on_loss(&mut self, client_id: u64, peer: &mut Peer) {

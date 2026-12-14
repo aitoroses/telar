@@ -1,5 +1,5 @@
 use super::conversation_auth::{Binding, PREFACE_BYTES, Purpose};
-use super::conversation_endpoint::ConversationEndpoint;
+use super::conversation_endpoint::{ConversationEndpoint, WitnessStatus};
 #[cfg(test)]
 use super::conversation_lifecycle::DeliverySeamPoint;
 use super::conversation_lifecycle::{
@@ -240,17 +240,21 @@ impl Peer {
     }
 
     pub(super) fn discard_focus(&mut self, owner: StreamOwner, request: &str) -> bool {
+        if self
+            .out
+            .front()
+            .is_some_and(|f| f.is_focus(owner, request) && f.sent > 0)
+        {
+            self.clear_out();
+            self.dead = true;
+            return true;
+        }
         let mut kept = VecDeque::with_capacity(self.out.len());
         let mut dropped = 0_usize;
-        while let Some(mut f) = self.out.pop_front() {
+        while let Some(f) = self.out.pop_front() {
             if f.is_focus(owner, request) && f.sent == 0 {
                 dropped = dropped.saturating_add(f.bytes.len());
                 continue;
-            }
-            if f.is_focus(owner, request)
-                && let FrameOwner::Owned(tag) = &mut f.owner
-            {
-                tag.focus = None;
             }
             kept.push_back(f);
         }
@@ -455,6 +459,7 @@ enum DeliverStep {
         owner: StreamOwner,
         request: String,
         status: OperatorCheck,
+        partial: bool,
     },
     Closed,
 }
@@ -554,6 +559,24 @@ pub(super) fn deliver_peer(
     total
 }
 
+fn check_witness_preflight(
+    ep: &mut ConversationEndpoint,
+    tag: &OwnedFrameTag,
+) -> Result<WitnessState, DeliverStep> {
+    if tag.witness == WitnessMode::Skip {
+        return Ok(WitnessState::Valid);
+    }
+    let focus_req = tag.focus.as_ref().map(|(_, req)| req.as_str());
+    match ep
+        .source
+        .revalidate_before_send(&tag.binding, tag.owner, focus_req)
+    {
+        WitnessStatus::Valid => Ok(WitnessState::Valid),
+        WitnessStatus::Pending => Err(DeliverStep::Blocked { held: true }),
+        WitnessStatus::Invalid => Ok(WitnessState::Invalid),
+    }
+}
+
 fn preflight_owned(
     ep: &mut ConversationEndpoint,
     peer: &Peer,
@@ -569,9 +592,13 @@ fn preflight_owned(
     if let Some((op_id, req)) = &tag.focus
         && c.active_focus() != Some((tag.owner, *op_id, req.as_str()))
     {
-        return Err(DeliverStep::DropOrphanFocus {
-            owner: tag.owner,
-            request: req.clone(),
+        return Err(if sent == 0 {
+            DeliverStep::DropOrphanFocus {
+                owner: tag.owner,
+                request: req.clone(),
+            }
+        } else {
+            DeliverStep::ClientInvalid { gap_req: None }
         });
     }
     let client_key = if ep
@@ -584,11 +611,7 @@ fn preflight_owned(
     } else {
         KeyValidity::Invalid
     };
-    let focus_req = tag.focus.as_ref().map(|(_, req)| req.as_str());
-    let witness_ok = tag.witness == WitnessMode::Skip
-        || ep
-            .source
-            .revalidate_before_send(&tag.binding, tag.owner, focus_req);
+    let witness = check_witness_preflight(ep, tag)?;
     let op_key = match &tag.focus {
         None => KeyValidity::Valid,
         Some((op_id, _)) => ep
@@ -596,16 +619,12 @@ fn preflight_owned(
             .get(op_id)
             .map_or(KeyValidity::Invalid, |op| peer_key_valid(ep, op)),
     };
-    let gap_req = (!witness_ok && sent == 0)
+    let gap_req = (witness == WitnessState::Invalid && sent == 0)
         .then(|| c.register_request().map(ToOwned::to_owned))
         .flatten();
     Ok(Preflight {
         client_key,
-        witness: if witness_ok {
-            WitnessState::Valid
-        } else {
-            WitnessState::Invalid
-        },
+        witness,
         op_key,
         gap_req,
     })
@@ -703,6 +722,7 @@ fn deliver_owned_front(
                 owner: tag.owner,
                 request: req.clone(),
                 status,
+                partial: sent > 0,
             };
         }
     }
@@ -759,6 +779,7 @@ fn apply_deliver_step(
             owner,
             request,
             status,
+            partial,
         } => {
             ep.counters.writes_blocked_by_authority =
                 ep.counters.writes_blocked_by_authority.saturating_add(1);
@@ -769,7 +790,13 @@ fn apply_deliver_step(
                 ep.counters.focus_timed_out = ep.counters.focus_timed_out.saturating_add(1);
             }
             finish_aborted_operator(ep, op_id, status);
-            !peer.dead
+            if partial || peer.dead {
+                peer.clear_out();
+                peer.dead = true;
+                ep.release_peer(peer);
+                return false;
+            }
+            true
         }
     }
 }

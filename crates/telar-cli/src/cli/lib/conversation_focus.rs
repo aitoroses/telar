@@ -446,6 +446,12 @@ pub(super) fn run_ack(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FocusPrep {
+    Ready,
+    Rejected,
+}
+
 fn decide_focus_ack(
     ep: &mut ConversationEndpoint,
     (client_id, clock): (u64, &dyn Clock),
@@ -453,6 +459,17 @@ fn decide_focus_ack(
     (binding, owner, focus_req): (&Binding, StreamOwner, &str),
 ) -> FocusDecision {
     let (client_key, op_key) = (peer_key_valid(ep, peer), peer_key_valid(ep, op));
+    let prep = if ep.source.prepare_focus_commit(binding, owner, focus_req) {
+        FocusPrep::Ready
+    } else {
+        FocusPrep::Rejected
+    };
+    #[cfg(test)]
+    ep.fire_seam(
+        super::conversation_lifecycle::DeliverySeamPoint::AckPrepared,
+        super::conversation_lifecycle::SeamKind::Focus,
+        0,
+    );
     let live = ep.live.clone();
     let live_guard = live.as_ref().map(|l| lock_perms(l));
     let perms = live_guard.as_deref();
@@ -467,37 +484,34 @@ fn decide_focus_ack(
             (client_id, owner, focus_req),
             (op_key, clock),
         );
-        commit_or_abort_focus(&mut *ep.source, status, (binding, owner, focus_req))
+        commit_locked_focus(&mut *ep.source, status, prep, (binding, owner, focus_req))
     } else {
-        ep.source.abort_focus(binding, owner, focus_req);
         FocusDecision::ClientRevoked
     };
     drop(live_guard);
+    if decision != FocusDecision::Committed {
+        ep.source.abort_focus(binding, owner, focus_req);
+    }
+    ep.source.cleanup_displaced();
     decision
 }
 
-fn commit_or_abort_focus(
+fn commit_locked_focus(
     source: &mut dyn super::conversation_endpoint::SnapshotSource,
     status: OperatorCheck,
+    prep: FocusPrep,
     (binding, owner, focus_req): (&Binding, StreamOwner, &str),
 ) -> FocusDecision {
     match status {
-        OperatorCheck::Ready if source.commit_focus(binding, owner, focus_req) => {
+        OperatorCheck::Ready
+            if prep == FocusPrep::Ready && source.commit_focus(binding, owner, focus_req) =>
+        {
             FocusDecision::Committed
         }
         OperatorCheck::Ready => FocusDecision::Unavailable,
-        OperatorCheck::Revoked => {
-            source.abort_focus(binding, owner, focus_req);
-            FocusDecision::OpRevoked
-        }
-        OperatorCheck::TimedOut => {
-            source.abort_focus(binding, owner, focus_req);
-            FocusDecision::TimedOut
-        }
-        OperatorCheck::Dead => {
-            source.abort_focus(binding, owner, focus_req);
-            FocusDecision::Dead
-        }
+        OperatorCheck::Revoked => FocusDecision::OpRevoked,
+        OperatorCheck::TimedOut => FocusDecision::TimedOut,
+        OperatorCheck::Dead => FocusDecision::Dead,
     }
 }
 

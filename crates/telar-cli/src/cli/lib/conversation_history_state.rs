@@ -1,18 +1,18 @@
 use super::attach_transcript::{StampedBytes, Transcript};
 use super::conversation_auth::Binding;
-use super::conversation_endpoint::{Page, Upserts};
+use super::conversation_endpoint::{Page, Upserts, WitnessStatus};
 use super::conversation_history::Route;
 use super::conversation_history_index::{
-    CHUNK_BYTES, HASH_CHUNK_BYTES, HistoryIndex, HistoryMetrics, complete_chunk_cut, cut_pages,
-    digest_hex, read_bounded_chunk, reduce_chunk, verify_prefix_full,
+    CHUNK_BYTES, HistoryIndex, HistoryMetrics, MAX_BYTES, VerifyOutcome, VerifyPass,
+    build_one_page, complete_chunk_cut, digest_hex, fold_one_item, fold_snapshot_items,
+    item_id_order, read_bounded_chunk, reduce_chunk, verify_prefix_outside_lock,
 };
-pub(super) use super::conversation_history_index::{MAX_BYTES, PAGE_BYTES, frame_bytes};
 use super::conversation_lifecycle::StreamOwner;
 use super::runner_impl::InstallationWorld;
 use core::mem;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use telar_powers::files::{FileDirty, FileIdentity, FileStamp};
 
 pub(super) const MAX_LOG: usize = 256;
@@ -21,7 +21,7 @@ pub(super) const UPSERT_TURN_BYTES: usize = 524_288;
 pub(super) const UPSERT_TURN_ITEMS: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum VerifyMode {
+enum TailCheckMode {
     OnStampChange,
     ForceHash,
 }
@@ -38,6 +38,20 @@ pub(super) enum PrefixCheck {
     Verified,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct PageCursor {
+    pub(super) request: String,
+    pub(super) next_index: usize,
+    pub(super) expected_cursor: Value,
+}
+
+pub(super) struct OpenState {
+    pub(super) high_water: u64,
+    pub(super) read_offset: u64,
+    pub(super) request: String,
+    pub(super) verify: Option<VerifyPass>,
+}
+
 pub(super) struct ResumeState {
     pub(super) owner: StreamOwner,
     pub(super) from_off: u64,
@@ -52,20 +66,7 @@ pub(super) struct ResumeState {
     pub(super) staged_items: Vec<Value>,
     pub(super) staged_changes: Vec<Value>,
     pub(super) validated_stamp: FileStamp,
-}
-
-impl ResumeState {
-    fn reset_with_rebuild(&mut self, stamp: FileStamp) {
-        self.rebuild = RebuildMode::RebuildIndex;
-        self.high_water = stamp.size();
-        self.validated_stamp = stamp;
-        self.scan_offset = 0;
-        self.prefix = PrefixCheck::Pending;
-        self.verify_hasher = Sha256::new();
-        self.staged_index.clear_metadata();
-        self.staged_items.clear();
-        self.staged_changes.clear();
-    }
+    pub(super) verify: Option<VerifyPass>,
 }
 
 pub(super) struct RebuildState {
@@ -77,11 +78,7 @@ pub(super) struct RebuildState {
 }
 
 pub(super) enum StreamPhase {
-    Opening {
-        high_water: u64,
-        read_offset: u64,
-        request: String,
-    },
+    Opening(Box<OpenState>),
     Resuming(Box<ResumeState>),
     Rebuilding(Box<RebuildState>),
     Live,
@@ -100,6 +97,12 @@ pub(super) enum ResumeStep {
     Fallback,
 }
 
+pub(super) enum StampCheck {
+    Clean,
+    Pending,
+    Failed,
+}
+
 pub(super) struct Stream {
     pub(super) owner: Option<StreamOwner>,
     pub(super) route: Route,
@@ -110,6 +113,7 @@ pub(super) struct Stream {
     pub(super) file_id: FileIdentity,
     pub(super) validated_stamp: FileStamp,
     pub(super) committed_end: u64,
+    pub(super) incomplete_end: u64,
     pub(super) prefix_hasher: Sha256,
     pub(super) prefix_digest: String,
     pub(super) index: HistoryIndex,
@@ -118,7 +122,9 @@ pub(super) struct Stream {
     pub(super) pending: VecDeque<(Value, Value)>,
     pub(super) sent: u64,
     pub(super) log: VecDeque<(String, usize)>,
-    pub(super) pages: (Vec<Page>, Option<Value>),
+    pub(super) page_cursor: Option<PageCursor>,
+    pub(super) tail_verify: Option<VerifyPass>,
+    pub(super) send_verify: Option<VerifyPass>,
     pub(super) idle: u32,
     pub(super) touched: u64,
     pub(super) phase: StreamPhase,
@@ -149,6 +155,7 @@ impl Stream {
             file_id: stamp.id(),
             validated_stamp: stamp,
             committed_end: 0,
+            incomplete_end: 0,
             prefix_hasher: hasher,
             prefix_digest: empty_digest,
             index: HistoryIndex::default(),
@@ -157,14 +164,17 @@ impl Stream {
             pending: VecDeque::new(),
             sent: 0,
             log: VecDeque::new(),
-            pages: (Vec::new(), None),
-            idle: POLL,
+            page_cursor: None,
+            tail_verify: None,
+            send_verify: None,
+            idle: 0,
             touched,
-            phase: StreamPhase::Opening {
+            phase: StreamPhase::Opening(Box::new(OpenState {
                 high_water: stamp.size(),
                 read_offset: 0,
                 request,
-            },
+                verify: None,
+            })),
         })
     }
 
@@ -192,12 +202,14 @@ impl Stream {
     pub(super) fn has_pending_work(&self) -> bool {
         matches!(
             self.phase,
-            StreamPhase::Opening { .. } | StreamPhase::Resuming(_) | StreamPhase::Rebuilding(_)
+            StreamPhase::Opening(_) | StreamPhase::Resuming(_) | StreamPhase::Rebuilding(_)
         ) || !self.pending.is_empty()
+            || self.tail_verify.is_some()
+            || self.send_verify.is_some()
             || self
                 .at
                 .stamp()
-                .is_some_and(|st| st.size() > self.committed_end)
+                .is_some_and(|st| st.size() > self.incomplete_end)
     }
 
     #[cfg(test)]
@@ -209,17 +221,34 @@ impl Stream {
     pub(super) fn pop_page(
         &mut self,
         owner: StreamOwner,
-        generation: &str,
+        binding: &Binding,
         from: &Value,
+        metrics: &mut HistoryMetrics,
     ) -> Option<Page> {
+        let pc = self.page_cursor.as_ref()?;
         let ok = self.owner == Some(owner)
             && matches!(self.phase, StreamPhase::Live)
-            && self.route.generation == generation
+            && self.route.generation == binding.generation
             && self.watch.is_some()
-            && self.pages.1.as_ref() == Some(from);
-        let p = ok.then(|| self.pages.0.pop()).flatten()?;
-        self.pages.1 = (!p.complete).then(|| p.cursor.clone());
-        Some(p)
+            && pc.expected_cursor == *from;
+        if !ok {
+            return None;
+        }
+        let req = pc.request.clone();
+        let start_idx = pc.next_index;
+        let (page, next_index) = build_one_page(
+            binding,
+            (&req, &self.epoch),
+            &self.items,
+            start_idx,
+            metrics,
+        )?;
+        self.page_cursor = (!page.complete).then(|| PageCursor {
+            request: req,
+            next_index,
+            expected_cursor: page.cursor.clone(),
+        });
+        Some(page)
     }
 
     pub(super) fn pop_pending(&mut self) -> Upserts {
@@ -246,25 +275,24 @@ impl Stream {
         self.watch = None;
         self.touched = touched;
         self.items.clear();
-        self.pages = (Vec::new(), None);
+        self.page_cursor = None;
+        self.tail_verify = None;
+        self.send_verify = None;
         self.pending.clear();
         self.index.clear_metadata();
         self.index_ready = false;
+        self.incomplete_end = self.committed_end;
         self.phase = StreamPhase::Detached;
     }
 
-    pub(super) fn revalidate_witness(
-        &mut self,
-        mode: VerifyMode,
-        metrics: &mut HistoryMetrics,
-    ) -> bool {
+    pub(super) fn verify_witness_outside_lock(&mut self, metrics: &mut HistoryMetrics) -> bool {
         if !matches!(self.phase, StreamPhase::Live | StreamPhase::Rebuilding(_)) {
             return false;
         }
         let Some(cur) = self.at.stamp() else {
             return false;
         };
-        if mode == VerifyMode::OnStampChange && cur == self.validated_stamp {
+        if cur == self.validated_stamp {
             return true;
         }
         if cur.id() != self.file_id || cur.size() < self.committed_end || cur.size() > MAX_BYTES {
@@ -272,12 +300,9 @@ impl Stream {
         }
         if self.committed_end == 0 {
             self.validated_stamp = cur;
-            if cur.size() > self.committed_end {
-                self.idle = POLL;
-            }
             return true;
         }
-        let Some(verified) = verify_prefix_full(
+        let Some(verified) = verify_prefix_outside_lock(
             &self.at,
             self.file_id,
             self.committed_end,
@@ -287,10 +312,51 @@ impl Stream {
             return false;
         };
         self.validated_stamp = verified;
-        if verified.size() > self.committed_end {
-            self.idle = POLL;
-        }
         true
+    }
+
+    pub(super) fn step_send_witness(&mut self, metrics: &mut HistoryMetrics) -> WitnessStatus {
+        if !matches!(self.phase, StreamPhase::Live | StreamPhase::Rebuilding(_)) {
+            return WitnessStatus::Invalid;
+        }
+        if let Some(mut pass) = self.send_verify.take() {
+            return match pass.step(&self.at, self.file_id, &self.prefix_digest, metrics) {
+                VerifyOutcome::Pending => {
+                    self.send_verify = Some(pass);
+                    WitnessStatus::Pending
+                }
+                VerifyOutcome::Verified(verified) => {
+                    self.validated_stamp = verified;
+                    WitnessStatus::Valid
+                }
+                VerifyOutcome::Failed => WitnessStatus::Invalid,
+            };
+        }
+        let Some(cur) = self.at.stamp() else {
+            return WitnessStatus::Invalid;
+        };
+        if cur.id() != self.file_id || cur.size() < self.committed_end || cur.size() > MAX_BYTES {
+            return WitnessStatus::Invalid;
+        }
+        if cur == self.validated_stamp {
+            return WitnessStatus::Valid;
+        }
+        if self.committed_end == 0 {
+            self.validated_stamp = cur;
+            return WitnessStatus::Valid;
+        }
+        let mut pass = VerifyPass::new(cur, self.committed_end);
+        match pass.step(&self.at, self.file_id, &self.prefix_digest, metrics) {
+            VerifyOutcome::Pending => {
+                self.send_verify = Some(pass);
+                WitnessStatus::Pending
+            }
+            VerifyOutcome::Verified(verified) => {
+                self.validated_stamp = verified;
+                WitnessStatus::Valid
+            }
+            VerifyOutcome::Failed => WitnessStatus::Invalid,
+        }
     }
 
     pub(super) fn step_open(
@@ -299,89 +365,105 @@ impl Stream {
         world: &mut InstallationWorld,
         metrics: &mut HistoryMetrics,
     ) -> OpenStep {
-        let StreamPhase::Opening {
-            mut high_water,
-            mut read_offset,
-            request,
-        } = mem::replace(&mut self.phase, StreamPhase::Detached)
+        let StreamPhase::Opening(mut o) = mem::replace(&mut self.phase, StreamPhase::Detached)
         else {
             return OpenStep::Failed;
         };
-        let Some(cur) = self.at.stamp() else {
-            return OpenStep::Failed;
-        };
-        if !self.reconcile_open_stamp(cur, read_offset, &mut high_water, metrics) {
-            return OpenStep::Failed;
+        match self.reconcile_open_stamp(&mut o, metrics) {
+            StampCheck::Clean => {}
+            StampCheck::Pending => {
+                self.phase = StreamPhase::Opening(o);
+                return OpenStep::Pending;
+            }
+            StampCheck::Failed => return OpenStep::Failed,
         }
-        if read_offset < high_water {
-            match self.advance_open_chunk(world, &mut read_offset, high_water, metrics) {
+        if o.read_offset < o.high_water {
+            match self.advance_open_chunk(world, &mut o, metrics) {
                 Some(true) => {
-                    self.phase = StreamPhase::Opening {
-                        high_water,
-                        read_offset,
-                        request,
-                    };
+                    self.phase = StreamPhase::Opening(o);
                     return OpenStep::Pending;
                 }
                 Some(false) => {}
                 None => return OpenStep::Failed,
             }
         }
-        self.finish_open(binding, (high_water, read_offset, request), metrics)
+        self.finish_open(binding, o, metrics)
     }
 
     fn reconcile_open_stamp(
         &mut self,
-        cur: FileStamp,
-        read_offset: u64,
-        high_water: &mut u64,
+        o: &mut OpenState,
         metrics: &mut HistoryMetrics,
-    ) -> bool {
-        if cur.id() != self.file_id || cur.size() < read_offset || cur.size() > MAX_BYTES {
-            return false;
+    ) -> StampCheck {
+        if let Some(mut pass) = o.verify.take() {
+            return match pass.step(&self.at, self.file_id, &self.prefix_digest, metrics) {
+                VerifyOutcome::Pending => {
+                    o.verify = Some(pass);
+                    StampCheck::Pending
+                }
+                VerifyOutcome::Verified(ok) => {
+                    self.validated_stamp = ok;
+                    o.high_water = o.high_water.min(ok.size());
+                    StampCheck::Pending
+                }
+                VerifyOutcome::Failed => StampCheck::Failed,
+            };
+        }
+        let Some(cur) = self.at.stamp() else {
+            return StampCheck::Failed;
+        };
+        if cur.id() != self.file_id || cur.size() < o.read_offset || cur.size() > MAX_BYTES {
+            return StampCheck::Failed;
         }
         if cur == self.validated_stamp {
-            return true;
+            return StampCheck::Clean;
         }
-        if read_offset == 0 {
+        if o.read_offset == 0 {
             self.validated_stamp = cur;
-            *high_water = cur.size();
-            return true;
+            o.high_water = o.high_water.min(cur.size());
+            return StampCheck::Clean;
         }
-        let Some(ok) = verify_prefix_full(
-            &self.at,
-            self.file_id,
-            read_offset,
-            &self.prefix_digest,
-            metrics,
-        ) else {
-            return false;
-        };
-        self.validated_stamp = ok;
-        *high_water = ok.size();
-        true
+        let mut pass = VerifyPass::new(cur, o.read_offset);
+        match pass.step(&self.at, self.file_id, &self.prefix_digest, metrics) {
+            VerifyOutcome::Pending => {
+                o.verify = Some(pass);
+                StampCheck::Pending
+            }
+            VerifyOutcome::Verified(ok) => {
+                self.validated_stamp = ok;
+                o.high_water = o.high_water.min(ok.size());
+                StampCheck::Pending
+            }
+            VerifyOutcome::Failed => StampCheck::Failed,
+        }
     }
 
     fn advance_open_chunk(
         &mut self,
         world: &mut InstallationWorld,
-        read_offset: &mut u64,
-        high_water: u64,
+        o: &mut OpenState,
         metrics: &mut HistoryMetrics,
     ) -> Option<bool> {
         let StampedBytes { stamp, bytes: buf } =
-            read_bounded_chunk(&self.at, self.file_id, *read_offset, high_water, metrics)?;
-        if stamp != self.validated_stamp && *read_offset > 0 {
-            let ok = verify_prefix_full(
-                &self.at,
-                self.file_id,
-                *read_offset,
-                &self.prefix_digest,
-                metrics,
-            )?;
-            self.validated_stamp = ok;
+            read_bounded_chunk(&self.at, self.file_id, o.read_offset, o.high_water, metrics)?;
+        if stamp != self.validated_stamp {
+            if stamp.id() != self.file_id
+                || stamp.size() < o.read_offset
+                || stamp.size() > MAX_BYTES
+            {
+                return None;
+            }
+            if o.read_offset > 0 {
+                o.verify = Some(VerifyPass::new(stamp, o.read_offset));
+                return Some(true);
+            }
+            self.validated_stamp = stamp;
+            o.high_water = o.high_water.min(stamp.size());
         }
         let Some((cut, lines)) = complete_chunk_cut(&buf) else {
+            self.incomplete_end = o
+                .read_offset
+                .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
             return Some(false);
         };
         let slice = buf.get(..cut)?;
@@ -394,46 +476,41 @@ impl Stream {
         fold_snapshot_items(&mut self.items, changes)?;
         self.prefix_hasher.update(slice);
         metrics.hash_bytes = metrics.hash_bytes.saturating_add(slice.len());
-        *read_offset = read_offset.saturating_add(u64::try_from(cut).unwrap_or(u64::MAX));
-        self.committed_end = *read_offset;
+        o.read_offset = o
+            .read_offset
+            .saturating_add(u64::try_from(cut).unwrap_or(u64::MAX));
+        self.committed_end = o.read_offset;
         self.prefix_digest = digest_hex(&self.prefix_hasher);
         let tail_has_nl = buf.get(cut..).is_some_and(|t| t.contains(&b'\n'));
-        let more = *read_offset < high_water && (tail_has_nl || buf.len() >= CHUNK_BYTES);
+        if !tail_has_nl && buf.len() < CHUNK_BYTES {
+            let rem_len = buf.len().saturating_sub(cut);
+            self.incomplete_end = self
+                .committed_end
+                .saturating_add(u64::try_from(rem_len).unwrap_or(u64::MAX));
+        } else {
+            self.incomplete_end = self.incomplete_end.max(self.committed_end);
+        }
+        let more = o.read_offset < o.high_water && (tail_has_nl || buf.len() >= CHUNK_BYTES);
         Some(more)
     }
 
     fn finish_open(
         &mut self,
         binding: &Binding,
-        (mut high_water, read_offset, request): (u64, u64, String),
+        mut o: Box<OpenState>,
         metrics: &mut HistoryMetrics,
     ) -> OpenStep {
-        let Some(cur) = self.at.stamp() else {
-            return OpenStep::Failed;
-        };
-        if !self.reconcile_open_stamp(cur, read_offset, &mut high_water, metrics) {
-            return OpenStep::Failed;
-        }
-        if high_water > read_offset {
-            let rem =
-                usize::try_from(high_water.saturating_sub(read_offset)).unwrap_or(CHUNK_BYTES);
-            if let Some(probe) = self
-                .at
-                .read_range(read_offset, rem.min(CHUNK_BYTES), MAX_BYTES)
-                && probe.bytes.contains(&b'\n')
-            {
-                self.phase = StreamPhase::Opening {
-                    high_water,
-                    read_offset,
-                    request,
-                };
+        match self.reconcile_open_stamp(&mut o, metrics) {
+            StampCheck::Clean => {}
+            StampCheck::Pending => {
+                self.phase = StreamPhase::Opening(o);
                 return OpenStep::Pending;
             }
+            StampCheck::Failed => return OpenStep::Failed,
         }
-        let Some(mut pages) = cut_pages(binding, &request, &self.epoch, &self.items) else {
-            return OpenStep::Failed;
-        };
-        let Some(first) = pages.pop() else {
+        let Some((first, next_index)) =
+            build_one_page(binding, (&o.request, &self.epoch), &self.items, 0, metrics)
+        else {
             return OpenStep::Failed;
         };
         let Ok(sent) = u64::try_from(self.items.len()) else {
@@ -441,54 +518,20 @@ impl Stream {
         };
         self.sent = sent;
         self.index_ready = true;
-        self.pages = (pages, (!first.complete).then(|| first.cursor.clone()));
+        self.incomplete_end = self
+            .incomplete_end
+            .max(o.high_water.min(self.validated_stamp.size()));
+        self.page_cursor = (!first.complete).then(|| PageCursor {
+            request: o.request,
+            next_index,
+            expected_cursor: first.cursor.clone(),
+        });
         self.phase = StreamPhase::Live;
         OpenStep::Ready(first)
     }
 
     pub(super) fn begin_resume(&mut self, owner: StreamOwner, request: &str, from: &Value) -> bool {
-        let Some(from_off) = self.offset_of(from) else {
-            return false;
-        };
-        let Some(watch) = self.at.watch() else {
-            return false;
-        };
-        let Some(stamp) = self.at.stamp() else {
-            return false;
-        };
-        if stamp.id() != self.file_id
-            || stamp.size() < self.committed_end
-            || stamp.size() > MAX_BYTES
-        {
-            return false;
-        }
-        let rebuild = if from_off < self.sent || stamp.size() > self.committed_end {
-            RebuildMode::RebuildIndex
-        } else {
-            RebuildMode::HashOnly
-        };
-        let prefix = if self.committed_end == 0 {
-            PrefixCheck::Verified
-        } else {
-            PrefixCheck::Pending
-        };
-        self.watch = Some(watch);
-        self.phase = StreamPhase::Resuming(Box::new(ResumeState {
-            owner,
-            from_off,
-            request: request.to_owned(),
-            target_prefix: self.committed_end,
-            high_water: stamp.size(),
-            scan_offset: 0,
-            rebuild,
-            prefix,
-            verify_hasher: Sha256::new(),
-            staged_index: HistoryIndex::default(),
-            staged_items: Vec::new(),
-            staged_changes: Vec::new(),
-            validated_stamp: stamp,
-        }));
-        true
+        super::conversation_history_resume::begin_resume(self, owner, request, from)
     }
 
     pub(super) fn step_resume(
@@ -498,237 +541,7 @@ impl Stream {
         metrics: &mut HistoryMetrics,
         touched: u64,
     ) -> ResumeStep {
-        let StreamPhase::Resuming(mut r) = mem::replace(&mut self.phase, StreamPhase::Detached)
-        else {
-            return ResumeStep::Fallback;
-        };
-        if !self.reconcile_resume_stamp(&mut r, metrics) {
-            return ResumeStep::Fallback;
-        }
-        if r.prefix == PrefixCheck::Pending {
-            let Some(more) = self.step_resume_prefix(&mut r, world, metrics) else {
-                return ResumeStep::Fallback;
-            };
-            if more || r.high_water > r.target_prefix {
-                self.phase = StreamPhase::Resuming(r);
-                return ResumeStep::Pending;
-            }
-            return self.finish_resume(binding, r, metrics, touched);
-        }
-        if r.scan_offset < r.high_water {
-            return match self.step_resume_suffix(&mut r, world, metrics) {
-                Some(true) => {
-                    self.phase = StreamPhase::Resuming(r);
-                    ResumeStep::Pending
-                }
-                Some(false) => self.finish_resume(binding, r, metrics, touched),
-                None => ResumeStep::Fallback,
-            };
-        }
-        self.finish_resume(binding, r, metrics, touched)
-    }
-
-    fn reconcile_resume_stamp(&self, r: &mut ResumeState, metrics: &mut HistoryMetrics) -> bool {
-        let Some(cur) = self.at.stamp() else {
-            return false;
-        };
-        if cur.id() != self.file_id || cur.size() < r.scan_offset || cur.size() > MAX_BYTES {
-            return false;
-        }
-        if cur == r.validated_stamp {
-            return true;
-        }
-        let next = if r.scan_offset == 0 {
-            cur
-        } else {
-            let expected = digest_hex(&r.verify_hasher);
-            let Some(ok) =
-                verify_prefix_full(&self.at, self.file_id, r.scan_offset, &expected, metrics)
-            else {
-                return false;
-            };
-            ok
-        };
-        r.validated_stamp = next;
-        r.high_water = next.size();
-        if r.rebuild == RebuildMode::HashOnly && r.high_water > r.target_prefix {
-            r.reset_with_rebuild(r.validated_stamp);
-        }
-        true
-    }
-
-    fn step_resume_hash_chunk(
-        &self,
-        r: &mut ResumeState,
-        metrics: &mut HistoryMetrics,
-    ) -> Option<()> {
-        let rem = usize::try_from(r.target_prefix.saturating_sub(r.scan_offset))
-            .unwrap_or(HASH_CHUNK_BYTES);
-        let want = rem.min(HASH_CHUNK_BYTES);
-        let chunk = self.at.read_range(r.scan_offset, want, MAX_BYTES)?;
-        if chunk.stamp != r.validated_stamp || chunk.bytes.len() != want {
-            return None;
-        }
-        metrics.read_bytes = metrics.read_bytes.saturating_add(chunk.bytes.len());
-        metrics.hash_bytes = metrics.hash_bytes.saturating_add(chunk.bytes.len());
-        r.verify_hasher.update(&chunk.bytes);
-        r.scan_offset = r
-            .scan_offset
-            .saturating_add(u64::try_from(chunk.bytes.len()).unwrap_or(u64::MAX));
-        Some(())
-    }
-
-    fn step_resume_prefix(
-        &self,
-        r: &mut ResumeState,
-        world: &mut InstallationWorld,
-        metrics: &mut HistoryMetrics,
-    ) -> Option<bool> {
-        if r.rebuild == RebuildMode::RebuildIndex {
-            let chunk = read_bounded_chunk(
-                &self.at,
-                self.file_id,
-                r.scan_offset,
-                r.target_prefix,
-                metrics,
-            )?;
-            let (cut, lines) = complete_chunk_cut(&chunk.bytes)?;
-            let slice = chunk.bytes.get(..cut)?;
-            let route_meta = (
-                &self.route.profile,
-                self.route.session.as_str(),
-                self.route.cwd.as_str(),
-            );
-            let changes = reduce_chunk(
-                world,
-                route_meta,
-                (slice, lines),
-                &mut r.staged_index,
-                metrics,
-            )?;
-            fold_snapshot_items(&mut r.staged_items, changes)?;
-            r.verify_hasher.update(slice);
-            metrics.hash_bytes = metrics.hash_bytes.saturating_add(slice.len());
-            r.scan_offset = r
-                .scan_offset
-                .saturating_add(u64::try_from(cut).unwrap_or(u64::MAX));
-        } else {
-            self.step_resume_hash_chunk(r, metrics)?;
-        }
-        if r.scan_offset < r.target_prefix {
-            return Some(true);
-        }
-        if digest_hex(&r.verify_hasher) != self.prefix_digest {
-            return None;
-        }
-        r.prefix = PrefixCheck::Verified;
-        Some(false)
-    }
-
-    fn step_resume_suffix(
-        &self,
-        r: &mut ResumeState,
-        world: &mut InstallationWorld,
-        metrics: &mut HistoryMetrics,
-    ) -> Option<bool> {
-        let chunk =
-            read_bounded_chunk(&self.at, self.file_id, r.scan_offset, r.high_water, metrics)?;
-        let Some((cut, lines)) = complete_chunk_cut(&chunk.bytes) else {
-            return Some(false);
-        };
-        let slice = chunk.bytes.get(..cut)?;
-        let route_meta = (
-            &self.route.profile,
-            self.route.session.as_str(),
-            self.route.cwd.as_str(),
-        );
-        let changes = reduce_chunk(
-            world,
-            route_meta,
-            (slice, lines),
-            &mut r.staged_index,
-            metrics,
-        )?;
-        fold_snapshot_items(&mut r.staged_items, changes.clone())?;
-        r.staged_changes.extend(changes);
-        r.verify_hasher.update(slice);
-        metrics.hash_bytes = metrics.hash_bytes.saturating_add(slice.len());
-        r.scan_offset = r
-            .scan_offset
-            .saturating_add(u64::try_from(cut).unwrap_or(u64::MAX));
-        let more = r.scan_offset < r.high_water;
-        Some(more)
-    }
-
-    fn finish_resume(
-        &mut self,
-        binding: &Binding,
-        mut r: Box<ResumeState>,
-        metrics: &mut HistoryMetrics,
-        touched: u64,
-    ) -> ResumeStep {
-        if !self.reconcile_resume_stamp(&mut r, metrics) {
-            return ResumeStep::Fallback;
-        }
-        if r.prefix == PrefixCheck::Pending {
-            self.phase = StreamPhase::Resuming(r);
-            return ResumeStep::Pending;
-        }
-        if r.high_water > r.scan_offset {
-            let rem =
-                usize::try_from(r.high_water.saturating_sub(r.scan_offset)).unwrap_or(CHUNK_BYTES);
-            if let Some(probe) = self
-                .at
-                .read_range(r.scan_offset, rem.min(CHUNK_BYTES), MAX_BYTES)
-                && probe.bytes.contains(&b'\n')
-            {
-                self.phase = StreamPhase::Resuming(r);
-                return ResumeStep::Pending;
-            }
-        }
-        self.index = r.staged_index;
-        self.index_ready = r.rebuild == RebuildMode::RebuildIndex;
-        self.items = r.staged_items;
-        for item in r.staged_changes {
-            let Some((id, order)) = item_id_order(&item) else {
-                return ResumeStep::Fallback;
-            };
-            self.sent = self.sent.saturating_add(1);
-            self.log.push_back((id, order));
-        }
-        self.log.drain(..self.log.len().saturating_sub(MAX_LOG));
-        self.committed_end = r.scan_offset;
-        self.prefix_hasher = r.verify_hasher;
-        self.prefix_digest = digest_hex(&self.prefix_hasher);
-        self.validated_stamp = r.validated_stamp;
-        let Some(page) = (r.from_off >= self.base())
-            .then(|| self.since(binding, &r.request, r.from_off))
-            .flatten()
-        else {
-            return ResumeStep::Fallback;
-        };
-        self.owner = Some(r.owner);
-        self.idle = POLL;
-        self.touched = touched;
-        self.phase = StreamPhase::Live;
-        ResumeStep::Ready(page)
-    }
-
-    fn since(&self, binding: &Binding, request: &str, k: u64) -> Option<Page> {
-        let skip = usize::try_from(k.saturating_sub(self.base())).unwrap_or(self.log.len());
-        let orders: BTreeSet<usize> = self.log.iter().skip(skip).map(|(_, ord)| *ord).collect();
-        let mut items = Vec::with_capacity(orders.len());
-        for ord in orders {
-            items.push(self.items.get(ord)?.clone());
-        }
-        let (cursor, n) = (self.cursor(self.sent), items.len().saturating_sub(1));
-        let len: usize = items.iter().map(|i| i.to_string().len()).sum();
-        let p = Page {
-            cursor,
-            items,
-            complete: true,
-        };
-        (frame_bytes(binding, request, &p.cursor, len.saturating_add(n)) <= PAGE_BYTES).then_some(p)
+        super::conversation_history_resume::step_resume(self, binding, world, metrics, touched)
     }
 
     pub(super) fn step_tail(
@@ -736,26 +549,39 @@ impl Stream {
         world: &mut InstallationWorld,
         metrics: &mut HistoryMetrics,
     ) -> Option<Upserts> {
-        self.pages = (Vec::new(), None);
+        self.page_cursor = None;
+        if let Some(mut pass) = self.tail_verify.take() {
+            return match pass.step(&self.at, self.file_id, &self.prefix_digest, metrics) {
+                VerifyOutcome::Pending => {
+                    self.tail_verify = Some(pass);
+                    Some(self.pop_pending())
+                }
+                VerifyOutcome::Verified(verified) => {
+                    self.validated_stamp = verified;
+                    Some(self.pop_pending())
+                }
+                VerifyOutcome::Failed => None,
+            };
+        }
         if matches!(self.phase, StreamPhase::Rebuilding(_)) {
             self.step_rebuild_for_tail(world, metrics)?;
             return Some(self.pop_pending());
         }
         let woke = self.watch.as_ref().is_some_and(FileDirty::take);
         self.idle = self.idle.saturating_add(1);
-        let draining = self.validated_stamp.size() > self.committed_end;
+        let draining = self.validated_stamp.size() > self.incomplete_end;
         let periodic = self.idle >= POLL && !draining && self.pending.is_empty();
         let need_check = self.pending.len() < UPSERT_TURN_ITEMS && (woke || periodic || draining);
         if need_check {
             let mode = if woke || periodic {
-                VerifyMode::ForceHash
+                TailCheckMode::ForceHash
             } else {
-                VerifyMode::OnStampChange
+                TailCheckMode::OnStampChange
             };
             self.poll_tail_file(world, mode, metrics)?;
         }
         let out = self.pop_pending();
-        if !self.pending.is_empty() || self.validated_stamp.size() > self.committed_end {
+        if !self.pending.is_empty() || self.validated_stamp.size() > self.incomplete_end {
             self.idle = 0;
         }
         Some(out)
@@ -764,20 +590,36 @@ impl Stream {
     fn poll_tail_file(
         &mut self,
         world: &mut InstallationWorld,
-        mode: VerifyMode,
+        mode: TailCheckMode,
         metrics: &mut HistoryMetrics,
     ) -> Option<()> {
         self.idle = 0;
-        if !self.revalidate_witness(mode, metrics) {
+        let cur = self.at.stamp()?;
+        if cur.id() != self.file_id || cur.size() < self.committed_end || cur.size() > MAX_BYTES {
             return None;
         }
-        if self.validated_stamp.size() <= self.committed_end {
+        let stamp_changed = cur != self.validated_stamp;
+        if (mode == TailCheckMode::ForceHash || stamp_changed) && self.committed_end > 0 {
+            let mut pass = VerifyPass::new(cur, self.committed_end);
+            return match pass.step(&self.at, self.file_id, &self.prefix_digest, metrics) {
+                VerifyOutcome::Pending => {
+                    self.tail_verify = Some(pass);
+                    Some(())
+                }
+                VerifyOutcome::Verified(verified) => {
+                    self.validated_stamp = verified;
+                    Some(())
+                }
+                VerifyOutcome::Failed => None,
+            };
+        }
+        self.validated_stamp = cur;
+        if self.validated_stamp.size() <= self.incomplete_end {
             return Some(());
         }
         if !self.index_ready && self.committed_end > 0 {
             self.start_rebuild_for_tail();
             self.step_rebuild_for_tail(world, metrics)?;
-            self.idle = POLL;
             return Some(());
         }
         self.index_ready = true;
@@ -798,18 +640,12 @@ impl Stream {
         }));
     }
 
-    fn step_rebuild_for_tail(
-        &mut self,
+    fn apply_rebuild_chunk(
+        &self,
+        rb: &mut RebuildState,
         world: &mut InstallationWorld,
         metrics: &mut HistoryMetrics,
     ) -> Option<()> {
-        let StreamPhase::Rebuilding(mut rb) = mem::replace(&mut self.phase, StreamPhase::Live)
-        else {
-            return Some(());
-        };
-        if !self.revalidate_witness(VerifyMode::OnStampChange, metrics) {
-            return None;
-        }
         let chunk = read_bounded_chunk(
             &self.at,
             self.file_id,
@@ -837,6 +673,28 @@ impl Stream {
         rb.scan_offset = rb
             .scan_offset
             .saturating_add(u64::try_from(cut).unwrap_or(u64::MAX));
+        Some(())
+    }
+
+    fn step_rebuild_for_tail(
+        &mut self,
+        world: &mut InstallationWorld,
+        metrics: &mut HistoryMetrics,
+    ) -> Option<()> {
+        let StreamPhase::Rebuilding(mut rb) = mem::replace(&mut self.phase, StreamPhase::Live)
+        else {
+            return Some(());
+        };
+        let cur = self.at.stamp()?;
+        if cur.id() != self.file_id || cur.size() < self.committed_end || cur.size() > MAX_BYTES {
+            return None;
+        }
+        if cur != self.validated_stamp && self.committed_end > 0 {
+            self.phase = StreamPhase::Rebuilding(rb);
+            self.tail_verify = Some(VerifyPass::new(cur, self.committed_end));
+            return Some(());
+        }
+        self.apply_rebuild_chunk(&mut rb, world, metrics)?;
         if rb.scan_offset < rb.target_prefix {
             self.phase = StreamPhase::Rebuilding(rb);
             return Some(());
@@ -848,7 +706,6 @@ impl Stream {
         self.items = rb.staged_items;
         self.index_ready = true;
         self.phase = StreamPhase::Live;
-        self.idle = POLL;
         Some(())
     }
 
@@ -860,6 +717,9 @@ impl Stream {
         let limit = self.validated_stamp.size();
         let chunk = read_bounded_chunk(&self.at, self.file_id, self.committed_end, limit, metrics)?;
         let Some((cut, lines)) = complete_chunk_cut(&chunk.bytes) else {
+            self.incomplete_end = self
+                .committed_end
+                .saturating_add(u64::try_from(chunk.bytes.len()).unwrap_or(u64::MAX));
             return Some(());
         };
         let slice = chunk.bytes.get(..cut)?;
@@ -883,30 +743,15 @@ impl Stream {
             .committed_end
             .saturating_add(u64::try_from(cut).unwrap_or(u64::MAX));
         self.prefix_digest = digest_hex(&self.prefix_hasher);
+        let tail_has_nl = chunk.bytes.get(cut..).is_some_and(|t| t.contains(&b'\n'));
+        if !tail_has_nl && chunk.bytes.len() < CHUNK_BYTES {
+            let rem_len = chunk.bytes.len().saturating_sub(cut);
+            self.incomplete_end = self
+                .committed_end
+                .saturating_add(u64::try_from(rem_len).unwrap_or(u64::MAX));
+        } else {
+            self.incomplete_end = self.incomplete_end.max(self.committed_end);
+        }
         Some(())
     }
-}
-
-fn item_id_order(item: &Value) -> Option<(String, usize)> {
-    let id = item.get("id")?.as_str()?.to_owned();
-    let order: usize = serde_json::from_value(item.get("order")?.clone()).ok()?;
-    Some((id, order))
-}
-
-fn fold_one_item(items: &mut Vec<Value>, item: &Value, id: &str, order: usize) -> Option<()> {
-    let len = items.len();
-    match items.get_mut(order) {
-        Some(slot) if slot.get("id").and_then(Value::as_str) == Some(id) => *slot = item.clone(),
-        None if order == len => items.push(item.clone()),
-        Some(_) | None => return None,
-    }
-    Some(())
-}
-
-fn fold_snapshot_items(items: &mut Vec<Value>, changes: Vec<Value>) -> Option<()> {
-    for item in changes {
-        let (id, order) = item_id_order(&item)?;
-        fold_one_item(items, &item, &id, order)?;
-    }
-    Some(())
 }
