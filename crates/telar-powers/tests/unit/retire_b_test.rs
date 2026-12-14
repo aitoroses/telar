@@ -1,9 +1,11 @@
+use super::super::census::{Census, Node, Pinned, open_dir, open_tag};
 use super::super::drain::Work;
-use super::super::intent::{DETACHED, PREPARED, frame, lookup};
+use super::super::intent::{DETACHED, DRAINED, PREPARED, frame, lookup};
 use super::super::{FilesPower, Reclaimed, RetireError, RetireScope, RetireTarget};
 use crate::process::ProcessPower;
 use rustix::fs::{RenameFlags, renameat_with};
 use std::fs;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
@@ -18,6 +20,7 @@ const SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
 type Snapshot = Vec<(PathBuf, u64, Vec<u8>)>;
 type Replace = fn(Vec<u8>) -> Vec<u8>;
+type Surveyed = (Census, Pinned, Node);
 type Stop = (&'static str, fn(&Fx, &mut Work) -> u64, u64);
 
 const REPLACEMENTS: [Replace; 2] = [|_| b"unrelated".to_vec(), |good| good];
@@ -258,14 +261,9 @@ fn retire_b_substitution_recover_defers_after_restart_and_beside_the_live_owner(
 fn retire_b_substitution_recover_defers_before_its_first_phase_change() {
     let fx = Fx::new("retire-b-swap-acquired");
     drop(fx.work());
-    let opened = lookup(&fx.scope).unwrap().unwrap().open(&fx.scope).unwrap();
-    let intent = opened.unwrap().acquire(&fx.scope).unwrap().unwrap();
+    let work = acquired(&fx);
     let aside = substitute(&fx, COPY);
     let before = fx.snapshot();
-    let work = Work {
-        scope: fx.scope.clone(),
-        intent,
-    };
     assert!(partial_deferral(&work.finish()));
     assert_eq!(fx.snapshot(), before);
     fs::rename(aside, fx.intent()).unwrap();
@@ -477,5 +475,151 @@ fn retire_b_corrupt_records_defer_without_writes_until_the_record_is_restored() 
     fs::write(fx.intent(), &good).unwrap();
     assert!(deferred(&wrong.recover()));
     assert_eq!(fx.scope.recover(), Ok(complete(CACHE)));
+    fx.assert_finished();
+}
+
+fn acquired(fx: &Fx) -> Work {
+    let opened = lookup(&fx.scope).unwrap().unwrap().open(&fx.scope).unwrap();
+    let intent = opened.unwrap().acquire(&fx.scope).unwrap().unwrap();
+    Work {
+        scope: fx.scope.clone(),
+        intent,
+    }
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retire_b_interrupt_points_recovery_syncs_the_record_before_any_removal() {
+    use rustix::fs::{Mode, OFlags, openat};
+    let fx = Fx::new("retire-b-stop-sync");
+    let mut work = fx.work();
+    let mut removed = 0;
+    work.drain(&mut removed).unwrap();
+    drop(work);
+    let mut work = acquired(&fx);
+    assert_eq!(work.intent.phase, DRAINED);
+    let private = fs::File::open(fx.state.join("retire")).unwrap();
+    let unsyncable = openat(
+        &private,
+        "op1.intent",
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+    );
+    work.intent.file = fs::File::from(unsyncable.unwrap());
+    let before = fx.snapshot();
+    let Reclaimed::Partial {
+        removed_bytes: 0,
+        error,
+    } = work.finish()
+    else {
+        panic!("a failed sync must stop before any removal");
+    };
+    assert_eq!(
+        error,
+        RetireError::Deferred("the intent record is not durable")
+    );
+    assert_eq!(fx.snapshot(), before);
+    assert!(fx.slot().join("tree/CACHEDIR.TAG").exists());
+    assert_eq!(fx.scope.recover(), Ok(complete(TAG)));
+    fx.assert_finished();
+}
+
+#[test]
+fn retire_b_corrupt_records_defer_when_the_private_state_is_opened_to_others() {
+    let fx = Fx::new("retire-b-open-state");
+    let live = fx.work();
+    set_mode(&fx.state.join("retire"), 0o755);
+    let before = fx.snapshot();
+    assert!(partial_deferral(&live.finish()));
+    assert!(deferred(&fx.scope.recover()));
+    assert_eq!(fx.snapshot(), before);
+    set_mode(&fx.state.join("retire"), 0o700);
+    assert_eq!(fx.scope.recover(), Ok(complete(CACHE)));
+    fx.assert_finished();
+}
+
+#[test]
+fn retire_b_corrupt_records_stay_unchanged_while_the_tag_is_unreadable() {
+    let fx = Fx::new("retire-b-tag-read");
+    let live = fx.work();
+    let tag = fx.slot().join("tree/CACHEDIR.TAG");
+    set_mode(&tag, 0o000);
+    let record = fs::read(fx.intent()).unwrap();
+    let Reclaimed::Partial {
+        removed_bytes: 0,
+        error: RetireError::Rejected(_),
+    } = live.finish()
+    else {
+        panic!("an unreadable tag is an observation failure, not a conflict");
+    };
+    assert_eq!(fs::read(fx.intent()).unwrap(), record);
+    set_mode(&tag, 0o600);
+    assert_eq!(fx.scope.recover(), Ok(complete(CACHE)));
+    fx.assert_finished();
+}
+
+#[test]
+fn retire_b_interrupt_points_rewritten_tag_at_drained_is_kept_until_restored() {
+    let fx = Fx::new("retire-b-stop-tag");
+    let mut work = fx.work();
+    let mut removed = 0;
+    work.drain(&mut removed).unwrap();
+    assert_eq!(work.intent.phase, DRAINED);
+    drop(work);
+    let tag = fx.slot().join("tree/CACHEDIR.TAG");
+    fs::write(&tag, "invalid").unwrap();
+    let before = fx.snapshot();
+    let Ok(Reclaimed::Partial {
+        removed_bytes: 0,
+        error: RetireError::Rejected(_),
+    }) = fx.scope.recover()
+    else {
+        panic!("a rewritten tag must not be credited or removed");
+    };
+    assert_eq!(fx.snapshot(), before);
+    fs::write(&tag, SIGNATURE).unwrap();
+    assert_eq!(fx.scope.recover(), Ok(complete(TAG)));
+    fx.assert_finished();
+}
+
+fn census(fx: &Fx) -> Surveyed {
+    let slot = OwnedFd::from(fs::File::open(fx.slot()).unwrap());
+    let mount = Node::of(&slot).unwrap().mount;
+    let tree = open_dir(&slot, "tree".as_ref(), mount).unwrap().unwrap();
+    let (_, tag) = open_tag(&tree.0, mount).unwrap();
+    (Census::take(&tree.0, tree.1, tag).unwrap(), tree, tag)
+}
+
+#[test]
+fn retire_b_substitution_drain_after_the_census_stops_before_the_next_unlink() {
+    let fx = Fx::new("retire-b-census-change");
+    let mut work = fx.work();
+    let (survey, tree, tag) = census(&fx);
+    let child = fx.slot().join("tree/sub/deep/b.bin");
+    fs::rename(&child, fx.output.join("b-aside")).unwrap();
+    fs::write(&child, [9_u8; 7]).unwrap();
+    let mut removed = 0;
+    let stopped = work.walk(survey, &tree, tag.ident, &mut removed);
+    assert!(
+        matches!(stopped, Err(RetireError::Conflict(_))),
+        "{stopped:?}"
+    );
+    assert_eq!((removed, work.intent.phase), (20, DETACHED));
+    assert_eq!(fs::read(&child).unwrap(), [9_u8; 7]);
+    assert_eq!(fs::read(fx.output.join("b-aside")).unwrap(), [2_u8; 7]);
+    let (survey, tree, tag) = census(&fx);
+    let aside = substitute(&fx, COPY);
+    let before = fx.snapshot();
+    let mut more = 0;
+    let lost = work.walk(survey, &tree, tag.ident, &mut more);
+    assert!(matches!(lost, Err(RetireError::Deferred(_))), "{lost:?}");
+    assert_eq!((more, fx.snapshot()), (0, before));
+    fs::rename(aside, fx.intent()).unwrap();
+    drop((work, tree));
+    assert_eq!(fx.scope.recover(), Ok(complete(7 + TAG)));
     fx.assert_finished();
 }

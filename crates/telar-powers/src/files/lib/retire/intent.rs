@@ -1,8 +1,8 @@
 use super::RetireError::{self, Conflict, Deferred, Invalid};
 use super::census::{Ident, Node, Pinned, errno, open_dir};
-use super::{Checked, GROUP_OR_OTHER, RetireScope, RetireTarget, STATE_DIR, open_root};
+use super::{Checked, GROUP_OR_OTHER, RetireScope, RetireTarget, STATE_DIR, open_root, slot_name};
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags};
-use rustix::fs::{flock, fsync, openat, renameat_with, unlinkat};
+use rustix::fs::{flock, openat, renameat_with, unlinkat};
 use rustix::io::Errno;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -16,7 +16,6 @@ pub(super) const DRAINED: u8 = 3;
 pub(super) const COMPLETE: u8 = 4;
 pub(super) const CONFLICT: u8 = 5;
 type Framed = (Vec<u8>, u64);
-pub(super) type Binding<'work> = (&'work RetireScope, &'work Authority);
 pub(super) type Entry<'dir> = (&'dir OwnedFd, &'dir OsStr, Ident);
 const MAGIC: &[u8] = b"telar.retire.intent/1\n";
 const MAX_INTENT: u64 = 8192;
@@ -36,7 +35,7 @@ pub(super) struct Header {
 
 #[derive(Debug)]
 pub(super) struct Intent {
-    file: File,
+    pub(super) file: File,
     bytes: Vec<u8>,
     digest: u64,
     pub(super) phase: u8,
@@ -58,10 +57,7 @@ pub(super) struct Lookup {
 }
 
 #[derive(Debug)]
-pub(super) struct Opened {
-    lookup: Lookup,
-    file: File,
-}
+pub(super) struct Opened(Lookup, File);
 
 impl Header {
     fn encode(self, target: &RetireTarget) -> Checked<Vec<u8>> {
@@ -91,18 +87,12 @@ impl Header {
             return None;
         };
         let mut words = chunks.iter().map(|word| u64::from_be_bytes(*word));
-        let mut word = || words.next();
-        let mut header = Self {
-            ids: [Ident(0, 0); 8],
-            mounts: [0; 2],
-        };
-        for id in &mut header.ids {
-            *id = Ident(word()?, word()?);
+        let mut ids = [Ident(0, 0); 8];
+        for id in &mut ids {
+            *id = Ident(words.next()?, words.next()?);
         }
-        for mount in &mut header.mounts {
-            *mount = word()?;
-        }
-        words.next().is_none().then_some(header)
+        let mounts = [words.next()?, words.next()?];
+        words.next().is_none().then_some(Self { ids, mounts })
     }
 }
 
@@ -123,7 +113,8 @@ fn texts(target: &RetireTarget) -> Checked<Vec<u8>> {
 
 const fn legal(from: u8, to: u8) -> bool {
     let next = to <= COMPLETE && to == from.saturating_add(1);
-    next || (to == CONFLICT && matches!(from, PREPARED | DETACHED))
+    let abort = from == PREPARED && to == COMPLETE;
+    next || abort || (to == CONFLICT && matches!(from, PREPARED | DETACHED))
 }
 
 fn digest(seed: u64, bytes: &[u8]) -> u64 {
@@ -241,15 +232,25 @@ impl Intent {
         let found = open_dir(&state, OsStr::new(STATE_DIR), state_node.mount)?;
         let (private, private_node) = found.ok_or(lost())?;
         self.bound(scope, &private)?;
-        let ([root, state, dir, ..], [mount, _]) = (self.header.ids, self.header.mounts);
+        let ([root, state, dir, .., slot, _], [mount, _]) = (self.header.ids, self.header.mounts);
         let roots = [out_node.ident, state_node.ident, private_node.ident];
-        if roots != [root, state, dir] || out_node.mount != mount {
+        let found = open_dir(&out, &slot_name(&scope.target.operation), mount)?;
+        let found = found.map(|(_, node)| node.ident);
+        let slot = found == Some(slot) || (found.is_none() && self.phase == COMPLETE);
+        let hidden = private_node.mode & GROUP_OR_OTHER == 0;
+        if roots != [root, state, dir] || out_node.mount != mount || !slot || !hidden {
             return Err(lost());
         }
         if read(&self.file)? != self.bytes {
             return Err(lost());
         }
         Ok(Authority { out, private })
+    }
+
+    pub(super) fn sync(&self) -> Checked<()> {
+        self.file
+            .sync_all()
+            .map_err(|_unsynced| Deferred("the intent record is not durable"))
     }
 
     pub(super) fn advance(&mut self, scope: &RetireScope, phase: u8) -> Checked<Authority> {
@@ -268,17 +269,9 @@ impl Intent {
         Ok(authority)
     }
 
-    pub(super) fn unlink(&self, work: Binding<'_>, at: Entry<'_>, flags: AtFlags) -> Checked<()> {
-        let (scope, authority) = work;
-        self.bound(scope, &authority.private)?;
+    pub(super) fn unlink(&self, scope: &RetireScope, at: Entry<'_>, flags: AtFlags) -> Checked<()> {
+        self.authority(scope)?;
         release(at.0, at.1, at.2, flags)
-    }
-
-    pub(super) fn remove(&self, scope: &RetireScope, authority: &Authority) -> Checked<()> {
-        let (name, [.., ident]) = (name(&scope.target.operation, "intent"), self.header.ids);
-        let at = (&authority.private, name.as_os_str(), ident);
-        self.unlink((scope, authority), at, AtFlags::empty())?;
-        fsync(&authority.private).map_err(errno)
     }
 }
 
@@ -320,18 +313,22 @@ impl Lookup {
             Err(Errno::NOENT) => return self.absent(scope).map(|()| None),
             Err(_refused) => return Err(Deferred("the intent cannot be opened")),
         };
-        if !owned(Node::of(&fd)?, self.private.1.mount, self.node.ident) {
-            return Err(Deferred("the intent name was rebound"));
-        }
         let file = File::from(fd);
-        Ok(Some(Opened { lookup: self, file }))
+        Ok(Some(Opened(self, file)))
     }
 }
 
 impl Opened {
     pub(super) fn acquire(self, scope: &RetireScope) -> Checked<Option<Intent>> {
-        lock(&self.file)?;
-        let Self { lookup, file } = self;
+        let Self(lookup, file) = self;
+        let held = Node::of(&file)?;
+        if held.links == 0 {
+            return lookup.absent(scope).map(|()| None);
+        }
+        if !owned(held, lookup.private.1.mount, lookup.node.ident) {
+            return Err(Deferred("the intent name was rebound"));
+        }
+        lock(&file)?;
         if Node::at(&lookup.private.0, &lookup.name)?.is_none() {
             return lookup.absent(scope).map(|()| None);
         }

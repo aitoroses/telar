@@ -223,13 +223,14 @@ impl RetireSelection {
         };
         let slot = self.reserve().map_err(staged)?;
         let header = self.header(&private, intent, &slot)?;
-        let intent = header
-            .publish(file, &self.scope, &private.0)
-            .map_err(|err| {
-                let slot_name = slot_name(&target.operation);
-                let undone = release(out, &slot_name, slot.1.ident, AtFlags::REMOVEDIR);
-                staged(undone.err().unwrap_or(err))
-            })?;
+        let (published, slot_name) = (
+            header.publish(file, &self.scope, &private.0),
+            slot_name(&target.operation),
+        );
+        let intent = published.map_err(|err| {
+            let undone = release(out, &slot_name, slot.1.ident, AtFlags::REMOVEDIR);
+            staged(undone.err().unwrap_or(err))
+        })?;
         let scope = self.scope.clone();
         Ok((Work { scope, intent }, slot))
     }
@@ -265,23 +266,16 @@ impl RetireSelection {
     fn header(&self, private: &Pinned, intent: Node, slot: &Pinned) -> Checked<Header> {
         let chain = &self.seen.chain;
         let (parent, leaf, _) = chain.ends(&self.scope.target.relative)?;
-        let pinned = [
-            &chain.out,
-            &chain.state,
-            private,
-            parent,
-            leaf,
-            &chain.tag,
-            slot,
-        ];
+        let pinned = [&chain.out, &chain.state, private, parent];
         let mut ids = [intent.ident; 8];
-        for (id, (_, node)) in ids.iter_mut().zip(pinned) {
+        for (id, (_, node)) in ids
+            .iter_mut()
+            .zip(pinned.into_iter().chain([leaf, &chain.tag, slot]))
+        {
             *id = node.ident;
         }
-        Ok(Header {
-            ids,
-            mounts: [chain.out.1.mount, intent.mount],
-        })
+        let mounts = [chain.out.1.mount, intent.mount];
+        Ok(Header { ids, mounts })
     }
 }
 
