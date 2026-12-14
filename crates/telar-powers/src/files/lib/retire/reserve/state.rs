@@ -10,6 +10,7 @@ const MAX_PATHS: usize = 256;
 const MAX_USES: usize = 4096;
 const MAX_PENDING: usize = 64;
 const MAX_CHAIN: usize = 512;
+pub(super) const TOKEN: usize = 32;
 const INCONSISTENT: &str = "a reservation record is inconsistent";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +20,7 @@ pub(super) struct PathRow {
     pub(super) root_id: Ident,
     pub(super) mount: u64,
     pub(super) lock: Ident,
+    pub(super) token: Vec<u8>,
     pub(super) generation: u64,
     pub(super) chain: Vec<Ident>,
 }
@@ -57,7 +59,10 @@ impl State {
         enc.len(self.paths.len());
         for row in &self.paths {
             enc.text(&row.root).text(&row.relative).ident(row.root_id);
-            enc.num(row.mount).ident(row.lock).num(row.generation);
+            enc.num(row.mount)
+                .ident(row.lock)
+                .bytes(&row.token)
+                .num(row.generation);
             enc.len(row.chain.len());
             for ident in &row.chain {
                 enc.ident(*ident);
@@ -120,7 +125,12 @@ impl State {
             .map(|r| fold(&r.root, &r.relative))
             .collect();
         let locks: BTreeSet<_> = self.paths.iter().map(|row| row.lock).collect();
-        let rows = folded.len() == self.paths.len() && locks.len() == self.paths.len();
+        let rows = folded.len() == self.paths.len()
+            && locks.len() == self.paths.len()
+            && (self.paths.iter()).all(|r| r.chain.len() <= MAX_CHAIN && r.token.len() == TOKEN);
+        let bounded = self.paths.len() <= MAX_PATHS
+            && self.uses.len() <= MAX_USES
+            && self.pending.len() <= MAX_PENDING;
         let uses = self
             .uses
             .is_sorted_by(|a, b| (&a.attempt, &a.path) < (&b.attempt, &b.path))
@@ -135,7 +145,7 @@ impl State {
             && (self.uses.iter()).all(|b| !held.contains(&(&b.path.root, &b.path.relative)));
         let linked =
             (self.uses.iter().map(|b| &b.path).chain(blocked)).all(|p| self.row(p).is_ok());
-        if !(rows && uses && pending && disjoint && linked) {
+        if !(bounded && rows && uses && pending && disjoint && linked) {
             return Err(Rejected(INCONSISTENT));
         }
         Ok(())
@@ -160,7 +170,8 @@ fn take_path(dec: &mut Dec<'_>) -> Checked<ReservedPath> {
 
 fn take_row(dec: &mut Dec<'_>) -> Checked<PathRow> {
     let (root, relative, root_id) = (dec.text(MAX_KEY)?, dec.text(MAX_KEY)?, dec.ident()?);
-    let (mount, lock, generation) = (dec.num()?, dec.ident()?, dec.num()?);
+    let (mount, lock, token) = (dec.num()?, dec.ident()?, dec.bytes(TOKEN)?.to_vec());
+    let generation = dec.num()?;
     let count = dec.count(MAX_CHAIN)?;
     let chain = (0..count).map(|_| dec.ident()).collect::<Checked<_>>()?;
     Ok(PathRow {
@@ -169,6 +180,7 @@ fn take_row(dec: &mut Dec<'_>) -> Checked<PathRow> {
         root_id,
         mount,
         lock,
+        token,
         generation,
         chain,
     })

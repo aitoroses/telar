@@ -142,6 +142,9 @@ impl Txn {
             .ok_or(Deferred("revision overflow"))?;
         let next = usize::from(self.active == 0);
         let raw = self.state.encode(anchor, revision);
+        if u64::try_from(raw.len()).map_or(true, |len| len > MAX_SNAPSHOT) {
+            return Err(Rejected("a reservation record exceeds its bounds"));
+        }
         let slot = self.slots.get(next).ok_or(Deferred(MAGIC))?;
         slot.set_len(0)?;
         slot.write_all_at(&raw, 0)?;

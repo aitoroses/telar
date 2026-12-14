@@ -51,7 +51,13 @@ fn row(relative: &str) -> PathRow {
         relative: relative.to_owned(),
         root_id: Ident(1, 2),
         mount: 3,
-        lock: Ident(1, relative.bytes().map(u64::from).sum()),
+        lock: Ident(
+            1,
+            relative
+                .bytes()
+                .fold(7, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b))),
+        ),
+        token: vec![7; 32],
         generation: 0,
         chain: vec![Ident(1, 9)],
     }
@@ -336,4 +342,64 @@ fn records_are_bounded_digested_and_exact() {
         Anchor::from_bytes(&bytes),
         Err(RetireError::Rejected(_))
     ));
+}
+
+fn bounds_cases() -> Vec<(&'static str, State)> {
+    let named = |n: usize| (0..n).map(|i| row(&format!("p{i:03}"))).collect::<Vec<_>>();
+    let paths = State {
+        paths: named(257),
+        ..State::default()
+    };
+    let mut uses = sample();
+    uses.uses = (0..4097)
+        .map(|i| binding(&format!("t{i:05}"), "a"))
+        .collect();
+    let pending = State {
+        paths: named(65),
+        uses: Vec::new(),
+        pending: (0..65)
+            .map(|i| Pending {
+                operation: format!("op{i:03}"),
+                paths: vec![ReservedPath {
+                    relative: format!("p{i:03}"),
+                    ..reserved("a")
+                }],
+            })
+            .collect(),
+    };
+    let mut chain = sample();
+    chain.paths[0].chain = vec![Ident(1, 9); 513];
+    let mut token = sample();
+    token.paths[0].token.pop();
+    let mut bytes = sample();
+    bytes.uses = (0..1100)
+        .map(|i| Binding {
+            key: "k".repeat(4096),
+            ..binding(&format!("t{i:05}"), "a")
+        })
+        .collect();
+    vec![
+        ("paths", paths),
+        ("uses", uses),
+        ("pending", pending),
+        ("chain", chain),
+        ("token", token),
+        ("bytes", bytes),
+    ]
+}
+
+#[test]
+fn a_state_past_any_bound_is_never_published() {
+    let (state, owner, anchor) = enrolled("reserve-bounds");
+    commit(&owner, sample()).unwrap();
+    let before = listing(&state);
+    for (name, bad) in bounds_cases() {
+        let refused = commit(&owner, bad).unwrap_err();
+        assert!(
+            matches!(refused, RetireError::Rejected(_)),
+            "{name}: {refused:?}"
+        );
+    }
+    assert_eq!(listing(&state), before);
+    assert_eq!(observed(&state, &anchor), (2, sample()));
 }
