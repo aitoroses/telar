@@ -1,7 +1,8 @@
-use super::lib::{Line, Span, Style, duration, format_bytes, is_http_url};
+use super::lib::{Line, Span, Style, duration, format_bytes, format_exact_bytes, is_http_url};
 use crate::doc::{
-    StatusActionableDoc, StatusDoc, StatusIdleDoc, StatusInstanceDoc, StatusSinceDoc,
-    StatusStuckDoc, StatusWaitingDoc, StatusYourTurnDoc,
+    DiskLowerBoundDoc, DiskUsageDoc, LowerBoundOverBudget, StatusActionableDoc, StatusDiskDoc,
+    StatusDoc, StatusIdleDoc, StatusInstanceDoc, StatusSinceDoc, StatusStuckDoc, StatusWaitingDoc,
+    StatusYourTurnDoc,
 };
 use crate::layout::{Layout, Toggle};
 
@@ -241,9 +242,14 @@ fn render_instance_extras(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<
 }
 
 fn render_disk(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
-    let Some(disk) = &inst.disk else {
-        return;
-    };
+    match &inst.disk {
+        Some(StatusDiskDoc::Disk(disk)) => render_disk_complete(idx, disk, lines),
+        Some(StatusDiskDoc::DiskLowerBound(lb)) => render_disk_lower_bound(idx, lb, lines),
+        None => {}
+    }
+}
+
+fn render_disk_complete(idx: usize, disk: &DiskUsageDoc, lines: &mut Vec<Line>) {
     let total_style = if disk.over_budget {
         Style::State
     } else {
@@ -288,6 +294,55 @@ fn render_disk(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
         Span::label(")"),
     ];
     if disk.over_budget {
+        spans.extend([Span::gap(1), Span::label("[over budget]")]);
+    }
+    lines.push(spans);
+}
+
+fn render_disk_lower_bound(idx: usize, lb: &DiskLowerBoundDoc, lines: &mut Vec<Line>) {
+    let proven_over = lb.over_budget == LowerBoundOverBudget::Proven;
+    let total_style = if proven_over {
+        Style::State
+    } else {
+        Style::Plain
+    };
+    let ptr = |field: &str| format!("/instances/{idx}/diskLowerBound/{field}");
+    let total = format_exact_bytes(lb.total_bytes_at_least);
+    let budget = format_bytes(lb.budget_bytes);
+    let share = format_bytes(lb.share_bytes);
+    let state = format_exact_bytes(lb.state_bytes_at_least);
+    let mut spans = vec![
+        Span::gap(2),
+        Span::label("disk"),
+        Span::gap(2),
+        Span::label("at least"),
+        Span::gap(1),
+        sourced(total, total_style, ptr("totalBytesAtLeast")),
+        Span::gap(1),
+        Span::label("/"),
+        Span::gap(1),
+        sourced(budget, Style::Dim, ptr("budgetBytes")),
+        Span::gap(1),
+        Span::label("("),
+        Span::label("share"),
+        Span::gap(1),
+        sourced(share, Style::Dim, ptr("shareBytes")),
+        Span::label(","),
+        Span::gap(1),
+        Span::label("state"),
+        Span::gap(1),
+        Span::label("at least"),
+        Span::gap(1),
+        sourced(state, Style::Dim, ptr("stateBytesAtLeast")),
+        Span::label(")"),
+        Span::gap(1),
+        Span::label("[incomplete]"),
+        Span::gap(1),
+        Span::label("·"),
+        Span::gap(1),
+        sourced(lb.reason.clone(), Style::Dim, ptr("reason")),
+    ];
+    if proven_over {
         spans.extend([Span::gap(1), Span::label("[over budget]")]);
     }
     lines.push(spans);

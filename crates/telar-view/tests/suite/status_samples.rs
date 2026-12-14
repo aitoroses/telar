@@ -4,7 +4,7 @@
 )]
 
 use telar_core::world::TimestampMs;
-use telar_view::build::DiskUsageInput;
+use telar_view::build::{DiskInput, DiskUsageInput};
 use telar_view::doc::{StatusCheckDoc, StatusHeldDoc, StatusPinnedDoc, StatusRunnerErrorDoc};
 
 pub(super) fn sample_status_checks() -> Vec<StatusCheckDoc> {
@@ -34,14 +34,14 @@ pub(super) fn sample_runner_errors(now: TimestampMs) -> Vec<StatusRunnerErrorDoc
     }]
 }
 
-pub(super) const fn sample_disk_usage() -> DiskUsageInput {
-    DiskUsageInput {
+pub(super) const fn sample_disk_usage() -> DiskInput {
+    DiskInput::Complete(DiskUsageInput {
         total_bytes: 13_002_342,
         share_bytes: 2_202_009,
         state_bytes: 10_800_333,
         budget_bytes: 53_687_091_200,
         over_budget: false,
-    }
+    })
 }
 
 pub(super) fn sample_pinned() -> Vec<StatusPinnedDoc> {

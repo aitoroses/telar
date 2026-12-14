@@ -219,6 +219,12 @@ pub fn shown(pointer: &str, value: &Value, now: TimestampMs) -> String {
         {
             u64::deserialize(value).map_or_else(|_| value.to_string(), format_bytes)
         }
+        Value::Number(_)
+            if pointer.ends_with("/totalBytesAtLeast")
+                || pointer.ends_with("/stateBytesAtLeast") =>
+        {
+            u64::deserialize(value).map_or_else(|_| value.to_string(), format_exact_bytes)
+        }
         Value::Number(num) if pointer.ends_with("/cost/usd") => num
             .as_f64()
             .map_or_else(|| value.to_string(), |v| format!("${v:.2}")),
@@ -286,6 +292,11 @@ pub fn duration(ms: i64) -> String {
         (0, _, _) => format!("{h}h{m:02}m"),
         _ => format!("{days}d{h}h"),
     }
+}
+
+#[must_use]
+pub fn format_exact_bytes(bytes: u64) -> String {
+    format!("{bytes} B")
 }
 
 #[must_use]
