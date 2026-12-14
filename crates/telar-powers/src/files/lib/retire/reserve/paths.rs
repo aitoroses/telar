@@ -1,4 +1,5 @@
-use super::super::census::{Ident, ancestry, open_dir};
+use super::super::super::remove::dir_names;
+use super::super::census::{Ident, Node, ancestry, open_dir};
 use super::super::{Checked, MAX_KEY, MAX_RELATIVE, bounded, open_root, portable};
 use super::codec::Enc;
 use super::state::{MAX_PATHS, PathRow, State, fold};
@@ -6,14 +7,19 @@ use super::store::{Share, Txn, reach, read_all};
 use super::{Outcome, Reserve};
 use crate::files::RetireError::{Conflict, Deferred, Invalid, Io, Rejected};
 use crate::files::fresh_nonce;
+use rustix::fs::FileType;
+use rustix::io::Errno;
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::File;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use telar_core::protocol::sha256_bytes_hex;
 
 const LOCK: &str = "telar.reserve.lock/1";
 const MAX_LOCK: u64 = 16_384;
+const MAX_SCAN: usize = 65_536;
 
 type Picked<'s> = Vec<(usize, &'s str)>;
 type Locks = Checked<Vec<File>>;
@@ -24,6 +30,7 @@ struct Walk {
     mount: u64,
     above: Vec<Ident>,
     chain: Vec<Ident>,
+    leaf: Option<OwnedFd>,
 }
 
 pub(super) fn lexical(item: &Reserve) -> Checked<&str> {
@@ -47,21 +54,22 @@ pub(super) fn lexical(item: &Reserve) -> Checked<&str> {
 
 fn walk(root: &str, relative: &str) -> Checked<Walk> {
     let (mut at, node) = open_root(Path::new(root))?;
-    let above = ancestry(&at)?;
-    let mut chain = Vec::new();
+    let (above, mut chain, mut full) = (ancestry(&at)?, Vec::new(), true);
     for part in relative.split('/') {
         let Some((next, child)) = open_dir(&at, OsStr::new(part), node.mount)? else {
+            full = false;
             break;
         };
         chain.push(child.ident);
         at = next;
     }
-    let (root, mount) = (node.ident, node.mount);
+    let (root, mount, leaf) = (node.ident, node.mount, full.then_some(at));
     Ok(Walk {
         root,
         mount,
         above,
         chain,
+        leaf,
     })
 }
 
@@ -108,10 +116,12 @@ fn lock_of(txn: &Txn, row: &mut PathRow, nonce: &[u8]) -> Checked<()> {
 
 pub(super) fn enroll(txn: &mut Txn, set: &[Reserve], nonce: &[u8]) -> Checked<()> {
     let mut walks = Vec::new();
-    for row in &txn.state.paths {
-        walks.push(verify(row, &row.chain)?);
-    }
     let mut rows = txn.state.paths.clone();
+    for row in &mut rows {
+        let seen = verify(row, &row.chain)?;
+        row.chain.clone_from(&seen.chain);
+        walks.push(seen);
+    }
     for item in set {
         let root = lexical(item)?;
         let same = |row: &PathRow| row.root == root && row.relative == item.relative;
@@ -217,14 +227,91 @@ pub(super) fn admit(txn: &mut Txn, picked: &[usize], share: Share, nonce: &[u8])
         return Err(Deferred("a reserved path has outstanding uses"));
     }
     let held = hold(txn, picked, share, nonce)?;
-    establish(&mut txn.state, picked)?;
+    establish(&mut txn.state, picked, Check::Admit)?;
     Ok(held)
 }
 
-pub(super) fn establish(state: &mut State, rows: &[usize]) -> Checked<()> {
-    for at in rows {
-        let row = state.paths.get_mut(*at).ok_or(Deferred("a row vanished"))?;
-        row.chain = verify(row, &row.chain)?.chain;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Check {
+    Admit,
+    Guard,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Absent,
+    Concrete,
+}
+
+pub(super) fn establish(state: &mut State, rows: &[usize], check: Check) -> Checked<()> {
+    let (mut leaves, mut target) = (Vec::new(), Target::Absent);
+    for &at in rows {
+        let row = state.paths.get_mut(at).ok_or(Deferred("a row vanished"))?;
+        let seen = verify(row, &row.chain)?;
+        if seen.chain.len() > row.chain.len() || (check == Check::Admit && seen.leaf.is_some()) {
+            target = Target::Concrete;
+        }
+        row.chain = seen.chain;
+        leaves.extend(seen.leaf.map(|fd| (fd, seen.mount)));
+    }
+    let missing = check_live_rows(state, rows, target)?;
+    state.check()?;
+    if check == Check::Admit && !missing.is_empty() {
+        for (fd, mount) in leaves {
+            forbid_inside(fd, mount, &missing)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_live_rows(state: &mut State, rows: &[usize], target: Target) -> Checked<BTreeSet<Ident>> {
+    let pending = state.pending.iter().flat_map(|p| &p.paths);
+    let live: BTreeSet<usize> = state
+        .uses
+        .iter()
+        .map(|b| &b.path)
+        .chain(pending)
+        .filter_map(|p| state.row(p).ok().filter(|at| !rows.contains(at)))
+        .collect();
+    let mut missing = BTreeSet::new();
+    for other in live {
+        let row = state.paths.get_mut(other).ok_or(Deferred("row vanished"))?;
+        let parts = row.relative.split('/').count();
+        match verify(row, &row.chain) {
+            Ok(seen) => {
+                row.chain = seen.chain;
+                if row.chain.len() < parts && target == Target::Concrete {
+                    return Err(Deferred("an active reservation has an unestablished leaf"));
+                }
+            }
+            Err(_) if row.chain.len() == parts => missing.extend(row.chain.last().copied()),
+            Err(_) if target == Target::Concrete => return Err(Deferred("active path changed")),
+            Err(_) => {}
+        }
+    }
+    Ok(missing)
+}
+
+fn forbid_inside(root: OwnedFd, mount: u64, missing: &BTreeSet<Ident>) -> Checked<()> {
+    let vanished = "an entry vanished during verification";
+    let (mut stack, mut seen) = (vec![root], BTreeSet::new());
+    while let Some(dir) = stack.pop() {
+        for name in dir_names(&dir).map_err(|err| match err {
+            Errno::ACCESS | Errno::PERM => Rejected("an entry is inaccessible"),
+            other => Io(other.to_string()),
+        })? {
+            let node = Node::at(&dir, &name)?.ok_or(Conflict(vanished))?;
+            if FileType::from_raw_mode(node.mode) != FileType::Directory {
+                continue;
+            }
+            if missing.contains(&node.ident) {
+                return Err(Deferred("a requested tree contains a reserved directory"));
+            }
+            if !seen.insert(node.ident) || seen.len() > MAX_SCAN {
+                return Err(Deferred("a requested tree cannot be verified"));
+            }
+            stack.push(open_dir(&dir, &name, mount)?.ok_or(Conflict(vanished))?.0);
+        }
     }
     Ok(())
 }

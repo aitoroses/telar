@@ -8,7 +8,7 @@ mod store;
 mod tests;
 
 use self::codec::{Dec, Enc};
-use self::paths::{admit, enroll, establish, hold, lexical, pick, settle};
+use self::paths::{Check, admit, enroll, establish, hold, lexical, pick, settle};
 use self::state::State;
 use self::store::{Share, Txn, begin, create};
 use super::census::Ident;
@@ -349,7 +349,7 @@ impl CacheUse {
         };
         let mut txn = begin(&self.owner)?;
         let rows = guarded(&txn.state, &self.attempt, grant)?;
-        establish(&mut txn.state, &rows)?;
+        establish(&mut txn.state, &rows, Check::Guard)?;
         for row in &mut txn.state.uses {
             if (&row.attempt, &row.grant) != (&self.attempt, grant) {
                 continue;
@@ -374,7 +374,7 @@ impl CacheUse {
         };
         let mut txn = owner.fresh(seen)?;
         let rows = guarded(&txn.state, &attempt, &grant)?;
-        establish(&mut txn.state, &rows)?;
+        establish(&mut txn.state, &rows, Check::Guard)?;
         txn.state
             .uses
             .retain(|b| (&b.attempt, &b.grant) != (&attempt, &grant));

@@ -888,4 +888,112 @@ mod tests {
         verify_shared_ancestors_and_transfer();
         verify_inconsistent_snapshot_reopen();
     }
+
+    fn assert_unchanged_and_free(fx: &Fixture, payload: &Path, before: &StateSnap, mode: &str) {
+        assert_eq!(&fx.snapshot(payload), before);
+        assert_eq!(
+            (fx.free("a"), fx.shareable("a"), fx.free("a0"), fx.free("b")),
+            (false, mode == "use", true, true)
+        );
+    }
+
+    fn verify_moved_inside_use_direction() {
+        let fx = fixture_with_dirs(
+            "reserve-in-use",
+            &["a", "b", "sib"],
+            &["a", "a0", "b", "sib"],
+        );
+        fs::write(fx.out.join("a/payload.txt"), b"inside-use").unwrap();
+        let use_a = fx.owner.try_use(&fx.set(&["a"]), &attempt("t1")).unwrap();
+        let dir_fd = rename_and_pin(&fx.out.join("a"), &fx.out.join("b/inside"));
+        let payload = fx.out.join("b/inside/payload.txt");
+        let before = fx.snapshot(&payload);
+        let reopened = fx.reopened();
+        assert!(deferred(&reopened.try_handoff(&fx.set(&["b"]), "op1")));
+        assert!(deferred(
+            &reopened.try_handoff(&fx.set(&["a0", "b"]), "op2")
+        ));
+        assert_unchanged_and_free(&fx, &payload, &before, "use");
+        progress_sibling(&fx, "sib", "sib-in-u");
+        fs::rename(fx.out.join("b/inside"), fx.out.join("a")).unwrap();
+        assert!(deferred(&fx.owner.try_handoff(&fx.set(&["a"]), "op1")));
+        use_a.finish(&fx.owner.observe().unwrap()).unwrap();
+        let h_a = fx.owner.try_handoff(&fx.set(&["a"]), "op1").unwrap();
+        let h_b = fx.owner.try_handoff(&fx.set(&["b"]), "op2").unwrap();
+        h_a.resolve(&fx.owner.observe().unwrap(), Outcome::Aborted)
+            .unwrap();
+        h_b.resolve(&fx.owner.observe().unwrap(), Outcome::Aborted)
+            .unwrap();
+        drop(dir_fd);
+    }
+
+    fn verify_moved_inside_handoff_direction() {
+        let fx = fixture_with_dirs(
+            "reserve-in-ho",
+            &["a", "b", "sib"],
+            &["a", "a0", "b", "sib"],
+        );
+        fs::write(fx.out.join("a/payload.txt"), b"inside-ho").unwrap();
+        let ho_a = fx.owner.try_handoff(&fx.set(&["a"]), "op1").unwrap();
+        let dir_fd = rename_and_pin(&fx.out.join("a"), &fx.out.join("b/inside"));
+        let payload = fx.out.join("b/inside/payload.txt");
+        let before = fx.snapshot(&payload);
+        let reopened = fx.reopened();
+        assert!(deferred(&reopened.try_use(&fx.set(&["b"]), &attempt("t1"))));
+        assert!(deferred(
+            &reopened.try_use(&fx.set(&["a0", "b"]), &attempt("t2"))
+        ));
+        assert_unchanged_and_free(&fx, &payload, &before, "handoff");
+        progress_sibling(&fx, "sib", "sib-in-h");
+        fs::rename(fx.out.join("b/inside"), fx.out.join("a")).unwrap();
+        assert!(deferred(&fx.owner.try_use(&fx.set(&["a"]), &attempt("t1"))));
+        ho_a.resolve(&fx.owner.observe().unwrap(), Outcome::Aborted)
+            .unwrap();
+        for (rel, id) in [("a", "t1"), ("b", "t2")] {
+            let u = fx.owner.try_use(&fx.set(&[rel]), &attempt(id)).unwrap();
+            u.finish(&fx.owner.observe().unwrap()).unwrap();
+        }
+        drop(dir_fd);
+    }
+
+    #[test]
+    fn moved_leaf_inside_enrolled_sibling_refuses_conflicting_guard() {
+        verify_moved_inside_use_direction();
+        verify_moved_inside_handoff_direction();
+    }
+
+    fn verify_unestablished_move(name: &str, mode: &str) {
+        let fx = fixture_with_dirs(name, &[], &["a", "a0", "b"]);
+        let use_a = fx.owner.try_use(&fx.set(&["a"]), &attempt("t1")).unwrap();
+        fs::create_dir(fx.out.join("a")).unwrap();
+        fs::write(fx.out.join("a/payload.txt"), mode.as_bytes()).unwrap();
+        if mode == "extend" {
+            fx.owner.extend(&fx.set(&["a"])).unwrap();
+        }
+        let dir_fd = rename_and_pin(&fx.out.join("a"), &fx.out.join("b"));
+        let payload = fx.out.join("b/payload.txt");
+        let before = fx.snapshot(&payload);
+        let reopened = fx.reopened();
+        let ho = reopened.try_handoff(&fx.set(&["b"]), "op1");
+        let batch = reopened.try_handoff(&fx.set(&["a0", "b"]), "op2");
+        if mode == "extend" {
+            assert!(rejected(&ho) && rejected(&batch), "{ho:?} {batch:?}");
+        } else {
+            assert!(deferred(&ho) && deferred(&batch), "{ho:?} {batch:?}");
+        }
+        assert_unchanged_and_free(&fx, &payload, &before, "use");
+        fs::rename(fx.out.join("b"), fx.out.join("a")).unwrap();
+        assert!(deferred(&fx.owner.try_handoff(&fx.set(&["a"]), "op1")));
+        use_a.finish(&fx.owner.observe().unwrap()).unwrap();
+        let h = fx.owner.try_handoff(&fx.set(&["a"]), "op1").unwrap();
+        h.resolve(&fx.owner.observe().unwrap(), Outcome::Aborted)
+            .unwrap();
+        drop(dir_fd);
+    }
+
+    #[test]
+    fn unestablished_live_leaf_created_and_moved_refuses_handoff() {
+        verify_unestablished_move("reserve-unest-imm", "immediate");
+        verify_unestablished_move("reserve-unest-ext", "extend");
+    }
 }
