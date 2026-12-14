@@ -1,40 +1,30 @@
 use super::conversation_auth::{
-    AUTH_FORMAT, Binding, Credentials, Hello, Key, KeyError, Offer, PREFACE_BYTES, Proof, Purpose,
-    SOCKET, Transcript, is_nonce, nonce_hex,
+    AUTH_FORMAT, Binding, Credentials, Hello, Key, KeyError, Offer, Proof, Purpose, SOCKET,
+    Transcript, is_nonce, nonce_hex,
 };
+use super::conversation_delivery::{
+    ACCEPTS_PER_TURN, FOCUS_MS, FRAMES_PER_TURN, FlushOutcome, FrameOwner, HANDSHAKE_MS, LINE_MS,
+    MAX_HANDSHAKES, MAX_PEERS, OUT_BYTES, Peer,
+};
+use super::conversation_focus::{flush_peer, run_ack, run_focus};
 use super::conversation_host::{Authority, ConversationDriver};
-use super::conversation_wire::{Decoder, Direction, MAX_LINE};
+use super::conversation_lifecycle::{
+    AuthorityUpdate, Client, ClientPhase, LivePermissions, Operator, PageKind, Permissions,
+    Proving, Stage, StepAction, StreamOwner, apply_offered_page, apply_overflow_seats,
+    deliver_activity_events, lock_perms, next_step_action, pending_route_info, retire_peer_focus,
+    retire_peer_on_shutdown,
+};
+use super::conversation_wire::{Decoder, Direction};
 use super::home::files_for_dir;
 use core::time::Duration;
 use core::{fmt, mem};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
-use telar_powers::files::{Lines, PeerRead, UnixEndpoint, UnixPeer};
-
-const MAX_PEERS: usize = 16;
-const MAX_HANDSHAKES: usize = 4;
-const HANDSHAKE_MS: i64 = 5_000;
-const LINE_MS: i64 = 10_000;
-const FOCUS_MS: i64 = 10_000;
-const OUT_BYTES: usize = 4_194_304;
-const READ_BUDGET: usize = 65_536;
-const FRAMES_PER_TURN: usize = 32;
-const ACCEPTS_PER_TURN: usize = 8;
-
-impl Authority {
-    fn binding(&self, surface: &str, seat: &str) -> Option<Binding> {
-        let generation = self.seats.get(seat)?;
-        self.surfaces.contains(surface).then(|| Binding {
-            instance: self.instance.clone(),
-            surface: surface.to_owned(),
-            seat: seat.to_owned(),
-            generation: generation.clone(),
-        })
-    }
-}
+use telar_core::world::{Clock, ManualClock, TimestampMs};
+use telar_powers::files::{UnixEndpoint, UnixPeer};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
@@ -43,188 +33,55 @@ pub struct Page {
     pub complete: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Paged {
+    Ready(Page),
+    Pending,
+    Unavailable,
+}
+
+pub(super) type Upserts = Vec<(Value, Value)>;
+
 pub trait SnapshotSource: Send {
-    fn page(&mut self, binding: &Binding, from: Option<&Value>) -> Option<Page>;
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoHistory;
-
-impl SnapshotSource for NoHistory {
-    fn page(&mut self, _: &Binding, _: Option<&Value>) -> Option<Page> {
-        None
+    fn page(
+        &mut self,
+        binding: &Binding,
+        owner: StreamOwner,
+        request: &str,
+        from: Option<&Value>,
+    ) -> Paged;
+    fn focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> Paged {
+        self.page(binding, owner, request, None)
     }
-}
-
-struct Proving {
-    purpose: Purpose,
-    binding: Binding,
-    key: Key,
-    nonce: String,
-    challenge: String,
-}
-
-struct Client {
-    binding: Binding,
-    key: Key,
-    register: Option<String>,
-}
-
-struct Held {
-    cursor: Value,
-    _count: Arc<()>,
-}
-
-type Out<'a> = (
-    &'a mut Decoder,
-    &'a mut (dyn SnapshotSource + 'static),
-    &'a Arc<()>,
-);
-
-struct Waiter {
-    request: String,
-    client: u64,
-    deadline: i64,
-    end: u64,
-    cursor: Held,
-}
-
-struct Operator {
-    binding: Binding,
-    key: Key,
-    waiting: Option<Waiter>,
-}
-
-enum Stage {
-    Hello,
-    Proving(Box<Proving>),
-    Client(Box<Client>),
-    Operator(Box<Operator>),
-    Closing,
-}
-
-impl Stage {
-    const fn client(&self) -> Option<&Client> {
-        if let Self::Client(c) = self {
-            Some(c)
-        } else {
-            None
-        }
+    fn next(&mut self, binding: &Binding, owner: StreamOwner, from: &Value) -> Paged {
+        self.page(binding, owner, "", Some(from))
     }
-
-    const fn handshaking(&self) -> bool {
-        matches!(self, Self::Hello | Self::Proving(_))
+    fn commit_focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> bool {
+        true
     }
-
-    fn waiter(&self) -> Option<&Waiter> {
-        if let Self::Operator(o) = self {
-            o.waiting.as_ref()
-        } else {
-            None
-        }
+    fn abort_focus(&mut self, _: &Binding, _: StreamOwner, _: &str) {}
+    fn changes(&mut self, _: &Binding, _: StreamOwner) -> Option<Upserts> {
+        Some(Vec::new())
     }
-}
-
-type Scoped<'a> = (Purpose, &'a Binding, &'a Key);
-
-struct Peer {
-    io: UnixPeer,
-    lines: Lines,
-    out: Vec<u8>,
-    written: u64,
-    queued: u64,
-    opened: i64,
-    dead: bool,
-    stage: Stage,
-}
-
-impl Peer {
-    fn queue(&mut self, line: &str) {
-        if self.out.len().saturating_add(line.len()) >= OUT_BYTES {
-            self.dead = true;
-            return;
-        }
-        self.out.extend_from_slice(line.as_bytes());
-        self.out.push(b'\n');
-        let len = u64::try_from(line.len()).unwrap_or(u64::MAX);
-        self.queued = self.queued.saturating_add(len).saturating_add(1);
+    fn has_pending_work(&self, _: &Binding, _: StreamOwner) -> bool {
+        false
     }
-
-    fn refuse(&mut self, code: &str) {
-        self.queue(&json!({ "refused": code }).to_string());
-        self.stage = Stage::Closing;
-    }
-
-    fn binding(&self) -> Option<Scoped<'_>> {
-        match &self.stage {
-            Stage::Proving(p) => Some((p.purpose, &p.binding, &p.key)),
-            Stage::Client(c) => Some((Purpose::Surface, &c.binding, &c.key)),
-            Stage::Operator(o) => Some((Purpose::Operator, &o.binding, &o.key)),
-            Stage::Hello | Stage::Closing => None,
-        }
-    }
-
-    const fn max_line(&self) -> usize {
-        match self.stage {
-            Stage::Hello | Stage::Proving(_) => PREFACE_BYTES,
-            Stage::Client(_) | Stage::Operator(_) | Stage::Closing => MAX_LINE,
-        }
-    }
-
-    fn read(&mut self, now: i64) -> usize {
-        let mut total = 0_usize;
-        let mut chunk = [0_u8; 8192];
-        while total < READ_BUDGET && !self.dead {
-            match self.io.read_some(&mut chunk) {
-                Ok(PeerRead::Data(n)) => {
-                    self.lines.feed(chunk.get(..n).unwrap_or_default(), now);
-                    total = total.saturating_add(n);
-                }
-                Ok(PeerRead::Pending) => break,
-                Ok(PeerRead::Closed) | Err(_) => self.dead = true,
-            }
-        }
-        total
-    }
-
-    fn flush(&mut self) -> usize {
-        let mut sent = 0_usize;
-        while !self.out.is_empty() && !self.dead {
-            match self.io.write_some(&self.out) {
-                Ok(0) => break,
-                Ok(n) => {
-                    self.out.drain(..n.min(self.out.len()));
-                    sent = sent.saturating_add(n);
-                }
-                Err(_) => self.dead = true,
-            }
-        }
-        let flushed = u64::try_from(sent).unwrap_or(u64::MAX);
-        self.written = self.written.saturating_add(flushed);
-        sent
-    }
-}
-
-impl fmt::Debug for ConversationEndpoint {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ConversationEndpoint")
-            .field("socket", &self.io.path())
-            .field("peers", &self.peers.len())
-            .field("cursors", &Arc::strong_count(&self.held).saturating_sub(1))
-            .finish_non_exhaustive()
-    }
+    fn release(&mut self, _: &Binding, _: StreamOwner) {}
+    fn prune_authority(&mut self, _: &BTreeSet<String>, _: &BTreeMap<String, String>) {}
 }
 
 pub struct ConversationEndpoint {
-    io: UnixEndpoint,
-    creds: Credentials,
-    decoder: Decoder,
-    source: Box<dyn SnapshotSource>,
-    authority: Authority,
-    epoch: String,
-    peers: BTreeMap<u64, Peer>,
-    next_id: u64,
-    held: Arc<()>,
+    pub(super) io: UnixEndpoint,
+    pub(super) creds: Credentials,
+    pub(super) decoder: Decoder,
+    pub(super) source: Box<dyn SnapshotSource>,
+    pub(super) perms: Permissions,
+    pub(super) live: Option<LivePermissions>,
+    pub(super) epoch: String,
+    pub(super) peers: BTreeMap<u64, Peer>,
+    pub(super) next_id: u64,
+    pub(super) next_owner: u64,
+    pub(super) held: Arc<()>,
 }
 
 impl ConversationEndpoint {
@@ -245,10 +102,12 @@ impl ConversationEndpoint {
             creds,
             decoder,
             source,
-            authority,
+            perms: Permissions::from_authority(authority),
+            live: None,
             epoch: nonce_hex()?,
             peers: BTreeMap::new(),
             next_id: 0,
+            next_owner: 0,
             held: Arc::new(()),
         })
     }
@@ -258,34 +117,144 @@ impl ConversationEndpoint {
         self.io.path()
     }
 
-    fn current(&self, id: u64) -> bool {
-        let Some((purpose, binding, key)) = self.peers.get(&id).and_then(Peer::binding) else {
+    const fn mint_owner(&mut self) -> StreamOwner {
+        self.next_owner = self.next_owner.saturating_add(1);
+        StreamOwner(self.next_owner)
+    }
+
+    pub(super) fn peer_authorized(&self, peer: &Peer) -> bool {
+        if matches!(peer.stage, Stage::Closing) {
+            return peer.has_only_control_out();
+        }
+        let Some((purpose, binding, key, stamp)) = peer.binding() else {
             return true;
         };
-        let live = self.authority.binding(&binding.surface, &binding.seat);
-        let fresh = self.scoped_key(purpose, &binding.surface).ok();
-        live.as_ref() == Some(binding) && fresh.as_ref() == Some(key)
+        if !self.perms.is_valid(binding, stamp) {
+            return false;
+        }
+        if let Some(live) = &self.live
+            && !lock_perms(live).is_valid(binding, stamp)
+        {
+            return false;
+        }
+        self.scoped_key(purpose, &binding.surface).ok().as_ref() == Some(key)
     }
 
-    fn scoped_key(&self, purpose: Purpose, surface: &str) -> Result<Key, KeyError> {
-        let a = &self.authority;
-        let surfaces = a.surfaces.iter().cloned();
+    pub(super) fn scoped_key(&self, purpose: Purpose, surface: &str) -> Result<Key, KeyError> {
+        let surfaces = self.perms.surfaces.keys().cloned();
         self.creds
-            .distinct_key(&a.instance, (purpose, surface), surfaces)
+            .distinct_key(&self.perms.instance, (purpose, surface), surfaces)
     }
 
-    fn revoke(&mut self, id: u64) {
-        let Some(peer) = self.peers.get_mut(&id) else {
-            return;
-        };
-        if matches!(peer.stage, Stage::Operator(_)) {
-            finish(peer, "REVOKED");
-        } else {
-            peer.dead = true;
+    fn invalidate_stale_peers(&mut self) {
+        let ids: Vec<u64> = self.peers.keys().copied().collect();
+        for id in ids {
+            let stale = self
+                .peers
+                .get(&id)
+                .is_some_and(|p| !p.dead && !self.peer_authorized(p));
+            if stale {
+                self.revoke_peer(id);
+            }
         }
     }
 
-    fn accept(&mut self, now: i64) -> usize {
+    fn revoke_peer(&mut self, id: u64) {
+        let Some(mut peer) = self.peers.remove(&id) else {
+            return;
+        };
+        match &mut peer.stage {
+            Stage::Operator(o) => {
+                let waiting = o.waiting.take();
+                peer.finish_operator("REVOKED");
+                let _ = peer.flush();
+                self.peers.insert(id, peer);
+                if let Some(w) = waiting {
+                    self.abort_client_focus(w.client, w.owner, &w.request);
+                }
+            }
+            Stage::Client(_) => {
+                peer.clear_out();
+                peer.dead = true;
+                self.retire_client_on_loss(id, &mut peer);
+                self.release_peer(&mut peer);
+                self.peers.insert(id, peer);
+            }
+            Stage::Hello | Stage::Proving(_) | Stage::Closing => {
+                peer.clear_out();
+                peer.dead = true;
+                self.peers.insert(id, peer);
+            }
+        }
+    }
+
+    pub(super) fn abort_client_focus(&mut self, client_id: u64, owner: StreamOwner, request: &str) {
+        if let Some(peer) = self.peers.get_mut(&client_id) {
+            retire_peer_focus(&mut *self.source, peer, owner, request);
+        }
+    }
+
+    pub(super) fn retire_client_on_loss(&mut self, client_id: u64, peer: &mut Peer) {
+        self.retire_client_focus_with(client_id, peer, None);
+    }
+
+    pub(super) fn retire_client_focus_with(
+        &mut self,
+        client_id: u64,
+        peer: &mut Peer,
+        override_code: Option<&str>,
+    ) {
+        let active = peer.stage.client().and_then(Client::active_focus);
+        let Some((owner, op_id, req)) = active.map(|(o, op, r)| (o, op, r.to_owned())) else {
+            return;
+        };
+        retire_peer_focus(&mut *self.source, peer, owner, &req);
+        self.finish_waiting_operator(op_id, (client_id, owner, &req), override_code);
+    }
+
+    fn finish_waiting_operator(
+        &mut self,
+        op_id: u64,
+        (client_id, owner, req): (u64, StreamOwner, &str),
+        override_code: Option<&str>,
+    ) {
+        let Some(mut op) = self.peers.remove(&op_id) else {
+            return;
+        };
+        let matches = op
+            .stage
+            .waiter()
+            .is_some_and(|w| w.client == client_id && w.owner == owner && w.request == req);
+        if matches && !op.dead {
+            let fallback = if self.peer_authorized(&op) {
+                "DISCONNECTED"
+            } else {
+                "REVOKED"
+            };
+            op.finish_operator(override_code.unwrap_or(fallback));
+            let _ = op.flush();
+        }
+        self.peers.insert(op_id, op);
+    }
+
+    pub(super) fn release_peer(&mut self, peer: &mut Peer) {
+        let Stage::Client(c) = &mut peer.stage else {
+            return;
+        };
+        let Some(owner) = c.owner() else {
+            return;
+        };
+        let binding = c.binding.clone();
+        if let ClientPhase::Ready { focus: Some(f), .. } = &c.phase {
+            let req = f.request().to_owned();
+            self.source.abort_focus(&binding, owner, &req);
+        }
+        c.phase = ClientPhase::Unregistered;
+        peer.discard_non_control_or_cut();
+        self.source.release(&binding, owner);
+    }
+
+    fn accept(&mut self, clock: &dyn Clock) -> usize {
         let mut accepted = 0_usize;
         while accepted < ACCEPTS_PER_TURN {
             let Ok(Some(io)) = self.io.accept() else {
@@ -302,73 +271,136 @@ impl ConversationEndpoint {
                 continue;
             }
             self.next_id = self.next_id.saturating_add(1);
-            let peer = Peer {
-                io,
-                lines: Lines::default(),
-                out: Vec::new(),
-                written: 0,
-                queued: 0,
-                opened: now,
-                dead: false,
-                stage: Stage::Hello,
-            };
-            self.peers.insert(self.next_id, peer);
+            let now = clock.now_utc_ms().as_i64();
+            self.peers.insert(self.next_id, Peer::new(io, now));
         }
         accepted
     }
 
-    fn service(&mut self, id: u64, now: i64) -> usize {
+    fn service(&mut self, id: u64, clock: &dyn Clock) -> usize {
         let Some(mut peer) = self.peers.remove(&id) else {
             return 0;
         };
-        let open = !matches!(peer.stage, Stage::Closing);
-        let mut work = if open && peer.lines.buffered() <= peer.max_line() {
-            peer.read(now)
-        } else {
-            0
-        };
-        for _ in 0..FRAMES_PER_TURN {
-            if peer.dead || matches!(peer.stage, Stage::Closing) {
-                break;
-            }
-            match peer.lines.next_line(peer.max_line(), now) {
-                None => break,
-                Some(Err(_)) => self.malformed(&mut peer, "INVALID_FRAME"),
-                Some(Ok(line)) => self.handle(id, &mut peer, &line, now),
-            }
-            work = work.saturating_add(1);
+        if peer.dead {
+            self.peers.insert(id, peer);
+            return 0;
         }
-        work = work.saturating_add(peer.flush());
-        let more = peer.lines.has_line() && !peer.dead;
+        let mut work = read_peer(&mut peer, clock.now_utc_ms().as_i64());
+        if peer.dead {
+            self.on_peer_eof(id, &mut peer);
+            self.peers.insert(id, peer);
+            return work.saturating_add(1);
+        }
+        work = work.saturating_add(self.drain_frames(id, &mut peer, clock));
+        if peer.dead {
+            self.on_peer_eof(id, &mut peer);
+        } else if !self.peer_authorized(&peer) {
+            self.invalidate_removed(id, &mut peer);
+        } else {
+            let fl = flush_peer(self, id, &mut peer, clock);
+            work = work
+                .saturating_add(fl.sent)
+                .saturating_add(usize::from(fl.held));
+            if peer.dead {
+                self.on_peer_eof(id, &mut peer);
+            }
+        }
+        let more = !peer.dead && peer.lines.has_line();
         self.peers.insert(id, peer);
         work.saturating_add(usize::from(more))
     }
 
-    fn malformed(&mut self, peer: &mut Peer, code: &str) {
+    fn drain_frames(&mut self, id: u64, peer: &mut Peer, clock: &dyn Clock) -> usize {
+        let mut work = 0_usize;
+        for _ in 0..FRAMES_PER_TURN {
+            if peer.dead || matches!(peer.stage, Stage::Closing) {
+                break;
+            }
+            let now = clock.now_utc_ms().as_i64();
+            match peer.lines.next_line(peer.max_line(), now) {
+                None => break,
+                Some(Err(_)) => {
+                    peer.in_marks.pop_front();
+                    self.malformed(id, peer, "INVALID_FRAME");
+                }
+                Some(Ok(line)) => {
+                    peer.seen = peer.in_marks.pop_front().unwrap_or(0);
+                    self.handle(id, peer, &line, clock);
+                }
+            }
+            work = work.saturating_add(1);
+        }
+        work
+    }
+
+    fn on_peer_eof(&mut self, id: u64, peer: &mut Peer) {
+        if let Stage::Operator(o) = &mut peer.stage {
+            if let Some(w) = o.waiting.take() {
+                self.abort_client_focus(w.client, w.owner, &w.request);
+            }
+            return;
+        }
+        if matches!(peer.stage, Stage::Client(_)) {
+            self.retire_client_on_loss(id, peer);
+            self.release_peer(peer);
+        }
+    }
+
+    pub(super) fn invalidate_removed(&mut self, id: u64, peer: &mut Peer) {
+        if let Stage::Operator(o) = &mut peer.stage {
+            let waiting = o.waiting.take();
+            peer.finish_operator("REVOKED");
+            if let Some(w) = waiting {
+                self.abort_client_focus(w.client, w.owner, &w.request);
+            }
+            let _ = peer.flush();
+            return;
+        }
+        peer.clear_out();
+        peer.dead = true;
+        self.retire_client_on_loss(id, peer);
+        self.release_peer(peer);
+    }
+
+    fn malformed(&mut self, id: u64, peer: &mut Peer, code: &str) {
         match &peer.stage {
             Stage::Client(c) => {
-                let error = self
+                let line = self
                     .decoder
                     .encode(&c.binding, "error", &json!({ "code": code }));
-                if let Some(line) = error {
-                    peer.queue(&line);
+                self.retire_client_on_loss(id, peer);
+                self.release_peer(peer);
+                peer.discard_non_control_or_cut();
+                if !peer.dead
+                    && let Some(line) = line
+                {
+                    let _ = peer.queue_control(&line);
                 }
                 peer.stage = Stage::Closing;
             }
             Stage::Hello | Stage::Proving(_) => peer.refuse("INVALID_PREFACE"),
-            Stage::Operator(_) | Stage::Closing => peer.dead = true,
+            Stage::Operator(_) | Stage::Closing => {
+                self.on_peer_eof(id, peer);
+                peer.dead = true;
+            }
         }
     }
 
-    fn handle(&mut self, id: u64, peer: &mut Peer, line: &str, now: i64) {
+    fn handle(&mut self, id: u64, peer: &mut Peer, line: &str, clock: &dyn Clock) {
         match mem::replace(&mut peer.stage, Stage::Closing) {
             Stage::Hello => self.hello(peer, line),
-            Stage::Proving(p) => self.prove(peer, *p, line, now),
+            Stage::Proving(p) => self.prove((id, clock), peer, *p, line),
             Stage::Client(c) => {
                 peer.stage = Stage::Client(c);
-                self.client(id, peer, line);
+                self.client((id, clock), peer, line);
             }
-            Stage::Operator(_) | Stage::Closing => peer.dead = true,
+            Stage::Operator(o) => {
+                if let Some(w) = o.waiting {
+                    self.abort_client_focus(w.client, w.owner, &w.request);
+                }
+                peer.dead = true;
+            }
+            Stage::Closing => peer.dead = true,
         }
     }
 
@@ -379,9 +411,14 @@ impl ConversationEndpoint {
         if !is_nonce(&hello.nonce) {
             return peer.refuse("INVALID_PREFACE");
         }
-        let Some(binding) = self.authority.binding(&hello.surface, &hello.seat) else {
+        let Some((binding, stamp)) = self.perms.stamp_for(&hello.surface, &hello.seat) else {
             return peer.refuse("UNKNOWN_BINDING");
         };
+        if let Some(live) = &self.live
+            && !lock_perms(live).is_valid(&binding, stamp)
+        {
+            return peer.refuse("UNKNOWN_BINDING");
+        }
         let key = self.scoped_key(hello.purpose, &hello.surface);
         let (Ok(key), Ok(challenge)) = (key, nonce_hex()) else {
             return peer.refuse("UNAUTHORIZED");
@@ -390,6 +427,7 @@ impl ConversationEndpoint {
             purpose: hello.purpose,
             binding,
             key,
+            stamp,
             nonce: hello.nonce,
             challenge,
         };
@@ -402,7 +440,7 @@ impl ConversationEndpoint {
             challenge: p.challenge.clone(),
             proof,
         };
-        peer.queue(&json!(reply).to_string());
+        let _ = peer.queue_control(&json!(reply).to_string());
         peer.stage = Stage::Proving(Box::new(p));
     }
 
@@ -416,163 +454,395 @@ impl ConversationEndpoint {
         }
     }
 
-    fn prove(&mut self, peer: &mut Peer, p: Proving, line: &str, now: i64) {
+    fn prove(&mut self, (id, clock): (u64, &dyn Clock), peer: &mut Peer, p: Proving, line: &str) {
         let proof = strict::<Proof>(line);
         let t = self.transcript(&p);
-        if !proof.is_some_and(|x| p.key.verify("peer", &t, &x.proof)) {
+        let fresh = self.scoped_key(p.purpose, &p.binding.surface).ok();
+        let valid = self.perms.is_valid(&p.binding, p.stamp)
+            && self
+                .live
+                .as_ref()
+                .is_none_or(|l| lock_perms(l).is_valid(&p.binding, p.stamp))
+            && fresh.as_ref() == Some(&p.key);
+        if !valid || !proof.is_some_and(|x| p.key.verify("peer", &t, &x.proof)) {
             return peer.refuse("UNAUTHORIZED");
         }
-        peer.queue(&json!({ "accepted": true }).to_string());
-        let (binding, key) = (p.binding, p.key);
+        let _ = peer.queue_control(&json!({ "accepted": true }).to_string());
+        let (binding, key, stamp) = (p.binding, p.key, p.stamp);
         if p.purpose == Purpose::Operator {
             let op = Operator {
                 binding,
                 key,
+                stamp,
                 waiting: None,
             };
             peer.stage = Stage::Operator(Box::new(op));
-            return self.focus(peer, now);
+            return run_focus(self, id, peer, clock);
         }
         let client = Client {
             binding,
             key,
-            register: None,
+            stamp,
+            phase: ClientPhase::Unregistered,
+            activity: None,
         };
         peer.stage = Stage::Client(Box::new(client));
     }
 
-    fn focus(&mut self, op: &mut Peer, now: i64) {
-        let Stage::Operator(o) = &op.stage else {
+    pub(super) fn offer(
+        &mut self,
+        peer: &mut Peer,
+        (op_id, request, kind): (u64, &str, PageKind),
+        page: Page,
+    ) {
+        let Some((binding, owner)) = peer
+            .stage
+            .client()
+            .and_then(|c| Some((c.binding.clone(), c.owner()?)))
+        else {
             return;
         };
-        let binding = o.binding.clone();
-        let target = self.peers.iter().find_map(|(id, p)| {
-            let c = p.stage.client()?;
-            (c.binding == binding && c.register.is_some()).then_some(*id)
+        let body = json!({
+            "requestId": request,
+            "cursor": page.cursor,
+            "items": page.items,
+            "complete": page.complete
         });
-        let Some(client) = target else {
-            return finish(op, "NO_CLIENT");
+        let Some(line) = self.decoder.encode(&binding, "snapshot", &body) else {
+            return self.gap(peer, request);
         };
-        let Some(first) = self.source.page(&binding, None) else {
-            return finish(op, "CAPABILITY_UNAVAILABLE");
+        let fowner = match kind {
+            PageKind::Register => FrameOwner::Stream(owner),
+            PageKind::Focus => FrameOwner::Focus(owner, request.to_owned()),
         };
-        let Ok(request) = nonce_hex() else {
-            return finish(op, "CAPACITY");
+        let end = if page.complete {
+            let Some(end) = peer.queue_boundary_owned(&line, fowner) else {
+                return;
+            };
+            Some(end)
+        } else {
+            if !peer.queue_owned(&line, fowner) {
+                return;
+            }
+            None
         };
-        let out = (&mut self.decoder, &mut *self.source, &self.held);
-        let peer = self.peers.get_mut(&client);
-        let Some((end, cursor)) =
-            peer.and_then(|p| deliver(out, p, (&request, Some("focus")), first))
-        else {
-            return finish(op, "CAPACITY");
-        };
-        if let Stage::Operator(o) = &mut op.stage {
-            let deadline = now.saturating_add(FOCUS_MS);
-            o.waiting = Some(Waiter {
-                request,
-                client,
-                deadline,
-                end,
-                cursor,
-            });
-        }
+        apply_offered_page(peer, (op_id, request, kind), page.cursor, end);
     }
 
-    fn client(&mut self, id: u64, peer: &mut Peer, line: &str) {
+    pub(super) fn gap(&mut self, peer: &mut Peer, request: &str) {
+        let line = peer.stage.client().and_then(|c| {
+            let body = json!({ "code": "CAPABILITY_UNAVAILABLE", "requestId": request });
+            self.decoder.encode(&c.binding, "error", &body)
+        });
+        self.release_peer(peer);
+        peer.discard_non_control_or_cut();
+        if !peer.dead
+            && let Some(line) = line
+        {
+            let _ = peer.queue_control(&line);
+        }
+        peer.stage = Stage::Closing;
+    }
+
+    fn has_live_owner(&self, binding: &Binding) -> bool {
+        self.peers.values().any(|p| {
+            !p.dead
+                && p.stage
+                    .client()
+                    .is_some_and(|c| c.binding == *binding && c.is_registered())
+        })
+    }
+
+    fn client(&mut self, (id, clock): (u64, &dyn Clock), peer: &mut Peer, line: &str) {
         let Stage::Client(c) = &peer.stage else {
             return;
         };
         let binding = c.binding.clone();
         let frame = match self.decoder.decode(line, &binding, Direction::ClientToHost) {
             Ok(frame) => frame,
-            Err(code) => return self.malformed(peer, &code),
+            Err(code) => return self.malformed(id, peer, &code),
         };
         let text = |k: &str| frame.get(k).and_then(Value::as_str).map(ToOwned::to_owned);
         let request = text("requestId").unwrap_or_default();
         match text("kind").as_deref() {
-            Some("register") => self.register(peer, &request, frame.get("cursor")),
-            Some("ack") => self.ack(id, peer.written, &request, frame.get("cursor")),
-            Some("error") => {
-                let code = text("code").unwrap_or_default();
-                let result = if code == "CAPABILITY_UNAVAILABLE" {
-                    "UI_UNAVAILABLE"
-                } else {
-                    "REFUSED"
-                };
-                self.complete(id, &request, result);
-            }
+            Some("register") => self.register((peer, clock), &request, frame.get("cursor")),
+            Some("ack") => run_ack(self, (id, clock), peer, &request, frame.get("cursor")),
+            Some("error") => self.client_error(peer, &request, &text("code").unwrap_or_default()),
             _ => self.reply_error(peer, &request, "CAPABILITY_UNAVAILABLE"),
         }
     }
 
-    fn reply_error(&mut self, peer: &mut Peer, request: &str, code: &str) {
+    fn client_error(&mut self, peer: &mut Peer, request: &str, code: &str) {
+        let result = if code == "CAPABILITY_UNAVAILABLE" {
+            "UI_UNAVAILABLE"
+        } else {
+            "REFUSED"
+        };
+        let active = peer.stage.client().and_then(Client::active_focus);
+        let Some((owner, op_id, f_req)) = active.map(|(o, op, r)| (o, op, r.to_owned())) else {
+            return;
+        };
+        if f_req != request {
+            return;
+        }
+        retire_peer_focus(&mut *self.source, peer, owner, request);
+        if let Some(mut op) = self.peers.remove(&op_id) {
+            let ok = self.peer_authorized(&op);
+            op.finish_operator(if ok { result } else { "REVOKED" });
+            let _ = op.flush();
+            self.peers.insert(op_id, op);
+        }
+    }
+
+    pub(super) fn reply_error(&mut self, peer: &mut Peer, request: &str, code: &str) {
         let Stage::Client(c) = &peer.stage else {
             return;
         };
         let body = json!({ "code": code, "requestId": request });
         if let Some(line) = self.decoder.encode(&c.binding, "error", &body) {
-            peer.queue(&line);
+            let _ = peer.queue_control(&line);
         }
     }
 
-    fn register(&mut self, peer: &mut Peer, request: &str, cursor: Option<&Value>) {
-        let Stage::Client(c) = &mut peer.stage else {
+    fn register(
+        &mut self,
+        (peer, clock): (&mut Peer, &dyn Clock),
+        request: &str,
+        cursor: Option<&Value>,
+    ) {
+        if !self.peer_authorized(peer) {
+            peer.clear_out();
+            peer.dead = true;
+            return;
+        }
+        let Some(c) = peer.stage.client() else {
             return;
         };
         let binding = c.binding.clone();
-        let owned = self.peers.values().any(|p| {
-            let o = p.stage.client();
-            o.is_some_and(|o| o.binding == binding && o.register.is_some())
-        });
-        if c.register.is_some() || owned {
+        if c.is_registered() || self.has_live_owner(&binding) {
             return self.reply_error(peer, request, "CONFLICT");
         }
-        c.register = Some(request.to_owned());
-        let Some(first) = self.source.page(&binding, cursor) else {
-            return self.reply_error(peer, request, "CAPABILITY_UNAVAILABLE");
+        self.detach_dead_same_gen(&binding);
+        let owner = self.mint_owner();
+        let now = clock.now_utc_ms().as_i64();
+        if let Stage::Client(c) = &mut peer.stage {
+            c.phase = ClientPhase::PendingRoute {
+                owner,
+                request: request.to_owned(),
+                cursor: cursor.cloned(),
+                deadline: now.saturating_add(FOCUS_MS),
+            };
+        }
+        let _ = self.registering(peer, clock);
+    }
+
+    fn detach_dead_same_gen(&mut self, binding: &Binding) {
+        let ids: Vec<u64> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| {
+                p.dead
+                    && p.stage
+                        .client()
+                        .is_some_and(|c| c.binding == *binding && c.is_registered())
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(mut peer) = self.peers.remove(&id) {
+                self.release_peer(&mut peer);
+                self.peers.insert(id, peer);
+            }
+        }
+    }
+
+    fn registering(&mut self, peer: &mut Peer, clock: &dyn Clock) -> usize {
+        let Some((binding, owner, request, cursor, deadline)) = pending_route_info(peer) else {
+            return 0;
         };
-        let out = (&mut self.decoder, &mut *self.source, &self.held);
-        if deliver(out, peer, (request, None), first).is_none() {
+        if clock.now_utc_ms().as_i64() > deadline {
+            self.gap(peer, &request);
+            return 1;
+        }
+        let first = match self.source.page(&binding, owner, &request, cursor.as_ref()) {
+            Paged::Pending if clock.now_utc_ms().as_i64() <= deadline => {
+                return usize::from(self.source.has_pending_work(&binding, owner));
+            }
+            Paged::Ready(first) if clock.now_utc_ms().as_i64() <= deadline => first,
+            Paged::Ready(_) | Paged::Pending | Paged::Unavailable => {
+                self.gap(peer, &request);
+                return 1;
+            }
+        };
+        if !self.peer_authorized(peer) {
+            peer.clear_out();
             peer.dead = true;
+            self.release_peer(peer);
+            return 1;
         }
+        self.offer(peer, (0, &request, PageKind::Register), first);
+        1
     }
 
-    fn ack(&mut self, id: u64, written: u64, request: &str, cursor: Option<&Value>) {
-        let mut waiters = self.peers.values().filter_map(|p| p.stage.waiter());
-        let due = |w: &Waiter| w.client == id && w.request == request && w.end <= written;
-        if waiters.any(|w| due(w) && Some(&w.cursor.cursor) == cursor) {
-            self.complete(id, request, "FOCUSED");
+    fn pump(&mut self, clock: &dyn Clock) -> usize {
+        let waiting: Vec<u64> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| !p.dead && p.stage.client().is_some_and(Client::is_registered))
+            .map(|(id, _)| *id)
+            .collect();
+        let mut work = 0_usize;
+        for id in &waiting {
+            let Some(mut peer) = self.peers.remove(id) else {
+                continue;
+            };
+            if !self.peer_authorized(&peer) {
+                self.invalidate_removed(*id, &mut peer);
+                self.peers.insert(*id, peer);
+                continue;
+            }
+            let stepped = self.step(*id, &mut peer, clock);
+            let fl = if peer.dead {
+                FlushOutcome::default()
+            } else {
+                flush_peer(self, *id, &mut peer, clock)
+            };
+            if peer.dead {
+                self.on_peer_eof(*id, &mut peer);
+            }
+            work = work
+                .saturating_add(stepped)
+                .saturating_add(fl.sent)
+                .saturating_add(usize::from(fl.held));
+            self.peers.insert(*id, peer);
         }
+        work
     }
 
-    fn complete(&mut self, client: u64, request: &str, result: &str) {
-        let waiting = self.peers.iter().find_map(|(id, p)| {
-            let w = p.stage.waiter()?;
-            (w.client == client && w.request == request).then_some(*id)
-        });
-        let Some(op) = waiting else {
+    fn emit_initial_activity(&mut self, peer: &mut Peer) {
+        let Stage::Client(c) = &mut peer.stage else {
             return;
         };
-        let result = if self.current(op) { result } else { "REVOKED" };
-        if let Some(peer) = self.peers.get_mut(&op) {
-            finish(peer, result);
+        let Some(owner) = c.owner() else {
+            return;
+        };
+        let shown = self
+            .perms
+            .activity
+            .get(&c.binding.seat)
+            .cloned()
+            .unwrap_or_else(|| json!({ "state": "idle" }));
+        if c.activity.replace(shown.clone()).as_ref() != Some(&shown)
+            && let Some(line) = self.decoder.encode(&c.binding, "activity", &shown)
+        {
+            let _ = peer.queue_owned(&line, FrameOwner::Stream(owner));
         }
     }
 
-    fn expire(&mut self, now: i64) {
+    fn step(&mut self, id: u64, peer: &mut Peer, clock: &dyn Clock) -> usize {
+        self.emit_initial_activity(peer);
+        if peer.dead {
+            return 0;
+        }
+        let Some(action) = next_step_action(peer) else {
+            return 0;
+        };
+        match action {
+            StepAction::PendingRoute => self.registering(peer, clock),
+            StepAction::Page {
+                binding,
+                owner,
+                op_id,
+                request,
+                cursor,
+                kind,
+            } => self.step_page(id, peer, (&binding, owner, op_id, &request, kind), &cursor),
+            StepAction::Stream {
+                binding,
+                owner,
+                request,
+            } => self.stream(peer, &binding, owner, &request),
+        }
+    }
+
+    fn step_page(
+        &mut self,
+        client_id: u64,
+        peer: &mut Peer,
+        (binding, owner, op_id, request, kind): (&Binding, StreamOwner, u64, &str, PageKind),
+        cursor: &Value,
+    ) -> usize {
+        match self.source.next(binding, owner, cursor) {
+            Paged::Ready(p) if p.cursor.get("epoch") == cursor.get("epoch") => {
+                if !self.peer_authorized(peer) {
+                    self.invalidate_removed(client_id, peer);
+                    return 1;
+                }
+                self.offer(peer, (op_id, request, kind), p);
+            }
+            Paged::Ready(_) | Paged::Pending | Paged::Unavailable => {
+                if kind == PageKind::Focus {
+                    self.retire_client_on_loss(client_id, peer);
+                }
+                self.gap(peer, request);
+            }
+        }
+        1
+    }
+
+    fn stream(
+        &mut self,
+        peer: &mut Peer,
+        binding: &Binding,
+        owner: StreamOwner,
+        request: &str,
+    ) -> usize {
+        if peer.out_len() >= OUT_BYTES / 2 {
+            return 0;
+        }
+        let Some(upserts) = self.source.changes(binding, owner) else {
+            self.gap(peer, request);
+            return 1;
+        };
+        if !self.peer_authorized(peer) {
+            peer.clear_out();
+            peer.dead = true;
+            self.release_peer(peer);
+            return 1;
+        }
+        let count = upserts.len();
+        for (cursor, item) in upserts {
+            let body = json!({ "cursor": cursor, "item": item });
+            let fit = |l: &String| peer.out_len().saturating_add(l.len()) < OUT_BYTES;
+            let Some(line) = self.decoder.encode(binding, "upsert", &body).filter(fit) else {
+                self.gap(peer, request);
+                break;
+            };
+            let _ = peer.queue_owned(&line, FrameOwner::Stream(owner));
+        }
+        count.max(usize::from(self.source.has_pending_work(binding, owner)))
+    }
+
+    fn expire(&mut self, clock: &dyn Clock) {
+        let mut timed = Vec::new();
         for peer in self.peers.values_mut() {
+            let now = clock.now_utc_ms().as_i64();
             let age = now.saturating_sub(peer.opened);
-            let unregistered = peer.stage.client().is_some_and(|c| c.register.is_none());
+            let unregistered = peer.stage.client().is_some_and(|c| !c.is_registered());
             if peer.stage.handshaking() && age > HANDSHAKE_MS
                 || unregistered && age > LINE_MS
                 || peer.lines.stale(now, LINE_MS)
             {
                 peer.dead = true;
             }
-            let late = peer.stage.waiter().is_some_and(|w| now > w.deadline);
-            if late {
-                finish(peer, "TIMEOUT");
+            if let Some(w) = peer.stage.waiter().filter(|w| now > w.deadline) {
+                timed.push((w.client, w.owner, w.request.clone()));
+                peer.finish_operator("TIMEOUT");
+                let _ = peer.flush();
             }
+        }
+        for (client, owner, request) in timed {
+            self.abort_client_focus(client, owner, &request);
         }
     }
 
@@ -580,23 +850,22 @@ impl ConversationEndpoint {
         let gone: Vec<u64> = self
             .peers
             .iter()
-            .filter(|(_, p)| p.dead || matches!(p.stage, Stage::Closing) && p.out.is_empty())
+            .filter(|(_, p)| p.dead || matches!(p.stage, Stage::Closing) && p.out_empty())
             .map(|(id, _)| *id)
             .collect();
         for id in gone {
-            if let Some(mut peer) = self.peers.remove(&id) {
-                peer.flush();
-            }
-            let waiting: Vec<String> = self
-                .peers
-                .values()
-                .filter_map(|p| p.stage.waiter().filter(|w| w.client == id))
-                .map(|w| w.request.clone())
-                .collect();
-            for request in waiting {
-                self.complete(id, &request, "DISCONNECTED");
-            }
+            self.reap_one(id);
         }
+    }
+
+    fn reap_one(&mut self, id: u64) {
+        let Some(mut peer) = self.peers.remove(&id) else {
+            return;
+        };
+        if !peer.dead {
+            let _ = peer.flush();
+        }
+        self.on_peer_eof(id, &mut peer);
     }
 }
 
@@ -605,28 +874,80 @@ impl ConversationDriver for ConversationEndpoint {
         let peers: Vec<(&UnixPeer, bool)> = self
             .peers
             .values()
-            .map(|p| (&p.io, !p.out.is_empty()))
+            .map(|p| (&p.io, !p.out_empty()))
             .collect();
         drop(self.io.wait(&peers, timeout));
     }
 
+    fn attach_live(&mut self, live: LivePermissions) {
+        {
+            let mut locked = lock_perms(&live);
+            if locked.instance_token == 0 {
+                *locked = self.perms.clone();
+            } else {
+                self.perms = locked.clone();
+            }
+        }
+        self.live = Some(live);
+    }
+
     fn set_authority(&mut self, authority: Authority) {
-        self.authority = authority;
-        let ids: Vec<u64> = self.peers.keys().copied().collect();
+        let events = self.perms.apply(authority);
+        if let Some(live) = &self.live {
+            *lock_perms(live) = self.perms.clone();
+        }
+        self.invalidate_stale_peers();
+        self.source
+            .prune_authority(&self.perms.surface_set(), &self.perms.seat_generations());
+        deliver_activity_events(self, &events);
+    }
+
+    fn apply_update(&mut self, update: AuthorityUpdate) {
+        self.perms = update.permissions;
+        self.invalidate_stale_peers();
+        self.source
+            .prune_authority(&self.perms.surface_set(), &self.perms.seat_generations());
+        apply_overflow_seats(self, &update.overflow_seats);
+        deliver_activity_events(self, &update.events);
+    }
+
+    fn authority_gap(&mut self) {
+        let ids: Vec<u64> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| !p.dead && p.stage.client().is_some_and(Client::is_registered))
+            .map(|(id, _)| *id)
+            .collect();
         for id in ids {
-            if !self.current(id) {
-                self.revoke(id);
+            if let Some(mut peer) = self.peers.remove(&id) {
+                let req = peer
+                    .stage
+                    .client()
+                    .and_then(Client::register_request)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.retire_client_on_loss(id, &mut peer);
+                self.gap(&mut peer, &req);
+                let _ = peer.flush();
+                self.peers.insert(id, peer);
             }
         }
     }
 
     fn turn(&mut self, now_ms: i64) -> usize {
-        let mut work = self.accept(now_ms);
-        self.expire(now_ms);
+        let fixed = ManualClock::new(TimestampMs::new(now_ms));
+        self.turn_clock(&fixed)
+    }
+
+    fn turn_clock(&mut self, clock: &dyn Clock) -> usize {
+        self.invalidate_stale_peers();
+        let mut work = self.accept(clock);
+        self.expire(clock);
         let ids: Vec<u64> = self.peers.keys().copied().collect();
         for id in ids {
-            work = work.saturating_add(self.service(id, now_ms));
+            work = work.saturating_add(self.service(id, clock));
         }
+        work = work.saturating_add(self.pump(clock));
         self.reap();
         work
     }
@@ -634,63 +955,29 @@ impl ConversationDriver for ConversationEndpoint {
 
 impl Drop for ConversationEndpoint {
     fn drop(&mut self) {
-        for peer in self.peers.values_mut() {
-            if matches!(&peer.stage, Stage::Operator(o) if o.waiting.is_some()) {
-                finish(peer, "HOST_STOPPED");
-                peer.flush();
-            }
+        let ids: Vec<u64> = self.peers.keys().copied().collect();
+        for id in ids {
+            retire_peer_on_shutdown(self, id);
         }
     }
 }
 
-fn finish(peer: &mut Peer, result: &str) {
-    if let Stage::Operator(o) = &mut peer.stage {
-        o.waiting = None;
+impl fmt::Debug for ConversationEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConversationEndpoint")
+            .field("socket", &self.io.path())
+            .field("peers", &self.peers.len())
+            .field("cursors", &Arc::strong_count(&self.held).saturating_sub(1))
+            .finish_non_exhaustive()
     }
-    peer.queue(&json!({ "result": result }).to_string());
-    peer.stage = Stage::Closing;
 }
 
-fn deliver(
-    (decoder, source, count): Out<'_>,
-    peer: &mut Peer,
-    (request, lead): (&str, Option<&str>),
-    first: Page,
-) -> Option<(u64, Held)> {
-    let binding = peer.stage.client()?.binding.clone();
-    let encode = |d: &mut Decoder, p: &Page| {
-        let body = json!({ "requestId": request, "cursor": p.cursor, "items": p.items, "complete": p.complete });
-        d.encode(&binding, "snapshot", &body)
-    };
-    let head = match lead {
-        Some(kind) => decoder.encode(&binding, kind, &json!({ "requestId": request }))?,
-        None => String::new(),
-    };
-    let mut line = encode(decoder, &first)?;
-    if !head.is_empty() {
-        peer.queue(&head);
-    }
-    let mut page = first;
-    loop {
-        peer.queue(&line);
-        if peer.dead {
-            return None;
-        }
-        if page.complete {
-            return Some((
-                peer.queued,
-                Held {
-                    cursor: page.cursor,
-                    _count: Arc::clone(count),
-                },
-            ));
-        }
-        let next = source.page(&binding, Some(&page.cursor));
-        let Some(next) = next.and_then(|p| encode(decoder, &p).map(|l| (p, l))) else {
-            peer.dead = true;
-            return None;
-        };
-        (page, line) = next;
+fn read_peer(peer: &mut Peer, now: i64) -> usize {
+    let open = !matches!(peer.stage, Stage::Closing);
+    if open && peer.lines.buffered() <= peer.max_line() {
+        peer.read(now)
+    } else {
+        0
     }
 }
 

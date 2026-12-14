@@ -33,10 +33,10 @@ pub use self::private::{
 };
 pub use self::retire::{RetireError, RetireScope, RetireSelection, RetireTarget};
 pub use self::socket::{
-    LineError, Lines, PeerRead, UnixEndpoint, UnixPeer, fresh_nonce, read_private,
+    LineError, Lines, PeerProbe, PeerRead, UnixEndpoint, UnixPeer, fresh_nonce, read_private,
 };
 use self::wal_snapshot::open_guarded_ro_snapshot_connection;
-pub use self::watch::{FileWatcher, WatchChange};
+pub use self::watch::{FileDirty, FileWatcher, WatchChange};
 
 const SQLITE_SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
 const EXECUTABLE_MODE: u32 = 0o755;

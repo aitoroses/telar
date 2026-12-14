@@ -6,7 +6,9 @@ use crate::process::Monotonic;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags, open};
 use rustix::io::{Errno, FdFlags, fcntl_setfd, ioctl_fionbio};
-use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
+use rustix::net::{
+    AddressFamily, RecvFlags, SocketAddrUnix, SocketFlags, SocketType, connect, recv, socket_with,
+};
 use rustix::process::geteuid;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -93,6 +95,14 @@ pub struct UnixPeer {
 pub enum PeerRead {
     Data(usize),
     Pending,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerProbe {
+    Empty,
+    Data,
+    Interrupted,
     Closed,
 }
 
@@ -309,6 +319,41 @@ impl UnixPeer {
         }
     }
 
+    pub fn probe_input(&self) -> Result<PeerProbe, FilesError> {
+        let mut byte = [0_u8; 1];
+        match recv(
+            &self.stream,
+            &mut byte,
+            RecvFlags::PEEK | RecvFlags::DONTWAIT,
+        ) {
+            Ok((0, _)) => Ok(PeerProbe::Closed),
+            Ok(_) => Ok(PeerProbe::Data),
+            Err(e) if e == Errno::AGAIN || e == Errno::WOULDBLOCK => Ok(PeerProbe::Empty),
+            Err(Errno::INTR) => Ok(PeerProbe::Interrupted),
+            Err(e) if e == Errno::CONNRESET || e == Errno::PIPE => Ok(PeerProbe::Closed),
+            Err(e) => Err(io_err(&e.into())),
+        }
+    }
+
+    pub fn has_hangup(&self) -> Result<bool, FilesError> {
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut fds = [PollFd::new(&self.stream, PollFlags::IN)];
+        let hangup = PollFlags::HUP | PollFlags::ERR;
+        for _ in 0..4 {
+            match poll(&mut fds, Some(&zero)) {
+                Ok(_) => return Ok(fds.first().is_some_and(|f| f.revents().intersects(hangup))),
+                Err(Errno::INTR) => {}
+                Err(e) => return Err(io_err(&e.into())),
+            }
+        }
+        Err(FilesError::Io {
+            message: String::from("poll interrupted"),
+        })
+    }
+
     pub fn write_some(&mut self, buf: &[u8]) -> Result<usize, FilesError> {
         match self.stream.write(buf) {
             Ok(n) => Ok(n),
@@ -427,4 +472,38 @@ pub fn fresh_nonce() -> Result<[u8; 32], FilesError> {
         .and_then(|mut f| f.read_exact(&mut nonce))
         .map_err(|e| io_err(&e))?;
     Ok(nonce)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PeerProbe, PeerRead, UnixPeer};
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn unix_peer_probe_peeks_without_consuming_and_detects_hangup_with_queued_bytes() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        let mut peer = UnixPeer::new(a, None);
+        assert_eq!(peer.probe_input().unwrap(), PeerProbe::Empty);
+        assert!(!peer.has_hangup().unwrap());
+
+        b.write_all(b"x").unwrap();
+        assert_eq!(peer.probe_input().unwrap(), PeerProbe::Data);
+        assert!(!peer.has_hangup().unwrap());
+
+        let mut buf = [0_u8; 4];
+        assert_eq!(peer.read_some(&mut buf).unwrap(), PeerRead::Data(1));
+        assert_eq!(buf[0], b'x');
+        assert_eq!(peer.probe_input().unwrap(), PeerProbe::Empty);
+
+        b.write_all(b"queued").unwrap();
+        drop(b);
+        assert_eq!(peer.probe_input().unwrap(), PeerProbe::Data);
+        assert!(peer.has_hangup().unwrap());
+
+        let mut drain = [0_u8; 8];
+        assert_eq!(peer.read_some(&mut drain).unwrap(), PeerRead::Data(6));
+        assert_eq!(peer.probe_input().unwrap(), PeerProbe::Closed);
+    }
 }

@@ -1,8 +1,10 @@
 import { parseIsoUtc } from "../iso.js";
-import { defineRuntime, type RuntimePlugin, type TokenUsage } from "../runtime.js";
+import { defineRuntime, RuntimeError, type RuntimePlugin, type TokenUsage } from "../runtime.js";
 import type { StandardSchema } from "../standard-schema.js";
 import {
   type ClaudeMessage,
+  claudeConversationItems,
+  claudeConversationStream,
   claudeIntervalMessages,
   claudeSessionPath,
 } from "./claude-transcript.js";
@@ -411,5 +413,16 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
     if (!cfg.transcriptLayout) return parseSince(transcript, afterMs, cfg);
     if (!context || transcript === undefined) return undefined;
     return priceClaude(claudeIntervalMessages(transcript, session, { ...context, afterMs }), cfg);
+  },
+  history({ session, cwd, transcript, state }) {
+    if (state !== undefined) {
+      const streamed = claudeConversationStream(transcript, session, cwd, state);
+      if (!streamed)
+        throw new RuntimeError("INVALID_HISTORY", "the Claude transcript is not valid");
+      return streamed;
+    }
+    const items = claudeConversationItems(transcript, session, cwd);
+    if (!items) throw new RuntimeError("INVALID_HISTORY", "the Claude transcript is not valid");
+    return items;
   },
 });

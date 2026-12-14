@@ -187,13 +187,28 @@ pub(super) fn admit_surface(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionScope {
+    Settled,
+    InFlight,
+}
+
 pub(super) fn pick_session(
     (cfg, home): (&HostConfig, &InstallationHome),
     t: &OpenedTrail,
+    target: (&SeatId, &str),
+) -> Result<(ProfileConfig, String), String> {
+    pick_session_in_scope((cfg, home), t, target, SessionScope::Settled)
+}
+
+pub(super) fn pick_session_in_scope(
+    (cfg, home): (&HostConfig, &InstallationHome),
+    t: &OpenedTrail,
     (sid, role): (&SeatId, &str),
+    scope: SessionScope,
 ) -> Result<(ProfileConfig, String), String> {
     let state = read_seat_state_opt(home, sid.as_str())?;
-    pick_session_from(cfg, t, (sid, role), state.as_ref())
+    pick_session_from_in_scope(cfg, t, (sid, role), state.as_ref(), scope)
 }
 
 pub(super) fn pick_session_from(
@@ -201,6 +216,34 @@ pub(super) fn pick_session_from(
     t: &OpenedTrail,
     (sid, role): (&SeatId, &str),
     state: Option<&SeatRunnerState>,
+) -> Result<(ProfileConfig, String), String> {
+    pick_session_from_in_scope(cfg, t, (sid, role), state, SessionScope::Settled)
+}
+
+fn in_flight_session(
+    profiles: &[ProfileConfig],
+    state: Option<&SeatRunnerState>,
+    scope: SessionScope,
+    has_holder: bool,
+) -> Option<(ProfileConfig, String)> {
+    let st = state?;
+    let active = (scope == SessionScope::InFlight || st.active_pgid.is_some()) && !has_holder;
+    active
+        .then(|| profiles.get(st.active_profile_index))
+        .flatten()
+        .and_then(|p| {
+            st.profile_sessions
+                .get(&p.key())
+                .map(|s| (p.clone(), s.clone()))
+        })
+}
+
+fn pick_session_from_in_scope(
+    cfg: &HostConfig,
+    t: &OpenedTrail,
+    (sid, role): (&SeatId, &str),
+    state: Option<&SeatRunnerState>,
+    scope: SessionScope,
 ) -> Result<(ProfileConfig, String), String> {
     let profiles = cfg.seating.effective_profiles(role);
     let seat = t
@@ -214,7 +257,12 @@ pub(super) fn pick_session_from(
             .and_then(|key| seat.holder().get(&key))
             .map(NonEmptyString::as_str)
     };
-    let session = value("ref").ok_or_else(|| format!("NO_SESSION: {sid} has no session"))?;
+    let Some(session) = value("ref") else {
+        let has_holder =
+            value("runner").is_some() || value("runtime").is_some() || value("account").is_some();
+        return in_flight_session(&profiles, state, scope, has_holder)
+            .ok_or_else(|| format!("NO_SESSION: {sid} has no session"));
+    };
     let saved = state.map(|s| &s.profile_sessions);
     let owner = (value("runtime"), value("account"));
     let mut matching = profiles.iter().filter(|p| {
@@ -343,23 +391,23 @@ fn authorized(ac: &AttachCtx<'_>, t: &mut OpenedTrail, pid: u32) -> Result<SeatG
 }
 
 type Surfaced = (AttachCmd, Option<Claim>);
+pub(super) type Resumed = (Value, Option<Claim>);
 
-struct Claim {
-    root_env: String,
-    resume_root: Option<String>,
+pub(super) struct Claim {
+    pub(super) root_env: String,
+    pub(super) resume_root: Option<String>,
 }
 
-fn surface_command(
-    ac: &AttachCtx<'_>,
+pub(super) fn resume_meta(
+    reg: &RunnerRegistry<'_>,
     t: &OpenedTrail,
-    (sref, surface): (&SeatRef, &str),
-    base: &Value,
-) -> Result<Surfaced, String> {
+    (sref, base): (&SeatRef, &Value),
+) -> Result<Resumed, String> {
     let mut resume = base.clone();
     if let Some(m) = resume.as_object_mut() {
         m.insert(String::from("seat"), json!(sref));
     }
-    let mut res = ac.call(t, "runtime:resume-cmd", resume)?;
+    let mut res = reg.call_runtime(&t.engine, &sref.seat, "runtime:resume-cmd", resume)?;
     if res.is_null() {
         return Err("ATTACH_UNSUPPORTED: the runtime has no resume command".into());
     }
@@ -375,6 +423,16 @@ fn surface_command(
             resume_root,
         }
     });
+    Ok((res, claim))
+}
+
+fn surface_command(
+    ac: &AttachCtx<'_>,
+    t: &OpenedTrail,
+    (sref, surface): (&SeatRef, &str),
+    base: &Value,
+) -> Result<Surfaced, String> {
+    let (res, claim) = resume_meta(ac.reg, t, (sref, base))?;
     let (cfg, ws) = (surface_cfg(ac.cfg, Some(surface)), base.get("workspace"));
     let sa = json!({ "surface": surface, "cfg": cfg, "seat": sref, "session": base.get("session"), "workspace": ws, "resumeCmd": res });
     let raw = ac.call(t, "surface:attach", sa)?;
@@ -398,19 +456,29 @@ fn bind_transcript(
 ) -> Option<(String, Snapshot)> {
     let cwd = physical_dir(cmd.cwd.as_deref()?)?;
     cmd.cwd = Some(cwd.clone());
+    let (root, path) = claimed_transcript((ac.reg, t, ac.sid.as_str()), (base, claim), &cwd)?;
+    let in_cmd = cmd.env.get(&claim.root_env).map(String::as_str);
+    (in_cmd == Some(root.as_str())).then_some(())?;
+    Some((cwd, Snapshot::capture(&root, &path)?))
+}
+
+pub(super) fn claimed_transcript(
+    (reg, t, seat): (&RunnerRegistry<'_>, &OpenedTrail, &str),
+    (base, claim): (&Value, &Claim),
+    cwd: &str,
+) -> Option<(String, String)> {
     let env = base.get("profile")?.get("cfg")?.get("env")?;
     let root = env.get(&claim.root_env)?.as_str()?;
-    let in_cmd = cmd.env.get(&claim.root_env).map(String::as_str);
-    let pinned = claim.resume_root.as_deref() == Some(root) && in_cmd == Some(root);
-    if !pinned || !Path::new(root).is_absolute() {
+    if claim.resume_root.as_deref() != Some(root) || !Path::new(root).is_absolute() {
         return None;
     }
     let mut args = base.clone();
     args.as_object_mut()?
         .insert(String::from("context"), json!({ "cwd": cwd }));
-    let reply = ac.call(t, "runtime:transcript-path", args).ok()?;
-    let path = reply.get("path")?.as_str()?;
-    Some((cwd, Snapshot::capture(root, path)?))
+    let reply = reg
+        .call_runtime(&t.engine, seat, "runtime:transcript-path", args)
+        .ok()?;
+    Some((root.to_owned(), reply.get("path")?.as_str()?.to_owned()))
 }
 
 fn exec_attach(

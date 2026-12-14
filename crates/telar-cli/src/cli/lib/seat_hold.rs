@@ -25,7 +25,7 @@ pub(super) struct SeatHoldFile {
 }
 
 impl SeatHoldFile {
-    fn holder_alive(&self) -> bool {
+    pub(super) fn holder_alive(&self) -> bool {
         is_pid_alive(self.pid) || self.child_pid.is_some_and(is_pid_alive)
     }
 }
