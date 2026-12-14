@@ -416,7 +416,8 @@ pub(super) fn attach_targets() -> Vec<CompletionCandidate> {
             .entry(role)
             .and_modify(|id| *id = None)
             .or_insert(Some(id));
-        seats.push(CompletionCandidate::new(id.as_str()).help(Some(role.to_owned().into())));
+        let hint = super::attach::describe_target(role, seat.binding());
+        seats.push(CompletionCandidate::new(id.as_str()).help(Some(hint.into())));
     }
     seats.extend(roles.into_iter().filter_map(|(role, id)| {
         Some(CompletionCandidate::new(role).help(Some(id?.as_str().to_owned().into())))

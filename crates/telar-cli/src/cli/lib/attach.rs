@@ -96,6 +96,20 @@ fn resolve_target(raw: &str, cli: &CliEnv) -> Result<Target, String> {
     Ok((home, ctx.require_config_dir(&env).map_err(rr)?, sid))
 }
 
+pub(super) fn describe_target(name: &str, binding: &SeatKey) -> String {
+    match binding {
+        SeatKey::All => name.to_owned(),
+        SeatKey::Case { case_id } | SeatKey::Ancestor { case_id, .. } => {
+            format!("{name} ({case_id})")
+        }
+        SeatKey::Field { field, value } => {
+            let key = field.as_str().escape_debug();
+            let text = value.as_str().escape_debug();
+            format!("{name} ({key}={text})")
+        }
+    }
+}
+
 fn select_seat(trail: &OpenedTrail, instance: &str, target: SeatId) -> Result<SeatId, String> {
     let seats = trail.engine.seats();
     if seats.contains_key(&target) {
@@ -113,14 +127,7 @@ fn select_seat(trail: &OpenedTrail, instance: &str, target: SeatId) -> Result<Se
         _ => {
             let choices = matches
                 .into_iter()
-                .map(|(id, seat)| {
-                    let address = format!("{instance}/{id}");
-                    if let SeatKey::Case { case_id } = seat.binding() {
-                        format!("{address} ({case_id})")
-                    } else {
-                        address
-                    }
-                })
+                .map(|(id, seat)| describe_target(&format!("{instance}/{id}"), seat.binding()))
                 .collect::<Vec<_>>()
                 .join(", ");
             Err(format!(
@@ -495,4 +502,31 @@ pub(super) fn write_attach_work(
         let recorded = tr.engine.record_work(sid, Work { cases, ..work });
         recorded.map(drop).map_err(|e| engine_err(&e))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CaseId, NonEmptyString, SeatKey, describe_target};
+    use telar_core::protocol::{FieldName, ProtocolName};
+
+    #[test]
+    fn attach_options_distinguish_projects_and_ancestors_on_one_line() {
+        let project = SeatKey::Field {
+            field: FieldName::new("project").unwrap(),
+            value: NonEmptyString::new("alpha\nbeta\t\u{1b}").unwrap(),
+        };
+        assert_eq!(
+            describe_target("reviewer", &project),
+            r"reviewer (project=alpha\nbeta\t\u{1b})"
+        );
+        let parent = SeatKey::Ancestor {
+            protocol: ProtocolName::new("review").unwrap(),
+            case_id: CaseId::new("c-000001").unwrap(),
+        };
+        assert_eq!(
+            describe_target("acme/s-000001", &parent),
+            "acme/s-000001 (c-000001)"
+        );
+        assert_eq!(describe_target("reviewer", &SeatKey::All), "reviewer");
+    }
 }
