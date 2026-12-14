@@ -3,7 +3,7 @@ use core::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use telar_powers::files::HeldLock;
+use telar_powers::files::{FilesError, HeldLock};
 use telar_std::host::SeatRunnerState;
 
 const SEAT_BUSY: &str = "SEAT_BUSY";
@@ -15,11 +15,21 @@ pub(super) fn is_seat_busy(err: &str) -> bool {
 pub(super) fn is_seat_local(err: &str) -> bool {
     is_seat_busy(err)
         || err.starts_with("STATE_ERROR: invalid seat state")
+        || err.starts_with("STATE_ERROR: unreadable seat state")
         || err.starts_with("COMPLETION_CONFLICT")
+        || err.starts_with("REQUESTS_BLOCKED")
 }
 
-pub(super) fn deferred(err: &mut impl Write, seat: &str, e: &str) -> Result<(), String> {
-    writeln!(err, "seat {seat}: {e}").map_err(|e| e.to_string())
+pub(super) fn deferred(err: &mut impl Write, seat: &str, e: &str) {
+    drop(writeln!(err, "seat {seat}: {e}"));
+}
+
+pub(super) fn report_seat_failure(err: &mut impl Write, seat: &str, e: &str) -> Result<(), String> {
+    if is_seat_local(e) {
+        deferred(err, seat, e);
+        return Ok(());
+    }
+    writeln!(err, "seat {seat}: {e}").map_err(|w| w.to_string())
 }
 
 thread_local!(static HELD: RefCell<BTreeSet<PathBuf>> = const { RefCell::new(BTreeSet::new()) });
@@ -50,6 +60,21 @@ pub(super) fn guard_seat_in(state_dir: &Path, seat: &str) -> Result<SeatGuard, S
     })?;
     HELD.with_borrow_mut(|h| h.insert(key.clone()));
     Ok(SeatGuard(Some((held, key))))
+}
+
+pub(super) fn read_seat_state_opt(
+    home: &InstallationHome,
+    seat: &str,
+) -> Result<Option<SeatRunnerState>, String> {
+    let state = home.state_files()?;
+    let rel = format!("seats/{seat}.json");
+    match state.read_to_string(&rel) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| format!("STATE_ERROR: invalid seat state {rel}: {e}")),
+        Err(FilesError::NotFound { .. }) => Ok(None),
+        Err(_) => Err(format!("STATE_ERROR: unreadable seat state {rel}")),
+    }
 }
 
 pub(super) fn read_held(

@@ -4,7 +4,7 @@ use super::conversation_auth::{Credentials, Purpose, generation};
 use super::conversation_endpoint::{ConversationEndpoint, NoHistory};
 use super::draft::OpenedTrail;
 use super::home::{InstallationHome, read_env};
-use super::host::mint_clock_power;
+use super::host::{HostMode, mint_clock_power};
 use super::runner_impl::RunnerRegistry;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -119,6 +119,7 @@ impl Keys {
 #[derive(Debug, Default)]
 pub(super) struct ConversationLink {
     keys: Keys,
+    serve: bool,
     surfaces: Option<Surfaces>,
     pub(super) service: Option<ConversationService>,
     reported: Option<String>,
@@ -126,9 +127,10 @@ pub(super) struct ConversationLink {
 }
 
 impl ConversationLink {
-    pub(super) fn serve(&mut self, keys: Keys) {
+    pub(super) fn serve(&mut self, keys: Keys, mode: HostMode) {
         *self = Self {
             keys,
+            serve: mode == HostMode::Loop,
             ..Self::default()
         };
     }
@@ -141,16 +143,20 @@ impl ConversationLink {
         self.service = None;
     }
 
+    pub(super) const fn keys(&self) -> &Keys {
+        &self.keys
+    }
+
     pub(super) fn refresh(
         &mut self,
         (cfg, home, t): (&HostConfig, &InstallationHome, &OpenedTrail),
         err: &mut impl Write,
     ) {
-        if self.keys == Keys::Off {
+        if !self.serve || self.keys == Keys::Off {
             return;
         }
         if self.surfaces.is_none() {
-            self.surfaces = admitted(cfg, home, t);
+            self.surfaces = admitted(cfg, home, t).ok().flatten();
             if let (Keys::At(dir), Some(surfaces)) = (&self.keys, &self.surfaces) {
                 self.keyless = report_keyless(dir, &cfg.name, (surfaces, &self.keyless), err);
             }
@@ -194,15 +200,19 @@ fn report_keyless(
     let Ok(creds) = Credentials::open(dir) else {
         return reported.clone();
     };
-    let keyless = surfaces
-        .iter()
-        .filter_map(|s| Some((s, creds.key(instance, Purpose::Surface, s).err()?)));
+    let keyless = surfaces.iter().filter_map(|s| {
+        let err = creds
+            .distinct_key(instance, (Purpose::Surface, s), surfaces.iter().cloned())
+            .err()?;
+        Some((s, err))
+    });
     let mut now = Surfaces::new();
     for (surface, e) in keyless {
         if !reported.contains(surface) {
+            let detail = e.message();
             drop(writeln!(
                 err,
-                "CONVERSATION_UNAVAILABLE: {surface} has no usable key ({e}); its connections are refused"
+                "CONVERSATION_UNAVAILABLE: {surface} has no usable key ({detail}); its connections are refused"
             ));
         }
         now.insert(surface.clone());
@@ -210,9 +220,15 @@ fn report_keyless(
     now
 }
 
-fn admitted(cfg: &HostConfig, home: &InstallationHome, t: &OpenedTrail) -> Option<Surfaces> {
+pub(super) fn admitted(
+    cfg: &HostConfig,
+    home: &InstallationHome,
+    t: &OpenedTrail,
+) -> Result<Option<Surfaces>, String> {
     let seats = t.engine.seats();
-    let (sid, _) = seats.iter().find(|(_, r)| r.phase() == SeatPhase::Active)?;
+    let Some((sid, _)) = seats.iter().find(|(_, r)| r.phase() == SeatPhase::Active) else {
+        return Ok(None);
+    };
     let roles = cfg
         .seating
         .roles
@@ -225,12 +241,18 @@ fn admitted(cfg: &HostConfig, home: &InstallationHome, t: &OpenedTrail) -> Optio
         .chain(roles)
         .collect();
     let reg = RunnerRegistry::new(cfg, home);
-    let admit = |id: &str| admit_surface(&reg, t, (cfg, sid.as_str()), Some(id)).ok();
-    let conversation = candidates
-        .into_iter()
-        .filter_map(admit)
-        .filter(|(_, mode)| mode.as_deref() == Some("conversation"));
-    Some(conversation.map(|(id, _)| id).collect())
+    let mut out = Surfaces::new();
+    for id in candidates {
+        match admit_surface(&reg, t, (cfg, sid.as_str()), Some(id)) {
+            Ok((surface, mode)) if mode.as_deref() == Some("conversation") => {
+                out.insert(surface);
+            }
+            Ok(_) => {}
+            Err(e) if e.starts_with("INVALID_SURFACE") || e.starts_with("UNKNOWN_SURFACE") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(out))
 }
 
 fn authority(

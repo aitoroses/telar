@@ -1,18 +1,22 @@
 use super::conversation_auth::{Binding, hex};
-use super::home::files_for_dir;
+use super::home::{InstallationHome, files_for_dir};
 use super::sealed::{UnsealError, seal, unseal};
 use super::seat_state::guard_seat_in;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use telar_powers::files::{
-    FilesError, FilesPower, read_durable_private, remove_private, replace_private,
+    FilesError, FilesPower, list_private_names, read_durable_private, remove_private,
+    replace_private,
 };
 
 const FORMAT: &str = "telar.conversation-requests/1";
 const TARGET: &str = "telar.conversation-target/1";
 const DIR: &str = "requests";
+const REPORTS_DIR: &str = "host-refusals";
+const REPORT_MAX: u64 = 512;
 const ID_MAX: usize = 128;
 const TEXT_MAX: usize = 1_048_576;
 const ROWS_MAX: usize = 256;
@@ -23,9 +27,42 @@ const RESERVE: usize = 1024;
 #[serde(rename_all = "kebab-case")]
 pub enum Reason {
     SecondPending,
+    Held,
     SeatEnded,
     Revoked,
     SessionChanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Invalidation {
+    SeatEnded,
+    Revoked,
+    SessionChanged,
+}
+
+impl From<Invalidation> for Reason {
+    fn from(reason: Invalidation) -> Self {
+        match reason {
+            Invalidation::SeatEnded => Self::SeatEnded,
+            Invalidation::Revoked => Self::Revoked,
+            Invalidation::SessionChanged => Self::SessionChanged,
+        }
+    }
+}
+
+impl TryFrom<Reason> for Invalidation {
+    type Error = String;
+
+    fn try_from(reason: Reason) -> Result<Self, Self::Error> {
+        match reason {
+            Reason::SeatEnded => Ok(Self::SeatEnded),
+            Reason::Revoked => Ok(Self::Revoked),
+            Reason::SessionChanged => Ok(Self::SessionChanged),
+            Reason::Held | Reason::SecondPending => Err(String::from(
+                "REFUSED: admission-only reason cannot invalidate a pending request",
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +118,7 @@ enum State {
     Executing { launch: String },
     Settled { launch: String, work: String },
     Refused { reason: Reason },
+    Refusing { reason: Reason },
     Indeterminate { launch: String },
 }
 
@@ -119,8 +157,27 @@ fn is_seat(seat: &str) -> bool {
     !seat.is_empty() && seat.len() <= ID_MAX && seat.chars().all(plain)
 }
 
-fn blocked(seat: &str, detail: &str) -> String {
+pub(super) fn blocked(seat: &str, detail: &str) -> String {
     format!("REQUESTS_BLOCKED: seat {seat}: {detail}; its requests stay blocked")
+}
+
+fn refusal_note(seat: &str, reason: Reason) -> String {
+    let why = match reason {
+        Reason::SeatEnded => "the seat ended",
+        Reason::Revoked => "its surface authority was revoked",
+        Reason::SessionChanged => "its session changed",
+        Reason::Held => "a terminal holds the seat",
+        Reason::SecondPending => "another request is live",
+    };
+    format!("seat {seat}: its conversation request is refused: {why}")
+}
+
+fn locator_note(seat: &str) -> String {
+    format!("seat {seat}: conversation refusal report recorded in {REPORTS_DIR}/")
+}
+
+fn report_name(seat: &str, index: usize) -> String {
+    format!("{seat}.{index}.log")
 }
 
 fn conflict() -> String {
@@ -130,7 +187,7 @@ fn conflict() -> String {
 impl State {
     fn links(&self) -> Vec<&str> {
         match self {
-            Self::Pending { .. } | Self::Refused { .. } => Vec::new(),
+            Self::Pending { .. } | Self::Refused { .. } | Self::Refusing { .. } => Vec::new(),
             Self::Executing { launch } | Self::Indeterminate { launch } => vec![launch],
             Self::Settled { launch, work } => vec![launch, work],
         }
@@ -142,21 +199,42 @@ impl Row {
         self.surface == binding.surface && self.generation == binding.generation && self.id == id
     }
 
-    const fn live(&self) -> bool {
+    const fn active(&self) -> bool {
         matches!(
             self.state,
             State::Pending { .. } | State::Executing { .. } | State::Indeterminate { .. }
         )
     }
 
-    fn receipt(&self) -> Receipt {
-        match &self.state {
-            State::Pending { .. } => Receipt::Pending,
-            State::Executing { .. } => Receipt::Executing,
-            State::Settled { work, .. } => Receipt::Settled { work: work.clone() },
-            State::Refused { reason } => Receipt::Refused(*reason),
-            State::Indeterminate { .. } => Receipt::Indeterminate,
+    const fn refusing(&self) -> Option<Reason> {
+        match self.state {
+            State::Refusing { reason } => Some(reason),
+            State::Pending { .. }
+            | State::Executing { .. }
+            | State::Settled { .. }
+            | State::Refused { .. }
+            | State::Indeterminate { .. } => None,
         }
+    }
+
+    const fn barrier(&self) -> bool {
+        self.active() || self.refusing().is_some()
+    }
+
+    fn receipt(&self) -> Option<Receipt> {
+        match &self.state {
+            State::Pending { .. } => Some(Receipt::Pending),
+            State::Executing { .. } => Some(Receipt::Executing),
+            State::Settled { work, .. } => Some(Receipt::Settled { work: work.clone() }),
+            State::Refused { reason } => Some(Receipt::Refused(*reason)),
+            State::Refusing { .. } => None,
+            State::Indeterminate { .. } => Some(Receipt::Indeterminate),
+        }
+    }
+
+    fn confirmed(&self, seat: &str) -> Result<Receipt, String> {
+        self.receipt()
+            .ok_or_else(|| blocked(seat, "its refusal report is pending"))
     }
 }
 
@@ -210,8 +288,23 @@ impl Journal {
                 return Err(String::from("it records one request twice"));
             }
         }
-        if self.requests.iter().filter(|r| r.live()).count() > 1 {
+        let active = self.requests.iter().filter(|r| r.active()).count();
+        if active > 1 {
             return Err(String::from("it holds more than one live request"));
+        }
+        let mut refusing = self.requests.iter().filter_map(Row::refusing);
+        if let Some(reason) = refusing.next() {
+            if refusing.next().is_some() {
+                return Err(String::from("it holds more than one unconfirmed refusal"));
+            }
+            let valid = match reason {
+                Reason::Held => true,
+                Reason::SecondPending => active == 1,
+                Reason::SeatEnded | Reason::Revoked | Reason::SessionChanged => active == 0,
+            };
+            if !valid {
+                return Err(String::from("it holds an invalid refusal combination"));
+            }
         }
         Ok(())
     }
@@ -234,6 +327,10 @@ impl ConversationRequests {
             state_dir: state_dir.to_path_buf(),
             instance: instance.to_owned(),
         }
+    }
+
+    pub(super) fn for_home(home: &InstallationHome) -> Self {
+        Self::open(&home.state_dir, &home.name)
     }
 
     fn files(&self) -> Result<FilesPower, String> {
@@ -281,7 +378,7 @@ impl ConversationRequests {
             .map_err(|_err| blocked(seat, "its journal cannot be written"))
     }
 
-    fn admissible(&self, binding: &Binding, id: &str) -> Result<(), String> {
+    pub(super) fn admissible(&self, binding: &Binding, id: &str) -> Result<(), String> {
         let named = bounded(&binding.surface) && bounded(&binding.generation);
         if binding.instance != self.instance || !is_seat(&binding.seat) || !named {
             return Err(String::from(
@@ -301,6 +398,64 @@ impl ConversationRequests {
         target: &Target,
         text: &str,
     ) -> Result<Receipt, String> {
+        self.record((binding, id), target, text, None)
+    }
+
+    fn publish_report(&self, seat: &str, index: usize, reason: Reason) -> Result<(), String> {
+        if !is_seat(seat) || index >= ROWS_MAX {
+            return Err(blocked(seat, "its refusal report address is invalid"));
+        }
+        #[cfg(test)]
+        fault::hit(fault::Step::Report, &self.state_dir, seat, index)?;
+        let reports = files_for_dir(&self.state_dir.join(REPORTS_DIR))?;
+        let name = report_name(seat, index);
+        let expected = format!("{}\n", refusal_note(seat, reason));
+        match read_durable_private(&reports, &name, REPORT_MAX) {
+            Ok(raw) if raw == expected.as_bytes() => {}
+            Ok(_) => return Err(blocked(seat, "its refusal report does not match")),
+            Err(FilesError::NotFound { .. }) => {
+                #[cfg(test)]
+                fault::hit(fault::Step::Publish, &self.state_dir, seat, index)?;
+                replace_private(&reports, &name, expected.as_bytes())
+                    .map_err(|_err| blocked(seat, "its refusal report cannot be written"))?;
+            }
+            Err(_) => return Err(blocked(seat, "its refusal report is unreadable")),
+        }
+        Ok(())
+    }
+
+    fn finish_refusing(
+        &self,
+        journal: &mut Journal,
+        err: Option<&mut (dyn Write + '_)>,
+    ) -> Result<(), String> {
+        let found = journal
+            .requests
+            .iter()
+            .enumerate()
+            .find_map(|(i, r)| r.refusing().map(|reason| (i, reason)));
+        let Some((index, reason)) = found else {
+            return Ok(());
+        };
+        self.publish_report(&journal.seat, index, reason)?;
+        if let Some(writer) = err {
+            drop(writeln!(writer, "{}", locator_note(&journal.seat)));
+        }
+        #[cfg(test)]
+        fault::hit(fault::Step::Ack, &self.state_dir, &journal.seat, index)?;
+        if let Some(row) = journal.requests.get_mut(index) {
+            row.state = State::Refused { reason };
+        }
+        self.store(journal, 0)
+    }
+
+    pub(super) fn record(
+        &self,
+        (binding, id): (&Binding, &str),
+        target: &Target,
+        text: &str,
+        refused: Option<Reason>,
+    ) -> Result<Receipt, String> {
         self.admissible(binding, id)?;
         if text.is_empty() || text.len() > TEXT_MAX {
             return Err(String::from(
@@ -309,49 +464,58 @@ impl ConversationRequests {
         }
         let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
         let mut journal = self.load(&binding.seat)?;
-        let fingerprint = fingerprint(binding, id, &target.0, text);
+        self.finish_refusing(&mut journal, None)?;
+        let fp = fingerprint(binding, id, &target.0, text);
         if let Some(row) = journal.requests.iter().find(|r| r.is(binding, id)) {
-            if row.target != target.0 || row.fingerprint != fingerprint {
+            if row.target != target.0 || row.fingerprint != fp {
                 return Err(conflict());
             }
-            return Ok(row.receipt());
+            return row.confirmed(&binding.seat);
         }
         if journal.requests.len() >= ROWS_MAX {
             return Err(String::from("REFUSED: the seat holds too many requests"));
         }
-        let state = if journal.requests.iter().any(Row::live) {
-            State::Refused {
-                reason: Reason::SecondPending,
-            }
-        } else {
-            State::Pending {
+        let active = journal.requests.iter().any(Row::active);
+        let refused = refused.or_else(|| active.then_some(Reason::SecondPending));
+        let state = refused.map_or_else(
+            || State::Pending {
                 text: text.to_owned(),
-            }
-        };
-        let row = Row {
+            },
+            |reason| State::Refusing { reason },
+        );
+        journal.requests.push(Row {
             surface: binding.surface.clone(),
             generation: binding.generation.clone(),
             id: id.to_owned(),
             target: target.0.clone(),
-            fingerprint,
+            fingerprint: fp,
             state,
-        };
-        let receipt = row.receipt();
-        journal.requests.push(row);
-        self.store(&journal, RESERVE).map(|()| receipt)
+        });
+        self.store(&journal, RESERVE)?;
+        if let Some(reason) = refused {
+            self.finish_refusing(&mut journal, None)?;
+            return Ok(Receipt::Refused(reason));
+        }
+        Ok(Receipt::Pending)
     }
 
     pub fn status(&self, binding: &Binding, id: &str) -> Result<Option<Receipt>, String> {
         self.admissible(binding, id)?;
         let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
-        let journal = self.load(&binding.seat)?;
-        let row = journal.requests.iter().find(|r| r.is(binding, id));
-        Ok(row.map(Row::receipt))
+        let mut journal = self.load(&binding.seat)?;
+        self.finish_refusing(&mut journal, None)?;
+        journal
+            .requests
+            .iter()
+            .find(|r| r.is(binding, id))
+            .map(|r| r.confirmed(&binding.seat))
+            .transpose()
     }
 
     pub fn candidate(&self, seat: &str) -> Result<Option<Candidate>, String> {
         let _guard = self.guard(seat)?;
-        let journal = self.load(seat)?;
+        let mut journal = self.load(seat)?;
+        self.finish_refusing(&mut journal, None)?;
         let pending = journal.requests.iter().find_map(|row| {
             let State::Pending { text } = &row.state else {
                 return None;
@@ -414,20 +578,21 @@ impl ConversationRequests {
         }
         let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
         let mut journal = self.load(&binding.seat)?;
+        self.finish_refusing(&mut journal, None)?;
         let row = journal.requests.iter_mut().find(|r| r.is(binding, id));
         let row = row.ok_or_else(|| String::from("REFUSED: no such request"))?;
         if row.state == next {
-            return Ok(row.receipt());
+            return row.confirmed(&binding.seat);
         }
         if !from(row) {
             return Err(conflict());
         }
         row.state = next;
-        let receipt = row.receipt();
+        let receipt = row.confirmed(&binding.seat)?;
         self.store(&journal, 0).map(|()| receipt)
     }
 
-    fn guard(&self, seat: &str) -> Result<impl Drop, String> {
+    pub(super) fn guard(&self, seat: &str) -> Result<impl Drop + use<>, String> {
         if !is_seat(seat) {
             return Err(String::from("REFUSED: the seat id is invalid"));
         }
@@ -435,8 +600,18 @@ impl ConversationRequests {
     }
 
     pub fn refuse_pending(&self, seat: &str, reason: Reason) -> Result<bool, String> {
+        self.refuse_pending_with(seat, Invalidation::try_from(reason)?, None)
+    }
+
+    pub(super) fn refuse_pending_with(
+        &self,
+        seat: &str,
+        reason: Invalidation,
+        mut err: Option<&mut (dyn Write + '_)>,
+    ) -> Result<bool, String> {
         let _guard = self.guard(seat)?;
         let mut journal = self.load(seat)?;
+        self.finish_refusing(&mut journal, err.as_deref_mut())?;
         let pending = journal
             .requests
             .iter_mut()
@@ -444,14 +619,54 @@ impl ConversationRequests {
         let Some(row) = pending else {
             return Ok(false);
         };
-        row.state = State::Refused { reason };
-        self.store(&journal, 0).map(|()| true)
+        row.state = State::Refusing {
+            reason: reason.into(),
+        };
+        self.store(&journal, 0)?;
+        self.finish_refusing(&mut journal, err).map(|()| true)
+    }
+
+    pub(super) fn resume_refusals(
+        &self,
+        seat: &str,
+        err: Option<&mut dyn Write>,
+    ) -> Result<(), String> {
+        let _guard = self.guard(seat)?;
+        let mut journal = self.load(seat)?;
+        self.finish_refusing(&mut journal, err)
+    }
+
+    pub(super) fn reserved(&self, seat: &str) -> Result<bool, String> {
+        Ok(self.load(seat)?.requests.iter().any(Row::barrier))
+    }
+
+    pub(super) fn seats(&self) -> Result<Vec<String>, String> {
+        let state = files_for_dir(&self.state_dir)?;
+        let listed = match state.probe_exists(DIR) {
+            Ok(true) => list_private_names(&self.files()?),
+            Ok(false) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        };
+        let names = listed.map_err(|_err| {
+            String::from("REQUESTS_BLOCKED: the requests directory is unreadable")
+        })?;
+        let seats = names.iter().filter_map(|n| n.strip_suffix(".json"));
+        Ok(seats.filter(|s| is_seat(s)).map(str::to_owned).collect())
+    }
+
+    pub(super) fn end(&self, seat: &str, err: &mut impl Write) -> Result<(), String> {
+        let _guard = self.guard(seat)?;
+        let _ = self.refuse_pending_with(seat, Invalidation::SeatEnded, Some(err))?;
+        #[cfg(test)]
+        fault::hit(fault::Step::Remove, &self.state_dir, seat, 0)?;
+        self.close(seat)
     }
 
     pub fn close(&self, seat: &str) -> Result<(), String> {
         let _guard = self.guard(seat)?;
-        let journal = self.load(seat)?;
-        if journal.requests.iter().any(Row::live) {
+        let mut journal = self.load(seat)?;
+        self.finish_refusing(&mut journal, None)?;
+        if journal.requests.iter().any(Row::barrier) {
             return Err(blocked(seat, "a live request stays until it is resolved"));
         }
         remove_private(&self.files()?, &slot(seat))
@@ -459,3 +674,7 @@ impl ConversationRequests {
             .map_err(|_err| blocked(seat, "its journal cannot be removed"))
     }
 }
+
+#[cfg(test)]
+#[path = "conversation_requests_test.rs"]
+pub(super) mod fault;

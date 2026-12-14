@@ -1,5 +1,7 @@
 mod lib;
 
+#[cfg(any(test, feature = "fixture"))]
+pub use self::lib::{DurableFault, DurablePoint};
 pub use self::lib::{
     EntryKind, FileIdentity, FileWatcher, FilesError, FilesPower, GrantedSqlite, GrantedTx,
     HeldLock, LineError, Lines, PeerRead, RetireError, RetireScope, RetireSelection, RetireTarget,

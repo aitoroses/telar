@@ -1,6 +1,6 @@
 use self::turn_identity::{
-    Gate, carried_prior, checked_slot, launch_guard, recover_dispatched_turn, settle_dispatched,
-    settle_gate, stage_collected,
+    Gate, carried_prior, checked_slot, is_reserved, launch_guard, recover_dispatched_turn,
+    settle_dispatched, settle_gate, stage_collected,
 };
 pub(super) use self::turn_identity::{
     TurnGuard, attach_ok, displaced_after_settling, hold_seat_recovery, sweep_ended_seats,
@@ -26,7 +26,9 @@ use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
 use super::seat_hold::mark_working_unless_held;
 use super::seat_identity::is_manual_seat;
-use super::seat_state::{deferred, is_seat_busy, is_seat_local, read_held, write_seat_state};
+use super::seat_state::{
+    deferred, is_seat_busy, is_seat_local, read_held, report_seat_failure, write_seat_state,
+};
 use super::turn_pool::{CancelReason, TurnMeta, TurnPool, WorkerDone, WorkerTurn};
 use core::{mem, slice};
 use serde_json::{Map, Value, json};
@@ -189,10 +191,6 @@ impl From<String> for SeatPassError {
     fn from(e: String) -> Self {
         Self::Host(e)
     }
-}
-
-fn report_seat_failure(err: &mut impl Write, seat: &str, e: &str) -> Result<(), String> {
-    writeln!(err, "seat {seat}: {e}").map_err(|e| e.to_string())
 }
 
 fn report_relay_refusals(
@@ -511,16 +509,16 @@ fn finish_seat_pass(
     report_seat_notes(err, &ctx.notes)?;
     pending_notices.append(&mut ctx.pending_notices);
     if ctx.ended_under {
-        writeln!(
-            err,
-            "seat {seat}: its thread ended under it; waking a new one"
-        )
-        .map_err(|e| e.to_string())?;
+        let msg = format!("seat {seat}: its thread ended under it; waking a new one");
+        writeln!(err, "{msg}").map_err(|e| e.to_string())?;
     }
     match passed {
         Ok(()) | Err(SeatPassError::StuckWake) => Ok(None),
         Err(SeatPassError::Runner(e)) => report_seat_failure(err, seat, &e).map(|()| None),
-        Err(SeatPassError::Host(e)) if is_seat_local(&e) => deferred(err, seat, &e).map(|()| None),
+        Err(SeatPassError::Host(e)) if is_seat_local(&e) => {
+            deferred(err, seat, &e);
+            Ok(None)
+        }
         Err(SeatPassError::Host(e)) => Ok(Some(e)),
     }
 }
@@ -1059,7 +1057,7 @@ where
     for sid in ended {
         let io = (&mut *trail, &mut *err);
         match end_and_settle_one_seat(&mut ctx, io, (sid, policy), &still_closable) {
-            Err(e) if is_seat_local(&e) => deferred(err, sid.as_str(), &e)?,
+            Err(e) if is_seat_local(&e) => deferred(err, sid.as_str(), &e),
             settled => settled?,
         }
     }
@@ -2343,7 +2341,7 @@ fn collect_runtime_turn(
         let wake = (meta.prev.as_ref(), meta.digest.as_str());
         return fail_all_profiles_limited(ctx, &mut state, wake, limited);
     }
-    if !(ctx.current)() {
+    if !(ctx.current)() || is_reserved(ctx.home, &ctx.seat.id)? {
         return Ok(());
     }
     let Some(digest) = refresh_after_limited_turn(ctx)? else {
