@@ -16,6 +16,7 @@ const MAGIC: &[u8] = b"telar.retire/1\n";
 const MAX_RECEIPT: u64 = 4096;
 const PRIVATE: Mode = Mode::RUSR.union(Mode::WUSR);
 const OPEN: OFlags = OFlags::NOFOLLOW.union(OFlags::CLOEXEC);
+pub(super) const CREATE: OFlags = OFlags::RDWR.union(OFlags::CREATE);
 pub(super) type Phase = u8;
 pub(super) const PREPARED: Phase = 1;
 pub(super) const DETACHED: Phase = 2;
@@ -118,7 +119,7 @@ impl<'bytes> Reader<'bytes> {
 #[derive(Debug)]
 pub(super) struct StateDir {
     fd: OwnedFd,
-    root_fd: OwnedFd,
+    pub(super) root_fd: OwnedFd,
     pub(super) ident: Ident,
     pub(super) root: Ident,
 }
@@ -170,15 +171,22 @@ impl StateDir {
         synced.map_err(|err| deferred(format!("the retirement state is not durable: {err}")))
     }
 
-    pub(super) fn lock(&self, operation: &str) -> Checked<OwnedFd> {
+    pub(super) fn lock(&self, operation: &str, create: OFlags) -> Checked<OwnedFd> {
         let name = format!("{operation}.lock");
-        let flags = OPEN | OFlags::RDWR | OFlags::CREATE;
-        let fd = openat(&self.fd, name, flags, PRIVATE).map_err(io_error)?;
+        let unproven = || deferred("exclusion over this intent cannot be proven");
+        let fd = match openat(&self.fd, &name, OPEN | create, PRIVATE) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Err(unproven()),
+            Err(err) => return Err(io_error(err)),
+        };
         match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(fd),
-            Err(Errno::WOULDBLOCK) => Err(deferred("another retirement holds this intent")),
-            Err(err) => Err(io_error(err)),
+            Ok(()) => {}
+            Err(Errno::WOULDBLOCK) => return Err(unproven()),
+            Err(err) => return Err(io_error(err)),
         }
+        let linked = Node::at(&self.fd, OsStr::new(&name))?.map(|node| node.ident);
+        let held = Node::of_fd(&fd)?.ident;
+        (linked == Some(held)).then_some(fd).ok_or_else(unproven)
     }
 
     pub(super) fn read(&self, operation: &str) -> Checked<Option<Receipt>> {

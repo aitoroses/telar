@@ -38,7 +38,7 @@ fn detached(scope: &RetireScope) -> Work {
 fn retire_restart_after_the_intent_sync_defers_and_never_moves_the_source() {
     let (output, _state, scope) = fixture("retire-crash-intent");
     let selection = scope.select().unwrap();
-    let lock = selection.state.lock("op1").unwrap();
+    let lock = selection.state.lock("op1", CREATE).unwrap();
     drop((selection.prepare().unwrap(), lock, selection));
     assert!(matches!(
         scope.recover().unwrap_err(),
@@ -52,7 +52,7 @@ fn retire_restart_after_the_intent_sync_defers_and_never_moves_the_source() {
 fn retire_restart_after_the_rename_promotes_the_proven_generation_and_drains_it() {
     let (output, _state, scope) = fixture("retire-crash-rename");
     let selection = scope.select().unwrap();
-    let lock = selection.state.lock("op1").unwrap();
+    let lock = selection.state.lock("op1", CREATE).unwrap();
     let (slot, _receipt) = selection.prepare().unwrap();
     let chain = &selection.pins;
     renameat_with(
@@ -121,4 +121,52 @@ fn retire_drain_keeps_a_directory_that_replaced_a_verified_child_before_its_remo
     let left = drain.left(&chain.leaf, OsStr::new("sub"), verified);
     assert!(matches!(left, Err(RetireError::Conflict(_))));
     assert!(output.join("cache/sub").is_dir());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retire_detach_defers_on_the_visible_state_until_its_root_sync_succeeds() {
+    use rustix::fs::openat;
+    let (output, state, scope) = fixture("retire-sync-fail");
+    for _attempt in 0..2 {
+        let mut selection = scope.select().unwrap();
+        let unsyncable = OFlags::PATH | OFlags::CLOEXEC;
+        let root = openat(&selection.state.root_fd, ".", unsyncable, Mode::empty());
+        selection.state.root_fd = root.unwrap();
+        assert!(matches!(
+            selection.detach().unwrap_err(),
+            RetireError::Deferred(_)
+        ));
+        assert!(output.join("cache/sub/a.bin").exists());
+        assert!(!output.join(".telar-retire-op1").exists());
+        assert!(state.join("retire").is_dir() && !state.join("retire/op1.intent").exists());
+    }
+    drop(scope.select().unwrap().detach().unwrap());
+    assert!(!output.join("cache").exists());
+    assert!(output.join(".telar-retire-op1/tree/sub/a.bin").exists());
+}
+
+#[test]
+fn retire_recover_beside_a_completing_worker_creates_no_lock() {
+    let (_output, state, scope) = fixture("retire-recover-race");
+    let entries = || {
+        let names = fs::read_dir(state.join("retire")).unwrap();
+        let mut names: Vec<String> = names
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let mut work = detached(&scope);
+    assert!(matches!(
+        scope.recover().unwrap_err(),
+        RetireError::Deferred(_)
+    ));
+    assert_eq!(entries(), ["op1.intent", "op1.lock"]);
+    work.complete(&mut 0).unwrap();
+    assert_eq!(scope.recover(), Ok(Reclaimed::Absent));
+    assert_eq!(entries(), Vec::<String>::new());
+    drop(work);
+    assert_eq!(scope.recover(), Ok(Reclaimed::Absent));
+    assert_eq!(entries(), Vec::<String>::new());
 }

@@ -66,13 +66,17 @@ mod tests {
         }
 
         fn receipts(&self) -> Vec<String> {
-            let mut names: Vec<String> = fs::read_dir(self.state.join("retire"))
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-                .collect();
-            names.sort();
-            names
+            names(&self.state.join("retire"))
         }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
     }
 
     const CACHE_BYTES: u64 = 100 + 30 + 7 + 100 + TAG_BYTES;
@@ -373,9 +377,22 @@ mod tests {
         let intent = fx.state.join("retire/op1.intent");
         fs::copy(&intent, other.join("retire/op1.intent")).unwrap();
         let copied = RetireScope::new(&power(&fx.output), &power(&other), target("cache", "op1"));
-        assert!(is_conflict(&copied.unwrap().recover().unwrap_err()));
+        let copied = copied.unwrap();
+        let entries = || names(&other.join("retire"));
+        let deferred = copied.recover().unwrap_err();
+        assert!(matches!(deferred, RetireError::Deferred(_)), "{deferred:?}");
+        assert_eq!(entries(), ["op1.intent"]);
+        fs::copy(
+            fx.state.join("retire/op1.lock"),
+            other.join("retire/op1.lock"),
+        )
+        .unwrap();
+        assert!(is_conflict(&copied.recover().unwrap_err()));
+        assert_eq!(entries(), ["op1.intent", "op1.lock"]);
         assert!(fx.slot().join("tree/a.bin").exists() && intent.exists());
-        assert!(other.join("retire/op1.intent").exists());
+        let pending = fx.scope("cache").recover();
+        let removed_bytes = CACHE_BYTES;
+        assert_eq!(pending, Ok(Reclaimed::Complete { removed_bytes }));
     }
 
     #[test]

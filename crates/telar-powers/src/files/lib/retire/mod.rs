@@ -5,11 +5,11 @@ mod tree;
 #[path = "retire_test.rs"]
 mod tests;
 
-use self::receipt::{COMPLETE, CONFLICT, DETACHED, DRAINED, PREPARED, Phase, Receipt, StateDir};
+use self::receipt::{COMPLETE, CONFLICT, CREATE, DETACHED, DRAINED, PREPARED, Receipt, StateDir};
 use self::tree::{Census, Drain, Ident, Node, TAG, open_dir, tag_ident, walk};
 use super::FilesPower;
 use super::remove::{dir_names, open_root_no_follow};
-use rustix::fs::{AtFlags, Mode, RenameFlags, fsync, mkdirat, renameat_with, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, fsync, mkdirat, renameat_with, unlinkat};
 use rustix::io::Errno;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -127,10 +127,11 @@ impl RetireScope {
         let Some(state) = StateDir::find(&self.state)? else {
             return Ok(Reclaimed::Absent);
         };
-        if state.read(operation)?.is_none() {
+        let lock = state.lock(operation, OFlags::empty());
+        if lock.is_err() && state.read(operation)?.is_none() {
             return Ok(Reclaimed::Absent);
         }
-        let lock = state.lock(operation)?;
+        let lock = lock?;
         let Some(receipt) = state.read(operation)? else {
             return Ok(Reclaimed::Absent);
         };
@@ -202,7 +203,7 @@ impl RetireSelection {
         if state.as_ref().map(ids) != Some(ids(&self.state)) {
             return Err(conflict("the retirement state changed after selection"));
         }
-        let lock = self.state.lock(&self.scope.target.operation)?;
+        let lock = self.state.lock(&self.scope.target.operation, CREATE)?;
         let (slot, receipt) = self.prepare()?;
         let root = self.pins.root.try_clone().map_err(io_error)?;
         let mut work = self.scope.work(self.state, root, receipt, lock);
@@ -273,7 +274,7 @@ impl Work {
         self.advance(DETACHED)
     }
 
-    fn advance(&mut self, phase: Phase) -> Checked<()> {
+    fn advance(&mut self, phase: u8) -> Checked<()> {
         let mut next = self.receipt.clone();
         next.phase = phase;
         self.state.publish(&next, RenameFlags::empty())?;
@@ -421,9 +422,7 @@ fn step(dir: &OwnedFd, part: &str, mount: u64) -> Checked<(OwnedFd, Node)> {
 
 fn check_text(text: &str, max: usize) -> Checked<()> {
     if text.is_empty() || text.len() > max || text.chars().any(char::is_control) {
-        return Err(invalid(format!(
-            "{text:?} must be 1 to {max} bytes without controls"
-        )));
+        return Err(invalid(format!("{text:?} needs 1 to {max} plain bytes")));
     }
     Ok(())
 }
