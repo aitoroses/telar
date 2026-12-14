@@ -1,4 +1,5 @@
 use super::config::is_valid_shared_cache_name;
+use super::disk::canonical_seat_id;
 use core::cmp::Ordering;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,7 +87,7 @@ impl DisposableCache {
     #[must_use]
     pub fn capture_seat(&self, concrete: &str) -> Option<SeatId> {
         let (before, after) = self.path.split_once(SEAT_TOKEN)?;
-        canonical_seat(concrete.strip_prefix(before)?.strip_suffix(after)?)
+        canonical_seat_id(concrete.strip_prefix(before)?.strip_suffix(after)?)
     }
 
     fn physical(&self) -> Vec<Part> {
@@ -123,7 +124,7 @@ impl Part {
             | (Self::Seat { prefix, suffix }, Self::Literal(text)) => text
                 .strip_prefix(prefix.as_str())
                 .and_then(|rest| rest.strip_suffix(suffix.as_str()))
-                .and_then(canonical_seat)
+                .and_then(canonical_seat_id)
                 .is_some(),
             (
                 Self::Seat {
@@ -137,15 +138,6 @@ impl Part {
             ) => SeatPattern::new(p1, s1).meets(&SeatPattern::new(p2, s2)),
         }
     }
-}
-
-fn canonical_seat(middle: &str) -> Option<SeatId> {
-    let digits = middle.strip_prefix("s-")?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let seat = SeatId::from_counter(digits.parse().ok()?);
-    (seat.as_str() == middle).then_some(seat)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

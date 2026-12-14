@@ -182,6 +182,26 @@
               "overBudget": { "type": "boolean" }
             }
           },
+          "diskLowerBound": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "totalBytesAtLeast",
+              "shareBytes",
+              "stateBytesAtLeast",
+              "budgetBytes",
+              "overBudget",
+              "reason"
+            ],
+            "properties": {
+              "totalBytesAtLeast": { "type": "integer", "minimum": 0 },
+              "shareBytes": { "type": "integer", "minimum": 0 },
+              "stateBytesAtLeast": { "type": "integer", "minimum": 0 },
+              "budgetBytes": { "type": "integer", "minimum": 1 },
+              "overBudget": { "enum": [true, null] },
+              "reason": { "const": "seat temporary data unreadable" }
+            }
+          },
           "inbox": {
             "type": "array",
             "items": {
@@ -201,7 +221,23 @@
               }
             }
           }
-        }
+        },
+        "oneOf": [
+          {
+            "required": ["disk"],
+            "properties": { "diskLowerBound": { "type": "null", "const": true } }
+          },
+          {
+            "required": ["diskLowerBound"],
+            "properties": { "disk": { "type": "null", "const": true } }
+          },
+          {
+            "properties": {
+              "disk": { "type": "null", "const": true },
+              "diskLowerBound": { "type": "null", "const": true }
+            }
+          }
+        ]
       }
     },
     "yourTurn": {

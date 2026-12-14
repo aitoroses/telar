@@ -2,10 +2,11 @@ use super::cancelled::shown_state;
 use super::lib::{CaseAgeInput, case_age, iso};
 use crate::doc::StatusHeldDoc;
 use crate::doc::{
-    CasesScope, DiskUsageDoc, StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc,
-    StatusErrorDoc, StatusIdleDoc, StatusInboxItemDoc, StatusInstanceDoc, StatusPinnedDoc,
-    StatusRotatedDoc, StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc,
-    StatusUnobservableDoc, StatusWaitingDoc, StatusYourTurnDoc,
+    CasesScope, DiskLowerBoundDoc, DiskUsageDoc, LowerBoundOverBudget, StatusActionableDoc,
+    StatusCheckDoc, StatusCheckErrorDoc, StatusDiskDoc, StatusDoc, StatusErrorDoc, StatusIdleDoc,
+    StatusInboxItemDoc, StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc, StatusRunnerErrorDoc,
+    StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc, StatusUnobservableDoc, StatusWaitingDoc,
+    StatusYourTurnDoc,
 };
 use std::collections::BTreeSet;
 use telar_core::case::{CasePhase, CaseSnapshot, MissingNeed, ReplayedWorld};
@@ -48,12 +49,28 @@ pub struct StatusCaseInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskInput {
+    Complete(DiskUsageInput),
+    LowerBound(DiskLowerBoundInput),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskUsageInput {
     pub total_bytes: u64,
     pub share_bytes: u64,
     pub state_bytes: u64,
     pub budget_bytes: u64,
     pub over_budget: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskLowerBoundInput {
+    pub total_bytes_at_least: u64,
+    pub share_bytes: u64,
+    pub state_bytes_at_least: u64,
+    pub budget_bytes: u64,
+    pub over_budget: LowerBoundOverBudget,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,7 +93,7 @@ pub struct StatusInstanceInput {
     pub rotated_seats: Vec<StatusRotatedDoc>,
     pub held_seats: Vec<StatusHeldDoc>,
     pub checks: Option<Vec<StatusCheckDoc>>,
-    pub disk: Option<DiskUsageInput>,
+    pub disk: Option<DiskInput>,
     pub inbox: Vec<StatusInboxItemDoc>,
     pub cases: Vec<StatusCaseInput>,
 }
@@ -370,12 +387,22 @@ fn build_instance_doc(inst: &StatusInstanceInput, now: TimestampMs) -> StatusIns
         rotated_seats: inst.rotated_seats.clone(),
         held_seats: inst.held_seats.clone(),
         checks: inst.checks.clone(),
-        disk: inst.disk.as_ref().map(|d| DiskUsageDoc {
-            total_bytes: d.total_bytes,
-            share_bytes: d.share_bytes,
-            state_bytes: d.state_bytes,
-            budget_bytes: d.budget_bytes,
-            over_budget: d.over_budget,
+        disk: inst.disk.as_ref().map(|disk| match disk {
+            DiskInput::Complete(d) => StatusDiskDoc::Disk(DiskUsageDoc {
+                total_bytes: d.total_bytes,
+                share_bytes: d.share_bytes,
+                state_bytes: d.state_bytes,
+                budget_bytes: d.budget_bytes,
+                over_budget: d.over_budget,
+            }),
+            DiskInput::LowerBound(lb) => StatusDiskDoc::DiskLowerBound(DiskLowerBoundDoc {
+                total_bytes_at_least: lb.total_bytes_at_least,
+                share_bytes: lb.share_bytes,
+                state_bytes_at_least: lb.state_bytes_at_least,
+                budget_bytes: lb.budget_bytes,
+                over_budget: lb.over_budget,
+                reason: lb.reason.clone(),
+            }),
         }),
         inbox: inst.inbox.clone(),
     }
