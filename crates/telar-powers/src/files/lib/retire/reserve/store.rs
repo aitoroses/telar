@@ -26,9 +26,16 @@ const RW: OFlags = OFlags::RDWR
     .union(OFlags::CLOEXEC);
 const OWNER_RW: Mode = Mode::RUSR.union(Mode::WUSR);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Share {
+    Shared,
+    Exclusive,
+}
+
 #[derive(Debug)]
 pub(super) struct Txn {
-    dir: OwnedFd,
+    pub(super) dir: OwnedFd,
+    pub(super) mount: u64,
     control: File,
     slots: [File; 2],
     active: usize,
@@ -84,6 +91,7 @@ pub(super) fn create(state: &FilesPower, instance: &str) -> Checked<Anchor> {
     let state = State::default();
     let mut txn = Txn {
         dir,
+        mount: node.mount,
         control,
         slots,
         active: 1,
@@ -104,7 +112,7 @@ pub(super) fn begin(owner: &Reservations) -> Checked<Txn> {
         return Err(Rejected("the reservation state was replaced"));
     }
     let control = expect(&dir, CONTROL, node.mount, anchor.files[1])?;
-    lock(&control)?;
+    lock(&control, Share::Exclusive)?;
     still(&dir, CONTROL, &control)?;
     let first = expect(&dir, SLOTS[0], node.mount, anchor.files[2])?;
     let slots = [first, expect(&dir, SLOTS[1], node.mount, anchor.files[3])?];
@@ -125,6 +133,7 @@ pub(super) fn begin(owner: &Reservations) -> Checked<Txn> {
     let state = State::decode(&raw, anchor, revision)?;
     Ok(Txn {
         dir,
+        mount: node.mount,
         control,
         slots,
         active,
@@ -160,6 +169,21 @@ impl Txn {
         fsync(&self.dir)?;
         (self.active, self.revision) = (next, revision);
         Ok(())
+    }
+
+    pub(super) fn lock_file(&self, name: &str) -> Checked<Ident> {
+        match make(&self.dir, name) {
+            Ok(file) => Ok(Node::of(&file)?.ident),
+            Err(Errno::EXIST) => open_private(&self.dir, name, self.mount).map(|(_, id)| id),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub(super) fn hold(&self, name: &str, lock_id: Ident, share: Share) -> Checked<File> {
+        let file = expect(&self.dir, name, self.mount, lock_id)?;
+        lock(&file, share)?;
+        still(&self.dir, name, &file)?;
+        Ok(file)
     }
 }
 
@@ -197,8 +221,12 @@ fn still(dir: &OwnedFd, name: &str, file: &File) -> Checked<()> {
     Ok(())
 }
 
-fn lock(file: &File) -> Checked<()> {
-    match file.try_lock() {
+fn lock(file: &File, share: Share) -> Checked<()> {
+    let got = match share {
+        Share::Shared => file.try_lock_shared(),
+        Share::Exclusive => file.try_lock(),
+    };
+    match got {
         Ok(()) => Ok(()),
         Err(TryLockError::WouldBlock) => Err(Deferred("a reservation is held elsewhere")),
         Err(TryLockError::Error(err)) => Err(err.into()),

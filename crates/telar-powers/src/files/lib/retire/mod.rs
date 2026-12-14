@@ -6,7 +6,10 @@ mod reserve;
 mod tests;
 
 use self::census::{Census, Ident, Node, Pinned, ancestry, open_dir, open_tag};
-pub use self::reserve::{Anchor, Binding, Observed, Pending, Reservations, ReservedPath};
+pub use self::reserve::{
+    Anchor, Attempt, Binding, CacheUse, Handoff, Observed, Outcome, Pending, Reservations, Reserve,
+    ReservedPath,
+};
 use super::FilesPower;
 use super::remove::open_root_no_follow;
 use RetireError::{Conflict, Deferred, Invalid, Rejected};

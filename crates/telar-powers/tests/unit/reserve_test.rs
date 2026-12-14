@@ -2,8 +2,9 @@ use super::super::census::Ident;
 use super::codec::{Dec, Enc};
 use super::state::{PathRow, State};
 use super::store::{STOP, begin};
-use super::{Anchor, Binding, Pending, Reservations, ReservedPath};
+use super::{Anchor, Attempt, Binding, Outcome, Pending, Reservations, Reserve, ReservedPath};
 use crate::files::{FilesPower, RetireError};
+use core::fmt::Debug;
 use std::fs::{self, OpenOptions, Permissions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -336,4 +337,99 @@ fn records_are_bounded_digested_and_exact() {
         Anchor::from_bytes(&bytes),
         Err(RetireError::Rejected(_))
     ));
+}
+
+fn out_set(out: &Path, paths: &[&str]) -> Vec<Reserve> {
+    let item = |relative: &&str| Reserve {
+        out: power(out),
+        key: "k".to_owned(),
+        relative: (*relative).to_owned(),
+    };
+    paths.iter().map(item).collect()
+}
+
+fn attempt(id: &str) -> Attempt {
+    Attempt {
+        seat: "s-1".to_owned(),
+        purpose: "hold".to_owned(),
+        id: id.to_owned(),
+    }
+}
+
+fn stopped<T: Debug>(point: &'static str, run: impl FnOnce() -> Result<T, RetireError>) {
+    STOP.set(point);
+    let result = run();
+    STOP.set("");
+    assert_eq!(result.unwrap_err(), RetireError::Io(point.to_owned()));
+}
+
+fn lock_inodes(state: &Path) -> Vec<u64> {
+    let locks = listing(state)
+        .into_iter()
+        .filter(|r| r.0.starts_with("path-"));
+    locks.map(|r| r.1).collect()
+}
+
+#[test]
+fn an_enrollment_stopped_after_its_lock_file_adopts_that_inode_on_retry() {
+    let (state, owner, anchor) = enrolled("reserve-stop-lock");
+    let out = scratch("reserve-stop-lock-out").unwrap();
+    stopped("lock-created", || owner.extend(&out_set(&out, &["a"])));
+    let orphan = lock_inodes(&state);
+    assert_eq!(
+        (orphan.len(), observed(&state, &anchor).1),
+        (1, State::default())
+    );
+    owner.extend(&out_set(&out, &["a"])).unwrap();
+    assert_eq!(lock_inodes(&state), orphan);
+    assert_eq!(observed(&state, &anchor).1.paths[0].lock.1, orphan[0]);
+}
+
+#[test]
+fn a_use_stopped_before_its_record_grants_nothing_and_releases_its_locks() {
+    let (state, owner, anchor) = enrolled("reserve-stop-use");
+    let out = scratch("reserve-stop-use-out").unwrap();
+    owner.extend(&out_set(&out, &["a", "b"])).unwrap();
+    let (revision, before) = observed(&state, &anchor);
+    for point in ["slot-written", "slot-synced"] {
+        stopped(point, || {
+            owner.try_use(&out_set(&out, &["a", "b"]), &attempt("t1"))
+        });
+        assert_eq!(observed(&state, &anchor), (revision, before.clone()));
+    }
+    let handoff = owner
+        .try_handoff(&out_set(&out, &["a", "b"]), "op1")
+        .unwrap();
+    let seen = owner.observe().unwrap();
+    stopped("slot-synced", || {
+        handoff.resolve(&seen, Outcome::Transferred)
+    });
+    let pending = owner.observe().unwrap();
+    assert_eq!(pending.pending().len(), 1);
+    assert_eq!(pending.state.paths[0].generation, 0);
+    owner
+        .resolve(&pending, "op1", Outcome::Transferred)
+        .unwrap();
+    let after = owner.observe().unwrap();
+    assert_eq!(
+        (after.pending(), after.state.paths[1].generation),
+        (&[][..], 1)
+    );
+}
+
+#[test]
+fn a_clear_stopped_before_its_record_keeps_the_binding() {
+    let (state, owner, anchor) = enrolled("reserve-stop-clear");
+    let out = scratch("reserve-stop-clear-out").unwrap();
+    owner.extend(&out_set(&out, &["a"])).unwrap();
+    drop(
+        owner
+            .try_use(&out_set(&out, &["a"]), &attempt("t1"))
+            .unwrap(),
+    );
+    let seen = owner.observe().unwrap();
+    stopped("slot-synced", || owner.clear(&seen, "t1"));
+    assert_eq!(observed(&state, &anchor).1.uses.len(), 1);
+    owner.clear(&seen, "t1").unwrap();
+    assert_eq!(observed(&state, &anchor).1.uses, []);
 }

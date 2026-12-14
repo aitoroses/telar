@@ -34,6 +34,24 @@ pub(super) fn fold(root: &str, relative: &str) -> (String, String) {
     (root.to_ascii_lowercase(), relative.to_ascii_lowercase())
 }
 
+impl PathRow {
+    pub(super) fn reserved(&self) -> ReservedPath {
+        let (root, relative) = (self.root.clone(), self.relative.clone());
+        ReservedPath {
+            root,
+            relative,
+            generation: self.generation,
+        }
+    }
+
+    pub(super) fn parent(&self) -> &[Ident] {
+        let parts = self.relative.split('/').count();
+        self.chain
+            .get(..parts.saturating_sub(1))
+            .unwrap_or(&self.chain)
+    }
+}
+
 impl State {
     pub(super) fn row(&self, path: &ReservedPath) -> Checked<usize> {
         let at = |row: &PathRow| row.root == path.root && row.relative == path.relative;
