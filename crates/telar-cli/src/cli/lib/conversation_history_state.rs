@@ -678,10 +678,9 @@ impl Stream {
         let woke = self.watch.as_ref().is_some_and(FileDirty::take);
         self.idle = self.idle.saturating_add(1);
         let draining = self.validated_stamp.size() > self.known_end() || self.tail_spill.is_some();
-        let stamp_moved = self.incomplete.is_some_and(|w| {
-            self.at
-                .stamp()
-                .is_some_and(|st| st != w.stamp || st.size() > w.end)
+        let stamp_moved = self.at.stamp().is_some_and(|st| {
+            st != self.validated_stamp
+                && (st.size() > self.known_end() || self.incomplete.is_some_and(|w| st != w.stamp))
         });
         let periodic = self.idle >= POLL && !draining && self.pending.is_empty();
         if self.pending.len() < UPSERT_TURN_ITEMS && (woke || periodic || draining || stamp_moved) {
