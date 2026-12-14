@@ -6,10 +6,10 @@ use super::conversation_delivery::{
     FOCUS_MS, KeyValidity, OperatorCheck, Peer, WitnessMode, check_operator_locked,
     finish_aborted_operator, peer_key_valid, peer_perms_valid,
 };
-use super::conversation_endpoint::{ConversationEndpoint, Page, Paged};
+use super::conversation_endpoint::{ConversationEndpoint, Page, Paged, WitnessStatus};
 use super::conversation_lifecycle::{
-    AckMatch, ClientPhase, FocusPhase, PageKind, Stage, StreamOwner, Waiter, catchup_match,
-    clear_focus_slot, lock_perms, retire_peer_focus,
+    AckMatch, AckPump, ClientPhase, FocusPhase, PageKind, Stage, StreamOwner, Waiter,
+    catchup_match, clear_focus_slot, lock_perms, retire_peer_focus, set_focus_verifying_ack,
 };
 use super::home::files_for_dir;
 use core::time::Duration;
@@ -438,7 +438,11 @@ pub(super) fn run_ack(
             owner,
             op_id,
             focus_req,
-        } => resolve_focus_ack(ep, (id, clock), peer, (&binding, owner, op_id, &focus_req)),
+        } => {
+            set_focus_verifying_ack(peer, op_id, &focus_req, AckPump::Defer);
+            let _ =
+                step_focus_ack_verify(ep, (id, clock), peer, (&binding, owner, op_id, &focus_req));
+        }
         AckMatch::None => {
             ep.counters.ack_refused = ep.counters.ack_refused.saturating_add(1);
             ep.reply_error(peer, request, "REFUSED");
@@ -452,24 +456,14 @@ enum FocusPrep {
     Rejected,
 }
 
-fn decide_focus_ack(
+fn decide_focus_ack_locked(
     ep: &mut ConversationEndpoint,
     (client_id, clock): (u64, &dyn Clock),
     (peer, op): (&Peer, &Peer),
     (binding, owner, focus_req): (&Binding, StreamOwner, &str),
+    prep: FocusPrep,
 ) -> FocusDecision {
     let (client_key, op_key) = (peer_key_valid(ep, peer), peer_key_valid(ep, op));
-    let prep = if ep.source.prepare_focus_commit(binding, owner, focus_req) {
-        FocusPrep::Ready
-    } else {
-        FocusPrep::Rejected
-    };
-    #[cfg(test)]
-    ep.fire_seam(
-        super::conversation_lifecycle::DeliverySeamPoint::AckPrepared,
-        super::conversation_lifecycle::SeamKind::Focus,
-        0,
-    );
     let live = ep.live.clone();
     let live_guard = live.as_ref().map(|l| lock_perms(l));
     let perms = live_guard.as_deref();
@@ -515,28 +509,61 @@ fn commit_locked_focus(
     }
 }
 
-fn resolve_focus_ack(
+fn ack_peers_still_live(
+    ep: &ConversationEndpoint,
+    peer: &Peer,
+    op: &Peer,
+    (client_id, owner, focus_req): (u64, StreamOwner, &str),
+    clock: &dyn Clock,
+) -> bool {
+    let client_ok = !peer.dead && ep.peer_authorized(peer) && !peer.io.has_hangup().unwrap_or(true);
+    let op_ok = check_operator_locked(
+        ep,
+        None,
+        op,
+        (client_id, owner, focus_req),
+        (peer_key_valid(ep, op), clock),
+    ) == OperatorCheck::Ready;
+    client_ok && op_ok
+}
+
+pub(super) fn step_focus_ack_verify(
     ep: &mut ConversationEndpoint,
     (client_id, clock): (u64, &dyn Clock),
     peer: &mut Peer,
     (binding, owner, op_id, focus_req): (&Binding, StreamOwner, u64, &str),
-) {
-    clear_focus_slot(peer, owner, focus_req);
+) -> usize {
     let Some(mut op) = ep.peers.remove(&op_id) else {
+        clear_focus_slot(peer, owner, focus_req);
         ep.source.abort_focus(binding, owner, focus_req);
         ep.counters.focus_aborted = ep.counters.focus_aborted.saturating_add(1);
         ep.counters.ack_refused = ep.counters.ack_refused.saturating_add(1);
         ep.reply_error(peer, focus_req, "REFUSED");
-        return;
+        return 1;
     };
-    let decision = decide_focus_ack(
+    let prep = if ack_peers_still_live(ep, peer, &op, (client_id, owner, focus_req), clock) {
+        match ep.source.prepare_focus_commit(binding, owner, focus_req) {
+            WitnessStatus::Pending => {
+                ep.peers.insert(op_id, op);
+                return 1;
+            }
+            WitnessStatus::Valid => FocusPrep::Ready,
+            WitnessStatus::Invalid => FocusPrep::Rejected,
+        }
+    } else {
+        FocusPrep::Rejected
+    };
+    clear_focus_slot(peer, owner, focus_req);
+    let decision = decide_focus_ack_locked(
         ep,
         (client_id, clock),
         (peer, &op),
         (binding, owner, focus_req),
+        prep,
     );
     apply_focus_decision(ep, peer, &mut op, focus_req, decision);
     ep.peers.insert(op_id, op);
+    1
 }
 
 fn finish_refused_focus(

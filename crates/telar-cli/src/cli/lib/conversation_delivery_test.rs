@@ -256,12 +256,16 @@ mod tests {
         panic!("peer did not reach EOF");
     }
 
+    type PrepareHook =
+        Arc<dyn Fn() -> super::super::conversation_endpoint::WitnessStatus + Send + Sync>;
+
     #[derive(Default)]
     struct ScriptState {
         upserts: VecDeque<(Value, Value)>,
         committed: usize,
         aborted: usize,
         releases: usize,
+        prepare_hook: Option<PrepareHook>,
     }
 
     struct ScriptSource(Arc<Mutex<ScriptState>>);
@@ -285,6 +289,19 @@ mod tests {
                 ],
                 complete: true,
             })
+        }
+
+        fn prepare_focus_commit(
+            &mut self,
+            _: &Binding,
+            _: StreamOwner,
+            _: &str,
+        ) -> super::super::conversation_endpoint::WitnessStatus {
+            let hook = self.0.lock().unwrap().prepare_hook.clone();
+            hook.map_or(
+                super::super::conversation_endpoint::WitnessStatus::Valid,
+                |h| h(),
+            )
         }
 
         fn commit_focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> bool {
@@ -710,9 +727,16 @@ mod tests {
         verify_exact_prefix_mode("prf-cls-gap-clean", "gap", None);
     }
 
+    fn encode_expected_focus_frame(binding_val: &Value) -> Vec<u8> {
+        let binding: Binding = serde_json::from_value(binding_val.clone()).unwrap();
+        let body = json!({ "requestId": "placeholder" });
+        let mut dec = super::super::conversation_wire::Decoder::load().unwrap();
+        let line = dec.encode(&binding, "focus", &body).unwrap();
+        format!("{line}\n").into_bytes()
+    }
+
     fn verify_operator_eof_preserves_unstarted_focus() {
         let mut ctx = setup_exact_prefix_ep("prf-cls-op-zero");
-        let base_len = ctx.base_prefix.len();
         ctx.ep.set_client_write_block(WriteBlock::BlockAlways);
         let mut op = RawSock::connect(ctx.ep.socket());
         handshake_ep(
@@ -727,7 +751,10 @@ mod tests {
         ctx.ep.set_client_write_block(WriteBlock::Open);
         let _ = ctx.ep.turn_clock(&ctx.clock);
         let _ = ctx.ui.pull();
-        assert_eq!(ctx.ui.raw.len(), base_len);
+        assert_eq!(
+            ctx.ui.raw, ctx.base_prefix,
+            "operator EOF before first focus write must leave raw buffer equal to base"
+        );
         assert_eq!(ctx.st.lock().unwrap().aborted, 1);
 
         ctx.st.lock().unwrap().upserts.push_back((
@@ -751,6 +778,7 @@ mod tests {
     fn proof_closing_exact_prefix_operator_eof_after_short_focus_write() {
         let mut ctx = setup_exact_prefix_ep("prf-cls-op-part");
         let base_len = ctx.base_prefix.len();
+        let focus_bytes = encode_expected_focus_frame(&ctx.ui.binding);
         ctx.ep.set_client_write_block(WriteBlock::BlockAlways);
         let mut op = RawSock::connect(ctx.ep.socket());
         handshake_ep(
@@ -781,10 +809,11 @@ mod tests {
         ctx.ep.set_client_write_block(WriteBlock::Open);
         let _ = ctx.ep.turn_clock(&ctx.clock);
         let actual = drain_to_eof_ep(&mut ctx.ep, &ctx.clock, &mut ctx.ui);
+        let mut expected = ctx.base_prefix.clone();
+        expected.extend_from_slice(&focus_bytes[..24]);
         assert_eq!(
-            actual.len(),
-            base_len.saturating_add(24),
-            "operator EOF after 24-byte short focus write must cut at exact 24 bytes"
+            actual, expected,
+            "operator EOF after 24-byte short focus write must equal exact base + first 24 focus bytes"
         );
         assert_eq!(ctx.st.lock().unwrap().aborted, 1);
         assert_eq!(ctx.st.lock().unwrap().committed, 0);
@@ -812,9 +841,25 @@ mod tests {
         let root = scratch(tag).unwrap();
         let sock_dir = socket_dir(tag).unwrap();
         let creds = setup_creds(&root);
-        let st = Arc::new(Mutex::new(ScriptState::default()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let rx = Arc::new(Mutex::new(release_rx));
+        let stage = Arc::new(AtomicU8::new(0));
+        let st = Arc::new(Mutex::new(ScriptState {
+            prepare_hook: Some(Arc::new(move || {
+                if stage
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let _sent = entered_tx.send(());
+                    let _recvd = rx.lock().unwrap().recv();
+                }
+                super::super::conversation_endpoint::WitnessStatus::Valid
+            })),
+            ..ScriptState::default()
+        }));
         let auth = auth_seats(&[(SEAT1, "gen-1")]);
-        let mut ep = ConversationEndpoint::open(
+        let ep = ConversationEndpoint::open(
             &sock_dir,
             &creds,
             auth.clone(),
@@ -822,21 +867,6 @@ mod tests {
         )
         .unwrap();
         let sock_path = ep.socket().to_path_buf();
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let rx = Arc::new(Mutex::new(release_rx));
-        let stage = Arc::new(AtomicU8::new(0));
-        ep.set_delivery_seam(Some(Arc::new(move |point, kind, _| {
-            if point == DeliverySeamPoint::AckPrepared
-                && kind == SeamKind::Focus
-                && stage
-                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                let _sent = entered_tx.send(());
-                let _recvd = rx.lock().unwrap().recv();
-            }
-        })));
         let clock = Box::new(SharedManualClock(Arc::new(Mutex::new(1_000))));
         let svc = Arc::new(ConversationService::start(Box::new(ep), clock).unwrap());
         svc.offer(auth);

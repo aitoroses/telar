@@ -43,8 +43,8 @@ pub trait SnapshotSource: Send {
     fn next(&mut self, binding: &Binding, owner: StreamOwner, from: &Value) -> Paged {
         self.page(binding, owner, "", Some(from))
     }
-    fn prepare_focus_commit(&mut self, _: &Binding, _: StreamOwner, _: &str) -> bool {
-        true
+    fn prepare_focus_commit(&mut self, _: &Binding, _: StreamOwner, _: &str) -> WitnessStatus {
+        WitnessStatus::Valid
     }
     fn commit_focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> bool {
         true
@@ -92,7 +92,6 @@ pub(super) enum SeamKind {
 pub(super) enum DeliverySeamPoint {
     AfterPreflight,
     AfterLockedValidation,
-    AckPrepared,
 }
 
 #[cfg(test)]
@@ -335,6 +334,12 @@ pub(super) struct Proving {
     pub(super) challenge: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AckPump {
+    Defer,
+    Ready,
+}
+
 pub(super) enum FocusPhase {
     PendingSnapshot {
         operator: u64,
@@ -351,6 +356,11 @@ pub(super) enum FocusPhase {
         cursor: Value,
         end: u64,
     },
+    VerifyingAck {
+        operator: u64,
+        request: String,
+        pump: AckPump,
+    },
 }
 
 impl FocusPhase {
@@ -358,7 +368,8 @@ impl FocusPhase {
         match self {
             Self::PendingSnapshot { request, .. }
             | Self::Paging { request, .. }
-            | Self::AwaitAck { request, .. } => request,
+            | Self::AwaitAck { request, .. }
+            | Self::VerifyingAck { request, .. } => request,
         }
     }
 
@@ -366,7 +377,8 @@ impl FocusPhase {
         match self {
             Self::PendingSnapshot { operator, .. }
             | Self::Paging { operator, .. }
-            | Self::AwaitAck { operator, .. } => *operator,
+            | Self::AwaitAck { operator, .. }
+            | Self::VerifyingAck { operator, .. } => *operator,
         }
     }
 }
@@ -506,6 +518,13 @@ pub(super) enum StepAction {
         op_id: u64,
         request: String,
     },
+    FocusAckVerify {
+        binding: Binding,
+        owner: StreamOwner,
+        op_id: u64,
+        request: String,
+        pump: AckPump,
+    },
     Page {
         binding: Binding,
         owner: StreamOwner,
@@ -542,6 +561,17 @@ fn next_focus_action(binding: &Binding, owner: StreamOwner, f: &FocusPhase) -> O
             kind: PageKind::Focus,
         }),
         FocusPhase::AwaitAck { .. } => None,
+        FocusPhase::VerifyingAck {
+            operator,
+            request,
+            pump,
+        } => Some(StepAction::FocusAckVerify {
+            binding: binding.clone(),
+            owner,
+            op_id: *operator,
+            request: request.clone(),
+            pump: *pump,
+        }),
     }
 }
 
@@ -702,6 +732,18 @@ fn set_focus_phase(c: &mut Client, (op_id, request): (u64, &str), cursor: Value,
             cursor,
         },
     });
+}
+
+pub(super) fn set_focus_verifying_ack(peer: &mut Peer, op_id: u64, request: &str, pump: AckPump) {
+    if let Stage::Client(c) = &mut peer.stage
+        && let ClientPhase::Ready { focus, .. } = &mut c.phase
+    {
+        *focus = Some(FocusPhase::VerifyingAck {
+            operator: op_id,
+            request: request.to_owned(),
+            pump,
+        });
+    }
 }
 
 pub(super) fn clear_focus_slot(peer: &mut Peer, owner: StreamOwner, request: &str) {

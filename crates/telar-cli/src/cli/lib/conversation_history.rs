@@ -158,7 +158,7 @@ pub(super) struct NativeHistory {
     world: Option<(u64, InstallationWorld)>,
     streams: BTreeMap<StreamKey, Stream>,
     focuses: BTreeMap<FocusKey, Stream>,
-    displaced: Vec<Stream>,
+    displaced: Option<Stream>,
     clock: u64,
     metrics: HistoryMetrics,
 }
@@ -170,7 +170,7 @@ impl NativeHistory {
             world: None,
             streams: BTreeMap::new(),
             focuses: BTreeMap::new(),
-            displaced: Vec::new(),
+            displaced: None,
             clock: 0,
             metrics: HistoryMetrics {
                 proj_calls: 0,
@@ -197,9 +197,22 @@ impl NativeHistory {
             .streams
             .values()
             .chain(self.focuses.values())
+            .chain(self.displaced.iter())
             .map(Stream::retained_bytes)
             .sum();
         (self.metrics, retained)
+    }
+
+    #[cfg(test)]
+    pub(super) fn stream_and_watch_counts(&self) -> (usize, usize) {
+        let all = self
+            .streams
+            .values()
+            .chain(self.focuses.values())
+            .chain(self.displaced.iter());
+        let streams = all.clone().count();
+        let watches = all.filter(|s| s.watch.is_some()).count();
+        (streams, watches)
     }
 
     const fn tick(&mut self) -> u64 {
@@ -321,7 +334,33 @@ impl NativeHistory {
                 ResumeStep::Pending
             }
             ResumeStep::Fallback => ResumeStep::Fallback,
+            ResumeStep::YieldFallback => ResumeStep::YieldFallback,
         }
+    }
+
+    fn stage_unstepped_open(
+        &mut self,
+        binding: &Binding,
+        owner: StreamOwner,
+        request: &str,
+        k: StreamKey,
+    ) -> Paged {
+        let Ok((route, inst)) = self.route(binding) else {
+            return Paged::Unavailable;
+        };
+        let Ok(epoch) = nonce_hex() else {
+            return Paged::Unavailable;
+        };
+        let touched = self.tick();
+        let Some(s) =
+            Stream::begin_open(owner, route, (inst.0, touched), (epoch, request.to_owned()))
+        else {
+            return Paged::Unavailable;
+        };
+        self.focuses
+            .retain(|(fk, fowner, _), _| *fk != k || *fowner != owner);
+        self.streams.insert(k, s);
+        Paged::Pending
     }
 
     fn start_open(
@@ -350,6 +389,7 @@ impl NativeHistory {
     }
 
     fn evict(&mut self) {
+        self.displaced = None;
         let m = lock(&self.routes);
         let ver = m.version;
         self.focuses.retain(|_, x| x.version == ver);
@@ -403,6 +443,9 @@ impl NativeHistory {
             match self.step_resume_entry(binding, owner, request, c) {
                 ResumeStep::Ready(page) => return Paged::Ready(page),
                 ResumeStep::Pending => return Paged::Pending,
+                ResumeStep::YieldFallback => {
+                    return self.stage_unstepped_open(binding, owner, request, k);
+                }
                 ResumeStep::Fallback => {}
             }
         }
@@ -450,6 +493,49 @@ impl NativeHistory {
             Ok((OpenStep::Failed, _)) => Paged::Unavailable,
             Err(p) => p,
         }
+    }
+    fn revalidate_focus_witness(
+        &mut self,
+        binding: &Binding,
+        owner: StreamOwner,
+        req: &str,
+        ver: u64,
+    ) -> WitnessStatus {
+        let fkey = (stream_key(binding), owner, req.to_owned());
+        let Some(mut s) = self.focuses.remove(&fkey) else {
+            return WitnessStatus::Valid;
+        };
+        let st = if s.version == ver
+            && s.route.generation == binding.generation
+            && self.route_matches(binding, &s.route)
+        {
+            s.step_send_witness(&mut self.metrics)
+        } else {
+            WitnessStatus::Invalid
+        };
+        self.focuses.insert(fkey, s);
+        st
+    }
+
+    fn revalidate_stream_witness(
+        &mut self,
+        binding: &Binding,
+        owner: StreamOwner,
+        ver: u64,
+    ) -> WitnessStatus {
+        let k = stream_key(binding);
+        let Some(mut s) = self.streams.remove(&k) else {
+            return WitnessStatus::Valid;
+        };
+        let st = if s.owner != Some(owner) || s.route.generation != binding.generation {
+            WitnessStatus::Valid
+        } else if s.version == ver && self.route_matches(binding, &s.route) {
+            s.step_send_witness(&mut self.metrics)
+        } else {
+            WitnessStatus::Invalid
+        };
+        self.streams.insert(k, s);
+        st
     }
 }
 
@@ -518,25 +604,32 @@ impl SnapshotSource for NativeHistory {
         binding: &Binding,
         owner: StreamOwner,
         request: &str,
-    ) -> bool {
+    ) -> WitnessStatus {
+        let before = self.metrics.total_work_bytes();
         let k = stream_key(binding);
         let ver = lock(&self.routes).version;
         let owns = self.streams.get(&k).is_some_and(|s| {
             s.owner == Some(owner) && s.route.generation == binding.generation && s.version == ver
         });
         if !owns {
-            return false;
+            return WitnessStatus::Invalid;
         }
         let fkey = (k, owner, request.to_owned());
         let Some(mut stream) = self.focuses.remove(&fkey) else {
-            return false;
+            return WitnessStatus::Invalid;
         };
-        let ok = stream.route.generation == binding.generation
+        let status = if stream.route.generation == binding.generation
             && stream.version == ver
             && self.route_matches(binding, &stream.route)
-            && stream.verify_witness_outside_lock(&mut self.metrics);
+        {
+            stream.step_send_witness(&mut self.metrics)
+        } else {
+            WitnessStatus::Invalid
+        };
         self.focuses.insert(fkey, stream);
-        ok
+        self.metrics
+            .record_pump(self.metrics.total_work_bytes().saturating_sub(before));
+        status
     }
 
     fn commit_focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> bool {
@@ -552,26 +645,22 @@ impl SnapshotSource for NativeHistory {
             return false;
         };
         if stream.route.generation != binding.generation {
-            self.displaced.push(stream);
+            self.displaced = Some(stream);
             return false;
         }
-        if let Some(old) = self.streams.insert(k, stream) {
-            self.displaced.push(old);
-        }
+        self.displaced = self.streams.insert(k, stream);
         true
     }
 
     fn abort_focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) {
-        if let Some(old) = self
-            .focuses
-            .remove(&(stream_key(binding), owner, request.to_owned()))
-        {
-            self.displaced.push(old);
-        }
+        drop(
+            self.focuses
+                .remove(&(stream_key(binding), owner, request.to_owned())),
+        );
     }
 
     fn cleanup_displaced(&mut self) {
-        self.displaced.clear();
+        self.displaced = None;
         self.evict();
     }
 
@@ -625,41 +714,19 @@ impl SnapshotSource for NativeHistory {
         owner: StreamOwner,
         focus_req: Option<&str>,
     ) -> WitnessStatus {
-        let k = stream_key(binding);
+        let before = self.metrics.total_work_bytes();
         let ver = lock(&self.routes).version;
-        if let Some(req) = focus_req {
-            let fkey = (k, owner, req.to_owned());
-            let Some(mut s) = self.focuses.remove(&fkey) else {
-                return WitnessStatus::Valid;
-            };
-            let status = if s.version == ver
-                && s.route.generation == binding.generation
-                && self.route_matches(binding, &s.route)
-            {
-                s.step_send_witness(&mut self.metrics)
-            } else {
-                WitnessStatus::Invalid
-            };
-            self.focuses.insert(fkey, s);
-            return status;
-        }
-        let Some(mut s) = self.streams.remove(&k) else {
-            return WitnessStatus::Valid;
+        let status = match focus_req {
+            Some(req) => self.revalidate_focus_witness(binding, owner, req, ver),
+            None => self.revalidate_stream_witness(binding, owner, ver),
         };
-        if s.owner != Some(owner) || s.route.generation != binding.generation {
-            self.streams.insert(k, s);
-            return WitnessStatus::Valid;
-        }
-        let status = if s.version == ver && self.route_matches(binding, &s.route) {
-            s.step_send_witness(&mut self.metrics)
-        } else {
-            WitnessStatus::Invalid
-        };
-        self.streams.insert(k, s);
+        self.metrics
+            .record_pump(self.metrics.total_work_bytes().saturating_sub(before));
         status
     }
 
     fn release(&mut self, binding: &Binding, owner: StreamOwner) {
+        self.displaced = None;
         let (k, touched) = (stream_key(binding), self.tick());
         self.focuses
             .retain(|(fk, fowner, _), _| *fk != k || *fowner != owner);
@@ -682,6 +749,7 @@ impl SnapshotSource for NativeHistory {
     }
 
     fn prune_authority(&mut self, surfaces: &BTreeSet<String>, seats: &BTreeMap<String, String>) {
+        self.displaced = None;
         let keep = |(surf, seat): &StreamKey, s: &Stream| {
             surfaces.contains(surf) && seats.get(seat) == Some(&s.route.generation)
         };

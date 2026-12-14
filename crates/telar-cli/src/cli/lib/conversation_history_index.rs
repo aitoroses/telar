@@ -216,54 +216,258 @@ impl VerifyPass {
     }
 }
 
-pub(super) fn verify_prefix_outside_lock(
-    at: &Transcript,
-    file_id: FileIdentity,
-    target_end: u64,
-    expected_digest: &str,
-    metrics: &mut HistoryMetrics,
-) -> Option<FileStamp> {
-    let start = at.stamp()?;
-    if start.id() != file_id || start.size() < target_end || start.size() > MAX_BYTES {
-        return None;
-    }
-    let mut pass = VerifyPass::new(start, target_end);
-    loop {
-        match pass.step(at, file_id, expected_digest, metrics) {
-            VerifyOutcome::Pending => {}
-            VerifyOutcome::Verified(st) => return Some(st),
-            VerifyOutcome::Failed => return None,
-        }
+pub(super) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().into()
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct LineSpill {
+    pub(super) next: u64,
+    pub(super) buf: Vec<u8>,
+    pub(super) hasher: Sha256,
+}
+
+impl LineSpill {
+    #[cfg(test)]
+    pub(super) const fn retained_bytes(&self) -> usize {
+        self.buf.len()
     }
 }
 
-pub(super) fn read_bounded_chunk(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TrailingIncomplete {
+    pub(super) end: u64,
+    pub(super) hash: [u8; 32],
+}
+
+pub(super) struct ChunkLines {
+    pub(super) bytes: Vec<u8>,
+    pub(super) cut: usize,
+    pub(super) lines: u64,
+    pub(super) stamp: FileStamp,
+    pub(super) new_end: u64,
+    pub(super) new_hasher: Sha256,
+    pub(super) has_more_before_limit: bool,
+    pub(super) trailing_incomplete: Option<TrailingIncomplete>,
+}
+
+pub(super) enum ChunkStep {
+    Lines(ChunkLines),
+    Spilled(FileStamp),
+    Incomplete {
+        end: u64,
+        tail_hash: [u8; 32],
+        stamp: FileStamp,
+    },
+    Invalid,
+}
+
+#[derive(Clone, Copy)]
+struct SpillFinish<'a> {
+    stamp: FileStamp,
+    bytes: &'a [u8],
+    pos: usize,
+    limit: u64,
+}
+
+fn finish_spilled_lf(
+    mut sp: LineSpill,
+    fin: SpillFinish<'_>,
+    metrics: &mut HistoryMetrics,
+) -> ChunkStep {
+    let take = fin.pos.saturating_add(1);
+    let Some(seg) = fin.bytes.get(..take) else {
+        return ChunkStep::Invalid;
+    };
+    if sp.buf.len().saturating_add(seg.len()) > MAX_RECORD_BYTES {
+        return ChunkStep::Invalid;
+    }
+    sp.buf.extend_from_slice(seg);
+    sp.hasher.update(seg);
+    metrics.hash_bytes = metrics.hash_bytes.saturating_add(seg.len());
+    let new_end = sp
+        .next
+        .saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
+    let cut = sp.buf.len();
+    ChunkStep::Lines(ChunkLines {
+        bytes: sp.buf,
+        cut,
+        lines: 1,
+        stamp: fin.stamp,
+        new_end,
+        new_hasher: sp.hasher,
+        has_more_before_limit: new_end < fin.limit,
+        trailing_incomplete: None,
+    })
+}
+
+fn finish_spilled_tail(
+    mut sp: LineSpill,
+    (stamp, bytes, want, limit): (FileStamp, Vec<u8>, usize, u64),
+    spill: &mut Option<LineSpill>,
+    metrics: &mut HistoryMetrics,
+) -> ChunkStep {
+    let end = sp
+        .next
+        .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    if end >= limit || bytes.len() < want {
+        let mut h = Sha256::new();
+        h.update(&sp.buf);
+        h.update(&bytes);
+        return ChunkStep::Incomplete {
+            end,
+            tail_hash: h.finalize().into(),
+            stamp,
+        };
+    }
+    if sp.buf.len().saturating_add(bytes.len()) >= MAX_RECORD_BYTES {
+        return ChunkStep::Invalid;
+    }
+    sp.buf.extend_from_slice(&bytes);
+    sp.hasher.update(&bytes);
+    metrics.hash_bytes = metrics.hash_bytes.saturating_add(bytes.len());
+    sp.next = end;
+    *spill = Some(sp);
+    ChunkStep::Spilled(stamp)
+}
+
+fn step_spilled_chunk(
+    at: &Transcript,
+    (file_id, limit): (FileIdentity, u64),
+    sp: LineSpill,
+    spill: &mut Option<LineSpill>,
+    metrics: &mut HistoryMetrics,
+) -> ChunkStep {
+    let rem = usize::try_from(limit.saturating_sub(sp.next)).unwrap_or(CHUNK_BYTES);
+    let want = rem.min(CHUNK_BYTES);
+    if want == 0 {
+        let Some(stamp) = at.stamp().filter(|st| st.id() == file_id) else {
+            return ChunkStep::Invalid;
+        };
+        return ChunkStep::Incomplete {
+            end: sp.next,
+            tail_hash: sha256_bytes(&sp.buf),
+            stamp,
+        };
+    }
+    let Some(StampedBytes { stamp, bytes }) = at.read_range(sp.next, want, MAX_BYTES) else {
+        return ChunkStep::Invalid;
+    };
+    metrics.read_bytes = metrics.read_bytes.saturating_add(bytes.len());
+    if stamp.id() != file_id || stamp.size() < sp.next {
+        return ChunkStep::Invalid;
+    }
+    if let Some(pos) = bytes.iter().position(|b| *b == b'\n') {
+        return finish_spilled_lf(
+            sp,
+            SpillFinish {
+                stamp,
+                bytes: &bytes,
+                pos,
+                limit,
+            },
+            metrics,
+        );
+    }
+    finish_spilled_tail(sp, (stamp, bytes, want, limit), spill, metrics)
+}
+
+fn finish_fresh_lines(
+    StampedBytes { stamp, bytes }: StampedBytes,
+    (offset, limit, read_end, reached_end): (u64, u64, u64, bool),
+    (cut, lines): (usize, u64),
+    base_hasher: &Sha256,
+    metrics: &mut HistoryMetrics,
+) -> ChunkStep {
+    let Some(slice) = bytes.get(..cut) else {
+        return ChunkStep::Invalid;
+    };
+    let mut new_hasher = base_hasher.clone();
+    new_hasher.update(slice);
+    metrics.hash_bytes = metrics.hash_bytes.saturating_add(slice.len());
+    let new_end = offset.saturating_add(u64::try_from(cut).unwrap_or(u64::MAX));
+    let tail = bytes.get(cut..).unwrap_or(&[]);
+    let tail_has_nl = tail.contains(&b'\n');
+    let trailing_incomplete =
+        (!tail_has_nl && reached_end && !tail.is_empty()).then(|| TrailingIncomplete {
+            end: read_end,
+            hash: sha256_bytes(tail),
+        });
+    ChunkStep::Lines(ChunkLines {
+        bytes,
+        cut,
+        lines,
+        stamp,
+        new_end,
+        new_hasher,
+        has_more_before_limit: new_end < limit && (tail_has_nl || !reached_end),
+        trailing_incomplete,
+    })
+}
+
+fn step_fresh_chunk(
     at: &Transcript,
     file_id: FileIdentity,
-    offset: u64,
-    limit: u64,
+    (offset, limit): (u64, u64),
+    (spill, base_hasher): (&mut Option<LineSpill>, &Sha256),
     metrics: &mut HistoryMetrics,
-) -> Option<StampedBytes> {
+) -> ChunkStep {
     let rem = usize::try_from(limit.saturating_sub(offset)).unwrap_or(CHUNK_BYTES);
     let want = rem.min(CHUNK_BYTES);
-    let first = at.read_range(offset, want, MAX_BYTES)?;
-    metrics.read_bytes = metrics.read_bytes.saturating_add(first.bytes.len());
-    if first.stamp.id() != file_id || first.stamp.size() < offset {
-        return None;
+    let Some(stamped) = at.read_range(offset, want, MAX_BYTES) else {
+        return ChunkStep::Invalid;
+    };
+    metrics.read_bytes = metrics.read_bytes.saturating_add(stamped.bytes.len());
+    if stamped.stamp.id() != file_id || stamped.stamp.size() < offset {
+        return ChunkStep::Invalid;
     }
-    if !first.bytes.contains(&b'\n') && first.bytes.len() == CHUNK_BYTES && rem > CHUNK_BYTES {
-        let big_want = rem.min(MAX_RECORD_BYTES);
-        let big = at.read_range(offset, big_want, MAX_BYTES)?;
-        metrics.read_bytes = metrics.read_bytes.saturating_add(big.bytes.len());
-        if big.stamp.id() != file_id || big.stamp.size() < offset {
-            return None;
-        }
-        if !big.bytes.contains(&b'\n') && big.bytes.len() >= MAX_RECORD_BYTES {
-            return None;
-        }
-        return Some(big);
+    let read_end = offset.saturating_add(u64::try_from(stamped.bytes.len()).unwrap_or(u64::MAX));
+    let reached_end = read_end >= limit || stamped.bytes.len() < want;
+    if let Some((cut, lines)) = complete_chunk_cut(&stamped.bytes) {
+        return finish_fresh_lines(
+            stamped,
+            (offset, limit, read_end, reached_end),
+            (cut, lines),
+            base_hasher,
+            metrics,
+        );
     }
-    Some(first)
+    if reached_end {
+        return ChunkStep::Incomplete {
+            end: read_end,
+            tail_hash: sha256_bytes(&stamped.bytes),
+            stamp: stamped.stamp,
+        };
+    }
+    if stamped.bytes.len() >= MAX_RECORD_BYTES {
+        return ChunkStep::Invalid;
+    }
+    let mut hasher = base_hasher.clone();
+    hasher.update(&stamped.bytes);
+    metrics.hash_bytes = metrics.hash_bytes.saturating_add(stamped.bytes.len());
+    let stamp = stamped.stamp;
+    *spill = Some(LineSpill {
+        next: read_end,
+        buf: stamped.bytes,
+        hasher,
+    });
+    ChunkStep::Spilled(stamp)
+}
+
+pub(super) fn read_chunk_step(
+    at: &Transcript,
+    file_id: FileIdentity,
+    (offset, limit): (u64, u64),
+    (spill, base_hasher): (&mut Option<LineSpill>, &Sha256),
+    metrics: &mut HistoryMetrics,
+) -> ChunkStep {
+    if let Some(sp) = spill.take() {
+        step_spilled_chunk(at, (file_id, limit), sp, spill, metrics)
+    } else {
+        step_fresh_chunk(at, file_id, (offset, limit), (spill, base_hasher), metrics)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

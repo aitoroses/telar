@@ -7,13 +7,13 @@ use super::conversation_delivery::{
     ACCEPTS_PER_TURN, FOCUS_MS, FRAMES_PER_TURN, FlushOutcome, HANDSHAKE_MS, LINE_MS,
     MAX_HANDSHAKES, MAX_PEERS, OUT_BYTES, Peer, WitnessMode, deliver_peer,
 };
-use super::conversation_focus::{run_ack, step_focus_pending};
+use super::conversation_focus::{run_ack, step_focus_ack_verify, step_focus_pending};
 use super::conversation_host::{Authority, ConversationDriver};
 use super::conversation_lifecycle::{
-    AuthorityUpdate, Client, ClientPhase, EndpointCounters, LivePermissions, PageKind, Permissions,
-    Stage, StepAction, StreamOwner, apply_offered_page, apply_overflow_seats,
+    AckPump, AuthorityUpdate, Client, ClientPhase, EndpointCounters, LivePermissions, PageKind,
+    Permissions, Stage, StepAction, StreamOwner, apply_offered_page, apply_overflow_seats,
     deliver_activity_events, lock_perms, next_step_action, pending_route_info, retire_peer_focus,
-    retire_peer_on_shutdown,
+    retire_peer_on_shutdown, set_focus_verifying_ack,
 };
 #[cfg(test)]
 use super::conversation_lifecycle::{DeliverySeamHook, DeliverySeamPoint, SeamKind};
@@ -713,6 +713,25 @@ impl ConversationEndpoint {
                 op_id,
                 request,
             } => step_focus_pending(self, id, peer, (&binding, owner, op_id, &request), clock),
+            StepAction::FocusAckVerify {
+                binding,
+                owner,
+                op_id,
+                request,
+                pump,
+            } => {
+                if pump == AckPump::Defer {
+                    set_focus_verifying_ack(peer, op_id, &request, AckPump::Ready);
+                    1
+                } else {
+                    step_focus_ack_verify(
+                        self,
+                        (id, clock),
+                        peer,
+                        (&binding, owner, op_id, &request),
+                    )
+                }
+            }
             StepAction::Page {
                 binding,
                 owner,

@@ -283,7 +283,7 @@ mod tests {
             binding: &Binding,
             owner: StreamOwner,
             request: &str,
-        ) -> bool {
+        ) -> super::super::conversation_endpoint::WitnessStatus {
             self.inner
                 .lock()
                 .unwrap()
@@ -759,5 +759,147 @@ mod tests {
             (&file1, &cwd, &creds),
             &last_cursor,
         );
+    }
+
+    fn drain_complete_focus_snapshot(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        ui: &mut ClientSock,
+    ) -> Value {
+        for _ in 0..256 {
+            let _ = ep.turn_clock(clock);
+            let found = ui
+                .drain()
+                .1
+                .into_iter()
+                .find(|f| f["kind"] == json!("snapshot") && f["complete"] == json!(true));
+            if let Some(snap) = found {
+                return snap;
+            }
+        }
+        panic!("focus snapshot never completed");
+    }
+
+    fn drive_chunked_ack_with_sibling(
+        (ep, clock): (&mut ConversationEndpoint, &ManualClock),
+        hist: &Arc<Mutex<NativeHistory>>,
+        (op, ui2): (&mut ClientSock, &mut ClientSock),
+    ) -> (bool, bool) {
+        let (mut s2_before_focus, mut op_focused) = (false, false);
+        for _ in 0..64 {
+            let (before, _) = hist.lock().unwrap().metrics_snapshot();
+            let _ = ep.turn_clock(clock);
+            let (after, _) = hist.lock().unwrap().metrics_snapshot();
+            assert!(
+                after.read_bytes.saturating_sub(before.read_bytes) <= 262_144 + 2_048,
+                "single turn must not verify whole 479 KB prefix"
+            );
+            assert!(
+                after.hash_bytes.saturating_sub(before.hash_bytes) <= 262_144 + 2_048,
+                "single turn must not hash whole 479 KB prefix"
+            );
+            let s2_hit = ui2
+                .drain()
+                .1
+                .into_iter()
+                .any(|f| f["kind"] == json!("snapshot") && f["complete"] == json!(true));
+            let op_hit = op
+                .drain()
+                .1
+                .into_iter()
+                .any(|f| f == json!({ "result": "FOCUSED" }));
+            if s2_hit && !op_focused {
+                s2_before_focus = true;
+            }
+            if op_hit {
+                op_focused = true;
+                break;
+            }
+        }
+        (s2_before_focus, op_focused)
+    }
+
+    fn write_two_seat_ack_fixture(routes: &Routes, dir: &Path) -> (String, PathBuf) {
+        fs::create_dir_all(dir).unwrap();
+        let cwd = dir.canonicalize().unwrap().display().to_string();
+        let (file1, file2) = (dir.join("s1.jsonl"), dir.join("s2.jsonl"));
+        let mut big = String::new();
+        for i in 0..2_048_usize {
+            big.push_str(&user_line("sess-1", &cwd, &format!("u-{i}"), "row-body"));
+            big.push('\n');
+        }
+        fs::write(&file1, big).unwrap();
+        fs::write(
+            &file2,
+            format!("{}\n", user_line("sess-2", &cwd, "u-s2", "s2-ready")),
+        )
+        .unwrap();
+        set_test_route(
+            routes,
+            SEAT1,
+            "gen-1",
+            "sess-1",
+            (&cwd, &cwd, file1.to_str().unwrap()),
+        );
+        set_test_route(
+            routes,
+            SEAT2,
+            "gen-2",
+            "sess-2",
+            (&cwd, &cwd, file2.to_str().unwrap()),
+        );
+        (cwd, file1)
+    }
+
+    #[test]
+    fn proof_delivery_ack_and_focus_endpoint_chunked_prepare_and_sibling_progress() {
+        let (root, sock_dir) = (
+            scratch("prf-ep-ack-chunk").unwrap(),
+            socket_dir("prf-ep-ack-chunk").unwrap(),
+        );
+        let (routes, creds) = install_acp_routes(&root);
+        let (cwd, file1) = write_two_seat_ack_fixture(&routes, &root.join("transcripts"));
+        let hist = Arc::new(Mutex::new(NativeHistory::new(Arc::clone(&routes))));
+        let src = Box::new(SharedHistory {
+            inner: Arc::clone(&hist),
+            hold_gen: None,
+            held: Arc::default(),
+        });
+        let auth = auth_seats(&[(SEAT1, "gen-1"), (SEAT2, "gen-2")]);
+        let mut ep = ConversationEndpoint::open(&sock_dir, &creds, auth, src).unwrap();
+        let clock = ManualClock::new(TimestampMs::new(1_000));
+        let mut ui1 = ClientSock::connect(ep.socket());
+        handshake(&mut ep, &clock, &mut ui1, ("surface", SEAT1), &creds);
+        drop(register_and_ack_all_pages(
+            &mut ep, &clock, &mut ui1, "r-1", None,
+        ));
+        let mut ui2 = ClientSock::connect(ep.socket());
+        handshake(&mut ep, &clock, &mut ui2, ("surface", SEAT2), &creds);
+        let mut op = ClientSock::connect(ep.socket());
+        handshake(&mut ep, &clock, &mut op, ("operator", SEAT1), &creds);
+        let foc = drain_complete_focus_snapshot(&mut ep, &clock, &mut ui1);
+        append_file(
+            &file1,
+            &format!(
+                "{}\n",
+                user_line("sess-1", &cwd, "u-pre-ack", "pre-ack-item")
+            ),
+        );
+        ui1.send(&ui1.frame(
+            "ack",
+            &json!({ "requestId": foc["requestId"], "cursor": foc["cursor"] }),
+        ));
+        ui2.send(&ui2.frame("register", &json!({ "requestId": "r-s2" })));
+        let (s2_before_focus, op_focused) =
+            drive_chunked_ack_with_sibling((&mut ep, &clock), &hist, (&mut op, &mut ui2));
+        assert!(op_focused && s2_before_focus);
+        assert_eq!(hist.lock().unwrap().stream_and_watch_counts(), (2, 2));
+        assert!((0..80).any(|_| {
+            let _ = ep.turn_clock(&clock);
+            ui1.drain()
+                .1
+                .into_iter()
+                .any(|f| f["kind"] == json!("upsert") && f["item"]["text"] == json!("pre-ack-item"))
+        }));
     }
 }

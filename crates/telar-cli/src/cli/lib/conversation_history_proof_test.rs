@@ -12,6 +12,7 @@ mod tests {
     use super::super::host::load_host_state;
     use super::super::host_runner_test::unresolved_launch_crash::test_cli_env;
     use serde_json::{Value, json};
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::path::{Path, PathBuf};
@@ -95,6 +96,20 @@ mod tests {
         let mut f = OpenOptions::new().append(true).open(path).unwrap();
         f.write_all(data.as_bytes()).unwrap();
         f.flush().unwrap();
+    }
+
+    fn route_seat(
+        routes: &Routes,
+        (seat, gen_str, sess): (&str, &str, &str),
+        (cwd, path): (&str, &Path),
+    ) {
+        set_test_route(
+            routes,
+            seat,
+            gen_str,
+            sess,
+            (cwd, cwd, &path.display().to_string()),
+        );
     }
 
     fn binding_for(seat: &str, gen_str: &str) -> Binding {
@@ -492,7 +507,7 @@ mod tests {
             p2,
             &format!("{}\n", user_row("s2", cwd, "u-s2-live", "s2-during-verify")),
         );
-        for _ in 0..8 {
+        for _ in 0..64 {
             let got = hist.changes(b2, StreamOwner(2)).unwrap();
             if !got.is_empty() {
                 assert_eq!(got[0].1["text"], json!("s2-during-verify"));
@@ -508,7 +523,7 @@ mod tests {
         owner: StreamOwner,
     ) -> Vec<(Value, Value)> {
         let mut out = Vec::new();
-        for _ in 0..16 {
+        for _ in 0..64 {
             out.extend(hist.changes(b, owner).unwrap());
             if !out.is_empty() {
                 break;
@@ -564,11 +579,7 @@ mod tests {
 
     #[test]
     fn proof_observation_free_and_catchup_incomplete_tail_idles_until_lf() {
-        let root = scratch("prf-idle-tail").unwrap();
-        let routes = install_acp_routes(&root);
-        let tdir = root.join("tr");
-        fs::create_dir_all(&tdir).unwrap();
-        let cwd = tdir.canonicalize().unwrap().display().to_string();
+        let (_root, routes, tdir, cwd) = setup_tr("prf-idle-tail");
         let path = tdir.join("s1.jsonl");
         let seed = format!(
             "{}\n{}\n{}\n{{",
@@ -603,5 +614,380 @@ mod tests {
         assert_eq!(delivered[0].1["text"], json!("completed-after-lf"));
         assert!(!hist.has_pending_work(&b, StreamOwner(1)));
         assert_eq!(hist.changes(&b, StreamOwner(1)).unwrap(), Vec::new());
+    }
+
+    fn drain_focus_pages(
+        hist: &mut NativeHistory,
+        b: &Binding,
+        owner: StreamOwner,
+        req: &str,
+    ) -> Page {
+        let mut p = loop {
+            match hist.focus(b, owner, req) {
+                Paged::Ready(page) => break page,
+                Paged::Pending => {}
+                Paged::Unavailable => panic!("focus unavailable for {req}"),
+            }
+        };
+        while !p.complete {
+            match hist.next(b, owner, &p.cursor) {
+                Paged::Ready(next_p) => p = next_p,
+                Paged::Pending | Paged::Unavailable => panic!("unexpected focus next"),
+            }
+        }
+        p
+    }
+
+    fn setup_tr(tag: &str) -> (telar_scratch::Scratch, Routes, PathBuf, String) {
+        let root = scratch(tag).unwrap();
+        let routes = install_acp_routes(&root);
+        let tdir = root.join("tr");
+        fs::create_dir_all(&tdir).unwrap();
+        let cwd = tdir.canonicalize().unwrap().display().to_string();
+        (root, routes, tdir, cwd)
+    }
+
+    fn verify_aborted_focuses_free_immediately(
+        hist: &mut NativeHistory,
+        b1: &Binding,
+        path: &Path,
+        cwd: &str,
+    ) {
+        drop(drain_open_page(hist, b1, StreamOwner(1), "r-open", None));
+        for i in 0..20_usize {
+            let req = format!("r-abort-{i}");
+            drop(drain_focus_pages(hist, b1, StreamOwner(1), &req));
+            hist.abort_focus(b1, StreamOwner(1), &req);
+            assert_eq!(hist.stream_and_watch_counts(), (1, 1));
+        }
+        append_str(
+            path,
+            &format!("{}\n", user_row("s1", cwd, "u-after-abort", "still-live")),
+        );
+        let got = drain_one_upsert(hist, b1, StreamOwner(1));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1["text"], json!("still-live"));
+        hist.release(b1, StreamOwner(1));
+        assert_eq!(hist.stream_and_watch_counts(), (1, 0));
+        hist.prune_authority(&BTreeSet::new(), &BTreeMap::new());
+        assert_eq!(hist.stream_and_watch_counts(), (0, 0));
+    }
+
+    fn verify_chunked_focus_ack_and_fast_path(
+        hist: &mut NativeHistory,
+        (b1, b2): (&Binding, &Binding),
+        (p1, p2): (&Path, &Path),
+        cwd: &str,
+    ) {
+        drop(drain_open_page(hist, b1, StreamOwner(1), "r-s1", None));
+        drop(drain_open_page(hist, b2, StreamOwner(2), "r-s2", None));
+        drop(drain_focus_pages(hist, b1, StreamOwner(1), "r-foc-1"));
+        append_str(
+            p1,
+            &format!(
+                "{}\n",
+                user_row("s1", cwd, "u-pre-ack", "appended-before-ack")
+            ),
+        );
+        let (mut pending_steps, mut seat2_progressed) = (0_usize, false);
+        loop {
+            let (before, _) = hist.metrics_snapshot();
+            let st = hist.prepare_focus_commit(b1, StreamOwner(1), "r-foc-1");
+            let (after, _) = hist.metrics_snapshot();
+            assert!(after.read_bytes.saturating_sub(before.read_bytes) <= 262_144);
+            assert!(after.hash_bytes.saturating_sub(before.hash_bytes) <= 262_144);
+            assert!(after.worst_pump_bytes >= after.read_bytes.saturating_sub(before.read_bytes));
+            if st == WitnessStatus::Valid {
+                break;
+            }
+            assert_eq!(st, WitnessStatus::Pending);
+            pending_steps = pending_steps.saturating_add(1);
+            if !seat2_progressed {
+                seat2_progressed = poll_seat2_once(hist, b2, p2, cwd);
+            }
+        }
+        assert!(pending_steps >= 1 && seat2_progressed);
+        assert!(hist.commit_focus(b1, StreamOwner(1), "r-foc-1"));
+        hist.cleanup_displaced();
+        assert_eq!(hist.stream_and_watch_counts(), (2, 2));
+        let got = drain_one_upsert(hist, b1, StreamOwner(1));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1["text"], json!("appended-before-ack"));
+        drop(drain_focus_pages(hist, b1, StreamOwner(1), "r-foc-fast"));
+        let (before_fast, _) = hist.metrics_snapshot();
+        assert_eq!(
+            hist.prepare_focus_commit(b1, StreamOwner(1), "r-foc-fast"),
+            WitnessStatus::Valid
+        );
+        let (after_fast, _) = hist.metrics_snapshot();
+        assert_eq!(after_fast.hash_bytes, before_fast.hash_bytes);
+        assert!(hist.commit_focus(b1, StreamOwner(1), "r-foc-fast"));
+        hist.cleanup_displaced();
+        assert_eq!(hist.stream_and_watch_counts(), (2, 2));
+    }
+
+    #[test]
+    fn proof_delivery_ack_and_focus_aborted_retention_and_chunked_prepare() {
+        let (_root, routes, tdir, cwd) = setup_tr("prf-abort-ret");
+        let p1 = tdir.join("s1.jsonl");
+        let seed = format!(
+            "{}\n{}\n{}\n",
+            user_row("s1", &cwd, "u-1", "a"),
+            user_row("s1", &cwd, "u-2", "b"),
+            user_row("s1", &cwd, "u-3", "c"),
+        );
+        fs::write(&p1, seed).unwrap();
+        set_test_route(
+            &routes,
+            SEAT1,
+            "gen-1",
+            "s1",
+            (&cwd, &cwd, &p1.display().to_string()),
+        );
+        let mut hist = NativeHistory::new(Arc::clone(&routes));
+        let b1 = binding_for(SEAT1, "gen-1");
+        verify_aborted_focuses_free_immediately(&mut hist, &b1, &p1, &cwd);
+
+        let root2 = scratch("prf-ack-chunk").unwrap();
+        let (routes2, cwd2, p_big, _) = write_scaling_fixture(&root2, 2_048);
+        let p2 = root2.join("tr/s2.jsonl");
+        fs::write(&p2, format!("{}\n", user_row("s2", &cwd2, "u-s2", "s2"))).unwrap();
+        set_test_route(
+            &routes2,
+            SEAT2,
+            "gen-2",
+            "s2",
+            (&cwd2, &cwd2, &p2.display().to_string()),
+        );
+        let mut hist2 = NativeHistory::new(Arc::clone(&routes2));
+        let (b_s1, b_s2) = (binding_for(SEAT1, "gen-1"), binding_for(SEAT2, "gen-2"));
+        verify_chunked_focus_ack_and_fast_path(&mut hist2, (&b_s1, &b_s2), (&p_big, &p2), &cwd2);
+    }
+
+    fn assert_single_turn_250k(routes: &Routes, hist: &mut NativeHistory, tdir: &Path, cwd: &str) {
+        let p3 = tdir.join("s3.jsonl");
+        let ctrl_text = "y".repeat(250_000);
+        fs::write(
+            &p3,
+            format!("{}\n", user_row("s3", cwd, "u-ctrl", &ctrl_text)),
+        )
+        .unwrap();
+        set_test_route(
+            routes,
+            SEAT1,
+            "gen-3",
+            "s3",
+            (cwd, cwd, &p3.display().to_string()),
+        );
+        let b3 = binding_for(SEAT1, "gen-3");
+        let (mc0, _) = hist.metrics_snapshot();
+        assert!(matches!(
+            hist.page(&b3, StreamOwner(3), "r-3", None),
+            Paged::Ready(_)
+        ));
+        let (mc1, _) = hist.metrics_snapshot();
+        assert!(mc1.read_bytes.saturating_sub(mc0.read_bytes) <= 262_144);
+        assert!(mc1.hash_bytes.saturating_sub(mc0.hash_bytes) <= 262_144);
+    }
+
+    #[test]
+    fn proof_bounded_work_bursts_long_split_record_stays_within_turn_budget() {
+        let (_root, routes, tdir, cwd) = setup_tr("prf-long-rec");
+        let (p1, p2) = (tdir.join("s1.jsonl"), tdir.join("s2.jsonl"));
+        fs::write(
+            &p1,
+            format!("{}\n", user_row("s1", &cwd, "u-long", &"x".repeat(300_000))),
+        )
+        .unwrap();
+        fs::write(
+            &p2,
+            format!("{}\n", user_row("s2", &cwd, "u-short", "fast")),
+        )
+        .unwrap();
+        route_seat(&routes, (SEAT1, "gen-1", "s1"), (&cwd, &p1));
+        route_seat(&routes, (SEAT2, "gen-2", "s2"), (&cwd, &p2));
+        let mut hist = NativeHistory::new(Arc::clone(&routes));
+        let (b1, b2) = (binding_for(SEAT1, "gen-1"), binding_for(SEAT2, "gen-2"));
+        let (m0, _) = hist.metrics_snapshot();
+        assert_eq!(hist.page(&b1, StreamOwner(1), "r-1", None), Paged::Pending);
+        let (m1, _) = hist.metrics_snapshot();
+        assert!(m1.read_bytes.saturating_sub(m0.read_bytes) <= 262_144);
+        assert!(m1.hash_bytes.saturating_sub(m0.hash_bytes) <= 262_144);
+        assert!(matches!(
+            hist.page(&b2, StreamOwner(2), "r-2", None),
+            Paged::Ready(_)
+        ));
+        let (m2, _) = hist.metrics_snapshot();
+        let Paged::Ready(page) = hist.page(&b1, StreamOwner(1), "r-1", None) else {
+            panic!("expected ready after second chunk of 300k record");
+        };
+        let (m3, _) = hist.metrics_snapshot();
+        assert!(m3.read_bytes.saturating_sub(m2.read_bytes) <= 262_144);
+        assert!(m3.hash_bytes.saturating_sub(m2.hash_bytes) <= 262_144);
+        assert!(m3.read_bytes < 310_000 && page.items.len() == 1);
+        assert_eq!(page.items[0]["text"].as_str().unwrap().len(), 300_000);
+        assert_single_turn_250k(&routes, &mut hist, &tdir, &cwd);
+    }
+
+    fn verify_oversized_resume_yields_to_seat2(
+        hist: &mut NativeHistory,
+        (b1, b2): (&Binding, &Binding),
+        (p1, p2, cwd): (&Path, &Path, &str),
+        cursor: &Value,
+    ) {
+        let big_body = "z".repeat(100_000);
+        for i in 0..12_usize {
+            append_str(
+                p1,
+                &format!(
+                    "{}\n",
+                    user_row("s1", cwd, &format!("u-big-{i}"), &big_body)
+                ),
+            );
+        }
+        let (before_ov, _) = hist.metrics_snapshot();
+        let (mut saw_rejected_yield, mut seat2_moved, mut fallback_page) = (false, false, None);
+        for _ in 0..64 {
+            let (mb, _) = hist.metrics_snapshot();
+            let step = hist.page(b1, StreamOwner(3), "r-ov", Some(cursor));
+            if let Paged::Ready(p) = step {
+                fallback_page = Some(p);
+                break;
+            }
+            assert_eq!(step, Paged::Pending);
+            let (ma, _) = hist.metrics_snapshot();
+            let enc = ma
+                .page_encode_bytes
+                .saturating_sub(before_ov.page_encode_bytes);
+            if !saw_rejected_yield && enc > 524_288 {
+                saw_rejected_yield = true;
+                assert!(enc < 850_000 && ma.read_bytes.saturating_sub(mb.read_bytes) <= 262_144);
+                seat2_moved = poll_seat2_once(hist, b2, p2, cwd);
+            }
+        }
+        assert!(saw_rejected_yield && seat2_moved);
+        assert_ne!(fallback_page.unwrap().cursor["epoch"], cursor["epoch"]);
+    }
+
+    fn seed_two_resume_files(routes: &Routes, tdir: &Path, cwd: &str) -> (PathBuf, PathBuf) {
+        let (p1, p2) = (tdir.join("s1.jsonl"), tdir.join("s2.jsonl"));
+        let seed = format!(
+            "{}\n{}\n{}\n",
+            user_row("s1", cwd, "u-1", "one"),
+            user_row("s1", cwd, "u-2", "two"),
+            user_row("s1", cwd, "u-3", "three"),
+        );
+        fs::write(&p1, seed).unwrap();
+        fs::write(&p2, format!("{}\n", user_row("s2", cwd, "u-s2", "s2"))).unwrap();
+        route_seat(routes, (SEAT1, "gen-1", "s1"), (cwd, &p1));
+        route_seat(routes, (SEAT2, "gen-2", "s2"), (cwd, &p2));
+        (p1, p2)
+    }
+
+    #[test]
+    fn proof_resume_revalidation_bounded_delta_and_oversized_yield_fallback() {
+        let (_root, routes, tdir, cwd) = setup_tr("prf-res-cap");
+        let (p1, p2) = seed_two_resume_files(&routes, &tdir, &cwd);
+        let mut hist = NativeHistory::new(Arc::clone(&routes));
+        let (b1, b2) = (binding_for(SEAT1, "gen-1"), binding_for(SEAT2, "gen-2"));
+        let p_init = drain_open_page(&mut hist, &b1, StreamOwner(1), "r-0", None);
+        drop(drain_open_page(
+            &mut hist,
+            &b2,
+            StreamOwner(2),
+            "r-s2",
+            None,
+        ));
+        hist.release(&b1, StreamOwner(1));
+        append_str(
+            &p1,
+            &format!("{}\n", user_row("s1", &cwd, "u-fit", "small-delta")),
+        );
+        let p_fit = drain_open_page(
+            &mut hist,
+            &b1,
+            StreamOwner(2),
+            "r-fit",
+            Some(&p_init.cursor),
+        );
+        assert_eq!(p_fit.cursor["epoch"], p_init.cursor["epoch"]);
+        assert_eq!(p_fit.items.len(), 1);
+        hist.release(&b1, StreamOwner(2));
+        verify_oversized_resume_yields_to_seat2(
+            &mut hist,
+            (&b1, &b2),
+            (&p1, &p2, &cwd),
+            &p_fit.cursor,
+        );
+    }
+
+    fn verify_incompatible_same_length_rewrite(
+        routes: &Routes,
+        hist: &mut NativeHistory,
+        (tdir, cwd): (&Path, &str),
+    ) {
+        let base = format!(
+            "{}\n{}\n{}\n",
+            user_row("s2", cwd, "u-1", "one"),
+            user_row("s2", cwd, "u-2", "two"),
+            user_row("s2", cwd, "u-3", "three"),
+        );
+        let r4 = user_row("s2", cwd, "u-4", "fourth");
+        let (with_space, with_lf) = (format!("{base}{r4} "), format!("{base}{r4}\n"));
+        let p = tdir.join("s2.jsonl");
+        fs::write(&p, &with_space).unwrap();
+        route_seat(routes, (SEAT2, "gen-2", "s2"), (cwd, &p));
+        let b2 = binding_for(SEAT2, "gen-2");
+        assert_eq!(
+            drain_open_page(hist, &b2, StreamOwner(2), "r-2", None)
+                .items
+                .len(),
+            3
+        );
+        let corrupted = with_lf.replacen("one", "ONE", 1);
+        assert_eq!(corrupted.len(), with_space.len());
+        fs::write(&p, &corrupted).unwrap();
+        assert!((0..64).any(|_| hist.changes(&b2, StreamOwner(2)).is_none()));
+    }
+
+    #[test]
+    fn proof_observation_free_and_catchup_same_length_final_lf_and_incompatible_rewrite() {
+        let (_root, routes, tdir, cwd) = setup_tr("prf-same-lf");
+        let path = tdir.join("s1.jsonl");
+        let r4 = user_row("s1", &cwd, "u-4", "same-len-fourth");
+        let base = format!(
+            "{}\n{}\n{}\n",
+            user_row("s1", &cwd, "u-1", "one"),
+            user_row("s1", &cwd, "u-2", "two"),
+            user_row("s1", &cwd, "u-3", "three"),
+        );
+        let (with_space, with_lf) = (format!("{base}{r4} "), format!("{base}{r4}\n"));
+        assert_eq!(with_space.len(), with_lf.len());
+        fs::write(&path, &with_space).unwrap();
+        route_seat(&routes, (SEAT1, "gen-1", "s1"), (&cwd, &path));
+        let mut hist = NativeHistory::new(Arc::clone(&routes));
+        let b = binding_for(SEAT1, "gen-1");
+        assert_eq!(
+            drain_open_page(&mut hist, &b, StreamOwner(1), "r-1", None)
+                .items
+                .len(),
+            3
+        );
+        assert!(!hist.has_pending_work(&b, StreamOwner(1)));
+        fs::write(&path, &with_lf).unwrap();
+        let mut delivered = Vec::new();
+        for _ in 0..64 {
+            delivered.extend(hist.changes(&b, StreamOwner(1)).unwrap());
+            if !delivered.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].1["text"], json!("same-len-fourth"));
+        assert!(!hist.has_pending_work(&b, StreamOwner(1)));
+        for _ in 0..200 {
+            assert_eq!(hist.changes(&b, StreamOwner(1)).unwrap(), Vec::new());
+        }
+        verify_incompatible_same_length_rewrite(&routes, &mut hist, (&tdir, &cwd));
     }
 }
