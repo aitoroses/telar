@@ -6,12 +6,13 @@ use super::conversation_delivery::{
     ACCEPTS_PER_TURN, FOCUS_MS, FRAMES_PER_TURN, FlushOutcome, FrameOwner, HANDSHAKE_MS, LINE_MS,
     MAX_HANDSHAKES, MAX_PEERS, OUT_BYTES, Peer,
 };
+use super::conversation_focus::{flush_peer, run_ack, run_focus};
 use super::conversation_host::{Authority, ConversationDriver};
 use super::conversation_lifecycle::{
     AuthorityUpdate, Client, ClientPhase, LivePermissions, Operator, PageKind, Permissions,
     Proving, Stage, StepAction, StreamOwner, apply_offered_page, apply_overflow_seats,
     deliver_activity_events, lock_perms, next_step_action, pending_route_info, retire_peer_focus,
-    retire_peer_on_shutdown, run_ack, run_focus,
+    retire_peer_on_shutdown,
 };
 use super::conversation_wire::{Decoder, Direction};
 use super::home::files_for_dir;
@@ -61,6 +62,9 @@ pub trait SnapshotSource: Send {
     fn abort_focus(&mut self, _: &Binding, _: StreamOwner, _: &str) {}
     fn changes(&mut self, _: &Binding, _: StreamOwner) -> Option<Upserts> {
         Some(Vec::new())
+    }
+    fn has_pending_work(&self, _: &Binding, _: StreamOwner) -> bool {
+        false
     }
     fn release(&mut self, _: &Binding, _: StreamOwner) {}
     fn prune_authority(&mut self, _: &BTreeSet<String>, _: &BTreeMap<String, String>) {}
@@ -136,7 +140,7 @@ impl ConversationEndpoint {
         self.scoped_key(purpose, &binding.surface).ok().as_ref() == Some(key)
     }
 
-    fn scoped_key(&self, purpose: Purpose, surface: &str) -> Result<Key, String> {
+    pub(super) fn scoped_key(&self, purpose: Purpose, surface: &str) -> Result<Key, String> {
         let surfaces = self.perms.surfaces.keys().cloned();
         self.creds
             .distinct_key(&self.perms.instance, (purpose, surface), surfaces)
@@ -293,7 +297,7 @@ impl ConversationEndpoint {
         } else if !self.peer_authorized(&peer) {
             self.invalidate_removed(id, &mut peer);
         } else {
-            let fl = peer.flush();
+            let fl = flush_peer(self, id, &mut peer, clock);
             work = work
                 .saturating_add(fl.sent)
                 .saturating_add(usize::from(fl.held));
@@ -629,7 +633,7 @@ impl ConversationEndpoint {
                 deadline: now.saturating_add(FOCUS_MS),
             };
         }
-        self.registering(peer, clock);
+        let _ = self.registering(peer, clock);
     }
 
     fn detach_dead_same_gen(&mut self, binding: &Binding) {
@@ -652,27 +656,32 @@ impl ConversationEndpoint {
         }
     }
 
-    fn registering(&mut self, peer: &mut Peer, clock: &dyn Clock) {
+    fn registering(&mut self, peer: &mut Peer, clock: &dyn Clock) -> usize {
         let Some((binding, owner, request, cursor, deadline)) = pending_route_info(peer) else {
-            return;
+            return 0;
         };
         if clock.now_utc_ms().as_i64() > deadline {
-            return self.gap(peer, &request);
+            self.gap(peer, &request);
+            return 1;
         }
         let first = match self.source.page(&binding, owner, &request, cursor.as_ref()) {
-            Paged::Pending if clock.now_utc_ms().as_i64() <= deadline => return,
+            Paged::Pending if clock.now_utc_ms().as_i64() <= deadline => {
+                return usize::from(self.source.has_pending_work(&binding, owner));
+            }
             Paged::Ready(first) if clock.now_utc_ms().as_i64() <= deadline => first,
             Paged::Ready(_) | Paged::Pending | Paged::Unavailable => {
-                return self.gap(peer, &request);
+                self.gap(peer, &request);
+                return 1;
             }
         };
         if !self.peer_authorized(peer) {
             peer.clear_out();
             peer.dead = true;
             self.release_peer(peer);
-            return;
+            return 1;
         }
         self.offer(peer, (0, &request, PageKind::Register), first);
+        1
     }
 
     fn pump(&mut self, clock: &dyn Clock) -> usize {
@@ -696,7 +705,7 @@ impl ConversationEndpoint {
             let fl = if peer.dead {
                 FlushOutcome::default()
             } else {
-                peer.flush()
+                flush_peer(self, *id, &mut peer, clock)
             };
             if peer.dead {
                 self.on_peer_eof(*id, &mut peer);
@@ -739,10 +748,7 @@ impl ConversationEndpoint {
             return 0;
         };
         match action {
-            StepAction::PendingRoute => {
-                self.registering(peer, clock);
-                0
-            }
+            StepAction::PendingRoute => self.registering(peer, clock),
             StepAction::Page {
                 binding,
                 owner,
@@ -791,6 +797,9 @@ impl ConversationEndpoint {
         owner: StreamOwner,
         request: &str,
     ) -> usize {
+        if peer.out_len() >= OUT_BYTES / 2 {
+            return 0;
+        }
         let Some(upserts) = self.source.changes(binding, owner) else {
             self.gap(peer, request);
             return 1;
@@ -811,7 +820,7 @@ impl ConversationEndpoint {
             };
             let _ = peer.queue_owned(&line, FrameOwner::Stream(owner));
         }
-        count
+        count.max(usize::from(self.source.has_pending_work(binding, owner)))
     }
 
     fn expire(&mut self, clock: &dyn Clock) {

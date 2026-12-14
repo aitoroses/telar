@@ -29,6 +29,8 @@ mod conversation_delivery;
 mod conversation_endpoint;
 mod conversation_focus;
 mod conversation_history;
+#[cfg(test)]
+mod conversation_history_test;
 mod conversation_host;
 mod conversation_lifecycle;
 mod conversation_wire;

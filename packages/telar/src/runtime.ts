@@ -2,7 +2,11 @@ import { hostWorldPowers, type WorldPowers } from "./powers.js";
 import { RunnerError, readDebts, readSeatRef, validateStandard } from "./runner.js";
 import type { RunnerDebt, RunnerOptionValidation, RunnerSeatRef } from "./runner.js";
 import type { StandardSchema } from "./standard-schema.js";
-import { readConversationItems, type ConversationItem } from "./conversation.js";
+import {
+  readConversationChanges,
+  readConversationItems,
+  type ConversationItem,
+} from "./conversation.js";
 
 export type RuntimeId = `${string}/runtime/${string}/${number}`;
 export type SessionRef = string;
@@ -148,7 +152,14 @@ export interface RuntimePlugin<
     readonly session: SessionRef;
     readonly cwd: string;
     readonly transcript: string;
-  }) => readonly ConversationItem[];
+    readonly state?: unknown;
+  }) =>
+    | readonly ConversationItem[]
+    | {
+        readonly items: readonly ConversationItem[];
+        readonly changes: readonly ConversationItem[];
+        readonly state: unknown;
+      };
   readonly admitCfg: (raw: unknown) => RunnerOptionValidation<C>;
   readonly dispatch: (point: RtPt, args: unknown, powers?: WorldPowers) => unknown;
 }
@@ -192,17 +203,35 @@ const projectHistory = <C>(
   input: Pick<RuntimePlugin<RuntimeId, C>, "id" | "history">,
   session: SessionRef,
   a: Readonly<Record<string, unknown>>,
-): readonly ConversationItem[] => {
+): unknown => {
   if (!input.history)
     throw new RuntimeError("HISTORY_UNSUPPORTED", `${input.id} has no runtime:history`);
-  const { cwd } = readCwd("runtime:history", a["context"]);
+  const ctx = a["context"];
+  const { cwd } = readCwd("runtime:history", ctx);
   const transcript = a["transcript"];
   if (!isPhysical(cwd) || !session.trim() || typeof transcript !== "string")
     return badContext("runtime:history");
-  const out: unknown = input.history(Object.freeze({ session, cwd, transcript }));
-  const items = readConversationItems(out);
-  if (!items) throw new RuntimeError("INVALID_HISTORY", `${input.id} history items are invalid`);
-  return items;
+  const stream = isRec(ctx) && ctx["stream"] === true;
+  if (!stream) {
+    const out: unknown = input.history(Object.freeze({ session, cwd, transcript }));
+    const items = readConversationItems(out);
+    if (!items) throw new RuntimeError("INVALID_HISTORY", `${input.id} history items are invalid`);
+    return items;
+  }
+  const state = isRec(ctx) && Object.hasOwn(ctx, "state") ? ctx["state"] : null;
+  const out: unknown = input.history(Object.freeze({ session, cwd, transcript, state }));
+  if (Array.isArray(out)) {
+    const items = readConversationItems(out);
+    if (!items) throw new RuntimeError("INVALID_HISTORY", `${input.id} history items are invalid`);
+    return Object.freeze({ items, changes: items, state: null });
+  }
+  if (!isRec(out))
+    throw new RuntimeError("INVALID_HISTORY", `${input.id} history stream is invalid`);
+  const items = readConversationItems(out["items"]);
+  const changes = readConversationChanges(out["changes"]);
+  if (!items || !changes)
+    throw new RuntimeError("INVALID_HISTORY", `${input.id} history stream is invalid`);
+  return Object.freeze({ items, changes, state: out["state"] ?? null });
 };
 const startDebts = (raw: unknown): readonly RunnerDebt[] => {
   try {

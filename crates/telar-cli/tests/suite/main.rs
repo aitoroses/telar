@@ -36,6 +36,7 @@ mod conversation_lifecycle;
 mod conversation_pairs;
 mod conversation_progress;
 mod conversation_register;
+mod conversation_stream;
 mod conversation_traces;
 mod conversation_transport;
 mod conversation_wire;

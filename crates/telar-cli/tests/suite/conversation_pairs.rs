@@ -11,10 +11,16 @@ mod ordered_pairs {
     };
     use telar_scratch::{Scratch, socket_dir};
 
-    type PairSet = BTreeSet<(Phase, Ev, Ev)>;
+    type PairSet = BTreeSet<(Phase, ObservedEvent, ObservedEvent)>;
     type PairStats = (usize, usize, usize, usize);
     type PairOutcome = (Vec<Value>, Vec<Value>, PairStats);
     type GuardRow = (Phase, Ev, Ev, &'static str);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum ObservedEvent {
+        Dispatched(Ev),
+        GuardedTerminal(Ev),
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     enum Phase {
@@ -236,7 +242,7 @@ mod ordered_pairs {
         focus_req: String,
         focus_cursor: Value,
         observed_phase: Phase,
-        dispatched: Vec<Ev>,
+        observed: Vec<ObservedEvent>,
     }
 
     fn drain(peer: &mut Ui) -> (bool, Vec<Value>) {
@@ -341,7 +347,7 @@ mod ordered_pairs {
             focus_req: String::new(),
             focus_cursor: Value::Null,
             observed_phase: Phase::Unregistered,
-            dispatched: Vec::new(),
+            observed: Vec::new(),
         };
         drive_to_phase(&mut p, phase);
         assert_eq!(p.observed_phase, phase);
@@ -350,18 +356,38 @@ mod ordered_pairs {
 
     fn drive_closing_with_backpressure(p: &mut Probe) {
         let ui = p.ui.as_mut().unwrap();
+        ui.send(&ui.frame("register", &json!({ "requestId": "r-1" })));
+        let _ = p.ep.turn(p.now);
+        let (_, frames) = drain(ui);
+        p.reg_cursor = frames
+            .iter()
+            .find(|f| f["kind"] == json!("snapshot") && f["complete"] == json!(true))
+            .unwrap()["cursor"]
+            .clone();
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": "r-1", "cursor": p.reg_cursor }),
+        ));
+        let _ = p.ep.turn(p.now);
+        drop(drain(ui));
+        assert!(p.oracle.lock().unwrap().owner.is_some());
+        assert_eq!(p.oracle.lock().unwrap().releases.len(), 0);
+
         let req = ui.frame(
             "ack",
             &json!({ "requestId": "r".repeat(64), "cursor": { "epoch": "e-0", "offset": 1 } }),
         );
         let batch = format!("{req}\n").repeat(32);
-        for _ in 0..48 {
+        for _ in 0..8 {
             ui.raw(batch.as_bytes());
             let _ = p.ep.turn(p.now);
         }
         ui.send("{malformed");
         let _ = p.ep.turn(p.now);
-        assert_eq!(p.oracle.lock().unwrap().owner, None);
+        let s = p.oracle.lock().unwrap();
+        assert_eq!(s.owner, None);
+        assert_eq!(s.releases.len(), 1);
+        drop(s);
         p.observed_phase = Phase::Closing;
     }
 
@@ -474,9 +500,9 @@ mod ordered_pairs {
         p.op = Some(op);
     }
 
-    fn send_client_event(p: &mut Probe, ev: Ev) {
+    fn send_client_event(p: &mut Probe, ev: Ev) -> bool {
         let Some(ui) = p.ui.as_mut() else {
-            return;
+            return false;
         };
         match ev {
             Ev::Register => ui.try_send(&ui.frame("register", &json!({ "requestId": "r-dup" }))),
@@ -486,7 +512,7 @@ mod ordered_pairs {
                 } else {
                     ("r-1", &p.reg_cursor)
                 };
-                ui.try_send(&ui.frame("ack", &json!({ "requestId": req, "cursor": cur })));
+                ui.try_send(&ui.frame("ack", &json!({ "requestId": req, "cursor": cur })))
             }
             Ev::RepeatAck => ui.try_send(&ui.frame(
                 "ack",
@@ -501,9 +527,9 @@ mod ordered_pairs {
                 ui.try_send(&ui.frame(
                     "error",
                     &json!({ "code": "CAPABILITY_UNAVAILABLE", "requestId": req }),
-                ));
+                ))
             }
-            Ev::MalformedFrame => ui.send("{bad-json"),
+            Ev::MalformedFrame => ui.try_send("{bad-json"),
             Ev::Pump
             | Ev::FocusOpen
             | Ev::SecondOperator
@@ -514,7 +540,7 @@ mod ordered_pairs {
             | Ev::OperatorRevoke
             | Ev::ClientRevoke
             | Ev::ReplacementRegister
-            | Ev::ActivityOverflow => {}
+            | Ev::ActivityOverflow => false,
         }
     }
 
@@ -524,9 +550,10 @@ mod ordered_pairs {
         } else {
             p.staged_op2.take().unwrap()
         };
-        op.send(&proof);
+        let sent = op.try_send(&proof);
         let _ = p.ep.turn(p.now);
         let (_, mut out) = drain(&mut op);
+        assert!(sent);
         assert_eq!(out.first(), Some(&json!({ "accepted": true })));
         out.drain(..1);
         if let Some(ui) = p.ui.as_mut() {
@@ -537,39 +564,58 @@ mod ordered_pairs {
         } else {
             p.second_op = Some(op);
         }
-        p.dispatched.push(ev);
+        p.observed.push(ObservedEvent::Dispatched(ev));
         out
     }
 
-    fn apply_event(p: &mut Probe, ev: Ev) -> Vec<Value> {
-        let mut out = Vec::new();
+    fn apply_event_action(p: &mut Probe, ev: Ev) -> bool {
         match ev {
-            Ev::FocusOpen | Ev::SecondOperator => return dispatch_staged_operator(p, ev),
-            Ev::ClientEof => drop(p.ui.take()),
-            Ev::OperatorEof => drop(p.op.take()),
+            Ev::ClientEof => p.ui.take().is_some(),
+            Ev::OperatorEof => p.op.take().is_some(),
             Ev::OperatorExtraInput => {
-                if let Some(op) = p.op.as_mut() {
-                    op.try_send("extra-unexpected");
-                }
+                p.op.as_mut()
+                    .is_some_and(|op| op.try_send("extra-unexpected"))
             }
-            Ev::OperatorTimeout => p.now = p.now.saturating_add(10_001),
-            Ev::OperatorRevoke => write_key(&p.keys.host, "operator", "", WRONG_KEY),
+            Ev::OperatorTimeout => {
+                p.now = p.now.saturating_add(10_001);
+                true
+            }
+            Ev::OperatorRevoke => {
+                write_key(&p.keys.host, "operator", "", WRONG_KEY);
+                true
+            }
             Ev::ClientRevoke => {
                 let mut revoked = authority("gen-1");
                 revoked.seats.clear();
                 p.ep.set_authority(revoked);
+                true
             }
-            Ev::ReplacementRegister => p.alt.send(&p.alt.frame(
-                "register",
-                &json!({ "requestId": "r-alt", "cursor": p.reg_cursor }),
-            )),
-            Ev::ActivityOverflow => p.ep.authority_gap(),
-            Ev::Pump => {}
+            Ev::ReplacementRegister => {
+                let frame = p.alt.frame(
+                    "register",
+                    &json!({ "requestId": "r-alt", "cursor": p.reg_cursor }),
+                );
+                p.alt.try_send(&frame)
+            }
+            Ev::ActivityOverflow => {
+                p.ep.authority_gap();
+                true
+            }
+            Ev::Pump => true,
             Ev::Register | Ev::Ack | Ev::RepeatAck | Ev::ClientError | Ev::MalformedFrame => {
-                send_client_event(p, ev);
+                send_client_event(p, ev)
             }
+            Ev::FocusOpen | Ev::SecondOperator => false,
         }
+    }
+
+    fn apply_event(p: &mut Probe, ev: Ev) -> Vec<Value> {
+        if matches!(ev, Ev::FocusOpen | Ev::SecondOperator) {
+            return dispatch_staged_operator(p, ev);
+        }
+        let ok = apply_event_action(p, ev);
         let _ = p.ep.turn(p.now);
+        let mut out = Vec::new();
         if let Some(ui) = p.ui.as_mut() {
             out.extend(drain(ui).1);
         }
@@ -577,16 +623,50 @@ mod ordered_pairs {
             out.extend(drain(op).1);
         }
         out.extend(drain(&mut p.alt).1);
-        p.dispatched.push(ev);
+        p.observed.push(if ok {
+            ObservedEvent::Dispatched(ev)
+        } else {
+            ObservedEvent::GuardedTerminal(ev)
+        });
         out
     }
 
-    fn run_pair(exercised: &mut PairSet, phase: Phase, first_ev: Ev, second_ev: Ev) -> PairOutcome {
+    fn record_observed_pair(
+        exercised: &mut PairSet,
+        phase: Phase,
+        observed: &[ObservedEvent],
+        expected: (ObservedEvent, ObservedEvent),
+    ) -> Result<(), String> {
+        let [first, second] = observed else {
+            return Err(format!(
+                "expected 2 observed events, got {}",
+                observed.len()
+            ));
+        };
+        if (*first, *second) != expected {
+            return Err(format!(
+                "expected {expected:?}, observed ({first:?}, {second:?})"
+            ));
+        }
+        if !exercised.insert((phase, *first, *second)) {
+            return Err(format!(
+                "duplicate observed tuple ({phase:?}, {first:?}, {second:?})"
+            ));
+        }
+        Ok(())
+    }
+
+    fn run_pair_expecting(
+        exercised: &mut PairSet,
+        phase: Phase,
+        (first_ev, second_ev): (Ev, Ev),
+        expected: (ObservedEvent, ObservedEvent),
+    ) -> PairOutcome {
         let mut p = build_probe(phase);
         let init_phase = p.observed_phase;
         let first = apply_event(&mut p, first_ev);
         let second = apply_event(&mut p, second_ev);
-        assert_eq!(p.dispatched, vec![first_ev, second_ev]);
+        record_observed_pair(exercised, init_phase, &p.observed, expected).unwrap();
         let s = p.oracle.lock().unwrap();
         assert_eq!(s.changes_without_owner, 0);
         let stats = (
@@ -596,11 +676,19 @@ mod ordered_pairs {
             s.releases.len(),
         );
         drop(s);
-        assert!(
-            exercised.insert((init_phase, p.dispatched[0], p.dispatched[1])),
-            "duplicate observed tuple ({init_phase:?}, {first_ev:?}, {second_ev:?})"
-        );
         (first, second, stats)
+    }
+
+    fn run_pair(exercised: &mut PairSet, phase: Phase, first_ev: Ev, second_ev: Ev) -> PairOutcome {
+        run_pair_expecting(
+            exercised,
+            phase,
+            (first_ev, second_ev),
+            (
+                ObservedEvent::Dispatched(first_ev),
+                ObservedEvent::Dispatched(second_ev),
+            ),
+        )
     }
 
     fn check_pre_ready_pairs(ex: &mut PairSet) {
@@ -646,7 +734,15 @@ mod ordered_pairs {
         let (a, b, s) = run_pair(ex, Phase::FocusAwaitAck, Ev::OperatorExtraInput, Ev::Ack);
         assert_eq!((s.0, s.1, a.len()), (0, 1, 0));
         assert!(has_code(&b, "REFUSED"));
-        let (a, _, s) = run_pair(ex, Phase::FocusAwaitAck, Ev::Ack, Ev::OperatorExtraInput);
+        let (a, _, s) = run_pair_expecting(
+            ex,
+            Phase::FocusAwaitAck,
+            (Ev::Ack, Ev::OperatorExtraInput),
+            (
+                ObservedEvent::Dispatched(Ev::Ack),
+                ObservedEvent::GuardedTerminal(Ev::OperatorExtraInput),
+            ),
+        );
         assert_eq!((s.0, s.1), (1, 0));
         assert!(has_result(&a, "FOCUSED"));
 
@@ -673,7 +769,15 @@ mod ordered_pairs {
         assert_eq!((s.0, s.1), (1, 0));
         assert!(has_result(&a, "FOCUSED") && !has_result(&b, "UI_UNAVAILABLE"));
 
-        let (a, b, s) = run_pair(ex, Phase::FocusAwaitAck, Ev::ClientRevoke, Ev::Ack);
+        let (a, b, s) = run_pair_expecting(
+            ex,
+            Phase::FocusAwaitAck,
+            (Ev::ClientRevoke, Ev::Ack),
+            (
+                ObservedEvent::Dispatched(Ev::ClientRevoke),
+                ObservedEvent::GuardedTerminal(Ev::Ack),
+            ),
+        );
         assert_eq!((s.0, s.1, b.len()), (0, 1, 0));
         assert!(has_result(&a, "REVOKED"));
         let (_, _, s) = run_pair(
@@ -704,8 +808,12 @@ mod ordered_pairs {
         let (_, b, s) = run_pair(ex, Phase::DeadBeforeReap, Ev::Pump, Ev::ReplacementRegister);
         assert!(has_complete_snapshot(&b) && (s.2, s.3) == (1, 1));
 
-        let (a, _, _) = run_pair(ex, Phase::Closing, Ev::FocusOpen, Ev::Pump);
-        assert!(has_result(&a, "NO_CLIENT"));
+        let (a, b, s) = run_pair(ex, Phase::Closing, Ev::FocusOpen, Ev::Pump);
+        assert!(
+            has_result(&a, "NO_CLIENT")
+                && (has_code(&a, "INVALID_FRAME") || has_code(&b, "INVALID_FRAME"))
+                && s.3 == 1
+        );
         let (a, _, s) = run_pair(ex, Phase::Closed, Ev::ReplacementRegister, Ev::FocusOpen);
         assert!(has_complete_snapshot(&a) && s.2 == 1);
     }
@@ -751,8 +859,51 @@ mod ordered_pairs {
         ];
         for (ph, first_ev, second_ev, guard) in unreachable_with_guards {
             assert_ne!(*guard, "");
-            assert!(!exercised.contains(&(*ph, *first_ev, *second_ev)));
+            assert!(!exercised.contains(&(
+                *ph,
+                ObservedEvent::Dispatched(*first_ev),
+                ObservedEvent::Dispatched(*second_ev),
+            )));
+            assert!(!exercised.contains(&(
+                *ph,
+                ObservedEvent::Dispatched(*first_ev),
+                ObservedEvent::GuardedTerminal(*second_ev),
+            )));
         }
         assert_eq!(exercised.len(), 30);
+    }
+
+    #[test]
+    fn lifecycle_trace_ordered_pairs_negative_control_rejects_omitted_event() {
+        let mut exercised = BTreeSet::new();
+        let mut p = build_probe(Phase::FocusAwaitAck);
+        let init_phase = p.observed_phase;
+        drop(apply_event(&mut p, Ev::OperatorEof));
+        let err = record_observed_pair(
+            &mut exercised,
+            init_phase,
+            &p.observed,
+            (
+                ObservedEvent::Dispatched(Ev::OperatorEof),
+                ObservedEvent::Dispatched(Ev::Ack),
+            ),
+        )
+        .unwrap_err();
+        assert!(err.contains("expected 2 observed events, got 1"), "{err}");
+        assert!(exercised.is_empty());
+
+        drop(apply_event(&mut p, Ev::Ack));
+        let wrong_kind = record_observed_pair(
+            &mut exercised,
+            init_phase,
+            &p.observed,
+            (
+                ObservedEvent::Dispatched(Ev::OperatorEof),
+                ObservedEvent::GuardedTerminal(Ev::Ack),
+            ),
+        )
+        .unwrap_err();
+        assert!(wrong_kind.contains("expected"), "{wrong_kind}");
+        assert!(exercised.is_empty());
     }
 }

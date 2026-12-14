@@ -11,7 +11,7 @@ mod hardening_traces {
     use serde_json::{Value, json};
     use std::collections::VecDeque;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, mpsc};
     use telar_cli::cli::{
         Authority, AuthorityUpdate, Binding, ConversationDriver, ConversationEndpoint,
@@ -331,21 +331,49 @@ mod hardening_traces {
         );
     }
 
-    fn verify_backpressured_withdrawal_and_replacement() {
-        let (_dir, _keys, mut ep, st, clock, mut ui) = setup_backpressure("bp-withdraw");
-        push_bulk_upserts(&st, 24, 65_536);
-        let _ = ep.turn_clock(&clock);
+    type CloseError<'a> = Option<(&'a str, Option<&'a str>)>;
 
-        let mut withdrawn = authority("gen-1");
-        withdrawn.seats.clear();
-        ep.set_authority(withdrawn);
-        let _ = ep.turn_clock(&clock);
+    fn check_close_error_frame(f: &Value, want_error: CloseError<'_>) {
+        let (code, req) = want_error.expect("unexpected error frame on revoke close");
+        assert_eq!(f["code"], json!(code));
+        if let Some(req) = req {
+            assert_eq!(f["requestId"], json!(req));
+        }
+    }
 
+    fn assert_contiguous_backpressured_close(received: &[Value], want_error: CloseError<'_>) {
+        let mut next_off = 2_u64;
+        let mut saw_error = false;
+        for f in received {
+            assert!(!saw_error, "frame leaked after terminal error: {f}");
+            match f["kind"].as_str() {
+                Some("upsert") => {
+                    assert_eq!(f["cursor"], json!({ "epoch": "e-reg", "offset": next_off }));
+                    next_off = next_off.saturating_add(1);
+                }
+                Some("error") => {
+                    check_close_error_frame(f, want_error);
+                    saw_error = true;
+                }
+                other => panic!("unexpected frame kind during backpressured close: {other:?}"),
+            }
+        }
+        assert!(
+            next_off < 26,
+            "all 24 queued upserts drained instead of cutting unstarted tail"
+        );
+    }
+
+    fn drain_until_closed(
+        ep: &mut ConversationEndpoint,
+        clock: &SharedClock,
+        ui: &mut Ui,
+    ) -> Vec<Value> {
         let mut received = Vec::new();
         let mut still_open = true;
         for _ in 0..32 {
-            let _ = ep.turn_clock(&clock);
-            let (open, batch) = drain_now(&mut ui);
+            let _ = ep.turn_clock(clock);
+            let (open, batch) = drain_now(ui);
             received.extend(batch);
             if !open {
                 still_open = false;
@@ -353,14 +381,42 @@ mod hardening_traces {
             }
         }
         assert!(!still_open);
-        assert!(
-            received
-                .iter()
-                .filter(|f| f["kind"] == json!("upsert"))
-                .count()
-                < 24
-        );
+        received
+    }
+
+    fn verify_backpressured_close_kind(tag: &str, mode: &str) {
+        let (_dir, _keys, mut ep, st, clock, mut ui) = setup_backpressure(tag);
+        push_bulk_upserts(&st, 24, 65_536);
+        let _ = ep.turn_clock(&clock);
+
+        let want_err = match mode {
+            "revoke" => {
+                let mut withdrawn = authority("gen-1");
+                withdrawn.seats.clear();
+                ep.set_authority(withdrawn);
+                None
+            }
+            "malformed" => {
+                ui.send("{malformed");
+                Some(("INVALID_FRAME", None))
+            }
+            "gap" => {
+                ep.authority_gap();
+                Some(("CAPABILITY_UNAVAILABLE", Some("r-1")))
+            }
+            _ => panic!("unknown mode {mode}"),
+        };
+        let _ = ep.turn_clock(&clock);
+        let received = drain_until_closed(&mut ep, &clock, &mut ui);
+        assert_contiguous_backpressured_close(&received, want_err);
+        assert_eq!(st.lock().unwrap().releases, 1);
         verify_fresh_stream_after_readd(&mut ep, &clock, &st);
+    }
+
+    fn verify_backpressured_withdrawal_and_replacement() {
+        verify_backpressured_close_kind("bp-withdraw", "revoke");
+        verify_backpressured_close_kind("bp-malformed", "malformed");
+        verify_backpressured_close_kind("bp-gap", "gap");
     }
 
     #[test]
@@ -375,6 +431,7 @@ mod hardening_traces {
     struct ReloadSource {
         three_pages: bool,
         reg_pages: VecDeque<Page>,
+        next_gate: GateSlot,
         committed: Arc<Mutex<usize>>,
         aborted: Arc<Mutex<usize>>,
     }
@@ -417,6 +474,11 @@ mod hardening_traces {
         }
 
         fn next(&mut self, _: &Binding, _: StreamOwner, _: &Value) -> Paged {
+            let pair = self.next_gate.lock().unwrap().take();
+            if let Some((entered, release)) = pair {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
             self.reg_pages
                 .pop_front()
                 .map_or(Paged::Unavailable, Paged::Ready)
@@ -524,44 +586,8 @@ mod hardening_traces {
         release
     }
 
-    fn verify_reload_during_paging() {
-        let (dir, keys) = (socket_dir("reload-page").unwrap(), Keys::new("reload-page"));
-        let src = Box::new(ReloadSource {
-            three_pages: true,
-            reg_pages: VecDeque::new(),
-            committed: Arc::default(),
-            aborted: Arc::default(),
-        });
-        let ep = ConversationEndpoint::open(&dir, &keys.host, authority("gen-1"), src).unwrap();
-        let sock = ep.socket().to_path_buf();
-        let gate: GateSlot = Arc::default();
-        let drv = GatedDriver {
-            inner: ep,
-            gate: Arc::clone(&gate),
-        };
-        let svc = ConversationService::start(
-            Box::new(drv),
-            Box::new(ManualClock::new(TimestampMs::new(1_000))),
-        )
-        .unwrap();
-
-        let mut ui = Ui::connect(&sock);
-        handshake_live(&mut ui, "surface", UI_KEY);
-        let rel = arm_service_gate(&gate, &svc);
-        ui.send(&ui.frame("register", &json!({ "requestId": "r-1" })));
-        svc.reset();
-        svc.offer(authority("gen-1"));
-        rel.send(()).unwrap();
-        loop {
-            let (open, _) = ui.peek();
-            if !open {
-                break;
-            }
-            if let Some(frame) = ui.take_any_buffered() {
-                assert_ne!(frame["complete"], json!(true));
-            }
-        }
-        let mut fresh = Ui::connect(&sock);
+    fn assert_three_page_fresh_register(sock: &Path) {
+        let mut fresh = Ui::connect(sock);
         handshake_live(&mut fresh, "surface", UI_KEY);
         fresh.send(&fresh.frame("register", &json!({ "requestId": "r-new" })));
         let p1 = recv_non_activity_live(&mut fresh);
@@ -571,6 +597,54 @@ mod hardening_traces {
             (&p1["complete"], &p2["complete"], &p3["complete"]),
             (&json!(false), &json!(false), &json!(true))
         );
+    }
+
+    fn verify_reload_during_paging() {
+        let (dir, keys) = (socket_dir("reload-page").unwrap(), Keys::new("reload-page"));
+        let next_gate: GateSlot = Arc::default();
+        let ((entered, reached), (release, held_rx)) = (mpsc::channel(), mpsc::channel());
+        *next_gate.lock().unwrap() = Some((entered, held_rx));
+        let src = Box::new(ReloadSource {
+            three_pages: true,
+            reg_pages: VecDeque::new(),
+            next_gate: Arc::clone(&next_gate),
+            committed: Arc::default(),
+            aborted: Arc::default(),
+        });
+        let ep = ConversationEndpoint::open(&dir, &keys.host, authority("gen-1"), src).unwrap();
+        let sock = ep.socket().to_path_buf();
+        let svc = ConversationService::start(
+            Box::new(ep),
+            Box::new(ManualClock::new(TimestampMs::new(1_000))),
+        )
+        .unwrap();
+
+        let mut ui = Ui::connect(&sock);
+        handshake_live(&mut ui, "surface", UI_KEY);
+        ui.send(&ui.frame("register", &json!({ "requestId": "r-1" })));
+        let page1 = recv_non_activity_live(&mut ui);
+        assert_eq!(
+            (
+                &page1["kind"],
+                &page1["complete"],
+                &page1["cursor"]["offset"]
+            ),
+            (&json!("snapshot"), &json!(false), &json!(1))
+        );
+        reached.recv().unwrap();
+        svc.reset();
+        svc.offer(authority("gen-1"));
+        release.send(()).unwrap();
+        loop {
+            let (open, _) = ui.peek();
+            if !open {
+                break;
+            }
+            if let Some(frame) = ui.take_any_buffered() {
+                assert_ne!(frame["complete"], json!(true));
+            }
+        }
+        assert_three_page_fresh_register(&sock);
         drop(svc);
     }
 
@@ -601,6 +675,7 @@ mod hardening_traces {
         let src = ReloadSource {
             three_pages: false,
             reg_pages: VecDeque::new(),
+            next_gate: Arc::default(),
             committed: Arc::clone(&committed),
             aborted: Arc::clone(&aborted),
         };

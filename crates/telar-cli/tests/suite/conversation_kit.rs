@@ -468,10 +468,14 @@ impl Ui {
         self.raw(format!("{line}\n").as_bytes());
     }
 
-    pub(crate) fn try_send(&mut self, line: &str) {
+    pub(crate) fn try_send(&mut self, line: &str) -> bool {
         drop(self.stream.set_nonblocking(false));
-        drop(self.stream.write_all(format!("{line}\n").as_bytes()));
+        let ok = self
+            .stream
+            .write_all(format!("{line}\n").as_bytes())
+            .is_ok();
         drop(self.stream.set_nonblocking(true));
+        ok
     }
 
     pub(crate) fn raw(&mut self, bytes: &[u8]) {

@@ -317,6 +317,36 @@ impl Peer {
         (n, false, n == 0)
     }
 
+    pub(super) fn unstarted_focus_front(&self) -> Option<(StreamOwner, String)> {
+        let front = self.out.front()?;
+        if front.sent != 0 {
+            return None;
+        }
+        match &front.owner {
+            FrameOwner::Focus(owner, req) => Some((*owner, req.clone())),
+            FrameOwner::Control | FrameOwner::Stream(_) => None,
+        }
+    }
+
+    pub(super) fn flush_until_unstarted_focus(&mut self) -> FlushOutcome {
+        let mut sent = 0_usize;
+        let mut held = false;
+        while !self.out.is_empty() && !self.dead && self.unstarted_focus_front().is_none() {
+            let (n, is_held, stop) = self.flush_one_step();
+            sent = sent.saturating_add(n);
+            held |= is_held;
+            if stop {
+                break;
+            }
+        }
+        FlushOutcome { sent, held }
+    }
+
+    pub(super) fn flush_front_frame(&mut self) -> FlushOutcome {
+        let (sent, held, _) = self.flush_one_step();
+        FlushOutcome { sent, held }
+    }
+
     pub(super) fn flush(&mut self) -> FlushOutcome {
         let mut sent = 0_usize;
         let mut held = false;

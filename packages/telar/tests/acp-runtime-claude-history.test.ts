@@ -50,6 +50,32 @@ const view = (items: unknown) =>
 const refused = (rows: readonly Row[], over: Record<string, unknown> = {}) =>
   expect(() => history(rows, over)).toThrow(/INVALID_HISTORY|not valid/);
 
+interface StreamOut {
+  readonly items: readonly unknown[];
+  readonly changes: readonly unknown[];
+  readonly state: { readonly seen: readonly string[] };
+}
+const isStreamOut = (v: unknown): v is StreamOut => {
+  if (typeof v !== "object" || v === null) return false;
+  const r = new Map<string, unknown>(Object.entries(v));
+  const st = r.get("state");
+  const seen =
+    typeof st === "object" && st !== null
+      ? new Map<string, unknown>(Object.entries(st)).get("seen")
+      : undefined;
+  return Array.isArray(r.get("items")) && Array.isArray(r.get("changes")) && Array.isArray(seen);
+};
+const streamHistory = (rows: readonly Row[], state: unknown): StreamOut => {
+  const out: unknown = acpRuntime.dispatch("runtime:history", {
+    profile,
+    session: SESSION,
+    context: { cwd: CWD, stream: true, state },
+    transcript: rows.length === 0 ? "" : body(rows),
+  });
+  if (!isStreamOut(out)) throw new Error("expected stream output");
+  return out;
+};
+
 describe("acpRuntime claude-project history", () => {
   it("keeps both sides of a turn as visible text with native keys in append order", () => {
     const rows = [
@@ -154,5 +180,50 @@ describe("acpRuntime claude-project history", () => {
     expect(() => history([user("u-1", "hi")], { context: { cwd: "rel" } })).toThrow(
       /runtime:history context is invalid/,
     );
+  });
+
+  it("streams ordered multi-block revisions identically across batched and chunked schedules", () => {
+    const seed = [said("a-0", "msg-1", text("A0"), { apiBlockIndex: 0 })];
+    const twoBlock = {
+      ...base,
+      type: "assistant",
+      uuid: "a-1",
+      apiBlockIndex: 0,
+      message: {
+        id: "msg-1",
+        role: "assistant",
+        model: "model-a",
+        content: [text("A1"), text("B")],
+      },
+    };
+    const revA2 = said("a-2", "msg-1", text("A2"), { apiBlockIndex: 0 });
+    const stop = user("u-stop", "stop");
+
+    const init = streamHistory(seed, null);
+    const batched = streamHistory([twoBlock, revA2, stop], init.state);
+
+    let st: unknown = init.state;
+    const separate: unknown[] = [];
+    for (const row of [twoBlock, revA2, stop]) {
+      const step = streamHistory([row], st);
+      separate.push(...step.changes);
+      st = step.state;
+    }
+
+    const expected = [
+      ["assistant:m:msg-1:0", 0, 1, "assistant", "A1"],
+      ["assistant:m:msg-1:1", 1, 1, "assistant", "B"],
+      ["assistant:m:msg-1:0", 0, 2, "assistant", "A2"],
+      ["user:u:u-stop:0", 2, 3, "user", "stop"],
+    ];
+    expect(view(batched.changes)).toEqual(expected);
+    expect(view(separate)).toEqual(expected);
+
+    const hidden = Array.from({ length: 200 }, (_, i) =>
+      said(`h-${i}`, `msg-h-${i}`, { type: "thinking", thinking: `secret-${i}` }),
+    );
+    const afterHidden = streamHistory(hidden, batched.state);
+    expect(afterHidden.changes).toEqual([]);
+    expect(afterHidden.state.seen.length).toBe(batched.state.seen.length);
   });
 });
