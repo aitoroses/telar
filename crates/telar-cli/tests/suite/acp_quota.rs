@@ -12,16 +12,18 @@ mod tests {
     use telar_core::world::{ManualClock, TimestampMs};
 
     const WEEKLY: &str = "You've hit your weekly limit · resets 12pm (Europe/Madrid)";
+    const SPEND: &str = "You've hit your individual spend limit · run /usage-credits to raise it, or visit https://claude.ai/admin-settings/usage · your 5-hour limit resets 5:30am (Europe/Madrid)";
+    const BANNERS: [(&str, &str); 2] = [("weekly", WEEKLY), ("spend", SPEND)];
     const P1: &str = "telar.std/runtime/acp/1@acct-1";
     const P2: &str = "telar.std/runtime/acp/1@acct-2";
 
-    fn weekly_turn(session: &str, code: i64, data: Option<Value>) -> Value {
+    fn limit_turn(banner: &str, session: &str, code: i64, data: Option<Value>) -> Value {
         let message = if code == -32603 {
-            format!("Internal error: {WEEKLY}")
+            format!("Internal error: {banner}")
         } else {
-            WEEKLY.to_owned()
+            banner.to_owned()
         };
-        let mut turn = json!({ "sessionId": session, "currentModelId": "model-a", "failChunks": [WEEKLY], "failCode": code, "failReason": message });
+        let mut turn = json!({ "sessionId": session, "currentModelId": "model-a", "failChunks": [banner], "failCode": code, "failReason": message });
         if let Some(d) = data {
             turn["failData"] = d;
         }
@@ -93,16 +95,19 @@ mod tests {
     }
 
     #[test]
-    fn weekly_quota_envelopes_fail_over_to_the_next_profile_on_the_same_wake() {
+    fn quota_envelopes_fail_over_to_the_next_profile_on_the_same_wake() {
         let priced = json!({ "usage": { "inputTokens": 500, "outputTokens": 100 } });
-        for (code, data, a_readings) in [
-            (-32003, None, None),
-            (-32603, Some(priced), Some((500, 100, 0.002))),
-        ] {
-            let w = World::new(&format!("acp-weekly-failover{code}"));
+        for ((name, banner), (code, data, a_readings)) in BANNERS.into_iter().flat_map(|b| {
+            [
+                (-32003, None, None),
+                (-32603, Some(priced.clone()), Some((500, 100, 0.002))),
+            ]
+            .map(|c| (b, c))
+        }) {
+            let w = World::new(&format!("acp-{name}-failover{code}"));
             install(
                 &w,
-                &json!([weekly_turn("sess-a", code, data)]),
+                &json!([limit_turn(banner, "sess-a", code, data)]),
                 &json!([answer_turn(Some("sess-b"))]),
             );
             w.host_once();
@@ -128,28 +133,47 @@ mod tests {
     }
 
     #[test]
-    fn a_generic_error_beside_the_weekly_text_stays_failed_without_failover() {
-        let w = World::new("acp-weekly-generic");
-        let generic = json!({ "sessionId": "sess-a", "failChunks": [WEEKLY], "failCode": -32603, "failReason": "Internal error" });
-        install(&w, &json!([generic]), &json!([answer_turn(Some("sess-b"))]));
-        drop(w.host_once_stderr());
+    fn a_generic_error_beside_the_quota_text_stays_failed_without_failover() {
+        for (name, banner) in BANNERS {
+            let w = World::new(&format!("acp-{name}-generic"));
+            let generic = json!({ "sessionId": "sess-a", "failChunks": [banner], "failCode": -32603, "failReason": "Internal error" });
+            install(&w, &json!([generic]), &json!([answer_turn(Some("sess-b"))]));
+            drop(w.host_once_stderr());
 
-        let works = w.payloads("work-recorded");
-        assert_eq!(works.len(), 1, "works={works:?}");
-        assert_work_meta(&works[0], "failed", P1, "sess-a");
-        let (log1, log2) = logs(&w);
-        assert_eq!((prompt_count(&log1), prompt_count(&log2)), (1, 0));
-        assert!(!case_done(&w));
+            let works = w.payloads("work-recorded");
+            assert_eq!(works.len(), 1, "works={works:?}");
+            assert_work_meta(&works[0], "failed", P1, "sess-a");
+            let (log1, log2) = logs(&w);
+            assert_eq!((prompt_count(&log1), prompt_count(&log2)), (1, 0));
+            assert!(!case_done(&w));
+        }
     }
 
     #[test]
-    fn exhausted_weekly_profiles_cool_down_without_spinning_and_recover_when_due() {
-        let w = World::new("acp-weekly-exhausted");
+    fn exhausted_quota_profiles_cool_down_without_spinning_and_recover_when_due() {
+        for (name, banner) in BANNERS {
+            exhausted_profiles_cool_down_and_recover(name, banner);
+        }
+    }
+
+    fn assert_no_spawns(session: &mut HostSession, clock: &mut ManualClock, ats: &[i64]) {
+        for &at in ats {
+            let (stats, _) = run_session_pass(session, clock, at);
+            assert_eq!(stats.runner_spawns, 0, "at={at}");
+        }
+    }
+
+    fn exhausted_profiles_cool_down_and_recover(name: &str, banner: &str) {
+        let w = World::new(&format!("acp-{name}-exhausted"));
         let deadline = json!({ "retryAfter": "1970-01-01T00:01:00Z" });
         install(
             &w,
-            &json!([weekly_turn("sess-a", -32003, None), answer_turn(None)]),
-            &json!([weekly_turn("sess-b", -32603, Some(deadline))]),
+            &json!([
+                limit_turn(banner, "sess-a", -32003, None),
+                limit_turn(banner, "sess-a", -32603, None),
+                answer_turn(None)
+            ]),
+            &json!([limit_turn(banner, "sess-b", -32603, Some(deadline))]),
         );
         let mut session = HostSession::open(world_watch_env(&w)).unwrap().join_turns();
         let mut clock = ManualClock::new(TimestampMs::new(1_000));
@@ -165,26 +189,33 @@ mod tests {
         assert_eq!(st["profileRetryAfterMs"], json!({ P1: 6_000, P2: 60_000 }));
         assert_eq!(st["profileSessions"], json!({ P1: "sess-a", P2: "sess-b" }));
 
-        for at in [2_000, 5_999] {
-            let (stats, _) = run_session_pass(&mut session, &mut clock, at);
-            assert_eq!(stats.runner_spawns, 0, "at={at}");
-        }
+        assert_no_spawns(&mut session, &mut clock, &[2_000, 5_999]);
         assert_eq!((prompt_count(&log1), prompt_count(&log2)), (1, 1));
         assert_eq!(w.payloads("work-recorded").len(), 2);
 
         drop(run_session_pass(&mut session, &mut clock, 6_000));
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 3, "works={works:?}");
+        assert_work_meta(&works[2], "limited", P1, "sess-a");
+        assert_eq!((prompt_count(&log1), prompt_count(&log2)), (2, 1));
+        let st = read_seat_state_json(&w, "s-000001");
+        assert_eq!(st["profileRetryAfterMs"], json!({ P1: 11_000, P2: 60_000 }));
+        assert!(!case_done(&w));
+
+        assert_no_spawns(&mut session, &mut clock, &[10_999]);
+        drop(run_session_pass(&mut session, &mut clock, 11_000));
         session.close(&mut Vec::new()).unwrap();
         drop(session);
-        assert_eq!((prompt_count(&log1), prompt_count(&log2)), (2, 1));
+        assert_eq!((prompt_count(&log1), prompt_count(&log2)), (3, 1));
         let loads: Vec<Value> = read_acp_log(&log1)
             .into_iter()
             .filter(|e| e["method"] == "session/load")
             .map(|e| e["params"]["sessionId"].clone())
             .collect();
-        assert_eq!(loads, vec![json!("sess-a")]);
+        assert_eq!(loads, vec![json!("sess-a"), json!("sess-a")]);
         let works = w.payloads("work-recorded");
-        assert_eq!(works.len(), 3);
-        assert_work_meta(&works[2], "done", P1, "sess-a");
+        assert_eq!(works.len(), 4);
+        assert_work_meta(&works[3], "done", P1, "sess-a");
         assert!(case_done(&w));
         w.telar().arg("replay").assert().code(0);
     }
