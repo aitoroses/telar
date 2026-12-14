@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use rustix::fs::{CWD, FileType, Mode, mknodat};
+    use std::env;
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
@@ -90,8 +91,8 @@ mod tests {
                 .unwrap()
                 .into_os_string()
                 .into_encoded_bytes()
-        } else if meta.is_file() {
-            fs::read(path).unwrap_or_default()
+        } else if meta.is_file() && meta.mode() & 0o400 != 0 {
+            fs::read(path).unwrap()
         } else {
             Vec::new()
         };
@@ -259,6 +260,30 @@ mod tests {
     }
 
     #[test]
+    fn retire_select_refuses_a_cache_in_private_state_under_either_grant_spelling() {
+        let fx = Fixture::new("retire-spelling");
+        let private = fx.state.join("retire");
+        for dir in [private.join("out/cache"), fx.state.join("retired/cache")] {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("CACHEDIR.TAG"), tag_text()).unwrap();
+        }
+        fs::set_permissions(&private, Permissions::from_mode(0o700)).unwrap();
+        let state = power(&fx.state);
+        let absolute = RetireScope::new(&power(&private.join("out")), &state, target("cache"));
+        assert!(is_invalid(&absolute));
+        let before = fx.snapshot();
+        let home = env::current_dir().unwrap();
+        env::set_current_dir(&*fx.state).unwrap();
+        let select =
+            |out: &str| RetireScope::new(&power(Path::new(out)), &state, target("cache"))?.select();
+        let (hidden, sibling) = (select("retire/out"), select("retired"));
+        env::set_current_dir(home).unwrap();
+        assert!(rejected(&hidden.unwrap_err()));
+        assert_eq!(sibling.unwrap().logical_bytes(), TAG_BYTES);
+        assert_eq!(fx.snapshot(), before);
+    }
+
+    #[test]
     fn retire_select_rejects_ineligible_trees_and_leaves_them_untouched() {
         let fx = Fixture::new("retire-reject");
         let cache = fx.cache("cache");
@@ -306,6 +331,7 @@ mod tests {
         let file_mode =
             |bits| fs::set_permissions(&unreadable, Permissions::from_mode(bits)).unwrap();
         refuse(&fx, || file_mode(0o000), || file_mode(0o600), rejected);
+        assert_eq!(fs::read(&unreadable).unwrap(), [2_u8; 30]);
         assert_eq!(fx.select("cache").unwrap().logical_bytes(), CACHE_BYTES);
         assert_eq!(fs::read_to_string(keep).unwrap(), "keep");
     }

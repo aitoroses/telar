@@ -1,11 +1,8 @@
 use super::census::{Census, Ident, Node, Pinned, open_as};
-use super::{Chain, FilesPower, Observation, RetireError, RetireScope, RetireTarget};
+use super::{Chain, Observation, RetireError};
 use rustix::fs::{FileType, OFlags};
 use rustix::process::geteuid;
-use std::fs::{self, File};
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use telar_core::world::{GrantIssuer, PowerKind};
+use std::fs::File;
 
 const DIR: u32 = 0o040_700;
 const FILE: u32 = 0o100_600;
@@ -61,40 +58,6 @@ fn retire_separation_refuses_equivalent_state_and_private_paths_by_identity() {
     assert!(!overlap(9, 8, [3, 5]));
     assert!(overlap(0, 8, [3, 3]) && overlap(2, 8, [3, 3]) && overlap(9, 3, [3, 3]));
     assert!(overlap(9, 8, [3, 8]) && overlap(9, 8, [3, 9]));
-}
-
-#[test]
-fn retire_select_refuses_a_cache_in_private_state_that_the_grant_spelling_hides() {
-    let state = telar_scratch::scratch("retire-unit-spelling").unwrap();
-    let cache = state.join("retire/out/cache");
-    fs::create_dir_all(&cache).unwrap();
-    fs::set_permissions(state.join("retire"), fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(
-        cache.join("CACHEDIR.TAG"),
-        "Signature: 8a477f597d28d172789f06886806bc55",
-    )
-    .unwrap();
-    let power = |root: &Path| {
-        let kind = PowerKind::Files {
-            root: root.to_str().unwrap().to_owned(),
-        };
-        FilesPower::from_grant(GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap()).unwrap()
-    };
-    let target = RetireTarget {
-        instance: "inst".to_owned(),
-        key: "k".to_owned(),
-        relative: "cache".to_owned(),
-        operation: "op1".to_owned(),
-    };
-    let lexical = RetireScope::new(
-        &power(&state.join("retire/out")),
-        &power(&state),
-        target.clone(),
-    );
-    assert!(matches!(lexical, Err(RetireError::Invalid(_))));
-    let (out, state) = (power(&state.join("retire/out")), power(&state));
-    let unspelled = RetireScope { out, state, target };
-    assert!(matches!(unspelled.select(), Err(RetireError::Rejected(_))));
 }
 
 #[test]
