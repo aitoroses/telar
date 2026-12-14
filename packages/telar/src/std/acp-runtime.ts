@@ -199,7 +199,8 @@ const LIMITED_STOPS = new Set([
 const RATE_LIMIT_RE =
   /rate[\s_-]?limit|too many requests|\b429\b|quota[\s_-]?exceeded|resource[\s_-]?exhausted|usage[\s_-]?limit/i;
 const WEEKLY_LIMIT_CODES = new Set([-32003, -32603]);
-const WEEKLY_LIMIT_RE = /^(?:Internal error: )?You['’]ve hit your weekly limit · resets [^\r\n]+$/;
+const WEEKLY_LIMIT_RE =
+  /^(?:Internal error: )?You['’]ve hit your weekly limit · resets (?=[^\r\n\u0085\u2028\u2029]*\S)[^\r\n\u0085\u2028\u2029]+$/;
 const isWeeklyLimit = (code: number | undefined, msg: string | undefined): boolean =>
   code !== undefined && WEEKLY_LIMIT_CODES.has(code) && WEEKLY_LIMIT_RE.test(msg ?? "");
 const RETRY_AFTER_RE = /retry[\s_-]?after[:=\s]+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)/i;
