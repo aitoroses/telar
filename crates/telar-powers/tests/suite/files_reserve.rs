@@ -10,7 +10,7 @@ mod tests {
     use telar_core::protocol::sha256_bytes_hex;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
     use telar_powers::files::{
-        Anchor, Attempt, FilesPower, Outcome, Reservations, Reserve, RetireError,
+        Anchor, Attempt, Binding, FilesPower, Outcome, Pending, Reservations, Reserve, RetireError,
     };
     use telar_powers::process::{GrantedStdioProcess, ProcessPower};
     use telar_scratch::{Scratch, scratch};
@@ -161,6 +161,28 @@ mod tests {
             process.write_line(&fields.join("\t")).unwrap();
             let report = report(&mut process);
             Child { process, report }
+        }
+
+        fn snapshot(&self, payload_path: &Path) -> StateSnap {
+            let seen = self.owner.observe().unwrap();
+            let mut files: Vec<FileSnap> = fs::read_dir(self.state.join("reserve"))
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let name = entry.file_name().into_string().unwrap();
+                    let ino = entry.metadata().unwrap().ino();
+                    let bytes = fs::read(entry.path()).unwrap();
+                    (name, ino, bytes)
+                })
+                .collect();
+            files.sort();
+            StateSnap {
+                revision: seen.revision(),
+                uses: seen.uses().to_vec(),
+                pending: seen.pending().to_vec(),
+                files,
+                payload: fs::read(payload_path).unwrap(),
+            }
         }
     }
 
@@ -507,5 +529,363 @@ mod tests {
         fs::rename(fx.state.join("moved"), fx.state.join("reserve")).unwrap();
         assert_eq!(fx.owner.observe().unwrap().uses(), &[]);
         assert_eq!(fx.locks().len(), 1);
+    }
+
+    type FileSnap = (String, u64, Vec<u8>);
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct StateSnap {
+        revision: u64,
+        uses: Vec<Binding>,
+        pending: Vec<Pending>,
+        files: Vec<FileSnap>,
+        payload: Vec<u8>,
+    }
+
+    fn fixture_with_dirs(name: &str, create: &[&str], enroll: &[&str]) -> Fixture {
+        let out = scratch(&format!("{name}-out")).unwrap();
+        for rel in create {
+            fs::create_dir_all(out.join(rel)).unwrap();
+        }
+        let state = scratch(&format!("{name}-state")).unwrap();
+        let (owner, anchor) = Reservations::enroll(&power(&state), "inst").unwrap();
+        let fx = Fixture {
+            out,
+            state,
+            owner,
+            anchor,
+        };
+        fx.owner.extend(&fx.set(enroll)).unwrap();
+        fx
+    }
+
+    fn rename_and_pin(from: &Path, to: &Path) -> File {
+        let dir_fd = File::open(from).unwrap();
+        let meta = dir_fd.metadata().unwrap();
+        let ident = (meta.dev(), meta.ino());
+        fs::rename(from, to).unwrap();
+        let moved = fs::metadata(to).unwrap();
+        let pinned = dir_fd.metadata().unwrap();
+        assert_eq!((moved.dev(), moved.ino()), ident);
+        assert_eq!((pinned.dev(), pinned.ino()), ident);
+        dir_fd
+    }
+
+    fn progress_sibling(fx: &Fixture, rel: &str, id: &str) {
+        let u = fx.owner.try_use(&fx.set(&[rel]), &attempt(id)).unwrap();
+        u.finish(&fx.owner.observe().unwrap()).unwrap();
+        let h = fx.owner.try_handoff(&fx.set(&[rel]), id).unwrap();
+        h.resolve(&fx.owner.observe().unwrap(), Outcome::Aborted)
+            .unwrap();
+    }
+
+    #[test]
+    fn rename_into_absent_destination_refuses_handoff() {
+        let fx = fixture_with_dirs("reserve-rename-use", &["a", "a0"], &["a", "a0", "b"]);
+        fs::write(fx.out.join("a/payload.txt"), b"live-cache").unwrap();
+        let use_a = fx.owner.try_use(&fx.set(&["a"]), &attempt("t1")).unwrap();
+        assert!(deferred(&fx.owner.try_handoff(&fx.set(&["a"]), "op0")));
+        let dir_fd = rename_and_pin(&fx.out.join("a"), &fx.out.join("b"));
+        let payload = fx.out.join("b/payload.txt");
+        let before = fx.snapshot(&payload);
+        assert_eq!(before.uses[0].path.generation, 0);
+        let reopened = fx.reopened();
+        let handoff = reopened.try_handoff(&fx.set(&["b"]), "op1");
+        assert!(
+            rejected(&handoff),
+            "try_handoff(b) should fail: {handoff:?}"
+        );
+        assert_eq!(fx.snapshot(&payload), before);
+        assert_eq!(
+            (fx.free("a"), fx.shareable("a"), fx.free("b")),
+            (false, true, true)
+        );
+        assert!(rejected(
+            &reopened.try_handoff(&fx.set(&["a0", "b"]), "op2")
+        ));
+        assert_eq!(fx.snapshot(&payload), before);
+        assert_eq!(
+            (fx.free("a"), fx.shareable("a"), fx.free("a0"), fx.free("b")),
+            (false, true, true, true)
+        );
+        drop((dir_fd, use_a));
+    }
+
+    #[test]
+    fn rename_with_live_handoff_refuses_use() {
+        let fx = fixture_with_dirs("reserve-rename-handoff", &["a", "a0"], &["a", "a0", "b"]);
+        fs::write(fx.out.join("a/payload.txt"), b"handoff-cache").unwrap();
+        let handoff_a = fx.owner.try_handoff(&fx.set(&["a"]), "op1").unwrap();
+        assert!(deferred(&fx.owner.try_use(&fx.set(&["a"]), &attempt("t0"))));
+        let dir_fd = rename_and_pin(&fx.out.join("a"), &fx.out.join("b"));
+        let payload = fx.out.join("b/payload.txt");
+        let before = fx.snapshot(&payload);
+        assert_eq!(before.pending[0].paths[0].generation, 0);
+        let reopened = fx.reopened();
+        let use_b = reopened.try_use(&fx.set(&["b"]), &attempt("t1"));
+        assert!(rejected(&use_b), "try_use(b) should fail: {use_b:?}");
+        assert_eq!(fx.snapshot(&payload), before);
+        assert_eq!(
+            (fx.free("a"), fx.shareable("a"), fx.free("b")),
+            (false, false, true)
+        );
+        assert!(rejected(
+            &reopened.try_use(&fx.set(&["a0", "b"]), &attempt("t2"))
+        ));
+        assert_eq!(fx.snapshot(&payload), before);
+        assert_eq!(
+            (fx.free("a"), fx.shareable("a"), fx.free("a0"), fx.free("b")),
+            (false, false, true, true)
+        );
+        drop((dir_fd, handoff_a));
+    }
+
+    fn verify_restore_use() {
+        let fx = fixture_with_dirs("reserve-restore-use", &["a", "sib"], &["a", "b", "sib"]);
+        let use_a = fx.owner.try_use(&fx.set(&["a"]), &attempt("t1")).unwrap();
+        let dir_fd = rename_and_pin(&fx.out.join("a"), &fx.out.join("b"));
+        assert!(rejected(&fx.reopened().try_handoff(&fx.set(&["b"]), "op1")));
+        progress_sibling(&fx, "sib", "sib-u");
+        fs::rename(fx.out.join("b"), fx.out.join("a")).unwrap();
+        assert!(deferred(&fx.owner.try_handoff(&fx.set(&["a"]), "op1")));
+        let seen = fx.owner.observe().unwrap();
+        use_a.finish(&seen).unwrap();
+        let h = fx.owner.try_handoff(&fx.set(&["a"]), "op1").unwrap();
+        h.resolve(&fx.owner.observe().unwrap(), Outcome::Aborted)
+            .unwrap();
+        drop(dir_fd);
+    }
+
+    fn verify_restore_handoff() {
+        let fx = fixture_with_dirs("reserve-restore-ho", &["a", "sib"], &["a", "b", "sib"]);
+        let handoff_a = fx.owner.try_handoff(&fx.set(&["a"]), "op1").unwrap();
+        let dir_fd = rename_and_pin(&fx.out.join("a"), &fx.out.join("b"));
+        assert!(rejected(
+            &fx.reopened().try_use(&fx.set(&["b"]), &attempt("t1"))
+        ));
+        progress_sibling(&fx, "sib", "sib-h");
+        fs::rename(fx.out.join("b"), fx.out.join("a")).unwrap();
+        assert!(deferred(&fx.owner.try_use(&fx.set(&["a"]), &attempt("t1"))));
+        let seen = fx.owner.observe().unwrap();
+        handoff_a.resolve(&seen, Outcome::Aborted).unwrap();
+        let u = fx.owner.try_use(&fx.set(&["a"]), &attempt("t1")).unwrap();
+        u.finish(&fx.owner.observe().unwrap()).unwrap();
+        drop(dir_fd);
+    }
+
+    fn verify_restore_changed_key_and_crash() {
+        let fx = fixture_with_dirs("reserve-restore-crash", &["a"], &["a", "b"]);
+        let u = fx
+            .owner
+            .try_use(&[reserve_in(&fx.out, "a", "k1")], &attempt("t1"))
+            .unwrap();
+        fs::rename(fx.out.join("a"), fx.out.join("b")).unwrap();
+        let k2_b = [reserve_in(&fx.out, "b", "k2")];
+        assert!(rejected(&fx.reopened().try_handoff(&k2_b, "op1")));
+        fs::rename(fx.out.join("b"), fx.out.join("a")).unwrap();
+        let k2_a = [reserve_in(&fx.out, "a", "k2")];
+        assert!(deferred(&fx.owner.try_handoff(&k2_a, "op1")));
+        u.finish(&fx.owner.observe().unwrap()).unwrap();
+        let h = fx.owner.try_handoff(&k2_a, "op1").unwrap();
+        h.resolve(&fx.owner.observe().unwrap(), Outcome::Aborted)
+            .unwrap();
+        fx.spawn("use", &["a"], "t-crash").kill();
+        fs::rename(fx.out.join("a"), fx.out.join("b")).unwrap();
+        assert!(rejected(&fx.reopened().try_handoff(&k2_b, "op2")));
+        fs::rename(fx.out.join("b"), fx.out.join("a")).unwrap();
+        assert!(deferred(&fx.owner.try_handoff(&k2_a, "op2")));
+        fx.owner
+            .clear(&fx.owner.observe().unwrap(), "t-crash")
+            .unwrap();
+        let h2 = fx.owner.try_handoff(&k2_a, "op2").unwrap();
+        h2.resolve(&fx.owner.observe().unwrap(), Outcome::Aborted)
+            .unwrap();
+        fx.spawn("handoff", &["a"], "op-crash").kill();
+        fs::rename(fx.out.join("a"), fx.out.join("b")).unwrap();
+        assert!(rejected(&fx.reopened().try_use(&k2_b, &attempt("t2"))));
+        fs::rename(fx.out.join("b"), fx.out.join("a")).unwrap();
+        assert!(deferred(&fx.owner.try_use(&k2_a, &attempt("t2"))));
+        fx.owner
+            .resolve(&fx.owner.observe().unwrap(), "op-crash", Outcome::Aborted)
+            .unwrap();
+        fx.owner
+            .try_use(&k2_a, &attempt("t2"))
+            .unwrap()
+            .finish(&fx.owner.observe().unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn restore_after_refusal_then_reacquire() {
+        verify_restore_use();
+        verify_restore_handoff();
+        verify_restore_changed_key_and_crash();
+    }
+
+    fn verify_subtree_crossings() {
+        let fx = fixture_with_dirs("reserve-cross-above", &["a"], &["a", "p/sub"]);
+        let use_a = fx.owner.try_use(&fx.set(&["a"]), &attempt("t1")).unwrap();
+        fs::rename(fx.out.join("a"), fx.out.join("p")).unwrap();
+        assert!(rejected(
+            &fx.reopened().try_handoff(&fx.set(&["p/sub"]), "op1")
+        ));
+        fs::create_dir(fx.out.join("p/sub")).unwrap();
+        assert!(rejected(
+            &fx.reopened().try_handoff(&fx.set(&["p/sub"]), "op1")
+        ));
+        fs::remove_dir(fx.out.join("p/sub")).unwrap();
+        fs::rename(fx.out.join("p"), fx.out.join("a")).unwrap();
+        use_a.finish(&fx.owner.observe().unwrap()).unwrap();
+        let parent = fixture_with_dirs("reserve-cross-parent", &["dir/a"], &["dir/a", "cand"]);
+        let use_d = parent
+            .owner
+            .try_use(&parent.set(&["dir/a"]), &attempt("t1"))
+            .unwrap();
+        fs::rename(parent.out.join("dir"), parent.out.join("cand")).unwrap();
+        assert!(rejected(
+            &parent.reopened().try_handoff(&parent.set(&["cand"]), "op1")
+        ));
+        fs::rename(parent.out.join("cand"), parent.out.join("dir")).unwrap();
+        use_d.finish(&parent.owner.observe().unwrap()).unwrap();
+    }
+
+    fn verify_multikey_and_late_alias() {
+        let fx = fixture_with_dirs("reserve-cross-mk", &["a", "c"], &["a", "b", "c"]);
+        let use_a = fx
+            .owner
+            .try_use(&[reserve_in(&fx.out, "a", "k1")], &attempt("t1"))
+            .unwrap();
+        fs::rename(fx.out.join("a"), fx.out.join("b")).unwrap();
+        let batch = [
+            reserve_in(&fx.out, "c", "k-c"),
+            reserve_in(&fx.out, "b", "k-b"),
+        ];
+        assert!(rejected(&fx.reopened().try_handoff(&batch, "op-mk")));
+        assert_eq!((fx.free("c"), fx.free("b")), (true, true));
+        fs::rename(fx.out.join("b"), fx.out.join("a")).unwrap();
+        use_a.finish(&fx.owner.observe().unwrap()).unwrap();
+        let late = fixture_with_dirs("reserve-cross-late", &["a"], &["a", "b"]);
+        let ua = late
+            .owner
+            .try_use(&late.set(&["a"]), &attempt("ta"))
+            .unwrap();
+        let ub = late
+            .owner
+            .try_use(&late.set(&["b"]), &attempt("tb"))
+            .unwrap();
+        fs::rename(late.out.join("a"), late.out.join("b")).unwrap();
+        assert!(rejected(&ub.associate("ev-b")));
+        let mid = late.owner.observe().unwrap();
+        assert_eq!(
+            mid.uses()
+                .iter()
+                .find(|b| b.attempt == "tb")
+                .unwrap()
+                .evidence,
+            ""
+        );
+        assert!(rejected(&ub.finish(&mid)));
+        let after = late.owner.observe().unwrap();
+        assert!(after.uses().iter().any(|b| b.attempt == "tb"));
+        fs::rename(late.out.join("b"), late.out.join("a")).unwrap();
+        ua.finish(&late.owner.observe().unwrap()).unwrap();
+        late.owner
+            .clear(&late.owner.observe().unwrap(), "tb")
+            .unwrap();
+    }
+
+    fn verify_shared_ancestors_and_transfer() {
+        let fx = fixture_with_dirs(
+            "reserve-disjoint",
+            &["shared/a", "shared/b", "shared/nested/c"],
+            &["shared/a", "shared/b", "shared/nested/c", "shared/d"],
+        );
+        let ua = fx
+            .owner
+            .try_use(&fx.set(&["shared/a"]), &attempt("ta"))
+            .unwrap();
+        let hb = fx
+            .owner
+            .try_handoff(&fx.set(&["shared/b"]), "op-b")
+            .unwrap();
+        let uc = fx
+            .owner
+            .try_use(&fx.set(&["shared/nested/c"]), &attempt("tc"))
+            .unwrap();
+        assert_eq!(fx.reopened().observe().unwrap().uses().len(), 2);
+        let detached = fx.out.join("detached");
+        fs::rename(fx.out.join("shared/b"), &detached).unwrap();
+        let seen = fx.reopened().observe().unwrap();
+        hb.resolve(&seen, Outcome::Transferred).unwrap();
+        fs::create_dir(fx.out.join("shared/b")).unwrap();
+        let ub = fx
+            .owner
+            .try_use(&fx.set(&["shared/b"]), &attempt("tb"))
+            .unwrap();
+        let after = fx.owner.observe().unwrap();
+        let gen_b = after
+            .uses()
+            .iter()
+            .find(|b| b.attempt == "tb")
+            .unwrap()
+            .path
+            .generation;
+        assert_eq!(gen_b, 1);
+        fs::rename(&detached, fx.out.join("shared/d")).unwrap();
+        let ud = fx
+            .owner
+            .try_use(&fx.set(&["shared/d"]), &attempt("td"))
+            .unwrap();
+        for guard in [ua, uc, ub, ud] {
+            guard.finish(&fx.owner.observe().unwrap()).unwrap();
+        }
+    }
+
+    fn replace_once(buf: &mut [u8], needle: &[u8], replacement: &[u8]) {
+        let pos = buf
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("needle not found");
+        let end = pos.checked_add(replacement.len()).unwrap();
+        buf[pos..end].copy_from_slice(replacement);
+    }
+
+    fn verify_inconsistent_snapshot_reopen() {
+        let fx = fixture_with_dirs("reserve-bad-snap", &["a", "b"], &["a", "b"]);
+        let ino_a = fs::metadata(fx.out.join("a")).unwrap().ino().to_le_bytes();
+        let ino_b = fs::metadata(fx.out.join("b")).unwrap().ino().to_le_bytes();
+        let dir = fx.state.join("reserve");
+        let mut control = fs::read(dir.join("control")).unwrap();
+        let c_seal = control.len().checked_sub(64).unwrap();
+        let c_dig = c_seal.checked_sub(64).unwrap();
+        let old_digest = &control[c_dig..c_seal];
+        let slot_path = ["slot-0", "slot-1"]
+            .into_iter()
+            .map(|n| dir.join(n))
+            .find(|p| sha256_bytes_hex(&fs::read(p).unwrap()).as_bytes() == old_digest)
+            .unwrap();
+        let mut slot = fs::read(&slot_path).unwrap();
+        let s_seal = slot.len().checked_sub(64).unwrap();
+        replace_once(&mut slot[..s_seal], &ino_b, &ino_a);
+        let slot_seal = sha256_bytes_hex(&slot[..s_seal]);
+        slot[s_seal..].copy_from_slice(slot_seal.as_bytes());
+        fs::write(&slot_path, &slot).unwrap();
+        let new_digest = sha256_bytes_hex(&slot);
+        control[c_dig..c_seal].copy_from_slice(new_digest.as_bytes());
+        let ctrl_seal = sha256_bytes_hex(&control[..c_seal]);
+        control[c_seal..].copy_from_slice(ctrl_seal.as_bytes());
+        fs::write(dir.join("control"), &control).unwrap();
+        assert!(rejected(&Reservations::reopen(
+            &power(&fx.state),
+            &fx.anchor
+        )));
+    }
+
+    #[test]
+    fn crossing_and_disjoint_cases() {
+        verify_subtree_crossings();
+        verify_multikey_and_late_alias();
+        verify_shared_ancestors_and_transfer();
+        verify_inconsistent_snapshot_reopen();
     }
 }

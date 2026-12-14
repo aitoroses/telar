@@ -48,20 +48,18 @@ fn listing(state: &Path) -> Listing {
 }
 
 fn row(relative: &str) -> PathRow {
+    let tag = relative
+        .bytes()
+        .fold(7_u64, |h, b| h.wrapping_mul(257).wrapping_add(u64::from(b)));
     PathRow {
         root: "/out".to_owned(),
         relative: relative.to_owned(),
         root_id: Ident(1, 2),
         mount: 3,
-        lock: Ident(
-            1,
-            relative
-                .bytes()
-                .fold(7, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b))),
-        ),
+        lock: Ident(1, tag),
         token: vec![7; 32],
         generation: 0,
-        chain: vec![Ident(1, 9)],
+        chain: vec![Ident(2, tag)],
     }
 }
 
@@ -690,4 +688,76 @@ fn a_refused_extension_preserves_an_enrolled_lock_record() {
         .unwrap();
     assert_eq!(observed(&state, &anchor).1.uses.len(), 2);
     drop((second, first));
+}
+
+fn identity_bad_states() -> Vec<(&'static str, State)> {
+    let mut dup_leaf = sample();
+    dup_leaf.paths[1].chain = dup_leaf.paths[0].chain.clone();
+    let mut overlong = sample();
+    overlong.paths[0].chain.push(Ident(2, 999));
+    let mut leaf_as_root = sample();
+    leaf_as_root.paths[1].root = "/other".to_owned();
+    leaf_as_root.paths[1].root_id = leaf_as_root.paths[0].chain[0];
+    let mut leaf_above = sample();
+    leaf_above.paths[1].relative = "p/sub".to_owned();
+    leaf_above.paths[1].chain = vec![leaf_above.paths[0].chain[0]];
+    let mut prefix_split = State {
+        paths: vec![
+            PathRow {
+                chain: vec![Ident(2, 50), Ident(2, 51)],
+                ..row("dir/a")
+            },
+            PathRow {
+                chain: vec![Ident(2, 52), Ident(2, 53)],
+                ..row("dir/b")
+            },
+        ],
+        ..State::default()
+    };
+    let mut cycle = sample();
+    cycle.paths[0].chain = vec![cycle.paths[0].root_id];
+    prefix_split.paths[0].root_id = Ident(1, 2);
+    vec![
+        ("dup-leaf", dup_leaf),
+        ("overlong", overlong),
+        ("leaf-as-root", leaf_as_root),
+        ("leaf-above", leaf_above),
+        ("prefix-split", prefix_split),
+        ("cycle", cycle),
+    ]
+}
+
+#[test]
+fn state_check_and_decode_reject_physical_identity_conflicts_and_accept_shared_ancestors() {
+    let (state, owner, anchor) = enrolled("reserve-ident-check");
+    let before = listing(&state);
+    for (name, bad) in identity_bad_states() {
+        let refused = commit(&owner, bad.clone()).unwrap_err();
+        assert!(
+            matches!(refused, RetireError::Rejected(_)),
+            "{name}: {refused:?}"
+        );
+        let raw = bad.encode(&anchor, 2);
+        let decoded = State::decode(&raw, &anchor, 2).unwrap_err();
+        assert!(
+            matches!(decoded, RetireError::Rejected(_)),
+            "{name}: {decoded:?}"
+        );
+    }
+    assert_eq!(listing(&state), before);
+    let valid = State {
+        paths: vec![
+            PathRow {
+                chain: vec![Ident(2, 50), Ident(2, 51)],
+                ..row("dir/a")
+            },
+            PathRow {
+                chain: vec![Ident(2, 50)],
+                ..row("dir/b")
+            },
+        ],
+        ..State::default()
+    };
+    commit(&owner, valid.clone()).unwrap();
+    assert_eq!(observed(&state, &anchor), (2, valid));
 }

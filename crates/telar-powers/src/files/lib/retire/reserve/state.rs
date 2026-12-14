@@ -3,7 +3,7 @@ use super::super::{Checked, MAX_KEY};
 use super::codec::{Dec, Enc};
 use super::{Anchor, Binding, Pending, ReservedPath};
 use crate::files::RetireError::Rejected;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAGIC: &str = "telar.reserve.snapshot/1";
 pub(super) const MAX_PATHS: usize = 256;
@@ -172,10 +172,67 @@ impl State {
             && (self.uses.iter()).all(|b| !held.contains(&(&b.path.root, &b.path.relative)));
         let linked =
             (self.uses.iter().map(|b| &b.path).chain(blocked)).all(|p| self.row(p).is_ok());
-        if !(bounded && rows && uses && pending && disjoint && linked) {
+        let mut seen = Identities::default();
+        let ok = bounded && rows && uses && pending && disjoint && linked;
+        if !(ok && self.paths.iter().all(|row| seen.record(row))) {
             return Err(Rejected(INCONSISTENT));
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Prefix,
+    Leaf,
+}
+
+type Prefix<'a> = (&'a str, &'a str);
+
+#[derive(Default)]
+struct Identities<'a> {
+    by_id: BTreeMap<Ident, (Prefix<'a>, Role)>,
+    by_prefix: BTreeMap<Prefix<'a>, (Ident, Role)>,
+}
+
+impl<'a> Identities<'a> {
+    fn claim(&mut self, ident: Ident, prefix: Prefix<'a>, role: Role) -> bool {
+        let shared = |prev| role == Role::Prefix && prev == Role::Prefix;
+        let ok_id = self
+            .by_id
+            .insert(ident, (prefix, role))
+            .is_none_or(|(p, r)| shared(r) && p == prefix);
+        let ok_prefix = self
+            .by_prefix
+            .insert(prefix, (ident, role))
+            .is_none_or(|(id, r)| shared(r) && id == ident);
+        ok_id && ok_prefix
+    }
+
+    fn record(&mut self, row: &'a PathRow) -> bool {
+        let parts = row.relative.split('/').count();
+        if row.root.is_empty()
+            || row.relative.split('/').any(str::is_empty)
+            || row.chain.len() > parts
+            || !self.claim(row.root_id, (&row.root, ""), Role::Prefix)
+        {
+            return false;
+        }
+        let ends = row
+            .relative
+            .match_indices('/')
+            .map(|(at, _)| at)
+            .chain([row.relative.len()]);
+        row.chain.iter().zip(ends).all(|(&ident, end)| {
+            let role = if end == row.relative.len() {
+                Role::Leaf
+            } else {
+                Role::Prefix
+            };
+            row.relative
+                .get(..end)
+                .is_some_and(|p| self.claim(ident, (&row.root, p), role))
+        })
     }
 }
 
