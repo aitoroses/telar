@@ -1,7 +1,9 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::TemporaryMode;
     use std::fs::{self, File, Permissions};
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::panic::catch_unwind;
     use std::path::{Path, PathBuf};
     use telar_cli::cli::{Binding, Candidate, ConversationRequests, Reason, Receipt, Target};
     use telar_scratch::{Scratch, scratch};
@@ -376,13 +378,27 @@ mod tests {
     }
 
     #[test]
+    fn conversation_requests_failed_sync_assertion_restores_scratch_access() {
+        let rig = rig("req-sync-cleanup");
+        let original = fs::metadata(&rig.state).unwrap().permissions();
+        let failure = catch_unwind(|| {
+            let _guard = TemporaryMode::set(&rig.state, 0o300);
+            panic!("simulated assertion failure");
+        });
+        let actual = fs::metadata(&rig.state).unwrap().permissions();
+        fs::set_permissions(&rig.state, original.clone()).unwrap();
+        assert!(failure.is_err());
+        assert_eq!(actual, original);
+    }
+
+    #[test]
     fn conversation_requests_sync_failures_after_mkdir_and_rename_block_retries_and_restart() {
         fn blocked<T>(r: Result<T, String>) -> bool {
             r.is_err_and(|e| e.starts_with("REQUESTS_BLOCKED"))
         }
         let rig = rig("req-sync-boundaries");
         fs::create_dir_all(rig.state.join("seats")).unwrap();
-        fs::set_permissions(&rig.state, Permissions::from_mode(0o300)).unwrap();
+        let guard = TemporaryMode::set(&rig.state, 0o300);
         assert!(blocked(rig.submit(&bb(), "r1", TEXT)));
         assert!(rig.state.join("requests").is_dir());
         assert!(!rig.journal().exists());
@@ -390,20 +406,20 @@ mod tests {
         let mut seat2 = bb();
         seat2.seat = String::from("s-000002");
         assert!(blocked(rig.submit(&seat2, "r1", TEXT)));
-        fs::set_permissions(&rig.state, Permissions::from_mode(0o700)).unwrap();
+        drop(guard);
         assert_eq!(rig.submit(&bb(), "r1", TEXT), Ok(Receipt::Pending));
         let reopened = ConversationRequests::open(&rig.state, "demo");
         assert_eq!(reopened.status(&bb(), "r1"), Ok(Some(Receipt::Pending)));
         let cand = reopened.candidate(SEAT).unwrap().unwrap();
         assert_eq!(reopened.begin(&cand, "turn-1"), Ok(Receipt::Executing));
         let dir = rig.state.join("requests");
-        fs::set_permissions(&dir, Permissions::from_mode(0o300)).unwrap();
+        let guard = TemporaryMode::set(&dir, 0o300);
         let after_restart = ConversationRequests::open(&rig.state, "demo");
         assert!(blocked(after_restart.begin(&cand, "turn-1")));
         assert!(blocked(after_restart.status(&bb(), "r1")));
         assert!(blocked(after_restart.submit(&bb(), "r1", &target(), TEXT)));
         assert!(blocked(after_restart.candidate(SEAT)));
-        fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+        drop(guard);
         assert_eq!(after_restart.begin(&cand, "turn-1"), Ok(Receipt::Executing));
         let settled = Receipt::Settled {
             work: "work-1".into(),
@@ -412,7 +428,7 @@ mod tests {
             after_restart.resolve(&bb(), "r1", "turn-1", Some("work-1")),
             Ok(settled.clone())
         );
-        fs::set_permissions(&dir, Permissions::from_mode(0o300)).unwrap();
+        let guard = TemporaryMode::set(&dir, 0o300);
         let restarted = ConversationRequests::open(&rig.state, "demo");
         assert!(blocked(restarted.resolve(
             &bb(),
@@ -421,7 +437,7 @@ mod tests {
             Some("work-1")
         )));
         assert!(blocked(restarted.status(&bb(), "r1")));
-        fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+        drop(guard);
         assert_eq!(
             restarted.resolve(&bb(), "r1", "turn-1", Some("work-1")),
             Ok(settled.clone())
