@@ -38,13 +38,13 @@ mod tests {
         Box::new(move |io, hello| {
             let nonce = hello["nonce"].as_str().unwrap().to_owned();
             let mut offer = offer_for(hello, seat);
-            offer["proof"] = json!(mac(key, "host", &offer, &nonce));
+            offer["proof"] = json!(mac(key, "host", "operator", &offer, &nonce));
             send(io, &offer);
             let proof = recv(io);
             let Ok(got) = serde_json::from_str::<Value>(&proof) else {
                 return Some(proof);
             };
-            if got["proof"] == json!(mac(OPERATOR_KEY, "peer", &offer, &nonce)) {
+            if got["proof"] == json!(mac(OPERATOR_KEY, "peer", "operator", &offer, &nonce)) {
                 send(io, &json!({ "accepted": true }));
                 send(io, &json!({ "result": result }));
             } else {
@@ -259,5 +259,165 @@ mod tests {
         let err = request_focus(&shared, &TARGET).unwrap_err();
         assert!(err.contains("no operator credential"), "{err}");
         assert!(untouched(&listener));
+    }
+}
+
+#[cfg(test)]
+mod endpoint {
+    use crate::conversation_kit::{OPERATOR_KEY, Rig, UI_KEY, Ui, history};
+    use core::time::Duration;
+    use serde_json::{Value, json};
+
+    const WAIT: Duration = Duration::from_secs(20);
+
+    fn focused(rig: &mut Rig, ui: &mut Ui) -> (Value, Value) {
+        let lead = ui.recv(rig).unwrap();
+        assert_eq!(lead["kind"], "focus");
+        let page = ui.recv(rig).unwrap();
+        assert_eq!(page["requestId"], lead["requestId"]);
+        assert_eq!(page["complete"], true);
+        (lead, page)
+    }
+
+    #[test]
+    fn one_focus_gets_one_result_only_from_its_own_correlated_ack() {
+        let mut rig = Rig::new("focus-ok", Some(history(2)));
+        let mut ui = rig.registered();
+        let focus = rig.focus(WAIT);
+        let (lead, page) = focused(&mut rig, &mut ui);
+        let stale = [
+            json!({ "requestId": "r-1", "cursor": page["cursor"] }),
+            json!({ "requestId": lead["requestId"], "cursor": { "epoch": "e1", "offset": 1 } }),
+        ];
+        for ack in stale {
+            ui.send(&ui.frame("ack", &ack));
+            rig.settle();
+            assert!(!focus.is_finished());
+        }
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead["requestId"], "cursor": page["cursor"] }),
+        ));
+        assert_eq!(rig.finish(focus), Ok(()));
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead["requestId"], "cursor": page["cursor"] }),
+        ));
+        rig.settle();
+        let second = rig.focus(WAIT);
+        let (again, _) = focused(&mut rig, &mut ui);
+        assert_ne!(again["requestId"], lead["requestId"]);
+        ui.send(&ui.frame(
+            "error",
+            &json!({ "code": "REFUSED", "requestId": again["requestId"] }),
+        ));
+        let err = rig.finish(second).unwrap_err();
+        assert!(err.starts_with("CONVERSATION_REFUSED"), "{err}");
+    }
+
+    #[test]
+    fn an_unavailable_ui_returns_a_visible_result() {
+        let mut rig = Rig::new("focus-ui", Some(history(2)));
+        let mut ui = rig.registered();
+        let focus = rig.focus(WAIT);
+        let (lead, _) = focused(&mut rig, &mut ui);
+        let refusal = json!({ "code": "CAPABILITY_UNAVAILABLE", "requestId": lead["requestId"] });
+        ui.send(&ui.frame("error", &refusal));
+        let err = rig.finish(focus).unwrap_err();
+        assert!(err.starts_with("CONVERSATION_UI_UNAVAILABLE"), "{err}");
+    }
+
+    #[test]
+    fn an_ack_read_after_the_deadline_times_out_even_when_it_was_ready_or_partial() {
+        for (tag, split) in [("focus-ready", 0), ("focus-partial", 20)] {
+            let mut rig = Rig::new(tag, Some(history(2)));
+            let mut ui = rig.registered();
+            let focus = rig.focus(WAIT);
+            let (lead, page) = focused(&mut rig, &mut ui);
+            let ack = ui.frame(
+                "ack",
+                &json!({ "requestId": lead["requestId"], "cursor": page["cursor"] }),
+            );
+            let (early, late) = ack.as_bytes().split_at(split);
+            ui.raw(early);
+            rig.settle();
+            rig.now += 10_001;
+            ui.raw(late);
+            ui.raw(b"\n");
+            let err = rig.finish(focus).unwrap_err();
+            assert!(err.starts_with("CONVERSATION_TIMEOUT"), "{tag}: {err}");
+        }
+    }
+
+    #[test]
+    fn repeated_focuses_return_cursor_state_to_its_registration_baseline_on_every_path() {
+        let mut rig = Rig::new("focus-many", Some(history(2)));
+        let mut ui = rig.registered();
+        let baseline = rig.cursors();
+        for round in 0..9 {
+            let (focus, op) = if round % 3 == 2 {
+                let mut op = rig.ui();
+                op.handshake(&mut rig, "operator", OPERATOR_KEY);
+                (None, Some(op))
+            } else {
+                (Some(rig.focus(WAIT)), None)
+            };
+            let (lead, page) = focused(&mut rig, &mut ui);
+            assert_eq!(rig.cursors(), baseline + 1);
+            let ack = json!({ "requestId": lead["requestId"], "cursor": page["cursor"] });
+            drop(op);
+            rig.settle();
+            if round % 3 == 1 {
+                rig.now += 10_001;
+            }
+            ui.send(&ui.frame("ack", &ack));
+            match (round % 3, focus.map(|f| rig.finish(f))) {
+                (0, Some(got)) => assert_eq!(got, Ok(())),
+                (1, Some(got)) => assert!(got.unwrap_err().starts_with("CONVERSATION_TIMEOUT")),
+                (_, got) => assert!(got.is_none()),
+            }
+            assert!(ui.open(&mut rig));
+            assert_eq!(rig.cursors(), baseline, "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_client_that_disconnects_mid_focus_returns_disconnected() {
+        let mut rig = Rig::new("focus-gone", Some(history(2)));
+        let mut ui = rig.registered();
+        let focus = rig.focus(WAIT);
+        drop(focused(&mut rig, &mut ui));
+        drop(ui);
+        let err = rig.finish(focus).unwrap_err();
+        assert!(err.starts_with("CONVERSATION_DISCONNECTED"), "{err}");
+    }
+
+    #[test]
+    fn missing_client_and_absent_projection_refuse_without_a_focus_frame() {
+        let mut rig = Rig::new("focus-none", None);
+        let err = rig.finish(rig.focus(WAIT)).unwrap_err();
+        assert!(err.starts_with("CONVERSATION_NO_CLIENT"), "{err}");
+        let mut ui = rig.ui();
+        ui.handshake(&mut rig, "surface", UI_KEY);
+        ui.send(&ui.frame("register", &json!({ "requestId": "r-1" })));
+        assert_eq!(ui.recv(&mut rig).unwrap()["code"], "CAPABILITY_UNAVAILABLE");
+        let err = rig.finish(rig.focus(WAIT)).unwrap_err();
+        assert!(
+            err.starts_with("CONVERSATION_CAPABILITY_UNAVAILABLE"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn stopping_the_host_answers_a_waiting_requester() {
+        let mut rig = Rig::new("focus-stop", Some(history(2)));
+        let mut ui = rig.registered();
+        let focus = rig.focus(WAIT);
+        drop(focused(&mut rig, &mut ui));
+        let socket = rig.ep.socket().to_path_buf();
+        drop(rig);
+        let err = focus.join().unwrap().unwrap_err();
+        assert!(err.starts_with("CONVERSATION_HOST_STOPPED"), "{err}");
+        assert!(!socket.exists());
     }
 }

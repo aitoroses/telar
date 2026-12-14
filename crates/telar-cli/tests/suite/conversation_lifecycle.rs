@@ -94,3 +94,39 @@ mod tests {
         assert!(!socket(&b).exists());
     }
 }
+
+#[cfg(test)]
+mod host {
+    use crate::conversation_kit::{Keys, authority, private_dir};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::path::Path;
+    use telar_cli::cli::{ConversationEndpoint, NoHistory};
+    use telar_scratch::socket_dir;
+
+    fn open(dir: &Path, keys: &Keys) -> Result<ConversationEndpoint, String> {
+        ConversationEndpoint::open(dir, &keys.host, authority("gen-1"), Box::new(NoHistory))
+    }
+
+    #[test]
+    fn a_stale_socket_is_reclaimed_and_live_or_foreign_entries_are_refused() {
+        let dir = socket_dir("life-stale").unwrap();
+        let keys = Keys::new("life-stale");
+        let conv = dir.join("conversation");
+        private_dir(&conv);
+        drop(UnixListener::bind(conv.join("host.sock")).unwrap());
+        let live = open(&dir, &keys).unwrap();
+        let err = open(&dir, &keys).unwrap_err();
+        assert!(err.contains("live endpoint"), "{err}");
+        drop(live);
+        assert!(!conv.join("host.sock").exists());
+        fs::write(conv.join("host.sock"), "not a socket").unwrap();
+        let err = open(&dir, &keys).unwrap_err();
+        assert!(err.contains("foreign entry"), "{err}");
+        fs::remove_file(conv.join("host.sock")).unwrap();
+        fs::set_permissions(&conv, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = open(&dir, &keys).unwrap_err();
+        assert!(err.contains("not a private directory"), "{err}");
+    }
+}
