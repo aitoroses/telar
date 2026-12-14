@@ -41,7 +41,10 @@ export type ConversationFrame =
       Cur & { readonly items: readonly ConversationItem[]; readonly complete: boolean })
   | (Head<"upsert"> & Cur & { readonly item: ConversationItem })
   | (Head<"activity"> &
-      ({ readonly state: "idle" } | { readonly state: "running"; readonly attemptId: string }))
+      (
+        | { readonly state: "idle" | "held" }
+        | { readonly state: "running"; readonly attemptId: string }
+      ))
   | (Head<"status"> &
       Req &
       ({ readonly state: Pending } | { readonly state: "settled"; readonly workId: string }))
@@ -135,7 +138,7 @@ const KINDS: Readonly<Record<string, Ways>> = {
   focus: H([{ requestId: id }]),
   snapshot: H([{ requestId: id, cursor, items: ordered, complete: (v) => typeof v === "boolean" }]),
   upsert: H([{ cursor, item }]),
-  activity: H([{ state: oneOf("idle") }], [{ state: oneOf("running"), attemptId: id }]),
+  activity: H([{ state: oneOf("idle", "held") }], [{ state: oneOf("running"), attemptId: id }]),
   status: H(
     [{ requestId: id, state: oneOf("pending", "executing", "refused", "indeterminate") }],
     [{ requestId: id, state: oneOf("settled"), workId: id }],

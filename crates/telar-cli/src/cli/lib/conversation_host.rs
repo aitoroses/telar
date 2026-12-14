@@ -1,7 +1,8 @@
 use super::attach::{admit_surface, pick_session};
 use super::config::HostConfig;
 use super::conversation_auth::{Credentials, Purpose, generation};
-use super::conversation_endpoint::{ConversationEndpoint, NoHistory};
+use super::conversation_endpoint::ConversationEndpoint;
+use super::conversation_history::{NativeHistory, Routes, answer, reinstall};
 use super::draft::OpenedTrail;
 use super::home::{InstallationHome, read_env};
 use super::host::mint_clock_power;
@@ -123,6 +124,7 @@ pub(super) struct ConversationLink {
     pub(super) service: Option<ConversationService>,
     reported: Option<String>,
     keyless: Surfaces,
+    routes: Routes,
 }
 
 impl ConversationLink {
@@ -151,6 +153,7 @@ impl ConversationLink {
         }
         if self.surfaces.is_none() {
             self.surfaces = admitted(cfg, home, t);
+            reinstall(&self.routes, cfg, home);
             if let (Keys::At(dir), Some(surfaces)) = (&self.keys, &self.surfaces) {
                 self.keyless = report_keyless(dir, &cfg.name, (surfaces, &self.keyless), err);
             }
@@ -160,16 +163,16 @@ impl ConversationLink {
             return self.close();
         }
         let authority = authority(cfg, home, t, surfaces);
+        answer(&self.routes, (cfg, home, t), &authority.seats);
         if let Some(service) = &self.service {
             return service.offer(authority);
         }
+        let source = Box::new(NativeHistory::new(Arc::clone(&self.routes)));
         let started = match &self.keys {
-            Keys::At(dir) => {
-                ConversationEndpoint::open(&home.state_dir, dir, authority, Box::new(NoHistory))
-                    .and_then(|ep| {
-                        ConversationService::start(Box::new(ep), Box::new(mint_clock_power()?))
-                    })
-            }
+            Keys::At(dir) => ConversationEndpoint::open(&home.state_dir, dir, authority, source)
+                .and_then(|ep| {
+                    ConversationService::start(Box::new(ep), Box::new(mint_clock_power()?))
+                }),
             Keys::Off | Keys::Unset => Err(String::from(
                 "CONVERSATION_UNAVAILABLE: TELAR_CONVERSATION_CREDENTIALS is not set; conversation surfaces have no route to this host",
             )),

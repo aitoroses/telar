@@ -96,10 +96,14 @@ mod tests {
 }
 
 #[cfg(test)]
-mod host {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
+)]
+pub(crate) mod host {
     use crate::attach_conversation::tests::CHAT;
     use crate::attach_conversation::tests::install_chat;
-    use crate::conversation_kit::{Keys, authority, key_path, private_dir};
+    use crate::conversation_kit::{Asked, Keys, Pages, authority, key_path, private_dir};
     use crate::conversation_progress::tests::{Chat, connect};
     use crate::host_runners::tests::World;
     use serde_json::{Value, json};
@@ -109,11 +113,12 @@ mod host {
     use std::os::unix::net::UnixListener;
     use std::path::Path;
     use std::process::{Child, Command};
-    use telar_cli::cli::{ConversationEndpoint, NoHistory};
+    use telar_cli::cli::ConversationEndpoint;
     use telar_scratch::socket_dir;
 
     fn open(dir: &Path, keys: &Keys) -> Result<ConversationEndpoint, String> {
-        ConversationEndpoint::open(dir, &keys.host, authority("gen-1"), Box::new(NoHistory))
+        let none = Pages(Asked::default(), None);
+        ConversationEndpoint::open(dir, &keys.host, authority("gen-1"), Box::new(none))
     }
 
     #[test]
@@ -137,7 +142,7 @@ mod host {
         assert!(err.contains("not a private directory"), "{err}");
     }
 
-    fn term(host: &mut Child) {
+    pub(crate) fn term(host: &mut Child) {
         #[expect(
             clippy::disallowed_methods,
             reason = "delivers SIGTERM to the compiled host loop in an integration test"

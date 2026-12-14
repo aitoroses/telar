@@ -1,15 +1,19 @@
 use super::home::files_for_dir;
 use std::path::{Component, Path};
-use telar_powers::files::{EntryKind, FileIdentity, FilesError, FilesPower};
+use telar_powers::files::{EntryKind, FileIdentity, FileWatcher, FilesError, FilesPower};
 
-struct Stable {
-    id: FileIdentity,
-    text: String,
+pub(super) struct Stable {
+    pub(super) id: FileIdentity,
+    pub(super) bytes: Vec<u8>,
+}
+
+pub(super) struct Transcript {
+    files: FilesPower,
+    rel: String,
 }
 
 pub(super) struct Snapshot {
-    files: FilesPower,
-    rel: String,
+    at: Transcript,
     before: Option<Stable>,
 }
 
@@ -25,42 +29,67 @@ pub(super) fn physical_dir(dir: &str) -> Option<String> {
     real.to_str().map(ToOwned::to_owned)
 }
 
-fn read_stable(files: &FilesPower, rel: &str) -> Option<Stable> {
-    let id = files.entry_identity(rel, EntryKind::RegularFile).ok()?;
-    let bytes = files.read_bytes(rel).ok()?;
-    let same = files.entry_identity(rel, EntryKind::RegularFile).ok()? == id;
-    let text = String::from_utf8(bytes).ok()?;
-    same.then_some(Stable { id, text })
-}
-
-impl Snapshot {
-    pub(super) fn capture(root: &str, path: &str) -> Option<Self> {
+impl Transcript {
+    pub(super) fn locate(root: &str, path: &str) -> Option<Self> {
         let rel = Path::new(path).strip_prefix(root).ok()?;
         let plain = rel.components().all(|c| matches!(c, Component::Normal(_)));
         let rel = rel.to_str().filter(|r| plain && !r.is_empty())?.to_owned();
         let files = files_for_dir(Path::new(root)).ok()?;
-        let before = match files.entry_identity(&rel, EntryKind::RegularFile) {
-            Err(FilesError::NotFound { .. }) => None,
-            Err(_) => return None,
-            Ok(_) => Some(read_stable(&files, &rel)?),
+        Some(Self { files, rel })
+    }
+
+    fn present(&self) -> Option<bool> {
+        match self.files.entry_identity(&self.rel, EntryKind::RegularFile) {
+            Err(FilesError::NotFound { .. }) => Some(false),
+            Err(_) => None,
+            Ok(_) => Some(true),
+        }
+    }
+
+    pub(super) fn watch(&self) -> Option<FileWatcher> {
+        self.files.watch(&self.rel).ok()
+    }
+
+    pub(super) fn read(&self) -> Option<Stable> {
+        let id = self
+            .files
+            .entry_identity(&self.rel, EntryKind::RegularFile)
+            .ok()?;
+        let bytes = self.files.read_bytes(&self.rel).ok()?;
+        let same = self
+            .files
+            .entry_identity(&self.rel, EntryKind::RegularFile)
+            .ok()?
+            == id;
+        same.then_some(Stable { id, bytes })
+    }
+}
+
+impl Snapshot {
+    pub(super) fn capture(root: &str, path: &str) -> Option<Self> {
+        let at = Transcript::locate(root, path)?;
+        let before = if at.present()? {
+            Some(at.read()?)
+        } else {
+            None
         };
-        let complete = before
-            .as_ref()
-            .is_none_or(|b| b.text.is_empty() || b.text.ends_with('\n'));
-        complete.then_some(Self { files, rel, before })
+        let complete = before.as_ref().is_none_or(|b| {
+            str::from_utf8(&b.bytes).is_ok() && b.bytes.last().is_none_or(|l| *l == b'\n')
+        });
+        complete.then_some(Self { at, before })
     }
 
     pub(super) fn appended(&self) -> Option<Appended> {
-        let now = read_stable(&self.files, &self.rel)?;
+        let now = self.at.read()?;
         let prior_lines = match &self.before {
             None => 0,
-            Some(was) if was.id == now.id && now.text.starts_with(&was.text) => {
-                was.text.lines().count()
+            Some(was) if was.id == now.id && now.bytes.starts_with(&was.bytes) => {
+                str::from_utf8(&was.bytes).ok()?.lines().count()
             }
             Some(_) => return None,
         };
         Some(Appended {
-            text: now.text,
+            text: String::from_utf8(now.bytes).ok()?,
             prior_lines,
         })
     }
