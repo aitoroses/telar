@@ -4,7 +4,7 @@ use super::config::HostConfig;
 use super::conversation_auth::{Binding, generation, nonce_hex};
 use super::conversation_endpoint::{Paged, SnapshotSource, Upserts};
 use super::conversation_history_index::HistoryMetrics;
-use super::conversation_history_state::{OpenStep, ResumeStep, Stream, StreamPhase};
+use super::conversation_history_state::{OpenStep, ResumeStep, Stream, StreamPhase, VerifyMode};
 use super::conversation_lifecycle::StreamOwner;
 use super::draft::OpenedTrail;
 use super::home::InstallationHome;
@@ -490,7 +490,7 @@ impl SnapshotSource for NativeHistory {
         if stream.route.generation != binding.generation || stream.version != ver {
             return false;
         }
-        if !stream.revalidate_witness(&mut self.metrics) {
+        if !stream.revalidate_witness(VerifyMode::OnStampChange, &mut self.metrics) {
             return false;
         }
         self.streams.insert(k, stream);
@@ -560,7 +560,7 @@ impl SnapshotSource for NativeHistory {
             let ok = s.version == ver
                 && s.route.generation == binding.generation
                 && self.route_matches(binding, &s.route)
-                && s.revalidate_witness(&mut self.metrics);
+                && s.revalidate_witness(VerifyMode::OnStampChange, &mut self.metrics);
             self.focuses.insert(fkey, s);
             return ok;
         }
@@ -573,7 +573,7 @@ impl SnapshotSource for NativeHistory {
         }
         let ok = s.version == ver
             && self.route_matches(binding, &s.route)
-            && s.revalidate_witness(&mut self.metrics);
+            && s.revalidate_witness(VerifyMode::OnStampChange, &mut self.metrics);
         self.streams.insert(k, s);
         ok
     }

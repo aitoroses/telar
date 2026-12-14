@@ -21,6 +21,12 @@ pub(super) const UPSERT_TURN_BYTES: usize = 524_288;
 pub(super) const UPSERT_TURN_ITEMS: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum VerifyMode {
+    OnStampChange,
+    ForceHash,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RebuildMode {
     HashOnly,
     RebuildIndex,
@@ -247,18 +253,29 @@ impl Stream {
         self.phase = StreamPhase::Detached;
     }
 
-    pub(super) fn revalidate_witness(&mut self, metrics: &mut HistoryMetrics) -> bool {
+    pub(super) fn revalidate_witness(
+        &mut self,
+        mode: VerifyMode,
+        metrics: &mut HistoryMetrics,
+    ) -> bool {
         if !matches!(self.phase, StreamPhase::Live | StreamPhase::Rebuilding(_)) {
             return false;
         }
         let Some(cur) = self.at.stamp() else {
             return false;
         };
-        if cur == self.validated_stamp {
+        if mode == VerifyMode::OnStampChange && cur == self.validated_stamp {
             return true;
         }
         if cur.id() != self.file_id || cur.size() < self.committed_end || cur.size() > MAX_BYTES {
             return false;
+        }
+        if self.committed_end == 0 {
+            self.validated_stamp = cur;
+            if cur.size() > self.committed_end {
+                self.idle = POLL;
+            }
+            return true;
         }
         let Some(verified) = verify_prefix_full(
             &self.at,
@@ -726,13 +743,20 @@ impl Stream {
         }
         let woke = self.watch.as_ref().is_some_and(FileDirty::take);
         self.idle = self.idle.saturating_add(1);
-        let need_check = self.pending.len() < UPSERT_TURN_ITEMS && (woke || self.idle >= POLL);
+        let draining = self.validated_stamp.size() > self.committed_end;
+        let periodic = self.idle >= POLL && !draining && self.pending.is_empty();
+        let need_check = self.pending.len() < UPSERT_TURN_ITEMS && (woke || periodic || draining);
         if need_check {
-            self.poll_tail_file(world, metrics)?;
+            let mode = if woke || periodic {
+                VerifyMode::ForceHash
+            } else {
+                VerifyMode::OnStampChange
+            };
+            self.poll_tail_file(world, mode, metrics)?;
         }
         let out = self.pop_pending();
         if !self.pending.is_empty() || self.validated_stamp.size() > self.committed_end {
-            self.idle = POLL;
+            self.idle = 0;
         }
         Some(out)
     }
@@ -740,10 +764,11 @@ impl Stream {
     fn poll_tail_file(
         &mut self,
         world: &mut InstallationWorld,
+        mode: VerifyMode,
         metrics: &mut HistoryMetrics,
     ) -> Option<()> {
         self.idle = 0;
-        if !self.revalidate_witness(metrics) {
+        if !self.revalidate_witness(mode, metrics) {
             return None;
         }
         if self.validated_stamp.size() <= self.committed_end {
@@ -782,7 +807,7 @@ impl Stream {
         else {
             return Some(());
         };
-        if !self.revalidate_witness(metrics) {
+        if !self.revalidate_witness(VerifyMode::OnStampChange, metrics) {
             return None;
         }
         let chunk = read_bounded_chunk(
