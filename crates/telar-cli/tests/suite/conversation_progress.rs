@@ -95,12 +95,17 @@ pub(crate) mod tests {
             watch.add_tree(&state, ".").unwrap();
             watch.add(&files_at(&self.w.dir), "host.err").unwrap();
             let log = self.w.xdg[2].join("telar/acme/host.log");
+            let stderr = self.w.dir.join("host.err");
             while !socket.exists() {
-                let texts = [
-                    self.host_err(),
-                    fs::read_to_string(&log).unwrap_or_default(),
+                let logs = [
+                    fs::read(&stderr).unwrap_or_default(),
+                    fs::read(&log).unwrap_or_default(),
                 ];
-                assert!(!texts.iter().any(|t| startup_refused(t)), "{texts:?}");
+                assert!(
+                    !logs.iter().any(|bytes| startup_refused(bytes)),
+                    "{:?}",
+                    logs.each_ref().map(|bytes| String::from_utf8_lossy(bytes))
+                );
                 watch.recv().unwrap();
             }
         }
@@ -160,28 +165,32 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn startup_refused(text: &str) -> bool {
-        let complete = text.rsplit_once('\n').map_or("", |(done, _)| done);
-        complete
-            .lines()
+    fn startup_refused(bytes: &[u8]) -> bool {
+        bytes
+            .rsplit(|byte| *byte == b'\n')
+            .skip(1)
+            .map(String::from_utf8_lossy)
             .any(|l| l.contains("CONVERSATION_UNAVAILABLE") && !l.contains("has no usable key"))
     }
 
     #[test]
     fn the_startup_watcher_reads_only_complete_lines() {
-        let report = "CONVERSATION_UNAVAILABLE: acme/surface/chat/1 has no usable key (no surface credential); its connections are refused\n";
-        let startup = "CONVERSATION_UNAVAILABLE: TELAR_CONVERSATION_CREDENTIALS is not set\n";
+        let report = b"CONVERSATION_UNAVAILABLE: acme/surface/chat/1 has no usable key (no surface credential); its connections are refused\n";
+        let startup = b"CONVERSATION_UNAVAILABLE: TELAR_CONVERSATION_CREDENTIALS is not set\n";
         for cut in 0..=report.len() {
-            assert!(!startup_refused(report.get(..cut).unwrap()), "{cut}");
+            assert!(!startup_refused(&report[..cut]), "{cut}");
         }
-        let mut split = String::from(report);
+        let mut split = report.to_vec();
         for cut in 0..startup.len() {
             split.truncate(report.len());
-            split.push_str(startup.get(..cut).unwrap());
-            assert!(!startup_refused(&split), "{split}");
+            split.extend_from_slice(&startup[..cut]);
+            assert!(!startup_refused(&split), "{split:?}");
         }
         assert!(startup_refused(startup));
-        assert!(startup_refused(&format!("{report}{startup}")));
+        assert!(startup_refused(&[report.as_slice(), startup].concat()));
+        assert!(startup_refused(
+            &[startup.as_slice(), b"later diagnostic: \xc3"].concat()
+        ));
     }
 
     fn files_under(mut stack: Vec<PathBuf>) -> Vec<PathBuf> {
