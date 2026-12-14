@@ -374,10 +374,10 @@ impl CacheUse {
         };
         let mut txn = owner.fresh(seen)?;
         let rows = guarded(&txn.state, &attempt, &grant)?;
-        establish(&mut txn.state, &rows, Check::Guard)?;
         txn.state
             .uses
             .retain(|b| (&b.attempt, &b.grant) != (&attempt, &grant));
+        establish(&mut txn.state, &rows, Check::Guard)?;
         txn.commit(&owner.anchor)?;
         drop(locks);
         Ok(())

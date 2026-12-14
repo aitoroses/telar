@@ -396,6 +396,9 @@ fn an_enrollment_stopped_after_its_lock_file_adopts_that_inode_on_retry() {
 fn a_use_stopped_before_its_record_grants_nothing_and_releases_its_locks() {
     let (state, owner, anchor) = enrolled("reserve-stop-use");
     let out = scratch("reserve-stop-use-out").unwrap();
+    for leaf in ["a", "b"] {
+        fs::create_dir(out.join(leaf)).unwrap();
+    }
     owner.extend(&out_set(&out, &["a", "b"])).unwrap();
     let (revision, before) = observed(&state, &anchor);
     for point in ["slot-written", "slot-synced"] {
@@ -517,6 +520,9 @@ fn private(path: &Path, bytes: &[u8]) {
 fn an_empty_guard_is_inert_and_a_stale_guard_cannot_touch_a_reused_attempt() {
     let (state, owner, anchor) = enrolled("reserve-inert");
     let out = scratch("reserve-inert-out").unwrap();
+    for leaf in ["a", "b"] {
+        fs::create_dir(out.join(leaf)).unwrap();
+    }
     owner.extend(&out_set(&out, &["a", "b"])).unwrap();
     let empty_use = owner.try_use(&[], &attempt("t1")).unwrap();
     let empty_handoff = owner.try_handoff(&[], "op1").unwrap();
@@ -567,6 +573,14 @@ fn a_leaf_created_under_a_use_is_recorded_and_its_replacement_refused() {
     }
     finished.finish(&owner.observe().unwrap()).unwrap();
     live.associate("ev").unwrap();
+    assert!(matches!(
+        owner.try_handoff(&out_set(&out, &["a"]), "op-wait"),
+        Err(RetireError::Deferred(_))
+    ));
+    live.finish(&owner.observe().unwrap()).unwrap();
+    let held = owner
+        .try_use(&out_set(&out, &["b"]), &attempt("t2-est"))
+        .unwrap();
     for leaf in ["a", "b"] {
         fs::rename(out.join(leaf), out.join(format!("{leaf}-old"))).unwrap();
         fs::create_dir(out.join(leaf)).unwrap();
@@ -576,7 +590,7 @@ fn a_leaf_created_under_a_use_is_recorded_and_its_replacement_refused() {
             "{leaf}: {again:?}"
         );
     }
-    let refused = live.finish(&owner.observe().unwrap()).unwrap_err();
+    let refused = held.finish(&owner.observe().unwrap()).unwrap_err();
     assert!(matches!(refused, RetireError::Conflict(_)), "{refused:?}");
 }
 

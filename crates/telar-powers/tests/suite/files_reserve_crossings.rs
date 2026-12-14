@@ -282,4 +282,215 @@ mod tests {
         verify_above_root_use();
         verify_above_root_handoff();
     }
+
+    fn assert_deferred_handoff(
+        owner: &Reservations,
+        state: &Path,
+        anchor: &Anchor,
+        out: &Path,
+        mode: &str,
+    ) {
+        let payload = out.join("b/payload.txt");
+        let before = snapshot(owner, state, &payload);
+        let reopened = Reservations::reopen(&power(state), anchor).unwrap();
+        let ho = reopened.try_handoff(&[reserve(out, "b")], "op1");
+        assert!(
+            deferred(&ho),
+            "try_handoff(b) should defer ({mode}): {ho:?}"
+        );
+        let batch = reopened.try_handoff(&[reserve(out, "a0"), reserve(out, "b")], "op2");
+        assert!(deferred(&batch), "batch should defer ({mode}): {batch:?}");
+        assert_eq!(snapshot(owner, state, &payload), before);
+        assert_eq!(
+            (
+                is_free(state, out, "a"),
+                is_shareable(state, out, "a"),
+                is_free(state, out, "a0"),
+                is_free(state, out, "b"),
+            ),
+            (false, true, true, true)
+        );
+    }
+
+    fn verify_intervening_live_use(name: &str, mode: &str) {
+        let out = scratch(&format!("{name}-out")).unwrap();
+        let state = scratch(&format!("{name}-state")).unwrap();
+        let (owner, anchor) = Reservations::enroll(&power(&state), "inst").unwrap();
+        owner
+            .extend(&[reserve(&out, "a"), reserve(&out, "a0"), reserve(&out, "b")])
+            .unwrap();
+        let first = owner
+            .try_use(&[reserve(&out, "a")], &attempt("t1"))
+            .unwrap();
+        let pre = (mode == "partial-finish").then(|| {
+            owner
+                .try_use(&[reserve(&out, "a")], &attempt("t2"))
+                .unwrap()
+        });
+        fs::create_dir(out.join("a")).unwrap();
+        fs::write(out.join("a/payload.txt"), mode.as_bytes()).unwrap();
+        let dir_fd = rename_and_pin(&out.join("a"), &out.join("b"));
+        fs::create_dir(out.join("a")).unwrap();
+        match mode {
+            "second-use" => drop(
+                owner
+                    .try_use(&[reserve(&out, "a")], &attempt("t2"))
+                    .unwrap(),
+            ),
+            "associate" => first.associate("ev").unwrap(),
+            _ => pre.unwrap().finish(&owner.observe().unwrap()).unwrap(),
+        }
+        assert_deferred_handoff(&owner, &state, &anchor, &out, mode);
+        fs::remove_dir(out.join("a")).unwrap();
+        fs::rename(out.join("b"), out.join("a")).unwrap();
+        if mode == "second-use" {
+            owner.clear(&owner.observe().unwrap(), "t2").unwrap();
+        }
+        assert!(deferred(&owner.try_handoff(&[reserve(&out, "a")], "op1")));
+        first.finish(&owner.observe().unwrap()).unwrap();
+        let h = owner.try_handoff(&[reserve(&out, "a")], "op1").unwrap();
+        h.resolve(&owner.observe().unwrap(), Outcome::Aborted)
+            .unwrap();
+        drop(dir_fd);
+    }
+
+    #[test]
+    fn probe_second_use_never_establishes_recreated_source() {
+        verify_intervening_live_use("reserve-probe-use2", "second-use");
+    }
+
+    #[test]
+    fn probe_associate_never_establishes_recreated_source() {
+        verify_intervening_live_use("reserve-probe-assoc", "associate");
+    }
+
+    #[test]
+    fn probe_partial_finish_never_establishes_recreated_source() {
+        verify_intervening_live_use("reserve-probe-pfin", "partial-finish");
+    }
+
+    fn setup_absent_grants(
+        name: &str,
+    ) -> (
+        telar_scratch::Scratch,
+        telar_scratch::Scratch,
+        Reservations,
+        Anchor,
+    ) {
+        let base = scratch(&format!("{name}-base")).unwrap();
+        let state = scratch(&format!("{name}-state")).unwrap();
+        for rel in ["left", "p/right", "other/sib"] {
+            fs::create_dir_all(base.join(rel)).unwrap();
+        }
+        let (owner, anchor) = Reservations::enroll(&power(&state), "inst").unwrap();
+        owner
+            .extend(&[
+                reserve(&base.join("left"), "a"),
+                reserve(&base.join("p/right"), "b"),
+                reserve(&base.join("p/right"), "b0"),
+                reserve(&base.join("other"), "sib"),
+            ])
+            .unwrap();
+        (base, state, owner, anchor)
+    }
+
+    fn verify_absent_cross_grant_use_to_handoff() {
+        let (base, state, owner, anchor) = setup_absent_grants("reserve-abs-use");
+        let (left, right) = (base.join("left"), base.join("p/right"));
+        let use_a = owner
+            .try_use(&[reserve(&left, "a")], &attempt("t1"))
+            .unwrap();
+        fs::create_dir(left.join("a")).unwrap();
+        fs::write(left.join("a/payload.txt"), b"abs-use").unwrap();
+        let dir_fd = move_a_above_right(&base);
+        let payload = base.join("p/payload.txt");
+        let before = snapshot(&owner, &state, &payload);
+        let reopened = Reservations::reopen(&power(&state), &anchor).unwrap();
+        let ho = reopened.try_handoff(&[reserve(&right, "b")], "op1");
+        assert!(deferred(&ho), "try_handoff(b) should defer: {ho:?}");
+        let batch = reopened.try_handoff(&[reserve(&right, "b0"), reserve(&right, "b")], "op2");
+        assert!(deferred(&batch), "batch should defer: {batch:?}");
+        assert_eq!(snapshot(&owner, &state, &payload), before);
+        assert_eq!(
+            (
+                is_free(&state, &left, "a"),
+                is_shareable(&state, &left, "a"),
+                is_free(&state, &right, "b0"),
+                is_free(&state, &right, "b"),
+            ),
+            (false, true, true, true)
+        );
+        let sib = [reserve(&base.join("other"), "sib")];
+        owner
+            .try_use(&sib, &attempt("sib-shared"))
+            .unwrap()
+            .finish(&owner.observe().unwrap())
+            .unwrap();
+        restore_a_from_above(&base);
+        use_a.finish(&owner.observe().unwrap()).unwrap();
+        let h = owner.try_handoff(&[reserve(&left, "a")], "op1").unwrap();
+        h.resolve(&owner.observe().unwrap(), Outcome::Aborted)
+            .unwrap();
+        drop(dir_fd);
+    }
+
+    fn verify_absent_cross_grant_handoff_to_use() {
+        let (base, state, owner, anchor) = setup_absent_grants("reserve-abs-ho");
+        let (left, right) = (base.join("left"), base.join("p/right"));
+        let unest = owner.try_handoff(&[reserve(&left, "a")], "op0");
+        assert!(
+            deferred(&unest),
+            "unestablished handoff should defer: {unest:?}"
+        );
+        assert!(is_free(&state, &left, "a"));
+        fs::create_dir(left.join("a")).unwrap();
+        fs::write(left.join("a/payload.txt"), b"abs-ho").unwrap();
+        let ho_a = owner.try_handoff(&[reserve(&left, "a")], "op1").unwrap();
+        let dir_fd = move_a_above_right(&base);
+        let payload = base.join("p/payload.txt");
+        let before = snapshot(&owner, &state, &payload);
+        let reopened = Reservations::reopen(&power(&state), &anchor).unwrap();
+        let u = reopened.try_use(&[reserve(&right, "b")], &attempt("t1"));
+        assert!(deferred(&u), "try_use(b) should defer: {u:?}");
+        let batch = reopened.try_use(
+            &[reserve(&right, "b0"), reserve(&right, "b")],
+            &attempt("t2"),
+        );
+        assert!(deferred(&batch), "batch should defer: {batch:?}");
+        assert_eq!(snapshot(&owner, &state, &payload), before);
+        assert_eq!(
+            (
+                is_free(&state, &left, "a"),
+                is_shareable(&state, &left, "a"),
+                is_free(&state, &right, "b0"),
+                is_free(&state, &right, "b"),
+            ),
+            (false, false, true, true)
+        );
+        progress_other(&owner, &base, "sib-abs-ho");
+        restore_a_from_above(&base);
+        ho_a.resolve(&owner.observe().unwrap(), Outcome::Aborted)
+            .unwrap();
+        owner
+            .try_use(&[reserve(&left, "a")], &attempt("t1"))
+            .unwrap()
+            .finish(&owner.observe().unwrap())
+            .unwrap();
+        owner
+            .try_use(&[reserve(&right, "b")], &attempt("t2"))
+            .unwrap()
+            .finish(&owner.observe().unwrap())
+            .unwrap();
+        drop(dir_fd);
+    }
+
+    #[test]
+    fn probe_absent_cross_grant_use_defers_handoff() {
+        verify_absent_cross_grant_use_to_handoff();
+    }
+
+    #[test]
+    fn probe_absent_cross_grant_handoff_requires_established_and_blocks_use() {
+        verify_absent_cross_grant_handoff_to_use();
+    }
 }

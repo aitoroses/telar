@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn independent_users_share_a_path_and_a_handoff_waits_for_every_cleared_binding() {
-        let fx = Fixture::new("reserve-share", &["a"]);
+        let fx = fixture_with_dirs("reserve-share", &["a"], &["a"]);
         let theirs = fx.spawn("use", &["a"], "t2");
         assert_eq!(theirs.report, "held");
         assert_eq!((fx.free("a"), fx.shareable("a")), (false, true));
@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn a_set_is_taken_all_or_none_in_canonical_order() {
-        let fx = Fixture::new("reserve-order", &["a", "b", "c"]);
+        let fx = fixture_with_dirs("reserve-order", &["a", "b", "c"], &["a", "b", "c"]);
         let blocker = fx.spawn("handoff", &["c"], "op-c");
         assert_eq!(blocker.report, "held");
         let before = fx.owner.observe().unwrap();
@@ -306,7 +306,7 @@ mod tests {
 
     #[test]
     fn a_set_whose_last_lock_is_held_elsewhere_unwinds_every_earlier_lock() {
-        let fx = Fixture::new("reserve-unwind", &["a", "b", "c"]);
+        let fx = fixture_with_dirs("reserve-unwind", &["a", "b", "c"], &["a", "b", "c"]);
         let outside = fx.lock("c");
         outside.try_lock().unwrap();
         let before = fx.owner.observe().unwrap();
@@ -431,6 +431,7 @@ mod tests {
                 .try_use(&fx.set(&["cache/a"]), &attempt("t1"))
                 .unwrap(),
         );
+        fx.owner.clear(&fx.owner.observe().unwrap(), "t1").unwrap();
         fs::create_dir_all(&leaf).unwrap();
         drop(
             fx.owner

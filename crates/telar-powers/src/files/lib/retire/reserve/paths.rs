@@ -233,20 +233,19 @@ pub(super) fn admit(txn: &mut Txn, picked: &[usize], share: Share, nonce: &[u8])
         return Err(Deferred("a reserved path has outstanding uses"));
     }
     let held = hold(txn, picked, share, nonce)?;
-    establish(&mut txn.state, picked, Check::Admit)?;
+    let mode = match share {
+        Share::Shared => Check::Shared,
+        Share::Exclusive => Check::Exclusive,
+    };
+    establish(&mut txn.state, picked, mode)?;
     Ok(held)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Check {
-    Admit,
+    Shared,
+    Exclusive,
     Guard,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Target {
-    Absent,
-    Concrete,
 }
 
 fn live_rows(state: &State, exclude: &[usize]) -> BTreeSet<usize> {
@@ -270,12 +269,14 @@ struct LiveLeaves {
 }
 
 pub(super) fn establish(state: &mut State, rows: &[usize], check: Check) -> Checked<()> {
-    let (mut walks, mut target_leaves, mut target) = (Vec::new(), BTreeSet::new(), Target::Absent);
+    let prior_live = live_rows(state, &[]);
+    let (mut walks, mut target_leaves, mut restored) = (Vec::new(), BTreeSet::new(), Vec::new());
     for &at in rows {
         let row = state.paths.get_mut(at).ok_or(Deferred("a row vanished"))?;
+        let keep_unknown = prior_live.contains(&at) && !is_established(row);
         let seen = verify(row, &row.chain)?;
-        if seen.chain.len() > row.chain.len() || (check == Check::Admit && seen.leaf.is_some()) {
-            target = Target::Concrete;
+        if keep_unknown {
+            restored.push((at, row.chain.clone()));
         }
         row.chain.clone_from(&seen.chain);
         if seen.leaf.is_some() {
@@ -284,8 +285,16 @@ pub(super) fn establish(state: &mut State, rows: &[usize], check: Check) -> Chec
         walks.push(seen);
     }
     state.check()?;
-    if check == Check::Admit {
-        let live = check_live_rows(state, rows, target, &target_leaves)?;
+    for (at, prev) in restored {
+        if let Some(row) = state.paths.get_mut(at) {
+            row.chain = prev;
+        }
+    }
+    if check == Check::Exclusive && walks.iter().any(|w| w.leaf.is_none()) {
+        return Err(Deferred("a handoff path is not established"));
+    }
+    if check != Check::Guard {
+        let live = check_live_rows(state, rows, check, &target_leaves)?;
         check_containment(walks, &live)?;
     }
     Ok(())
@@ -294,14 +303,20 @@ pub(super) fn establish(state: &mut State, rows: &[usize], check: Check) -> Chec
 fn check_live_rows(
     state: &State,
     rows: &[usize],
-    target: Target,
+    check: Check,
     target_leaves: &BTreeSet<Ident>,
 ) -> Checked<LiveLeaves> {
     let (mut all, mut missing) = (BTreeSet::new(), BTreeSet::new());
+    let pending_rows: BTreeSet<usize> = state
+        .pending
+        .iter()
+        .flat_map(|p| &p.paths)
+        .filter_map(|p| state.row(p).ok())
+        .collect();
     for other in live_rows(state, rows) {
         let row = state.paths.get(other).ok_or(Deferred("row vanished"))?;
         if !is_established(row) {
-            if target == Target::Concrete {
+            if check == Check::Exclusive || pending_rows.contains(&other) {
                 return Err(Deferred("an active reservation has an unestablished leaf"));
             }
             continue;
