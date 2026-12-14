@@ -5,6 +5,7 @@
 )]
 use crate::attach::tests::files_at;
 use core::fmt::Write as _;
+use core::mem;
 use core::time::Duration;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
@@ -129,6 +130,7 @@ pub(crate) fn authority(generation: &str) -> Authority {
         instance: INSTANCE.into(),
         surfaces: [CHAT.to_owned()].into(),
         seats: [(SEAT.to_owned(), generation.to_owned())].into(),
+        ..Authority::default()
     }
 }
 
@@ -415,6 +417,7 @@ pub(crate) struct Ui {
     buf: Vec<u8>,
     pub(crate) binding: Value,
     pub(crate) last_proof: String,
+    pub(crate) activity: Vec<Value>,
 }
 
 impl Ui {
@@ -426,6 +429,7 @@ impl Ui {
             buf: Vec::new(),
             binding: Value::Null,
             last_proof: String::new(),
+            activity: Vec::new(),
         }
     }
 
@@ -475,9 +479,8 @@ impl Ui {
         for _ in 0..4_000 {
             rig.settle();
             let open = self.pull();
-            if let Some(at) = self.buf.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = self.buf.drain(..=at).collect();
-                return Some(serde_json::from_slice(&line).unwrap());
+            if let Some(frame) = self.take() {
+                return Some(frame);
             }
             if !open {
                 return None;
@@ -485,6 +488,29 @@ impl Ui {
             rig.ep.wait(Duration::from_millis(5));
         }
         None
+    }
+
+    fn take(&mut self) -> Option<Value> {
+        while let Some(at) = self.buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=at).collect();
+            let frame: Value = serde_json::from_slice(&line).unwrap();
+            if frame["kind"] != "activity" {
+                return Some(frame);
+            }
+            self.activity.push(frame);
+        }
+        None
+    }
+
+    pub(crate) fn frames(&mut self, rig: &mut Rig) -> Vec<Value> {
+        rig.settle();
+        self.pull();
+        let mut frames = mem::take(&mut self.activity);
+        while let Some(at) = self.buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=at).collect();
+            frames.push(serde_json::from_slice(&line).unwrap());
+        }
+        frames
     }
 
     pub(crate) fn open(&mut self, rig: &mut Rig) -> bool {

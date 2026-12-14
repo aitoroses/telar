@@ -4,6 +4,7 @@ mod tests {
     use core::time::Duration;
     use serde_json::{Value, json};
     use telar_cli::cli::ConversationDriver;
+    use telar_cli::cli::Page;
 
     #[test]
     fn a_connection_registers_once_and_catches_up_on_the_sent_page() {
@@ -51,12 +52,85 @@ mod tests {
         again.handshake(&mut rig, "surface", UI_KEY);
         let early = json!({ "requestId": "r-1", "cursor": { "epoch": "e1", "offset": 2 } });
         again.send(&again.frame("ack", &early));
+        let refused = again.recv(&mut rig).unwrap();
+        assert_eq!(
+            (&refused["code"], &refused["requestId"]),
+            (&json!("REFUSED"), &json!("r-1"))
+        );
         let cursor = json!({ "epoch": "e1", "offset": 2 });
         let resume = json!({ "requestId": "r-2", "cursor": cursor });
         again.send(&again.frame("register", &resume));
         let page = again.recv(&mut rig).unwrap();
         assert_eq!(page["requestId"], "r-2");
         assert_eq!(*rig.asked.lock().unwrap(), vec![None, Some(cursor)]);
+    }
+
+    fn paged() -> Vec<Page> {
+        let item = |i: u64| json!({ "id": format!("m{i}"), "order": i, "revision": 0, "role": "user", "text": format!("text {i}") });
+        let page = |i: u64, complete| Page {
+            cursor: json!({ "epoch": "e1", "offset": i.checked_add(1).unwrap() }),
+            items: vec![item(i)],
+            complete,
+        };
+        vec![page(0, false), page(1, true)]
+    }
+
+    fn refused(ui: &mut Ui, rig: &mut Rig, request: &str) {
+        let reply = ui.recv(rig).unwrap();
+        assert_eq!(reply["kind"], "error", "{reply}");
+        assert_eq!(
+            (&reply["code"], &reply["requestId"]),
+            (&json!("REFUSED"), &json!(request))
+        );
+    }
+
+    #[test]
+    fn a_registration_is_ready_only_after_the_exact_ack_of_its_last_written_page() {
+        let mut rig = Rig::new("reg-exact", Some(paged()));
+        let mut ui = rig.ui();
+        ui.handshake(&mut rig, "surface", UI_KEY);
+        let last = json!({ "epoch": "e1", "offset": 2 });
+        let register = ui.frame("register", &json!({ "requestId": "r-1" }));
+        let early = ui.frame("ack", &json!({ "requestId": "r-1", "cursor": last }));
+        ui.send(&format!("{register}\n{early}"));
+        let first = ui.recv(&mut rig).unwrap();
+        assert_eq!(
+            (&first["complete"], &first["cursor"]["offset"]),
+            (&json!(false), &json!(1))
+        );
+        refused(&mut ui, &mut rig, "r-1");
+        let second = ui.recv(&mut rig).unwrap();
+        assert_eq!(
+            (&second["complete"], &second["cursor"]),
+            (&json!(true), &last)
+        );
+        let wrong = [
+            ("r-1", first["cursor"].clone()),
+            ("r-9", last.clone()),
+            ("r-1", json!({ "epoch": "e0", "offset": 2 })),
+        ];
+        for (request, cursor) in wrong {
+            ui.send(&ui.frame("ack", &json!({ "requestId": request, "cursor": cursor })));
+            refused(&mut ui, &mut rig, request);
+        }
+        let mut foreign = rig.ui();
+        foreign.handshake(&mut rig, "surface", UI_KEY);
+        foreign.send(&foreign.frame("ack", &json!({ "requestId": "r-1", "cursor": last })));
+        refused(&mut foreign, &mut rig, "r-1");
+        let err = rig.finish(rig.focus(Duration::from_secs(20))).unwrap_err();
+        assert!(err.starts_with("CONVERSATION_NO_CLIENT"), "{err}");
+        let exact = ui.frame("ack", &json!({ "requestId": "r-1", "cursor": last }));
+        ui.send(&exact);
+        let focus = rig.focus(Duration::from_secs(20));
+        let lead = ui.recv(&mut rig).unwrap();
+        assert_eq!(lead["kind"], "focus");
+        let pages = [ui.recv(&mut rig).unwrap(), ui.recv(&mut rig).unwrap()];
+        assert!(pages.iter().all(|p| p["requestId"] == lead["requestId"]));
+        ui.send(&exact);
+        refused(&mut ui, &mut rig, "r-1");
+        let ack = json!({ "requestId": lead["requestId"], "cursor": pages[1]["cursor"] });
+        ui.send(&ui.frame("ack", &ack));
+        rig.finish(focus).unwrap();
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use super::attach::{admit_surface, pick_session};
 use super::config::HostConfig;
-use super::conversation_auth::{Credentials, Purpose, generation};
+use super::conversation_auth::{Credentials, Purpose, generation, nonce_hex};
 use super::conversation_endpoint::ConversationEndpoint;
 use super::conversation_history::{NativeHistory, Routes, answer, reinstall};
 use super::draft::OpenedTrail;
@@ -10,14 +10,17 @@ use super::runner_impl::RunnerRegistry;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use telar_core::protocol::sha256_bytes_hex;
 use telar_core::seat::SeatPhase;
 use telar_core::world::Clock;
 use telar_powers::process::PRIVATE_ENV;
+use telar_std::host::seat_held_surface;
 
 const TICK: Duration = Duration::from_millis(100);
 
@@ -26,6 +29,7 @@ pub struct Authority {
     pub instance: String,
     pub surfaces: BTreeSet<String>,
     pub seats: BTreeMap<String, String>,
+    pub activity: BTreeMap<String, Value>,
 }
 
 pub trait ConversationDriver: Send {
@@ -125,12 +129,14 @@ pub(super) struct ConversationLink {
     reported: Option<String>,
     keyless: Surfaces,
     routes: Routes,
+    nonce: String,
 }
 
 impl ConversationLink {
     pub(super) fn serve(&mut self, keys: Keys) {
         *self = Self {
             keys,
+            nonce: nonce_hex().unwrap_or_default(),
             ..Self::default()
         };
     }
@@ -146,6 +152,7 @@ impl ConversationLink {
     pub(super) fn refresh(
         &mut self,
         (cfg, home, t): (&HostConfig, &InstallationHome, &OpenedTrail),
+        attempts: &[(String, u64)],
         err: &mut impl Write,
     ) {
         if self.keys == Keys::Off {
@@ -162,7 +169,12 @@ impl ConversationLink {
         if surfaces.is_empty() {
             return self.close();
         }
-        let authority = authority(cfg, home, t, surfaces);
+        let mut authority = authority(cfg, home, t, surfaces);
+        let running = attempts.iter().map(|(seat, n)| {
+            let id = sha256_bytes_hex(format!("{}:{seat}:{n}", self.nonce).as_bytes());
+            (seat.as_str(), id)
+        });
+        authority.activity = activity((home, t), &authority.seats, &running.collect());
         answer(&self.routes, (cfg, home, t), &authority.seats);
         if let Some(service) = &self.service {
             return service.offer(authority);
@@ -256,5 +268,28 @@ fn authority(
         instance: cfg.name.clone(),
         surfaces,
         seats,
+        activity: BTreeMap::new(),
     }
+}
+
+fn activity(
+    (home, t): (&InstallationHome, &OpenedTrail),
+    seats: &BTreeMap<String, String>,
+    running: &BTreeMap<&str, String>,
+) -> BTreeMap<String, Value> {
+    let held = |s: &str| {
+        t.engine
+            .seats()
+            .iter()
+            .any(|(id, r)| id.as_str() == s && seat_held_surface(r).is_some())
+            || home
+                .read_seat_hold(s)
+                .map_or(true, |f| f.is_some_and(|h| h.holder_alive()))
+    };
+    let state = |seat: &str| match running.get(seat) {
+        Some(attempt) => json!({ "state": "running", "attemptId": attempt }),
+        None if held(seat) => json!({ "state": "held" }),
+        None => json!({ "state": "idle" }),
+    };
+    seats.keys().map(|s| (s.clone(), state(s))).collect()
 }

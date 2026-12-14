@@ -1,22 +1,26 @@
 use super::attach::{claimed_transcript, pick_session, resume_meta};
-use super::attach_transcript::{Transcript, physical_dir};
+use super::attach_transcript::{Stable, Transcript, physical_dir};
 use super::config::HostConfig;
 use super::conversation_auth::{Binding, generation, nonce_hex};
-use super::conversation_endpoint::{Page, Paged, SnapshotSource};
+use super::conversation_endpoint::{Page, Paged, SnapshotSource, Upserts};
 use super::draft::OpenedTrail;
 use super::home::InstallationHome;
 use super::runner_impl::{InstallationWorld, RunnerRegistry};
-use core::mem;
+use core::{iter, mem};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use telar_core::protocol::data_map_to_value;
+use telar_core::protocol::{data_map_to_value, sha256_bytes_hex};
 use telar_core::seat::SeatId;
+use telar_powers::files::{FileIdentity, FileWatcher};
 use telar_std::host::SeatRef;
 
 const MAX_DEMAND: usize = 16;
 const PAGE_BYTES: usize = 524_288;
 const READS: usize = 3;
+const MAX_BYTES: u64 = 67_108_864;
+const MAX_LOG: usize = 256;
+const POLL: u32 = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Route {
@@ -102,10 +106,72 @@ fn resolve(
     })
 }
 
+struct Stream {
+    route: Route,
+    version: u64,
+    epoch: String,
+    at: Transcript,
+    watch: Option<FileWatcher>,
+    id: FileIdentity,
+    end: usize,
+    digest: String,
+    items: Vec<Value>,
+    sent: u64,
+    log: VecDeque<(u64, Value)>,
+    pages: Vec<Page>,
+    idle: u32,
+}
+
+impl Stream {
+    fn cursor(&self, offset: u64) -> Value {
+        json!({ "epoch": self.epoch, "offset": offset })
+    }
+
+    fn diff(&mut self, items: Vec<Value>) -> Option<Upserts> {
+        let mut out = Vec::new();
+        for (n, item) in items.iter().enumerate() {
+            let was = self.items.get(n);
+            if was.is_some_and(|w| w.get("id") != item.get("id")) {
+                return None;
+            }
+            if was != Some(item) {
+                self.sent = self.sent.saturating_add(1);
+                self.log.push_back((self.sent, item.get("id")?.clone()));
+                out.push((self.cursor(self.sent), item.clone()));
+            }
+        }
+        while self.log.len() > MAX_LOG {
+            self.log.pop_front();
+        }
+        (items.len() >= self.items.len()).then(|| self.items = items)?;
+        Some(out)
+    }
+
+    fn since(&self, from: &Value) -> Option<Page> {
+        let floor = self
+            .log
+            .front()
+            .map_or(self.sent, |(o, _)| o.saturating_sub(1));
+        let k = (floor..=self.sent).find(|o| *from == self.cursor(*o))?;
+        let ids: Vec<&Value> = self.log.iter().filter(|e| e.0 > k).map(|e| &e.1).collect();
+        let items: Vec<Value> = self
+            .items
+            .iter()
+            .filter(|i| i.get("id").is_some_and(|id| ids.contains(&id)))
+            .cloned()
+            .collect();
+        (items.iter().map(|i| i.to_string().len()).sum::<usize>() <= PAGE_BYTES).then(|| Page {
+            cursor: self.cursor(self.sent),
+            items,
+            complete: true,
+        })
+    }
+}
+
 pub(super) struct NativeHistory {
     routes: Routes,
     world: Option<(u64, InstallationWorld)>,
-    cuts: BTreeMap<String, Vec<Page>>,
+    streams: BTreeMap<String, Stream>,
 }
 
 impl NativeHistory {
@@ -113,7 +179,7 @@ impl NativeHistory {
         Self {
             routes,
             world: None,
-            cuts: BTreeMap::new(),
+            streams: BTreeMap::new(),
         }
     }
 
@@ -136,8 +202,13 @@ impl NativeHistory {
         found
     }
 
-    fn project(&mut self, route: &Route, (version, installed): (u64, Installed)) -> Option<Value> {
-        let transcript = read_complete(&Transcript::locate(&route.root, &route.path)?)?;
+    fn project(
+        &mut self,
+        route: &Route,
+        (version, installed): (u64, Installed),
+        b: &[u8],
+    ) -> Option<Value> {
+        let transcript = str::from_utf8(b).ok()?;
         if self.world.as_ref().is_none_or(|(v, _)| *v != version) {
             self.world = Some((
                 version,
@@ -150,7 +221,7 @@ impl NativeHistory {
     }
 
     fn cut(&mut self, seat: &str, items: &[Value]) -> Option<Page> {
-        let epoch = nonce_hex().ok()?;
+        let epoch = self.streams.get(seat)?.epoch.clone();
         let mut pages: Vec<Page> = Vec::new();
         let mut size = 0_usize;
         for (n, item) in items.iter().enumerate() {
@@ -180,33 +251,94 @@ impl NativeHistory {
         }
         pages.reverse();
         let first = pages.pop()?;
-        if !first.complete {
-            self.cuts.insert(seat.to_owned(), pages);
-        }
+        self.streams.get_mut(seat)?.pages = pages;
         Some(first)
     }
 
     fn next(&mut self, seat: &str, from: &Value) -> Option<Page> {
-        let pages = self.cuts.get_mut(seat)?;
-        let page = pages.pop()?;
-        if page.complete {
-            self.cuts.remove(seat);
+        let s = self.streams.get_mut(seat)?;
+        (from.get("epoch") == Some(&json!(s.epoch))).then(|| s.pages.pop())?
+    }
+
+    fn open(&mut self, binding: &Binding) -> Option<Page> {
+        let (route, installed) = self.route(binding).ok()?;
+        let at = Transcript::locate(&route.root, &route.path)?;
+        let watch = at.watch()?;
+        let read = read_complete(&at, &watch)?;
+        let projected = self.project(&route, installed.clone(), &read.bytes)?;
+        let items = projected.as_array()?;
+        let stream = Stream {
+            route,
+            version: installed.0,
+            epoch: nonce_hex().ok()?,
+            at,
+            watch: Some(watch),
+            id: read.id,
+            end: read.bytes.len(),
+            digest: sha256_bytes_hex(&read.bytes),
+            items: items.clone(),
+            sent: u64::try_from(items.len()).ok()?,
+            log: VecDeque::new(),
+            pages: Vec::new(),
+            idle: POLL,
+        };
+        self.streams.insert(binding.seat.clone(), stream);
+        self.cut(&binding.seat, items)
+    }
+
+    fn advance(&mut self, seat: &str) -> Option<Upserts> {
+        let mut s = self.streams.remove(seat)?;
+        let installed = lock(&self.routes)
+            .installed
+            .clone()
+            .filter(|(v, _)| *v == s.version)?;
+        let woke = iter::from_fn(|| s.watch.as_ref()?.try_recv()).count() > 0;
+        s.idle = s.idle.saturating_add(1);
+        let mut out = Vec::new();
+        if woke || s.idle >= POLL {
+            s.idle = 0;
+            let read = read_complete(&s.at, s.watch.as_ref()?).filter(|r| r.id == s.id)?;
+            if sha256_bytes_hex(read.bytes.get(..s.end)?) != s.digest {
+                return None;
+            }
+            if read.bytes.len() > s.end {
+                let items = self
+                    .project(&s.route, installed, &read.bytes)?
+                    .as_array()?
+                    .clone();
+                out = s.diff(items)?;
+                (s.end, s.digest) = (read.bytes.len(), sha256_bytes_hex(&read.bytes));
+                s.idle = POLL;
+            }
         }
-        (from.get("epoch") == page.cursor.get("epoch")).then_some(page)
+        self.streams.insert(seat.to_owned(), s);
+        Some(out)
+    }
+
+    fn resume(&mut self, binding: &Binding, from: &Value) -> Option<Page> {
+        let s = self.streams.get_mut(&binding.seat)?;
+        if s.route.generation != binding.generation || !s.pages.is_empty() {
+            return None;
+        }
+        if s.watch.is_none() {
+            (s.watch, s.idle) = (Some(s.at.watch()?), POLL);
+        }
+        self.advance(&binding.seat)?;
+        self.streams.get(&binding.seat)?.since(from)
     }
 }
 
-fn read_complete(at: &Transcript) -> Option<String> {
-    let watch = at.watch()?;
+fn read_complete(at: &Transcript, watch: &FileWatcher) -> Option<Stable> {
     let mut text = None;
     for _ in 0..READS {
-        let stable = at.read()?;
+        let mut stable = at.read(MAX_BYTES)?;
         let end = stable
             .bytes
             .iter()
             .rposition(|b| *b == b'\n')
             .map_or(0, |i| i.saturating_add(1));
-        text = Some(String::from_utf8(stable.bytes.get(..end)?.to_vec()).ok()?);
+        stable.bytes.truncate(end);
+        text = Some(stable);
         if watch.try_recv().is_none() {
             break;
         }
@@ -217,18 +349,29 @@ fn read_complete(at: &Transcript) -> Option<String> {
 
 impl SnapshotSource for NativeHistory {
     fn page(&mut self, binding: &Binding, from: Option<&Value>) -> Paged {
-        if let Some(page) = from.and_then(|c| self.next(&binding.seat, c)) {
+        if let Some(page) = from.and_then(|c| {
+            self.next(&binding.seat, c)
+                .or_else(|| self.resume(binding, c))
+        }) {
             return Paged::Ready(page);
         }
-        self.cuts.remove(&binding.seat);
-        let (route, installed) = match self.route(binding) {
-            Ok(found) => found,
-            Err(paged) => return paged,
-        };
-        let projected = self.project(&route, installed);
-        let items = projected.as_ref().and_then(Value::as_array);
-        items
-            .and_then(|items| self.cut(&binding.seat, items))
-            .map_or(Paged::Unavailable, Paged::Ready)
+        self.streams.remove(&binding.seat);
+        if let Err(paged) = self.route(binding) {
+            return paged;
+        }
+        self.open(binding).map_or(Paged::Unavailable, Paged::Ready)
+    }
+
+    fn changes(&mut self, binding: &Binding) -> Option<Upserts> {
+        let s = self.streams.get(&binding.seat)?;
+        let live =
+            s.route.generation == binding.generation && s.watch.is_some() && s.pages.is_empty();
+        live.then(|| self.advance(&binding.seat))?
+    }
+
+    fn release(&mut self, binding: &Binding) {
+        if let Some(s) = self.streams.get_mut(&binding.seat) {
+            s.watch = None;
+        }
     }
 }

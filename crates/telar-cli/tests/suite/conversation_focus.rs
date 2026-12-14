@@ -291,7 +291,11 @@ mod endpoint {
         ];
         for ack in stale {
             ui.send(&ui.frame("ack", &ack));
-            rig.settle();
+            let reply = ui.recv(&mut rig).unwrap();
+            assert_eq!(
+                (&reply["code"], &reply["requestId"]),
+                (&json!("REFUSED"), &ack["requestId"])
+            );
             assert!(!focus.is_finished());
         }
         ui.send(&ui.frame(
@@ -303,7 +307,7 @@ mod endpoint {
             "ack",
             &json!({ "requestId": lead["requestId"], "cursor": page["cursor"] }),
         ));
-        rig.settle();
+        assert_eq!(ui.recv(&mut rig).unwrap()["code"], "REFUSED");
         let second = rig.focus(WAIT);
         let (again, _) = focused(&mut rig, &mut ui);
         assert_ne!(again["requestId"], lead["requestId"]);
@@ -401,11 +405,9 @@ mod endpoint {
         ui.handshake(&mut rig, "surface", UI_KEY);
         ui.send(&ui.frame("register", &json!({ "requestId": "r-1" })));
         assert_eq!(ui.recv(&mut rig).unwrap()["code"], "CAPABILITY_UNAVAILABLE");
+        assert!(ui.closed(&mut rig));
         let err = rig.finish(rig.focus(WAIT)).unwrap_err();
-        assert!(
-            err.starts_with("CONVERSATION_CAPABILITY_UNAVAILABLE"),
-            "{err}"
-        );
+        assert!(err.starts_with("CONVERSATION_NO_CLIENT"), "{err}");
     }
 
     #[test]

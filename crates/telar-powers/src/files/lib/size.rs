@@ -1,6 +1,6 @@
-use super::FilesError;
-use std::fs;
-use std::io::{self, ErrorKind};
+use super::{FilesError, FilesPower, socket};
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::thread;
@@ -113,6 +113,20 @@ fn sum_dir_entries(dir: &Path, stack: &mut Vec<PathBuf>) -> Result<u64, FilesErr
         }
     }
     Ok(subtotal)
+}
+
+#[expect(clippy::multiple_inherent_impl, reason = "file-size ratchet")]
+impl FilesPower {
+    pub fn read_bytes_at_most(&self, path: &str, max: u64) -> Result<Vec<u8>, FilesError> {
+        let mut bytes = Vec::new();
+        File::open(self.resolve_readable_file(path)?)
+            .and_then(|f| f.take(max.saturating_add(1)).read_to_end(&mut bytes))
+            .map_err(|e| socket::io_err(&e))?;
+        let ok = u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= max;
+        ok.then_some(bytes).ok_or_else(|| FilesError::Io {
+            message: format!("{path} is larger than {max} bytes"),
+        })
+    }
 }
 
 #[cfg(test)]

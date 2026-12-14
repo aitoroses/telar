@@ -26,6 +26,7 @@ mod cli_plugin_check;
 mod cli_plugins;
 mod cli_scenarios;
 mod context_cli;
+mod conversation_activity;
 mod conversation_auth;
 mod conversation_focus;
 mod conversation_history;
