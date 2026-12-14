@@ -8,8 +8,8 @@ use super::conversation_delivery::{
 };
 use super::conversation_endpoint::{ConversationEndpoint, Page, Paged, WitnessStatus};
 use super::conversation_lifecycle::{
-    AckMatch, AckPump, ClientPhase, FocusPhase, PageKind, Stage, StreamOwner, Waiter,
-    catchup_match, clear_focus_slot, lock_perms, retire_peer_focus, set_focus_verifying_ack,
+    AckMatch, ClientPhase, FocusPhase, PageKind, Stage, StreamOwner, Waiter, catchup_match,
+    clear_focus_slot, lock_perms, retire_peer_focus, set_focus_verifying_ack,
 };
 use super::home::files_for_dir;
 use core::time::Duration;
@@ -439,7 +439,7 @@ pub(super) fn run_ack(
             op_id,
             focus_req,
         } => {
-            set_focus_verifying_ack(peer, op_id, &focus_req, AckPump::Defer);
+            set_focus_verifying_ack(peer, op_id, &focus_req);
             let _ =
                 step_focus_ack_verify(ep, (id, clock), peer, (&binding, owner, op_id, &focus_req));
         }
@@ -533,6 +533,9 @@ pub(super) fn step_focus_ack_verify(
     peer: &mut Peer,
     (binding, owner, op_id, focus_req): (&Binding, StreamOwner, u64, &str),
 ) -> usize {
+    if ep.turn_seq != 0 && peer.last_witness_turn == ep.turn_seq {
+        return 1;
+    }
     let Some(mut op) = ep.peers.remove(&op_id) else {
         clear_focus_slot(peer, owner, focus_req);
         ep.source.abort_focus(binding, owner, focus_req);
@@ -544,6 +547,7 @@ pub(super) fn step_focus_ack_verify(
     let prep = if ack_peers_still_live(ep, peer, &op, (client_id, owner, focus_req), clock) {
         match ep.source.prepare_focus_commit(binding, owner, focus_req) {
             WitnessStatus::Pending => {
+                peer.last_witness_turn = ep.turn_seq;
                 ep.peers.insert(op_id, op);
                 return 1;
             }

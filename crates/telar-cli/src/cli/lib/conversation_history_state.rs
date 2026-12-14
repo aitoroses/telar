@@ -3,9 +3,9 @@ use super::conversation_auth::Binding;
 use super::conversation_endpoint::{Page, Upserts, WitnessStatus};
 use super::conversation_history::Route;
 use super::conversation_history_index::{
-    CHUNK_BYTES, ChunkLines, ChunkStep, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES,
-    VerifyOutcome, VerifyPass, build_one_page, digest_hex, fold_one_item, fold_snapshot_items,
-    item_id_order, read_chunk_step, reduce_chunk,
+    CHUNK_BYTES, ChunkLines, ChunkStep, EnvelopeSizing, HistoryIndex, HistoryMetrics, LineSpill,
+    MAX_BYTES, VerifyOutcome, VerifyPass, build_one_page, digest_hex, fold_one_item,
+    fold_snapshot_items, item_id_order, read_chunk_step, reduce_chunk,
 };
 use super::conversation_lifecycle::StreamOwner;
 use super::runner_impl::InstallationWorld;
@@ -52,9 +52,15 @@ pub(super) enum IncompleteRecheck {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SeedPhase {
+    Pending,
+    Draining,
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct IncompleteWitness {
     pub(super) end: u64,
-    pub(super) hash: [u8; 32],
     pub(super) stamp: FileStamp,
 }
 
@@ -69,7 +75,6 @@ pub(super) struct OpenState {
 pub(super) struct ResumeState {
     pub(super) owner: StreamOwner,
     pub(super) from_off: u64,
-    pub(super) request: String,
     pub(super) target_prefix: u64,
     pub(super) high_water: u64,
     pub(super) scan_offset: u64,
@@ -82,7 +87,9 @@ pub(super) struct ResumeState {
     pub(super) staged_sent: u64,
     pub(super) delta_item_bytes: BTreeMap<usize, usize>,
     pub(super) delta_total_bytes: usize,
-    pub(super) delta_seeded: bool,
+    pub(super) envelope: EnvelopeSizing,
+    pub(super) seed_queue: VecDeque<usize>,
+    pub(super) seed_phase: SeedPhase,
     pub(super) validated_stamp: FileStamp,
     pub(super) verify: Option<VerifyPass>,
     pub(super) spill: Option<LineSpill>,
@@ -500,9 +507,8 @@ impl Stream {
         o.read_offset = cl.new_end;
         self.committed_end = cl.new_end;
         self.prefix_digest = digest_hex(&self.prefix_hasher);
-        self.incomplete = cl.trailing_incomplete.map(|t| IncompleteWitness {
-            end: t.end,
-            hash: t.hash,
+        self.incomplete = cl.trailing_incomplete.map(|end| IncompleteWitness {
+            end,
             stamp: cl.stamp,
         });
         Some(cl.has_more_before_limit)
@@ -528,17 +534,9 @@ impl Stream {
                     self.handle_open_stamp_change(o, stamp)
                 }
             }
-            ChunkStep::Incomplete {
-                end,
-                tail_hash,
-                stamp,
-            } => {
+            ChunkStep::Incomplete { end, stamp } => {
                 if stamp == self.validated_stamp {
-                    self.incomplete = Some(IncompleteWitness {
-                        end,
-                        hash: tail_hash,
-                        stamp,
-                    });
+                    self.incomplete = Some(IncompleteWitness { end, stamp });
                     Some(false)
                 } else {
                     self.handle_open_stamp_change(o, stamp)
@@ -582,22 +580,29 @@ impl Stream {
         OpenStep::Ready(first)
     }
 
-    pub(super) fn begin_resume(&mut self, owner: StreamOwner, request: &str, from: &Value) -> bool {
-        super::conversation_history_resume::begin_resume(self, owner, request, from)
+    pub(super) fn begin_resume(
+        &mut self,
+        target: (&Binding, StreamOwner, &str),
+        from: &Value,
+        metrics: &mut HistoryMetrics,
+    ) -> bool {
+        super::conversation_history_resume::begin_resume(self, target, from, metrics)
     }
 
     pub(super) fn step_resume(
         &mut self,
-        binding: &Binding,
         world: &mut InstallationWorld,
         metrics: &mut HistoryMetrics,
         touched: u64,
     ) -> ResumeStep {
-        super::conversation_history_resume::step_resume(self, binding, world, metrics, touched)
+        super::conversation_history_resume::step_resume(self, world, metrics, touched)
     }
 
-    const fn mark_recheck_if_incomplete(&mut self, verified: FileStamp) {
-        if self.incomplete.is_some() && verified.size() > self.committed_end {
+    const fn mark_recheck_if_uncommitted(&mut self, verified: FileStamp) {
+        if verified.size() <= self.committed_end {
+            self.incomplete = None;
+            self.recheck_incomplete = IncompleteRecheck::Idle;
+        } else {
             self.recheck_incomplete = IncompleteRecheck::Pending;
         }
     }
@@ -614,11 +619,44 @@ impl Stream {
             }
             VerifyOutcome::Verified(verified) => {
                 self.validated_stamp = verified;
-                self.mark_recheck_if_incomplete(verified);
+                self.mark_recheck_if_uncommitted(verified);
                 Some(self.pop_pending())
             }
             VerifyOutcome::Failed => None,
         }
+    }
+
+    fn consume_verified_uncommitted(
+        &mut self,
+        world: &mut InstallationWorld,
+        metrics: &mut HistoryMetrics,
+    ) -> Option<Upserts> {
+        let cur = self.at.stamp()?;
+        if cur.id() != self.file_id || cur.size() < self.committed_end || cur.size() > MAX_BYTES {
+            return None;
+        }
+        self.recheck_incomplete = IncompleteRecheck::Idle;
+        self.idle = 0;
+        if cur != self.validated_stamp {
+            self.tail_spill = None;
+            if self.committed_end > 0 && !self.run_tail_verify(cur, metrics)? {
+                return Some(self.pop_pending());
+            }
+            self.validated_stamp = cur;
+        }
+        if self.validated_stamp.size() <= self.committed_end {
+            self.incomplete = None;
+            return Some(self.pop_pending());
+        }
+        if !self.index_ready && self.committed_end > 0 {
+            self.start_rebuild_for_tail();
+            self.step_rebuild_for_tail(world, metrics)?;
+            return Some(self.pop_pending());
+        }
+        self.index_ready = true;
+        self.incomplete = None;
+        self.advance_tail_chunk(world, metrics)?;
+        Some(self.pop_pending())
     }
 
     pub(super) fn step_tail(
@@ -634,11 +672,12 @@ impl Stream {
             self.step_rebuild_for_tail(world, metrics)?;
             return Some(self.pop_pending());
         }
+        if self.recheck_incomplete == IncompleteRecheck::Pending {
+            return self.consume_verified_uncommitted(world, metrics);
+        }
         let woke = self.watch.as_ref().is_some_and(FileDirty::take);
         self.idle = self.idle.saturating_add(1);
-        let draining = self.validated_stamp.size() > self.known_end()
-            || self.tail_spill.is_some()
-            || self.recheck_incomplete == IncompleteRecheck::Pending;
+        let draining = self.validated_stamp.size() > self.known_end() || self.tail_spill.is_some();
         let stamp_moved = self.incomplete.is_some_and(|w| {
             self.at
                 .stamp()
@@ -680,7 +719,7 @@ impl Stream {
                 if fits_same_turn {
                     Some(true)
                 } else {
-                    self.mark_recheck_if_incomplete(verified);
+                    self.mark_recheck_if_uncommitted(verified);
                     Some(false)
                 }
             }
@@ -853,9 +892,8 @@ impl Stream {
         self.prefix_hasher = cl.new_hasher;
         self.committed_end = cl.new_end;
         self.prefix_digest = digest_hex(&self.prefix_hasher);
-        self.incomplete = cl.trailing_incomplete.map(|t| IncompleteWitness {
-            end: t.end,
-            hash: t.hash,
+        self.incomplete = cl.trailing_incomplete.map(|end| IncompleteWitness {
+            end,
             stamp: cl.stamp,
         });
         Some(())
@@ -884,16 +922,8 @@ impl Stream {
                 }
                 Some(())
             }
-            ChunkStep::Incomplete {
-                end,
-                tail_hash,
-                stamp,
-            } => {
-                self.incomplete = Some(IncompleteWitness {
-                    end,
-                    hash: tail_hash,
-                    stamp,
-                });
+            ChunkStep::Incomplete { end, stamp } => {
+                self.incomplete = Some(IncompleteWitness { end, stamp });
                 Some(())
             }
             ChunkStep::Lines(cl) => self.apply_tail_lines(world, cl, metrics),

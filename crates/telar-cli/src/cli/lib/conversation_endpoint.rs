@@ -10,10 +10,10 @@ use super::conversation_delivery::{
 use super::conversation_focus::{run_ack, step_focus_ack_verify, step_focus_pending};
 use super::conversation_host::{Authority, ConversationDriver};
 use super::conversation_lifecycle::{
-    AckPump, AuthorityUpdate, Client, ClientPhase, EndpointCounters, LivePermissions, PageKind,
-    Permissions, Stage, StepAction, StreamOwner, apply_offered_page, apply_overflow_seats,
+    AuthorityUpdate, Client, ClientPhase, EndpointCounters, LivePermissions, PageKind, Permissions,
+    Stage, StepAction, StreamOwner, apply_offered_page, apply_overflow_seats,
     deliver_activity_events, lock_perms, next_step_action, pending_route_info, retire_peer_focus,
-    retire_peer_on_shutdown, set_focus_verifying_ack,
+    retire_peer_on_shutdown,
 };
 #[cfg(test)]
 use super::conversation_lifecycle::{DeliverySeamHook, DeliverySeamPoint, SeamKind};
@@ -43,6 +43,7 @@ pub struct ConversationEndpoint {
     pub(super) next_id: u64,
     pub(super) next_owner: u64,
     pub(super) rr_next: u64,
+    pub(super) turn_seq: u64,
     pub(super) counters: EndpointCounters,
     pub(super) held: Arc<()>,
     #[cfg(test)]
@@ -74,6 +75,7 @@ impl ConversationEndpoint {
             next_id: 0,
             next_owner: 0,
             rr_next: 0,
+            turn_seq: 0,
             counters: EndpointCounters::default(),
             held: Arc::new(()),
             #[cfg(test)]
@@ -718,20 +720,7 @@ impl ConversationEndpoint {
                 owner,
                 op_id,
                 request,
-                pump,
-            } => {
-                if pump == AckPump::Defer {
-                    set_focus_verifying_ack(peer, op_id, &request, AckPump::Ready);
-                    1
-                } else {
-                    step_focus_ack_verify(
-                        self,
-                        (id, clock),
-                        peer,
-                        (&binding, owner, op_id, &request),
-                    )
-                }
-            }
+            } => step_focus_ack_verify(self, (id, clock), peer, (&binding, owner, op_id, &request)),
             StepAction::Page {
                 binding,
                 owner,
@@ -931,6 +920,7 @@ impl ConversationDriver for ConversationEndpoint {
     }
 
     fn turn_clock(&mut self, clock: &dyn Clock) -> usize {
+        self.turn_seq = self.turn_seq.wrapping_add(1).max(1);
         self.invalidate_stale_peers();
         let mut work = self.accept(clock);
         self.expire(clock);

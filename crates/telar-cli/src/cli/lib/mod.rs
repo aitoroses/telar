@@ -32,6 +32,8 @@ mod conversation_delivery_test;
 mod conversation_endpoint;
 mod conversation_focus;
 mod conversation_history;
+#[cfg(test)]
+mod conversation_history_budget_test;
 mod conversation_history_index;
 #[cfg(test)]
 mod conversation_history_proof_test;

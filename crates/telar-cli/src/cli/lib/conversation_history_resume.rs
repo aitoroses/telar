@@ -1,27 +1,27 @@
 use super::conversation_auth::Binding;
 use super::conversation_endpoint::Page;
 use super::conversation_history_index::{
-    ChunkLines, ChunkStep, HASH_CHUNK_BYTES, HistoryIndex, HistoryMetrics, MAX_BYTES, PAGE_BYTES,
-    VerifyOutcome, VerifyPass, digest_hex, fold_snapshot_items, frame_bytes, item_id_order,
-    read_chunk_step, reduce_chunk,
+    ChunkLines, ChunkStep, EnvelopeSizing, HASH_CHUNK_BYTES, HistoryIndex, HistoryMetrics,
+    MAX_BYTES, PAGE_BYTES, PageEnd, VerifyOutcome, VerifyPass, digest_hex, fold_snapshot_items,
+    item_id_order, read_chunk_step, reduce_chunk,
 };
 use super::conversation_history_state::{
     IncompleteRecheck, IncompleteWitness, MAX_LOG, PrefixCheck, RebuildMode, ResumeState,
-    ResumeStep, StampCheck, Stream, StreamPhase,
+    ResumeStep, SeedPhase, StampCheck, Stream, StreamPhase,
 };
 use super::conversation_lifecycle::StreamOwner;
 use super::runner_impl::InstallationWorld;
 use core::mem;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use telar_powers::files::FileStamp;
 
 pub(super) fn begin_resume(
     s: &mut Stream,
-    owner: StreamOwner,
-    request: &str,
+    (binding, owner, request): (&Binding, StreamOwner, &str),
     from: &Value,
+    metrics: &mut HistoryMetrics,
 ) -> bool {
     let Some(from_off) = s.offset_of(from) else {
         return false;
@@ -35,6 +35,25 @@ pub(super) fn begin_resume(
     if stamp.id() != s.file_id || stamp.size() < s.committed_end || stamp.size() > MAX_BYTES {
         return false;
     }
+    let envelope = EnvelopeSizing::new(binding, request, &s.epoch);
+    metrics.page_encode_bytes = metrics
+        .page_encode_bytes
+        .saturating_add(envelope.base_len());
+    if envelope.frame_len(s.sent, PageEnd::Complete, 0) > PAGE_BYTES {
+        return false;
+    }
+    s.watch = Some(watch);
+    s.phase = StreamPhase::Resuming(build_resume_state(s, owner, from_off, stamp, envelope));
+    true
+}
+
+fn build_resume_state(
+    s: &Stream,
+    owner: StreamOwner,
+    from_off: u64,
+    stamp: FileStamp,
+    envelope: EnvelopeSizing,
+) -> Box<ResumeState> {
     let rebuild = if from_off < s.sent || stamp.size() > s.committed_end {
         RebuildMode::RebuildIndex
     } else {
@@ -45,11 +64,14 @@ pub(super) fn begin_resume(
     } else {
         PrefixCheck::Pending
     };
-    s.watch = Some(watch);
-    s.phase = StreamPhase::Resuming(Box::new(ResumeState {
+    let seed_phase = if from_off < s.sent {
+        SeedPhase::Pending
+    } else {
+        SeedPhase::Done
+    };
+    Box::new(ResumeState {
         owner,
         from_off,
-        request: request.to_owned(),
         target_prefix: s.committed_end,
         high_water: stamp.size(),
         scan_offset: 0,
@@ -62,18 +84,18 @@ pub(super) fn begin_resume(
         staged_sent: s.sent,
         delta_item_bytes: BTreeMap::new(),
         delta_total_bytes: 0,
-        delta_seeded: false,
+        envelope,
+        seed_queue: VecDeque::new(),
+        seed_phase,
         validated_stamp: stamp,
         verify: None,
         spill: None,
         incomplete: None,
-    }));
-    true
+    })
 }
 
 pub(super) fn step_resume(
     s: &mut Stream,
-    binding: &Binding,
     world: &mut InstallationWorld,
     metrics: &mut HistoryMetrics,
     touched: u64,
@@ -93,26 +115,44 @@ pub(super) fn step_resume(
         let Some(more) = step_resume_prefix(s, &mut r, world, metrics) else {
             return ResumeStep::YieldFallback;
         };
-        if more || r.high_water > r.target_prefix {
+        if more || r.seed_phase != SeedPhase::Done || r.high_water > r.target_prefix {
             s.phase = StreamPhase::Resuming(r);
             return ResumeStep::Pending;
         }
-        return finish_resume(s, binding, r, metrics, touched);
+        return finish_resume(s, r, metrics, touched);
     }
-    if !r.delta_seeded && !seed_prior_delta(s, binding, &mut r, metrics) {
-        return ResumeStep::YieldFallback;
+    if r.seed_phase != SeedPhase::Done {
+        return match step_seed_prior_delta(&mut r, metrics) {
+            SeedStep::More => {
+                s.phase = StreamPhase::Resuming(r);
+                ResumeStep::Pending
+            }
+            SeedStep::Done if r.scan_offset < r.high_water => {
+                s.phase = StreamPhase::Resuming(r);
+                ResumeStep::Pending
+            }
+            SeedStep::Done => finish_resume(s, r, metrics, touched),
+            SeedStep::Overflow | SeedStep::Failed => ResumeStep::YieldFallback,
+        };
     }
     if r.scan_offset < r.high_water {
-        return match step_resume_suffix(s, binding, &mut r, world, metrics) {
+        return match step_resume_suffix(s, &mut r, world, metrics) {
             SuffixStep::More => {
                 s.phase = StreamPhase::Resuming(r);
                 ResumeStep::Pending
             }
-            SuffixStep::Done => finish_resume(s, binding, r, metrics, touched),
+            SuffixStep::Done => finish_resume(s, r, metrics, touched),
             SuffixStep::Overflow | SuffixStep::Failed => ResumeStep::YieldFallback,
         };
     }
-    finish_resume(s, binding, r, metrics, touched)
+    finish_resume(s, r, metrics, touched)
+}
+
+enum SeedStep {
+    More,
+    Done,
+    Overflow,
+    Failed,
 }
 
 enum SuffixStep {
@@ -242,37 +282,49 @@ fn step_resume_prefix(
     Some(false)
 }
 
-fn record_delta_item(
-    (s, binding): (&Stream, &Binding),
-    r: &mut ResumeState,
-    (order, item): (usize, &Value),
-    metrics: &mut HistoryMetrics,
-) -> bool {
-    let item_len = item.to_string().len();
-    metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(item_len);
+fn rough_json_len(root: &Value) -> usize {
+    let mut total = 0_usize;
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Null => total = total.saturating_add(4),
+            Value::Bool(b) => total = total.saturating_add(if *b { 4 } else { 5 }),
+            Value::Number(_) => total = total.saturating_add(20),
+            Value::String(s) => total = total.saturating_add(s.len().saturating_add(2)),
+            Value::Array(items) => {
+                total = total.saturating_add(2).saturating_add(items.len());
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            Value::Object(map) => {
+                total = total.saturating_add(2);
+                for (k, val) in map {
+                    total = total.saturating_add(k.len().saturating_add(4));
+                    stack.push(val);
+                }
+            }
+        }
+    }
+    total
+}
+
+fn record_delta_size(r: &mut ResumeState, order: usize, item_len: usize) -> bool {
     let prev = r.delta_item_bytes.insert(order, item_len).unwrap_or(0);
     r.delta_total_bytes = r
         .delta_total_bytes
         .saturating_sub(prev)
         .saturating_add(item_len);
     let sep = r.delta_item_bytes.len().saturating_sub(1);
-    let cursor = s.cursor(r.staged_sent);
-    let total = frame_bytes(
-        binding,
-        &r.request,
-        &cursor,
+    let total = r.envelope.frame_len(
+        r.staged_sent,
+        PageEnd::Complete,
         r.delta_total_bytes.saturating_add(sep),
     );
     total <= PAGE_BYTES
 }
 
-fn seed_prior_delta(
-    s: &Stream,
-    binding: &Binding,
-    r: &mut ResumeState,
-    metrics: &mut HistoryMetrics,
-) -> bool {
-    r.delta_seeded = true;
+fn prepare_seed_queue(r: &mut ResumeState) -> bool {
     let base = r
         .staged_sent
         .saturating_sub(u64::try_from(r.staged_log.len()).unwrap_or(u64::MAX));
@@ -286,20 +338,40 @@ fn seed_prior_delta(
         .skip(skip)
         .map(|(_, ord)| *ord)
         .collect();
-    for ord in orders {
-        let Some(item) = r.staged_items.get(ord).cloned() else {
-            return false;
-        };
-        if !record_delta_item((s, binding), r, (ord, &item), metrics) {
-            return false;
-        }
-    }
+    r.seed_queue = orders.into_iter().collect();
+    r.seed_phase = SeedPhase::Draining;
     true
 }
 
+fn step_seed_prior_delta(r: &mut ResumeState, metrics: &mut HistoryMetrics) -> SeedStep {
+    if r.seed_phase == SeedPhase::Pending && !prepare_seed_queue(r) {
+        return SeedStep::Failed;
+    }
+    let mut turn_bytes = 0_usize;
+    while let Some(&ord) = r.seed_queue.front() {
+        let Some(item) = r.staged_items.get(ord) else {
+            return SeedStep::Failed;
+        };
+        let est = rough_json_len(item);
+        if turn_bytes > 0 && turn_bytes.saturating_add(est) > HASH_CHUNK_BYTES {
+            return SeedStep::More;
+        }
+        let _ = r.seed_queue.pop_front();
+        let item_len = item.to_string().len();
+        metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(item_len);
+        turn_bytes = turn_bytes.saturating_add(item_len);
+        if !record_delta_size(r, ord, item_len) {
+            return SeedStep::Overflow;
+        }
+        if turn_bytes >= HASH_CHUNK_BYTES && !r.seed_queue.is_empty() {
+            return SeedStep::More;
+        }
+    }
+    r.seed_phase = SeedPhase::Done;
+    SeedStep::Done
+}
+
 fn ingest_suffix_changes(
-    s: &Stream,
-    binding: &Binding,
     r: &mut ResumeState,
     changes: Vec<Value>,
     metrics: &mut HistoryMetrics,
@@ -316,7 +388,9 @@ fn ingest_suffix_changes(
         if r.staged_sent.saturating_sub(r.from_off) > max_log_u64 {
             return Some(false);
         }
-        if !record_delta_item((s, binding), r, (order, &item), metrics) {
+        let item_len = item.to_string().len();
+        metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(item_len);
+        if !record_delta_size(r, order, item_len) {
             return Some(false);
         }
     }
@@ -324,7 +398,7 @@ fn ingest_suffix_changes(
 }
 
 fn apply_resume_suffix_lines(
-    (s, binding): (&Stream, &Binding),
+    s: &Stream,
     r: &mut ResumeState,
     world: &mut InstallationWorld,
     cl: ChunkLines,
@@ -350,16 +424,15 @@ fn apply_resume_suffix_lines(
     ) else {
         return SuffixStep::Failed;
     };
-    match ingest_suffix_changes(s, binding, r, changes, metrics) {
+    match ingest_suffix_changes(r, changes, metrics) {
         Some(true) => {}
         Some(false) => return SuffixStep::Overflow,
         None => return SuffixStep::Failed,
     }
     r.verify_hasher = cl.new_hasher;
     r.scan_offset = cl.new_end;
-    r.incomplete = cl.trailing_incomplete.map(|t| IncompleteWitness {
-        end: t.end,
-        hash: t.hash,
+    r.incomplete = cl.trailing_incomplete.map(|end| IncompleteWitness {
+        end,
         stamp: cl.stamp,
     });
     if cl.has_more_before_limit {
@@ -385,7 +458,6 @@ fn handle_resume_stamp_change(s: &Stream, r: &mut ResumeState, stamp: FileStamp)
 
 fn step_resume_suffix(
     s: &Stream,
-    binding: &Binding,
     r: &mut ResumeState,
     world: &mut InstallationWorld,
     metrics: &mut HistoryMetrics,
@@ -404,30 +476,21 @@ fn step_resume_suffix(
                 handle_resume_stamp_change(s, r, stamp)
             }
         }
-        ChunkStep::Incomplete {
-            end,
-            tail_hash,
-            stamp,
-        } => {
+        ChunkStep::Incomplete { end, stamp } => {
             if stamp == r.validated_stamp {
-                r.incomplete = Some(IncompleteWitness {
-                    end,
-                    hash: tail_hash,
-                    stamp,
-                });
+                r.incomplete = Some(IncompleteWitness { end, stamp });
                 SuffixStep::Done
             } else {
                 handle_resume_stamp_change(s, r, stamp)
             }
         }
-        ChunkStep::Lines(cl) => apply_resume_suffix_lines((s, binding), r, world, cl, metrics),
+        ChunkStep::Lines(cl) => apply_resume_suffix_lines(s, r, world, cl, metrics),
         ChunkStep::Invalid => SuffixStep::Failed,
     }
 }
 
 fn finish_resume(
     s: &mut Stream,
-    binding: &Binding,
     mut r: Box<ResumeState>,
     metrics: &mut HistoryMetrics,
     touched: u64,
@@ -440,10 +503,7 @@ fn finish_resume(
         }
         StampCheck::Failed => return ResumeStep::YieldFallback,
     }
-    if !r.delta_seeded && !seed_prior_delta(s, binding, &mut r, metrics) {
-        return ResumeStep::YieldFallback;
-    }
-    let Some(page) = assemble_resume_page(s, binding, &r, metrics) else {
+    let Some(page) = assemble_resume_page(s, &r) else {
         return ResumeStep::YieldFallback;
     };
     s.index = r.staged_index;
@@ -464,12 +524,7 @@ fn finish_resume(
     ResumeStep::Ready(page)
 }
 
-fn assemble_resume_page(
-    s: &Stream,
-    binding: &Binding,
-    r: &ResumeState,
-    metrics: &mut HistoryMetrics,
-) -> Option<Page> {
+fn assemble_resume_page(s: &Stream, r: &ResumeState) -> Option<Page> {
     let base = r
         .staged_sent
         .saturating_sub(u64::try_from(r.staged_log.len()).unwrap_or(u64::MAX));
@@ -482,14 +537,15 @@ fn assemble_resume_page(
     for (&ord, &len) in &r.delta_item_bytes {
         let sep = usize::from(!items.is_empty());
         let next_body = body.saturating_add(sep).saturating_add(len);
-        if frame_bytes(binding, &r.request, &cursor, next_body) > PAGE_BYTES {
+        if r.envelope
+            .frame_len(r.staged_sent, PageEnd::Complete, next_body)
+            > PAGE_BYTES
+        {
             return None;
         }
         items.push(r.staged_items.get(ord)?.clone());
         body = next_body;
     }
-    let envelope = frame_bytes(binding, &r.request, &cursor, 0);
-    metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(envelope);
     Some(Page {
         cursor,
         items,

@@ -315,13 +315,14 @@ impl NativeHistory {
         let Some(inst) = self.inst(s.version) else {
             return ResumeStep::Fallback;
         };
-        if !mine && !s.begin_resume(owner, request, from) {
+        let mut metrics = self.metrics;
+        if !mine && !s.begin_resume((binding, owner, request), from, &mut metrics) {
+            self.metrics = metrics;
             return ResumeStep::Fallback;
         }
         let touched = self.tick();
-        let mut metrics = self.metrics;
         let step = self.ensure_world(inst).map_or(ResumeStep::Fallback, |w| {
-            s.step_resume(binding, w, &mut metrics, touched)
+            s.step_resume(w, &mut metrics, touched)
         });
         self.metrics = metrics;
         match step {

@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::Streams;
     use super::super::args::Format;
     use super::super::config_update::cmd_update;
@@ -61,7 +61,7 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    fn install_acp_routes(root: &Path) -> (Routes, PathBuf) {
+    pub(in super::super) fn install_acp_routes(root: &Path) -> (Routes, PathBuf) {
         let team = root.join("team");
         fs::create_dir_all(&team).unwrap();
         fs::write(team.join("installation.ts"), INST).unwrap();
@@ -91,14 +91,14 @@ mod tests {
         (routes, creds)
     }
 
-    struct ClientSock {
+    pub(in super::super) struct ClientSock {
         io: UnixStream,
-        buf: Vec<u8>,
+        pub(in super::super) buf: Vec<u8>,
         binding: Value,
     }
 
     impl ClientSock {
-        fn connect(path: &Path) -> Self {
+        pub(in super::super) fn connect(path: &Path) -> Self {
             let io = UnixStream::connect(path).unwrap();
             io.set_nonblocking(true).unwrap();
             Self {
@@ -108,13 +108,13 @@ mod tests {
             }
         }
 
-        fn send(&mut self, line: &str) {
+        pub(in super::super) fn send(&mut self, line: &str) {
             self.io.set_nonblocking(false).unwrap();
             self.io.write_all(format!("{line}\n").as_bytes()).unwrap();
             self.io.set_nonblocking(true).unwrap();
         }
 
-        fn pull(&mut self) -> bool {
+        pub(in super::super) fn pull(&mut self) -> bool {
             let mut chunk = vec![0_u8; 65_536];
             loop {
                 match self.io.read(&mut chunk) {
@@ -126,7 +126,7 @@ mod tests {
             }
         }
 
-        fn drain(&mut self) -> (bool, Vec<Value>) {
+        pub(in super::super) fn drain(&mut self) -> (bool, Vec<Value>) {
             let open = self.pull();
             let mut out = Vec::new();
             while let Some(at) = self.buf.iter().position(|b| *b == b'\n') {
@@ -136,7 +136,7 @@ mod tests {
             (open, out)
         }
 
-        fn frame(&self, kind: &str, body: &Value) -> String {
+        pub(in super::super) fn frame(&self, kind: &str, body: &Value) -> String {
             let mut f = json!({ "format": "telar.conversation/1", "kind": kind });
             for (k, v) in self
                 .binding
@@ -151,7 +151,7 @@ mod tests {
         }
     }
 
-    fn handshake(
+    pub(in super::super) fn handshake(
         ep: &mut ConversationEndpoint,
         clock: &ManualClock,
         sock: &mut ClientSock,
@@ -196,7 +196,7 @@ mod tests {
         assert_eq!(frames.first(), Some(&json!({ "accepted": true })));
     }
 
-    fn user_line(session: &str, cwd: &str, uuid: &str, text: &str) -> String {
+    pub(in super::super) fn user_line(session: &str, cwd: &str, uuid: &str, text: &str) -> String {
         json!({
             "sessionId": session,
             "cwd": cwd,
@@ -250,10 +250,10 @@ mod tests {
 
     type HeldReleases = Arc<Mutex<Vec<(Binding, StreamOwner)>>>;
 
-    struct SharedHistory {
-        inner: Arc<Mutex<NativeHistory>>,
-        hold_gen: Option<String>,
-        held: HeldReleases,
+    pub(in super::super) struct SharedHistory {
+        pub(in super::super) inner: Arc<Mutex<NativeHistory>>,
+        pub(in super::super) hold_gen: Option<String>,
+        pub(in super::super) held: HeldReleases,
     }
 
     impl SnapshotSource for SharedHistory {
@@ -345,7 +345,7 @@ mod tests {
         }
     }
 
-    fn auth_seats(seats: &[(&str, &str)]) -> Authority {
+    pub(in super::super) fn auth_seats(seats: &[(&str, &str)]) -> Authority {
         Authority {
             instance: String::from("acme"),
             surfaces: BTreeSet::from([CHAT.to_owned()]),

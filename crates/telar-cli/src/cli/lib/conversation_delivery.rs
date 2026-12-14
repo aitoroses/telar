@@ -112,6 +112,7 @@ pub(super) struct Peer {
     pub(super) opened: i64,
     pub(super) dead: bool,
     pub(super) stage: Stage,
+    pub(super) last_witness_turn: u64,
     #[cfg(test)]
     write_cap: Option<usize>,
     #[cfg(test)]
@@ -140,6 +141,7 @@ impl Peer {
             opened,
             dead: false,
             stage: Stage::Hello,
+            last_witness_turn: 0,
             #[cfg(test)]
             write_cap: None,
             #[cfg(test)]
@@ -561,10 +563,14 @@ pub(super) fn deliver_peer(
 
 fn check_witness_preflight(
     ep: &mut ConversationEndpoint,
+    peer: &mut Peer,
     tag: &OwnedFrameTag,
 ) -> Result<WitnessState, DeliverStep> {
     if tag.witness == WitnessMode::Skip {
         return Ok(WitnessState::Valid);
+    }
+    if ep.turn_seq != 0 && peer.last_witness_turn == ep.turn_seq {
+        return Err(DeliverStep::Blocked { held: true });
     }
     let focus_req = tag.focus.as_ref().map(|(_, req)| req.as_str());
     match ep
@@ -572,14 +578,17 @@ fn check_witness_preflight(
         .revalidate_before_send(&tag.binding, tag.owner, focus_req)
     {
         WitnessStatus::Valid => Ok(WitnessState::Valid),
-        WitnessStatus::Pending => Err(DeliverStep::Blocked { held: true }),
+        WitnessStatus::Pending => {
+            peer.last_witness_turn = ep.turn_seq;
+            Err(DeliverStep::Blocked { held: true })
+        }
         WitnessStatus::Invalid => Ok(WitnessState::Invalid),
     }
 }
 
 fn preflight_owned(
     ep: &mut ConversationEndpoint,
-    peer: &Peer,
+    peer: &mut Peer,
     tag: &OwnedFrameTag,
     sent: usize,
 ) -> Result<Preflight, DeliverStep> {
@@ -611,7 +620,7 @@ fn preflight_owned(
     } else {
         KeyValidity::Invalid
     };
-    let witness = check_witness_preflight(ep, tag)?;
+    let witness = check_witness_preflight(ep, peer, tag)?;
     let op_key = match &tag.focus {
         None => KeyValidity::Valid,
         Some((op_id, _)) => ep
@@ -620,8 +629,9 @@ fn preflight_owned(
             .map_or(KeyValidity::Invalid, |op| peer_key_valid(ep, op)),
     };
     let gap_req = (witness == WitnessState::Invalid && sent == 0)
-        .then(|| c.register_request().map(ToOwned::to_owned))
-        .flatten();
+        .then(|| peer.stage.client().and_then(|cl| cl.register_request()))
+        .flatten()
+        .map(ToOwned::to_owned);
     Ok(Preflight {
         client_key,
         witness,

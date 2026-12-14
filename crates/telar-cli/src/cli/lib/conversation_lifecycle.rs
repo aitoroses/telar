@@ -334,12 +334,6 @@ pub(super) struct Proving {
     pub(super) challenge: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum AckPump {
-    Defer,
-    Ready,
-}
-
 pub(super) enum FocusPhase {
     PendingSnapshot {
         operator: u64,
@@ -359,7 +353,6 @@ pub(super) enum FocusPhase {
     VerifyingAck {
         operator: u64,
         request: String,
-        pump: AckPump,
     },
 }
 
@@ -523,7 +516,6 @@ pub(super) enum StepAction {
         owner: StreamOwner,
         op_id: u64,
         request: String,
-        pump: AckPump,
     },
     Page {
         binding: Binding,
@@ -561,16 +553,11 @@ fn next_focus_action(binding: &Binding, owner: StreamOwner, f: &FocusPhase) -> O
             kind: PageKind::Focus,
         }),
         FocusPhase::AwaitAck { .. } => None,
-        FocusPhase::VerifyingAck {
-            operator,
-            request,
-            pump,
-        } => Some(StepAction::FocusAckVerify {
+        FocusPhase::VerifyingAck { operator, request } => Some(StepAction::FocusAckVerify {
             binding: binding.clone(),
             owner,
             op_id: *operator,
             request: request.clone(),
-            pump: *pump,
         }),
     }
 }
@@ -734,14 +721,13 @@ fn set_focus_phase(c: &mut Client, (op_id, request): (u64, &str), cursor: Value,
     });
 }
 
-pub(super) fn set_focus_verifying_ack(peer: &mut Peer, op_id: u64, request: &str, pump: AckPump) {
+pub(super) fn set_focus_verifying_ack(peer: &mut Peer, op_id: u64, request: &str) {
     if let Stage::Client(c) = &mut peer.stage
         && let ClientPhase::Ready { focus, .. } = &mut c.phase
     {
         *focus = Some(FocusPhase::VerifyingAck {
             operator: op_id,
             request: request.to_owned(),
-            pump,
         });
     }
 }

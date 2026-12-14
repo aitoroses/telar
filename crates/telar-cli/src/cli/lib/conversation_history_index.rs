@@ -22,20 +22,63 @@ pub(super) fn digest_hex(hasher: &Sha256) -> String {
     hex(&hasher.clone().finalize())
 }
 
-pub(super) fn frame_bytes(binding: &Binding, request: &str, cursor: &Value, body: usize) -> usize {
-    let head = json!({
-        "format": "telar.conversation/1",
-        "kind": "snapshot",
-        "instance": binding.instance,
-        "surface": binding.surface,
-        "seat": binding.seat,
-        "generation": binding.generation,
-        "requestId": request,
-        "cursor": cursor,
-        "items": [],
-        "complete": true
-    });
-    head.to_string().len().saturating_add(body)
+const fn u64_decimal_len(mut n: u64) -> usize {
+    if n == 0 {
+        return 1;
+    }
+    let mut digits = 0_usize;
+    while n > 0 {
+        n /= 10;
+        digits = digits.saturating_add(1);
+    }
+    digits
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PageEnd {
+    Partial,
+    Complete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct EnvelopeSizing {
+    base_len: usize,
+}
+
+impl EnvelopeSizing {
+    pub(super) fn new(binding: &Binding, request: &str, epoch: &str) -> Self {
+        let head = json!({
+            "format": "telar.conversation/1",
+            "kind": "snapshot",
+            "instance": binding.instance,
+            "surface": binding.surface,
+            "seat": binding.seat,
+            "generation": binding.generation,
+            "requestId": request,
+            "cursor": { "epoch": epoch, "offset": 0 },
+            "items": [],
+            "complete": true
+        });
+        Self {
+            base_len: head.to_string().len(),
+        }
+    }
+
+    pub(super) const fn base_len(self) -> usize {
+        self.base_len
+    }
+
+    pub(super) const fn frame_len(self, offset: u64, end: PageEnd, body: usize) -> usize {
+        let extra_digits = u64_decimal_len(offset).saturating_sub(1);
+        let extra_complete = match end {
+            PageEnd::Complete => 0,
+            PageEnd::Partial => 1,
+        };
+        self.base_len
+            .saturating_add(extra_digits)
+            .saturating_add(extra_complete)
+            .saturating_add(body)
+    }
 }
 
 fn build_empty_page(
@@ -43,13 +86,13 @@ fn build_empty_page(
     (request, epoch): (&str, &str),
     metrics: &mut HistoryMetrics,
 ) -> Option<(Page, usize)> {
-    let cursor = json!({ "epoch": epoch, "offset": 0 });
-    let head = frame_bytes(binding, request, &cursor, 0);
-    (head <= PAGE_BYTES).then_some(())?;
+    let env = EnvelopeSizing::new(binding, request, epoch);
+    let head = env.frame_len(0, PageEnd::Complete, 0);
     metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(head);
+    (head <= PAGE_BYTES).then_some(())?;
     Some((
         Page {
-            cursor,
+            cursor: json!({ "epoch": epoch, "offset": 0 }),
             items: Vec::new(),
             complete: true,
         },
@@ -71,37 +114,37 @@ pub(super) fn build_one_page(
     if slice.is_empty() {
         return None;
     }
+    let env = EnvelopeSizing::new(binding, request, epoch);
+    metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(env.base_len());
     let mut page_items = Vec::new();
     let mut body_size = 0_usize;
     let mut end_index = start_index;
     for (rel, item) in slice.iter().enumerate() {
-        let idx = start_index.saturating_add(rel);
+        let next_idx = start_index.saturating_add(rel).saturating_add(1);
+        let next_u64 = u64::try_from(next_idx).ok()?;
+        let end = if next_idx >= items.len() {
+            PageEnd::Complete
+        } else {
+            PageEnd::Partial
+        };
         let len = item.to_string().len();
-        let next_idx = idx.saturating_add(1);
-        let cursor = json!({ "epoch": epoch, "offset": next_idx });
-        let tail = usize::from(next_idx < items.len());
-        if frame_bytes(binding, request, &cursor, tail.saturating_add(len)) > PAGE_BYTES {
+        metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(len);
+        if env.frame_len(next_u64, end, len) > PAGE_BYTES {
             return None;
         }
         let sep = usize::from(body_size > 0);
         let next_body = body_size.saturating_add(len).saturating_add(sep);
-        if !page_items.is_empty()
-            && frame_bytes(binding, request, &cursor, tail.saturating_add(next_body)) > PAGE_BYTES
-        {
+        if !page_items.is_empty() && env.frame_len(next_u64, end, next_body) > PAGE_BYTES {
             break;
         }
         body_size = if body_size == 0 { len } else { next_body };
         page_items.push(item.clone());
         end_index = next_idx;
     }
-    let cursor = json!({ "epoch": epoch, "offset": end_index });
     let complete = end_index >= items.len();
-    metrics.page_encode_bytes = metrics
-        .page_encode_bytes
-        .saturating_add(frame_bytes(binding, request, &cursor, body_size));
     Some((
         Page {
-            cursor,
+            cursor: json!({ "epoch": epoch, "offset": end_index }),
             items: page_items,
             complete,
         },
@@ -216,12 +259,6 @@ impl VerifyPass {
     }
 }
 
-pub(super) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    h.finalize().into()
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct LineSpill {
     pub(super) next: u64,
@@ -236,12 +273,6 @@ impl LineSpill {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct TrailingIncomplete {
-    pub(super) end: u64,
-    pub(super) hash: [u8; 32],
-}
-
 pub(super) struct ChunkLines {
     pub(super) bytes: Vec<u8>,
     pub(super) cut: usize,
@@ -250,17 +281,13 @@ pub(super) struct ChunkLines {
     pub(super) new_end: u64,
     pub(super) new_hasher: Sha256,
     pub(super) has_more_before_limit: bool,
-    pub(super) trailing_incomplete: Option<TrailingIncomplete>,
+    pub(super) trailing_incomplete: Option<u64>,
 }
 
 pub(super) enum ChunkStep {
     Lines(ChunkLines),
     Spilled(FileStamp),
-    Incomplete {
-        end: u64,
-        tail_hash: [u8; 32],
-        stamp: FileStamp,
-    },
+    Incomplete { end: u64, stamp: FileStamp },
     Invalid,
 }
 
@@ -313,14 +340,7 @@ fn finish_spilled_tail(
         .next
         .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
     if end >= limit || bytes.len() < want {
-        let mut h = Sha256::new();
-        h.update(&sp.buf);
-        h.update(&bytes);
-        return ChunkStep::Incomplete {
-            end,
-            tail_hash: h.finalize().into(),
-            stamp,
-        };
+        return ChunkStep::Incomplete { end, stamp };
     }
     if sp.buf.len().saturating_add(bytes.len()) >= MAX_RECORD_BYTES {
         return ChunkStep::Invalid;
@@ -348,7 +368,6 @@ fn step_spilled_chunk(
         };
         return ChunkStep::Incomplete {
             end: sp.next,
-            tail_hash: sha256_bytes(&sp.buf),
             stamp,
         };
     }
@@ -390,11 +409,7 @@ fn finish_fresh_lines(
     let new_end = offset.saturating_add(u64::try_from(cut).unwrap_or(u64::MAX));
     let tail = bytes.get(cut..).unwrap_or(&[]);
     let tail_has_nl = tail.contains(&b'\n');
-    let trailing_incomplete =
-        (!tail_has_nl && reached_end && !tail.is_empty()).then(|| TrailingIncomplete {
-            end: read_end,
-            hash: sha256_bytes(tail),
-        });
+    let trailing_incomplete = (!tail_has_nl && reached_end && !tail.is_empty()).then_some(read_end);
     ChunkStep::Lines(ChunkLines {
         bytes,
         cut,
@@ -437,7 +452,6 @@ fn step_fresh_chunk(
     if reached_end {
         return ChunkStep::Incomplete {
             end: read_end,
-            tail_hash: sha256_bytes(&stamped.bytes),
             stamp: stamped.stamp,
         };
     }
