@@ -15,9 +15,23 @@ pub(super) fn stage(parent: &Path, target: &Path) -> io::Result<NamedTempFile> {
         .tempfile_in(parent)
 }
 
+pub(super) fn publish_durable(
+    temporary: NamedTempFile,
+    target: &Path,
+    parent: &Path,
+) -> Result<bool, FilesError> {
+    #[cfg(any(test, feature = "fixture"))]
+    check_durable(DurablePoint::FileSync, target)?;
+    temporary.as_file().sync_all().map_err(|e| io_err(&e))?;
+    #[cfg(any(test, feature = "fixture"))]
+    check_durable(DurablePoint::Persist, target)?;
+    temporary.persist(target).map_err(|e| io_err(&e.error))?;
+    sync_dir(parent).map(|()| true)
+}
+
 pub(super) fn sync_dir(dir: &Path) -> Result<(), FilesError> {
-    #[cfg(test)]
-    tests::check_sync(dir)?;
+    #[cfg(any(test, feature = "fixture"))]
+    check_durable(DurablePoint::DirSync, dir)?;
     File::open(dir)
         .and_then(|d| d.sync_all())
         .map_err(|e| io_err(&e))
@@ -66,6 +80,8 @@ pub fn read_durable_private(
 ) -> Result<Vec<u8>, FilesError> {
     let (file, path) = open_private(files, name)?;
     let raw = read_bounded(&file, &path, max)?;
+    #[cfg(any(test, feature = "fixture"))]
+    check_durable(DurablePoint::FileSync, &path)?;
     file.sync_all().map_err(|e| io_err(&e))?;
     sync_dir(files.root())?;
     sync_dir(files.root().parent().unwrap_or_else(|| files.root()))?;
@@ -104,6 +120,16 @@ pub fn remove_private(files: &FilesPower, name: &str) -> Result<bool, FilesError
     sync_dir(root)?;
     sync_dir(root.parent().unwrap_or(root)).map(|()| present)
 }
+
+#[cfg(any(test, feature = "fixture"))]
+#[path = "private_fault.rs"]
+mod fault;
+
+#[cfg(any(test, feature = "fixture"))]
+pub use self::fault::{DurableFault, DurablePoint};
+
+#[cfg(any(test, feature = "fixture"))]
+pub(super) use self::fault::check_durable;
 
 #[cfg(test)]
 #[path = "private_test.rs"]

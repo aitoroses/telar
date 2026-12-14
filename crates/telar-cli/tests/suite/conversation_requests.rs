@@ -6,6 +6,7 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::panic::catch_unwind;
     use std::path::{Path, PathBuf};
+    use std::process::Child;
     use telar_cli::cli::{Binding, Candidate, ConversationRequests, Reason, Receipt, Target};
     use telar_core::protocol::{canonicalize_json, sha256_hex};
     use telar_scratch::{Scratch, scratch};
@@ -394,7 +395,7 @@ mod tests {
         let rig = rig("req-sync-cleanup");
         let original = fs::metadata(&rig.state).unwrap().permissions();
         let failure = catch_unwind(|| {
-            let _guard = TemporaryMode::set(&rig.state, 0o300);
+            let _guard = TemporaryMode::set(&rig.state, 0o300).unwrap();
             panic!("simulated assertion failure");
         });
         let actual = fs::metadata(&rig.state).unwrap().permissions();
@@ -410,7 +411,7 @@ mod tests {
         }
         let rig = rig("req-sync-boundaries");
         fs::create_dir_all(rig.state.join("seats")).unwrap();
-        let guard = TemporaryMode::set(&rig.state, 0o300);
+        let guard = TemporaryMode::set(&rig.state, 0o300).unwrap();
         assert!(blocked(rig.submit(&bb(), "r1", TEXT)));
         assert!(rig.state.join("requests").is_dir());
         assert!(!rig.journal().exists());
@@ -425,7 +426,7 @@ mod tests {
         let cand = reopened.candidate(SEAT).unwrap().unwrap();
         assert_eq!(reopened.begin(&cand, "turn-1"), Ok(Receipt::Executing));
         let dir = rig.state.join("requests");
-        let guard = TemporaryMode::set(&dir, 0o300);
+        let guard = TemporaryMode::set(&dir, 0o300).unwrap();
         let after_restart = ConversationRequests::open(&rig.state, "demo");
         assert!(blocked(after_restart.begin(&cand, "turn-1")));
         assert!(blocked(after_restart.status(&bb(), "r1")));
@@ -440,7 +441,7 @@ mod tests {
             after_restart.resolve(&bb(), "r1", "turn-1", Some("work-1")),
             Ok(settled.clone())
         );
-        let guard = TemporaryMode::set(&dir, 0o300);
+        let guard = TemporaryMode::set(&dir, 0o300).unwrap();
         let restarted = ConversationRequests::open(&rig.state, "demo");
         assert!(blocked(restarted.resolve(
             &bb(),
@@ -482,5 +483,135 @@ mod tests {
                 assert!(!err.contains(marker), "{err}");
             }
         }
+    }
+
+    #[test]
+    #[ignore = "helper child process invoked by conversation_requests_killed_fixture_restores_directory_mode"]
+    fn conversation_requests_killed_fixture_child() {
+        use std::io::{self, BufRead, Write};
+
+        let mut line = String::new();
+        io::stdin().lock().read_line(&mut line).unwrap();
+        let dir = PathBuf::from(line.trim());
+        let _guard = TemporaryMode::set(&dir, 0o300).unwrap();
+        let mut out = io::stdout().lock();
+        out.write_all(b"READY\n").unwrap();
+        out.flush().unwrap();
+        let mut hold = String::new();
+        drop(io::stdin().lock().read_line(&mut hold));
+    }
+
+    #[derive(Clone, Copy)]
+    enum KillMode {
+        Direct,
+        ProcessGroup,
+    }
+
+    fn spawn_killed_fixture_child(mode: KillMode) -> Child {
+        use std::env;
+        use std::process::{Command, Stdio};
+
+        let exe = env::current_exe().unwrap();
+        let child_args = [
+            "--exact",
+            "conversation_requests::tests::conversation_requests_killed_fixture_child",
+            "--ignored",
+            "--nocapture",
+        ];
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test spawns its own test binary to verify SIGKILL cleanup"
+        )]
+        let mut cmd = match mode {
+            KillMode::Direct => {
+                let mut c = Command::new(&exe);
+                c.args(child_args);
+                c
+            }
+            KillMode::ProcessGroup => {
+                let mut c = Command::new("python3");
+                c.args([
+                    "-c",
+                    "import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])",
+                ])
+                .arg(&exe)
+                .args(child_args);
+                c
+            }
+        };
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn kill_fixture_child(child: &mut Child, mode: KillMode) {
+        use std::process::Command;
+
+        match mode {
+            KillMode::Direct => child.kill().unwrap(),
+            KillMode::ProcessGroup => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "test sends process-group SIGKILL matching nextest timeout termination"
+                )]
+                let status = Command::new("python3")
+                    .args([
+                        "-c",
+                        "import os,signal,sys; os.killpg(int(sys.argv[1]), signal.SIGKILL)",
+                        &child.id().to_string(),
+                    ])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+        }
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+    }
+
+    fn check_killed_fixture_restores_mode(tag: &str, kill_mode: KillMode) {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let root = scratch(tag).unwrap();
+        let dir = root.join("requests");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+        let mut child = spawn_killed_fixture_child(kill_mode);
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{}", dir.display()).unwrap();
+        stdin.flush().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut ready = String::new();
+        while ready.trim() != "READY" {
+            ready.clear();
+            assert!(
+                stdout.read_line(&mut ready).unwrap() > 0,
+                "child exited before READY"
+            );
+        }
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o300);
+        assert!(fs::read_dir(&dir).is_err());
+        kill_fixture_child(&mut child, kill_mode);
+        let mut stderr_tail = Vec::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_end(&mut stderr_tail)
+            .unwrap();
+        let mode = fs::metadata(&dir).unwrap().mode() & 0o777;
+        let readable = fs::read_dir(&dir).is_ok();
+        fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(mode, 0o700, "directory mode stayed {mode:o} after SIGKILL");
+        assert!(readable, "directory remained unreadable after SIGKILL");
+        assert!(stderr_tail.is_empty(), "{stderr_tail:?}");
+    }
+
+    #[test]
+    fn conversation_requests_killed_fixture_restores_directory_mode() {
+        check_killed_fixture_restores_mode("req-killed-fixture-direct", KillMode::Direct);
+        check_killed_fixture_restores_mode("req-killed-fixture-pgid", KillMode::ProcessGroup);
     }
 }

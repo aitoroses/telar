@@ -20,8 +20,8 @@ pub(super) fn is_seat_local(err: &str) -> bool {
         || err.starts_with("REQUESTS_BLOCKED")
 }
 
-pub(super) fn deferred(err: &mut impl Write, seat: &str, e: &str) -> Result<(), String> {
-    writeln!(err, "seat {seat}: {e}").map_err(|e| e.to_string())
+pub(super) fn deferred(err: &mut impl Write, seat: &str, e: &str) {
+    drop(writeln!(err, "seat {seat}: {e}"));
 }
 
 thread_local!(static HELD: RefCell<BTreeSet<PathBuf>> = const { RefCell::new(BTreeSet::new()) });

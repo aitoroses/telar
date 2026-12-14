@@ -6,14 +6,17 @@ mod tests {
     use crate::conversation_kit::{Keys, key_path, write_key};
     use crate::conversation_requests_host::tests::{
         Rig, SEAT, SESSION, TEXT, binding, machine_case_count, prefer_profile_b, rig,
-        setup_machine_policy_world, setup_two_seat_host,
+        setup_machine_policy_world, setup_two_seat_host, setup_two_seat_host_with_turns,
     };
+    use crate::host_runners::tests::World;
     use crate::support::{TemporaryMode, telar_process};
+    use serde_json::json;
     use std::fs::{self, File, Permissions};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Stdio};
-    use telar_cli::cli::{ConversationRequests, Reason, Receipt};
+    use telar_cli::cli::{Binding, ConversationRequests, HostSession, Reason, Receipt};
+    use telar_core::world::{ManualClock, TimestampMs};
 
     const REVOKED_NOTE: &str =
         "seat s-000001: its conversation request is refused: its surface authority was revoked";
@@ -106,7 +109,7 @@ mod tests {
         drop(run_once_cli(&rig, args, Some(&rig.keys.host)));
         assert!(!sock.exists() && rig.status("r1") == Some(Receipt::Pending));
         assert_eq!(rig.prompts(), 1);
-        let guard = TemporaryMode::set(&key_path(&rig.keys.host, "surface", CHAT), 0o000);
+        let guard = TemporaryMode::set(&key_path(&rig.keys.host, "surface", CHAT), 0o000).unwrap();
         let (stderr, log) = run_once_cli(&rig, args, Some(&rig.keys.host));
         let diag = if all_mode { &log } else { &stderr };
         assert!(
@@ -303,7 +306,7 @@ mod tests {
         );
         let state_dir = w.xdg[2].join("telar/acme");
         let seat_path = state_dir.join(format!("seats/{SEAT}.json"));
-        let guard = TemporaryMode::set(&seat_path, 0o000);
+        let guard = TemporaryMode::set(&seat_path, 0o000).unwrap();
         let (_, err) = run_session_pass(&mut host, &mut clock, 121_000);
         assert!(err.contains("STATE_ERROR: unreadable seat state"), "{err}");
         assert!(!err.contains("Permission denied"), "{err}");
@@ -456,7 +459,7 @@ mod tests {
         multi.host = None;
         let log_path = multi.state().join("host.log");
         fs::write(&log_path, "").unwrap();
-        let guard = TemporaryMode::set(&log_path, 0o400);
+        let guard = TemporaryMode::set(&log_path, 0o400).unwrap();
         let (_, log0) = run_once_cli(&multi, &["host", "--all", "--once"], None);
         assert_eq!(log0, "");
         assert_eq!(multi.status("r1"), Some(Receipt::Refused(Reason::Revoked)));
@@ -477,7 +480,7 @@ mod tests {
         fs::create_dir_all(&reports).unwrap();
         fs::set_permissions(&reports, Permissions::from_mode(0o700)).unwrap();
         write_key(&rig.keys.host, "surface", CHAT, [0x99; 32]);
-        let guard = TemporaryMode::set(&reports, 0o500);
+        let guard = TemporaryMode::set(&reports, 0o500).unwrap();
         let keys = rig.keys.host.clone();
         let failed = rig.host().launch_request(&keys, SEAT, &mut Vec::new());
         assert!(failed.is_err_and(|e| e.starts_with("REQUESTS_BLOCKED")));
@@ -507,5 +510,151 @@ mod tests {
         assert!(!p2.contains("host-refusals/"), "{p2}");
         assert_eq!(report_names(&rig.state()), vec![format!("{SEAT}.0.log")]);
         assert_eq!(rig.prompts(), 2);
+    }
+
+    fn seat_binding(seat: &str, session: &str) -> Binding {
+        let mut b = binding(session);
+        b.seat = seat.to_owned();
+        b
+    }
+
+    fn answer_case(w: &World, seat: &str, case: &str) {
+        let ans = w.dir.join(format!("ans-{seat}.json"));
+        fs::write(&ans, "{}").unwrap();
+        let out = w
+            .telar()
+            .env("TELAR_SEAT", format!("acme/{seat}"))
+            .args(["answer", case])
+            .arg(&ans)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", combined_out(&out));
+    }
+
+    fn write_mismatched_report(state: &Path, seat: &str) -> PathBuf {
+        let reports = state.join("host-refusals");
+        fs::create_dir_all(&reports).unwrap();
+        fs::set_permissions(&reports, Permissions::from_mode(0o700)).unwrap();
+        let bad = reports.join(format!("{seat}.0.log"));
+        fs::write(&bad, "mismatched\n").unwrap();
+        fs::set_permissions(&bad, Permissions::from_mode(0o600)).unwrap();
+        bad
+    }
+
+    fn assert_refusal_report(state: &Path, seat: &str, reason: &str) {
+        assert_eq!(
+            fs::read_to_string(state.join(format!("host-refusals/{seat}.0.log"))).unwrap(),
+            format!("seat {seat}: its conversation request is refused: {reason}\n")
+        );
+    }
+
+    fn check_failed_diag_reconcile_order(tag: &str, blocked_seat: &str, healthy_seat: &str) {
+        let (w, mut host, mut clock) = setup_two_seat_host(tag);
+        let state = w.xdg[2].join("telar/acme");
+        let keys = Keys::new(&format!("{tag}-keys"));
+        for seat in ["s-000001", "s-000002"] {
+            assert_eq!(
+                host.submit_request(&keys.host, (&seat_binding(seat, SESSION), "r1"), TEXT),
+                Ok(Receipt::Pending)
+            );
+            let p = state.join(format!("seats/{seat}.json"));
+            fs::write(
+                &p,
+                fs::read_to_string(&p)
+                    .unwrap()
+                    .replace(SESSION, "sess-moved"),
+            )
+            .unwrap();
+        }
+        let bad = write_mismatched_report(&state, blocked_seat);
+        clock.set(TimestampMs::new(121_000));
+        assert!(
+            host.run_pass_with_clock(&clock, &mut [0_u8; 0].as_mut_slice())
+                .is_ok()
+        );
+        let journal = ConversationRequests::open(&state, "acme");
+        assert_eq!(
+            journal.status(&seat_binding(healthy_seat, SESSION), "r1"),
+            Ok(Some(Receipt::Refused(Reason::SessionChanged)))
+        );
+        assert_refusal_report(&state, healthy_seat, "its session changed");
+        assert!(
+            journal
+                .status(&seat_binding(blocked_seat, SESSION), "r1")
+                .is_err_and(|e| e.starts_with("REQUESTS_BLOCKED"))
+        );
+        assert_eq!(fs::read_to_string(&bad).unwrap(), "mismatched\n");
+        fs::remove_file(&bad).unwrap();
+        let (_, recovered) = run_session_pass(&mut host, &mut clock, 181_000);
+        assert!(recovered.contains("host-refusals/"), "{recovered}");
+        assert_eq!(
+            journal.status(&seat_binding(blocked_seat, SESSION), "r1"),
+            Ok(Some(Receipt::Refused(Reason::SessionChanged)))
+        );
+        assert_refusal_report(&state, blocked_seat, "its session changed");
+        assert_eq!(
+            report_names(&state),
+            vec![
+                String::from("s-000001.0.log"),
+                String::from("s-000002.0.log")
+            ]
+        );
+    }
+
+    fn setup_two_seat_diag_world(tag: &str) -> (World, HostSession, ManualClock) {
+        let fail = json!({ "sessionId": SESSION, "currentModelId": "model-a", "failReason": "overloaded" });
+        let idle = json!({ "sessionId": SESSION, "currentModelId": "model-a", "usage": { "inputTokens": 3, "outputTokens": 1 } });
+        setup_two_seat_host_with_turns(tag, &json!([fail, fail, idle, idle]))
+    }
+
+    fn check_failed_diag_reservation_and_end_order(
+        tag: &str,
+        blocked_seat: &str,
+        healthy_seat: &str,
+    ) {
+        let (w, mut host, mut clock) = setup_two_seat_diag_world(tag);
+        let state = w.xdg[2].join("telar/acme");
+        let keys = Keys::new(&format!("{tag}-keys"));
+        let req_dir = state.join("requests");
+        fs::create_dir_all(&req_dir).unwrap();
+        fs::set_permissions(&req_dir, Permissions::from_mode(0o700)).unwrap();
+        fs::write(req_dir.join(format!("{blocked_seat}.json")), "{").unwrap();
+        clock.set(TimestampMs::new(121_000));
+        let res = host.run_pass_with_clock(&clock, &mut [0_u8; 0].as_mut_slice());
+        assert!(res.is_ok(), "reservation pass failed: {res:?}");
+        assert_eq!(methods(&w, "session/prompt"), 3);
+        fs::remove_file(req_dir.join(format!("{blocked_seat}.json"))).unwrap();
+        for seat in ["s-000001", "s-000002"] {
+            assert_eq!(
+                host.submit_request(&keys.host, (&seat_binding(seat, SESSION), "r1"), TEXT),
+                Ok(Receipt::Pending)
+            );
+        }
+        let bad = write_mismatched_report(&state, blocked_seat);
+        answer_case(&w, "s-000001", "c-000001");
+        answer_case(&w, "s-000002", "c-000002");
+        clock.set(TimestampMs::new(181_000));
+        let end_res = host.run_pass_with_clock(&clock, &mut [0_u8; 0].as_mut_slice());
+        assert!(end_res.is_ok(), "end sweep failed: {end_res:?}");
+        assert!(!req_dir.join(format!("{healthy_seat}.json")).exists());
+        assert!(req_dir.join(format!("{blocked_seat}.json")).exists());
+        assert_refusal_report(&state, healthy_seat, "the seat ended");
+        fs::remove_file(&bad).unwrap();
+        let (_, swept) = run_session_pass(&mut host, &mut clock, 241_000);
+        assert!(swept.contains("host-refusals/"), "{swept}");
+        assert!(!req_dir.join(format!("{blocked_seat}.json")).exists());
+        assert_refusal_report(&state, blocked_seat, "the seat ended");
+    }
+
+    #[test]
+    fn conversation_requests_failed_diagnostic_write_reconcile_advances_sibling_both_orders() {
+        check_failed_diag_reconcile_order("req-diag-fwd", "s-000001", "s-000002");
+        check_failed_diag_reconcile_order("req-diag-rev", "s-000002", "s-000001");
+    }
+
+    #[test]
+    fn conversation_requests_failed_diagnostic_write_reservation_and_end_advance_sibling() {
+        check_failed_diag_reservation_and_end_order("req-diag-end-fwd", "s-000001", "s-000002");
+        check_failed_diag_reservation_and_end_order("req-diag-end-rev", "s-000002", "s-000001");
     }
 }

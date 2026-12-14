@@ -163,13 +163,16 @@ pub(super) fn reconcile(
 ) -> Result<(), String> {
     let seats = match ConversationRequests::for_home(host.1).seats() {
         Ok(seats) => seats,
-        Err(e) if is_seat_local(&e) => return writeln!(err, "{e}").map_err(|w| w.to_string()),
+        Err(e) if is_seat_local(&e) => {
+            drop(writeln!(err, "{e}"));
+            return Ok(());
+        }
         Err(e) => return Err(e),
     };
     for seat in seats {
         match recheck_seat(host, t, &seat, err) {
             Ok(_) => {}
-            Err(e) if is_seat_local(&e) => deferred(err, &seat, &e)?,
+            Err(e) if is_seat_local(&e) => deferred(err, &seat, &e),
             Err(e) => return Err(e),
         }
     }

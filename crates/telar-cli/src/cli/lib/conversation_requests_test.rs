@@ -3,12 +3,10 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::cli::lib) enum Step {
-    BeforeReport,
-    BeforePublish,
-    AfterReport,
-    BeforeAck,
-    AfterAck,
-    BeforeRemove,
+    Report,
+    Publish,
+    Ack,
+    Remove,
 }
 
 type FaultHook = Box<dyn FnMut(Step, &Path, &str, usize) -> Result<(), String>>;
@@ -58,33 +56,13 @@ mod tests {
     };
     use core::cell::RefCell;
     use serde_json::{Value, json};
-    use std::fs::{self, File, Permissions};
+    use std::fs::{self, Permissions};
     use std::io::{self, Write};
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
-    use std::thread;
     use telar_core::protocol::{canonicalize_json, sha256_hex};
-    use telar_scratch::{Scratch, scratch};
-
-    struct ModeGuard(File, Permissions);
-
-    impl ModeGuard {
-        fn set(path: &Path, mode: u32) -> Self {
-            let file = File::open(path).unwrap();
-            let prev = file.metadata().unwrap().permissions();
-            file.set_permissions(Permissions::from_mode(mode)).unwrap();
-            Self(file, prev)
-        }
-    }
-
-    impl Drop for ModeGuard {
-        fn drop(&mut self) {
-            let res = self.0.set_permissions(self.1.clone());
-            if !thread::panicking() {
-                res.unwrap();
-            }
-        }
-    }
+    use telar_powers::files::{DurableFault, DurablePoint};
+    use telar_scratch::{Scratch, TemporaryMode, scratch};
 
     const SEAT: &str = "s-000001";
     const SIBLING: &str = "s-000002";
@@ -182,20 +160,21 @@ mod tests {
         drop(keep);
     }
 
-    fn check_recovered(f: &Fixture, b: &Binding, at: Step) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ReportsAccess {
+        Writable,
+        ReadOnly,
+    }
+
+    fn check_recovered(f: &Fixture, b: &Binding, access: ReportsAccess) {
         let restarted = ConversationRequests::open(&f.state, "demo");
         let mut recover_err = Vec::new();
-        if matches!(at, Step::AfterReport | Step::BeforeAck) {
-            let ro_reports = ModeGuard::set(&f.state.join(REPORTS_DIR), 0o500);
-            restarted
-                .resume_refusals(SEAT, Some(&mut recover_err))
-                .unwrap();
-            drop(ro_reports);
-        } else {
-            restarted
-                .resume_refusals(SEAT, Some(&mut recover_err))
-                .unwrap();
-        }
+        let ro_reports = (access == ReportsAccess::ReadOnly)
+            .then(|| TemporaryMode::set(&f.state.join(REPORTS_DIR), 0o500).unwrap());
+        restarted
+            .resume_refusals(SEAT, Some(&mut recover_err))
+            .unwrap();
+        drop(ro_reports);
         assert_eq!(report_files(&f.state), vec![report_name(SEAT, 0)]);
         let body = read_report(&f.state, SEAT, 0);
         assert_eq!(body, format!("{}\n", refusal_note(SEAT, Reason::Revoked)));
@@ -213,62 +192,138 @@ mod tests {
         assert_eq!(report_files(&f.state), vec![report_name(SEAT, 0)]);
     }
 
-    fn check_boundary_fault(tag: &str, at: Step, flip_requests_mode: Option<u32>) {
+    fn check_boundary_fault(tag: &str, at: Step) {
         let f = fixture(tag);
         let b = binding(SEAT);
         assert_eq!(
             f.req.submit(&b, "r1", &target(), TEXT),
             Ok(Receipt::Pending)
         );
-        let held_mode: RefCell<Option<ModeGuard>> = RefCell::new(None);
         let mut fired = false;
-        let guard = FaultGuard::arm(move |step, state, seat, index| {
+        let guard = FaultGuard::arm(move |step, _, seat, index| {
             if step != at || seat != SEAT || fired {
                 return Ok(());
             }
             assert_eq!(index, 0);
             fired = true;
-            if let Some(mode) = flip_requests_mode {
-                *held_mode.borrow_mut() = Some(ModeGuard::set(&state.join(DIR), mode));
-                return Ok(());
-            }
             Err(blocked(seat, "injected fault"))
         });
         let mut err = Vec::new();
         let res = f
             .req
             .refuse_pending_with(SEAT, Reason::Revoked, Some(&mut err));
-        if at == Step::AfterAck {
-            assert_eq!(res, Ok(true));
-            assert!(
+        assert!(res.is_err_and(|e| e.starts_with("REQUESTS_BLOCKED")));
+        let raw = fs::read_to_string(f.state.join(DIR).join(format!("{SEAT}.json"))).unwrap();
+        assert!(!raw.contains(TEXT), "{raw}");
+        assert_blocked_seat_local(&f, &b, at);
+        drop(guard);
+        let access = if at == Step::Ack {
+            ReportsAccess::ReadOnly
+        } else {
+            ReportsAccess::Writable
+        };
+        check_recovered(&f, &b, access);
+    }
+
+    fn check_report_durable_fault(tag: &str, point: DurablePoint) {
+        let f = fixture(tag);
+        let b = binding(SEAT);
+        assert_eq!(
+            f.req.submit(&b, "r1", &target(), TEXT),
+            Ok(Receipt::Pending)
+        );
+        let report = f.state.join(REPORTS_DIR).join(report_name(SEAT, 0));
+        let path = match point {
+            DurablePoint::DirSync => f.state.join(REPORTS_DIR),
+            DurablePoint::FileSync | DurablePoint::Persist => report.clone(),
+        };
+        let fault = DurableFault::arm(point, &path);
+        let mut err = Vec::new();
+        let res = f
+            .req
+            .refuse_pending_with(SEAT, Reason::Revoked, Some(&mut err));
+        assert!(res.is_err_and(|e| e.starts_with("REQUESTS_BLOCKED")));
+        assert_eq!(report.exists(), point == DurablePoint::DirSync);
+        let raw = fs::read_to_string(f.state.join(DIR).join(format!("{SEAT}.json"))).unwrap();
+        assert!(raw.contains("\"refusing\"") && !raw.contains(TEXT), "{raw}");
+        assert_eq!(f.req.reserved(SEAT), Ok(true));
+        assert_seat_blocked(&f, &b, "r1");
+        assert_sibling_ok(&f);
+        drop(fault);
+        let access = if point == DurablePoint::DirSync {
+            ReportsAccess::ReadOnly
+        } else {
+            ReportsAccess::Writable
+        };
+        check_recovered(&f, &b, access);
+    }
+
+    fn check_ack_durable_fault(tag: &str, point: DurablePoint) {
+        let f = fixture(tag);
+        let b = binding(SEAT);
+        assert_eq!(
+            f.req.submit(&b, "r1", &target(), TEXT),
+            Ok(Receipt::Pending)
+        );
+        let jpath = f.state.join(DIR).join(format!("{SEAT}.json"));
+        let fault_path = match point {
+            DurablePoint::DirSync => f.state.join(DIR),
+            DurablePoint::FileSync | DurablePoint::Persist => jpath.clone(),
+        };
+        let held_fault: RefCell<Option<DurableFault>> = RefCell::new(None);
+        let arm = FaultGuard::arm(move |step, _, seat, _| {
+            if step == Step::Ack && seat == SEAT && held_fault.borrow().is_none() {
+                *held_fault.borrow_mut() = Some(DurableFault::arm(point, &fault_path));
+            }
+            Ok(())
+        });
+        let mut err = Vec::new();
+        let res = f
+            .req
+            .refuse_pending_with(SEAT, Reason::Revoked, Some(&mut err));
+        assert!(res.is_err_and(|e| e.starts_with("REQUESTS_BLOCKED")));
+        assert_eq!(report_files(&f.state), vec![report_name(SEAT, 0)]);
+        let raw = fs::read_to_string(&jpath).unwrap();
+        let expected_state = match point {
+            DurablePoint::DirSync => "\"refused\"",
+            DurablePoint::FileSync | DurablePoint::Persist => "\"refusing\"",
+        };
+        assert!(raw.contains(expected_state) && !raw.contains(TEXT), "{raw}");
+        match point {
+            DurablePoint::FileSync | DurablePoint::DirSync => assert!(
                 f.req
                     .reserved(SEAT)
                     .is_err_and(|e| e.starts_with("REQUESTS_BLOCKED"))
-            );
-            assert_seat_blocked(&f, &b, "r1");
-        } else {
-            assert!(res.is_err_and(|e| e.starts_with("REQUESTS_BLOCKED")));
-            let raw = fs::read_to_string(f.state.join(DIR).join(format!("{SEAT}.json"))).unwrap();
-            assert!(!raw.contains(TEXT), "{raw}");
-            if flip_requests_mode.is_none() {
-                assert_blocked_seat_local(&f, &b, at);
-            }
+            ),
+            DurablePoint::Persist => assert_eq!(f.req.reserved(SEAT), Ok(true)),
         }
-        drop(guard);
-        check_recovered(&f, &b, at);
+        assert_seat_blocked(&f, &b, "r1");
+        if point != DurablePoint::DirSync {
+            assert_sibling_ok(&f);
+        }
+        drop(arm);
+        check_recovered(&f, &b, ReportsAccess::ReadOnly);
     }
 
     #[test]
     fn conversation_requests_refusal_report_fault_at_every_commit_boundary_recovers_once() {
-        check_boundary_fault("req-fault-before-report", Step::BeforeReport, None);
-        check_boundary_fault("req-fault-before-publish", Step::BeforePublish, None);
-        check_boundary_fault(
-            "req-fault-after-report-deny-rename",
-            Step::AfterReport,
-            Some(0o500),
-        );
-        check_boundary_fault("req-fault-before-ack", Step::BeforeAck, None);
-        check_boundary_fault("req-fault-after-ack-sync", Step::AfterAck, Some(0o300));
+        check_boundary_fault("req-fault-before-report", Step::Report);
+        check_boundary_fault("req-fault-before-publish", Step::Publish);
+        check_boundary_fault("req-fault-before-ack", Step::Ack);
+    }
+
+    #[test]
+    fn conversation_requests_refusal_report_publish_file_sync_persist_and_dir_sync_faults() {
+        check_report_durable_fault("req-fault-report-file-sync", DurablePoint::FileSync);
+        check_report_durable_fault("req-fault-report-persist", DurablePoint::Persist);
+        check_report_durable_fault("req-fault-report-dir-sync", DurablePoint::DirSync);
+    }
+
+    #[test]
+    fn conversation_requests_refusal_ack_file_sync_persist_and_dir_sync_faults() {
+        check_ack_durable_fault("req-fault-ack-file-sync", DurablePoint::FileSync);
+        check_ack_durable_fault("req-fault-ack-persist", DurablePoint::Persist);
+        check_ack_durable_fault("req-fault-ack-dir-sync", DurablePoint::DirSync);
     }
 
     #[test]
@@ -279,10 +334,10 @@ mod tests {
             f.req.submit(&b, "r1", &target(), TEXT),
             Ok(Receipt::Pending)
         );
-        let parent_ro = RefCell::new(None);
+        let parent_fault = RefCell::new(None);
         let arm = FaultGuard::arm(move |step, state, seat, _| {
-            if step == Step::BeforePublish && seat == SEAT && parent_ro.borrow().is_none() {
-                *parent_ro.borrow_mut() = Some(ModeGuard::set(state, 0o300));
+            if step == Step::Publish && seat == SEAT && parent_fault.borrow().is_none() {
+                *parent_fault.borrow_mut() = Some(DurableFault::arm(DurablePoint::DirSync, state));
             }
             Ok(())
         });
@@ -299,7 +354,7 @@ mod tests {
                 .is_err_and(|e| e.starts_with("REQUESTS_BLOCKED"))
         );
         drop(arm);
-        let ro_dir = ModeGuard::set(&f.state.join(REPORTS_DIR), 0o500);
+        let ro_dir = TemporaryMode::set(&f.state.join(REPORTS_DIR), 0o500).unwrap();
         assert!(
             f.req
                 .status(&b, "r1")
@@ -370,7 +425,7 @@ mod tests {
         );
         let mut fired = false;
         let arm = FaultGuard::arm(move |step, _, seat, _| {
-            if step == Step::BeforeAck && seat == SEAT && !fired {
+            if step == Step::Ack && seat == SEAT && !fired {
                 fired = true;
                 return Err(blocked(seat, "interrupted before ack"));
             }
@@ -423,7 +478,7 @@ mod tests {
         );
         let mut fired = false;
         let arm = FaultGuard::arm(move |step, _, seat, _| {
-            if step == Step::BeforeRemove && seat == SEAT && !fired {
+            if step == Step::Remove && seat == SEAT && !fired {
                 fired = true;
                 return Err(blocked(seat, "interrupted before remove"));
             }

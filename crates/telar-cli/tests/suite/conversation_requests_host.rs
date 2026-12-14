@@ -391,7 +391,7 @@ pub(crate) mod tests {
         fs::write(&seat_path, &saved_seat).unwrap();
         assert_eq!(rig.launch(), Ok(Some(String::from(TEXT))));
         let key = key_path(&rig.keys.host, "surface", CHAT);
-        let guard = TemporaryMode::set(&key, 0o000);
+        let guard = TemporaryMode::set(&key, 0o000).unwrap();
         assert!(
             rig.launch()
                 .is_err_and(|e| e.starts_with("REQUESTS_BLOCKED"))
@@ -452,7 +452,7 @@ pub(crate) mod tests {
             .resolve(&binding(SESSION), "r1", "turn-1", Some("work-1"))
             .unwrap();
         let dir = rig.state().join("requests");
-        let guard = TemporaryMode::set(&dir, 0o300);
+        let guard = TemporaryMode::set(&dir, 0o300).unwrap();
         let deferred = rig.pass();
         assert!(deferred.contains("REQUESTS_BLOCKED"), "{deferred}");
         assert_eq!(rig.prompts(), 1);
@@ -699,11 +699,12 @@ pub(crate) mod tests {
         assert_eq!(methods(&w, "session/prompt"), 2);
     }
 
-    pub(crate) fn setup_two_seat_host(tag: &str) -> (World, HostSession, ManualClock) {
+    pub(crate) fn setup_two_seat_host_with_turns(
+        tag: &str,
+        turns: &Value,
+    ) -> (World, HostSession, ManualClock) {
         let w = World::new(tag);
-        let fail = json!({ "sessionId": SESSION, "currentModelId": "model-a", "failReason": "overloaded" });
-        let idle = json!({ "sessionId": SESSION, "currentModelId": "model-a", "usage": { "inputTokens": 3, "outputTokens": 1 } });
-        let acp = write_fake_acp(&w, &acp_turns(&w, &json!([fail, fail, fail, idle, idle])));
+        let acp = write_fake_acp(&w, &acp_turns(&w, turns));
         let res = write_fake_resume(
             &w,
             &json!({ "log": w.dir.join("resume.jsonl").display().to_string() }),
@@ -719,6 +720,12 @@ pub(crate) mod tests {
         let mut clock = ManualClock::new(TimestampMs::new(1_000));
         run_session_pass(&mut host, &mut clock, 61_000);
         (w, host, clock)
+    }
+
+    pub(crate) fn setup_two_seat_host(tag: &str) -> (World, HostSession, ManualClock) {
+        let fail = json!({ "sessionId": SESSION, "currentModelId": "model-a", "failReason": "overloaded" });
+        let idle = json!({ "sessionId": SESSION, "currentModelId": "model-a", "usage": { "inputTokens": 3, "outputTokens": 1 } });
+        setup_two_seat_host_with_turns(tag, &json!([fail, fail, fail, idle, idle]))
     }
 
     #[test]

@@ -511,16 +511,16 @@ fn finish_seat_pass(
     report_seat_notes(err, &ctx.notes)?;
     pending_notices.append(&mut ctx.pending_notices);
     if ctx.ended_under {
-        writeln!(
-            err,
-            "seat {seat}: its thread ended under it; waking a new one"
-        )
-        .map_err(|e| e.to_string())?;
+        let msg = format!("seat {seat}: its thread ended under it; waking a new one");
+        writeln!(err, "{msg}").map_err(|e| e.to_string())?;
     }
     match passed {
         Ok(()) | Err(SeatPassError::StuckWake) => Ok(None),
         Err(SeatPassError::Runner(e)) => report_seat_failure(err, seat, &e).map(|()| None),
-        Err(SeatPassError::Host(e)) if is_seat_local(&e) => deferred(err, seat, &e).map(|()| None),
+        Err(SeatPassError::Host(e)) if is_seat_local(&e) => {
+            deferred(err, seat, &e);
+            Ok(None)
+        }
         Err(SeatPassError::Host(e)) => Ok(Some(e)),
     }
 }
@@ -1059,7 +1059,7 @@ where
     for sid in ended {
         let io = (&mut *trail, &mut *err);
         match end_and_settle_one_seat(&mut ctx, io, (sid, policy), &still_closable) {
-            Err(e) if is_seat_local(&e) => deferred(err, sid.as_str(), &e)?,
+            Err(e) if is_seat_local(&e) => deferred(err, sid.as_str(), &e),
             settled => settled?,
         }
     }

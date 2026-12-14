@@ -1,9 +1,75 @@
-use std::io;
+use std::fs::{File, Permissions};
+use std::io::{self, Read};
 use std::ops::Deref;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::{Builder, TempDir};
+
+const MODE_WATCHDOG: &str = "import os, sys\ntry:\n os.setsid()\nexcept OSError:\n pass\nos.write(1, b'R')\nos.close(1)\nsys.stdin.buffer.read()\ntry:\n os.chmod(sys.argv[1], int(sys.argv[2], 8))\nexcept OSError:\n pass\n";
+
+#[derive(Debug)]
+#[must_use]
+pub struct TemporaryMode {
+    file: File,
+    previous: Permissions,
+    stdin: Option<ChildStdin>,
+    child: Child,
+}
+
+impl TemporaryMode {
+    pub fn set(path: &Path, mode: u32) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let previous = file.metadata()?.permissions();
+        let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let prev_octal = format!("{:o}", previous.mode() & 0o7777);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "TemporaryMode spawns a detached watchdog so SIGKILL still restores permissions"
+        )]
+        let mut child = Command::new("python3")
+            .arg("-c")
+            .arg(MODE_WATCHDOG)
+            .arg(&target)
+            .arg(&prev_octal)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("mode watchdog stdin missing"))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("mode watchdog stdout missing"))?;
+        let mut ready = [0_u8; 1];
+        if let Err(err) = stdout.read_exact(&mut ready) {
+            drop(stdin);
+            drop(child.wait());
+            return Err(err);
+        }
+        let guard = Self {
+            file,
+            previous,
+            stdin: Some(stdin),
+            child,
+        };
+        guard.file.set_permissions(Permissions::from_mode(mode))?;
+        Ok(guard)
+    }
+}
+
+impl Drop for TemporaryMode {
+    fn drop(&mut self) {
+        drop(self.file.set_permissions(self.previous.clone()));
+        drop(self.stdin.take());
+        drop(self.child.wait());
+    }
+}
 
 #[derive(Debug)]
 pub struct Scratch(TempDir);
@@ -88,9 +154,10 @@ pub fn wait_until(
 
 #[cfg(test)]
 mod tests {
-    use super::{SOCKET_NAME_MAX, scratch, socket_dir, wait_until};
-    use std::fs;
+    use super::{SOCKET_NAME_MAX, TemporaryMode, scratch, socket_dir, wait_until};
+    use std::fs::{self, Permissions};
     use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::time::Duration;
 
@@ -151,6 +218,24 @@ mod tests {
         assert!(
             err.to_string().contains("marker file to appear"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn temporary_mode_restores_permissions_on_drop() {
+        let dir = scratch("mode-drop").unwrap();
+        let sub = dir.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::set_permissions(&sub, Permissions::from_mode(0o700)).unwrap();
+        let guard = TemporaryMode::set(&sub, 0o300).unwrap();
+        assert_eq!(
+            fs::metadata(&sub).unwrap().permissions().mode() & 0o777,
+            0o300
+        );
+        drop(guard);
+        assert_eq!(
+            fs::metadata(&sub).unwrap().permissions().mode() & 0o777,
+            0o700
         );
     }
 }

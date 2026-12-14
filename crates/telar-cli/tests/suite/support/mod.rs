@@ -8,11 +8,10 @@ use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::env;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::thread;
 use telar_scenario::fixture::{Applied, Stdio, apply, installation, write_trail};
+pub(super) use telar_scratch::TemporaryMode;
 use telar_scratch::{Scratch, scratch};
 
 const EXPLORE: &str = concat!(
@@ -22,31 +21,6 @@ const EXPLORE: &str = concat!(
 
 pub(super) fn telar_bin() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_telar"))
-}
-
-#[must_use]
-pub(super) struct TemporaryMode {
-    file: fs::File,
-    previous: fs::Permissions,
-}
-
-impl TemporaryMode {
-    pub(super) fn set(path: &Path, mode: u32) -> Self {
-        let file = fs::File::open(path).unwrap();
-        let previous = file.metadata().unwrap().permissions();
-        file.set_permissions(fs::Permissions::from_mode(mode))
-            .unwrap();
-        Self { file, previous }
-    }
-}
-
-impl Drop for TemporaryMode {
-    fn drop(&mut self) {
-        let restored = self.file.set_permissions(self.previous.clone());
-        if !thread::panicking() {
-            restored.unwrap();
-        }
-    }
 }
 
 pub(super) fn telar_process() -> process::Command {

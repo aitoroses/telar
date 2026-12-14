@@ -94,12 +94,9 @@ mod tests {
     use crate::cli::lib::host_runner_test::unresolved_launch_crash::{
         gated_team, session_pass, test_cli_env, work_recorded,
     };
-    use std::fs::{File, Permissions};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
-    use std::thread;
     use telar_core::world::{ManualClock, TimestampMs};
-    use telar_scratch::{scratch, socket_dir};
+    use telar_scratch::{TemporaryMode, scratch, socket_dir};
 
     const NOW: i64 = 1_797_069_595_000;
 
@@ -163,26 +160,6 @@ mod tests {
         String::from_utf8_lossy(&err).into_owned()
     }
 
-    struct RestoreMode(File, Permissions);
-
-    impl RestoreMode {
-        fn set(path: &Path, mode: u32) -> Self {
-            let file = File::open(path).unwrap();
-            let prev = file.metadata().unwrap().permissions();
-            file.set_permissions(Permissions::from_mode(mode)).unwrap();
-            Self(file, prev)
-        }
-    }
-
-    impl Drop for RestoreMode {
-        fn drop(&mut self) {
-            let res = self.0.set_permissions(self.1.clone());
-            if !thread::panicking() {
-                res.unwrap();
-            }
-        }
-    }
-
     fn prepare_interrupted_refusal(home: &InstallationHome) -> (Binding, ConversationRequests) {
         let journal = ConversationRequests::open(&home.state_dir, &home.name);
         let b = Binding {
@@ -197,7 +174,7 @@ mod tests {
             Ok(Receipt::Pending)
         );
         let arm = fault::FaultGuard::arm(|step, _, seat, _| {
-            if step == fault::Step::BeforeReport && seat == "s-000001" {
+            if step == fault::Step::Report && seat == "s-000001" {
                 return Err(format!("REQUESTS_BLOCKED: seat {seat}: injected"));
             }
             Ok(())
@@ -217,7 +194,7 @@ mod tests {
         let root = scratch(tag).unwrap();
         let (team, home, _) = gated_team(&root, &test_cli_env(&root));
         let (b, journal) = prepare_interrupted_refusal(&home);
-        let guard = RestoreMode::set(&home.state_dir.join("requests"), mode);
+        let guard = TemporaryMode::set(&home.state_dir.join("requests"), mode).unwrap();
         let clock = ManualClock::new(TimestampMs::new(NOW));
         let mut first = session(&team, &home);
         let err1 = pass_err(&mut first, &clock);

@@ -374,7 +374,7 @@ impl ConversationRequests {
             return Err(blocked(seat, "its refusal report address is invalid"));
         }
         #[cfg(test)]
-        fault::hit(fault::Step::BeforeReport, &self.state_dir, seat, index)?;
+        fault::hit(fault::Step::Report, &self.state_dir, seat, index)?;
         let reports = files_for_dir(&self.state_dir.join(REPORTS_DIR))?;
         let name = report_name(seat, index);
         let expected = format!("{}\n", refusal_note(seat, reason));
@@ -383,14 +383,12 @@ impl ConversationRequests {
             Ok(_) => return Err(blocked(seat, "its refusal report does not match")),
             Err(FilesError::NotFound { .. }) => {
                 #[cfg(test)]
-                fault::hit(fault::Step::BeforePublish, &self.state_dir, seat, index)?;
+                fault::hit(fault::Step::Publish, &self.state_dir, seat, index)?;
                 replace_private(&reports, &name, expected.as_bytes())
                     .map_err(|_err| blocked(seat, "its refusal report cannot be written"))?;
             }
             Err(_) => return Err(blocked(seat, "its refusal report is unreadable")),
         }
-        #[cfg(test)]
-        fault::hit(fault::Step::AfterReport, &self.state_dir, seat, index)?;
         Ok(())
     }
 
@@ -412,19 +410,11 @@ impl ConversationRequests {
             drop(writeln!(writer, "{}", locator_note(&journal.seat)));
         }
         #[cfg(test)]
-        fault::hit(
-            fault::Step::BeforeAck,
-            &self.state_dir,
-            &journal.seat,
-            index,
-        )?;
+        fault::hit(fault::Step::Ack, &self.state_dir, &journal.seat, index)?;
         if let Some(row) = journal.requests.get_mut(index) {
             row.state = State::Refused { reason };
         }
-        self.store(journal, 0)?;
-        #[cfg(test)]
-        fault::hit(fault::Step::AfterAck, &self.state_dir, &journal.seat, index)?;
-        Ok(())
+        self.store(journal, 0)
     }
 
     pub(super) fn record(
@@ -634,7 +624,7 @@ impl ConversationRequests {
         let _guard = self.guard(seat)?;
         let _ = self.refuse_pending_with(seat, Reason::SeatEnded, Some(err))?;
         #[cfg(test)]
-        fault::hit(fault::Step::BeforeRemove, &self.state_dir, seat, 0)?;
+        fault::hit(fault::Step::Remove, &self.state_dir, seat, 0)?;
         self.close(seat)
     }
 
