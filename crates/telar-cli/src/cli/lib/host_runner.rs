@@ -1,6 +1,6 @@
 use self::turn_identity::{
-    Gate, carried_prior, checked_slot, launch_guard, recover_dispatched_turn, settle_dispatched,
-    settle_gate, stage_collected,
+    Gate, carried_prior, checked_slot, is_reserved, launch_guard, recover_dispatched_turn,
+    settle_dispatched, settle_gate, stage_collected,
 };
 pub(super) use self::turn_identity::{
     TurnGuard, attach_ok, displaced_after_settling, hold_seat_recovery, sweep_ended_seats,
@@ -2343,7 +2343,7 @@ fn collect_runtime_turn(
         let wake = (meta.prev.as_ref(), meta.digest.as_str());
         return fail_all_profiles_limited(ctx, &mut state, wake, limited);
     }
-    if !(ctx.current)() {
+    if !(ctx.current)() || is_reserved(ctx.home, &ctx.seat.id)? {
         return Ok(());
     }
     let Some(digest) = refresh_after_limited_turn(ctx)? else {
