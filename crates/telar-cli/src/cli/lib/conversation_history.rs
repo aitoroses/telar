@@ -1,4 +1,4 @@
-use super::attach::{claimed_transcript, pick_session, resume_meta};
+use super::attach::{SessionScope, claimed_transcript, pick_session_in_scope, resume_meta};
 use super::attach_transcript::{Stable, Transcript, physical_dir};
 use super::config::HostConfig;
 use super::conversation_auth::{Binding, generation, nonce_hex};
@@ -53,6 +53,7 @@ pub(super) struct Mailbox {
     demand: BTreeSet<String>,
     routes: BTreeMap<String, Option<Route>>,
     installed: Option<(u64, Installed)>,
+    version: u64,
 }
 
 pub(super) type Routes = Arc<Mutex<Mailbox>>;
@@ -63,7 +64,8 @@ fn lock(routes: &Mutex<Mailbox>) -> MutexGuard<'_, Mailbox> {
 
 pub(super) fn reinstall(routes: &Routes, cfg: &HostConfig, home: &InstallationHome) {
     let mut m = lock(routes);
-    let next = m.installed.as_ref().map_or(0, |(v, _)| v.wrapping_add(1));
+    let next = m.version.wrapping_add(1);
+    m.version = next;
     m.installed = Some((next, Arc::new((cfg.clone(), home.clone()))));
     m.routes.clear();
 }
@@ -72,10 +74,20 @@ pub(super) fn answer(
     routes: &Routes,
     (cfg, home, t): (&HostConfig, &InstallationHome, &OpenedTrail),
     seats: &BTreeMap<String, String>,
+    in_flight: &BTreeSet<&str>,
 ) {
     let demand = mem::take(&mut lock(routes).demand);
     let live = demand.into_iter().filter(|s| seats.contains_key(s));
-    let resolved: Vec<_> = live.map(|s| (resolve((cfg, home, t), &s), s)).collect();
+    let resolved: Vec<_> = live
+        .map(|s| {
+            let scope = if in_flight.contains(s.as_str()) {
+                SessionScope::InFlight
+            } else {
+                SessionScope::Settled
+            };
+            (resolve((cfg, home, t), &s, scope), s)
+        })
+        .collect();
     let mut m = lock(routes);
     m.routes.retain(|s, r| {
         r.as_ref()
@@ -87,11 +99,12 @@ pub(super) fn answer(
 fn resolve(
     (cfg, home, t): (&HostConfig, &InstallationHome, &OpenedTrail),
     seat: &str,
+    scope: SessionScope,
 ) -> Option<Route> {
     let sid = SeatId::new(seat).ok()?;
     let rec = t.engine.seats().get(&sid)?;
     let role = rec.role().as_str().to_owned();
-    let (p, session) = pick_session((cfg, home), t, (&sid, &role)).ok()?;
+    let (p, session) = pick_session_in_scope((cfg, home), t, (&sid, &role), scope).ok()?;
     let cfg_value = data_map_to_value(&p.cfg);
     let profile = json!({ "runtime": p.runtime, "account": p.account, "cfg": cfg_value });
     let ws = home.seat_root_paths(seat).ok()?.work.display().to_string();
@@ -390,7 +403,7 @@ impl NativeHistory {
         let read = check_read(&s, &watch)?;
         s.items = self.project(&s.route, inst.clone(), read.bytes.get(..s.file.1)?)?;
         if read.bytes.len() > s.file.1 {
-            s.diff(self.project(&s.route, inst, &read.bytes)?)?;
+            drop(self.advance_stream(&mut s, &inst, &read.bytes)?);
             (s.file.1, s.file.2) = (read.bytes.len(), sha256_bytes_hex(&read.bytes));
         }
         let page = s.since(binding, request, s.offset_of(from)?)?;
@@ -399,13 +412,43 @@ impl NativeHistory {
         Some(page)
     }
 
+    fn advance_stream(
+        &mut self,
+        s: &mut Stream,
+        inst: &(u64, Installed),
+        bytes: &[u8],
+    ) -> Option<Upserts> {
+        let tail = bytes.get(s.file.1..)?;
+        let cuts: Vec<usize> = tail
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, b)| {
+                (*b == b'\n').then_some(s.file.1.saturating_add(idx).saturating_add(1))
+            })
+            .collect();
+        if cuts.is_empty() {
+            return Some(Vec::new());
+        }
+        let final_items = self.project(&s.route, inst.clone(), bytes)?;
+        if cuts.len() == 1 || is_pure_distinct_append(&s.items, &final_items, cuts.len()) {
+            return s.diff(final_items);
+        }
+        let mut out = Vec::new();
+        for cut in cuts {
+            let items = self.project(&s.route, inst.clone(), bytes.get(..cut)?)?;
+            out.extend(s.diff(items)?);
+        }
+        Some(out)
+    }
+
     fn evict(&mut self) {
         let m = lock(&self.routes);
-        let ver = m.installed.as_ref().map(|(v, _)| *v);
+        let ver = m.version;
+        self.focuses.retain(|_, x| x.version == ver);
         self.streams.retain(|(_, s), x| {
             let r = m.routes.get(s).and_then(Option::as_ref);
             x.owner.is_some()
-                || Some(x.version) == ver && r.is_some_and(|r| r.generation == x.route.generation)
+                || x.version == ver && r.is_some_and(|r| r.generation == x.route.generation)
         });
         drop(m);
         while self.streams.values().filter(|s| s.owner.is_none()).count() > MAX_DETACHED {
@@ -415,6 +458,22 @@ impl NativeHistory {
             }
         }
     }
+}
+
+fn is_pure_distinct_append(prev: &[Value], next: &[Value], lines: usize) -> bool {
+    if next.len() != prev.len().saturating_add(lines) {
+        return false;
+    }
+    if next.get(..prev.len()) != Some(prev) {
+        return false;
+    }
+    let revs: BTreeSet<u64> = next
+        .get(prev.len()..)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|item| serde_json::from_value::<u64>(item.get("revision")?.clone()).ok())
+        .collect();
+    revs.len() == lines
 }
 
 fn check_read(s: &Stream, watch: &FileDirty) -> Option<Stable> {
@@ -466,10 +525,10 @@ impl SnapshotSource for NativeHistory {
 
     fn focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> Paged {
         let k = stream_key(binding);
-        let owns = self
-            .streams
-            .get(&k)
-            .is_some_and(|s| s.owner == Some(owner) && s.route.generation == binding.generation);
+        let ver = lock(&self.routes).version;
+        let owns = self.streams.get(&k).is_some_and(|s| {
+            s.owner == Some(owner) && s.route.generation == binding.generation && s.version == ver
+        });
         if !owns {
             return Paged::Unavailable;
         }
@@ -483,28 +542,34 @@ impl SnapshotSource for NativeHistory {
 
     fn next(&mut self, binding: &Binding, owner: StreamOwner, from: &Value) -> Paged {
         let (k, g) = (stream_key(binding), binding.generation.as_str());
+        let ver = lock(&self.routes).version;
         let f = self.focuses.iter_mut().find_map(|((fk, fowner, _), s)| {
-            (*fk == k && *fowner == owner)
+            (*fk == k && *fowner == owner && s.version == ver)
                 .then(|| s.pop(owner, g, from))
                 .flatten()
         });
-        f.or_else(|| self.streams.get_mut(&k).and_then(|s| s.pop(owner, g, from)))
-            .map_or(Paged::Unavailable, Paged::Ready)
+        f.or_else(|| {
+            self.streams
+                .get_mut(&k)
+                .filter(|s| s.version == ver)
+                .and_then(|s| s.pop(owner, g, from))
+        })
+        .map_or(Paged::Unavailable, Paged::Ready)
     }
 
     fn commit_focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> bool {
         let k = stream_key(binding);
-        let owns = self
-            .streams
-            .get(&k)
-            .is_some_and(|s| s.owner == Some(owner) && s.route.generation == binding.generation);
+        let ver = lock(&self.routes).version;
+        let owns = self.streams.get(&k).is_some_and(|s| {
+            s.owner == Some(owner) && s.route.generation == binding.generation && s.version == ver
+        });
         if !owns {
             return false;
         }
         let Some(stream) = self.focuses.remove(&(k.clone(), owner, request.to_owned())) else {
             return false;
         };
-        if stream.route.generation != binding.generation {
+        if stream.route.generation != binding.generation || stream.version != ver {
             return false;
         }
         self.streams.insert(k, stream);
@@ -535,7 +600,7 @@ impl SnapshotSource for NativeHistory {
             s.idle = 0;
             let read = check_read(&s, s.watch.as_ref()?)?;
             if read.bytes.len() > s.file.1 {
-                out = s.diff(self.project(&s.route, inst, &read.bytes)?)?;
+                out = self.advance_stream(&mut s, &inst, &read.bytes)?;
                 (s.file.1, s.file.2, s.idle) =
                     (read.bytes.len(), sha256_bytes_hex(&read.bytes), POLL);
             }
@@ -569,11 +634,18 @@ impl SnapshotSource for NativeHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write as _;
     use std::path::Path;
     use telar_scratch::scratch;
 
-    fn fake_stream(root: &Path, path: &str, generation: &str, owner: StreamOwner) -> Stream {
+    fn fake_stream(
+        root: &Path,
+        path: &str,
+        generation: &str,
+        owner: StreamOwner,
+        pages: Vec<Page>,
+    ) -> Stream {
         let at = Transcript::locate(root.to_str().unwrap(), path).unwrap();
         let watch = at.watch().unwrap();
         let read = read_complete(&at, &watch).unwrap();
@@ -585,6 +657,8 @@ mod tests {
             root: root.display().to_string(),
             path: path.to_owned(),
         };
+        let next_cur =
+            (!pages.is_empty()).then(|| json!({ "epoch": format!("e-{generation}"), "offset": 1 }));
         Stream {
             owner: Some(owner),
             route,
@@ -596,10 +670,60 @@ mod tests {
             items: Vec::new(),
             sent: 0,
             log: VecDeque::new(),
-            pages: (Vec::new(), None),
+            pages: (pages, next_cur),
             idle: 0,
             touched: 1,
         }
+    }
+
+    fn verify_delayed_release_and_reload(dir: &Path, full: &str, (b_a, b_b): (&Binding, &Binding)) {
+        let k = stream_key(b_a);
+        let (owner_a, owner_b) = (StreamOwner(1), StreamOwner(2));
+        let second = Page {
+            cursor: json!({ "epoch": "e-gen-B", "offset": 2 }),
+            items: vec![
+                json!({ "id": "m1", "order": 1, "revision": 1, "role": "user", "text": "b2" }),
+            ],
+            complete: true,
+        };
+        let mut h = NativeHistory::new(Routes::default());
+        h.streams.insert(
+            k.clone(),
+            fake_stream(dir, full, "gen-A", owner_a, Vec::new()),
+        );
+        h.streams.insert(
+            k.clone(),
+            fake_stream(dir, full, "gen-B", owner_b, vec![second.clone()]),
+        );
+        let got = h.next(b_b, owner_b, &json!({ "epoch": "e-gen-B", "offset": 1 }));
+        assert_eq!(got, Paged::Ready(second.clone()));
+        h.release(b_a, owner_a);
+        assert!(
+            h.streams
+                .get(&k)
+                .is_some_and(|s| s.owner == Some(owner_b) && s.watch.is_some())
+        );
+        let mut f = OpenOptions::new().append(true).open(full).unwrap();
+        f.write_all(b"line2\n").unwrap();
+        f.sync_all().unwrap();
+        let st = &h.streams[&k];
+        assert_eq!(
+            check_read(st, st.watch.as_ref().unwrap()).unwrap().bytes,
+            b"line1\nline2\n"
+        );
+        assert!(h.changes(b_a, owner_a).is_none());
+        h.focuses.insert(
+            (k.clone(), owner_b, String::from("f-1")),
+            fake_stream(dir, full, "gen-B", owner_b, vec![second]),
+        );
+        lock(&h.routes).version = 1;
+        assert_eq!(
+            h.next(b_b, owner_b, &json!({ "epoch": "e-gen-B", "offset": 1 })),
+            Paged::Unavailable
+        );
+        assert!(!h.commit_focus(b_b, owner_b, "f-1"));
+        h.release(b_b, owner_b);
+        assert!(h.streams.get(&k).is_none_or(|s| s.watch.is_none()));
     }
 
     #[test]
@@ -617,39 +741,25 @@ mod tests {
             generation: String::from("gen-B"),
             ..b_a.clone()
         };
+        verify_delayed_release_and_reload(&dir, &full, (&b_a, &b_b));
+
         let k = stream_key(&b_a);
         let (owner_a, owner_b) = (StreamOwner(1), StreamOwner(2));
-
-        let mut h1 = NativeHistory::new(Routes::default());
-        h1.streams
-            .insert(k.clone(), fake_stream(&dir, &full, "gen-A", owner_a));
-        h1.streams
-            .insert(k.clone(), fake_stream(&dir, &full, "gen-B", owner_b));
-        h1.release(&b_a, owner_a);
-        assert!(
-            h1.streams
-                .get(&k)
-                .is_some_and(|s| s.owner == Some(owner_b) && s.watch.is_some()),
-            "stale release for gen-A after B registered must not wipe B watcher"
-        );
-        assert!(h1.changes(&b_a, owner_a).is_none());
-        h1.release(&b_b, owner_b);
-        assert!(h1.streams.get(&k).is_none_or(|s| s.watch.is_none()));
-
         let mut h2 = NativeHistory::new(Routes::default());
-        h2.streams
-            .insert(k.clone(), fake_stream(&dir, &full, "gen-A", owner_a));
+        h2.streams.insert(
+            k.clone(),
+            fake_stream(&dir, &full, "gen-A", owner_a, Vec::new()),
+        );
         h2.release(&b_a, owner_a);
         h2.prune_authority(
             &BTreeSet::from([b_b.surface.clone()]),
-            &BTreeMap::from([(b_b.seat.clone(), b_b.generation.clone())]),
+            &BTreeMap::from([(b_b.seat, b_b.generation)]),
         );
-        assert!(
-            !h2.streams.contains_key(&k),
-            "incompatible gen-A checkpoint must be cleared on gen-B authority"
+        assert!(!h2.streams.contains_key(&k));
+        h2.streams.insert(
+            k.clone(),
+            fake_stream(&dir, &full, "gen-B", owner_b, Vec::new()),
         );
-        h2.streams
-            .insert(k.clone(), fake_stream(&dir, &full, "gen-B", owner_b));
         assert!(
             h2.streams
                 .get(&k)

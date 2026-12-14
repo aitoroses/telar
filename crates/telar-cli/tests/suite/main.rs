@@ -29,6 +29,7 @@ mod context_cli;
 mod conversation_activity;
 mod conversation_auth;
 mod conversation_focus;
+mod conversation_hardening;
 mod conversation_history;
 mod conversation_kit;
 mod conversation_lifecycle;

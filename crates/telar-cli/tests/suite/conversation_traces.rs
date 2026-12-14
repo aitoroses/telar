@@ -5,14 +5,13 @@ mod lifecycle_traces {
     };
     use core::time::Duration;
     use serde_json::{Value, json};
-    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex, mpsc};
     use telar_cli::cli::{
         Authority, AuthorityUpdate, Binding, ConversationDriver, ConversationEndpoint,
         ConversationService, LivePermissions, Page, Paged, SnapshotSource, StreamOwner,
     };
-    use telar_core::world::{ManualClock, TimestampMs};
+    use telar_core::world::{Clock, ManualClock, TimestampMs};
     use telar_scratch::{Scratch, socket_dir};
 
     const SEAT_TWO: &str = "s-000002";
@@ -73,27 +72,32 @@ mod lifecycle_traces {
         rig.finish(focus).unwrap();
     }
 
-    #[test]
-    fn lifecycle_trace_queued_ack_beyond_read_budget_is_refused_then_fresh_ack_focuses() {
-        let cursor = json!({ "epoch": "e1", "offset": 2 });
-        let mut rig = Rig::new("trace-budget-fwd", Some(history(2)));
+    fn assert_budget_refusal(tag: &str, req_id: &str, cursor: Option<&Value>, ack_cursor: &Value) {
+        let mut rig = Rig::new(tag, Some(history(2)));
         let mut ui = rig.ui();
         ui.handshake(&mut rig, "surface", UI_KEY);
-        let reg = padded_register(&ui, "r-1", None, 65_536);
+        let reg = padded_register(&ui, req_id, cursor, 65_536);
         assert_eq!(reg.len().checked_add(1).unwrap(), 65_536);
-        let ack = ui.frame("ack", &json!({ "requestId": "r-1", "cursor": cursor }));
+        let ack = ui.frame("ack", &json!({ "requestId": req_id, "cursor": ack_cursor }));
         ui.raw(format!("{reg}\n{ack}\n").as_bytes());
         let frames = ui.frames(&mut rig);
         assert!(frames.iter().any(|f| {
             f["kind"] == json!("error")
                 && f["code"] == json!("REFUSED")
-                && f["requestId"] == json!("r-1")
+                && f["requestId"] == json!(req_id)
         }));
         let err = rig.finish(rig.focus(Duration::from_secs(10))).unwrap_err();
         assert!(err.starts_with("CONVERSATION_NO_CLIENT"), "{err}");
         ui.send(&ack);
         let _ = rig.ep.turn(rig.now);
         focus_and_ack(&mut rig, &mut ui);
+    }
+
+    #[test]
+    fn lifecycle_trace_queued_ack_beyond_read_budget_is_refused_then_fresh_ack_focuses() {
+        let cursor = json!({ "epoch": "e1", "offset": 2 });
+        assert_budget_refusal("trace-budget-fwd", "r-1", None, &cursor);
+        assert_budget_refusal("trace-budget-cur", "r-c", Some(&cursor), &cursor);
 
         let mut rev = Rig::new("trace-budget-rev", Some(history(2)));
         let mut ui2 = rev.ui();
@@ -319,6 +323,15 @@ mod lifecycle_traces {
                 release.recv().unwrap();
             }
             self.inner.turn(now_ms)
+        }
+
+        fn turn_clock(&mut self, clock: &dyn Clock) -> usize {
+            let pair = self.gate.lock().unwrap().take();
+            if let Some((entered, release)) = pair {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
+            self.inner.turn_clock(clock)
         }
 
         fn wait(&self, timeout: Duration) {
@@ -590,13 +603,22 @@ mod lifecycle_traces {
         verify_overflow_isolates_unrelated_seat();
     }
 
-    type SurfaceStreamMap = BTreeMap<(String, String), (StreamOwner, String, bool)>;
-
-    struct SurfaceKeyedSource {
-        streams: SurfaceStreamMap,
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum SourceOp {
+        Page(StreamOwner, String, bool),
+        Release(StreamOwner, String),
+        Changes(StreamOwner, String),
     }
 
-    impl SnapshotSource for SurfaceKeyedSource {
+    struct TrackedResumeSource {
+        owner: Option<(StreamOwner, String)>,
+        epoch: String,
+        offset: u64,
+        live_ready: Arc<Mutex<bool>>,
+        ops: Arc<Mutex<Vec<SourceOp>>>,
+    }
+
+    impl SnapshotSource for TrackedResumeSource {
         fn page(
             &mut self,
             binding: &Binding,
@@ -604,20 +626,31 @@ mod lifecycle_traces {
             _: &str,
             from: Option<&Value>,
         ) -> Paged {
-            let key = (binding.surface.clone(), binding.seat.clone());
-            if let Some(c) = from
-                && let Some((_, old_gen, _)) = self.streams.get(&key)
-                && old_gen != &binding.generation
-                && c["epoch"] == json!(old_gen)
-            {
-                self.streams.remove(&key);
+            let resumed = from.is_some_and(|c| {
+                self.owner.is_none()
+                    && self.epoch == binding.generation
+                    && c["epoch"] == json!(self.epoch)
+                    && c["offset"] == json!(self.offset)
+            });
+            self.ops.lock().unwrap().push(SourceOp::Page(
+                owner,
+                binding.generation.clone(),
+                resumed,
+            ));
+            self.owner = Some((owner, binding.generation.clone()));
+            if resumed {
+                return Paged::Ready(Page {
+                    cursor: json!({ "epoch": self.epoch, "offset": self.offset }),
+                    items: Vec::new(),
+                    complete: true,
+                });
             }
-            self.streams
-                .insert(key, (owner, binding.generation.clone(), true));
+            self.epoch = binding.generation.clone();
+            self.offset = 1;
             Paged::Ready(Page {
-                cursor: json!({ "epoch": binding.generation, "offset": 1 }),
+                cursor: json!({ "epoch": self.epoch, "offset": self.offset }),
                 items: vec![
-                    json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": binding.generation }),
+                    json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": self.epoch }),
                 ],
                 complete: true,
             })
@@ -628,44 +661,38 @@ mod lifecycle_traces {
             binding: &Binding,
             owner: StreamOwner,
         ) -> Option<Vec<(Value, Value)>> {
-            let (live, generation, active) = self
-                .streams
-                .get(&(binding.surface.clone(), binding.seat.clone()))?;
-            if !active || *live != owner || generation != &binding.generation {
+            if self.owner.as_ref() != Some(&(owner, binding.generation.clone())) {
                 return None;
             }
+            let mut ready = self.live_ready.lock().unwrap();
+            if !*ready {
+                return Some(Vec::new());
+            }
+            *ready = false;
+            drop(ready);
+            self.offset = self.offset.saturating_add(1);
+            self.ops
+                .lock()
+                .unwrap()
+                .push(SourceOp::Changes(owner, binding.generation.clone()));
             Some(vec![(
-                json!({ "epoch": binding.generation, "offset": 2 }),
-                json!({ "id": "m1", "order": 1, "revision": 1, "role": "assistant", "text": "live" }),
+                json!({ "epoch": self.epoch, "offset": self.offset }),
+                json!({ "id": format!("m{}", self.offset), "order": self.offset, "revision": self.offset, "role": "assistant", "text": "live" }),
             )])
         }
 
         fn release(&mut self, binding: &Binding, owner: StreamOwner) {
-            if let Some((live, generation, active)) = self
-                .streams
-                .get_mut(&(binding.surface.clone(), binding.seat.clone()))
-                && *live == owner
-                && generation == &binding.generation
-            {
-                *active = false;
+            self.ops
+                .lock()
+                .unwrap()
+                .push(SourceOp::Release(owner, binding.generation.clone()));
+            if self.owner.as_ref() == Some(&(owner, binding.generation.clone())) {
+                self.owner = None;
             }
         }
     }
 
-    fn verify_replacement_order(tag: &str, order: ReapOrder) {
-        let (dir, keys) = (socket_dir(tag).unwrap(), Keys::new(tag));
-        let src = Box::new(SurfaceKeyedSource {
-            streams: BTreeMap::new(),
-        });
-        let ep = ConversationEndpoint::open(&dir, &keys.host, authority("gen-A"), src).unwrap();
-        let mut rig = Rig::from_parts(dir, keys, ep);
-        let _old_a = rig.registered();
-        let old_cursor = json!({ "epoch": "gen-A", "offset": 1 });
-        rig.ep.set_authority(authority("gen-B"));
-        if order == ReapOrder::ReapBeforeRegister {
-            let _ = rig.ep.turn(rig.now);
-        }
-        let mut new_b = rig.ui();
+    fn handshake_step(ep: &mut ConversationEndpoint, now: i64, peer: &mut Ui) {
         let nonce = hex(&[21_u8; 32]);
         let hello = json!({
             "auth": "telar.conversation-auth/1",
@@ -674,36 +701,155 @@ mod lifecycle_traces {
             "seat": SEAT,
             "nonce": nonce
         });
-        new_b.send(&hello.to_string());
-        let offer = new_b.recv(&mut rig).unwrap();
+        peer.send(&hello.to_string());
+        let _ = ep.turn(now);
+        let offer = drain_now(peer).1.into_iter().next().unwrap();
         let proof = mac(UI_KEY, "peer", "surface", &offer, &nonce);
-        new_b.binding = offer["binding"].clone();
-        let reg_b = new_b.frame(
-            "register",
-            &json!({ "requestId": "r-b", "cursor": old_cursor }),
-        );
-        new_b.send(&format!("{}\n{reg_b}", json!({ "proof": proof })));
-        assert_eq!(new_b.recv(&mut rig).unwrap(), json!({ "accepted": true }));
-        let snap_b = new_b.recv(&mut rig).unwrap();
-        assert_eq!(
-            (&snap_b["kind"], &snap_b["cursor"]["epoch"]),
-            (&json!("snapshot"), &json!("gen-B"))
-        );
-        new_b.send(&new_b.frame(
+        peer.binding = offer["binding"].clone();
+        peer.send(&json!({ "proof": proof }).to_string());
+        let _ = ep.turn(now);
+        assert_eq!(drain_now(peer).1, vec![json!({ "accepted": true })]);
+    }
+
+    fn register_and_ack(
+        ep: &mut ConversationEndpoint,
+        now: i64,
+        peer: &mut Ui,
+        req: &str,
+        cursor: Option<&Value>,
+    ) -> Value {
+        let mut body = json!({ "requestId": req });
+        if let Some(c) = cursor {
+            body["cursor"] = c.clone();
+        }
+        peer.send(&peer.frame("register", &body));
+        let _ = ep.turn(now);
+        let snap = drain_now(peer)
+            .1
+            .into_iter()
+            .find(|f| f["kind"] == json!("snapshot"))
+            .unwrap();
+        peer.send(&peer.frame(
             "ack",
-            &json!({ "requestId": "r-b", "cursor": snap_b["cursor"] }),
+            &json!({ "requestId": req, "cursor": snap["cursor"] }),
         ));
-        let upsert = new_b.recv(&mut rig).unwrap();
+        let _ = ep.turn(now);
+        drop(drain_now(peer));
+        snap
+    }
+
+    fn assert_live_upsert(
+        ep: &mut ConversationEndpoint,
+        now: i64,
+        peer: &mut Ui,
+        live_ready: &Arc<Mutex<bool>>,
+        want_cursor: &Value,
+    ) {
+        *live_ready.lock().unwrap() = true;
+        let _ = ep.turn(now);
+        let upsert = drain_now(peer)
+            .1
+            .into_iter()
+            .find(|f| f["kind"] == json!("upsert"))
+            .unwrap();
+        assert_eq!(upsert["cursor"], *want_cursor);
+    }
+
+    fn verify_same_gen_replacement(tag: &str, order: ReapOrder) {
+        let (dir, keys) = (socket_dir(tag).unwrap(), Keys::new(tag));
+        let ops: Arc<Mutex<Vec<SourceOp>>> = Arc::default();
+        let live_ready = Arc::new(Mutex::new(false));
+        let src = Box::new(TrackedResumeSource {
+            owner: None,
+            epoch: String::new(),
+            offset: 0,
+            live_ready: Arc::clone(&live_ready),
+            ops: Arc::clone(&ops),
+        });
+        let mut ep = ConversationEndpoint::open(&dir, &keys.host, authority("gen-A"), src).unwrap();
+        let now = 1_000_i64;
+        let (mut ui_a, mut ui_b) = (Ui::connect(ep.socket()), Ui::connect(ep.socket()));
+        handshake_step(&mut ep, now, &mut ui_a);
+        handshake_step(&mut ep, now, &mut ui_b);
+        let snap_a = register_and_ack(&mut ep, now, &mut ui_a, "r-a", None);
+
+        drop(ui_a);
+        if order == ReapOrder::ReapBeforeRegister {
+            let _ = ep.turn(now);
+            assert_eq!(ops.lock().unwrap().len(), 2);
+        } else {
+            assert_eq!(ops.lock().unwrap().len(), 1);
+        }
+        let snap_b = register_and_ack(&mut ep, now, &mut ui_b, "r-b", Some(&snap_a["cursor"]));
         assert_eq!(
-            (&upsert["kind"], &upsert["cursor"]["epoch"]),
-            (&json!("upsert"), &json!("gen-B"))
+            (&snap_b["cursor"], &snap_b["items"], &snap_b["complete"]),
+            (&snap_a["cursor"], &json!([]), &json!(true))
+        );
+        assert_live_upsert(
+            &mut ep,
+            now,
+            &mut ui_b,
+            &live_ready,
+            &json!({ "epoch": "gen-A", "offset": 2 }),
+        );
+        assert_eq!(
+            *ops.lock().unwrap(),
+            vec![
+                SourceOp::Page(StreamOwner(1), String::from("gen-A"), false),
+                SourceOp::Release(StreamOwner(1), String::from("gen-A")),
+                SourceOp::Page(StreamOwner(2), String::from("gen-A"), true),
+                SourceOp::Changes(StreamOwner(2), String::from("gen-A")),
+            ]
+        );
+    }
+
+    fn verify_cross_gen_seam_guard(tag: &str) {
+        let (dir, keys) = (socket_dir(tag).unwrap(), Keys::new(tag));
+        let ops: Arc<Mutex<Vec<SourceOp>>> = Arc::default();
+        let live_ready = Arc::new(Mutex::new(false));
+        let src = Box::new(TrackedResumeSource {
+            owner: None,
+            epoch: String::new(),
+            offset: 0,
+            live_ready: Arc::clone(&live_ready),
+            ops: Arc::clone(&ops),
+        });
+        let mut ep = ConversationEndpoint::open(&dir, &keys.host, authority("gen-A"), src).unwrap();
+        let now = 1_000_i64;
+        let mut ui_a = Ui::connect(ep.socket());
+        handshake_step(&mut ep, now, &mut ui_a);
+        let snap_a = register_and_ack(&mut ep, now, &mut ui_a, "r-a", None);
+        ep.set_authority(authority("gen-B"));
+        assert_eq!(
+            *ops.lock().unwrap(),
+            vec![
+                SourceOp::Page(StreamOwner(1), String::from("gen-A"), false),
+                SourceOp::Release(StreamOwner(1), String::from("gen-A")),
+            ]
+        );
+        let mut ui_b = Ui::connect(ep.socket());
+        handshake_step(&mut ep, now, &mut ui_b);
+        let snap_b = register_and_ack(&mut ep, now, &mut ui_b, "r-b", Some(&snap_a["cursor"]));
+        assert_eq!(snap_b["cursor"], json!({ "epoch": "gen-B", "offset": 1 }));
+        assert_live_upsert(
+            &mut ep,
+            now,
+            &mut ui_b,
+            &live_ready,
+            &json!({ "epoch": "gen-B", "offset": 2 }),
         );
     }
 
     #[test]
     fn lifecycle_trace_replacement_gen_a_revoked_b_registered_both_reap_orders() {
-        verify_replacement_order("trace-replace-reg1", ReapOrder::RegisterBeforeReap);
-        verify_replacement_order("trace-replace-reap1", ReapOrder::ReapBeforeRegister);
+        verify_same_gen_replacement("trace-replace-same-reg", ReapOrder::RegisterBeforeReap);
+        verify_same_gen_replacement("trace-replace-same-reap", ReapOrder::ReapBeforeRegister);
+        verify_cross_gen_seam_guard("trace-replace-cross-gen");
+    }
+
+    #[test]
+    fn lifecycle_trace_detached_unchanged_resume_preserves_epoch_and_delivers_live_append() {
+        verify_same_gen_replacement("trace-detached-resume", ReapOrder::ReapBeforeRegister);
     }
 
     fn recv_live(peer: &mut Ui) -> Value {

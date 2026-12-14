@@ -187,10 +187,25 @@ pub(super) fn admit_surface(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionScope {
+    Settled,
+    InFlight,
+}
+
 pub(super) fn pick_session(
     (cfg, home): (&HostConfig, &InstallationHome),
     t: &OpenedTrail,
+    target: (&SeatId, &str),
+) -> Result<(ProfileConfig, String), String> {
+    pick_session_in_scope((cfg, home), t, target, SessionScope::Settled)
+}
+
+pub(super) fn pick_session_in_scope(
+    (cfg, home): (&HostConfig, &InstallationHome),
+    t: &OpenedTrail,
     (sid, role): (&SeatId, &str),
+    scope: SessionScope,
 ) -> Result<(ProfileConfig, String), String> {
     let profiles = cfg.seating.effective_profiles(role);
     let seat = t
@@ -206,7 +221,7 @@ pub(super) fn pick_session(
     };
     let state = home.read_seat_state(sid.as_str())?;
     let Some(session) = value("ref") else {
-        let active = state.active_pgid.is_some()
+        let active = (scope == SessionScope::InFlight || state.active_pgid.is_some())
             && value("runner").is_none()
             && value("runtime").is_none()
             && value("account").is_none();

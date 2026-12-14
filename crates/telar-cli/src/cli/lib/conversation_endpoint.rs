@@ -3,14 +3,15 @@ use super::conversation_auth::{
     is_nonce, nonce_hex,
 };
 use super::conversation_delivery::{
-    ACCEPTS_PER_TURN, FOCUS_MS, FRAMES_PER_TURN, FlushOutcome, HANDSHAKE_MS, LINE_MS,
+    ACCEPTS_PER_TURN, FOCUS_MS, FRAMES_PER_TURN, FlushOutcome, FrameOwner, HANDSHAKE_MS, LINE_MS,
     MAX_HANDSHAKES, MAX_PEERS, OUT_BYTES, Peer,
 };
 use super::conversation_host::{Authority, ConversationDriver};
 use super::conversation_lifecycle::{
-    ActivityEvent, AuthorityUpdate, Client, ClientPhase, LivePermissions, Operator, PageKind,
-    Permissions, Proving, Stage, StepAction, StreamOwner, apply_offered_page, lock_perms,
-    next_step_action, pending_route_info, retire_peer_focus, run_ack, run_focus,
+    AuthorityUpdate, Client, ClientPhase, LivePermissions, Operator, PageKind, Permissions,
+    Proving, Stage, StepAction, StreamOwner, apply_offered_page, apply_overflow_seats,
+    deliver_activity_events, lock_perms, next_step_action, pending_route_info, retire_peer_focus,
+    retire_peer_on_shutdown, run_ack, run_focus,
 };
 use super::conversation_wire::{Decoder, Direction};
 use super::home::files_for_dir;
@@ -21,6 +22,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
+use telar_core::world::{Clock, ManualClock, TimestampMs};
 use telar_powers::files::{UnixEndpoint, UnixPeer};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +119,9 @@ impl ConversationEndpoint {
     }
 
     pub(super) fn peer_authorized(&self, peer: &Peer) -> bool {
+        if matches!(peer.stage, Stage::Closing) {
+            return peer.has_only_control_out();
+        }
         let Some((purpose, binding, key, stamp)) = peer.binding() else {
             return true;
         };
@@ -186,18 +191,28 @@ impl ConversationEndpoint {
     }
 
     pub(super) fn retire_client_on_loss(&mut self, client_id: u64, peer: &mut Peer) {
+        self.retire_client_focus_with(client_id, peer, None);
+    }
+
+    pub(super) fn retire_client_focus_with(
+        &mut self,
+        client_id: u64,
+        peer: &mut Peer,
+        override_code: Option<&str>,
+    ) {
         let active = peer.stage.client().and_then(Client::active_focus);
         let Some((owner, op_id, req)) = active.map(|(o, op, r)| (o, op, r.to_owned())) else {
             return;
         };
         retire_peer_focus(&mut *self.source, peer, owner, &req);
-        self.finish_waiting_operator(op_id, (client_id, owner, &req));
+        self.finish_waiting_operator(op_id, (client_id, owner, &req), override_code);
     }
 
     fn finish_waiting_operator(
         &mut self,
         op_id: u64,
         (client_id, owner, req): (u64, StreamOwner, &str),
+        override_code: Option<&str>,
     ) {
         let Some(mut op) = self.peers.remove(&op_id) else {
             return;
@@ -207,12 +222,12 @@ impl ConversationEndpoint {
             .waiter()
             .is_some_and(|w| w.client == client_id && w.owner == owner && w.request == req);
         if matches && !op.dead {
-            let code = if self.peer_authorized(&op) {
+            let fallback = if self.peer_authorized(&op) {
                 "DISCONNECTED"
             } else {
                 "REVOKED"
             };
-            op.finish_operator(code);
+            op.finish_operator(override_code.unwrap_or(fallback));
             let _ = op.flush();
         }
         self.peers.insert(op_id, op);
@@ -231,11 +246,11 @@ impl ConversationEndpoint {
             self.source.abort_focus(&binding, owner, &req);
         }
         c.phase = ClientPhase::Unregistered;
-        peer.clear_boundary();
+        peer.discard_non_control_or_cut();
         self.source.release(&binding, owner);
     }
 
-    fn accept(&mut self, now: i64) -> usize {
+    fn accept(&mut self, clock: &dyn Clock) -> usize {
         let mut accepted = 0_usize;
         while accepted < ACCEPTS_PER_TURN {
             let Ok(Some(io)) = self.io.accept() else {
@@ -252,12 +267,13 @@ impl ConversationEndpoint {
                 continue;
             }
             self.next_id = self.next_id.saturating_add(1);
+            let now = clock.now_utc_ms().as_i64();
             self.peers.insert(self.next_id, Peer::new(io, now));
         }
         accepted
     }
 
-    fn service(&mut self, id: u64, now: i64) -> usize {
+    fn service(&mut self, id: u64, clock: &dyn Clock) -> usize {
         let Some(mut peer) = self.peers.remove(&id) else {
             return 0;
         };
@@ -265,13 +281,13 @@ impl ConversationEndpoint {
             self.peers.insert(id, peer);
             return 0;
         }
-        let mut work = read_peer(&mut peer, now);
+        let mut work = read_peer(&mut peer, clock.now_utc_ms().as_i64());
         if peer.dead {
             self.on_peer_eof(id, &mut peer);
             self.peers.insert(id, peer);
             return work.saturating_add(1);
         }
-        work = work.saturating_add(self.drain_frames(id, &mut peer, now));
+        work = work.saturating_add(self.drain_frames(id, &mut peer, clock));
         if peer.dead {
             self.on_peer_eof(id, &mut peer);
         } else if !self.peer_authorized(&peer) {
@@ -290,12 +306,13 @@ impl ConversationEndpoint {
         work.saturating_add(usize::from(more))
     }
 
-    fn drain_frames(&mut self, id: u64, peer: &mut Peer, now: i64) -> usize {
+    fn drain_frames(&mut self, id: u64, peer: &mut Peer, clock: &dyn Clock) -> usize {
         let mut work = 0_usize;
         for _ in 0..FRAMES_PER_TURN {
             if peer.dead || matches!(peer.stage, Stage::Closing) {
                 break;
             }
+            let now = clock.now_utc_ms().as_i64();
             match peer.lines.next_line(peer.max_line(), now) {
                 None => break,
                 Some(Err(_)) => {
@@ -304,7 +321,7 @@ impl ConversationEndpoint {
                 }
                 Some(Ok(line)) => {
                     peer.seen = peer.in_marks.pop_front().unwrap_or(0);
-                    self.handle(id, peer, &line, now);
+                    self.handle(id, peer, &line, clock);
                 }
             }
             work = work.saturating_add(1);
@@ -349,8 +366,11 @@ impl ConversationEndpoint {
                     .encode(&c.binding, "error", &json!({ "code": code }));
                 self.retire_client_on_loss(id, peer);
                 self.release_peer(peer);
-                if let Some(line) = line {
-                    let _ = peer.queue(&line);
+                peer.discard_non_control_or_cut();
+                if !peer.dead
+                    && let Some(line) = line
+                {
+                    let _ = peer.queue_control(&line);
                 }
                 peer.stage = Stage::Closing;
             }
@@ -362,13 +382,13 @@ impl ConversationEndpoint {
         }
     }
 
-    fn handle(&mut self, id: u64, peer: &mut Peer, line: &str, now: i64) {
+    fn handle(&mut self, id: u64, peer: &mut Peer, line: &str, clock: &dyn Clock) {
         match mem::replace(&mut peer.stage, Stage::Closing) {
             Stage::Hello => self.hello(peer, line),
-            Stage::Proving(p) => self.prove((id, now), peer, *p, line),
+            Stage::Proving(p) => self.prove((id, clock), peer, *p, line),
             Stage::Client(c) => {
                 peer.stage = Stage::Client(c);
-                self.client((id, now), peer, line);
+                self.client((id, clock), peer, line);
             }
             Stage::Operator(o) => {
                 if let Some(w) = o.waiting {
@@ -416,7 +436,7 @@ impl ConversationEndpoint {
             challenge: p.challenge.clone(),
             proof,
         };
-        let _ = peer.queue(&json!(reply).to_string());
+        let _ = peer.queue_control(&json!(reply).to_string());
         peer.stage = Stage::Proving(Box::new(p));
     }
 
@@ -430,7 +450,7 @@ impl ConversationEndpoint {
         }
     }
 
-    fn prove(&mut self, (id, now): (u64, i64), peer: &mut Peer, p: Proving, line: &str) {
+    fn prove(&mut self, (id, clock): (u64, &dyn Clock), peer: &mut Peer, p: Proving, line: &str) {
         let proof = strict::<Proof>(line);
         let t = self.transcript(&p);
         let fresh = self.scoped_key(p.purpose, &p.binding.surface).ok();
@@ -443,7 +463,7 @@ impl ConversationEndpoint {
         if !valid || !proof.is_some_and(|x| p.key.verify("peer", &t, &x.proof)) {
             return peer.refuse("UNAUTHORIZED");
         }
-        let _ = peer.queue(&json!({ "accepted": true }).to_string());
+        let _ = peer.queue_control(&json!({ "accepted": true }).to_string());
         let (binding, key, stamp) = (p.binding, p.key, p.stamp);
         if p.purpose == Purpose::Operator {
             let op = Operator {
@@ -453,7 +473,7 @@ impl ConversationEndpoint {
                 waiting: None,
             };
             peer.stage = Stage::Operator(Box::new(op));
-            return run_focus(self, id, peer, now);
+            return run_focus(self, id, peer, clock);
         }
         let client = Client {
             binding,
@@ -471,7 +491,11 @@ impl ConversationEndpoint {
         (op_id, request, kind): (u64, &str, PageKind),
         page: Page,
     ) {
-        let Some(binding) = peer.stage.client().map(|c| c.binding.clone()) else {
+        let Some((binding, owner)) = peer
+            .stage
+            .client()
+            .and_then(|c| Some((c.binding.clone(), c.owner()?)))
+        else {
             return;
         };
         let body = json!({
@@ -483,13 +507,17 @@ impl ConversationEndpoint {
         let Some(line) = self.decoder.encode(&binding, "snapshot", &body) else {
             return self.gap(peer, request);
         };
+        let fowner = match kind {
+            PageKind::Register => FrameOwner::Stream(owner),
+            PageKind::Focus => FrameOwner::Focus(owner, request.to_owned()),
+        };
         let end = if page.complete {
-            let Some(end) = peer.queue_boundary(&line) else {
+            let Some(end) = peer.queue_boundary_owned(&line, fowner) else {
                 return;
             };
             Some(end)
         } else {
-            if !peer.queue(&line) {
+            if !peer.queue_owned(&line, fowner) {
                 return;
             }
             None
@@ -497,9 +525,18 @@ impl ConversationEndpoint {
         apply_offered_page(peer, (op_id, request, kind), page.cursor, end);
     }
 
-    fn gap(&mut self, peer: &mut Peer, request: &str) {
-        self.reply_error(peer, request, "CAPABILITY_UNAVAILABLE");
+    pub(super) fn gap(&mut self, peer: &mut Peer, request: &str) {
+        let line = peer.stage.client().and_then(|c| {
+            let body = json!({ "code": "CAPABILITY_UNAVAILABLE", "requestId": request });
+            self.decoder.encode(&c.binding, "error", &body)
+        });
         self.release_peer(peer);
+        peer.discard_non_control_or_cut();
+        if !peer.dead
+            && let Some(line) = line
+        {
+            let _ = peer.queue_control(&line);
+        }
         peer.stage = Stage::Closing;
     }
 
@@ -512,7 +549,7 @@ impl ConversationEndpoint {
         })
     }
 
-    fn client(&mut self, (id, now): (u64, i64), peer: &mut Peer, line: &str) {
+    fn client(&mut self, (id, clock): (u64, &dyn Clock), peer: &mut Peer, line: &str) {
         let Stage::Client(c) = &peer.stage else {
             return;
         };
@@ -524,8 +561,8 @@ impl ConversationEndpoint {
         let text = |k: &str| frame.get(k).and_then(Value::as_str).map(ToOwned::to_owned);
         let request = text("requestId").unwrap_or_default();
         match text("kind").as_deref() {
-            Some("register") => self.register((peer, now), &request, frame.get("cursor")),
-            Some("ack") => run_ack(self, (id, now), peer, &request, frame.get("cursor")),
+            Some("register") => self.register((peer, clock), &request, frame.get("cursor")),
+            Some("ack") => run_ack(self, (id, clock), peer, &request, frame.get("cursor")),
             Some("error") => self.client_error(peer, &request, &text("code").unwrap_or_default()),
             _ => self.reply_error(peer, &request, "CAPABILITY_UNAVAILABLE"),
         }
@@ -559,11 +596,16 @@ impl ConversationEndpoint {
         };
         let body = json!({ "code": code, "requestId": request });
         if let Some(line) = self.decoder.encode(&c.binding, "error", &body) {
-            let _ = peer.queue(&line);
+            let _ = peer.queue_control(&line);
         }
     }
 
-    fn register(&mut self, (peer, now): (&mut Peer, i64), request: &str, cursor: Option<&Value>) {
+    fn register(
+        &mut self,
+        (peer, clock): (&mut Peer, &dyn Clock),
+        request: &str,
+        cursor: Option<&Value>,
+    ) {
         if !self.peer_authorized(peer) {
             peer.clear_out();
             peer.dead = true;
@@ -578,6 +620,7 @@ impl ConversationEndpoint {
         }
         self.detach_dead_same_gen(&binding);
         let owner = self.mint_owner();
+        let now = clock.now_utc_ms().as_i64();
         if let Stage::Client(c) = &mut peer.stage {
             c.phase = ClientPhase::PendingRoute {
                 owner,
@@ -586,7 +629,7 @@ impl ConversationEndpoint {
                 deadline: now.saturating_add(FOCUS_MS),
             };
         }
-        self.registering(peer, now);
+        self.registering(peer, clock);
     }
 
     fn detach_dead_same_gen(&mut self, binding: &Binding) {
@@ -609,15 +652,19 @@ impl ConversationEndpoint {
         }
     }
 
-    fn registering(&mut self, peer: &mut Peer, now: i64) {
+    fn registering(&mut self, peer: &mut Peer, clock: &dyn Clock) {
         let Some((binding, owner, request, cursor, deadline)) = pending_route_info(peer) else {
             return;
         };
-        let late = now > deadline;
+        if clock.now_utc_ms().as_i64() > deadline {
+            return self.gap(peer, &request);
+        }
         let first = match self.source.page(&binding, owner, &request, cursor.as_ref()) {
-            Paged::Pending if !late => return,
-            Paged::Ready(first) => first,
-            Paged::Pending | Paged::Unavailable => return self.gap(peer, &request),
+            Paged::Pending if clock.now_utc_ms().as_i64() <= deadline => return,
+            Paged::Ready(first) if clock.now_utc_ms().as_i64() <= deadline => first,
+            Paged::Ready(_) | Paged::Pending | Paged::Unavailable => {
+                return self.gap(peer, &request);
+            }
         };
         if !self.peer_authorized(peer) {
             peer.clear_out();
@@ -628,7 +675,7 @@ impl ConversationEndpoint {
         self.offer(peer, (0, &request, PageKind::Register), first);
     }
 
-    fn pump(&mut self, now: i64) -> usize {
+    fn pump(&mut self, clock: &dyn Clock) -> usize {
         let waiting: Vec<u64> = self
             .peers
             .iter()
@@ -645,7 +692,7 @@ impl ConversationEndpoint {
                 self.peers.insert(*id, peer);
                 continue;
             }
-            let stepped = self.step(*id, &mut peer, now);
+            let stepped = self.step(*id, &mut peer, clock);
             let fl = if peer.dead {
                 FlushOutcome::default()
             } else {
@@ -667,6 +714,9 @@ impl ConversationEndpoint {
         let Stage::Client(c) = &mut peer.stage else {
             return;
         };
+        let Some(owner) = c.owner() else {
+            return;
+        };
         let shown = self
             .perms
             .activity
@@ -676,11 +726,11 @@ impl ConversationEndpoint {
         if c.activity.replace(shown.clone()).as_ref() != Some(&shown)
             && let Some(line) = self.decoder.encode(&c.binding, "activity", &shown)
         {
-            let _ = peer.queue(&line);
+            let _ = peer.queue_owned(&line, FrameOwner::Stream(owner));
         }
     }
 
-    fn step(&mut self, id: u64, peer: &mut Peer, now: i64) -> usize {
+    fn step(&mut self, id: u64, peer: &mut Peer, clock: &dyn Clock) -> usize {
         self.emit_initial_activity(peer);
         if peer.dead {
             return 0;
@@ -690,7 +740,7 @@ impl ConversationEndpoint {
         };
         match action {
             StepAction::PendingRoute => {
-                self.registering(peer, now);
+                self.registering(peer, clock);
                 0
             }
             StepAction::Page {
@@ -754,19 +804,20 @@ impl ConversationEndpoint {
         let count = upserts.len();
         for (cursor, item) in upserts {
             let body = json!({ "cursor": cursor, "item": item });
-            let fit = |l: &String| peer.out.len().saturating_add(l.len()) < OUT_BYTES;
+            let fit = |l: &String| peer.out_len().saturating_add(l.len()) < OUT_BYTES;
             let Some(line) = self.decoder.encode(binding, "upsert", &body).filter(fit) else {
                 self.gap(peer, request);
                 break;
             };
-            let _ = peer.queue(&line);
+            let _ = peer.queue_owned(&line, FrameOwner::Stream(owner));
         }
         count
     }
 
-    fn expire(&mut self, now: i64) {
+    fn expire(&mut self, clock: &dyn Clock) {
         let mut timed = Vec::new();
         for peer in self.peers.values_mut() {
+            let now = clock.now_utc_ms().as_i64();
             let age = now.saturating_sub(peer.opened);
             let unregistered = peer.stage.client().is_some_and(|c| !c.is_registered());
             if peer.stage.handshaking() && age > HANDSHAKE_MS
@@ -790,7 +841,7 @@ impl ConversationEndpoint {
         let gone: Vec<u64> = self
             .peers
             .iter()
-            .filter(|(_, p)| p.dead || matches!(p.stage, Stage::Closing) && p.out.is_empty())
+            .filter(|(_, p)| p.dead || matches!(p.stage, Stage::Closing) && p.out_empty())
             .map(|(id, _)| *id)
             .collect();
         for id in gone {
@@ -807,72 +858,6 @@ impl ConversationEndpoint {
         }
         self.on_peer_eof(id, &mut peer);
     }
-
-    fn deliver_activity_events(&mut self, events: &[ActivityEvent]) {
-        for ev in events {
-            self.deliver_one_activity(ev);
-        }
-    }
-
-    fn deliver_one_activity(&mut self, ev: &ActivityEvent) {
-        let ids: Vec<u64> = self.peers.keys().copied().collect();
-        for id in ids {
-            let Some(mut peer) = self.peers.remove(&id) else {
-                continue;
-            };
-            self.deliver_peer_activity(&mut peer, ev);
-            self.peers.insert(id, peer);
-        }
-    }
-
-    fn deliver_peer_activity(&mut self, peer: &mut Peer, ev: &ActivityEvent) {
-        if peer.dead || !self.peer_authorized(peer) {
-            return;
-        }
-        let Stage::Client(c) = &mut peer.stage else {
-            return;
-        };
-        if !c.is_registered() || c.binding.seat != ev.seat || c.stamp.seat != ev.seat_token {
-            return;
-        }
-        if c.activity.replace(ev.activity.clone()).as_ref() != Some(&ev.activity)
-            && let Some(line) = self.decoder.encode(&c.binding, "activity", &ev.activity)
-        {
-            let _ = peer.queue(&line);
-        }
-    }
-
-    fn apply_overflow_seats(&mut self, overflow: &BTreeSet<(String, u64)>) {
-        if overflow.is_empty() {
-            return;
-        }
-        let ids: Vec<u64> = self
-            .peers
-            .iter()
-            .filter(|(_, p)| {
-                !p.dead
-                    && p.stage.client().is_some_and(|c| {
-                        c.is_registered()
-                            && overflow.contains(&(c.binding.seat.clone(), c.stamp.seat))
-                    })
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for id in ids {
-            if let Some(mut peer) = self.peers.remove(&id) {
-                let req = peer
-                    .stage
-                    .client()
-                    .and_then(Client::register_request)
-                    .unwrap_or_default()
-                    .to_owned();
-                self.retire_client_on_loss(id, &mut peer);
-                self.gap(&mut peer, &req);
-                let _ = peer.flush();
-                self.peers.insert(id, peer);
-            }
-        }
-    }
 }
 
 impl ConversationDriver for ConversationEndpoint {
@@ -880,7 +865,7 @@ impl ConversationDriver for ConversationEndpoint {
         let peers: Vec<(&UnixPeer, bool)> = self
             .peers
             .values()
-            .map(|p| (&p.io, !p.out.is_empty()))
+            .map(|p| (&p.io, !p.out_empty()))
             .collect();
         drop(self.io.wait(&peers, timeout));
     }
@@ -905,7 +890,7 @@ impl ConversationDriver for ConversationEndpoint {
         self.invalidate_stale_peers();
         self.source
             .prune_authority(&self.perms.surface_set(), &self.perms.seat_generations());
-        self.deliver_activity_events(&events);
+        deliver_activity_events(self, &events);
     }
 
     fn apply_update(&mut self, update: AuthorityUpdate) {
@@ -913,8 +898,8 @@ impl ConversationDriver for ConversationEndpoint {
         self.invalidate_stale_peers();
         self.source
             .prune_authority(&self.perms.surface_set(), &self.perms.seat_generations());
-        self.apply_overflow_seats(&update.overflow_seats);
-        self.deliver_activity_events(&update.events);
+        apply_overflow_seats(self, &update.overflow_seats);
+        deliver_activity_events(self, &update.events);
     }
 
     fn authority_gap(&mut self) {
@@ -941,14 +926,19 @@ impl ConversationDriver for ConversationEndpoint {
     }
 
     fn turn(&mut self, now_ms: i64) -> usize {
+        let fixed = ManualClock::new(TimestampMs::new(now_ms));
+        self.turn_clock(&fixed)
+    }
+
+    fn turn_clock(&mut self, clock: &dyn Clock) -> usize {
         self.invalidate_stale_peers();
-        let mut work = self.accept(now_ms);
-        self.expire(now_ms);
+        let mut work = self.accept(clock);
+        self.expire(clock);
         let ids: Vec<u64> = self.peers.keys().copied().collect();
         for id in ids {
-            work = work.saturating_add(self.service(id, now_ms));
+            work = work.saturating_add(self.service(id, clock));
         }
-        work = work.saturating_add(self.pump(now_ms));
+        work = work.saturating_add(self.pump(clock));
         self.reap();
         work
     }
@@ -956,11 +946,9 @@ impl ConversationDriver for ConversationEndpoint {
 
 impl Drop for ConversationEndpoint {
     fn drop(&mut self) {
-        for peer in self.peers.values_mut() {
-            if matches!(&peer.stage, Stage::Operator(o) if o.waiting.is_some()) {
-                peer.finish_operator("HOST_STOPPED");
-                let _ = peer.flush();
-            }
+        let ids: Vec<u64> = self.peers.keys().copied().collect();
+        for id in ids {
+            retire_peer_on_shutdown(self, id);
         }
     }
 }

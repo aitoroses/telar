@@ -1,4 +1,4 @@
-use super::attach::{admit_surface, pick_session};
+use super::attach::{SessionScope, admit_surface, pick_session_in_scope};
 use super::config::HostConfig;
 use super::conversation_auth::{Credentials, Purpose, generation, nonce_hex};
 use super::conversation_endpoint::ConversationEndpoint;
@@ -38,6 +38,9 @@ pub struct Authority {
 
 pub trait ConversationDriver: Send {
     fn turn(&mut self, now_ms: i64) -> usize;
+    fn turn_clock(&mut self, clock: &dyn Clock) -> usize {
+        self.turn(clock.now_utc_ms().as_i64())
+    }
     fn wait(&self, timeout: Duration);
     fn set_authority(&mut self, authority: Authority);
     fn authority_gap(&mut self) {}
@@ -137,6 +140,13 @@ impl Handoff {
         })
     }
 
+    fn reset(&mut self) {
+        lock_perms(&self.live).bump_incarnation();
+        self.dirty = true;
+        self.events.clear();
+        self.overflow_seats.clear();
+    }
+
     fn mark_stopped(&self) {
         lock_perms(&self.live).mark_stopped();
     }
@@ -183,6 +193,11 @@ impl ConversationService {
         let mut slot = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
         slot.push(authority);
     }
+
+    pub fn reset(&self) {
+        let mut slot = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.reset();
+    }
 }
 
 fn serve(
@@ -196,7 +211,7 @@ fn serve(
         if let Some(update) = update {
             driver.apply_update(update);
         }
-        let work = driver.turn(clock.now_utc_ms().as_i64());
+        let work = driver.turn_clock(clock);
         let pending = {
             let s = slot.lock().unwrap_or_else(PoisonError::into_inner);
             s.dirty || !s.events.is_empty() || !s.overflow_seats.is_empty()
@@ -258,6 +273,9 @@ impl ConversationLink {
 
     pub(super) fn reset(&mut self) {
         self.surfaces = None;
+        if let Some(service) = &self.service {
+            service.reset();
+        }
     }
 
     pub(super) fn close(&mut self) {
@@ -284,13 +302,14 @@ impl ConversationLink {
         if surfaces.is_empty() {
             return self.close();
         }
-        let mut authority = authority(cfg, home, t, surfaces);
+        let in_flight: BTreeSet<&str> = attempts.iter().map(|(seat, _)| seat.as_str()).collect();
+        let mut authority = authority(cfg, home, t, surfaces, &in_flight);
         let running = attempts.iter().map(|(seat, n)| {
             let id = sha256_bytes_hex(format!("{}:{seat}:{n}", self.nonce).as_bytes());
             (seat.as_str(), id)
         });
         authority.activity = activity((home, t), &authority.seats, &running.collect());
-        answer(&self.routes, (cfg, home, t), &authority.seats);
+        answer(&self.routes, (cfg, home, t), &authority.seats, &in_flight);
         if let Some(service) = &self.service {
             return service.offer(authority);
         }
@@ -368,6 +387,7 @@ fn authority(
     home: &InstallationHome,
     t: &OpenedTrail,
     surfaces: Surfaces,
+    in_flight: &BTreeSet<&str>,
 ) -> Authority {
     let seats = t
         .engine
@@ -375,7 +395,13 @@ fn authority(
         .iter()
         .filter(|(_, r)| r.phase() == SeatPhase::Active)
         .filter_map(|(sid, r)| {
-            let (p, sess) = pick_session((cfg, home), t, (sid, r.role().as_str())).ok()?;
+            let scope = if in_flight.contains(sid.as_str()) {
+                SessionScope::InFlight
+            } else {
+                SessionScope::Settled
+            };
+            let (p, sess) =
+                pick_session_in_scope((cfg, home), t, (sid, r.role().as_str()), scope).ok()?;
             Some((sid.as_str().to_owned(), generation(&p.key(), &sess)))
         })
         .collect();

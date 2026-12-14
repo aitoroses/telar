@@ -1,10 +1,11 @@
 use super::conversation_auth::{Binding, Key, Purpose, nonce_hex};
-use super::conversation_delivery::{FOCUS_MS, Peer};
+use super::conversation_delivery::{FOCUS_MS, FrameOwner, Peer};
 use super::conversation_endpoint::{ConversationEndpoint, Page, Paged, SnapshotSource};
 use super::conversation_host::Authority;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use telar_core::world::Clock;
 use telar_powers::files::PeerProbe;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -175,6 +176,13 @@ impl Permissions {
 
     pub(super) fn seat_matches(&self, seat: &str, token: u64) -> bool {
         !self.stopped && self.seats.get(seat).is_some_and(|(_, t)| *t == token)
+    }
+
+    pub(super) fn bump_incarnation(&mut self) {
+        self.instance_token = self.mint();
+        self.surfaces.clear();
+        self.seats.clear();
+        self.activity.clear();
     }
 
     pub(super) fn mark_stopped(&mut self) {
@@ -585,13 +593,13 @@ fn set_focus_phase(c: &mut Client, (op_id, request): (u64, &str), cursor: Value,
     });
 }
 
-pub(super) fn clear_focus_slot(peer: &mut Peer) {
+pub(super) fn clear_focus_slot(peer: &mut Peer, owner: StreamOwner, request: &str) {
     if let Stage::Client(c) = &mut peer.stage
         && let ClientPhase::Ready { focus, .. } = &mut c.phase
     {
         *focus = None;
     }
-    peer.clear_boundary();
+    peer.discard_focus(owner, request);
 }
 
 pub(super) fn retire_peer_focus(
@@ -612,8 +620,8 @@ pub(super) fn retire_peer_focus(
     } else {
         None
     };
+    peer.discard_focus(owner, request);
     if let Some(binding) = binding {
-        peer.clear_boundary();
         source.abort_focus(&binding, owner, request);
     }
 }
@@ -625,10 +633,23 @@ enum OperatorCheck {
     Dead,
 }
 
-pub(super) fn run_focus(ep: &mut ConversationEndpoint, op_id: u64, op: &mut Peer, now: i64) {
+pub(super) fn run_focus(
+    ep: &mut ConversationEndpoint,
+    op_id: u64,
+    op: &mut Peer,
+    clock: &dyn Clock,
+) {
     let Stage::Operator(o) = &op.stage else {
         return;
     };
+    if op.lines.buffered() > 0 || op.io.has_hangup().unwrap_or(true) {
+        op.dead = true;
+        return;
+    }
+    if !matches!(op.io.probe_input(), Ok(PeerProbe::Empty)) {
+        op.dead = true;
+        return;
+    }
     let binding = o.binding.clone();
     let Some((client_id, owner)) = pick_focus_target(ep, &binding) else {
         return op.finish_operator("NO_CLIENT");
@@ -644,7 +665,7 @@ pub(super) fn run_focus(ep: &mut ConversationEndpoint, op_id: u64, op: &mut Peer
         (op_id, op),
         (client_id, owner),
         (&binding, request),
-        (first, now),
+        (first, clock),
     );
 }
 
@@ -666,7 +687,7 @@ fn stage_focus_page(
     (op_id, op): (u64, &mut Peer),
     (client_id, owner): (u64, StreamOwner),
     (binding, request): (&Binding, String),
-    (first, now): (Page, i64),
+    (first, clock): (Page, &dyn Clock),
 ) {
     let Some(mut peer) = ep.peers.remove(&client_id) else {
         ep.source.abort_focus(binding, owner, &request);
@@ -683,7 +704,7 @@ fn stage_focus_page(
     }
     let body = json!({ "requestId": request });
     if let Some(lead) = ep.decoder.encode(binding, "focus", &body)
-        && peer.queue(&lead)
+        && peer.queue_owned(&lead, FrameOwner::Focus(owner, request.clone()))
     {
         ep.offer(&mut peer, (op_id, &request, PageKind::Focus), first);
     }
@@ -697,6 +718,7 @@ fn stage_focus_page(
         ep.source.abort_focus(binding, owner, &request);
         return op.finish_operator("CAPACITY");
     }
+    let now = clock.now_utc_ms().as_i64();
     if let Stage::Operator(o) = &mut op.stage {
         o.waiting = Some(Waiter {
             request,
@@ -730,7 +752,7 @@ fn abort_unready_focus(
 
 pub(super) fn run_ack(
     ep: &mut ConversationEndpoint,
-    (id, now): (u64, i64),
+    (id, clock): (u64, &dyn Clock),
     peer: &mut Peer,
     request: &str,
     cursor: Option<&Value>,
@@ -756,7 +778,7 @@ pub(super) fn run_ack(
             owner,
             op_id,
             focus_req,
-        } => resolve_focus_ack(ep, (id, now), peer, (&binding, owner, op_id, &focus_req)),
+        } => resolve_focus_ack(ep, (id, clock), peer, (&binding, owner, op_id, &focus_req)),
         AckMatch::None => ep.reply_error(peer, request, "REFUSED"),
     }
 }
@@ -765,7 +787,7 @@ fn check_operator(
     ep: &ConversationEndpoint,
     op: &Peer,
     (client_id, owner, request): (u64, StreamOwner, &str),
-    now: i64,
+    clock: &dyn Clock,
 ) -> OperatorCheck {
     let Some(w) = op.stage.waiter() else {
         return OperatorCheck::Dead;
@@ -773,7 +795,7 @@ fn check_operator(
     if op.dead || w.client != client_id || w.owner != owner || w.request != request {
         return OperatorCheck::Dead;
     }
-    if now > w.deadline {
+    if clock.now_utc_ms().as_i64() > w.deadline {
         return OperatorCheck::TimedOut;
     }
     if !ep.peer_authorized(op) {
@@ -792,17 +814,17 @@ fn check_operator(
 
 fn resolve_focus_ack(
     ep: &mut ConversationEndpoint,
-    (client_id, now): (u64, i64),
+    (client_id, clock): (u64, &dyn Clock),
     peer: &mut Peer,
     (binding, owner, op_id, focus_req): (&Binding, StreamOwner, u64, &str),
 ) {
-    clear_focus_slot(peer);
+    clear_focus_slot(peer, owner, focus_req);
     let Some(mut op) = ep.peers.remove(&op_id) else {
         ep.source.abort_focus(binding, owner, focus_req);
         ep.reply_error(peer, focus_req, "REFUSED");
         return;
     };
-    let status = check_operator(ep, &op, (client_id, owner, focus_req), now);
+    let status = check_operator(ep, &op, (client_id, owner, focus_req), clock);
     match status {
         OperatorCheck::Ready => {
             if ep.source.commit_focus(binding, owner, focus_req) {
@@ -834,4 +856,96 @@ fn resolve_focus_ack(
         }
     }
     ep.peers.insert(op_id, op);
+}
+
+pub(super) fn retire_peer_on_shutdown(ep: &mut ConversationEndpoint, id: u64) {
+    let Some(mut peer) = ep.peers.remove(&id) else {
+        return;
+    };
+    match &mut peer.stage {
+        Stage::Operator(o) => {
+            let waiting = o.waiting.take();
+            if waiting.is_some() {
+                peer.finish_operator("HOST_STOPPED");
+                let _ = peer.flush();
+            }
+            if let Some(w) = waiting {
+                ep.abort_client_focus(w.client, w.owner, &w.request);
+            }
+        }
+        Stage::Client(_) => {
+            peer.clear_out();
+            peer.dead = true;
+            ep.retire_client_focus_with(id, &mut peer, Some("HOST_STOPPED"));
+            ep.release_peer(&mut peer);
+        }
+        Stage::Hello | Stage::Proving(_) | Stage::Closing => peer.clear_out(),
+    }
+}
+
+pub(super) fn deliver_activity_events(ep: &mut ConversationEndpoint, events: &[ActivityEvent]) {
+    for ev in events {
+        let ids: Vec<u64> = ep.peers.keys().copied().collect();
+        for id in ids {
+            let Some(mut peer) = ep.peers.remove(&id) else {
+                continue;
+            };
+            deliver_peer_activity(ep, &mut peer, ev);
+            ep.peers.insert(id, peer);
+        }
+    }
+}
+
+fn deliver_peer_activity(ep: &mut ConversationEndpoint, peer: &mut Peer, ev: &ActivityEvent) {
+    if peer.dead || !ep.peer_authorized(peer) {
+        return;
+    }
+    let Stage::Client(c) = &mut peer.stage else {
+        return;
+    };
+    let Some(owner) = c.owner() else {
+        return;
+    };
+    if c.binding.seat != ev.seat || c.stamp.seat != ev.seat_token {
+        return;
+    }
+    if c.activity.replace(ev.activity.clone()).as_ref() != Some(&ev.activity)
+        && let Some(line) = ep.decoder.encode(&c.binding, "activity", &ev.activity)
+    {
+        let _ = peer.queue_owned(&line, FrameOwner::Stream(owner));
+    }
+}
+
+pub(super) fn apply_overflow_seats(
+    ep: &mut ConversationEndpoint,
+    overflow: &BTreeSet<(String, u64)>,
+) {
+    if overflow.is_empty() {
+        return;
+    }
+    let ids: Vec<u64> = ep
+        .peers
+        .iter()
+        .filter(|(_, p)| {
+            !p.dead
+                && p.stage.client().is_some_and(|c| {
+                    c.is_registered() && overflow.contains(&(c.binding.seat.clone(), c.stamp.seat))
+                })
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    for id in ids {
+        if let Some(mut peer) = ep.peers.remove(&id) {
+            let req = peer
+                .stage
+                .client()
+                .and_then(Client::register_request)
+                .unwrap_or_default()
+                .to_owned();
+            ep.retire_client_on_loss(id, &mut peer);
+            ep.gap(&mut peer, &req);
+            let _ = peer.flush();
+            ep.peers.insert(id, peer);
+        }
+    }
 }

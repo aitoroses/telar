@@ -249,10 +249,10 @@ pub(crate) mod tests {
         json!({ "id": id, "order": order, "revision": revision, "role": role, "text": text })
     }
 
-    struct Running(Option<Child>, Option<UnixStream>);
+    pub(crate) struct Running(Option<Child>, Option<UnixStream>);
 
     impl Running {
-        fn stop(mut self, chat: &Chat) {
+        pub(crate) fn stop(mut self, chat: &Chat) {
             drop(self.1.take());
             chat.wait_works(1);
             term(self.0.as_mut().unwrap());
@@ -269,7 +269,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn started(tag: &str, install: fn(&World, &Value)) -> (Chat, Running) {
+    pub(crate) fn started(tag: &str, install: fn(&World, &Value)) -> (Chat, Running) {
         let chat = Chat::with(tag, install, |turn| vec![turn]);
         let host = chat.spawn(&["host"], Some(&chat.keys.host));
         let (held, _) = chat.hold.accept().unwrap();

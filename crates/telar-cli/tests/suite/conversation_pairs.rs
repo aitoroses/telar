@@ -76,7 +76,6 @@ mod ordered_pairs {
         aborted: usize,
         releases: Vec<StreamOwner>,
         resumed_same_epoch: usize,
-        changes_calls: usize,
         changes_without_owner: usize,
     }
 
@@ -201,7 +200,6 @@ mod ordered_pairs {
 
         fn changes(&mut self, _: &Binding, owner: StreamOwner) -> Option<Vec<(Value, Value)>> {
             let mut s = self.0.lock().unwrap();
-            s.changes_calls = s.changes_calls.saturating_add(1);
             let bad = s.owner != Some(owner) || s.staged_focus.is_some();
             if bad {
                 s.changes_without_owner = s.changes_without_owner.saturating_add(1);
@@ -232,9 +230,13 @@ mod ordered_pairs {
         alt: Ui,
         op: Option<Ui>,
         second_op: Option<Ui>,
+        staged_op: Option<(Ui, String)>,
+        staged_op2: Option<(Ui, String)>,
         reg_cursor: Value,
         focus_req: String,
         focus_cursor: Value,
+        observed_phase: Phase,
+        dispatched: Vec<Ev>,
     }
 
     fn drain(peer: &mut Ui) -> (bool, Vec<Value>) {
@@ -260,17 +262,29 @@ mod ordered_pairs {
             .any(|f| f["kind"] == json!("snapshot") && f["complete"] == json!(true))
     }
 
-    fn step_handshake(
-        ep: &mut ConversationEndpoint,
-        now: i64,
-        peer: &mut Ui,
-        purpose: &str,
-        key: [u8; 32],
-    ) -> Vec<Value> {
+    fn stage_op(ep: &mut ConversationEndpoint, now: i64, tag: u8) -> (Ui, String) {
+        let mut peer = Ui::connect(ep.socket());
+        let nonce = hex(&[tag; 32]);
+        let hello = json!({
+            "auth": "telar.conversation-auth/1",
+            "purpose": "operator",
+            "surface": CHAT,
+            "seat": SEAT,
+            "nonce": nonce
+        });
+        peer.send(&hello.to_string());
+        let _ = ep.turn(now);
+        let offer = drain(&mut peer).1.into_iter().next().unwrap();
+        let proof = mac(OPERATOR_KEY, "peer", "operator", &offer, &nonce);
+        peer.binding = offer["binding"].clone();
+        (peer, json!({ "proof": proof }).to_string())
+    }
+
+    fn step_surface_handshake(ep: &mut ConversationEndpoint, now: i64, peer: &mut Ui) {
         let nonce = hex(&[5_u8; 32]);
         let hello = json!({
             "auth": "telar.conversation-auth/1",
-            "purpose": purpose,
+            "purpose": "surface",
             "surface": CHAT,
             "seat": SEAT,
             "nonce": nonce
@@ -278,14 +292,11 @@ mod ordered_pairs {
         peer.send(&hello.to_string());
         let _ = ep.turn(now);
         let offer = drain(peer).1.into_iter().next().unwrap();
-        let proof = mac(key, "peer", purpose, &offer, &nonce);
+        let proof = mac(UI_KEY, "peer", "surface", &offer, &nonce);
         peer.send(&json!({ "proof": proof }).to_string());
         let _ = ep.turn(now);
-        let (_, mut acc) = drain(peer);
-        assert_eq!(acc.first(), Some(&json!({ "accepted": true })));
+        assert_eq!(drain(peer).1.first(), Some(&json!({ "accepted": true })));
         peer.binding = offer["binding"].clone();
-        acc.drain(..1);
-        acc
     }
 
     fn build_probe(phase: Phase) -> Probe {
@@ -310,8 +321,10 @@ mod ordered_pairs {
         let mut ep = ConversationEndpoint::open(&dir, &keys.host, authority("gen-1"), src).unwrap();
         let now = 1_000_i64;
         let (mut ui, mut alt) = (Ui::connect(ep.socket()), Ui::connect(ep.socket()));
-        step_handshake(&mut ep, now, &mut ui, "surface", UI_KEY);
-        step_handshake(&mut ep, now, &mut alt, "surface", UI_KEY);
+        step_surface_handshake(&mut ep, now, &mut ui);
+        step_surface_handshake(&mut ep, now, &mut alt);
+        let staged_op = Some(stage_op(&mut ep, now, 9));
+        let staged_op2 = Some(stage_op(&mut ep, now, 11));
         let mut p = Probe {
             _dir: dir,
             keys,
@@ -322,16 +335,44 @@ mod ordered_pairs {
             alt,
             op: None,
             second_op: None,
+            staged_op,
+            staged_op2,
             reg_cursor: json!({ "epoch": "e-1", "offset": 1 }),
             focus_req: String::new(),
             focus_cursor: Value::Null,
+            observed_phase: Phase::Unregistered,
+            dispatched: Vec::new(),
         };
         drive_to_phase(&mut p, phase);
+        assert_eq!(p.observed_phase, phase);
         p
+    }
+
+    fn drive_closing_with_backpressure(p: &mut Probe) {
+        let ui = p.ui.as_mut().unwrap();
+        let req = ui.frame(
+            "ack",
+            &json!({ "requestId": "r".repeat(64), "cursor": { "epoch": "e-0", "offset": 1 } }),
+        );
+        let batch = format!("{req}\n").repeat(32);
+        for _ in 0..48 {
+            ui.raw(batch.as_bytes());
+            let _ = p.ep.turn(p.now);
+        }
+        ui.send("{malformed");
+        let _ = p.ep.turn(p.now);
+        assert_eq!(p.oracle.lock().unwrap().owner, None);
+        p.observed_phase = Phase::Closing;
     }
 
     fn drive_to_phase(p: &mut Probe, phase: Phase) {
         if phase == Phase::Unregistered {
+            assert_eq!(p.oracle.lock().unwrap().owner, None);
+            p.observed_phase = Phase::Unregistered;
+            return;
+        }
+        if phase == Phase::Closing {
+            drive_closing_with_backpressure(p);
             return;
         }
         let ui = p.ui.as_mut().unwrap();
@@ -340,6 +381,8 @@ mod ordered_pairs {
         let (_, frames) = drain(ui);
         if phase == Phase::PendingRoute {
             assert!(!frames.iter().any(|f| f["kind"] == json!("snapshot")));
+            assert_eq!(p.oracle.lock().unwrap().owner, None);
+            p.observed_phase = Phase::PendingRoute;
             return;
         }
         if phase == Phase::Paging {
@@ -349,6 +392,8 @@ mod ordered_pairs {
                 .collect();
             assert_eq!(snaps.len(), 2);
             assert_eq!(snaps[1]["complete"], json!(false));
+            assert_eq!(p.oracle.lock().unwrap().reg_pages.len(), 1);
+            p.observed_phase = Phase::Paging;
             return;
         }
         p.reg_cursor = frames
@@ -361,24 +406,25 @@ mod ordered_pairs {
 
     fn drive_post_snapshot(p: &mut Probe, phase: Phase) {
         match phase {
-            Phase::AwaitAck | Phase::Unregistered | Phase::PendingRoute | Phase::Paging => return,
-            Phase::Closing => {
-                let ui = p.ui.as_mut().unwrap();
-                ui.send("{malformed");
-                let _ = p.ep.turn(p.now);
-                drop(drain(ui));
+            Phase::AwaitAck => {
+                p.observed_phase = Phase::AwaitAck;
                 return;
             }
             Phase::DeadBeforeReap => {
                 drop(p.ui.take());
+                assert!(p.oracle.lock().unwrap().owner.is_some());
+                p.observed_phase = Phase::DeadBeforeReap;
                 return;
             }
             Phase::Closed => {
                 drop(p.ui.take());
                 let _ = p.ep.turn(p.now);
+                assert_eq!(p.oracle.lock().unwrap().owner, None);
+                p.observed_phase = Phase::Closed;
                 return;
             }
             Phase::Ready | Phase::FocusPaging | Phase::FocusAwaitAck => {}
+            Phase::Unregistered | Phase::PendingRoute | Phase::Paging | Phase::Closing => return,
         }
         let ui = p.ui.as_mut().unwrap();
         ui.send(&ui.frame(
@@ -388,6 +434,7 @@ mod ordered_pairs {
         let _ = p.ep.turn(p.now);
         drop(drain(ui));
         if phase == Phase::Ready {
+            p.observed_phase = Phase::Ready;
             return;
         }
         open_focus_phase(p, phase);
@@ -397,8 +444,10 @@ mod ordered_pairs {
         if phase == Phase::FocusPaging {
             p.oracle.lock().unwrap().mode = SourceMode::ThreePages;
         }
-        let mut op = Ui::connect(p.ep.socket());
-        step_handshake(&mut p.ep, p.now, &mut op, "operator", OPERATOR_KEY);
+        let (mut op, proof) = p.staged_op.take().unwrap();
+        op.send(&proof);
+        let _ = p.ep.turn(p.now);
+        assert_eq!(drain(&mut op).1.first(), Some(&json!({ "accepted": true })));
         let (_, focus_frames) = drain(p.ui.as_mut().unwrap());
         let lead = focus_frames
             .iter()
@@ -412,12 +461,15 @@ mod ordered_pairs {
                 .collect();
             assert_eq!(snaps.len(), 2);
             assert_eq!(snaps[1]["complete"], json!(false));
+            assert_eq!(p.oracle.lock().unwrap().focus_pages.len(), 1);
+            p.observed_phase = Phase::FocusPaging;
         } else {
             let fsnap = focus_frames
                 .iter()
                 .find(|f| f["kind"] == json!("snapshot") && f["complete"] == json!(true))
                 .unwrap();
             p.focus_cursor = fsnap["cursor"].clone();
+            p.observed_phase = Phase::FocusAwaitAck;
         }
         p.op = Some(op);
     }
@@ -466,21 +518,33 @@ mod ordered_pairs {
         }
     }
 
-    fn open_operator(p: &mut Probe, ev: Ev) -> Vec<Value> {
-        let mut op = Ui::connect(p.ep.socket());
-        let out = step_handshake(&mut p.ep, p.now, &mut op, "operator", OPERATOR_KEY);
+    fn dispatch_staged_operator(p: &mut Probe, ev: Ev) -> Vec<Value> {
+        let (mut op, proof) = if ev == Ev::FocusOpen {
+            p.staged_op.take().unwrap()
+        } else {
+            p.staged_op2.take().unwrap()
+        };
+        op.send(&proof);
+        let _ = p.ep.turn(p.now);
+        let (_, mut out) = drain(&mut op);
+        assert_eq!(out.first(), Some(&json!({ "accepted": true })));
+        out.drain(..1);
+        if let Some(ui) = p.ui.as_mut() {
+            out.extend(drain(ui).1);
+        }
         if ev == Ev::FocusOpen {
             p.op = Some(op);
         } else {
             p.second_op = Some(op);
         }
+        p.dispatched.push(ev);
         out
     }
 
     fn apply_event(p: &mut Probe, ev: Ev) -> Vec<Value> {
         let mut out = Vec::new();
         match ev {
-            Ev::FocusOpen | Ev::SecondOperator => return open_operator(p, ev),
+            Ev::FocusOpen | Ev::SecondOperator => return dispatch_staged_operator(p, ev),
             Ev::ClientEof => drop(p.ui.take()),
             Ev::OperatorEof => drop(p.op.take()),
             Ev::OperatorExtraInput => {
@@ -513,17 +577,16 @@ mod ordered_pairs {
             out.extend(drain(op).1);
         }
         out.extend(drain(&mut p.alt).1);
+        p.dispatched.push(ev);
         out
     }
 
     fn run_pair(exercised: &mut PairSet, phase: Phase, first_ev: Ev, second_ev: Ev) -> PairOutcome {
-        assert!(
-            exercised.insert((phase, first_ev, second_ev)),
-            "duplicate trace tuple ({phase:?}, {first_ev:?}, {second_ev:?})"
-        );
         let mut p = build_probe(phase);
+        let init_phase = p.observed_phase;
         let first = apply_event(&mut p, first_ev);
         let second = apply_event(&mut p, second_ev);
+        assert_eq!(p.dispatched, vec![first_ev, second_ev]);
         let s = p.oracle.lock().unwrap();
         assert_eq!(s.changes_without_owner, 0);
         let stats = (
@@ -533,6 +596,10 @@ mod ordered_pairs {
             s.releases.len(),
         );
         drop(s);
+        assert!(
+            exercised.insert((init_phase, p.dispatched[0], p.dispatched[1])),
+            "duplicate observed tuple ({init_phase:?}, {first_ev:?}, {second_ev:?})"
+        );
         (first, second, stats)
     }
 
@@ -547,8 +614,8 @@ mod ordered_pairs {
         let (a, b, _) = run_pair(ex, Phase::PendingRoute, Ev::FocusOpen, Ev::Register);
         assert!(has_result(&a, "NO_CLIENT") && has_code(&b, "CONFLICT"));
 
-        let (a, b, _) = run_pair(ex, Phase::Paging, Ev::FocusOpen, Ev::Pump);
-        assert!(has_result(&a, "NO_CLIENT") && has_complete_snapshot(&b));
+        let (a, _, _) = run_pair(ex, Phase::Paging, Ev::FocusOpen, Ev::Pump);
+        assert!(has_result(&a, "NO_CLIENT") && has_complete_snapshot(&a));
         let (a, b, _) = run_pair(ex, Phase::Paging, Ev::Pump, Ev::FocusOpen);
         assert!(has_complete_snapshot(&a) && has_result(&b, "NO_CLIENT"));
 
@@ -564,8 +631,8 @@ mod ordered_pairs {
     }
 
     fn check_focus_pairs(ex: &mut PairSet) {
-        let (a, b, s) = run_pair(ex, Phase::FocusPaging, Ev::SecondOperator, Ev::Pump);
-        assert!(has_result(&a, "NO_CLIENT") && has_complete_snapshot(&b) && s.0 == 0);
+        let (a, _, s) = run_pair(ex, Phase::FocusPaging, Ev::SecondOperator, Ev::Pump);
+        assert!(has_result(&a, "NO_CLIENT") && has_complete_snapshot(&a) && s.0 == 0);
         let (a, b, s) = run_pair(ex, Phase::FocusPaging, Ev::Pump, Ev::SecondOperator);
         assert!(has_complete_snapshot(&a) && has_result(&b, "NO_CLIENT") && s.0 == 0);
 
