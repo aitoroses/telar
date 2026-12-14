@@ -28,7 +28,7 @@ impl Purpose {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Binding {
+pub struct Binding {
     pub instance: String,
     pub surface: String,
     pub seat: String,
@@ -143,12 +143,36 @@ impl Credentials {
         key.map(Key)
             .ok_or_else(|| format!("the {} credential is not 64 hex digits", purpose.label()))
     }
+
+    pub(super) fn distinct_key(
+        &self,
+        instance: &str,
+        (purpose, surface): (Purpose, &str),
+        surfaces: impl Iterator<Item = String>,
+    ) -> Result<Key, String> {
+        let key = self.key(instance, purpose, surface)?;
+        let others = surfaces.filter(|s| purpose == Purpose::Operator || s != surface);
+        let mut scopes = others.map(|s| (Purpose::Surface, s));
+        let operator = (purpose == Purpose::Surface).then(|| (Purpose::Operator, String::new()));
+        if scopes
+            .by_ref()
+            .chain(operator)
+            .any(|(p, s)| self.key(instance, p, &s).ok().as_ref() == Some(&key))
+        {
+            return Err(String::from("a credential is reused across scopes"));
+        }
+        Ok(key)
+    }
 }
 
 pub(super) fn nonce_hex() -> Result<String, String> {
     fresh_nonce()
         .map(|n| hex(&n))
         .map_err(|e| format!("CONVERSATION_UNAVAILABLE: {e}"))
+}
+
+pub(super) fn is_nonce(text: &str) -> bool {
+    text.len() == 64 && unhex(text).is_some()
 }
 
 fn hex(bytes: &[u8]) -> String {
