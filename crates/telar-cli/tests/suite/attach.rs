@@ -185,7 +185,7 @@ sys.exit(cfg.get("exitCode", 0))
     pub(crate) fn wait_for_trail_hold(w: &World) {
         let files = files_at(&w.xdg[1].join("telar/acme"));
         let mut watcher = files.watch("trail.sqlite").unwrap();
-        drop(watcher.add_dir_json(&files, ".", &[]));
+        watcher.add_tree(&files_at(&w.xdg[2]), ".").unwrap();
         while latest_seat_held(w).is_none() || !hold_file_path(w).exists() {
             watcher.recv().unwrap();
         }

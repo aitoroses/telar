@@ -78,6 +78,8 @@ pub struct UnixEndpoint {
     listener: UnixListener,
     path: PathBuf,
     identity: (u64, u64),
+    #[cfg(target_vendor = "apple")]
+    _directory: File,
 }
 
 #[derive(Debug)]
@@ -145,6 +147,23 @@ fn connect_now(path: &Path) -> io::Result<UnixStream> {
     Ok(UnixStream::from(fd))
 }
 
+#[cfg(target_vendor = "apple")]
+fn endpoint_directory(
+    path: &Path,
+    lock: impl FnOnce(&File) -> Result<(), fs::TryLockError>,
+) -> Result<File, FilesError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| refused(path, "has no parent"))?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = File::from(open(parent, flags, Mode::empty()).map_err(|e| io_err(&e.into()))?);
+    lock(&dir).map_err(|e| match e {
+        fs::TryLockError::WouldBlock => refused(path, "is held by a live endpoint"),
+        fs::TryLockError::Error(err) => io_err(&err),
+    })?;
+    Ok(dir)
+}
+
 fn reclaim(path: &Path) -> Result<(), FilesError> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -156,6 +175,8 @@ fn reclaim(path: &Path) -> Result<(), FilesError> {
     }
     match connect_now(path) {
         Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+            #[cfg(target_vendor = "apple")]
+            let _reclaim = endpoint_directory(path, File::try_lock)?;
             fs::remove_file(path).map_err(|e| io_err(&e))
         }
         Ok(_) => Err(refused(path, "is held by a live endpoint")),
@@ -179,6 +200,8 @@ impl UnixEndpoint {
         }
         reclaim(&path)?;
         reclaim(&staged)?;
+        #[cfg(target_vendor = "apple")]
+        let directory = endpoint_directory(&path, File::try_lock_shared)?;
         let listener = fd_exclusive(|| UnixListener::bind(&staged)).map_err(|e| io_err(&e))?;
         fs::set_permissions(&staged, Permissions::from_mode(0o600))
             .and_then(|()| listener.set_nonblocking(true))
@@ -187,6 +210,8 @@ impl UnixEndpoint {
         let ours = fs::symlink_metadata(&path).map_err(|e| io_err(&e))?;
         Ok(Self {
             listener,
+            #[cfg(target_vendor = "apple")]
+            _directory: directory,
             identity: (ours.dev(), ours.ino()),
             path,
         })
@@ -284,23 +309,41 @@ impl UnixPeer {
         }
     }
 
-    fn arm(&self) -> Result<(), FilesError> {
+    fn remaining(&self) -> Result<Option<Duration>, FilesError> {
         let Some((time, at)) = &self.deadline else {
-            return Ok(());
+            return Ok(None);
         };
         let left = at.saturating_sub(time.elapsed());
         if left.is_zero() {
             return Err(refused(Path::new("peer"), "timed out"));
         }
-        let s = &self.stream;
-        s.set_nonblocking(false)
-            .and_then(|()| s.set_read_timeout(Some(left)))
-            .and_then(|()| s.set_write_timeout(Some(left)))
-            .map_err(|e| io_err(&e))
+        Ok(Some(left))
+    }
+
+    fn wait_readable(&self, left: Duration) -> Result<bool, FilesError> {
+        let timeout = Timespec::try_from(left).map_err(|e| FilesError::Io {
+            message: e.to_string(),
+        })?;
+        let mut fds = [PollFd::new(&self.stream, PollFlags::IN)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) => Err(refused(Path::new("peer"), "timed out")),
+            Ok(_) => self
+                .stream
+                .set_nonblocking(true)
+                .map(|()| true)
+                .map_err(|e| io_err(&e)),
+            Err(Errno::INTR) => Ok(false),
+            Err(e) => Err(io_err(&e.into())),
+        }
     }
 
     pub fn send_line(&mut self, line: &str) -> Result<(), FilesError> {
-        self.arm()?;
+        if let Some(left) = self.remaining()? {
+            self.stream
+                .set_nonblocking(false)
+                .and_then(|()| self.stream.set_write_timeout(Some(left)))
+                .map_err(|e| io_err(&e))?;
+        }
         let framed = format!("{line}\n");
         self.stream
             .write_all(framed.as_bytes())
@@ -309,7 +352,7 @@ impl UnixPeer {
 
     pub fn recv_line(&mut self, max: usize) -> Result<String, FilesError> {
         loop {
-            self.arm()?;
+            let remaining = self.remaining()?;
             match self.lines.next_line(max, 0) {
                 Some(Ok(line)) => return Ok(line),
                 Some(Err(LineError::Oversized)) => {
@@ -320,9 +363,15 @@ impl UnixPeer {
                 }
                 None => {}
             }
+            if let Some(left) = remaining
+                && !self.wait_readable(left)?
+            {
+                continue;
+            }
             let mut chunk = [0_u8; CHUNK];
             match self.read_some(&mut chunk)? {
                 PeerRead::Data(n) => self.lines.feed(chunk.get(..n).unwrap_or_default(), 0),
+                PeerRead::Pending if remaining.is_some() => {}
                 PeerRead::Pending => return Err(refused(Path::new("peer"), "timed out")),
                 PeerRead::Closed => return Err(refused(Path::new("peer"), "closed")),
             }

@@ -123,13 +123,11 @@ mod tests {
             &json!({ "requestId": "none", "cursor": { "epoch": "e1", "offset": 2 } }),
         );
         let lines = format!("{ack}\n").repeat(64);
-        let sent: usize = (0..200)
-            .map(|_| {
-                let n = ui.offer(lines.as_bytes());
-                rig.ep.turn(rig.now);
-                n
-            })
-            .sum();
+        let mut sent = 0;
+        for _ in 0..200 {
+            sent = ui.offer(lines.as_bytes(), sent);
+            rig.ep.turn(rig.now);
+        }
         assert!(sent < 4 * MAX, "the host buffered {sent} unread bytes");
         assert!(ui.open(&mut rig));
     }
