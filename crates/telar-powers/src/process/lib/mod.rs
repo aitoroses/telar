@@ -23,6 +23,7 @@ use telar_core::world::{AllowedCommand, Grant, GrantError, PowerKind};
 use thiserror::Error;
 
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const PRIVATE_ENV: &str = "TELAR_CONVERSATION_CREDENTIALS";
 const ESRCH: Errno = Errno::SRCH;
 const MAX_STDERR_BYTES: usize = 65_536;
 const TERMINATE_STDERR_WAIT: Duration = Duration::from_millis(200);
@@ -99,7 +100,7 @@ impl CallDeadline {
     }
 }
 
-pub trait Monotonic: Send + Sync {
+pub trait Monotonic: Send + Sync + fmt::Debug {
     fn elapsed(&self) -> Duration;
 }
 
@@ -348,7 +349,7 @@ impl ProcessPower {
             clippy::disallowed_methods,
             reason = "ProcessPower is the sole A3 process execution boundary"
         )]
-        let err = Command::new(executable).args(args).exec();
+        let err = crate::fd_exclusive(|| Command::new(executable).args(args).exec());
         spawn_error(executable, &err)
     }
 
@@ -725,18 +726,18 @@ fn spawn_verified(
         reason = "ProcessPower is the sole A3 process execution boundary"
     )]
     let mut cmd = Command::new(executable);
-    cmd.envs(env.iter().map(|(k, v)| (k, v)));
+    cmd.envs(env.iter().map(|(k, v)| (k, v)))
+        .env_remove(PRIVATE_ENV);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
     cmd.process_group(0);
-    let mut child = cmd
-        .args(args)
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| spawn_error(executable, &err))?;
+        .stderr(Stdio::piped());
+    let mut child =
+        crate::fd_exclusive(|| cmd.spawn()).map_err(|err| spawn_error(executable, &err))?;
     let stdin_tx = child.stdin.take().map(|pipe| {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || write_stdin_loop(pipe, &rx));

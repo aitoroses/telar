@@ -21,10 +21,14 @@ mod identity;
 mod remove;
 mod retire;
 mod size;
+mod socket;
 mod wal_snapshot;
 mod watch;
 pub use self::identity::{EntryKind, FileIdentity};
 pub use self::retire::{RetireError, RetireScope, RetireSelection, RetireTarget};
+pub use self::socket::{
+    LineError, Lines, PeerRead, UnixEndpoint, UnixPeer, fresh_nonce, read_private,
+};
 use self::wal_snapshot::open_guarded_ro_snapshot_connection;
 pub use self::watch::{FileWatcher, WatchChange};
 
@@ -114,16 +118,12 @@ impl FilesPower {
 
     pub fn read_to_string(&self, relative_path: &str) -> Result<String, FilesError> {
         let canonical_target = self.resolve_readable_file(relative_path)?;
-        fs::read_to_string(&canonical_target).map_err(|err| FilesError::Io {
-            message: err.to_string(),
-        })
+        fs::read_to_string(&canonical_target).map_err(|e| socket::io_err(&e))
     }
 
     pub fn read_bytes(&self, relative_path: &str) -> Result<Vec<u8>, FilesError> {
         let canonical_target = self.resolve_readable_file(relative_path)?;
-        fs::read(&canonical_target).map_err(|err| FilesError::Io {
-            message: err.to_string(),
-        })
+        fs::read(&canonical_target).map_err(|e| socket::io_err(&e))
     }
 
     fn resolve_readable_file(&self, relative_path: &str) -> Result<PathBuf, FilesError> {
@@ -159,9 +159,7 @@ impl FilesPower {
         let canonical_root = canonical_root_dir(&self.root)?;
         let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
         reject_if_symlink(&target)?;
-        fs::write(&target, content).map_err(|err| FilesError::Io {
-            message: err.to_string(),
-        })
+        fs::write(&target, content).map_err(|e| socket::io_err(&e))
     }
 
     pub fn append_string(&self, relative_path: &str, content: &str) -> Result<(), FilesError> {

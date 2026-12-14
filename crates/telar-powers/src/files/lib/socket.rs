@@ -1,0 +1,366 @@
+use super::{FilesError, FilesPower};
+use crate::fd_exclusive;
+#[cfg(test)]
+use crate::fd_exclusive_test::window_open;
+use crate::process::Monotonic;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{Mode, OFlags, open};
+use rustix::io::{Errno, FdFlags, fcntl_setfd, ioctl_fionbio};
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
+use rustix::process::geteuid;
+use std::fs::{self, DirBuilder, File, Metadata, Permissions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+const SUN_PATH_MAX: usize = 104;
+const GROUP_OR_OTHER: u32 = 0o077;
+const CHUNK: usize = 4096;
+
+type Deadline = Option<(Arc<dyn Monotonic>, Duration)>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineError {
+    Oversized,
+    InvalidUtf8,
+}
+
+#[derive(Debug, Default)]
+pub struct Lines {
+    buf: Vec<u8>,
+    since_ms: Option<i64>,
+}
+
+impl Lines {
+    pub fn feed(&mut self, bytes: &[u8], now_ms: i64) {
+        if self.buf.is_empty() && !bytes.is_empty() {
+            self.since_ms = Some(now_ms);
+        }
+        self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn next_line(&mut self, max: usize, now_ms: i64) -> Option<Result<String, LineError>> {
+        match self.buf.iter().position(|b| *b == b'\n') {
+            Some(at) if at > max => Some(Err(LineError::Oversized)),
+            Some(at) => {
+                let mut line: Vec<u8> = self.buf.drain(..=at).collect();
+                line.pop();
+                self.since_ms = (!self.buf.is_empty()).then_some(now_ms);
+                Some(String::from_utf8(line).ok().ok_or(LineError::InvalidUtf8))
+            }
+            None if self.buf.len() > max => Some(Err(LineError::Oversized)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[must_use]
+    pub fn has_line(&self) -> bool {
+        self.buf.contains(&b'\n')
+    }
+
+    #[must_use]
+    pub fn stale(&self, now_ms: i64, limit_ms: i64) -> bool {
+        self.since_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) > limit_ms)
+    }
+}
+
+#[derive(Debug)]
+pub struct UnixEndpoint {
+    listener: UnixListener,
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+#[derive(Debug)]
+pub struct UnixPeer {
+    stream: UnixStream,
+    lines: Lines,
+    deadline: Deadline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerRead {
+    Data(usize),
+    Pending,
+    Closed,
+}
+
+pub(super) fn io_err(err: &io::Error) -> FilesError {
+    FilesError::Io {
+        message: err.to_string(),
+    }
+}
+
+fn refused(path: &Path, why: &str) -> FilesError {
+    FilesError::InvalidRoot {
+        message: format!("{} {why}", path.display()),
+    }
+}
+
+fn owned_private(meta: &Metadata) -> bool {
+    meta.uid() == geteuid().as_raw() && meta.mode() & GROUP_OR_OTHER == 0
+}
+
+fn private_dir(path: &Path) -> Result<(), FilesError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| io_err(&e))?;
+    if meta.is_dir() && owned_private(&meta) {
+        return Ok(());
+    }
+    Err(refused(path, "is not a private directory of this user"))
+}
+
+fn child(root: &Path, name: &str) -> Result<PathBuf, FilesError> {
+    let plain = !name.is_empty() && !name.contains('/') && name != "." && name != "..";
+    if plain {
+        return Ok(root.join(name));
+    }
+    Err(FilesError::PathEscape {
+        path: name.to_owned(),
+    })
+}
+
+#[cfg(target_vendor = "apple")]
+const ATOMIC: SocketFlags = SocketFlags::empty();
+#[cfg(not(target_vendor = "apple"))]
+const ATOMIC: SocketFlags = SocketFlags::NONBLOCK.union(SocketFlags::CLOEXEC);
+
+fn connect_now(path: &Path) -> io::Result<UnixStream> {
+    let fd = fd_exclusive(|| {
+        let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, ATOMIC, None)?;
+        #[cfg(test)]
+        window_open(&fd);
+        fcntl_setfd(&fd, FdFlags::CLOEXEC).map(|()| fd)
+    })?;
+    ioctl_fionbio(&fd, true)?;
+    connect(&fd, &SocketAddrUnix::new(path)?)?;
+    Ok(UnixStream::from(fd))
+}
+
+fn reclaim(path: &Path) -> Result<(), FilesError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_err(&e)),
+    };
+    if !meta.file_type().is_socket() || meta.uid() != geteuid().as_raw() {
+        return Err(refused(path, "is a foreign entry"));
+    }
+    match connect_now(path) {
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+            fs::remove_file(path).map_err(|e| io_err(&e))
+        }
+        Ok(_) => Err(refused(path, "is held by a live endpoint")),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+            Err(refused(path, "is held by a live endpoint"))
+        }
+        Err(e) => Err(io_err(&e)),
+    }
+}
+
+impl UnixEndpoint {
+    pub fn bind(files: &FilesPower, dir: &str, name: &str) -> Result<Self, FilesError> {
+        let parent = child(files.root(), dir)?;
+        match DirBuilder::new().mode(0o700).create(&parent) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(io_err(&e)),
+            Ok(()) | Err(_) => private_dir(&parent)?,
+        }
+        let (path, staged) = (child(&parent, name)?, child(&parent, &format!(".{name}"))?);
+        if staged.as_os_str().len() >= SUN_PATH_MAX {
+            return Err(refused(&path, "is longer than a socket path may be"));
+        }
+        reclaim(&path)?;
+        reclaim(&staged)?;
+        let listener = fd_exclusive(|| UnixListener::bind(&staged)).map_err(|e| io_err(&e))?;
+        fs::set_permissions(&staged, Permissions::from_mode(0o600))
+            .and_then(|()| listener.set_nonblocking(true))
+            .and_then(|()| fs::rename(&staged, &path))
+            .map_err(|e| io_err(&e))?;
+        let ours = fs::symlink_metadata(&path).map_err(|e| io_err(&e))?;
+        Ok(Self {
+            listener,
+            identity: (ours.dev(), ours.ino()),
+            path,
+        })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn accept(&self) -> Result<Option<UnixPeer>, FilesError> {
+        match fd_exclusive(|| self.listener.accept()) {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(true).map_err(|e| io_err(&e))?;
+                Ok(Some(UnixPeer::new(stream, None)))
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(io_err(&e)),
+        }
+    }
+
+    pub fn wait(&self, peers: &[(&UnixPeer, bool)], timeout: Duration) -> Result<(), FilesError> {
+        let flags = |out: bool| {
+            let write = if out {
+                PollFlags::OUT
+            } else {
+                PollFlags::empty()
+            };
+            PollFlags::IN | write
+        };
+        let mut fds = vec![PollFd::new(&self.listener, PollFlags::IN)];
+        fds.extend(peers.iter().map(|(p, o)| PollFd::new(&p.stream, flags(*o))));
+        let at = Timespec::try_from(timeout).map_err(|e| FilesError::Io {
+            message: e.to_string(),
+        })?;
+        match poll(&mut fds, Some(&at)) {
+            Ok(_) | Err(Errno::INTR) => Ok(()),
+            Err(e) => Err(io_err(&e.into())),
+        }
+    }
+}
+
+impl Drop for UnixEndpoint {
+    fn drop(&mut self) {
+        let meta = fs::symlink_metadata(&self.path);
+        if meta.is_ok_and(|m| (m.dev(), m.ino()) == self.identity) {
+            drop(fs::remove_file(&self.path));
+        }
+    }
+}
+
+impl UnixPeer {
+    fn new(stream: UnixStream, deadline: Deadline) -> Self {
+        Self {
+            stream,
+            lines: Lines::default(),
+            deadline,
+        }
+    }
+
+    pub fn connect(
+        files: &FilesPower,
+        (dir, name): (&str, &str),
+        (time, timeout): (Arc<dyn Monotonic>, Duration),
+    ) -> Result<Self, FilesError> {
+        let at = time
+            .elapsed()
+            .checked_add(timeout)
+            .ok_or_else(|| FilesError::Io {
+                message: String::from("the deadline is past what the clock can hold"),
+            })?;
+        let path = child(&child(files.root(), dir)?, name)?;
+        let stream = connect_now(&path).map_err(|e| io_err(&e))?;
+        stream.set_nonblocking(false).map_err(|e| io_err(&e))?;
+        Ok(Self::new(stream, Some((time, at))))
+    }
+
+    pub fn read_some(&mut self, buf: &mut [u8]) -> Result<PeerRead, FilesError> {
+        match self.stream.read(buf) {
+            Ok(0) => Ok(PeerRead::Closed),
+            Ok(n) => Ok(PeerRead::Data(n)),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                Ok(PeerRead::Pending)
+            }
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => Ok(PeerRead::Closed),
+            Err(e) => Err(io_err(&e)),
+        }
+    }
+
+    pub fn write_some(&mut self, buf: &[u8]) -> Result<usize, FilesError> {
+        match self.stream.write(buf) {
+            Ok(n) => Ok(n),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(0),
+            Err(e) => Err(io_err(&e)),
+        }
+    }
+
+    fn arm(&self) -> Result<(), FilesError> {
+        let Some((time, at)) = &self.deadline else {
+            return Ok(());
+        };
+        let left = at.saturating_sub(time.elapsed());
+        if left.is_zero() {
+            return Err(refused(Path::new("peer"), "timed out"));
+        }
+        let s = &self.stream;
+        s.set_nonblocking(false)
+            .and_then(|()| s.set_read_timeout(Some(left)))
+            .and_then(|()| s.set_write_timeout(Some(left)))
+            .map_err(|e| io_err(&e))
+    }
+
+    pub fn send_line(&mut self, line: &str) -> Result<(), FilesError> {
+        self.arm()?;
+        let framed = format!("{line}\n");
+        self.stream
+            .write_all(framed.as_bytes())
+            .map_err(|e| io_err(&e))
+    }
+
+    pub fn recv_line(&mut self, max: usize) -> Result<String, FilesError> {
+        loop {
+            self.arm()?;
+            match self.lines.next_line(max, 0) {
+                Some(Ok(line)) => return Ok(line),
+                Some(Err(LineError::Oversized)) => {
+                    return Err(refused(Path::new("peer"), "sent an oversized line"));
+                }
+                Some(Err(LineError::InvalidUtf8)) => {
+                    return Err(refused(Path::new("peer"), "sent a line that is not UTF-8"));
+                }
+                None => {}
+            }
+            let mut chunk = [0_u8; CHUNK];
+            match self.read_some(&mut chunk)? {
+                PeerRead::Data(n) => self.lines.feed(chunk.get(..n).unwrap_or_default(), 0),
+                PeerRead::Pending => return Err(refused(Path::new("peer"), "timed out")),
+                PeerRead::Closed => return Err(refused(Path::new("peer"), "closed")),
+            }
+        }
+    }
+}
+
+pub fn read_private(files: &FilesPower, name: &str, max: u64) -> Result<Vec<u8>, FilesError> {
+    private_dir(files.root())?;
+    let path = child(files.root(), name)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = open(&path, flags, Mode::empty())
+        .map(File::from)
+        .map_err(|e| {
+            if e == Errno::NOENT {
+                FilesError::NotFound {
+                    path: name.to_owned(),
+                }
+            } else {
+                refused(&path, "is not a private file of this user")
+            }
+        })?;
+    let meta = file.metadata().map_err(|e| io_err(&e))?;
+    if !meta.is_file() || !owned_private(&meta) {
+        return Err(refused(&path, "is not a private file of this user"));
+    }
+    let mut raw = Vec::new();
+    io::copy(&mut file.take(max.saturating_add(1)), &mut raw).map_err(|e| io_err(&e))?;
+    if u64::try_from(raw.len()).map_or(true, |n| n > max) {
+        return Err(refused(&path, "is larger than a key may be"));
+    }
+    Ok(raw)
+}
+
+pub fn fresh_nonce() -> Result<[u8; 32], FilesError> {
+    let mut nonce = [0_u8; 32];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut nonce))
+        .map_err(|e| io_err(&e))?;
+    Ok(nonce)
+}

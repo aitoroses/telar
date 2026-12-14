@@ -79,8 +79,8 @@ for raw in sys.stdin:
             "TEMP": os.environ.get("TEMP", ""),
             "TMP": os.environ.get("TMP", ""),
             "XDG_CACHE_HOME": os.environ.get("XDG_CACHE_HOME", ""),
-            "PATH": os.environ.get("PATH", ""),
-            "TELAR_BIN": os.environ.get("TELAR_BIN", ""),
+            "PATH": os.environ.get("PATH", ""), "TELAR_BIN": os.environ.get("TELAR_BIN", ""),
+            "TELAR_CONVERSATION_CREDENTIALS": os.environ.get("TELAR_CONVERSATION_CREDENTIALS", "<unset>"),
         },
     })
     if method == "initialize":

@@ -141,9 +141,8 @@ fn run_verified_with(
             timeout_ms: outer.timeout_ms(),
         });
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| spawn_error(&req.executable, &err))?;
+    let mut child =
+        crate::fd_exclusive(|| cmd.spawn()).map_err(|err| spawn_error(&req.executable, &err))?;
     let (deadline, timeout_ms_for_err) = effective_wait_deadline(req);
     if let Some(input) = req.stdin.as_deref()
         && let Some(mut pipe) = child.stdin.take()
@@ -185,12 +184,12 @@ fn spawn_inherited(req: &CommandRequest, stdin: Stdio) -> Result<Child, ProcessE
         .stdin(stdin)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    cmd.envs(req.env.iter().map(|(k, v)| (k, v)));
+    cmd.envs(req.env.iter().map(|(k, v)| (k, v)))
+        .env_remove(super::PRIVATE_ENV);
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);
     }
-    cmd.spawn()
-        .map_err(|err| spawn_error(&req.executable, &err))
+    crate::fd_exclusive(|| cmd.spawn()).map_err(|err| spawn_error(&req.executable, &err))
 }
 
 pub(super) fn pipe_inherited_verified(req: &CommandRequest) -> Result<ExitCode, ProcessError> {
@@ -307,6 +306,7 @@ fn prepare_one_shot(req: &CommandRequest) -> Command {
     for (k, v) in &req.env {
         cmd.env(k, v);
     }
+    cmd.env_remove(super::PRIVATE_ENV);
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);
     }

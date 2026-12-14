@@ -1,4 +1,4 @@
-use super::super::exe_watch::ExeWatch;
+use super::super::exe_watch::{ExeWatch, ExecGate};
 use super::super::turn_pool::{CancelReason, NewTurns, unproven_groups};
 use super::{
     CliEnv, Clock, ClockPower, Duration, ExitCode, HostMode, HostSession, PassStats, Streams,
@@ -20,7 +20,7 @@ pub(super) fn run_loop<O: Write, E: Write>(
     let mut watch = ExeWatch::start(&cli_env.argv);
     while !stop.requested() {
         if let Some(watch) = watch.as_mut() {
-            let held = watch.reexec_if_replaced(streams.err, || session.park_for_exec())?;
+            let held = watch.reexec_if_replaced(streams.err, &mut session)?;
             session.hold_turns(held);
         }
         if let Err(msg) = session.run_pass_with_clock(&clock, streams.err) {
@@ -73,6 +73,10 @@ pub(super) fn run_once<O: Write, E: Write>(
 #[cfg(test)]
 #[path = "host_turns_test.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "conversation_host_test.rs"]
+pub(in super::super) mod conversation_host_test;
 #[expect(
     clippy::multiple_inherent_impl,
     reason = "the file-size ratchet keeps the session's turn-pool half in its own file"
@@ -113,10 +117,6 @@ impl HostSession {
         });
     }
 
-    pub(in super::super) fn park_for_exec(&mut self) -> bool {
-        self.has_turns() || self.turns.park_where(|_| true).is_err()
-    }
-
     pub(in super::super) const fn hold_turns(&mut self, new_turns: NewTurns) {
         let _held = self.turns.hold(new_turns);
     }
@@ -137,6 +137,7 @@ impl HostSession {
         let mut sessions: Vec<&mut Self> = sessions.into_iter().collect();
         let mut written = Ok(());
         for session in &mut sessions {
+            session.close_conversation();
             session.turns.cancel_all(CancelReason::FatalDrain);
             let lost = session.collect_turns(clock, err, HostMode::Once).err();
             session.turns.join_all();
@@ -183,5 +184,15 @@ impl HostSession {
         let current: &dyn Fn() -> bool = &|| loaded.fingerprint_matches();
         let pass = (&[][..], &mut self.turns, current);
         run_seat_turn_pass(&loaded.config, &self.home, clock, (opened, err), pass).map(drop)
+    }
+}
+
+impl ExecGate for HostSession {
+    fn park(&mut self) -> bool {
+        self.has_turns() || self.turns.park_where(|_| true).is_err()
+    }
+
+    fn close_conversation(&mut self) {
+        drop(self.conversation.take());
     }
 }

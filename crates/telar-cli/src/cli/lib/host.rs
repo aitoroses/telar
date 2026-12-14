@@ -3,6 +3,7 @@ use super::case_moves::adopt_and_move_for_host;
 use super::config::{HostConfig, SeatingMode, parse_host_config_from_value};
 use super::configuration::admit_config_for_host;
 use super::context::refuse_seat_host;
+use super::conversation_host::ConversationService;
 use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, live_clock, lock_for_write, open_trail_with,
     send_gate_for_spec,
@@ -28,14 +29,11 @@ use super::sources::{SourceReports, poll_sources};
 use super::turn_pool::{CancelReason, TurnPool};
 use super::watch::WatchEnv;
 use super::{Streams, default_evaluators, default_validators};
-use core::fmt;
-use core::slice;
-use core::time::Duration;
-use std::cell::RefCell;
+use core::{fmt, slice, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, EngineError, OpenDebt, Refusal};
 use telar_core::protocol::{LabelKey, LabelValue, RoleName, data_map_to_value, sha256_bytes_hex};
 use telar_core::seat::{SeatId, SeatKey, SeatLabels};
@@ -142,6 +140,7 @@ pub struct HostSession {
     reports: SourceReports,
     last_watch: Option<WatchState>,
     turns: TurnPool,
+    conversation: Option<ConversationService>,
     _lock: Option<HeldLock>,
 }
 
@@ -192,6 +191,7 @@ impl HostSession {
             reports: SourceReports::default(),
             last_watch: None,
             turns: TurnPool::default(),
+            conversation: None,
             _lock: lock,
         }
     }

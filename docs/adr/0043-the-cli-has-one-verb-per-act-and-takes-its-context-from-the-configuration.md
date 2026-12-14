@@ -64,3 +64,5 @@ A terminal gets a rendered view, and a pipe gets JSON (replaced 2026-12-07, [ADR
 2026-12-13, [ADR 0079](0079-telar-status-surface-prints-one-instance-inbox-through-a-surface-plugin.md): adds the `--surface <id> [--watch]` Operator mode of `telar status`, which prints one instance's inbox through the installation's surface plugin and never falls back to `--all`.
 
 2026-12-13, [ADR 0087](0087-native-conversation-surface-contract.md): `telar attach` refuses a conversation surface with `ATTACH_UNSUPPORTED` before any hold, with or without `--now`, until the capability is active. No verb or flag is added.
+
+2026-12-14, [ADR 0089](0089-the-operator-provisions-conversation-keys-and-the-host-authenticates-each-connection.md): a process also takes `TELAR_CONVERSATION_CREDENTIALS`, the directory of the conversation keys the operator provisioned for it. It adds no verb or flag, and a seat context never opens it.

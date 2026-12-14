@@ -1,5 +1,9 @@
 #[cfg(test)]
-mod tests {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
+)]
+pub(crate) mod tests {
     use crate::acp_runtime::tests::{read_acp_log, write_fake_acp};
     use crate::attach::tests::{
         acp_turns, assert_replay_ok, attach_cfg, combined_out, hold_file_path, latest_seat_held,
@@ -12,8 +16,8 @@ mod tests {
     use std::thread;
     use telar_scratch::socket_dir;
 
-    const CHAT: &str = "acme/surface/chat/1";
-    const TERMINAL: &str = "telar.std/surface/terminal/1";
+    pub(crate) const CHAT: &str = "acme/surface/chat/1";
+    pub(crate) const TERMINAL: &str = "telar.std/surface/terminal/1";
 
     const CHAT_INST: &str = concat!(
         "import { answer, contract, defineClass, defineInstallation, defineRuntime, defineSurface, fields, installation, protocol, role, step, t } from \"telar/spec\";\n",
@@ -29,7 +33,7 @@ mod tests {
         "export const { declare, call } = acme;\n",
     );
 
-    fn install_chat(w: &World, cfg: &Value) {
+    pub(crate) fn install_chat(w: &World, cfg: &Value) {
         fs::write(w.dir.join("installation.ts"), CHAT_INST).unwrap();
         w.telar()
             .args(["init", "./installation.ts"])
@@ -41,12 +45,12 @@ mod tests {
         fs::write(w.dir.join("telar.config.ts"), config).unwrap();
     }
 
-    fn methods(w: &World, method: &str) -> usize {
+    pub(crate) fn methods(w: &World, method: &str) -> usize {
         let log = read_acp_log(&w.dir.join("acp.jsonl"));
         log.iter().filter(|e| e["method"] == method).count()
     }
 
-    fn assert_refused_unchanged(w: &World, args: &[&str]) {
+    pub(crate) fn assert_refused_unchanged(w: &World, args: &[&str]) {
         let out = w.telar().args(args).output().unwrap();
         let text = combined_out(&out);
         assert!(!out.status.success(), "{text}");

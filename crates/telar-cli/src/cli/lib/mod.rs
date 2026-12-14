@@ -24,6 +24,9 @@ mod config_types;
 mod config_update;
 mod configuration;
 mod context;
+mod conversation_auth;
+mod conversation_focus;
+mod conversation_host;
 #[cfg(test)]
 mod crash_seam_test;
 mod disk;
@@ -109,6 +112,8 @@ use self::context::{
     Context, describe, pause_instance, resume_instance, seat_address, unresolved_names,
     use_instance,
 };
+pub use self::conversation_focus::{FocusEnv, FocusTarget, request_focus};
+pub use self::conversation_host::{Authority, ConversationDriver, ConversationService};
 pub use self::disk::{
     MeasuredDisk, ReclaimCandidate, ReclaimClass, ReclaimPlan, ReclaimRefusal, plan_reclaim,
 };

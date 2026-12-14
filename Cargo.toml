@@ -27,12 +27,13 @@ oxc = { version = "0.159.0", default-features = false, features = ["codegen", "s
 predicates = { version = "3.1.4", default-features = false }
 ra-ap-rustc_lexer = "0.185.0"
 relative-path = "2.0.4"
+hmac = "0.12.1"
 jiff = { version = "1.0.3", default-features = false, features = ["std", "tzdb-bundle-always"] }
 mimalloc = { version = "0.1.52", default-features = false }
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 rquickjs = { version = "0.15.0", features = ["loader", "parallel"] }
 rusqlite = { version = "0.43.0", features = ["bundled", "hooks", "serialize"] }
-rustix = { version = "1.1.6", features = ["fs", "process"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "net", "process"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_json_canonicalizer = "0.4.1"
@@ -96,11 +97,13 @@ normal = [
   "anstyle",
   "clap",
   "clap_complete",
+  "hmac",
   "mimalloc",
   "oxc",
   "relative-path",
   "serde",
   "serde_json",
+  "sha2",
   "supports-hyperlinks",
   "telar-core",
   "telar-js",
@@ -114,7 +117,7 @@ normal = [
   "tsrs_core",
   "tsrs_vfs",
 ]
-dev = ["assert_cmd", "predicates", "rusqlite", "serde_json", "telar-powers", "telar-scenario", "telar-scratch"]
+dev = ["assert_cmd", "hmac", "predicates", "rusqlite", "serde_json", "sha2", "telar-powers", "telar-scenario", "telar-scratch"]
 
 [workspace.metadata.dependencies.telar-scratch]
 normal = ["tempfile"]

@@ -6,6 +6,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use telar_powers::files::{FileIdentity, FilesPower};
 
+pub(super) trait ExecGate {
+    fn park(&mut self) -> bool;
+    fn close_conversation(&mut self);
+}
+
 pub(super) struct ExeWatch {
     exe: String,
     name: String,
@@ -34,7 +39,7 @@ impl ExeWatch {
     pub(super) fn reexec_if_replaced(
         &mut self,
         err: &mut impl Write,
-        turns_in_flight: impl FnOnce() -> bool,
+        gate: &mut impl ExecGate,
     ) -> io::Result<NewTurns> {
         let Ok(now) = self.files.file_identity(&self.name) else {
             return Ok(NewTurns::Start);
@@ -42,7 +47,7 @@ impl ExeWatch {
         if now == self.seen {
             return Ok(NewTurns::Start);
         }
-        if turns_in_flight() {
+        if gate.park() {
             return Ok(NewTurns::Hold);
         }
         let unproven = unproven_groups();
@@ -57,6 +62,7 @@ impl ExeWatch {
             return Ok(NewTurns::Hold);
         }
         self.seen = now;
+        gate.close_conversation();
         let failure = exec(&self.exe, &self.argv);
         writeln!(
             err,
@@ -84,3 +90,7 @@ pub(super) fn split_file(path: &Path) -> Result<(PathBuf, String), String> {
         .ok_or_else(|| format!("path has no parent directory: {}", path.display()))?;
     Ok((dir.to_path_buf(), name.to_owned()))
 }
+
+#[cfg(test)]
+#[path = "exe_watch_test.rs"]
+mod tests;

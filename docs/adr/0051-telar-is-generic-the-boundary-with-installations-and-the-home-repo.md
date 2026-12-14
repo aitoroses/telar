@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. The User, 2026-11-30 (W71, UX v3 items A to K, with the architect's notes N1 to N3). Amends [ADR 0012](0012-std-is-user-land-and-that-is-checked.md), [ADR 0037](0037-telar-loads-and-runs-installations.md), [ADR 0042](0042-a-team-writes-telar-config-ts-and-telar-locks-and-homes-the-installation.md) §1, §2, §3, §5 and §6, [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and [ADR 0046](0046-seat-runners-are-world.md). Revises W70 (references, not blobs) by item H. Amends decision 77 of the User's design record.
+Accepted. The User, 2026-11-30 (W71, UX v3 items A to K, with the architect's notes N1 to N3). Amends [ADR 0012](0012-std-is-user-land-and-that-is-checked.md), [ADR 0037](0037-telar-loads-and-runs-installations.md), [ADR 0042](0042-a-team-writes-telar-config-ts-and-telar-locks-and-homes-the-installation.md) §1, §2, §3, §5 and §6, [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and [ADR 0046](0046-seat-runners-are-world.md). Revises W70 (references, not blobs) by item H. Amends decision 77 of the User's design record. Amended 2026-12-14 by [ADR 0089](0089-the-operator-provisions-conversation-keys-and-the-host-authenticates-each-connection.md).
 
 Decided, not yet built. Each part is built by its own W71 order, which cites this ADR.
 
@@ -100,3 +100,7 @@ The trail stores no files. A ref is a claim ("I left it here"), not a guarantee.
 - `seats/<seat>.json` holds each seat's runner ref only in state today. §2 requires the trail to hold it before state counts as regenerable.
 - Every Git and GitHub piece in std is TypeScript std on the `process` and `network` powers, beside `gitWorkspace` (the architect, 2026-11-30, N6). The Rust effects `gitPush`, `githubChecks`, `githubMerge` and the `github-checks` observer move to TypeScript std. The TypeScript actions `gitFetch` and `gitGrepCount` (#250) are already there. None goes to guild. The git push grant becomes a process grant with `argsPrefix`. Each piece is deleted from Rust in the PR that ports it.
 - ADR 0042's blobs (`data` holds `trail.sqlite` and the blobs) are gone. Nothing replaces them but refs.
+
+## Amended
+
+2026-12-14, [ADR 0089](0089-the-operator-provisions-conversation-keys-and-the-host-authenticates-each-connection.md): conversation keys live outside the home and the repository, in directories the operator provisions, and a seat context grants no operator authority.

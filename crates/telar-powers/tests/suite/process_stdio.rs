@@ -5,14 +5,17 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::ExitCode;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::Instant;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
+    use telar_powers::files::{FilesPower, UnixPeer};
     use telar_powers::process::{
         CallDeadline, CommandRequest, LinePoll, ProcessError, ProcessPower, StdioRequest,
-        is_pgid_gone,
+        Stopwatch, is_pgid_gone,
     };
-    use telar_scratch::scratch;
+    use telar_scratch::{scratch, socket_dir};
 
     fn process_power(allowed: Vec<AllowedCommand>) -> ProcessPower {
         let kind = PowerKind::Process {
@@ -267,6 +270,80 @@ mod tests {
         assert_eq!(line, format!("{}|inst/s-1", canonical.display()));
         let shutdown = child.close_stdin_and_wait().unwrap();
         assert_eq!(shutdown.exit_code(), 0);
+    }
+
+    #[test]
+    fn conversation_credentials_never_reach_a_child_even_when_a_request_sets_them() {
+        let dir = scratch("powers-private-env").unwrap();
+        let out = dir.join("inherited.txt");
+        let show = "printf '%s|%s\\n' \"${TELAR_CONVERSATION_CREDENTIALS-unset}\" \"$KEEP\"";
+        let to_file = format!("{show} > '{}'", out.display());
+        let (piped, filed) = (sh_args(show), sh_args(&to_file));
+        let power = process_power(vec![
+            AllowedCommand::new("/bin/sh", piped.clone()).unwrap(),
+            AllowedCommand::new("/bin/sh", filed.clone()).unwrap(),
+        ]);
+        let env = vec![
+            (
+                String::from("TELAR_CONVERSATION_CREDENTIALS"),
+                String::from("fixture-dir"),
+            ),
+            (String::from("KEEP"), String::from("kept")),
+        ];
+        let stdio = StdioRequest {
+            executable: String::from("/bin/sh"),
+            args: piped.clone(),
+            cwd: None,
+            env: env.clone(),
+        };
+        let mut child = power.spawn_stdio_with(&stdio).unwrap();
+        assert_eq!(child.read_line().unwrap().unwrap(), "unset|kept");
+        drop(child.close_stdin_and_wait().unwrap());
+        let one_shot = CommandRequest::new("/bin/sh", piped).with_env(env.clone());
+        assert_eq!(
+            power.run_command(&one_shot).unwrap().stdout(),
+            "unset|kept\n"
+        );
+        let inherited = CommandRequest::new("/bin/sh", filed).with_env(env);
+        assert_eq!(
+            power.pipe_to_inherited(&inherited).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(fs::read_to_string(&out).unwrap(), "unset|kept\n");
+    }
+
+    #[test]
+    fn a_child_spawned_while_sockets_are_being_created_never_inherits_one() {
+        let dir = socket_dir("powers-inherit").unwrap();
+        let kind = PowerKind::Files {
+            root: dir.display().to_string(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let files = FilesPower::from_grant(grant).unwrap();
+        let list = sh_args("for f in /dev/fd/*; do [ -S \"$f\" ] && echo \"$f\"; done; true");
+        let power = process_power(vec![AllowedCommand::new("/bin/sh", list.clone()).unwrap()]);
+        let req = CommandRequest::new("/bin/sh", list);
+        let quiet = power.run_command(&req).unwrap().stdout().to_owned();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let churn = thread::spawn(move || {
+            let mut made = 0_u32;
+            while !stopped.load(Ordering::SeqCst) {
+                let time = Arc::new(Stopwatch::start());
+                drop(UnixPeer::connect(
+                    &files,
+                    ("absent", "host.sock"),
+                    (time, Duration::ZERO),
+                ));
+                made += 1;
+            }
+            made
+        });
+        for _ in 0..200 {
+            assert_eq!(power.run_command(&req).unwrap().stdout(), quiet);
+        }
+        stop.store(true, Ordering::SeqCst);
+        assert!(churn.join().unwrap() > 0);
     }
 
     #[test]
