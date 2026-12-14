@@ -588,11 +588,10 @@ fn a_lock_file_must_carry_its_own_record() {
     let out = scratch("reserve-lock-record-out").unwrap();
     private(&lock_path(&state, &out, "a"), b"");
     private(&lock_path(&state, &out, "b"), b"garbage");
-    owner.extend(&out_set(&out, &["a"])).unwrap();
+    let orphans = lock_inodes(&state);
+    owner.extend(&out_set(&out, &["a", "b"])).unwrap();
+    assert_eq!(lock_inodes(&state), orphans);
     let before = observed(&state, &anchor);
-    let orphan = owner.extend(&out_set(&out, &["b"])).unwrap_err();
-    assert!(matches!(orphan, RetireError::Rejected(_)), "{orphan:?}");
-    assert_eq!(observed(&state, &anchor), before);
     let lock = lock_path(&state, &out, "a");
     let record = fs::read(&lock).unwrap();
     assert!(record.len() > 64);
@@ -615,4 +614,51 @@ fn a_lock_file_must_carry_its_own_record() {
     );
     assert_eq!(observed(&state, &anchor), before);
     drop(held);
+}
+
+#[test]
+fn an_enrollment_stopped_before_its_lock_record_is_durable_retries_on_the_same_inode() {
+    for point in ["lock-emptied", "lock-written"] {
+        let (state, owner, anchor) = enrolled(&format!("reserve-{point}"));
+        let out = scratch(&format!("reserve-{point}-out")).unwrap();
+        stopped(point, || owner.extend(&out_set(&out, &["a"])));
+        let orphan = lock_inodes(&state);
+        stopped(point, || owner.extend(&out_set(&out, &["a"])));
+        assert_eq!(observed(&state, &anchor), (1, State::default()), "{point}");
+        assert_eq!(lock_inodes(&state), orphan, "{point}");
+        owner.extend(&out_set(&out, &["a"])).unwrap();
+        let (revision, enrolled) = observed(&state, &anchor);
+        assert_eq!(
+            (revision, enrolled.paths[0].lock.1),
+            (2, orphan[0]),
+            "{point}"
+        );
+        drop(
+            owner
+                .try_use(&out_set(&out, &["a"]), &attempt("t1"))
+                .unwrap(),
+        );
+    }
+}
+
+#[test]
+fn a_short_lock_record_left_by_an_interrupted_enrollment_is_rewritten() {
+    let (state, owner, anchor) = enrolled("reserve-short-lock");
+    let out = scratch("reserve-short-lock-out").unwrap();
+    stopped("lock-created", || owner.extend(&out_set(&out, &["a"])));
+    let lock = lock_path(&state, &out, "a");
+    let full = fs::read(&lock).unwrap();
+    let file = OpenOptions::new().write(true).open(&lock).unwrap();
+    file.set_len(u64::try_from(full.len() / 2).unwrap())
+        .unwrap();
+    let orphan = lock_inodes(&state);
+    owner.extend(&out_set(&out, &["a"])).unwrap();
+    assert_eq!(lock_inodes(&state), orphan);
+    assert_eq!(fs::read(&lock).unwrap().len(), full.len());
+    assert_eq!(observed(&state, &anchor).1.paths.len(), 1);
+    drop(
+        owner
+            .try_use(&out_set(&out, &["a"]), &attempt("t1"))
+            .unwrap(),
+    );
 }

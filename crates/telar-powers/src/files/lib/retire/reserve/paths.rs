@@ -1,7 +1,7 @@
 use super::super::census::{Ident, ancestry, open_dir};
 use super::super::{Checked, MAX_KEY, MAX_RELATIVE, bounded, open_root, portable};
-use super::codec::{Dec, Enc};
-use super::state::{MAX_PATHS, PathRow, State, TOKEN, fold};
+use super::codec::Enc;
+use super::state::{MAX_PATHS, PathRow, State, fold};
 use super::store::{Share, Txn, reach, read_all};
 use super::{Outcome, Reserve};
 use crate::files::RetireError::{Conflict, Deferred, Invalid, Io, Rejected};
@@ -91,33 +91,14 @@ fn lock_record(nonce: &[u8], row: &PathRow, token: &[u8]) -> Vec<u8> {
         .seal()
 }
 
-fn lock_token(raw: &[u8], nonce: &[u8], row: &PathRow) -> Checked<Vec<u8>> {
-    let mut dec = Dec::open(raw, LOCK)?;
-    let (root, relative) = fold(&row.root, &row.relative);
-    let owner = (
-        dec.bytes(TOKEN)?.to_vec(),
-        dec.text(MAX_KEY)?,
-        dec.text(MAX_KEY)?,
-    );
-    let token = dec.bytes(TOKEN)?.to_vec();
-    dec.end()?;
-    if owner != (nonce.to_vec(), root, relative) || token.len() != TOKEN {
-        return Err(Rejected("a path lock belongs elsewhere"));
-    }
-    Ok(token)
-}
-
 fn lock_of(txn: &Txn, row: &mut PathRow, nonce: &[u8]) -> Checked<()> {
     let (file, lock) = txn.lock_file(&lock_name(row))?;
-    let raw = read_all(&file, MAX_LOCK)?;
-    row.token = if raw.is_empty() {
-        let token = fresh_nonce().map_err(|err| Io(err.to_string()))?.to_vec();
-        file.write_all_at(&lock_record(nonce, row, &token), 0)?;
-        file.sync_all()?;
-        token
-    } else {
-        lock_token(&raw, nonce, row)?
-    };
+    row.token = fresh_nonce().map_err(|err| Io(err.to_string()))?.to_vec();
+    file.set_len(0)?;
+    reach("lock-emptied")?;
+    file.write_all_at(&lock_record(nonce, row, &row.token), 0)?;
+    reach("lock-written")?;
+    file.sync_all()?;
     row.lock = lock;
     reach("lock-created")
 }
