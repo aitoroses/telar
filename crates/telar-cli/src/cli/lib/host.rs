@@ -3,7 +3,7 @@ use super::case_moves::adopt_and_move_for_host;
 use super::config::{HostConfig, SeatingMode, parse_host_config_from_value};
 use super::configuration::admit_config_for_host;
 use super::context::refuse_seat_host;
-use super::conversation_host::ConversationService;
+use super::conversation_host::ConversationLink;
 use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, live_clock, lock_for_write, open_trail_with,
     send_gate_for_spec,
@@ -140,7 +140,7 @@ pub struct HostSession {
     reports: SourceReports,
     last_watch: Option<WatchState>,
     turns: TurnPool,
-    conversation: Option<ConversationService>,
+    conversation: ConversationLink,
     _lock: Option<HeldLock>,
 }
 
@@ -191,7 +191,7 @@ impl HostSession {
             reports: SourceReports::default(),
             last_watch: None,
             turns: TurnPool::default(),
-            conversation: None,
+            conversation: ConversationLink::default(),
             _lock: lock,
         }
     }

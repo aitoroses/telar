@@ -1,11 +1,255 @@
 #[cfg(test)]
-mod tests {
-    use crate::conversation_kit::{Rig, UI_KEY, history};
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
+)]
+pub(crate) mod tests {
+    use crate::acp_runtime::tests::{read_acp_log, write_fake_acp};
+    use crate::attach::tests::{acp_turns, attach_cfg, files_at, write_fake_resume};
+    use crate::attach_conversation::tests::{assert_refused_unchanged, install_chat};
+    use crate::conversation_kit::{
+        CHAT, Keys, OPERATOR_KEY, Rig, UI_KEY, hex, history, recv, send,
+    };
+    use crate::host_runners::tests::World;
+    use crate::support::telar_process;
     use core::time::Duration;
     use serde_json::{Value, json};
+    use std::fs;
+    use std::io::{BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Stdio};
     use telar_cli::cli::Page;
+    use telar_powers::files::FileWatcher;
+    use telar_scratch::{Scratch, socket_dir};
 
     const LIMIT: Duration = Duration::from_secs(25);
+
+    pub(crate) struct Chat {
+        pub(crate) w: World,
+        pub(crate) keys: Keys,
+        pub(crate) hold: UnixListener,
+        _sockets: Scratch,
+    }
+
+    impl Chat {
+        pub(crate) fn new(tag: &str, turns: usize) -> Self {
+            Self::with(tag, install_chat, |turn| vec![turn; turns])
+        }
+
+        pub(crate) fn with(
+            tag: &str,
+            install: fn(&World, &Value),
+            script: impl FnOnce(Value) -> Vec<Value>,
+        ) -> Self {
+            let mut w = World::new(tag);
+            let sockets = socket_dir(tag).unwrap();
+            w.xdg[2] = sockets.join("state");
+            let hold = sockets.join("hold.sock");
+            let turn = json!({ "sessionId": "sess-chat-1", "currentModelId": "model-a", "holdSocket": hold.display().to_string(), "answerCase": "c-000001", "usage": { "inputTokens": 5, "outputTokens": 1 } });
+            let acp = write_fake_acp(&w, &acp_turns(&w, &json!(script(turn))));
+            let log = w.dir.join("resume.jsonl").display().to_string();
+            let res = write_fake_resume(&w, &json!({ "log": log }));
+            install(&w, &attach_cfg(&acp, &res, None));
+            w.telar().arg("check").assert().code(0);
+            Self {
+                keys: Keys::new(tag),
+                hold: UnixListener::bind(&hold).unwrap(),
+                _sockets: sockets,
+                w,
+            }
+        }
+
+        pub(crate) fn socket(&self) -> PathBuf {
+            self.w.xdg[2].join("telar/acme/conversation/host.sock")
+        }
+
+        pub(crate) fn spawn(&self, args: &[&str], keys: Option<&Path>) -> Child {
+            let mut cmd = telar_process();
+            cmd.args(args)
+                .current_dir(&self.w.dir)
+                .env("PATH", format!("{}:/usr/bin:/bin", self.w.bin.display()))
+                .env("XDG_CONFIG_HOME", &self.w.xdg[0])
+                .env("XDG_DATA_HOME", &self.w.xdg[1])
+                .env("XDG_STATE_HOME", &self.w.xdg[2])
+                .stdout(Stdio::null())
+                .stderr(fs::File::create(self.w.dir.join("host.err")).unwrap());
+            if let Some(dir) = keys {
+                cmd.env("TELAR_CONVERSATION_CREDENTIALS", dir);
+            }
+            cmd.spawn().unwrap()
+        }
+
+        pub(crate) fn host_err(&self) -> String {
+            fs::read_to_string(self.w.dir.join("host.err")).unwrap_or_default()
+        }
+
+        pub(crate) fn works(&self) -> usize {
+            self.w.payloads("work-recorded").len()
+        }
+
+        pub(crate) fn wait_socket(&self) {
+            let socket = self.socket();
+            let state = files_at(&self.w.xdg[2].join("telar/acme"));
+            let mut watch = state.watch("conversation").unwrap();
+            watch.add_tree(&state, ".").unwrap();
+            watch.add(&files_at(&self.w.dir), "host.err").unwrap();
+            let log = self.w.xdg[2].join("telar/acme/host.log");
+            while !socket.exists() {
+                let texts = [
+                    self.host_err(),
+                    fs::read_to_string(&log).unwrap_or_default(),
+                ];
+                assert!(!texts.iter().any(|t| startup_refused(t)), "{texts:?}");
+                watch.recv().unwrap();
+            }
+        }
+
+        pub(crate) fn hello(&self, purpose: &str, seat: &str) -> String {
+            let mut io = BufReader::new(connect(&self.socket()));
+            let hello = json!({ "auth": "telar.conversation-auth/1", "purpose": purpose, "surface": CHAT, "seat": seat, "nonce": "ab".repeat(32) });
+            send(&mut io, &hello);
+            recv(&mut io)
+        }
+
+        pub(crate) fn passes(&self) -> FileWatcher {
+            files_at(&self.w.xdg[2].join("telar/acme"))
+                .watch("last-pass.json")
+                .unwrap()
+        }
+
+        fn last_pass(&self) -> Option<Value> {
+            let path = self.w.xdg[2].join("telar/acme/last-pass.json");
+            let record: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+            record.get("lastPassAt").cloned()
+        }
+
+        pub(crate) fn wait_passes(&self, passes: &FileWatcher, n: usize) {
+            let mut seen: Vec<Value> = self.last_pass().into_iter().collect();
+            let target = seen.len().checked_add(n).unwrap();
+            while seen.len() < target {
+                passes.recv().unwrap();
+                seen.extend(self.last_pass());
+                seen.dedup();
+            }
+        }
+
+        pub(crate) fn bound_hello(&self, purpose: &str, seat: &str) -> String {
+            let passes = self.passes();
+            let mut reply = self.hello(purpose, seat);
+            while reply.contains("UNKNOWN_BINDING") {
+                passes.recv().unwrap();
+                reply = self.hello(purpose, seat);
+            }
+            reply
+        }
+
+        pub(crate) fn wait_works(&self, n: usize) {
+            let data = files_at(&self.w.xdg[1].join("telar/acme"));
+            let watch = data.watch("trail.sqlite").unwrap();
+            while self.works() < n {
+                watch.recv().unwrap();
+            }
+        }
+
+        pub(crate) fn wait_err(&self, needle: &str) {
+            let watch = files_at(&self.w.dir).watch("host.err").unwrap();
+            while !self.host_err().contains(needle) {
+                watch.recv().unwrap();
+            }
+        }
+    }
+
+    pub(crate) fn startup_refused(text: &str) -> bool {
+        let complete = text.rsplit_once('\n').map_or("", |(done, _)| done);
+        complete
+            .lines()
+            .any(|l| l.contains("CONVERSATION_UNAVAILABLE") && !l.contains("has no usable key"))
+    }
+
+    #[test]
+    fn the_startup_watcher_reads_only_complete_lines() {
+        let report = "CONVERSATION_UNAVAILABLE: acme/surface/chat/1 has no usable key (no surface credential); its connections are refused\n";
+        let startup = "CONVERSATION_UNAVAILABLE: TELAR_CONVERSATION_CREDENTIALS is not set\n";
+        for cut in 0..=report.len() {
+            assert!(!startup_refused(report.get(..cut).unwrap()), "{cut}");
+        }
+        let mut split = String::from(report);
+        for cut in 0..startup.len() {
+            split.truncate(report.len());
+            split.push_str(startup.get(..cut).unwrap());
+            assert!(!startup_refused(&split), "{split}");
+        }
+        assert!(startup_refused(startup));
+        assert!(startup_refused(&format!("{report}{startup}")));
+    }
+
+    fn files_under(mut stack: Vec<PathBuf>) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        while let Some(path) = stack.pop() {
+            if path.is_dir() {
+                stack.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            } else if path.is_file() {
+                files.push(path);
+            }
+        }
+        files
+    }
+
+    fn assert_no_key_material(chat: &Chat) {
+        let needles = [
+            hex(&OPERATOR_KEY),
+            hex(&UI_KEY),
+            chat.keys.host.display().to_string(),
+        ];
+        let mut roots = chat.w.xdg.to_vec();
+        roots.push(chat.w.dir.join("host.err"));
+        for path in files_under(roots) {
+            let bytes = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+            let leaked = needles.iter().find(|n| bytes.contains(n.as_str()));
+            assert!(leaked.is_none(), "{} holds {leaked:?}", path.display());
+        }
+    }
+
+    pub(crate) fn connect(path: &PathBuf) -> UnixStream {
+        UnixStream::connect(path).unwrap()
+    }
+
+    fn turns_progress_beside_a_stalled_peer(tag: &str, args: &[&str]) {
+        let chat = Chat::new(tag, 1);
+        if args.contains(&"--all") {
+            chat.w.telar().args(["resume", "acme"]).assert().code(0);
+        }
+        let mut host = chat.spawn(args, Some(&chat.keys.host));
+        let (held, _) = chat.hold.accept().unwrap();
+        chat.wait_socket();
+        let stalled = connect(&chat.socket());
+        (&stalled).write_all(b"{\"auth\":\"telar.conv").unwrap();
+        assert_refused_unchanged(&chat.w, &["attach", "s-000001"]);
+        assert_refused_unchanged(&chat.w, &["attach", "s-000001", "--now"]);
+        drop(held);
+        chat.wait_works(1);
+        let log = read_acp_log(&chat.w.dir.join("acp.jsonl"));
+        let leaked = log
+            .iter()
+            .filter(|e| e["env"].is_object())
+            .any(|e| e["env"]["TELAR_CONVERSATION_CREDENTIALS"] != json!("<unset>"));
+        assert!(!leaked, "an adapter inherited the credential reference");
+        host.kill().unwrap();
+        host.wait().unwrap();
+        drop(stalled);
+        assert_no_key_material(&chat);
+    }
+
+    #[test]
+    fn a_host_loop_collects_turns_beside_a_stalled_peer() {
+        turns_progress_beside_a_stalled_peer("conv-prog-one", &["host"]);
+    }
+
+    #[test]
+    fn a_host_all_loop_collects_turns_beside_a_stalled_peer() {
+        turns_progress_beside_a_stalled_peer("conv-prog-all", &["host", "--all"]);
+    }
 
     fn huge(pages: usize) -> Vec<Page> {
         let item = |i: usize| json!({ "id": format!("m{i}"), "order": i, "revision": 0, "role": "user", "text": "y".repeat(1_000_000) });
