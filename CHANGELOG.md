@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.49.0](https://github.com/aitoroses/telar/compare/v6.48.3...v6.49.0) (2026-12-14)
+
+
+### Features
+
+* **conversation:** add the durable per-seat request journal ([#544](https://github.com/aitoroses/telar/issues/544) Part 10.4a) ([#707](https://github.com/aitoroses/telar/issues/707)) ([452c392](https://github.com/aitoroses/telar/commit/452c39296eb3a63dedc3e9a7c99eaa5e2d0d8bc6))
+* **conversation:** admit session-bound requests with durable host refusal reports ([#544](https://github.com/aitoroses/telar/issues/544) Part 10.4b) ([#723](https://github.com/aitoroses/telar/issues/723)) ([91effc8](https://github.com/aitoroses/telar/commit/91effc850a8d99cf81308c93a4c5c997d2fe1504))
+
 ## [6.48.3](https://github.com/aitoroses/telar/compare/v6.48.2...v6.48.3) (2026-12-14)
 
 
