@@ -218,7 +218,7 @@ impl RetireSelection {
         let (file, intent) = stage(&private.0, &target.operation)?;
         let staging = (name(&target.operation, "staging"), intent.ident);
         let staged = |err: RetireError| {
-            let undone = release(&private.0, &staging.0, staging.1, AtFlags::empty());
+            let undone = release((&private.0, &staging.0, staging.1), AtFlags::empty(), None);
             undone.err().unwrap_or(err)
         };
         let slot = self.reserve().map_err(staged)?;
@@ -228,7 +228,7 @@ impl RetireSelection {
             slot_name(&target.operation),
         );
         let intent = published.map_err(|err| {
-            let undone = release(out, &slot_name, slot.1.ident, AtFlags::REMOVEDIR);
+            let undone = release((out, &slot_name, slot.1.ident), AtFlags::REMOVEDIR, None);
             staged(undone.err().unwrap_or(err))
         })?;
         let scope = self.scope.clone();

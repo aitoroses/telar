@@ -1,5 +1,5 @@
 use super::RetireError::{self, Conflict, Deferred, Invalid};
-use super::census::{Ident, Node, Pinned, TAG, ancestry, errno, open_dir};
+use super::census::{Ident, Node, Pinned, ancestry, errno, open_dir, open_tag, sorted_names};
 use super::{Checked, GROUP_OR_OTHER, RetireScope, RetireTarget, STATE_DIR, open_root, slot_name};
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags};
 use rustix::fs::{flock, openat, renameat_with, unlinkat};
@@ -13,7 +13,6 @@ use std::fs::File;
 use std::io::{Error, Read, Seek, SeekFrom};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
 
 pub(super) const PREPARED: u8 = 1;
 pub(super) const DETACHED: u8 = 2;
@@ -23,6 +22,8 @@ pub(super) const CONFLICT: u8 = 5;
 pub(super) const RECOVERED: u8 = 0;
 pub(super) const RECHECKED: u8 = 6;
 pub(super) const UNLINKING: u8 = 7;
+pub(super) const ADVANCING: u8 = 8;
+pub(super) const PUBLISHING: u8 = 9;
 pub(super) const TREE: &str = "tree";
 const NOT_DURABLE: RetireError = Deferred("the intent record is not durable");
 type Framed = (Vec<u8>, u64);
@@ -83,11 +84,25 @@ impl Header {
         let bytes = [MAGIC, &head, &frame(sum, &[PREPARED])?.0].concat();
         file.write_all_at(&bytes, 0).map_err(|err| io(&err))?;
         durable(&file, PREPARED)?;
-        let intent = Intent::checked(file, bytes, scope)?;
-        let operation = &scope.target.operation;
-        let (from, to) = (name(operation, "staging"), name(operation, "intent"));
-        renameat_with(dir, from, dir, to, RenameFlags::NOREPLACE)
+        let (intent, operation) = (
+            Intent::checked(file, bytes, scope)?,
+            &scope.target.operation,
+        );
+        let (from, to, locked) = (
+            name(operation, "staging"),
+            name(operation, "intent"),
+            Some(Node::of(&intent.file)?),
+        );
+        if Node::at(dir, &from)? != locked {
+            return Err(lost());
+        }
+        stop(PUBLISHING);
+        renameat_with(dir, &from, dir, &to, RenameFlags::NOREPLACE)
             .map_err(|_taken| Deferred("the intent cannot be published"))?;
+        if Node::at(dir, &to)? != locked {
+            let undone = renameat_with(dir, &to, dir, &from, RenameFlags::NOREPLACE);
+            return Err(undone.map_or_else(errno, |()| lost()));
+        }
         Ok(intent)
     }
 
@@ -220,8 +235,10 @@ fn read(mut file: &File) -> Checked<Vec<u8>> {
         .ok_or(Deferred("the intent is too large"))
 }
 
-pub(super) fn release(dir: &OwnedFd, name: &OsStr, ident: Ident, flags: AtFlags) -> Checked<()> {
-    if Node::at(dir, name)?.map(|node| node.ident) != Some(ident) {
+pub(super) fn release(at: Entry<'_>, flags: AtFlags, file: Option<Node>) -> Checked<()> {
+    let (dir, name, ident) = at;
+    let found = Node::at(dir, name)?;
+    if found.map(|node| node.ident) != Some(ident) || file.is_some_and(|it| found != Some(it)) {
         return Err(Conflict("an entry changed before its removal"));
     }
     unlinkat(dir, name, flags).map_err(errno)
@@ -289,23 +306,21 @@ impl Intent {
         })
     }
 
-    pub(super) fn held(&self, scope: &RetireScope) -> Checked<Authority> {
+    pub(super) fn held(&self, scope: &RetireScope, phase: u8) -> Checked<Authority> {
         let authority = self.authority(scope)?;
-        let ([.., leaf, tag, _, _], _) = (self.header.ids, self.header.mounts);
+        let ([.., leaf, tag, _, _], [mount, _]) = (self.header.ids, self.header.mounts);
         let Some(slot) = &authority.slot else {
             return Ok(authority);
         };
-        let tagged = match Node::at(slot, OsStr::new(TREE))? {
-            Some(tree) if tree.ident == leaf => {
-                Node::at(slot, Path::new(TREE).join(TAG).as_os_str())?
+        let held = match (phase, open_dir(slot, OsStr::new(TREE), mount)?) {
+            (DETACHED, Some((tree, node))) => {
+                node.ident == leaf && open_tag(&tree, mount)?.1.ident == tag
             }
-            None if self.phase != DETACHED => return Ok(authority),
-            Some(_) | None => return Err(lost()),
+            (COMPLETE, _) => sorted_names(slot)?.is_empty(),
+            (PREPARED | DRAINED, tree) => tree.is_none_or(|(_, node)| node.ident == leaf),
+            _ => false,
         };
-        if self.phase == DETACHED && tagged.map(|it| it.ident) != Some(tag) {
-            return Err(lost());
-        }
-        Ok(authority)
+        held.then_some(authority).ok_or(lost())
     }
 
     pub(super) fn sync(&self) -> Checked<()> {
@@ -313,10 +328,11 @@ impl Intent {
     }
 
     pub(super) fn advance(&mut self, scope: &RetireScope, phase: u8) -> Checked<Authority> {
-        let authority = if phase == CONFLICT {
-            self.authority(scope)?
-        } else {
-            self.held(scope)?
+        stop(ADVANCING);
+        let authority = match phase {
+            CONFLICT => self.authority(scope)?,
+            DRAINED => self.held(scope, DETACHED)?,
+            _ => self.held(scope, phase)?,
         };
         if !legal(self.phase, phase) {
             return Err(Conflict("the phase cannot advance"));
@@ -330,9 +346,15 @@ impl Intent {
         Ok(authority)
     }
 
-    pub(super) fn unlink(&self, scope: &RetireScope, at: Entry<'_>, flags: AtFlags) -> Checked<()> {
+    pub(super) fn unlink(
+        &self,
+        scope: &RetireScope,
+        at: Entry<'_>,
+        flags: AtFlags,
+        file: Option<Node>,
+    ) -> Checked<()> {
         stop(UNLINKING);
-        self.held(scope)?;
+        self.held(scope, self.phase)?;
         let [out, state, private, _, leaf, _, slot, _] = self.header.ids;
         let chain = ancestry(at.0)?;
         let inside = chain.windows(3).any(|it| it == [leaf, slot, out]);
@@ -340,7 +362,7 @@ impl Intent {
         if !inside && !named.iter().any(|it| chain.starts_with(it)) {
             return Err(lost());
         }
-        release(at.0, at.1, at.2, flags)
+        release(at, flags, file)
     }
 }
 

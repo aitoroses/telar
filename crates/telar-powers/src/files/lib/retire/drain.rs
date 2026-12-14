@@ -14,6 +14,7 @@ use std::os::fd::OwnedFd;
 
 type Opened = (Pinned, Option<Pinned>);
 const SUBSTITUTED: RetireError = Conflict("another tree or tag stands in the private slot");
+const MOVED: RetireError = Deferred("the source path changed");
 
 #[derive(Debug)]
 pub(super) struct Work {
@@ -37,7 +38,7 @@ impl Work {
             .seen
             .chain
             .ends(&selection.scope.target.relative)?;
-        if let Err(err) = self.ready(selection, slot) {
+        if let Err(err) = self.ready(selection, slot, name) {
             return self.abort(err);
         }
         if renameat_with(&parent.0, name, &slot.0, TREE, RenameFlags::NOREPLACE).is_err() {
@@ -63,7 +64,7 @@ impl Work {
         found
     }
 
-    fn ready(&self, selection: &RetireSelection, slot: &Pinned) -> Checked<()> {
+    fn ready(&self, selection: &RetireSelection, slot: &Pinned, name: &str) -> Checked<()> {
         let authority = self.intent.authority(&self.scope)?;
         fsync(&authority.private).map_err(errno)?;
         let created = selection.seen.chain.private.is_none();
@@ -72,7 +73,26 @@ impl Work {
         if Node::of(&slot.0)? != slot.1 || !sorted_names(&slot.0)?.is_empty() {
             return Err(Deferred("the private slot changed"));
         }
-        self.intent.held(&self.scope).map(drop)
+        let ([.., leaf, tag, _, _], [mount, _]) =
+            (self.intent.header.ids, self.intent.header.mounts);
+        let source = open_dir(&self.parent()?.0, OsStr::new(name), mount)?;
+        let source = source.filter(|it| it.1.ident == leaf).ok_or(MOVED)?;
+        if open_tag(&source.0, mount)?.1.ident != tag {
+            return Err(MOVED);
+        }
+        self.intent.held(&self.scope, PREPARED).map(drop)
+    }
+
+    fn parent(&self) -> Checked<Pinned> {
+        let ([.., parent_id, _, _, _, _], [mount, _]) =
+            (self.intent.header.ids, self.intent.header.mounts);
+        let mut parent = open_root(&self.scope.out)?;
+        let relative = &self.scope.target.relative;
+        let dirs = relative.rsplit_once('/').map_or("", |(dirs, _)| dirs);
+        for part in dirs.split('/').filter(|part| !part.is_empty()) {
+            parent = open_dir(&parent.0, OsStr::new(part), mount)?.ok_or(MOVED)?;
+        }
+        (parent.1.ident == parent_id).then_some(parent).ok_or(MOVED)
     }
 
     pub(super) fn finish(mut self) -> Reclaimed {
@@ -122,20 +142,9 @@ impl Work {
 
     fn promote(&mut self) -> Checked<()> {
         let authority = self.intent.authority(&self.scope)?;
-        let ([.., parent_id, _, _, _, _], [mount, _]) =
-            (self.intent.header.ids, self.intent.header.mounts);
         let (slot, tree) = self.open(&authority)?;
         self.tagged(tree)?;
-        let mut parent = open_root(&self.scope.out)?;
-        let relative = &self.scope.target.relative;
-        let dirs = relative.rsplit_once('/').map_or("", |(dirs, _)| dirs);
-        for part in dirs.split('/').filter(|part| !part.is_empty()) {
-            let next = open_dir(&parent.0, OsStr::new(part), mount)?;
-            parent = next.ok_or(Deferred("the parent chain changed"))?;
-        }
-        if parent.1.ident != parent_id {
-            return Err(Deferred("the parent chain changed"));
-        }
+        let parent = self.parent()?;
         fsync(&parent.0)
             .and_then(|()| fsync(&slot.0))
             .map_err(errno)?;
@@ -184,13 +193,17 @@ impl Work {
                 let tag = Some(open_tag(&tree, mount)?.1).filter(|it| it.ident == tag_id);
                 let tag = tag.ok_or(Deferred("another tag stands in the drained tree"))?;
                 let total = removed.checked_add(tag.size).ok_or(OVERFLOW)?;
-                self.unlink((&tree, OsStr::new(TAG), tag_id), AtFlags::empty())?;
+                self.unlink(
+                    (&tree, OsStr::new(TAG), tag_id),
+                    AtFlags::empty(),
+                    Some(tag),
+                )?;
                 *removed = total;
                 fsync(&tree).map_err(errno)?;
             }
             drop(tree);
             let at = (&slot.0, OsStr::new(TREE), leaf_id);
-            self.unlink(at, AtFlags::REMOVEDIR)?;
+            self.unlink(at, AtFlags::REMOVEDIR, None)?;
         }
         fsync(&slot.0).map_err(errno)?;
         self.intent.advance(&self.scope, COMPLETE).map(drop)
@@ -205,16 +218,20 @@ impl Work {
                 return Err(Deferred("the private slot is not empty"));
             }
             let at = (&authority.out, name.as_os_str(), slot_id);
-            self.unlink(at, AtFlags::REMOVEDIR)?;
+            self.unlink(at, AtFlags::REMOVEDIR, None)?;
         }
         fsync(&authority.out).map_err(errno)?;
         let (name, [.., intent_id]) = (intent_name(&self.scope.target.operation, "intent"), ids);
-        self.unlink((&authority.private, &name, intent_id), AtFlags::empty())?;
+        self.unlink(
+            (&authority.private, &name, intent_id),
+            AtFlags::empty(),
+            None,
+        )?;
         fsync(&authority.private).map_err(errno)
     }
 
-    fn unlink(&self, at: Entry<'_>, flags: AtFlags) -> Checked<()> {
-        self.intent.unlink(&self.scope, at, flags)
+    fn unlink(&self, at: Entry<'_>, flags: AtFlags, file: Option<Node>) -> Checked<()> {
+        self.intent.unlink(&self.scope, at, flags, file)
     }
 }
 
@@ -235,7 +252,7 @@ impl Drain<'_> {
                 fsync(&fd).map_err(errno)?;
                 drop(fd);
                 let dir = stack.last().map_or(top, |frame| &frame.0);
-                self.remove((dir, &name, ident), AtFlags::REMOVEDIR, 0)?;
+                self.remove((dir, &name, ident), AtFlags::REMOVEDIR, None)?;
             } else {
                 return Ok(());
             }
@@ -260,16 +277,17 @@ impl Drain<'_> {
             return Ok(Some(Frame(fd, node.ident, name, names)));
         }
         if node.ident != self.tag {
-            self.remove((dir, &name, node.ident), AtFlags::empty(), node.size)?;
+            self.remove((dir, &name, node.ident), AtFlags::empty(), Some(node))?;
             let count = self.unlinked.entry(node.ident).or_default();
             *count = count.saturating_add(1);
         }
         Ok(None)
     }
 
-    fn remove(&mut self, at: Entry<'_>, flags: AtFlags, size: u64) -> Checked<()> {
+    fn remove(&mut self, at: Entry<'_>, flags: AtFlags, file: Option<Node>) -> Checked<()> {
+        let size = file.map_or(0, |it| it.size);
         let total = self.removed.checked_add(size).ok_or(OVERFLOW)?;
-        self.work.unlink(at, flags)?;
+        self.work.unlink(at, flags, file)?;
         *self.removed = total;
         Ok(())
     }

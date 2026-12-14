@@ -1,7 +1,8 @@
 use super::super::census::{Census, Node, Pinned, open_dir, open_tag};
 use super::super::drain::Work;
 use super::super::intent::{
-    COMPLETE, DETACHED, DRAINED, HOOKS, PREPARED, RECHECKED, RECOVERED, UNLINKING, frame, lookup,
+    ADVANCING, COMPLETE, DETACHED, DRAINED, HOOKS, PREPARED, PUBLISHING, RECHECKED, RECOVERED,
+    UNLINKING, frame, lookup,
 };
 use super::super::{FilesPower, Reclaimed, RetireError, RetireScope, RetireTarget};
 use crate::process::ProcessPower;
@@ -24,6 +25,7 @@ type Snapshot = Vec<(PathBuf, u64, Vec<u8>)>;
 type Replace = fn(Vec<u8>) -> Vec<u8>;
 type Surveyed = (Census, Pinned, Node);
 type Append = (u8, fn(&Fx) -> u64, u64);
+type Change = fn(&Path);
 type Stop = (&'static str, fn(&Fx, &mut Work) -> u64, u64);
 
 const REPLACEMENTS: [Replace; 2] = [|_| b"unrelated".to_vec(), |good| good];
@@ -770,5 +772,186 @@ fn retire_b_substitution_drain_after_the_census_stops_before_the_next_unlink() {
     fs::rename(aside, fx.intent()).unwrap();
     drop((work, tree));
     assert_eq!(fx.scope.recover(), Ok(complete(7 + TAG)));
+    fx.assert_finished();
+}
+
+fn last_phase(fx: &Fx) -> u8 {
+    let record = fs::read(fx.intent()).unwrap();
+    record.iter().rev().nth(8).copied().unwrap()
+}
+
+fn moved_prepared(fx: &Fx) {
+    let selection = fx.scope.select().unwrap();
+    let (work, slot) = selection.publish().unwrap();
+    let (parent, _, name) = selection.seen.chain.ends("a/cache").unwrap();
+    renameat_with(&parent.0, name, &slot.0, "tree", RenameFlags::NOREPLACE).unwrap();
+    drop((work, slot, selection));
+}
+
+#[test]
+fn retire_b_substitution_drain_publication_never_moves_a_rebound_staging_name() {
+    for point in [PREPARED, PUBLISHING] {
+        let fx = Fx::new(&format!("retire-b-staging-rebound-{point}"));
+        let private = fx.state.join("retire");
+        let (staging, aside) = (private.join("op1.staging"), private.join("op1.aside"));
+        hook(point, move || {
+            fs::rename(&staging, &aside).unwrap();
+            fs::write(&staging, "unrelated").is_err()
+        });
+        if point == PREPARED {
+            hook(PUBLISHING, || {
+                panic!("a rebound staging name reached publication")
+            });
+        }
+        assert!(fx.scope.select().unwrap().detach().is_err());
+        assert_eq!(fs::read(private.join("op1.staging")).unwrap(), b"unrelated");
+        assert!(!fx.intent().exists() && !fx.slot().exists(), "{point}");
+        assert!(fx.output.join("a/cache/sub/a.bin").exists());
+    }
+}
+
+#[test]
+fn retire_b_substitution_drain_detach_moves_only_the_selected_source() {
+    let changes: [Change; 2] = [
+        |out| fs::rename(out.join("a"), out.join("aside")).unwrap(),
+        |out| {
+            fs::rename(out.join("a/cache"), out.join("a/old")).unwrap();
+            fs::create_dir(out.join("a/cache")).unwrap();
+            fs::write(out.join("a/cache/CACHEDIR.TAG"), SIGNATURE).unwrap();
+        },
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        let fx = Fx::new(&format!("retire-b-source-{index}"));
+        let out = fx.output.to_path_buf();
+        hook(RECHECKED, move || {
+            change(&out);
+            false
+        });
+        let detached = fx.scope.select().unwrap().detach().map(drop);
+        assert!(
+            matches!(detached, Err(RetireError::Deferred(_))),
+            "{detached:?}"
+        );
+        assert!(!fx.slot().exists());
+        assert_eq!(fs::read_dir(fx.state.join("retire")).unwrap().count(), 0);
+        let kept = ["aside/cache/sub/a.bin", "a/old/sub/a.bin"][index];
+        assert!(fx.output.join(kept).exists(), "{kept}");
+    }
+}
+
+#[test]
+fn retire_b_interrupt_points_detached_needs_the_recorded_tree() {
+    let fx = Fx::new("retire-b-evidence-tree");
+    let (tree, aside) = (fx.slot().join("tree"), fx.output.join("tree-aside"));
+    hook(ADVANCING, move || fs::rename(&tree, &aside).is_err());
+    let detached = fx.scope.select().unwrap().detach().map(drop);
+    assert!(
+        matches!(detached, Err(RetireError::Deferred(_))),
+        "{detached:?}"
+    );
+    assert_eq!(last_phase(&fx), PREPARED);
+    fs::rename(fx.output.join("tree-aside"), fx.slot().join("tree")).unwrap();
+    assert_eq!(fx.scope.recover(), Ok(complete(CACHE)));
+    fx.assert_finished();
+
+    let fx = Fx::new("retire-b-evidence-other-tree");
+    let (slot, aside) = (fx.slot(), fx.output.join("tree-aside"));
+    hook(ADVANCING, move || {
+        fs::rename(slot.join("tree"), &aside).unwrap();
+        fs::create_dir(slot.join("tree")).unwrap();
+        fs::rename(aside.join("CACHEDIR.TAG"), slot.join("tree/CACHEDIR.TAG")).is_err()
+    });
+    let detached = fx.scope.select().unwrap().detach().map(drop);
+    assert!(
+        matches!(detached, Err(RetireError::Deferred(_))),
+        "{detached:?}"
+    );
+    assert_eq!(last_phase(&fx), PREPARED);
+    assert!(fx.output.join("tree-aside/sub/a.bin").exists());
+}
+
+#[test]
+fn retire_b_interrupt_points_detached_needs_its_tag_and_an_abort_an_empty_slot() {
+    let fx = Fx::new("retire-b-evidence-tag");
+    moved_prepared(&fx);
+    let (tag, aside) = (
+        fx.slot().join("tree/CACHEDIR.TAG"),
+        fx.output.join("tag-aside"),
+    );
+    let (from, to) = (tag.clone(), aside.clone());
+    hook(ADVANCING, move || fs::rename(&from, &to).is_err());
+    let recovered = fx.scope.recover();
+    assert!(
+        matches!(
+            recovered,
+            Ok(Reclaimed::Partial {
+                removed_bytes: 0,
+                ..
+            })
+        ),
+        "{recovered:?}"
+    );
+    assert_eq!(last_phase(&fx), PREPARED);
+    fs::rename(&aside, &tag).unwrap();
+    assert_eq!(fx.scope.recover(), Ok(complete(CACHE)));
+    fx.assert_finished();
+
+    let fx = Fx::new("retire-b-evidence-abort");
+    let entry = fx.slot().join("unrelated");
+    hook(RECHECKED, move || fs::write(&entry, "kept").is_err());
+    let detached = fx.scope.select().unwrap().detach().map(drop);
+    assert!(
+        matches!(detached, Err(RetireError::Deferred(_))),
+        "{detached:?}"
+    );
+    assert_eq!(last_phase(&fx), PREPARED);
+    assert_eq!(fs::read(fx.slot().join("unrelated")).unwrap(), b"kept");
+    assert!(fx.output.join("a/cache/sub/a.bin").exists());
+}
+
+#[test]
+fn retire_b_substitution_drain_changed_tag_or_entry_before_its_unlink_is_kept() {
+    let fx = Fx::new("retire-b-tag-in-place");
+    let live = fx.work();
+    let tag = fx.slot().join("tree/CACHEDIR.TAG");
+    let rewritten = tag.clone();
+    hook(UNLINKING, move || fs::write(&rewritten, "invalid").is_err());
+    let finished = live.finish();
+    assert!(
+        matches!(
+            finished,
+            Reclaimed::Partial {
+                removed_bytes: 0,
+                ..
+            }
+        ),
+        "{finished:?}"
+    );
+    assert!(fx.slot().join("tree/sub/a.bin").exists());
+    fs::write(&tag, SIGNATURE).unwrap();
+    assert_eq!(fx.scope.recover(), Ok(complete(CACHE)));
+    fx.assert_finished();
+
+    let fx = Fx::new("retire-b-grown-entry");
+    let live = fx.work();
+    let tree = fx.slot().join("tree");
+    let grown = tree.clone();
+    hook(UNLINKING, move || {
+        for file in ["sub/a.bin", "sub/deep/b.bin"] {
+            let mut bytes = fs::read(grown.join(file)).unwrap();
+            bytes.extend([3_u8; 41]);
+            fs::write(grown.join(file), bytes).unwrap();
+        }
+        false
+    });
+    let Reclaimed::Partial {
+        removed_bytes: 0,
+        error: RetireError::Conflict(_),
+    } = live.finish()
+    else {
+        panic!("a grown entry must be kept and not credited");
+    };
+    assert_eq!(fs::read(tree.join("sub/a.bin")).unwrap().len(), 61);
+    assert_eq!(fx.scope.recover(), Ok(complete(CACHE + 82)));
     fx.assert_finished();
 }
