@@ -572,6 +572,10 @@ impl Ui {
         Some(serde_json::from_slice(&line).unwrap())
     }
 
+    pub(crate) fn take_raw_buffered(&mut self) -> Vec<u8> {
+        mem::take(&mut self.buf)
+    }
+
     pub(crate) fn closed(&mut self, rig: &mut Rig) -> bool {
         while self.recv(rig).is_some() {}
         !self.pull()

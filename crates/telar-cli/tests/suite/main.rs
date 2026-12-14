@@ -35,6 +35,7 @@ mod conversation_kit;
 mod conversation_lifecycle;
 mod conversation_pairs;
 mod conversation_progress;
+mod conversation_proofs;
 mod conversation_register;
 mod conversation_requests;
 mod conversation_requests_host;

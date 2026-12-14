@@ -220,14 +220,21 @@ pub(super) fn pick_session_from(
     pick_session_from_in_scope(cfg, t, (sid, role), state, SessionScope::Settled)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HolderPresence {
+    Empty,
+    Present,
+}
+
 fn in_flight_session(
     profiles: &[ProfileConfig],
     state: Option<&SeatRunnerState>,
     scope: SessionScope,
-    has_holder: bool,
+    holder: HolderPresence,
 ) -> Option<(ProfileConfig, String)> {
     let st = state?;
-    let active = (scope == SessionScope::InFlight || st.active_pgid.is_some()) && !has_holder;
+    let active = (scope == SessionScope::InFlight || st.active_pgid.is_some())
+        && holder == HolderPresence::Empty;
     active
         .then(|| profiles.get(st.active_profile_index))
         .flatten()
@@ -258,9 +265,15 @@ fn pick_session_from_in_scope(
             .map(NonEmptyString::as_str)
     };
     let Some(session) = value("ref") else {
-        let has_holder =
-            value("runner").is_some() || value("runtime").is_some() || value("account").is_some();
-        return in_flight_session(&profiles, state, scope, has_holder)
+        let holder = if value("runner").is_some()
+            || value("runtime").is_some()
+            || value("account").is_some()
+        {
+            HolderPresence::Present
+        } else {
+            HolderPresence::Empty
+        };
+        return in_flight_session(profiles, state, scope, holder)
             .ok_or_else(|| format!("NO_SESSION: {sid} has no session"));
     };
     let saved = state.map(|s| &s.profile_sessions);

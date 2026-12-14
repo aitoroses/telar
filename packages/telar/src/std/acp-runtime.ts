@@ -4,7 +4,7 @@ import type { StandardSchema } from "../standard-schema.js";
 import {
   type ClaudeMessage,
   claudeConversationItems,
-  claudeConversationStream,
+  claudeConversationReducer,
   claudeIntervalMessages,
   claudeSessionPath,
 } from "./claude-transcript.js";
@@ -414,12 +414,11 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
     if (!context || transcript === undefined) return undefined;
     return priceClaude(claudeIntervalMessages(transcript, session, { ...context, afterMs }), cfg);
   },
-  history({ session, cwd, transcript, state }) {
-    if (state !== undefined) {
-      const streamed = claudeConversationStream(transcript, session, cwd, state);
-      if (!streamed)
-        throw new RuntimeError("INVALID_HISTORY", "the Claude transcript is not valid");
-      return streamed;
+  history({ session, cwd, transcript, reducer }) {
+    if (reducer !== undefined) {
+      const reduced = claudeConversationReducer(transcript, session, cwd, reducer);
+      if (!reduced) throw new RuntimeError("INVALID_HISTORY", "the Claude transcript is not valid");
+      return reduced;
     }
     const items = claudeConversationItems(transcript, session, cwd);
     if (!items) throw new RuntimeError("INVALID_HISTORY", "the Claude transcript is not valid");

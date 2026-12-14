@@ -1,56 +1,42 @@
 use super::attach::{SessionScope, claimed_transcript, pick_session_in_scope, resume_meta};
-use super::attach_transcript::{Stable, Transcript, physical_dir};
+use super::attach_transcript::{Transcript, physical_dir};
 use super::config::HostConfig;
 use super::conversation_auth::{Binding, generation, nonce_hex};
-use super::conversation_endpoint::{Page, Paged, SnapshotSource, Upserts};
+use super::conversation_endpoint::{Paged, SnapshotSource, Upserts};
+use super::conversation_history_index::HistoryMetrics;
+use super::conversation_history_state::{OpenStep, ResumeStep, Stream, StreamPhase};
 use super::conversation_lifecycle::StreamOwner;
 use super::draft::OpenedTrail;
 use super::home::InstallationHome;
 use super::runner_impl::{InstallationWorld, RunnerRegistry};
 use core::mem;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use telar_core::protocol::{data_map_to_value, sha256_bytes_hex};
+use telar_core::protocol::data_map_to_value;
 use telar_core::seat::SeatId;
-use telar_powers::files::{FileDirty, FileIdentity};
 use telar_std::host::SeatRef;
 
 const MAX_DEMAND: usize = 16;
-const PAGE_BYTES: usize = 524_288;
-const READS: usize = 3;
-const MAX_BYTES: u64 = 67_108_864;
-const MAX_LOG: usize = 256;
 const MAX_DETACHED: usize = 32;
-const POLL: u32 = 50;
-const CHUNK_LINES: usize = 64;
-const CHUNK_BYTES: usize = 262_144;
-const UPSERT_TURN_BYTES: usize = 524_288;
-const UPSERT_TURN_ITEMS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Route {
-    generation: String,
-    profile: Value,
-    session: String,
-    cwd: String,
-    root: String,
-    path: String,
+pub(super) struct Route {
+    pub(super) generation: String,
+    pub(super) profile: Value,
+    pub(super) session: String,
+    pub(super) cwd: String,
+    pub(super) root: String,
+    pub(super) path: String,
 }
 
 type Installed = Arc<(HostConfig, InstallationHome)>;
 type Found = (Route, (u64, Installed));
 type StreamKey = (String, String);
 type FocusKey = (StreamKey, StreamOwner, String);
-type StreamProjection = (Vec<Value>, Vec<Value>, Value);
 
 fn stream_key(b: &Binding) -> StreamKey {
     (b.surface.clone(), b.seat.clone())
-}
-
-fn frame_bytes(binding: &Binding, request: &str, cursor: &Value, body: usize) -> usize {
-    let head = json!({ "format": "telar.conversation/1", "kind": "snapshot", "instance": binding.instance, "surface": binding.surface, "seat": binding.seat, "generation": binding.generation, "requestId": request, "cursor": cursor, "items": [], "complete": true });
-    head.to_string().len().saturating_add(body)
 }
 
 #[derive(Debug, Default)]
@@ -167,139 +153,13 @@ fn resolve(
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum QueueMode {
-    Enqueue,
-    SnapshotOnly,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StepProgress {
-    Done,
-    More,
-}
-
-enum ResumeOutcome {
-    Ready(Page),
-    Pending,
-    Fallback,
-}
-
-struct Stream {
-    owner: Option<StreamOwner>,
-    resuming: Option<(StreamOwner, u64)>,
-    route: Route,
-    version: u64,
-    epoch: String,
-    at: Transcript,
-    watch: Option<FileDirty>,
-    file: (FileIdentity, usize, String),
-    buffered: Option<Vec<u8>>,
-    proj_state: Value,
-    items: Vec<Value>,
-    pending: VecDeque<(Value, Value)>,
-    sent: u64,
-    log: VecDeque<Value>,
-    pages: (Vec<Page>, Option<Value>),
-    idle: u32,
-    touched: u64,
-}
-
-impl Stream {
-    fn cursor(&self, offset: u64) -> Value {
-        json!({ "epoch": self.epoch, "offset": offset })
-    }
-
-    fn base(&self) -> u64 {
-        self.sent
-            .saturating_sub(u64::try_from(self.log.len()).unwrap_or(u64::MAX))
-    }
-
-    fn offset_of(&self, from: &Value) -> Option<u64> {
-        (self.base()..=self.sent).find(|o| *from == self.cursor(*o))
-    }
-
-    fn apply_changes(&mut self, changes: Vec<Value>, mode: QueueMode) -> Option<()> {
-        for item in changes {
-            let id = item.get("id")?.clone();
-            let order: usize = serde_json::from_value(item.get("order")?.clone()).ok()?;
-            let len = self.items.len();
-            match self.items.get_mut(order) {
-                Some(slot) if slot.get("id") == Some(&id) => *slot = item.clone(),
-                None if order == len => self.items.push(item.clone()),
-                Some(_) | None => return None,
-            }
-            self.sent = self.sent.saturating_add(1);
-            self.log.push_back(id);
-            if mode == QueueMode::Enqueue {
-                self.pending.push_back((self.cursor(self.sent), item));
-            }
-        }
-        self.log.drain(..self.log.len().saturating_sub(MAX_LOG));
-        Some(())
-    }
-
-    fn pop_pending(&mut self) -> Upserts {
-        let mut out = Vec::new();
-        let mut bytes = 0_usize;
-        while out.len() < UPSERT_TURN_ITEMS {
-            let Some((_, next_item)) = self.pending.front() else {
-                break;
-            };
-            let est = next_item.to_string().len().saturating_add(256);
-            if !out.is_empty() && bytes.saturating_add(est) > UPSERT_TURN_BYTES {
-                break;
-            }
-            if let Some(pair) = self.pending.pop_front() {
-                bytes = bytes.saturating_add(est);
-                out.push(pair);
-            }
-        }
-        out
-    }
-
-    fn seal_buffered(&mut self) {
-        if let Some(buf) = self.buffered.take()
-            && let Some(prefix) = buf.get(..self.file.1)
-        {
-            self.file.2 = sha256_bytes_hex(prefix);
-        }
-    }
-
-    fn since(&self, binding: &Binding, request: &str, k: u64) -> Option<Page> {
-        let skip = usize::try_from(k.saturating_sub(self.base())).unwrap_or(self.log.len());
-        let ids: Vec<_> = self.log.iter().skip(skip).collect();
-        let keep = |i: &&Value| i.get("id").is_some_and(|x| ids.contains(&x));
-        let items: Vec<_> = self.items.iter().filter(keep).cloned().collect();
-        let (cursor, n) = (self.cursor(self.sent), items.len().saturating_sub(1));
-        let len: usize = items.iter().map(|i| i.to_string().len()).sum();
-        let p = Page {
-            cursor,
-            items,
-            complete: true,
-        };
-        (frame_bytes(binding, request, &p.cursor, len.saturating_add(n)) <= PAGE_BYTES).then_some(p)
-    }
-
-    fn pop(&mut self, owner: StreamOwner, generation: &str, from: &Value) -> Option<Page> {
-        let ok = self.owner == Some(owner)
-            && self.route.generation == generation
-            && self.watch.is_some()
-            && self.pages.1.as_ref() == Some(from);
-        let p = ok.then(|| self.pages.0.pop()).flatten()?;
-        self.pages.1 = (!p.complete).then(|| p.cursor.clone());
-        Some(p)
-    }
-}
-
 pub(super) struct NativeHistory {
     routes: Routes,
     world: Option<(u64, InstallationWorld)>,
     streams: BTreeMap<StreamKey, Stream>,
     focuses: BTreeMap<FocusKey, Stream>,
     clock: u64,
-    proj_calls: usize,
-    proj_bytes: usize,
+    metrics: HistoryMetrics,
 }
 
 impl NativeHistory {
@@ -310,14 +170,33 @@ impl NativeHistory {
             streams: BTreeMap::new(),
             focuses: BTreeMap::new(),
             clock: 0,
-            proj_calls: 0,
-            proj_bytes: 0,
+            metrics: HistoryMetrics {
+                proj_calls: 0,
+                proj_input_bytes: 0,
+                proj_state_bytes: 0,
+                proj_wire_bytes: 0,
+                key_visits: 0,
+                read_bytes: 0,
+                hash_bytes: 0,
+                worst_pump_bytes: 0,
+            },
         }
     }
 
     #[cfg(test)]
     pub(super) const fn proj_stats(&self) -> (usize, usize) {
-        (self.proj_calls, self.proj_bytes)
+        (self.metrics.proj_calls, self.metrics.proj_input_bytes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn metrics_snapshot(&self) -> (HistoryMetrics, usize) {
+        let retained: usize = self
+            .streams
+            .values()
+            .chain(self.focuses.values())
+            .map(Stream::retained_bytes)
+            .sum();
+        (self.metrics, retained)
     }
 
     const fn tick(&mut self) -> u64 {
@@ -359,237 +238,111 @@ impl NativeHistory {
         found
     }
 
-    fn project_stream(
+    fn ensure_world(
         &mut self,
-        route: &Route,
         (version, installed): (u64, Installed),
-        b: &[u8],
-        state: &Value,
-    ) -> Option<StreamProjection> {
-        let transcript = str::from_utf8(b).ok()?;
+    ) -> Option<&mut InstallationWorld> {
         if self.world.as_ref().is_none_or(|(v, _)| *v != version) {
             self.world = Some((
                 version,
                 InstallationWorld::open(&installed.0, &installed.1).ok()?,
             ));
         }
-        self.proj_calls = self.proj_calls.saturating_add(1);
-        self.proj_bytes = self.proj_bytes.saturating_add(b.len());
-        let (_, world) = self.world.as_mut()?;
-        let args = json!({
-            "runtime": route.profile.get("runtime"),
-            "profile": route.profile,
-            "session": route.session,
-            "context": { "cwd": route.cwd, "stream": true, "state": state },
-            "transcript": transcript
-        });
-        let out = world.exchange("runtime:history", args).ok()?;
-        let items = out.get("items")?.as_array()?.clone();
-        let changes = out.get("changes")?.as_array()?.clone();
-        let next_state = out.get("state").cloned().unwrap_or(Value::Null);
-        Some((items, changes, next_state))
+        self.world.as_mut().map(|(_, w)| w)
     }
 
-    fn cut(binding: &Binding, request: &str, epoch: &str, items: &[Value]) -> Option<Vec<Page>> {
-        let mut pages: Vec<Page> = Vec::new();
-        let mut size = 0_usize;
-        for (n, item) in items.iter().enumerate() {
-            let len = item.to_string().len();
-            let cursor = json!({ "epoch": epoch, "offset": n.saturating_add(1) });
-            let tail = usize::from(n.saturating_add(1) < items.len());
-            if frame_bytes(binding, request, &cursor, tail.saturating_add(len)) > PAGE_BYTES {
-                return None;
-            }
-            let sep = usize::from(size > 0);
-            let next = len.saturating_add(size).saturating_add(sep);
-            if pages.is_empty()
-                || frame_bytes(binding, request, &cursor, tail.saturating_add(next)) > PAGE_BYTES
-            {
-                pages.push(Page {
-                    cursor: Value::Null,
-                    items: Vec::new(),
-                    complete: false,
-                });
-                size = 0;
-            }
-            size = if size == 0 { len } else { next };
-            let page = pages.last_mut()?;
-            page.items.push(item.clone());
-            page.cursor = cursor;
-        }
-        if pages.is_empty() {
-            let cursor = json!({ "epoch": epoch, "offset": 0 });
-            (frame_bytes(binding, request, &cursor, 0) <= PAGE_BYTES).then_some(())?;
-            pages.push(Page {
-                cursor,
-                items: Vec::new(),
-                complete: false,
-            });
-        }
-        if let Some(last) = pages.last_mut() {
-            last.complete = true;
-        }
-        pages.reverse();
-        Some(pages)
-    }
-
-    fn open(
-        &mut self,
-        binding: &Binding,
-        owner: StreamOwner,
-        request: &str,
-        (route, inst): Found,
-    ) -> Option<(Page, Stream)> {
-        let at = Transcript::locate(&route.root, &route.path)?;
-        let watch = at.watch()?;
-        let read = read_complete(&at, &watch)?;
-        let (items, _, proj_state) =
-            self.project_stream(&route, inst.clone(), &read.bytes, &Value::Null)?;
-        let epoch = nonce_hex().ok()?;
-        let mut pages = Self::cut(binding, request, &epoch, &items)?;
-        let first = pages.pop()?;
-        let stream = Stream {
-            owner: Some(owner),
-            resuming: None,
-            route,
-            version: inst.0,
-            epoch,
-            at,
-            watch: Some(watch),
-            file: (read.id, read.bytes.len(), sha256_bytes_hex(&read.bytes)),
-            buffered: None,
-            proj_state,
-            sent: u64::try_from(items.len()).ok()?,
-            log: VecDeque::new(),
-            items,
-            pending: VecDeque::new(),
-            pages: (pages, (!first.complete).then(|| first.cursor.clone())),
-            idle: POLL,
-            touched: self.tick(),
-        };
-        Some((first, stream))
-    }
-
-    fn start(
-        &mut self,
-        binding: &Binding,
-        owner: StreamOwner,
-        request: &str,
-    ) -> Result<(Page, Stream), Paged> {
-        let found = self.route(binding)?;
-        self.open(binding, owner, request, found)
-            .ok_or(Paged::Unavailable)
-    }
-
-    fn resume(
-        &mut self,
-        binding: &Binding,
-        owner: StreamOwner,
-        request: &str,
-        from: &Value,
-    ) -> ResumeOutcome {
-        let k = stream_key(binding);
-        let Some(mut s) = self.streams.remove(&k) else {
-            return ResumeOutcome::Fallback;
-        };
-        let resuming_mine = s.resuming.is_some_and(|(o, _)| o == owner);
-        if s.owner.is_some() || (!resuming_mine && (s.watch.is_some() || s.resuming.is_some())) {
-            self.streams.insert(k, s);
-            return ResumeOutcome::Fallback;
-        }
+    fn step_existing_open(&mut self, binding: &Binding, k: StreamKey, mut s: Stream) -> Paged {
         if s.route.generation != binding.generation || !self.route_matches(binding, &s.route) {
-            return ResumeOutcome::Fallback;
+            return Paged::Unavailable;
         }
         let Some(inst) = self.inst(s.version) else {
-            return ResumeOutcome::Fallback;
+            return Paged::Unavailable;
         };
-        if !resuming_mine {
-            if !self.begin_resume(&mut s, owner, from, &inst) {
-                return ResumeOutcome::Fallback;
-            }
-            if s.buffered.is_some() {
+        let mut metrics = self.metrics;
+        let step = self
+            .ensure_world(inst)
+            .map_or(OpenStep::Failed, |w| s.step_open(binding, w, &mut metrics));
+        self.metrics = metrics;
+        match step {
+            OpenStep::Ready(first) => {
                 self.streams.insert(k, s);
-                return ResumeOutcome::Pending;
+                self.evict();
+                Paged::Ready(first)
             }
-        }
-        let Some((_, from_off)) = s.resuming else {
-            return ResumeOutcome::Fallback;
-        };
-        if s.buffered.is_some() {
-            match self.step_buffered(&mut s, &inst, QueueMode::SnapshotOnly) {
-                Some(StepProgress::More) => {
-                    self.streams.insert(k, s);
-                    return ResumeOutcome::Pending;
-                }
-                Some(StepProgress::Done) => {}
-                None => return ResumeOutcome::Fallback,
+            OpenStep::Pending => {
+                self.streams.insert(k, s);
+                Paged::Pending
             }
+            OpenStep::Failed => Paged::Unavailable,
         }
-        let Some(page) = (from_off >= s.base())
-            .then(|| s.since(binding, request, from_off))
-            .flatten()
-        else {
-            return ResumeOutcome::Fallback;
-        };
-        (s.owner, s.resuming, s.idle, s.touched) = (Some(owner), None, POLL, self.tick());
-        self.streams.insert(k, s);
-        ResumeOutcome::Ready(page)
     }
 
-    fn begin_resume(
+    fn step_resume_entry(
         &mut self,
-        s: &mut Stream,
+        binding: &Binding,
         owner: StreamOwner,
+        request: &str,
         from: &Value,
-        inst: &(u64, Installed),
-    ) -> bool {
-        let Some(from_off) = s.offset_of(from) else {
-            return false;
+    ) -> ResumeStep {
+        let k = stream_key(binding);
+        let Some(mut s) = self.streams.remove(&k) else {
+            return ResumeStep::Fallback;
         };
-        let Some(watch) = s.at.watch() else {
-            return false;
-        };
-        let Some(read) = check_read(s, &watch) else {
-            return false;
-        };
-        let Some(prefix) = read.bytes.get(..s.file.1) else {
-            return false;
-        };
-        let Some((items, _, proj_state)) =
-            self.project_stream(&s.route, inst.clone(), prefix, &Value::Null)
-        else {
-            return false;
-        };
-        s.items = items;
-        s.proj_state = proj_state;
-        s.watch = Some(watch);
-        s.resuming = Some((owner, from_off));
-        if read.bytes.len() > s.file.1 {
-            s.buffered = Some(read.bytes);
+        let mine = s.is_resuming_owner(owner);
+        if s.owner.is_some() || (!mine && !s.is_detached()) {
+            self.streams.insert(k, s);
+            return ResumeStep::Fallback;
         }
-        true
+        if s.route.generation != binding.generation || !self.route_matches(binding, &s.route) {
+            return ResumeStep::Fallback;
+        }
+        let Some(inst) = self.inst(s.version) else {
+            return ResumeStep::Fallback;
+        };
+        if !mine && !s.begin_resume(owner, request, from) {
+            return ResumeStep::Fallback;
+        }
+        let touched = self.tick();
+        let mut metrics = self.metrics;
+        let step = self.ensure_world(inst).map_or(ResumeStep::Fallback, |w| {
+            s.step_resume(binding, w, &mut metrics, touched)
+        });
+        self.metrics = metrics;
+        match step {
+            ResumeStep::Ready(page) => {
+                self.streams.insert(k, s);
+                ResumeStep::Ready(page)
+            }
+            ResumeStep::Pending => {
+                self.streams.insert(k, s);
+                ResumeStep::Pending
+            }
+            ResumeStep::Fallback => ResumeStep::Fallback,
+        }
     }
 
-    fn step_buffered(
+    fn start_open(
         &mut self,
-        s: &mut Stream,
-        inst: &(u64, Installed),
-        mode: QueueMode,
-    ) -> Option<StepProgress> {
-        let buf = s.buffered.take()?;
-        let cut = next_chunk_cut(&buf, s.file.1)?;
-        let chunk = buf.get(s.file.1..cut)?;
-        let (_, changes, next_state) =
-            self.project_stream(&s.route, inst.clone(), chunk, &s.proj_state)?;
-        s.apply_changes(changes, mode)?;
-        s.proj_state = next_state;
-        s.file.1 = cut;
-        if cut >= buf.len() {
-            s.file.2 = sha256_bytes_hex(&buf);
-            Some(StepProgress::Done)
-        } else {
-            s.buffered = Some(buf);
-            Some(StepProgress::More)
+        binding: &Binding,
+        owner: StreamOwner,
+        request: &str,
+    ) -> Result<(OpenStep, Stream), Paged> {
+        let (route, inst) = self.route(binding)?;
+        let epoch = nonce_hex().map_err(|_err| Paged::Unavailable)?;
+        let touched = self.tick();
+        let Some(mut s) =
+            Stream::begin_open(owner, route, (inst.0, touched), (epoch, request.to_owned()))
+        else {
+            return Err(Paged::Unavailable);
+        };
+        let mut metrics = self.metrics;
+        let step = self
+            .ensure_world(inst)
+            .map_or(OpenStep::Failed, |w| s.step_open(binding, w, &mut metrics));
+        self.metrics = metrics;
+        match step {
+            OpenStep::Failed => Err(Paged::Unavailable),
+            other @ (OpenStep::Ready(_) | OpenStep::Pending) => Ok((other, s)),
         }
     }
 
@@ -599,68 +352,42 @@ impl NativeHistory {
         self.focuses.retain(|_, x| x.version == ver);
         self.streams.retain(|(_, s), x| {
             let r = m.routes.get(s).and_then(Option::as_ref);
-            x.owner.is_some()
-                || x.resuming.is_some()
+            !x.is_detached()
                 || x.version == ver && r.is_some_and(|r| r.generation == x.route.generation)
         });
         drop(m);
-        while self
-            .streams
-            .values()
-            .filter(|s| s.owner.is_none() && s.resuming.is_none())
-            .count()
-            > MAX_DETACHED
-        {
-            let old = self
-                .streams
-                .iter()
-                .filter(|(_, s)| s.owner.is_none() && s.resuming.is_none());
+        while self.streams.values().filter(|s| s.is_detached()).count() > MAX_DETACHED {
+            let old = self.streams.iter().filter(|(_, s)| s.is_detached());
             if let Some(k) = old.min_by_key(|(_, s)| s.touched).map(|(k, _)| k.clone()) {
                 self.streams.remove(&k);
             }
         }
     }
-}
 
-fn next_chunk_cut(bytes: &[u8], start: usize) -> Option<usize> {
-    let tail = bytes.get(start..)?;
-    let mut lines = 0_usize;
-    let mut cut = None;
-    for (idx, b) in tail.iter().enumerate() {
-        if *b == b'\n' {
-            lines = lines.saturating_add(1);
-            let next = start.saturating_add(idx).saturating_add(1);
-            cut = Some(next);
-            if lines >= CHUNK_LINES || idx.saturating_add(1) >= CHUNK_BYTES {
-                break;
+    fn step_existing_focus(&mut self, binding: &Binding, fkey: FocusKey, mut s: Stream) -> Paged {
+        if s.route.generation != binding.generation || !self.route_matches(binding, &s.route) {
+            return Paged::Unavailable;
+        }
+        let Some(inst) = self.inst(s.version) else {
+            return Paged::Unavailable;
+        };
+        let mut metrics = self.metrics;
+        let step = self
+            .ensure_world(inst)
+            .map_or(OpenStep::Failed, |w| s.step_open(binding, w, &mut metrics));
+        self.metrics = metrics;
+        match step {
+            OpenStep::Ready(first) => {
+                self.focuses.insert(fkey, s);
+                Paged::Ready(first)
             }
+            OpenStep::Pending => {
+                self.focuses.insert(fkey, s);
+                Paged::Pending
+            }
+            OpenStep::Failed => Paged::Unavailable,
         }
     }
-    cut
-}
-
-fn check_read(s: &Stream, watch: &FileDirty) -> Option<Stable> {
-    let read = read_complete(&s.at, watch).filter(|r| r.id == s.file.0)?;
-    (sha256_bytes_hex(read.bytes.get(..s.file.1)?) == s.file.2).then_some(read)
-}
-
-fn read_complete(at: &Transcript, watch: &FileDirty) -> Option<Stable> {
-    let mut text = None;
-    for attempt in 0..READS {
-        let _was = watch.take();
-        let mut stable = at.read(MAX_BYTES)?;
-        let end = stable
-            .bytes
-            .iter()
-            .rposition(|b| *b == b'\n')
-            .map_or(0, |i| i.saturating_add(1));
-        stable.bytes.truncate(end);
-        text = Some(stable);
-        if attempt.saturating_add(1) < READS && !watch.take() {
-            break;
-        }
-    }
-    text
 }
 
 impl SnapshotSource for NativeHistory {
@@ -671,23 +398,37 @@ impl SnapshotSource for NativeHistory {
         request: &str,
         from: Option<&Value>,
     ) -> Paged {
+        let k = stream_key(binding);
+        if self.streams.get(&k).is_some_and(|s| {
+            s.owner == Some(owner) && matches!(s.phase, StreamPhase::Opening { .. })
+        }) && let Some(s) = self.streams.remove(&k)
+        {
+            return self.step_existing_open(binding, k, s);
+        }
         if let Some(c) = from {
-            match self.resume(binding, owner, request, c) {
-                ResumeOutcome::Ready(page) => return Paged::Ready(page),
-                ResumeOutcome::Pending => return Paged::Pending,
-                ResumeOutcome::Fallback => {}
+            match self.step_resume_entry(binding, owner, request, c) {
+                ResumeStep::Ready(page) => return Paged::Ready(page),
+                ResumeStep::Pending => return Paged::Pending,
+                ResumeStep::Fallback => {}
             }
         }
-        let k = stream_key(binding);
-        let (first, s) = match self.start(binding, owner, request) {
-            Ok(v) => v,
-            Err(p) => return p,
-        };
-        self.focuses
-            .retain(|(fk, fowner, _), _| *fk != k || *fowner != owner);
-        self.streams.insert(k, s);
-        self.evict();
-        Paged::Ready(first)
+        match self.start_open(binding, owner, request) {
+            Ok((OpenStep::Ready(first), s)) => {
+                self.focuses
+                    .retain(|(fk, fowner, _), _| *fk != k || *fowner != owner);
+                self.streams.insert(k, s);
+                self.evict();
+                Paged::Ready(first)
+            }
+            Ok((OpenStep::Pending, s)) => {
+                self.focuses
+                    .retain(|(fk, fowner, _), _| *fk != k || *fowner != owner);
+                self.streams.insert(k, s);
+                Paged::Pending
+            }
+            Ok((OpenStep::Failed, _)) => Paged::Unavailable,
+            Err(p) => p,
+        }
     }
 
     fn focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> Paged {
@@ -699,12 +440,22 @@ impl SnapshotSource for NativeHistory {
         if !owns {
             return Paged::Unavailable;
         }
-        let (first, s) = match self.start(binding, owner, request) {
-            Ok(v) => v,
-            Err(p) => return p,
-        };
-        self.focuses.insert((k, owner, request.to_owned()), s);
-        Paged::Ready(first)
+        let fkey = (k, owner, request.to_owned());
+        if let Some(existing) = self.focuses.remove(&fkey) {
+            return self.step_existing_focus(binding, fkey, existing);
+        }
+        match self.start_open(binding, owner, request) {
+            Ok((OpenStep::Ready(first), s)) => {
+                self.focuses.insert(fkey, s);
+                Paged::Ready(first)
+            }
+            Ok((OpenStep::Pending, s)) => {
+                self.focuses.insert(fkey, s);
+                Paged::Pending
+            }
+            Ok((OpenStep::Failed, _)) => Paged::Unavailable,
+            Err(p) => p,
+        }
     }
 
     fn next(&mut self, binding: &Binding, owner: StreamOwner, from: &Value) -> Paged {
@@ -712,14 +463,14 @@ impl SnapshotSource for NativeHistory {
         let ver = lock(&self.routes).version;
         let f = self.focuses.iter_mut().find_map(|((fk, fowner, _), s)| {
             (*fk == k && *fowner == owner && s.version == ver)
-                .then(|| s.pop(owner, g, from))
+                .then(|| s.pop_page(owner, g, from))
                 .flatten()
         });
         f.or_else(|| {
             self.streams
                 .get_mut(&k)
                 .filter(|s| s.version == ver)
-                .and_then(|s| s.pop(owner, g, from))
+                .and_then(|s| s.pop_page(owner, g, from))
         })
         .map_or(Paged::Unavailable, Paged::Ready)
     }
@@ -733,10 +484,13 @@ impl SnapshotSource for NativeHistory {
         if !owns {
             return false;
         }
-        let Some(stream) = self.focuses.remove(&(k.clone(), owner, request.to_owned())) else {
+        let Some(mut stream) = self.focuses.remove(&(k.clone(), owner, request.to_owned())) else {
             return false;
         };
         if stream.route.generation != binding.generation || stream.version != ver {
+            return false;
+        }
+        if !stream.revalidate_witness(&mut self.metrics) {
             return false;
         }
         self.streams.insert(k, stream);
@@ -752,64 +506,105 @@ impl SnapshotSource for NativeHistory {
     fn changes(&mut self, binding: &Binding, owner: StreamOwner) -> Option<Upserts> {
         let k = stream_key(binding);
         let matches = self.streams.get(&k).is_some_and(|s| {
-            s.owner == Some(owner) && s.route.generation == binding.generation && s.watch.is_some()
+            s.owner == Some(owner)
+                && s.route.generation == binding.generation
+                && s.watch.is_some()
+                && matches!(s.phase, StreamPhase::Live | StreamPhase::Rebuilding(_))
         });
         if !matches {
             return None;
         }
         let mut s = self.streams.remove(&k)?;
+        if !self.route_matches(binding, &s.route) {
+            return None;
+        }
         let inst = self.inst(s.version)?;
-        s.pages = (Vec::new(), None);
-        let woke = s.watch.as_ref().is_some_and(FileDirty::take);
-        s.idle = s.idle.saturating_add(1);
-        if s.buffered.is_none() && s.pending.is_empty() && (woke || s.idle >= POLL) {
-            s.idle = 0;
-            let read = check_read(&s, s.watch.as_ref()?)?;
-            if read.bytes.len() > s.file.1 {
-                s.buffered = Some(read.bytes);
-            }
-        }
-        if s.buffered.is_some() && s.pending.len() < UPSERT_TURN_ITEMS {
-            let _ = self.step_buffered(&mut s, &inst, QueueMode::Enqueue)?;
-        }
-        let out = s.pop_pending();
-        if !s.pending.is_empty() || s.buffered.is_some() {
-            s.idle = POLL;
-        }
+        let mut metrics = self.metrics;
+        let out = self
+            .ensure_world(inst)
+            .and_then(|w| s.step_tail(w, &mut metrics));
+        self.metrics = metrics;
+        let out = out?;
         self.streams.insert(k, s);
         Some(out)
     }
 
     fn has_pending_work(&self, binding: &Binding, owner: StreamOwner) -> bool {
-        self.streams.get(&stream_key(binding)).is_some_and(|s| {
-            let mine = s.owner == Some(owner) || s.resuming.is_some_and(|(o, _)| o == owner);
-            mine && s.route.generation == binding.generation
-                && (!s.pending.is_empty() || s.buffered.is_some())
-        })
+        let k = stream_key(binding);
+        let stream_busy = self.streams.get(&k).is_some_and(|s| {
+            let mine = s.owner == Some(owner) || s.is_resuming_owner(owner);
+            mine && s.route.generation == binding.generation && s.has_pending_work()
+        });
+        let focus_busy = self.focuses.iter().any(|((fk, f_owner, _), s)| {
+            *fk == k
+                && *f_owner == owner
+                && s.route.generation == binding.generation
+                && s.has_pending_work()
+        });
+        stream_busy || focus_busy
+    }
+
+    fn revalidate_before_send(
+        &mut self,
+        binding: &Binding,
+        owner: StreamOwner,
+        focus_req: Option<&str>,
+    ) -> bool {
+        let k = stream_key(binding);
+        let ver = lock(&self.routes).version;
+        if let Some(req) = focus_req {
+            let fkey = (k, owner, req.to_owned());
+            let Some(mut s) = self.focuses.remove(&fkey) else {
+                return true;
+            };
+            let ok = s.version == ver
+                && s.route.generation == binding.generation
+                && self.route_matches(binding, &s.route)
+                && s.revalidate_witness(&mut self.metrics);
+            self.focuses.insert(fkey, s);
+            return ok;
+        }
+        let Some(mut s) = self.streams.remove(&k) else {
+            return true;
+        };
+        if s.owner != Some(owner) || s.route.generation != binding.generation {
+            self.streams.insert(k, s);
+            return true;
+        }
+        let ok = s.version == ver
+            && self.route_matches(binding, &s.route)
+            && s.revalidate_witness(&mut self.metrics);
+        self.streams.insert(k, s);
+        ok
     }
 
     fn release(&mut self, binding: &Binding, owner: StreamOwner) {
         let (k, touched) = (stream_key(binding), self.tick());
         self.focuses
             .retain(|(fk, fowner, _), _| *fk != k || *fowner != owner);
+        let drop_uncommitted = self.streams.get(&k).is_some_and(|s| {
+            s.owner == Some(owner)
+                && s.route.generation == binding.generation
+                && matches!(s.phase, StreamPhase::Opening { .. })
+        });
+        if drop_uncommitted {
+            self.streams.remove(&k);
+            return;
+        }
         if let Some(s) = self.streams.get_mut(&k)
-            && (s.owner == Some(owner) || s.resuming.is_some_and(|(o, _)| o == owner))
+            && (s.owner == Some(owner) || s.is_resuming_owner(owner))
             && s.route.generation == binding.generation
         {
-            s.seal_buffered();
-            (s.owner, s.resuming, s.watch, s.touched, s.items, s.pages) =
-                (None, None, None, touched, Vec::new(), (Vec::new(), None));
-            s.proj_state = Value::Null;
-            s.pending.clear();
+            s.detach(touched);
         }
         self.evict();
     }
 
     fn prune_authority(&mut self, surfaces: &BTreeSet<String>, seats: &BTreeMap<String, String>) {
-        self.streams.retain(|(surface, seat), s| {
-            s.owner.is_some()
-                || s.resuming.is_some()
-                || (surfaces.contains(surface) && seats.get(seat) == Some(&s.route.generation))
-        });
+        let keep = |(surf, seat): &StreamKey, s: &Stream| {
+            surfaces.contains(surf) && seats.get(seat) == Some(&s.route.generation)
+        };
+        self.focuses.retain(|(k, _, _), s| keep(k, s));
+        self.streams.retain(|k, s| keep(k, s));
     }
 }

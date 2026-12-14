@@ -106,6 +106,13 @@ pub enum PeerProbe {
     Closed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerWrite {
+    Written(usize),
+    Pending,
+    Closed,
+}
+
 pub(super) fn io_err(err: &io::Error) -> FilesError {
     FilesError::Io {
         message: err.to_string(),
@@ -354,10 +361,16 @@ impl UnixPeer {
         })
     }
 
-    pub fn write_some(&mut self, buf: &[u8]) -> Result<usize, FilesError> {
+    pub fn write_some(&mut self, buf: &[u8]) -> Result<PeerWrite, FilesError> {
+        if buf.is_empty() {
+            return Ok(PeerWrite::Written(0));
+        }
         match self.stream.write(buf) {
-            Ok(n) => Ok(n),
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(0),
+            Ok(0) => Ok(PeerWrite::Closed),
+            Ok(n) => Ok(PeerWrite::Written(n)),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                Ok(PeerWrite::Pending)
+            }
             Err(e) => Err(io_err(&e)),
         }
     }

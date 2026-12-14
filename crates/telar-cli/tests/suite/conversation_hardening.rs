@@ -331,84 +331,92 @@ mod hardening_traces {
         );
     }
 
-    type CloseError<'a> = Option<(&'a str, Option<&'a str>)>;
-
-    fn check_close_error_frame(f: &Value, want_error: CloseError<'_>) {
-        let (code, req) = want_error.expect("unexpected error frame on revoke close");
-        assert_eq!(f["code"], json!(code));
-        if let Some(req) = req {
-            assert_eq!(f["requestId"], json!(req));
-        }
-    }
-
-    fn assert_contiguous_backpressured_close(received: &[Value], want_error: CloseError<'_>) {
-        let mut next_off = 2_u64;
-        let mut saw_error = false;
-        for f in received {
-            assert!(!saw_error, "frame leaked after terminal error: {f}");
-            match f["kind"].as_str() {
-                Some("upsert") => {
-                    assert_eq!(f["cursor"], json!({ "epoch": "e-reg", "offset": next_off }));
-                    next_off = next_off.saturating_add(1);
+    fn expected_bulk_stream(binding: &Value, count: usize, len: usize) -> Vec<u8> {
+        let payload = "p".repeat(len);
+        let mut out = Vec::new();
+        for i in 0..count {
+            let off = u64::try_from(i).unwrap().saturating_add(2);
+            let mut f = json!({
+                "format": "telar.conversation/1",
+                "kind": "upsert",
+                "cursor": { "epoch": "e-reg", "offset": off },
+                "item": {
+                    "id": format!("bulk-{i}"),
+                    "order": off,
+                    "revision": off,
+                    "role": "assistant",
+                    "text": payload
                 }
-                Some("error") => {
-                    check_close_error_frame(f, want_error);
-                    saw_error = true;
-                }
-                other => panic!("unexpected frame kind during backpressured close: {other:?}"),
+            });
+            for (k, v) in binding.as_object().unwrap() {
+                f[k] = v.clone();
             }
+            out.extend_from_slice(format!("{f}\n").as_bytes());
         }
-        assert!(
-            next_off < 26,
-            "all 24 queued upserts drained instead of cutting unstarted tail"
-        );
+        out
     }
 
-    fn drain_until_closed(
+    fn drain_raw_until_closed(
         ep: &mut ConversationEndpoint,
         clock: &SharedClock,
         ui: &mut Ui,
-    ) -> Vec<Value> {
-        let mut received = Vec::new();
+    ) -> Vec<u8> {
+        let mut raw = Vec::new();
         let mut still_open = true;
         for _ in 0..32 {
             let _ = ep.turn_clock(clock);
-            let (open, batch) = drain_now(ui);
-            received.extend(batch);
+            let (open, _) = ui.peek();
+            raw.extend_from_slice(&ui.take_raw_buffered());
             if !open {
                 still_open = false;
                 break;
             }
         }
         assert!(!still_open);
-        received
+        raw
     }
 
     fn verify_backpressured_close_kind(tag: &str, mode: &str) {
         let (_dir, _keys, mut ep, st, clock, mut ui) = setup_backpressure(tag);
+        let before_bulk = ep.counters().bytes_written;
+        drop(ui.take_raw_buffered());
         push_bulk_upserts(&st, 24, 65_536);
         let _ = ep.turn_clock(&clock);
+        let written_bulk =
+            usize::try_from(ep.counters().bytes_written.saturating_sub(before_bulk)).unwrap();
+        let full_stream = expected_bulk_stream(&ui.binding, 24, 65_536);
+        assert!(written_bulk < full_stream.len());
 
-        let want_err = match mode {
+        match mode {
             "revoke" => {
                 let mut withdrawn = authority("gen-1");
                 withdrawn.seats.clear();
                 ep.set_authority(withdrawn);
-                None
             }
             "malformed" => {
                 ui.send("{malformed");
-                Some(("INVALID_FRAME", None))
             }
             "gap" => {
                 ep.authority_gap();
-                Some(("CAPABILITY_UNAVAILABLE", Some("r-1")))
             }
             _ => panic!("unknown mode {mode}"),
-        };
+        }
         let _ = ep.turn_clock(&clock);
-        let received = drain_until_closed(&mut ep, &clock, &mut ui);
-        assert_contiguous_backpressured_close(&received, want_err);
+        let raw = drain_raw_until_closed(&mut ep, &clock, &mut ui);
+        let expected_prefix = full_stream[..written_bulk].to_vec();
+        let clean_boundary = expected_prefix.last().is_none_or(|b| *b == b'\n');
+        let mut expected = expected_prefix;
+        if clean_boundary && mode == "malformed" {
+            let err = ui.frame("error", &json!({ "code": "INVALID_FRAME" }));
+            expected.extend_from_slice(format!("{err}\n").as_bytes());
+        } else if clean_boundary && mode == "gap" {
+            let err = ui.frame(
+                "error",
+                &json!({ "code": "CAPABILITY_UNAVAILABLE", "requestId": "r-1" }),
+            );
+            expected.extend_from_slice(format!("{err}\n").as_bytes());
+        }
+        assert_eq!(raw, expected, "raw prefix mismatch for {mode}");
         assert_eq!(st.lock().unwrap().releases, 1);
         verify_fresh_stream_after_readd(&mut ep, &clock, &st);
     }

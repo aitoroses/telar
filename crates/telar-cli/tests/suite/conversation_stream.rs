@@ -89,8 +89,8 @@ mod stream_and_focus_traces {
         got
     }
 
-    fn verify_large_burst_draining_client() {
-        let (chat, host) = started("burst-80x60k", install_claude);
+    fn verify_burst_cadence(tag: &str, count: usize, payload_len: usize) {
+        let (chat, host) = started(tag, install_claude);
         let cwd = physical_work(&chat);
         let path = transcript(&chat, &cwd);
         fs::write(&path, format!("{}\n", user_row(&cwd, "u-init", "init"))).unwrap();
@@ -100,31 +100,32 @@ mod stream_and_focus_traces {
             &json!({ "requestId": "r-1", "cursor": snap["cursor"] }),
         );
 
-        let payload = "q".repeat(60_000);
+        let payload = "q".repeat(payload_len);
         let mut burst = String::new();
-        for i in 0..80_usize {
+        for i in 0..count {
             burst.push_str(&user_row(&cwd, &format!("big-{i}"), &payload));
             burst.push('\n');
         }
         append(&path, &burst);
 
-        for i in 0..80_u64 {
+        let count_u64 = u64::try_from(count).unwrap();
+        for i in 0..count_u64 {
             let u = ui.recv();
             assert_eq!(u["kind"], json!("upsert"), "failed at item {i}: {u}");
             assert_eq!(u["cursor"]["offset"], json!(i.saturating_add(2)));
             assert_eq!(u["item"]["id"], json!(format!("user:u:big-{i}:0")));
-            assert_eq!(u["item"]["text"].as_str().map(str::len), Some(60_000));
+            assert_eq!(u["item"]["text"].as_str().map(str::len), Some(payload_len));
         }
         append(&path, &format!("{}\n", user_row(&cwd, "u-after", "alive")));
         let tail = ui.recv();
         assert_eq!(tail["kind"], json!("upsert"));
-        assert_eq!(tail["cursor"]["offset"], json!(82));
+        assert_eq!(tail["cursor"]["offset"], json!(count_u64.saturating_add(2)));
         assert_eq!(tail["item"]["text"], json!("alive"));
         host.stop(&chat);
     }
 
     #[test]
-    fn lifecycle_trace_two_block_revisions_and_large_burst_draining_client() {
+    fn lifecycle_trace_two_block_revisions_batched_and_separate() {
         let batched = run_two_block_cadence("two-blk-batched", Cadence::Batched);
         let separate = run_two_block_cadence("two-blk-separate", Cadence::Separate);
         let expected = vec![
@@ -144,7 +145,16 @@ mod stream_and_focus_traces {
         ];
         assert_eq!(batched, expected);
         assert_eq!(separate, expected);
-        verify_large_burst_draining_client();
+    }
+
+    #[test]
+    fn lifecycle_trace_cadence_eighty_items_and_tail() {
+        verify_burst_cadence("burst-80-cadence", 80, 1_024);
+    }
+
+    #[test]
+    fn lifecycle_trace_sustained_four_mib_volume_draining_client() {
+        verify_burst_cadence("burst-4mib-vol", 16, 300_000);
     }
 
     fn drain_now(peer: &mut Ui) -> (bool, Vec<Value>) {

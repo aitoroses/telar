@@ -1,6 +1,11 @@
 use super::home::files_for_dir;
 use std::path::{Component, Path};
-use telar_powers::files::{EntryKind, FileDirty, FileIdentity, FilesError, FilesPower};
+use telar_powers::files::{EntryKind, FileDirty, FileIdentity, FileStamp, FilesError, FilesPower};
+
+pub(super) struct StampedBytes {
+    pub(super) stamp: FileStamp,
+    pub(super) bytes: Vec<u8>,
+}
 
 pub(super) struct Stable {
     pub(super) id: FileIdentity,
@@ -48,6 +53,26 @@ impl Transcript {
 
     pub(super) fn watch(&self) -> Option<FileDirty> {
         self.files.watch_dirty(&self.rel).ok()
+    }
+
+    pub(super) fn stamp(&self) -> Option<FileStamp> {
+        self.files.regular_stamp(&self.rel).ok()
+    }
+
+    pub(super) fn read_range(
+        &self,
+        offset: u64,
+        max_len: usize,
+        max_file: u64,
+    ) -> Option<StampedBytes> {
+        let range = self
+            .files
+            .read_range_checked(&self.rel, offset, max_len, max_file)
+            .ok()?;
+        (range.pre == range.post).then_some(StampedBytes {
+            stamp: range.pre,
+            bytes: range.bytes,
+        })
     }
 
     pub(super) fn read(&self, max: u64) -> Option<Stable> {

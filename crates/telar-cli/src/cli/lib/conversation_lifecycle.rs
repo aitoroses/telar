@@ -1,10 +1,38 @@
 use super::conversation_auth::{Binding, Key, Purpose};
-use super::conversation_delivery::{FrameOwner, Peer};
+use super::conversation_delivery::{Peer, WitnessMode};
 use super::conversation_endpoint::{ConversationEndpoint, SnapshotSource};
 use super::conversation_host::Authority;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EndpointCounters {
+    pub ack_accepted: u64,
+    pub ack_refused: u64,
+    pub focus_committed: u64,
+    pub focus_aborted: u64,
+    pub focus_timed_out: u64,
+    pub writes_blocked_by_authority: u64,
+    pub bytes_written: u64,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SeamKind {
+    Stream,
+    Focus,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeliverySeamPoint {
+    AfterPreflight,
+    AfterLockedValidation,
+}
+
+#[cfg(test)]
+pub(super) type DeliverySeamHook = Arc<dyn Fn(DeliverySeamPoint, SeamKind, usize) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StreamOwner(pub u64);
@@ -244,6 +272,10 @@ pub(super) struct Proving {
 }
 
 pub(super) enum FocusPhase {
+    PendingSnapshot {
+        operator: u64,
+        request: String,
+    },
     Paging {
         operator: u64,
         request: String,
@@ -260,13 +292,17 @@ pub(super) enum FocusPhase {
 impl FocusPhase {
     pub(super) fn request(&self) -> &str {
         match self {
-            Self::Paging { request, .. } | Self::AwaitAck { request, .. } => request,
+            Self::PendingSnapshot { request, .. }
+            | Self::Paging { request, .. }
+            | Self::AwaitAck { request, .. } => request,
         }
     }
 
     pub(super) const fn operator(&self) -> u64 {
         match self {
-            Self::Paging { operator, .. } | Self::AwaitAck { operator, .. } => *operator,
+            Self::PendingSnapshot { operator, .. }
+            | Self::Paging { operator, .. }
+            | Self::AwaitAck { operator, .. } => *operator,
         }
     }
 }
@@ -400,6 +436,12 @@ pub(super) type Scoped<'a> = (Purpose, &'a Binding, &'a Key, AuthorityStamp);
 
 pub(super) enum StepAction {
     PendingRoute,
+    FocusPending {
+        binding: Binding,
+        owner: StreamOwner,
+        op_id: u64,
+        request: String,
+    },
     Page {
         binding: Binding,
         owner: StreamOwner,
@@ -413,6 +455,30 @@ pub(super) enum StepAction {
         owner: StreamOwner,
         request: String,
     },
+}
+
+fn next_focus_action(binding: &Binding, owner: StreamOwner, f: &FocusPhase) -> Option<StepAction> {
+    match f {
+        FocusPhase::PendingSnapshot { operator, request } => Some(StepAction::FocusPending {
+            binding: binding.clone(),
+            owner,
+            op_id: *operator,
+            request: request.clone(),
+        }),
+        FocusPhase::Paging {
+            operator,
+            request,
+            cursor,
+        } => Some(StepAction::Page {
+            binding: binding.clone(),
+            owner,
+            op_id: *operator,
+            request: request.clone(),
+            cursor: cursor.clone(),
+            kind: PageKind::Focus,
+        }),
+        FocusPhase::AwaitAck { .. } => None,
+    }
 }
 
 pub(super) fn next_step_action(peer: &Peer) -> Option<StepAction> {
@@ -442,27 +508,10 @@ pub(super) fn next_step_action(peer: &Peer) -> Option<StepAction> {
         }),
         ClientPhase::Ready {
             owner,
-            focus:
-                Some(FocusPhase::Paging {
-                    operator,
-                    request,
-                    cursor,
-                }),
+            focus: Some(f),
             ..
-        } => Some(StepAction::Page {
-            binding: c.binding.clone(),
-            owner: *owner,
-            op_id: *operator,
-            request: request.clone(),
-            cursor: cursor.clone(),
-            kind: PageKind::Focus,
-        }),
-        ClientPhase::Unregistered
-        | ClientPhase::AwaitAck { .. }
-        | ClientPhase::Ready {
-            focus: Some(FocusPhase::AwaitAck { .. }),
-            ..
-        } => None,
+        } => next_focus_action(&c.binding, *owner, f),
+        ClientPhase::Unregistered | ClientPhase::AwaitAck { .. } => None,
     }
 }
 
@@ -597,7 +646,7 @@ pub(super) fn clear_focus_slot(peer: &mut Peer, owner: StreamOwner, request: &st
     {
         *focus = None;
     }
-    peer.discard_focus(owner, request);
+    let _ = peer.discard_focus(owner, request);
 }
 
 pub(super) fn retire_peer_focus(
@@ -605,7 +654,7 @@ pub(super) fn retire_peer_focus(
     peer: &mut Peer,
     owner: StreamOwner,
     request: &str,
-) {
+) -> bool {
     let binding = if let Stage::Client(c) = &mut peer.stage
         && let ClientPhase::Ready {
             owner: live, focus, ..
@@ -618,10 +667,11 @@ pub(super) fn retire_peer_focus(
     } else {
         None
     };
-    peer.discard_focus(owner, request);
-    if let Some(binding) = binding {
-        source.abort_focus(&binding, owner, request);
-    }
+    let _ = peer.discard_focus(owner, request);
+    binding.is_some_and(|b| {
+        source.abort_focus(&b, owner, request);
+        true
+    })
 }
 
 pub(super) fn retire_peer_on_shutdown(ep: &mut ConversationEndpoint, id: u64) {
@@ -633,7 +683,7 @@ pub(super) fn retire_peer_on_shutdown(ep: &mut ConversationEndpoint, id: u64) {
             let waiting = o.waiting.take();
             if waiting.is_some() {
                 peer.finish_operator("HOST_STOPPED");
-                let _ = peer.flush();
+                let _ = ep.flush_control(&mut peer);
             }
             if let Some(w) = waiting {
                 ep.abort_client_focus(w.client, w.owner, &w.request);
@@ -666,10 +716,10 @@ fn deliver_peer_activity(ep: &mut ConversationEndpoint, peer: &mut Peer, ev: &Ac
     if peer.dead || !ep.peer_authorized(peer) {
         return;
     }
-    let Stage::Client(c) = &mut peer.stage else {
+    let Some(tag) = peer.client_frame_tag(None, None, WitnessMode::Skip) else {
         return;
     };
-    let Some(owner) = c.owner() else {
+    let Stage::Client(c) = &mut peer.stage else {
         return;
     };
     if c.binding.seat != ev.seat || c.stamp.seat != ev.seat_token {
@@ -678,7 +728,7 @@ fn deliver_peer_activity(ep: &mut ConversationEndpoint, peer: &mut Peer, ev: &Ac
     if c.activity.replace(ev.activity.clone()).as_ref() != Some(&ev.activity)
         && let Some(line) = ep.decoder.encode(&c.binding, "activity", &ev.activity)
     {
-        let _ = peer.queue_owned(&line, FrameOwner::Stream(owner));
+        let _ = peer.queue_owned(&line, tag);
     }
 }
 
@@ -710,7 +760,7 @@ pub(super) fn apply_overflow_seats(
                 .to_owned();
             ep.retire_client_on_loss(id, &mut peer);
             ep.gap(&mut peer, &req);
-            let _ = peer.flush();
+            let _ = ep.flush_control(&mut peer);
             ep.peers.insert(id, peer);
         }
     }

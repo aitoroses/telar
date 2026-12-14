@@ -50,29 +50,111 @@ const view = (items: unknown) =>
 const refused = (rows: readonly Row[], over: Record<string, unknown> = {}) =>
   expect(() => history(rows, over)).toThrow(/INVALID_HISTORY|not valid/);
 
-interface StreamOut {
-  readonly items: readonly unknown[];
-  readonly changes: readonly unknown[];
-  readonly state: { readonly seen: readonly string[] };
+interface LocalIndex {
+  line: number;
+  nextOrder: number;
+  readonly seen: Set<string>;
+  readonly aliases: Map<string, string>;
+  readonly items: Map<
+    string,
+    { readonly order: number; readonly hash: string; readonly owner: string }
+  >;
 }
-const isStreamOut = (v: unknown): v is StreamOut => {
-  if (typeof v !== "object" || v === null) return false;
-  const r = new Map<string, unknown>(Object.entries(v));
-  const st = r.get("state");
-  const seen =
-    typeof st === "object" && st !== null
-      ? new Map<string, unknown>(Object.entries(st)).get("seen")
-      : undefined;
-  return Array.isArray(r.get("items")) && Array.isArray(r.get("changes")) && Array.isArray(seen);
-};
-const streamHistory = (rows: readonly Row[], state: unknown): StreamOut => {
-  const out: unknown = acpRuntime.dispatch("runtime:history", {
+const emptyIndex = (): LocalIndex => ({
+  line: 0,
+  nextOrder: 0,
+  seen: new Set(),
+  aliases: new Map(),
+  items: new Map(),
+});
+interface KeysOut {
+  readonly phase: "keys";
+  readonly lines: number;
+  readonly hasVisible: boolean;
+  readonly replayKeys: readonly string[];
+  readonly aliasKeys: readonly string[];
+}
+interface ItemsOut {
+  readonly phase: "items";
+  readonly itemKeys: readonly string[];
+}
+interface ReduceOut {
+  readonly phase: "reduce";
+  readonly line: number;
+  readonly nextOrder: number;
+  readonly seenDelta: readonly string[];
+  readonly aliasDelta: Readonly<Record<string, string>>;
+  readonly itemDelta: Readonly<
+    Record<string, { readonly order: number; readonly hash: string; readonly owner: string }>
+  >;
+  readonly changes: readonly unknown[];
+}
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const isKeysOut = (v: unknown): v is KeysOut =>
+  isObj(v) &&
+  v["phase"] === "keys" &&
+  typeof v["hasVisible"] === "boolean" &&
+  Array.isArray(v["replayKeys"]) &&
+  Array.isArray(v["aliasKeys"]);
+const isItemsOut = (v: unknown): v is ItemsOut =>
+  isObj(v) && v["phase"] === "items" && Array.isArray(v["itemKeys"]);
+const isReduceOut = (v: unknown): v is ReduceOut =>
+  isObj(v) &&
+  v["phase"] === "reduce" &&
+  typeof v["line"] === "number" &&
+  typeof v["nextOrder"] === "number" &&
+  Array.isArray(v["seenDelta"]) &&
+  isObj(v["aliasDelta"]) &&
+  isObj(v["itemDelta"]) &&
+  Array.isArray(v["changes"]);
+const dispatchReducer = (rows: readonly Row[], reducer: Record<string, unknown>): unknown =>
+  acpRuntime.dispatch("runtime:history", {
     profile,
     session: SESSION,
-    context: { cwd: CWD, stream: true, state },
+    context: { cwd: CWD, reducer },
     transcript: rows.length === 0 ? "" : body(rows),
   });
-  if (!isStreamOut(out)) throw new Error("expected stream output");
+const runBoundedChunk = (rows: readonly Row[], idx: LocalIndex): ReduceOut => {
+  const keys = dispatchReducer(rows, { phase: "keys", line: idx.line });
+  if (!isKeysOut(keys)) throw new Error("expected keys output");
+  const seen = keys.replayKeys.filter((k) => idx.seen.has(k));
+  const aliases: Record<string, string> = {};
+  for (const k of keys.aliasKeys) {
+    const v = idx.aliases.get(k);
+    if (v !== undefined) aliases[k] = v;
+  }
+  const itemsLookup: Record<
+    string,
+    { readonly order: number; readonly hash: string; readonly owner: string }
+  > = {};
+  if (keys.hasVisible) {
+    const itemRes = dispatchReducer(rows, {
+      phase: "items",
+      line: idx.line,
+      seen,
+      aliases,
+    });
+    if (!isItemsOut(itemRes)) throw new Error("expected items output");
+    for (const k of itemRes.itemKeys) {
+      const m = idx.items.get(k);
+      if (m !== undefined) itemsLookup[k] = m;
+    }
+  }
+  const out = dispatchReducer(rows, {
+    phase: "reduce",
+    line: idx.line,
+    nextOrder: idx.nextOrder,
+    seen,
+    aliases,
+    items: itemsLookup,
+  });
+  if (!isReduceOut(out)) throw new Error("expected reduce output");
+  idx.line = out.line;
+  idx.nextOrder = out.nextOrder;
+  for (const k of out.seenDelta) idx.seen.add(k);
+  for (const [k, v] of Object.entries(out.aliasDelta)) idx.aliases.set(k, v);
+  for (const [k, v] of Object.entries(out.itemDelta)) idx.items.set(k, v);
   return out;
 };
 
@@ -151,14 +233,85 @@ describe("acpRuntime claude-project history", () => {
     ]);
   });
 
-  it("resolves a UUID-only block to the message id that names it later", () => {
+  it("freezes first-visible UUID anchor across a later hidden association and message-only follow-up", () => {
     const bare = {
       ...said("a-1", "", text("Hi")),
       message: { role: "assistant", content: [text("Hi")] },
     };
-    const named = said("a-1", "msg-1", { type: "thinking", thinking: "" });
-    expect(view(history([bare, named]))).toEqual([
-      ["assistant:m:msg-1:0", 0, 0, "assistant", "Hi"],
+    const namedHidden = said("a-1", "msg-1", { type: "thinking", thinking: "" });
+    const msgOnlyFollowUp = {
+      ...base,
+      type: "assistant",
+      apiBlockIndex: 0,
+      message: { id: "msg-1", role: "assistant", model: "model-a", content: [text("Hi again")] },
+    };
+    expect(view(history([bare, namedHidden]))).toEqual([
+      ["assistant:u:a-1:0", 0, 0, "assistant", "Hi"],
+    ]);
+    expect(view(history([bare, namedHidden, msgOnlyFollowUp]))).toEqual([
+      ["assistant:u:a-1:0", 0, 2, "assistant", "Hi again"],
+    ]);
+
+    const bareA = {
+      ...said("a-2", "", text("A")),
+      message: { role: "assistant", content: [text("A")] },
+    };
+    const namedB = said("a-2", "msg-2", text("B"));
+    const idx = emptyIndex();
+    const out1 = runBoundedChunk([bareA], idx);
+    const out2 = runBoundedChunk([namedB], idx);
+    expect(view([...out1.changes, ...out2.changes])).toEqual([
+      ["assistant:u:a-2:0", 0, 0, "assistant", "A"],
+      ["assistant:u:a-2:0", 0, 1, "assistant", "B"],
+    ]);
+    expect(view(history([bareA, namedB]))).toEqual([["assistant:u:a-2:0", 0, 1, "assistant", "B"]]);
+  });
+
+  it("ignores a hidden UUID alone and stays identical across every chunk split", () => {
+    const hiddenBare = {
+      ...base,
+      type: "assistant",
+      uuid: "a-1",
+      message: { role: "assistant", content: [{ type: "thinking", thinking: "hidden" }] },
+    };
+    const marker = user("u-marker", "marker");
+    const visibleNamed = said("a-1", "msg-1", text("Hi"), { apiBlockIndex: 1 });
+    const stop = user("u-stop", "stop");
+    const rows = [hiddenBare, marker, visibleNamed, stop];
+
+    const expected = [
+      ["user:u:u-marker:0", 0, 1, "user", "marker"],
+      ["assistant:m:msg-1:1", 1, 2, "assistant", "Hi"],
+      ["user:u:u-stop:0", 2, 3, "user", "stop"],
+    ];
+    expect(view(history(rows))).toEqual(expected);
+    for (let split = 1; split < rows.length; split += 1) {
+      const idx = emptyIndex();
+      const first = runBoundedChunk(rows.slice(0, split), idx);
+      const second = runBoundedChunk(rows.slice(split), idx);
+      expect(view([...first.changes, ...second.changes])).toEqual(expected);
+    }
+  });
+
+  it("refuses merging two emitted anchors and contradictory uuid-message mappings", () => {
+    const bare1 = {
+      ...said("a-1", "", text("one")),
+      message: { role: "assistant", content: [text("one")] },
+    };
+    const bare2 = {
+      ...said("a-2", "", text("two")),
+      message: { role: "assistant", content: [text("two")] },
+    };
+    refused([
+      bare1,
+      bare2,
+      said("a-1", "msg-1", { type: "thinking", thinking: "" }),
+      said("a-2", "msg-1", { type: "thinking", thinking: "" }),
+    ]);
+    refused([
+      bare1,
+      said("a-1", "msg-1", { type: "thinking", thinking: "" }),
+      said("a-1", "msg-2", text("conflict")),
     ]);
   });
 
@@ -182,7 +335,7 @@ describe("acpRuntime claude-project history", () => {
     );
   });
 
-  it("streams ordered multi-block revisions identically across batched and chunked schedules", () => {
+  it("reduces ordered multi-block revisions identically across batched and chunked schedules", () => {
     const seed = [said("a-0", "msg-1", text("A0"), { apiBlockIndex: 0 })];
     const twoBlock = {
       ...base,
@@ -199,15 +352,15 @@ describe("acpRuntime claude-project history", () => {
     const revA2 = said("a-2", "msg-1", text("A2"), { apiBlockIndex: 0 });
     const stop = user("u-stop", "stop");
 
-    const init = streamHistory(seed, null);
-    const batched = streamHistory([twoBlock, revA2, stop], init.state);
+    const idxBatched = emptyIndex();
+    runBoundedChunk(seed, idxBatched);
+    const batched = runBoundedChunk([twoBlock, revA2, stop], idxBatched);
 
-    let st: unknown = init.state;
+    const idxSep = emptyIndex();
+    runBoundedChunk(seed, idxSep);
     const separate: unknown[] = [];
     for (const row of [twoBlock, revA2, stop]) {
-      const step = streamHistory([row], st);
-      separate.push(...step.changes);
-      st = step.state;
+      separate.push(...runBoundedChunk([row], idxSep).changes);
     }
 
     const expected = [
@@ -222,8 +375,10 @@ describe("acpRuntime claude-project history", () => {
     const hidden = Array.from({ length: 200 }, (_, i) =>
       said(`h-${i}`, `msg-h-${i}`, { type: "thinking", thinking: `secret-${i}` }),
     );
-    const afterHidden = streamHistory(hidden, batched.state);
+    const seenBefore = idxBatched.seen.size;
+    const afterHidden = runBoundedChunk(hidden, idxBatched);
     expect(afterHidden.changes).toEqual([]);
-    expect(afterHidden.state.seen.length).toBe(batched.state.seen.length);
+    expect(afterHidden.seenDelta).toEqual([]);
+    expect(idxBatched.seen.size).toBe(seenBefore);
   });
 });

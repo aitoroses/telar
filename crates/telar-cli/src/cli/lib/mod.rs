@@ -27,9 +27,15 @@ mod context;
 mod conversation_admit;
 mod conversation_auth;
 mod conversation_delivery;
+#[cfg(test)]
+mod conversation_delivery_test;
 mod conversation_endpoint;
 mod conversation_focus;
 mod conversation_history;
+mod conversation_history_index;
+#[cfg(test)]
+mod conversation_history_proof_test;
+mod conversation_history_state;
 #[cfg(test)]
 mod conversation_history_test;
 mod conversation_host;
@@ -127,7 +133,7 @@ pub use self::conversation_endpoint::{ConversationEndpoint, Page, Paged, Snapsho
 pub use self::conversation_focus::{FocusEnv, FocusTarget, request_focus};
 pub use self::conversation_host::{Authority, ConversationDriver, ConversationService};
 pub use self::conversation_lifecycle::{
-    ActivityEvent, AuthorityUpdate, LivePermissions, Permissions, StreamOwner,
+    ActivityEvent, AuthorityUpdate, EndpointCounters, LivePermissions, Permissions, StreamOwner,
 };
 pub use self::conversation_requests::{Candidate, ConversationRequests, Reason, Receipt, Target};
 pub use self::disk::{

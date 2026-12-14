@@ -1,9 +1,16 @@
+use super::conversation_delivery::Peer;
+use super::conversation_endpoint::ConversationEndpoint;
+use super::conversation_focus::run_focus;
+use super::conversation_lifecycle::{Client, ClientPhase, Operator, Proving, Stage, lock_perms};
 use super::home::files_for_dir;
 use hmac::{Hmac, Mac};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::Sha256;
 use std::path::Path;
 use telar_core::protocol::sha256_hex;
+use telar_core::world::Clock;
 use telar_powers::files::{FilesError, FilesPower, fresh_nonce, read_private};
 
 pub(super) const AUTH_FORMAT: &str = "telar.conversation-auth/1";
@@ -223,6 +230,101 @@ pub(super) fn hex(bytes: &[u8]) -> String {
         .flat_map(|b| [b / 16, b % 16])
         .filter_map(|d| char::from_digit(u32::from(d), 16))
         .collect()
+}
+
+fn strict<T: DeserializeOwned>(line: &str) -> Option<T> {
+    serde_json::from_str(line).ok()
+}
+
+fn transcript<'a>(epoch: &'a str, p: &'a Proving) -> Transcript<'a> {
+    Transcript {
+        purpose: p.purpose,
+        binding: &p.binding,
+        epoch,
+        nonce: &p.nonce,
+        challenge: &p.challenge,
+    }
+}
+
+pub(super) fn handle_hello(ep: &ConversationEndpoint, peer: &mut Peer, line: &str) {
+    let Some(hello) = strict::<Hello>(line).filter(|h| h.auth == AUTH_FORMAT) else {
+        return peer.refuse("INVALID_PREFACE");
+    };
+    if !is_nonce(&hello.nonce) {
+        return peer.refuse("INVALID_PREFACE");
+    }
+    let Some((binding, stamp)) = ep.perms.stamp_for(&hello.surface, &hello.seat) else {
+        return peer.refuse("UNKNOWN_BINDING");
+    };
+    if let Some(live) = &ep.live
+        && !lock_perms(live).is_valid(&binding, stamp)
+    {
+        return peer.refuse("UNKNOWN_BINDING");
+    }
+    let key = ep.scoped_key(hello.purpose, &hello.surface);
+    let (Ok(key), Ok(challenge)) = (key, nonce_hex()) else {
+        return peer.refuse("UNAUTHORIZED");
+    };
+    let p = Proving {
+        purpose: hello.purpose,
+        binding,
+        key,
+        stamp,
+        nonce: hello.nonce,
+        challenge,
+    };
+    let Some(proof) = p.key.prove("host", &transcript(&ep.epoch, &p)) else {
+        return peer.refuse("UNAUTHORIZED");
+    };
+    let reply = Offer {
+        binding: p.binding.clone(),
+        epoch: ep.epoch.clone(),
+        challenge: p.challenge.clone(),
+        proof,
+    };
+    let _ = peer.queue_control(&json!(reply).to_string());
+    peer.stage = Stage::Proving(Box::new(p));
+}
+
+pub(super) fn handle_prove(
+    ep: &mut ConversationEndpoint,
+    (id, clock): (u64, &dyn Clock),
+    peer: &mut Peer,
+    p: Proving,
+    line: &str,
+) {
+    let proof = strict::<Proof>(line);
+    let t = transcript(&ep.epoch, &p);
+    let fresh = ep.scoped_key(p.purpose, &p.binding.surface).ok();
+    let valid = ep.perms.is_valid(&p.binding, p.stamp)
+        && ep
+            .live
+            .as_ref()
+            .is_none_or(|l| lock_perms(l).is_valid(&p.binding, p.stamp))
+        && fresh.as_ref() == Some(&p.key);
+    if !valid || !proof.is_some_and(|x| p.key.verify("peer", &t, &x.proof)) {
+        return peer.refuse("UNAUTHORIZED");
+    }
+    let _ = peer.queue_control(&json!({ "accepted": true }).to_string());
+    let (binding, key, stamp) = (p.binding, p.key, p.stamp);
+    if p.purpose == Purpose::Operator {
+        let op = Operator {
+            binding,
+            key,
+            stamp,
+            waiting: None,
+        };
+        peer.stage = Stage::Operator(Box::new(op));
+        return run_focus(ep, id, peer, clock);
+    }
+    let client = Client {
+        binding,
+        key,
+        stamp,
+        phase: ClientPhase::Unregistered,
+        activity: None,
+    };
+    peer.stage = Stage::Client(Box::new(client));
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {

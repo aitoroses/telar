@@ -1,24 +1,26 @@
 use super::conversation_auth::{
-    AUTH_FORMAT, Binding, Credentials, Hello, Key, KeyError, Offer, Proof, Purpose, SOCKET,
-    Transcript, is_nonce, nonce_hex,
+    Binding, Credentials, Key, KeyError, Purpose, SOCKET, handle_hello, handle_prove, nonce_hex,
 };
+#[cfg(test)]
+use super::conversation_delivery::WriteBlock;
 use super::conversation_delivery::{
-    ACCEPTS_PER_TURN, FOCUS_MS, FRAMES_PER_TURN, FlushOutcome, FrameOwner, HANDSHAKE_MS, LINE_MS,
-    MAX_HANDSHAKES, MAX_PEERS, OUT_BYTES, Peer,
+    ACCEPTS_PER_TURN, FOCUS_MS, FRAMES_PER_TURN, FlushOutcome, HANDSHAKE_MS, LINE_MS,
+    MAX_HANDSHAKES, MAX_PEERS, OUT_BYTES, Peer, WitnessMode, deliver_peer,
 };
-use super::conversation_focus::{flush_peer, run_ack, run_focus};
+use super::conversation_focus::{run_ack, step_focus_pending};
 use super::conversation_host::{Authority, ConversationDriver};
 use super::conversation_lifecycle::{
-    AuthorityUpdate, Client, ClientPhase, LivePermissions, Operator, PageKind, Permissions,
-    Proving, Stage, StepAction, StreamOwner, apply_offered_page, apply_overflow_seats,
+    AuthorityUpdate, Client, ClientPhase, EndpointCounters, LivePermissions, PageKind, Permissions,
+    Stage, StepAction, StreamOwner, apply_offered_page, apply_overflow_seats,
     deliver_activity_events, lock_perms, next_step_action, pending_route_info, retire_peer_focus,
     retire_peer_on_shutdown,
 };
+#[cfg(test)]
+use super::conversation_lifecycle::{DeliverySeamHook, DeliverySeamPoint, SeamKind};
 use super::conversation_wire::{Decoder, Direction};
 use super::home::files_for_dir;
 use core::time::Duration;
 use core::{fmt, mem};
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -66,6 +68,9 @@ pub trait SnapshotSource: Send {
     fn has_pending_work(&self, _: &Binding, _: StreamOwner) -> bool {
         false
     }
+    fn revalidate_before_send(&mut self, _: &Binding, _: StreamOwner, _: Option<&str>) -> bool {
+        true
+    }
     fn release(&mut self, _: &Binding, _: StreamOwner) {}
     fn prune_authority(&mut self, _: &BTreeSet<String>, _: &BTreeMap<String, String>) {}
 }
@@ -81,7 +86,11 @@ pub struct ConversationEndpoint {
     pub(super) peers: BTreeMap<u64, Peer>,
     pub(super) next_id: u64,
     pub(super) next_owner: u64,
+    pub(super) rr_next: u64,
+    pub(super) counters: EndpointCounters,
     pub(super) held: Arc<()>,
+    #[cfg(test)]
+    pub(super) seam: Option<DeliverySeamHook>,
 }
 
 impl ConversationEndpoint {
@@ -108,8 +117,68 @@ impl ConversationEndpoint {
             peers: BTreeMap::new(),
             next_id: 0,
             next_owner: 0,
+            rr_next: 0,
+            counters: EndpointCounters::default(),
             held: Arc::new(()),
+            #[cfg(test)]
+            seam: None,
         })
+    }
+
+    #[must_use]
+    pub const fn counters(&self) -> EndpointCounters {
+        self.counters
+    }
+
+    pub(super) fn record_written(&mut self, bytes: usize) {
+        self.counters.bytes_written = self
+            .counters
+            .bytes_written
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+    }
+
+    pub(super) fn flush_control(&mut self, peer: &mut Peer) -> FlushOutcome {
+        let fl = peer.flush_control_only();
+        self.record_written(fl.sent);
+        fl
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_delivery_seam(&mut self, hook: Option<DeliverySeamHook>) {
+        self.seam = hook;
+    }
+
+    #[cfg(test)]
+    pub(super) fn fire_seam(&self, point: DeliverySeamPoint, kind: SeamKind, sent: usize) {
+        if let Some(hook) = &self.seam {
+            hook(point, kind, sent);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_client_write_cap(&mut self, cap: Option<usize>) {
+        for peer in self.peers.values_mut() {
+            if matches!(peer.stage, Stage::Client(_)) {
+                peer.set_write_cap(cap);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_client_write_block(&mut self, block: WriteBlock) {
+        for peer in self.peers.values_mut() {
+            if matches!(peer.stage, Stage::Client(_)) {
+                peer.set_write_block(block);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn client_written_bytes(&self) -> Option<u64> {
+        self.peers
+            .values()
+            .find(|p| matches!(p.stage, Stage::Client(_)))
+            .map(|p| p.written)
     }
 
     #[must_use]
@@ -167,7 +236,7 @@ impl ConversationEndpoint {
             Stage::Operator(o) => {
                 let waiting = o.waiting.take();
                 peer.finish_operator("REVOKED");
-                let _ = peer.flush();
+                let _ = self.flush_control(&mut peer);
                 self.peers.insert(id, peer);
                 if let Some(w) = waiting {
                     self.abort_client_focus(w.client, w.owner, &w.request);
@@ -189,8 +258,10 @@ impl ConversationEndpoint {
     }
 
     pub(super) fn abort_client_focus(&mut self, client_id: u64, owner: StreamOwner, request: &str) {
-        if let Some(peer) = self.peers.get_mut(&client_id) {
-            retire_peer_focus(&mut *self.source, peer, owner, request);
+        if let Some(peer) = self.peers.get_mut(&client_id)
+            && retire_peer_focus(&mut *self.source, peer, owner, request)
+        {
+            self.counters.focus_aborted = self.counters.focus_aborted.saturating_add(1);
         }
     }
 
@@ -208,7 +279,9 @@ impl ConversationEndpoint {
         let Some((owner, op_id, req)) = active.map(|(o, op, r)| (o, op, r.to_owned())) else {
             return;
         };
-        retire_peer_focus(&mut *self.source, peer, owner, &req);
+        if retire_peer_focus(&mut *self.source, peer, owner, &req) {
+            self.counters.focus_aborted = self.counters.focus_aborted.saturating_add(1);
+        }
         self.finish_waiting_operator(op_id, (client_id, owner, &req), override_code);
     }
 
@@ -232,7 +305,7 @@ impl ConversationEndpoint {
                 "REVOKED"
             };
             op.finish_operator(override_code.unwrap_or(fallback));
-            let _ = op.flush();
+            let _ = self.flush_control(&mut op);
         }
         self.peers.insert(op_id, op);
     }
@@ -297,7 +370,7 @@ impl ConversationEndpoint {
         } else if !self.peer_authorized(&peer) {
             self.invalidate_removed(id, &mut peer);
         } else {
-            let fl = flush_peer(self, id, &mut peer, clock);
+            let fl = deliver_peer(self, id, &mut peer, clock);
             work = work
                 .saturating_add(fl.sent)
                 .saturating_add(usize::from(fl.held));
@@ -353,7 +426,7 @@ impl ConversationEndpoint {
             if let Some(w) = waiting {
                 self.abort_client_focus(w.client, w.owner, &w.request);
             }
-            let _ = peer.flush();
+            let _ = self.flush_control(peer);
             return;
         }
         peer.clear_out();
@@ -388,8 +461,8 @@ impl ConversationEndpoint {
 
     fn handle(&mut self, id: u64, peer: &mut Peer, line: &str, clock: &dyn Clock) {
         match mem::replace(&mut peer.stage, Stage::Closing) {
-            Stage::Hello => self.hello(peer, line),
-            Stage::Proving(p) => self.prove((id, clock), peer, *p, line),
+            Stage::Hello => handle_hello(self, peer, line),
+            Stage::Proving(p) => handle_prove(self, (id, clock), peer, *p, line),
             Stage::Client(c) => {
                 peer.stage = Stage::Client(c);
                 self.client((id, clock), peer, line);
@@ -404,98 +477,13 @@ impl ConversationEndpoint {
         }
     }
 
-    fn hello(&self, peer: &mut Peer, line: &str) {
-        let Some(hello) = strict::<Hello>(line).filter(|h| h.auth == AUTH_FORMAT) else {
-            return peer.refuse("INVALID_PREFACE");
-        };
-        if !is_nonce(&hello.nonce) {
-            return peer.refuse("INVALID_PREFACE");
-        }
-        let Some((binding, stamp)) = self.perms.stamp_for(&hello.surface, &hello.seat) else {
-            return peer.refuse("UNKNOWN_BINDING");
-        };
-        if let Some(live) = &self.live
-            && !lock_perms(live).is_valid(&binding, stamp)
-        {
-            return peer.refuse("UNKNOWN_BINDING");
-        }
-        let key = self.scoped_key(hello.purpose, &hello.surface);
-        let (Ok(key), Ok(challenge)) = (key, nonce_hex()) else {
-            return peer.refuse("UNAUTHORIZED");
-        };
-        let p = Proving {
-            purpose: hello.purpose,
-            binding,
-            key,
-            stamp,
-            nonce: hello.nonce,
-            challenge,
-        };
-        let Some(proof) = p.key.prove("host", &self.transcript(&p)) else {
-            return peer.refuse("UNAUTHORIZED");
-        };
-        let reply = Offer {
-            binding: p.binding.clone(),
-            epoch: self.epoch.clone(),
-            challenge: p.challenge.clone(),
-            proof,
-        };
-        let _ = peer.queue_control(&json!(reply).to_string());
-        peer.stage = Stage::Proving(Box::new(p));
-    }
-
-    fn transcript<'a>(&'a self, p: &'a Proving) -> Transcript<'a> {
-        Transcript {
-            purpose: p.purpose,
-            binding: &p.binding,
-            epoch: &self.epoch,
-            nonce: &p.nonce,
-            challenge: &p.challenge,
-        }
-    }
-
-    fn prove(&mut self, (id, clock): (u64, &dyn Clock), peer: &mut Peer, p: Proving, line: &str) {
-        let proof = strict::<Proof>(line);
-        let t = self.transcript(&p);
-        let fresh = self.scoped_key(p.purpose, &p.binding.surface).ok();
-        let valid = self.perms.is_valid(&p.binding, p.stamp)
-            && self
-                .live
-                .as_ref()
-                .is_none_or(|l| lock_perms(l).is_valid(&p.binding, p.stamp))
-            && fresh.as_ref() == Some(&p.key);
-        if !valid || !proof.is_some_and(|x| p.key.verify("peer", &t, &x.proof)) {
-            return peer.refuse("UNAUTHORIZED");
-        }
-        let _ = peer.queue_control(&json!({ "accepted": true }).to_string());
-        let (binding, key, stamp) = (p.binding, p.key, p.stamp);
-        if p.purpose == Purpose::Operator {
-            let op = Operator {
-                binding,
-                key,
-                stamp,
-                waiting: None,
-            };
-            peer.stage = Stage::Operator(Box::new(op));
-            return run_focus(self, id, peer, clock);
-        }
-        let client = Client {
-            binding,
-            key,
-            stamp,
-            phase: ClientPhase::Unregistered,
-            activity: None,
-        };
-        peer.stage = Stage::Client(Box::new(client));
-    }
-
     pub(super) fn offer(
         &mut self,
         peer: &mut Peer,
         (op_id, request, kind): (u64, &str, PageKind),
         page: Page,
     ) {
-        let Some((binding, owner)) = peer
+        let Some((binding, _owner)) = peer
             .stage
             .client()
             .and_then(|c| Some((c.binding.clone(), c.owner()?)))
@@ -511,17 +499,18 @@ impl ConversationEndpoint {
         let Some(line) = self.decoder.encode(&binding, "snapshot", &body) else {
             return self.gap(peer, request);
         };
-        let fowner = match kind {
-            PageKind::Register => FrameOwner::Stream(owner),
-            PageKind::Focus => FrameOwner::Focus(owner, request.to_owned()),
+        let focus = (kind == PageKind::Focus).then(|| (op_id, request.to_owned()));
+        let Some(tag) = peer.client_frame_tag(Some(request.to_owned()), focus, WitnessMode::Check)
+        else {
+            return;
         };
         let end = if page.complete {
-            let Some(end) = peer.queue_boundary_owned(&line, fowner) else {
+            let Some(end) = peer.queue_boundary_owned(&line, tag) else {
                 return;
             };
             Some(end)
         } else {
-            if !peer.queue_owned(&line, fowner) {
+            if !peer.queue_owned(&line, tag) {
                 return;
             }
             None
@@ -585,11 +574,13 @@ impl ConversationEndpoint {
         if f_req != request {
             return;
         }
-        retire_peer_focus(&mut *self.source, peer, owner, request);
+        if retire_peer_focus(&mut *self.source, peer, owner, request) {
+            self.counters.focus_aborted = self.counters.focus_aborted.saturating_add(1);
+        }
         if let Some(mut op) = self.peers.remove(&op_id) {
             let ok = self.peer_authorized(&op);
             op.finish_operator(if ok { result } else { "REVOKED" });
-            let _ = op.flush();
+            let _ = self.flush_control(&mut op);
             self.peers.insert(op_id, op);
         }
     }
@@ -685,12 +676,18 @@ impl ConversationEndpoint {
     }
 
     fn pump(&mut self, clock: &dyn Clock) -> usize {
-        let waiting: Vec<u64> = self
+        let mut waiting: Vec<u64> = self
             .peers
             .iter()
             .filter(|(_, p)| !p.dead && p.stage.client().is_some_and(Client::is_registered))
             .map(|(id, _)| *id)
             .collect();
+        if let Some(pos) = waiting.iter().position(|id| *id > self.rr_next) {
+            waiting.rotate_left(pos);
+        }
+        if let Some(&first) = waiting.first() {
+            self.rr_next = first;
+        }
         let mut work = 0_usize;
         for id in &waiting {
             let Some(mut peer) = self.peers.remove(id) else {
@@ -705,7 +702,7 @@ impl ConversationEndpoint {
             let fl = if peer.dead {
                 FlushOutcome::default()
             } else {
-                flush_peer(self, *id, &mut peer, clock)
+                deliver_peer(self, *id, &mut peer, clock)
             };
             if peer.dead {
                 self.on_peer_eof(*id, &mut peer);
@@ -720,10 +717,10 @@ impl ConversationEndpoint {
     }
 
     fn emit_initial_activity(&mut self, peer: &mut Peer) {
-        let Stage::Client(c) = &mut peer.stage else {
+        let Some(tag) = peer.client_frame_tag(None, None, WitnessMode::Skip) else {
             return;
         };
-        let Some(owner) = c.owner() else {
+        let Stage::Client(c) = &mut peer.stage else {
             return;
         };
         let shown = self
@@ -735,7 +732,7 @@ impl ConversationEndpoint {
         if c.activity.replace(shown.clone()).as_ref() != Some(&shown)
             && let Some(line) = self.decoder.encode(&c.binding, "activity", &shown)
         {
-            let _ = peer.queue_owned(&line, FrameOwner::Stream(owner));
+            let _ = peer.queue_owned(&line, tag);
         }
     }
 
@@ -749,6 +746,12 @@ impl ConversationEndpoint {
         };
         match action {
             StepAction::PendingRoute => self.registering(peer, clock),
+            StepAction::FocusPending {
+                binding,
+                owner,
+                op_id,
+                request,
+            } => step_focus_pending(self, id, peer, (&binding, owner, op_id, &request), clock),
             StepAction::Page {
                 binding,
                 owner,
@@ -818,7 +821,10 @@ impl ConversationEndpoint {
                 self.gap(peer, request);
                 break;
             };
-            let _ = peer.queue_owned(&line, FrameOwner::Stream(owner));
+            let Some(tag) = peer.client_frame_tag(None, None, WitnessMode::Check) else {
+                break;
+            };
+            let _ = peer.queue_owned(&line, tag);
         }
         count.max(usize::from(self.source.has_pending_work(binding, owner)))
     }
@@ -838,7 +844,12 @@ impl ConversationEndpoint {
             if let Some(w) = peer.stage.waiter().filter(|w| now > w.deadline) {
                 timed.push((w.client, w.owner, w.request.clone()));
                 peer.finish_operator("TIMEOUT");
-                let _ = peer.flush();
+                let fl = peer.flush_control_only();
+                self.counters.bytes_written = self
+                    .counters
+                    .bytes_written
+                    .saturating_add(u64::try_from(fl.sent).unwrap_or(u64::MAX));
+                self.counters.focus_timed_out = self.counters.focus_timed_out.saturating_add(1);
             }
         }
         for (client, owner, request) in timed {
@@ -863,7 +874,7 @@ impl ConversationEndpoint {
             return;
         };
         if !peer.dead {
-            let _ = peer.flush();
+            let _ = self.flush_control(&mut peer);
         }
         self.on_peer_eof(id, &mut peer);
     }
@@ -928,7 +939,7 @@ impl ConversationDriver for ConversationEndpoint {
                     .to_owned();
                 self.retire_client_on_loss(id, &mut peer);
                 self.gap(&mut peer, &req);
-                let _ = peer.flush();
+                let _ = self.flush_control(&mut peer);
                 self.peers.insert(id, peer);
             }
         }
@@ -979,8 +990,4 @@ fn read_peer(peer: &mut Peer, now: i64) -> usize {
     } else {
         0
     }
-}
-
-fn strict<T: DeserializeOwned>(line: &str) -> Option<T> {
-    serde_json::from_str(line).ok()
 }

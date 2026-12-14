@@ -17,7 +17,7 @@ pub struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn of(meta: &Metadata) -> Self {
+    pub(super) fn of(meta: &Metadata) -> Self {
         Self {
             dev: meta.dev(),
             ino: meta.ino(),
@@ -26,9 +26,62 @@ impl FileIdentity {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    id: FileIdentity,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    pub(super) fn of(meta: &Metadata) -> Self {
+        Self {
+            id: FileIdentity::of(meta),
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+
+    #[must_use]
+    pub const fn id(self) -> FileIdentity {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn size(self) -> u64 {
+        self.size
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     Directory,
     RegularFile,
+}
+
+pub(super) fn regular_stamp(root: &Path, name: &str) -> Result<(PathBuf, FileStamp), FilesError> {
+    let rel = parse_relative_path(name)?;
+    let Some(root) = canonical_root_if_present(root)? else {
+        return Err(FilesError::NotFound {
+            path: name.to_owned(),
+        });
+    };
+    let entry = walk_existing_without_symlinks(&root, &rel)?;
+    match fs::symlink_metadata(&entry) {
+        Ok(meta) if meta.is_file() => Ok((entry, FileStamp::of(&meta))),
+        Ok(_) => Err(FilesError::Io {
+            message: format!("not a regular file under granted root: {name}"),
+        }),
+        Err(err) if err.kind() == ErrorKind::NotFound => Err(FilesError::NotFound {
+            path: name.to_owned(),
+        }),
+        Err(err) => Err(io_err(&err)),
+    }
 }
 
 pub(super) fn entry_identity(

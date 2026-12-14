@@ -152,13 +152,51 @@ export interface RuntimePlugin<
     readonly session: SessionRef;
     readonly cwd: string;
     readonly transcript: string;
-    readonly state?: unknown;
+    readonly reducer?:
+      | { readonly phase: "keys"; readonly line: number }
+      | {
+          readonly phase: "items";
+          readonly line: number;
+          readonly seen: readonly string[];
+          readonly aliases: Readonly<Record<string, string>>;
+        }
+      | {
+          readonly phase: "reduce";
+          readonly line: number;
+          readonly nextOrder: number;
+          readonly seen: readonly string[];
+          readonly aliases: Readonly<Record<string, string>>;
+          readonly items: Readonly<
+            Record<
+              string,
+              { readonly order: number; readonly hash: string; readonly owner: string }
+            >
+          >;
+        }
+      | undefined;
   }) =>
     | readonly ConversationItem[]
     | {
-        readonly items: readonly ConversationItem[];
+        readonly phase: "keys";
+        readonly lines: number;
+        readonly hasVisible: boolean;
+        readonly replayKeys: readonly string[];
+        readonly aliasKeys: readonly string[];
+      }
+    | {
+        readonly phase: "items";
+        readonly itemKeys: readonly string[];
+      }
+    | {
+        readonly phase: "reduce";
+        readonly line: number;
+        readonly nextOrder: number;
+        readonly seenDelta: readonly string[];
+        readonly aliasDelta: Readonly<Record<string, string>>;
+        readonly itemDelta: Readonly<
+          Record<string, { readonly order: number; readonly hash: string; readonly owner: string }>
+        >;
         readonly changes: readonly ConversationItem[];
-        readonly state: unknown;
       };
   readonly admitCfg: (raw: unknown) => RunnerOptionValidation<C>;
   readonly dispatch: (point: RtPt, args: unknown, powers?: WorldPowers) => unknown;
@@ -199,6 +237,122 @@ const isPhysical = (cwd: string) =>
     .split("/")
     .slice(1)
     .every((p) => p !== "" && p !== "." && p !== ".." && !p.includes("\0"));
+const isSafeCount = (v: unknown): v is number =>
+  typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const readStrList = (raw: unknown): readonly string[] | undefined => {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const v: unknown = raw[i];
+    if (typeof v !== "string") return undefined;
+    out.push(v);
+  }
+  return Object.freeze(out);
+};
+const readStrMap = (raw: unknown): Readonly<Record<string, string>> | undefined => {
+  if (!isRec(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v !== "string") return undefined;
+    out[k] = v;
+  }
+  return Object.freeze(out);
+};
+const readItemMetaMap = (
+  raw: unknown,
+):
+  | Readonly<
+      Record<string, { readonly order: number; readonly hash: string; readonly owner: string }>
+    >
+  | undefined => {
+  if (!isRec(raw)) return undefined;
+  const out: Record<
+    string,
+    { readonly order: number; readonly hash: string; readonly owner: string }
+  > = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (
+      !isRec(v) ||
+      !isSafeCount(v["order"]) ||
+      typeof v["hash"] !== "string" ||
+      typeof v["owner"] !== "string"
+    )
+      return undefined;
+    out[k] = Object.freeze({ order: v["order"], hash: v["hash"], owner: v["owner"] });
+  }
+  return Object.freeze(out);
+};
+type HistoryReducerReq = NonNullable<
+  Parameters<NonNullable<RuntimePlugin["history"]>>[0]["reducer"]
+>;
+const readReducerInput = (raw: unknown): HistoryReducerReq | undefined => {
+  if (!isRec(raw) || !isSafeCount(raw["line"])) return undefined;
+  const phase = raw["phase"];
+  if (phase === "keys") return Object.freeze({ phase: "keys", line: raw["line"] });
+  if (phase === "items") {
+    const seen = readStrList(raw["seen"]);
+    const aliases = readStrMap(raw["aliases"]);
+    if (!seen || !aliases) return undefined;
+    return Object.freeze({ phase: "items", line: raw["line"], seen, aliases });
+  }
+  if (phase === "reduce") {
+    const nextOrder = raw["nextOrder"];
+    const seen = readStrList(raw["seen"]);
+    const aliases = readStrMap(raw["aliases"]);
+    const items = readItemMetaMap(raw["items"]);
+    if (!isSafeCount(nextOrder) || !seen || !aliases || !items) return undefined;
+    return Object.freeze({
+      phase: "reduce",
+      line: raw["line"],
+      nextOrder,
+      seen,
+      aliases,
+      items,
+    });
+  }
+  return undefined;
+};
+const readReducerOutput = (phase: HistoryReducerReq["phase"], out: unknown): unknown => {
+  if (!isRec(out) || out["phase"] !== phase) return undefined;
+  if (phase === "keys") {
+    const lines = out["lines"];
+    const hasVisible = out["hasVisible"];
+    const replayKeys = readStrList(out["replayKeys"]);
+    const aliasKeys = readStrList(out["aliasKeys"]);
+    if (!isSafeCount(lines) || typeof hasVisible !== "boolean" || !replayKeys || !aliasKeys)
+      return undefined;
+    return Object.freeze({ phase: "keys", lines, hasVisible, replayKeys, aliasKeys });
+  }
+  if (phase === "items") {
+    const itemKeys = readStrList(out["itemKeys"]);
+    if (!itemKeys) return undefined;
+    return Object.freeze({ phase: "items", itemKeys });
+  }
+  const line = out["line"];
+  const nextOrder = out["nextOrder"];
+  const seenDelta = readStrList(out["seenDelta"]);
+  const aliasDelta = readStrMap(out["aliasDelta"]);
+  const itemDelta = readItemMetaMap(out["itemDelta"]);
+  const changes = readConversationChanges(out["changes"]);
+  if (
+    !isSafeCount(line) ||
+    !isSafeCount(nextOrder) ||
+    !seenDelta ||
+    !aliasDelta ||
+    !itemDelta ||
+    !changes
+  )
+    return undefined;
+  return Object.freeze({
+    phase: "reduce",
+    line,
+    nextOrder,
+    seenDelta,
+    aliasDelta,
+    itemDelta,
+    changes,
+  });
+};
 const projectHistory = <C>(
   input: Pick<RuntimePlugin<RuntimeId, C>, "id" | "history">,
   session: SessionRef,
@@ -211,27 +365,19 @@ const projectHistory = <C>(
   const transcript = a["transcript"];
   if (!isPhysical(cwd) || !session.trim() || typeof transcript !== "string")
     return badContext("runtime:history");
-  const stream = isRec(ctx) && ctx["stream"] === true;
-  if (!stream) {
+  if (!isRec(ctx) || !Object.hasOwn(ctx, "reducer") || ctx["reducer"] === undefined) {
     const out: unknown = input.history(Object.freeze({ session, cwd, transcript }));
     const items = readConversationItems(out);
     if (!items) throw new RuntimeError("INVALID_HISTORY", `${input.id} history items are invalid`);
     return items;
   }
-  const state = isRec(ctx) && Object.hasOwn(ctx, "state") ? ctx["state"] : null;
-  const out: unknown = input.history(Object.freeze({ session, cwd, transcript, state }));
-  if (Array.isArray(out)) {
-    const items = readConversationItems(out);
-    if (!items) throw new RuntimeError("INVALID_HISTORY", `${input.id} history items are invalid`);
-    return Object.freeze({ items, changes: items, state: null });
-  }
-  if (!isRec(out))
-    throw new RuntimeError("INVALID_HISTORY", `${input.id} history stream is invalid`);
-  const items = readConversationItems(out["items"]);
-  const changes = readConversationChanges(out["changes"]);
-  if (!items || !changes)
-    throw new RuntimeError("INVALID_HISTORY", `${input.id} history stream is invalid`);
-  return Object.freeze({ items, changes, state: out["state"] ?? null });
+  const reducer = readReducerInput(ctx["reducer"]);
+  if (!reducer) return badContext("runtime:history");
+  const out: unknown = input.history(Object.freeze({ session, cwd, transcript, reducer }));
+  const checked = readReducerOutput(reducer.phase, out);
+  if (!checked)
+    throw new RuntimeError("INVALID_HISTORY", `${input.id} history reducer output is invalid`);
+  return checked;
 };
 const startDebts = (raw: unknown): readonly RunnerDebt[] => {
   try {
