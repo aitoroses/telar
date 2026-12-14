@@ -1,18 +1,20 @@
 #[cfg(test)]
 mod tests {
     use crate::acp_runtime::tests::{
-        Steps, read_acp_log, run_session_pass, world_watch_env, write_fake_acp,
+        Steps, install_acp_reviewer_profiles, read_acp_log, run_session_pass, world_watch_env,
+        write_fake_acp,
     };
     use crate::attach::tests::{
-        FifoGuard, attach_cfg, blocking_resume_world, combined_out, files_at, hold_file_path,
-        install, latest_seat_held, mkfifo, read_fifo_signal, two_answering_turns,
-        wait_for_trail_hold, write_fake_resume,
+        FifoGuard, acp_turns, assert_replay_ok, attach_cfg, blocking_resume_world, combined_out,
+        files_at, hold_file_path, install, latest_seat_held, mkfifo, read_fifo_signal,
+        two_answering_turns, wait_for_trail_hold, write_fake_resume,
     };
     use crate::host_runners::tests::World;
     use crate::recovery_fixture::tests::spawn_group;
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
     use std::process::Output;
     use std::thread;
@@ -20,6 +22,68 @@ mod tests {
     use telar_core::world::{Clock as _, GrantIssuer, ManualClock, PowerKind, TimestampMs};
     use telar_powers::clock::ClockPower;
     use telar_powers::process::is_pgid_gone;
+
+    use telar_scratch::socket_dir;
+
+    fn failover_profiles(w: &World, hold: &Path) -> (Value, Value) {
+        let turns = json!([
+            { "sessionId": "limited", "stopReason": "rate_limited", "retryAfter": "2099-01-01T00:00:00Z", "reason": "quota exhausted" },
+            { "sessionId": "working", "currentModelId": "model-a", "holdSocket": hold, "waitForCancel": true }
+        ]);
+        let acp = write_fake_acp(w, &acp_turns(w, &turns));
+        let res = write_fake_resume(w, &json!({ "log": w.dir.join("resume.jsonl") }));
+        let cfg = attach_cfg(&acp, &res, None);
+        let profile = |account: &str| {
+            json!({
+                "runtime": "telar.std/runtime/acp/1", "account": account, "cfg": cfg
+            })
+        };
+        (profile("a"), profile("b"))
+    }
+
+    #[test]
+    fn attach_follows_the_interrupted_session_across_profile_changes() {
+        let w = World::new("attach-profile-change");
+        let sockets = socket_dir("failover").unwrap();
+        let hold = sockets.join("acp.sock");
+        let listener = UnixListener::bind(&hold).unwrap();
+        let log = w.dir.join("resume.jsonl");
+        let (a, b) = failover_profiles(&w, &hold);
+        let original = json!([a, b]).to_string();
+        install_acp_reviewer_profiles(&w, Steps::Two, &original);
+        let path = w.dir.join("telar.config.ts");
+        let source = fs::read_to_string(&path).unwrap();
+        let change = |profiles: Value| {
+            fs::write(&path, source.replace(&original, &profiles.to_string())).unwrap();
+        };
+        let out = thread::scope(|s| {
+            let host = s.spawn(|| w.host_once());
+            drop(listener.accept().unwrap());
+            change(json!([a]));
+            let out = w
+                .telar()
+                .args(["attach", "reviewer", "--now"])
+                .output()
+                .unwrap();
+            host.join().unwrap();
+            out
+        });
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("working"));
+        assert!(combined_out(&out).contains("NO_SESSION"), "{out:?}");
+        assert!(!out.status.success());
+        assert!(!log.exists());
+        assert_eq!(latest_seat_held(&w), None);
+        let turns = w.payloads("work-recorded");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1]["outcome"], json!("cancelled"));
+        change(json!([b, a]));
+        w.telar().args(["attach", "reviewer"]).assert().code(0);
+        assert_eq!(read_acp_log(&log)[0]["session"], json!("working"));
+        let works = w.payloads("work-recorded");
+        assert_eq!(works[2]["profile"], json!("telar.std/runtime/acp/1@b"));
+        assert_eq!(works[2]["session"], json!("working"));
+        assert_replay_ok(&w);
+    }
 
     fn answered_world(name: &str) -> (World, PathBuf) {
         let w = World::new(name);
