@@ -43,7 +43,7 @@ plan_scripts() {
     case "$f" in
       scripts/explore-lock.sh|scripts/explore-lock-test.sh)
         out+=(scripts/explore-lock-test.sh) ;;
-      scripts/test.sh|scripts/test-plan-test.sh)
+      scripts/test.sh|scripts/test-plan-test.sh|scripts/check-cargo-output.sh)
         out+=(scripts/test-plan-test.sh) ;;
       scripts/ci-lint.sh|scripts/ci-lint-test.sh|release-please-config.json)
         out+=(scripts/ci-lint-test.sh) ;;
@@ -189,6 +189,7 @@ if [ -n "$packages" ]; then
   filter=(-E "$expr")
 fi
 
+if [ -n "${TELAR_SEAT:-}" ]; then scripts/check-cargo-output.sh 'just test' >/dev/null; fi
 test_cache="$(mktemp -d)"
 cleanup_dirs=("$test_cache")
 cleanup() {

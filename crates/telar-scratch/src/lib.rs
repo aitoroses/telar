@@ -15,6 +15,13 @@ pub fn scratch(name: &str) -> io::Result<Scratch> {
         .map(Scratch)
 }
 
+pub fn scratch_in(parent: &Path, name: &str) -> io::Result<Scratch> {
+    Builder::new()
+        .prefix(&format!("telar-{name}-"))
+        .tempdir_in(parent)
+        .map(Scratch)
+}
+
 pub const SOCKET_NAME_MAX: usize = 16;
 
 const SUN_PATH_MAX: usize = 104;

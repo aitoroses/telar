@@ -22,7 +22,11 @@ resolve_target() {
 
 root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 skill="$root/.claude/skills/verify"
-target="$(resolve_target)"
+if [ -n "${TELAR_SEAT:-}" ] && [ "${1:-}" = build ]; then
+    target="$(cd "$root" && scripts/check-cargo-output.sh 'verify.sh build')"
+else
+    target="$(resolve_target)"
+fi
 bin="$target/debug/telar"
 
 usage() {
