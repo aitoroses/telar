@@ -19,17 +19,17 @@ use thiserror::Error;
 mod held_lock;
 mod identity;
 mod remove;
+mod retire;
 mod size;
 mod socket;
 mod wal_snapshot;
 mod watch;
-
-use self::wal_snapshot::open_guarded_ro_snapshot_connection;
-
 pub use self::identity::{EntryKind, FileIdentity};
+pub use self::retire::{RetireError, RetireScope, RetireSelection, RetireTarget};
 pub use self::socket::{
     LineError, Lines, PeerRead, UnixEndpoint, UnixPeer, fresh_nonce, read_private,
 };
+use self::wal_snapshot::open_guarded_ro_snapshot_connection;
 pub use self::watch::{FileWatcher, WatchChange};
 
 const SQLITE_SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
