@@ -231,7 +231,29 @@ mod tests {
         let unsure = rig.requests.resolve(&bb(), "r1", "turn-1", None);
         assert_eq!(unsure, Ok(Receipt::Indeterminate));
         assert_eq!(rig.requests.resolve(&bb(), "r1", "turn-1", None), unsure);
+        assert_eq!(
+            rig.submit(&bb(), "r2", "second"),
+            Ok(Receipt::Refused(Reason::SecondPending))
+        );
+        assert!(
+            rig.requests
+                .close(SEAT)
+                .is_err_and(|e| e.starts_with("REQUESTS_BLOCKED"))
+        );
+        assert!(rig.journal().exists());
+        assert!(
+            rig.requests
+                .resolve(&bb(), "r1", "turn-2", Some("work-1"))
+                .is_err_and(|e| e.starts_with("CONFLICT"))
+        );
+        assert_eq!(
+            rig.requests.resolve(&bb(), "r1", "turn-1", Some("work-1")),
+            Ok(Receipt::Settled {
+                work: "work-1".into()
+            })
+        );
         assert_eq!(rig.requests.close(SEAT), Ok(()));
+        assert!(!rig.journal().exists());
     }
 
     #[test]
@@ -351,5 +373,86 @@ mod tests {
         let full = rig.submit(&bb(), "r256", TEXT);
         assert!(full.is_err_and(|e| e.starts_with("REFUSED")));
         assert_eq!(rig.requests.status(&bb(), "r0"), Ok(Some(Receipt::Pending)));
+    }
+
+    #[test]
+    fn conversation_requests_sync_failures_after_mkdir_and_rename_block_retries_and_restart() {
+        fn blocked<T>(r: Result<T, String>) -> bool {
+            r.is_err_and(|e| e.starts_with("REQUESTS_BLOCKED"))
+        }
+        let rig = rig("req-sync-boundaries");
+        fs::create_dir_all(rig.state.join("seats")).unwrap();
+        fs::set_permissions(&rig.state, Permissions::from_mode(0o300)).unwrap();
+        assert!(blocked(rig.submit(&bb(), "r1", TEXT)));
+        assert!(rig.state.join("requests").is_dir());
+        assert!(!rig.journal().exists());
+        assert!(blocked(rig.submit(&bb(), "r1", TEXT)));
+        let mut seat2 = bb();
+        seat2.seat = String::from("s-000002");
+        assert!(blocked(rig.submit(&seat2, "r1", TEXT)));
+        fs::set_permissions(&rig.state, Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(rig.submit(&bb(), "r1", TEXT), Ok(Receipt::Pending));
+        let reopened = ConversationRequests::open(&rig.state, "demo");
+        assert_eq!(reopened.status(&bb(), "r1"), Ok(Some(Receipt::Pending)));
+        let cand = reopened.candidate(SEAT).unwrap().unwrap();
+        assert_eq!(reopened.begin(&cand, "turn-1"), Ok(Receipt::Executing));
+        let dir = rig.state.join("requests");
+        fs::set_permissions(&dir, Permissions::from_mode(0o300)).unwrap();
+        let after_restart = ConversationRequests::open(&rig.state, "demo");
+        assert!(blocked(after_restart.begin(&cand, "turn-1")));
+        assert!(blocked(after_restart.status(&bb(), "r1")));
+        assert!(blocked(after_restart.submit(&bb(), "r1", &target(), TEXT)));
+        assert!(blocked(after_restart.candidate(SEAT)));
+        fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(after_restart.begin(&cand, "turn-1"), Ok(Receipt::Executing));
+        let settled = Receipt::Settled {
+            work: "work-1".into(),
+        };
+        assert_eq!(
+            after_restart.resolve(&bb(), "r1", "turn-1", Some("work-1")),
+            Ok(settled.clone())
+        );
+        fs::set_permissions(&dir, Permissions::from_mode(0o300)).unwrap();
+        let restarted = ConversationRequests::open(&rig.state, "demo");
+        assert!(blocked(restarted.resolve(
+            &bb(),
+            "r1",
+            "turn-1",
+            Some("work-1")
+        )));
+        assert!(blocked(restarted.status(&bb(), "r1")));
+        fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            restarted.resolve(&bb(), "r1", "turn-1", Some("work-1")),
+            Ok(settled.clone())
+        );
+        assert_eq!(restarted.status(&bb(), "r1"), Ok(Some(settled)));
+    }
+
+    #[test]
+    fn conversation_requests_damaged_journal_never_echoes_untrusted_content() {
+        let rig = rig("req-sanitized");
+        rig.submit(&bb(), "r1", TEXT).unwrap();
+        let marker = "SYNTHETIC_MARKER_9911";
+        let good = fs::read_to_string(rig.journal()).unwrap();
+        let cases = [
+            format!(r#"{{"format":"{marker}","checksum":"x","body":{{}}}}"#),
+            format!(
+                r#"{{"format":"telar.conversation-requests/1","checksum":"x","body":{{}},"{marker}":1}}"#
+            ),
+            good.replacen("telar.conversation-requests/1", marker, 1),
+        ];
+        for raw in cases {
+            fs::write(rig.journal(), &raw).unwrap();
+            for err in [
+                rig.requests.status(&bb(), "r1").unwrap_err(),
+                rig.submit(&bb(), "r2", TEXT).unwrap_err(),
+                rig.requests.candidate(SEAT).unwrap_err(),
+                rig.requests.close(SEAT).unwrap_err(),
+            ] {
+                assert!(err.starts_with("REQUESTS_BLOCKED"), "{err}");
+                assert!(!err.contains(marker), "{err}");
+            }
+        }
     }
 }

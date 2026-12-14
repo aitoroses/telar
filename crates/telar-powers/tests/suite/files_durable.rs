@@ -4,7 +4,10 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::Path;
     use telar_core::world::{GrantIssuer, PowerKind};
-    use telar_powers::files::{FilesPower, read_private, remove_private, replace_private};
+    use telar_powers::files::{
+        FilesPower, list_private_names, read_durable_private, read_private, remove_private,
+        replace_private,
+    };
     use telar_scratch::scratch;
 
     fn files_at(root: &Path) -> FilesPower {
@@ -99,5 +102,26 @@ mod tests {
         symlink(dir.join("s-1.json"), dir.join("s-2.json")).unwrap();
         assert!(remove_private(&files, "s-2.json").is_err());
         assert!(dir.join("s-1.json").exists());
+    }
+
+    #[test]
+    fn durable_list_private_names_discovers_entries_without_following_symlinks() {
+        let state = scratch("durable-list-names").unwrap();
+        let dir = state.join("requests");
+        let files = files_at(&dir);
+        assert_eq!(list_private_names(&files).unwrap(), Vec::<String>::new());
+        assert!(!dir.exists());
+        replace_private(&files, "s-2.json", b"two").unwrap();
+        symlink(state.join("missing"), dir.join("s-1.json")).unwrap();
+        fs::create_dir(dir.join("s-3.json")).unwrap();
+        assert_eq!(
+            list_private_names(&files).unwrap(),
+            vec!["s-1.json", "s-2.json", "s-3.json"]
+        );
+        assert_eq!(
+            read_durable_private(&files, "s-2.json", 16).unwrap(),
+            b"two"
+        );
+        assert!(read_durable_private(&files, "s-1.json", 16).is_err());
     }
 }

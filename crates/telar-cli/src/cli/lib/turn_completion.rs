@@ -1,6 +1,6 @@
 use super::acp_client::turn_work_id;
 use super::home::{InstallationHome, RunnerErrorRecord, state_err};
-use super::sealed::{seal, unseal};
+use super::sealed::{UnsealError, seal, unseal};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use telar_core::protocol::{CaseId, NonEmptyString, parse_exact_json};
@@ -212,7 +212,11 @@ impl Ready {
 }
 
 fn decode(home: &InstallationHome, seat: &str, raw: &str) -> Result<Staged, String> {
-    let staged: Staged = unseal(FORMAT, "completion record", raw)?;
+    let staged: Staged = unseal(FORMAT, raw).map_err(|e| match e {
+        UnsealError::Malformed(detail) => format!("its completion record is malformed: {detail}"),
+        UnsealError::Format(found) => format!("its completion record has format {found:?}"),
+        UnsealError::Checksum => String::from("its completion record fails its checksum"),
+    })?;
     match &staged {
         Staged::Resolving(launch) => launch.check(home, seat)?,
         Staged::Ready(ready) => ready.check(home, seat)?,

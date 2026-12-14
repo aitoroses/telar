@@ -1,12 +1,14 @@
 use super::conversation_auth::{Binding, hex};
 use super::home::files_for_dir;
-use super::sealed::{seal, unseal};
+use super::sealed::{UnsealError, seal, unseal};
 use super::seat_state::guard_seat_in;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use telar_powers::files::{FilesError, FilesPower, read_private, remove_private, replace_private};
+use telar_powers::files::{
+    FilesError, FilesPower, read_durable_private, remove_private, replace_private,
+};
 
 const FORMAT: &str = "telar.conversation-requests/1";
 const TARGET: &str = "telar.conversation-target/1";
@@ -141,7 +143,10 @@ impl Row {
     }
 
     const fn live(&self) -> bool {
-        matches!(self.state, State::Pending { .. } | State::Executing { .. })
+        matches!(
+            self.state,
+            State::Pending { .. } | State::Executing { .. } | State::Indeterminate { .. }
+        )
     }
 
     fn receipt(&self) -> Receipt {
@@ -242,17 +247,22 @@ impl ConversationRequests {
             requests: Vec::new(),
         };
         let present = files_for_dir(&self.state_dir)?.probe_exists(DIR);
-        if !present.map_err(|e| blocked(seat, &e.to_string()))? {
+        if !present.map_err(|_err| blocked(seat, "its journal is unreadable"))? {
             return Ok(empty);
         }
         let limit = u64::try_from(FILE_MAX).unwrap_or(u64::MAX);
-        let raw = match read_private(&self.files()?, &slot(seat), limit) {
+        let raw = match read_durable_private(&self.files()?, &slot(seat), limit) {
             Ok(raw) => raw,
             Err(FilesError::NotFound { .. }) => return Ok(empty),
-            Err(e) => return Err(blocked(seat, &format!("its journal is unreadable: {e}"))),
+            Err(_) => return Err(blocked(seat, "its journal is unreadable")),
         };
-        let raw = String::from_utf8(raw).map_err(|e| blocked(seat, &e.to_string()))?;
-        let journal: Journal = unseal(FORMAT, "journal", &raw).map_err(|d| blocked(seat, &d))?;
+        let raw =
+            String::from_utf8(raw).map_err(|_err| blocked(seat, "its journal is malformed"))?;
+        let journal: Journal = unseal(FORMAT, &raw).map_err(|e| match e {
+            UnsealError::Malformed(_) => blocked(seat, "its journal is malformed"),
+            UnsealError::Format(_) => blocked(seat, "its journal has an unsupported format"),
+            UnsealError::Checksum => blocked(seat, "its journal fails its checksum"),
+        })?;
         journal
             .check(&self.instance, seat)
             .map_err(|d| blocked(seat, &format!("its journal is invalid: {d}")))?;
@@ -268,7 +278,7 @@ impl ConversationRequests {
             ));
         }
         replace_private(&self.files()?, &slot(seat), text.as_bytes())
-            .map_err(|e| blocked(seat, &format!("its journal cannot be written: {e}")))
+            .map_err(|_err| blocked(seat, "its journal cannot be written"))
     }
 
     fn admissible(&self, binding: &Binding, id: &str) -> Result<(), String> {
@@ -304,8 +314,7 @@ impl ConversationRequests {
             if row.target != target.0 || row.fingerprint != fingerprint {
                 return Err(conflict());
             }
-            let receipt = row.receipt();
-            return self.store(&journal, 0).map(|()| receipt);
+            return Ok(row.receipt());
         }
         if journal.requests.len() >= ROWS_MAX {
             return Err(String::from("REFUSED: the seat holds too many requests"));
@@ -377,14 +386,19 @@ impl ConversationRequests {
         work: Option<&str>,
     ) -> Result<Receipt, String> {
         let (launch, work) = (launch.to_owned(), work.map(ToOwned::to_owned));
-        let from = State::Executing {
+        let exec = State::Executing {
             launch: launch.clone(),
         };
-        let next = match work {
-            Some(work) => State::Settled { launch, work },
-            None => State::Indeterminate { launch },
+        let unsure = State::Indeterminate {
+            launch: launch.clone(),
         };
-        self.step(binding, id, next, |row| row.state == from)
+        let (next, settle) = match work {
+            Some(work) => (State::Settled { launch, work }, true),
+            None => (State::Indeterminate { launch }, false),
+        };
+        self.step(binding, id, next, |row| {
+            row.state == exec || (settle && row.state == unsure)
+        })
     }
 
     fn step(
@@ -442,6 +456,6 @@ impl ConversationRequests {
         }
         remove_private(&self.files()?, &slot(seat))
             .map(drop)
-            .map_err(|e| blocked(seat, &format!("its journal cannot be removed: {e}")))
+            .map_err(|_err| blocked(seat, "its journal cannot be removed"))
     }
 }
