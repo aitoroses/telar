@@ -662,3 +662,32 @@ fn a_short_lock_record_left_by_an_interrupted_enrollment_is_rewritten() {
             .unwrap(),
     );
 }
+
+#[test]
+fn a_refused_extension_preserves_an_enrolled_lock_record() {
+    let (state, owner, anchor) = enrolled("reserve-preserve-enrolled");
+    let out = scratch("reserve-preserve-enrolled-out").unwrap();
+    owner.extend(&out_set(&out, &["a"])).unwrap();
+    let first = owner
+        .try_use(&out_set(&out, &["a"]), &attempt("t1"))
+        .unwrap();
+    let before = observed(&state, &anchor);
+    let lock_a = lock_path(&state, &out, "a");
+    let lock_b = lock_path(&state, &out, "b");
+    let bytes = fs::read(&lock_a).unwrap();
+    fs::rename(&lock_a, &lock_b).unwrap();
+    let refused = owner.extend(&out_set(&out, &["b"])).unwrap_err();
+    assert!(matches!(refused, RetireError::Rejected(_)), "{refused:?}");
+    assert_eq!(observed(&state, &anchor), before);
+    fs::rename(&lock_b, &lock_a).unwrap();
+    assert_eq!(
+        fs::read(&lock_a).unwrap(),
+        bytes,
+        "failed extension altered the enrolled lock record"
+    );
+    let second = owner
+        .try_use(&out_set(&out, &["a"]), &attempt("t2"))
+        .unwrap();
+    assert_eq!(observed(&state, &anchor).1.uses.len(), 2);
+    drop((second, first));
+}

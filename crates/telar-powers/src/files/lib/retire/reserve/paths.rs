@@ -93,6 +93,9 @@ fn lock_record(nonce: &[u8], row: &PathRow, token: &[u8]) -> Vec<u8> {
 
 fn lock_of(txn: &Txn, row: &mut PathRow, nonce: &[u8]) -> Checked<()> {
     let (file, lock) = txn.lock_file(&lock_name(row))?;
+    if txn.state.paths.iter().any(|path| path.lock == lock) {
+        return Err(Rejected("a path lock is already enrolled"));
+    }
     row.token = fresh_nonce().map_err(|err| Io(err.to_string()))?.to_vec();
     file.set_len(0)?;
     reach("lock-emptied")?;
