@@ -20,7 +20,7 @@ struct DirFrame {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum StepKind {
+enum StepKind {
     Root,
     Child,
 }
@@ -91,14 +91,14 @@ fn open_frame(fd: OwnedFd, name: OsString) -> Result<DirFrame, FilesError> {
 pub(super) fn dir_names(fd: &OwnedFd) -> Result<Vec<OsString>, Errno> {
     let mut dir = Dir::read_from(fd)?;
     dir.rewind();
-    let mut names = Vec::new();
+    let mut pending = Vec::new();
     for entry in dir {
         let bytes = entry?.file_name().to_bytes().to_vec();
         if bytes != b"." && bytes != b".." {
-            names.push(OsStr::from_bytes(&bytes).to_owned());
+            pending.push(OsStr::from_bytes(&bytes).to_owned());
         }
     }
-    Ok(names)
+    Ok(pending)
 }
 
 fn pop_finished(stack: &mut Vec<DirFrame>, parent: &OwnedFd) -> Result<(), FilesError> {
@@ -211,7 +211,7 @@ fn walk_chain(
     Ok(Some(fd))
 }
 
-pub(super) fn open_step(
+fn open_step(
     parent: &OwnedFd,
     name: &OsStr,
     display: &str,

@@ -201,6 +201,77 @@ mod tests {
     }
 
     #[test]
+    fn retire_recover_after_a_drain_conflict_keeps_the_recorded_conflict_and_deletes_nothing() {
+        let fx = Fixture::new("retire-recover-conflict");
+        fx.cache("cache");
+        let retired = fx.scope("cache").select().unwrap().detach().unwrap();
+        fs::rename(fx.slot().join("tree"), fx.output.join("evidence")).unwrap();
+        fx.cache("other");
+        fs::write(fx.output.join("other/sentinel"), "keep").unwrap();
+        fs::rename(fx.output.join("other"), fx.slot().join("tree")).unwrap();
+        let Reclaimed::Partial {
+            removed_bytes,
+            error,
+        } = retired.drain()
+        else {
+            panic!("drain must stop at the substituted tree");
+        };
+        assert!(removed_bytes == 0 && is_conflict(&error));
+        assert!(is_conflict(&fx.scope("cache").recover().unwrap_err()));
+        assert_eq!(
+            fs::read_to_string(fx.slot().join("tree/sentinel")).unwrap(),
+            "keep"
+        );
+        fs::rename(fx.slot().join("tree"), fx.output.join("other")).unwrap();
+        fs::rename(fx.output.join("evidence"), fx.slot().join("tree")).unwrap();
+        assert!(is_conflict(&fx.scope("cache").recover().unwrap_err()));
+        assert!(fx.slot().join("tree/a.bin").exists());
+        assert_eq!(fx.receipts(), ["op1.intent", "op1.lock"]);
+    }
+
+    #[test]
+    fn retire_recover_without_an_intent_creates_and_removes_nothing() {
+        let fx = Fixture::new("retire-recover-absent");
+        let cache = fx.cache("cache");
+        let deps = cache.join("deps");
+        let state_in_cache = |op: &str| {
+            RetireScope::new(&power(&fx.output), &power(&deps), target("cache", op)).unwrap()
+        };
+        assert_eq!(state_in_cache("op1").recover(), Ok(Reclaimed::Absent));
+        assert!(!deps.join("retire").exists());
+        fs::create_dir(deps.join("retire")).unwrap();
+        fs::write(deps.join("retire/op1.lock"), "keep").unwrap();
+        assert_eq!(state_in_cache("op1").recover(), Ok(Reclaimed::Absent));
+        assert_eq!(
+            fs::read_to_string(deps.join("retire/op1.lock")).unwrap(),
+            "keep"
+        );
+        assert_eq!(fs::read_dir(deps.join("retire")).unwrap().count(), 1);
+        assert!(cache.join("a.bin").exists());
+    }
+
+    #[test]
+    fn retire_drain_after_the_output_grant_changed_removes_nothing() {
+        let fx = Fixture::new("retire-drain-regrant");
+        fx.cache("cache");
+        let retired = fx.scope("cache").select().unwrap().detach().unwrap();
+        let previous = fx.output.with_extension("previous");
+        fs::rename(&*fx.output, &previous).unwrap();
+        fs::create_dir(&*fx.output).unwrap();
+        let Reclaimed::Partial {
+            removed_bytes,
+            error,
+        } = retired.drain()
+        else {
+            panic!("drain must refuse a changed grant");
+        };
+        assert!(removed_bytes == 0 && matches!(error, RetireError::Deferred(_)));
+        assert!(previous.join(".telar-retire-op1/tree/a.bin").exists());
+        assert_eq!(fx.receipts(), ["op1.intent", "op1.lock"]);
+        fs::remove_dir_all(previous).unwrap();
+    }
+
+    #[test]
     fn retire_rejects_missing_forged_linked_and_shared_tags() {
         let fx = Fixture::new("retire-reject-tag");
         let cache = fx.cache("cache");

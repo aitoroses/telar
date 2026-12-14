@@ -2,6 +2,7 @@ use super::super::remove::{NOFOLLOW_DIR, dir_names};
 use super::{Checked, RetireError, conflict, deferred, io_error, rejected};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, unlinkat};
 use rustix::io::Errno;
+use rustix::process::geteuid;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -35,6 +36,10 @@ pub(super) struct Node {
 impl Node {
     pub(super) fn of_fd(fd: impl AsFd) -> Checked<Self> {
         stat(fd.as_fd(), None).map_err(stat_error)
+    }
+
+    pub(super) fn ours(&self) -> bool {
+        self.uid == geteuid().as_raw()
     }
 
     pub(super) fn at(dir: impl AsFd, name: &OsStr) -> Checked<Option<Self>> {
@@ -113,12 +118,8 @@ pub(super) fn tag_ident(dir: &OwnedFd) -> Checked<Ident> {
         .map_err(|err| rejected(format!("CACHEDIR.TAG cannot be opened: {err}")))?;
     let node = Node::of_fd(&fd)?;
     let mut head = [0_u8; 43];
-    let read = File::from(fd).read_exact(&mut head);
-    if node.kind != FileType::RegularFile
-        || node.links != 1
-        || read.is_err()
-        || &head != TAG_SIGNATURE
-    {
+    let read = File::from(fd).read_exact(&mut head).is_ok() && &head == TAG_SIGNATURE;
+    if node.kind != FileType::RegularFile || node.links != 1 || !read {
         return Err(rejected("CACHEDIR.TAG is not a private standard tag"));
     }
     Ok(node.ident)
@@ -140,7 +141,7 @@ struct Frame {
     names: Vec<OsString>,
 }
 
-pub(super) fn walk(top: &OwnedFd, uid: u32, mount: u64, visit: &mut impl Visit) -> Checked<()> {
+pub(super) fn walk(top: &OwnedFd, mount: u64, visit: &mut impl Visit) -> Checked<()> {
     let mut top_names = sorted_names(top)?;
     let mut stack: Vec<Frame> = Vec::new();
     loop {
@@ -149,7 +150,7 @@ pub(super) fn walk(top: &OwnedFd, uid: u32, mount: u64, visit: &mut impl Visit) 
             .map_or(&mut top_names, |frame| &mut frame.names);
         if let Some(name) = names.pop() {
             let dir = stack.last().map_or(top, |frame| &frame.fd);
-            stack.extend(step(dir, name, uid, mount, visit)?);
+            stack.extend(step(dir, name, mount, visit)?);
         } else if let Some(done) = stack.pop() {
             drop(done.fd);
             visit.left(
@@ -166,17 +167,14 @@ pub(super) fn walk(top: &OwnedFd, uid: u32, mount: u64, visit: &mut impl Visit) 
 fn step(
     dir: &OwnedFd,
     name: OsString,
-    uid: u32,
     mount: u64,
     visit: &mut impl Visit,
 ) -> Checked<Option<Frame>> {
     let Some(node) = Node::at(dir, &name)? else {
         return Ok(None);
     };
-    if name == ".git" || node.uid != uid || node.mount != mount {
-        return Err(rejected(
-            "an entry is worktree metadata, foreign or on another mount",
-        ));
+    if name == ".git" || !node.ours() || node.mount != mount {
+        return Err(rejected("an entry is foreign, on another mount or .git"));
     }
     match node.kind {
         FileType::RegularFile => visit.file(dir, &name, node).map(|()| None),

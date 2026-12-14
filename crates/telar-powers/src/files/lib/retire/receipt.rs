@@ -21,6 +21,7 @@ pub(super) const PREPARED: Phase = 1;
 pub(super) const DETACHED: Phase = 2;
 pub(super) const DRAINED: Phase = 3;
 pub(super) const COMPLETE: Phase = 4;
+pub(super) const CONFLICT: Phase = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Receipt {
@@ -69,7 +70,7 @@ impl Receipt {
         let mut input = Reader(bytes.strip_prefix(MAGIC)?);
         let phase = *input.take(1)?.first()?;
         let receipt = Self {
-            phase: Some(phase).filter(|phase| (PREPARED..=COMPLETE).contains(phase))?,
+            phase: Some(phase).filter(|phase| (PREPARED..=CONFLICT).contains(phase))?,
             target: RetireTarget {
                 instance: input.text(MAX_INSTANCE)?,
                 key: input.text(MAX_KEY)?,
@@ -117,39 +118,56 @@ impl<'bytes> Reader<'bytes> {
 #[derive(Debug)]
 pub(super) struct StateDir {
     fd: OwnedFd,
+    root_fd: OwnedFd,
     pub(super) ident: Ident,
     pub(super) root: Ident,
 }
 
 impl StateDir {
+    pub(super) fn find(state: &FilesPower) -> Checked<Option<Self>> {
+        let root_fd = open_root(state)?;
+        let root = Node::of_fd(&root_fd)?.ident;
+        let Some(fd) = open_dir(&root_fd, OsStr::new(STATE_DIR))? else {
+            return Ok(None);
+        };
+        let node = Node::of_fd(&fd)?;
+        if !node.ours() {
+            return Err(rejected("the retirement state has another owner"));
+        }
+        let ident = node.ident;
+        Ok(Some(Self {
+            fd,
+            root_fd,
+            ident,
+            root,
+        }))
+    }
+
     pub(super) fn open(
         state: &FilesPower,
-        uid: u32,
         inside: &BTreeSet<Ident>,
         along: &[Ident],
     ) -> Checked<Self> {
         let root_fd = open_root(state)?;
-        let root = Node::of_fd(&root_fd)?.ident;
         let overlap = || rejected("the directory overlaps the retirement state");
-        if inside.contains(&root) {
+        if inside.contains(&Node::of_fd(&root_fd)?.ident) {
             return Err(overlap());
         }
         match mkdirat(&root_fd, STATE_DIR, Mode::RWXU) {
-            Ok(()) => fsync(&root_fd).map_err(io_error)?,
-            Err(Errno::EXIST) => {}
+            Ok(()) | Err(Errno::EXIST) => {}
             Err(err) => return Err(io_error(err)),
         }
-        let fd = open_dir(&root_fd, OsStr::new(STATE_DIR))?
-            .ok_or_else(|| conflict("the retirement state vanished"))?;
-        let node = Node::of_fd(&fd)?;
-        if inside.contains(&node.ident) || along.contains(&node.ident) {
+        let found = Self::find(state)?.ok_or_else(|| conflict("the state vanished"))?;
+        let ids = [found.ident, found.root];
+        if ids.iter().any(|id| inside.contains(id)) || along.contains(&found.ident) {
             return Err(overlap());
         }
-        if node.uid != uid {
-            return Err(rejected("the retirement state has another owner"));
-        }
-        let ident = node.ident;
-        Ok(Self { fd, ident, root })
+        Ok(found)
+    }
+
+    pub(super) fn sync(&self) -> Checked<()> {
+        let synced = fsync(&self.root_fd).and_then(|()| fsync(&self.fd));
+        synced.map_err(|err| deferred(format!("the retirement state is not durable: {err}")))
     }
 
     pub(super) fn lock(&self, operation: &str) -> Checked<OwnedFd> {
@@ -173,8 +191,8 @@ impl StateDir {
         let mut bytes = Vec::new();
         let mut file = File::from(fd).take(MAX_RECEIPT.saturating_add(1));
         file.read_to_end(&mut bytes).map_err(io_error)?;
-        Receipt::decode(&bytes)
-            .filter(|receipt| receipt.target.operation == operation)
+        let receipt = Receipt::decode(&bytes).filter(|it| it.target.operation == operation);
+        receipt
             .map(Some)
             .ok_or_else(|| conflict("the intent receipt is corrupt"))
     }
@@ -185,9 +203,8 @@ impl StateDir {
         remove_name(&self.fd, &tmp)?;
         let create = OPEN | OFlags::RDWR | OFlags::CREATE | OFlags::EXCL;
         let mut file = File::from(openat(&self.fd, &tmp, create, PRIVATE).map_err(io_error)?);
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(io_error)?;
+        let written = file.write_all(&bytes).and_then(|()| file.sync_all());
+        written.map_err(io_error)?;
         let dest = format!("{}.intent", receipt.target.operation);
         if let Err(err) = renameat_with(&self.fd, &tmp, &self.fd, dest, flags) {
             remove_name(&self.fd, &tmp)?;
@@ -199,10 +216,6 @@ impl StateDir {
     pub(super) fn clear(&self, operation: &str) -> Checked<()> {
         remove_name(&self.fd, &format!("{operation}.intent"))?;
         fsync(&self.fd).map_err(io_error)?;
-        self.forget(operation)
-    }
-
-    pub(super) fn forget(&self, operation: &str) -> Checked<()> {
         remove_name(&self.fd, &format!("{operation}.lock"))
     }
 }

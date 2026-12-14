@@ -54,7 +54,7 @@ fn retire_restart_after_the_rename_promotes_the_proven_generation_and_drains_it(
     let selection = scope.select().unwrap();
     let lock = selection.state.lock("op1").unwrap();
     let (slot, _receipt) = selection.prepare().unwrap();
-    let chain = &selection.chain;
+    let chain = &selection.pins;
     renameat_with(
         &chain.parent,
         &chain.name,
