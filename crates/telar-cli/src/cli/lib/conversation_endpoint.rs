@@ -43,17 +43,15 @@ pub struct Page {
     pub complete: bool,
 }
 
-pub trait SnapshotSource: Send {
-    fn page(&mut self, binding: &Binding, from: Option<&Value>) -> Option<Page>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Paged {
+    Ready(Page),
+    Pending,
+    Unavailable,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoHistory;
-
-impl SnapshotSource for NoHistory {
-    fn page(&mut self, _: &Binding, _: Option<&Value>) -> Option<Page> {
-        None
-    }
+pub trait SnapshotSource: Send {
+    fn page(&mut self, binding: &Binding, from: Option<&Value>) -> Paged;
 }
 
 struct Proving {
@@ -68,6 +66,7 @@ struct Client {
     binding: Binding,
     key: Key,
     register: Option<String>,
+    pending: Option<i64>,
 }
 
 struct Held {
@@ -366,7 +365,7 @@ impl ConversationEndpoint {
             Stage::Proving(p) => self.prove(peer, *p, line, now),
             Stage::Client(c) => {
                 peer.stage = Stage::Client(c);
-                self.client(id, peer, line);
+                self.client((id, now), peer, line);
             }
             Stage::Operator(_) | Stage::Closing => peer.dead = true,
         }
@@ -437,6 +436,7 @@ impl ConversationEndpoint {
             binding,
             key,
             register: None,
+            pending: None,
         };
         peer.stage = Stage::Client(Box::new(client));
     }
@@ -448,12 +448,13 @@ impl ConversationEndpoint {
         let binding = o.binding.clone();
         let target = self.peers.iter().find_map(|(id, p)| {
             let c = p.stage.client()?;
-            (c.binding == binding && c.register.is_some()).then_some(*id)
+            let ready = c.register.is_some() && c.pending.is_none();
+            (c.binding == binding && ready).then_some(*id)
         });
         let Some(client) = target else {
             return finish(op, "NO_CLIENT");
         };
-        let Some(first) = self.source.page(&binding, None) else {
+        let Paged::Ready(first) = self.source.page(&binding, None) else {
             return finish(op, "CAPABILITY_UNAVAILABLE");
         };
         let Ok(request) = nonce_hex() else {
@@ -478,7 +479,7 @@ impl ConversationEndpoint {
         }
     }
 
-    fn client(&mut self, id: u64, peer: &mut Peer, line: &str) {
+    fn client(&mut self, (id, now): (u64, i64), peer: &mut Peer, line: &str) {
         let Stage::Client(c) = &peer.stage else {
             return;
         };
@@ -490,7 +491,7 @@ impl ConversationEndpoint {
         let text = |k: &str| frame.get(k).and_then(Value::as_str).map(ToOwned::to_owned);
         let request = text("requestId").unwrap_or_default();
         match text("kind").as_deref() {
-            Some("register") => self.register(peer, &request, frame.get("cursor")),
+            Some("register") => self.register((peer, now), &request, frame.get("cursor")),
             Some("ack") => self.ack(id, peer.written, &request, frame.get("cursor")),
             Some("error") => {
                 let code = text("code").unwrap_or_default();
@@ -515,7 +516,7 @@ impl ConversationEndpoint {
         }
     }
 
-    fn register(&mut self, peer: &mut Peer, request: &str, cursor: Option<&Value>) {
+    fn register(&mut self, (peer, now): (&mut Peer, i64), request: &str, cursor: Option<&Value>) {
         let Stage::Client(c) = &mut peer.stage else {
             return;
         };
@@ -528,12 +529,44 @@ impl ConversationEndpoint {
             return self.reply_error(peer, request, "CONFLICT");
         }
         c.register = Some(request.to_owned());
-        let Some(first) = self.source.page(&binding, cursor) else {
-            return self.reply_error(peer, request, "CAPABILITY_UNAVAILABLE");
+        c.pending = Some(now.saturating_add(FOCUS_MS));
+        self.registering(peer, now, cursor);
+    }
+
+    fn registering(&mut self, peer: &mut Peer, now: i64, cursor: Option<&Value>) {
+        let Some(c) = peer.stage.client() else {
+            return;
         };
+        let (binding, request) = (c.binding.clone(), c.register.clone().unwrap_or_default());
+        let late = c.pending.is_some_and(|deadline| now > deadline);
+        let first = match self.source.page(&binding, cursor) {
+            Paged::Pending if !late => return,
+            Paged::Ready(first) => first,
+            Paged::Pending | Paged::Unavailable => {
+                self.reply_error(peer, &request, "CAPABILITY_UNAVAILABLE");
+                return set_pending(peer, None);
+            }
+        };
+        set_pending(peer, None);
         let out = (&mut self.decoder, &mut *self.source, &self.held);
-        if deliver(out, peer, (request, None), first).is_none() {
+        if deliver(out, peer, (&request, None), first).is_none() {
             peer.dead = true;
+        }
+    }
+
+    fn resume(&mut self, now: i64) {
+        let waiting: Vec<u64> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.stage.client().is_some_and(|c| c.pending.is_some()))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &waiting {
+            if let Some(mut peer) = self.peers.remove(id) {
+                self.registering(&mut peer, now, None);
+                peer.flush();
+                self.peers.insert(*id, peer);
+            }
         }
     }
 
@@ -627,6 +660,7 @@ impl ConversationDriver for ConversationEndpoint {
         for id in ids {
             work = work.saturating_add(self.service(id, now_ms));
         }
+        self.resume(now_ms);
         self.reap();
         work
     }
@@ -640,6 +674,12 @@ impl Drop for ConversationEndpoint {
                 peer.flush();
             }
         }
+    }
+}
+
+fn set_pending(peer: &mut Peer, pending: Option<i64>) {
+    if let Stage::Client(c) = &mut peer.stage {
+        c.pending = pending;
     }
 }
 
@@ -685,8 +725,11 @@ fn deliver(
                 },
             ));
         }
-        let next = source.page(&binding, Some(&page.cursor));
-        let Some(next) = next.and_then(|p| encode(decoder, &p).map(|l| (p, l))) else {
+        let Paged::Ready(next) = source.page(&binding, Some(&page.cursor)) else {
+            peer.dead = true;
+            return None;
+        };
+        let Some(next) = encode(decoder, &next).map(|l| (next, l)) else {
             peer.dead = true;
             return None;
         };
