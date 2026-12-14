@@ -1,10 +1,11 @@
 use super::conversation_auth::{Binding, hex};
-use super::home::files_for_dir;
+use super::home::{InstallationHome, files_for_dir};
 use super::sealed::{UnsealError, seal, unseal};
 use super::seat_state::guard_seat_in;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use telar_powers::files::{
     FilesError, FilesPower, read_durable_private, remove_private, replace_private,
@@ -23,6 +24,7 @@ const RESERVE: usize = 1024;
 #[serde(rename_all = "kebab-case")]
 pub enum Reason {
     SecondPending,
+    Held,
     SeatEnded,
     Revoked,
     SessionChanged,
@@ -236,6 +238,10 @@ impl ConversationRequests {
         }
     }
 
+    pub(super) fn for_home(home: &InstallationHome) -> Self {
+        Self::open(&home.state_dir, &home.name)
+    }
+
     fn files(&self) -> Result<FilesPower, String> {
         files_for_dir(&self.state_dir.join(DIR))
     }
@@ -281,7 +287,7 @@ impl ConversationRequests {
             .map_err(|_err| blocked(seat, "its journal cannot be written"))
     }
 
-    fn admissible(&self, binding: &Binding, id: &str) -> Result<(), String> {
+    pub(super) fn admissible(&self, binding: &Binding, id: &str) -> Result<(), String> {
         let named = bounded(&binding.surface) && bounded(&binding.generation);
         if binding.instance != self.instance || !is_seat(&binding.seat) || !named {
             return Err(String::from(
@@ -301,6 +307,16 @@ impl ConversationRequests {
         target: &Target,
         text: &str,
     ) -> Result<Receipt, String> {
+        self.record((binding, id), target, text, None)
+    }
+
+    pub(super) fn record(
+        &self,
+        (binding, id): (&Binding, &str),
+        target: &Target,
+        text: &str,
+        refused: Option<Reason>,
+    ) -> Result<Receipt, String> {
         self.admissible(binding, id)?;
         if text.is_empty() || text.len() > TEXT_MAX {
             return Err(String::from(
@@ -319,15 +335,14 @@ impl ConversationRequests {
         if journal.requests.len() >= ROWS_MAX {
             return Err(String::from("REFUSED: the seat holds too many requests"));
         }
-        let state = if journal.requests.iter().any(Row::live) {
-            State::Refused {
-                reason: Reason::SecondPending,
-            }
-        } else {
-            State::Pending {
+        let live = journal.requests.iter().any(Row::live);
+        let refused = refused.or_else(|| live.then_some(Reason::SecondPending));
+        let state = refused.map_or_else(
+            || State::Pending {
                 text: text.to_owned(),
-            }
-        };
+            },
+            |reason| State::Refused { reason },
+        );
         let row = Row {
             surface: binding.surface.clone(),
             generation: binding.generation.clone(),
@@ -427,7 +442,7 @@ impl ConversationRequests {
         self.store(&journal, 0).map(|()| receipt)
     }
 
-    fn guard(&self, seat: &str) -> Result<impl Drop, String> {
+    pub(super) fn guard(&self, seat: &str) -> Result<impl Drop + use<>, String> {
         if !is_seat(seat) {
             return Err(String::from("REFUSED: the seat id is invalid"));
         }
@@ -446,6 +461,33 @@ impl ConversationRequests {
         };
         row.state = State::Refused { reason };
         self.store(&journal, 0).map(|()| true)
+    }
+
+    pub(super) fn reserved(&self, seat: &str) -> Result<bool, String> {
+        Ok(self.load(seat)?.requests.iter().any(Row::live))
+    }
+
+    pub(super) fn seats(&self) -> Result<Vec<String>, String> {
+        let state = files_for_dir(&self.state_dir)?;
+        let listed = match state.probe_exists(DIR) {
+            Ok(true) => state.list_files(DIR),
+            Ok(false) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        };
+        let names = listed.map_err(|e| format!("REQUESTS_BLOCKED: {e}"))?;
+        let seats = names.iter().filter_map(|n| n.strip_suffix(".json"));
+        Ok(seats.filter(|s| is_seat(s)).map(str::to_owned).collect())
+    }
+
+    pub(super) fn end(&self, seat: &str, err: &mut impl Write) -> Result<(), String> {
+        if self.refuse_pending(seat, Reason::SeatEnded)? {
+            writeln!(
+                err,
+                "seat {seat}: its conversation request is refused: the seat ended"
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.close(seat)
     }
 
     pub fn close(&self, seat: &str) -> Result<(), String> {

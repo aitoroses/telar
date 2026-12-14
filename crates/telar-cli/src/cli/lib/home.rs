@@ -1166,7 +1166,7 @@ impl InstallationHome {
     pub(super) fn tracked_seat_state_ids(&self) -> Result<BTreeSet<String>, String> {
         let mut ids = BTreeSet::new();
         let state = self.state_files()?;
-        for dir in ["seats", "turns", "holds"] {
+        for dir in ["seats", "turns", "holds", "requests"] {
             if state.probe_exists(dir).map_err(state_err)? {
                 let files = state.list_files(dir).map_err(state_err)?;
                 ids.extend(

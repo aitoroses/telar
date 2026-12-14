@@ -2,6 +2,7 @@ pub(in super::super) use self::turn_settle::displaced_after_settling;
 use self::turn_settle::{Settle, settle_saving};
 pub(super) use self::turn_stage::stage_collected;
 use super::super::acp_client::turn_work_id;
+use super::super::conversation_requests::ConversationRequests;
 use super::super::seat_state::{guard_seat, is_seat_local, read_held};
 use super::super::turn_completion::{Ready, Staged, completion_conflict as conflict, load};
 use super::turn_pass::mark_turn_exit_unproven;
@@ -502,7 +503,10 @@ pub(in super::super) fn sweep_ended_seats(
     for seat in seats.iter().filter(ended) {
         let swept = guard_seat(home, seat).and_then(|_held| {
             match cleared_for_removal(engine, home, (seat, all, &mut *err)) {
-                Ok(true) if all => home.clean_seat_private_state(seat),
+                Ok(true) if all => match ConversationRequests::for_home(home).end(seat, err) {
+                    Ok(()) => home.clean_seat_private_state(seat),
+                    Err(e) => report_seat_failure(err, seat, &e),
+                },
                 Ok(true) => home.remove_seat_root(seat),
                 Ok(false) => Ok(()),
                 Err(e) => report_seat_failure(err, seat, &e),

@@ -1,10 +1,14 @@
+use super::super::conversation_admit::{admit, recheck, reconcile};
+use super::super::conversation_auth::Binding;
 use super::super::conversation_host::Keys;
+use super::super::conversation_requests::{Candidate, Receipt};
 use super::super::exe_watch::{ExeWatch, ExecGate};
 use super::super::turn_pool::{CancelReason, NewTurns, unproven_groups};
 use super::{
     CliEnv, Clock, ClockPower, Duration, ExitCode, HostMode, HostSession, PassStats, Streams,
     Write, io, mint_clock_power, run_seat_turn_pass,
 };
+use std::path::Path;
 use telar_powers::process::{CallDeadline, StopRequest, wait_pgid_gone};
 
 const STOP_POLL: Duration = Duration::from_millis(200);
@@ -97,7 +101,34 @@ impl HostSession {
             let cx = (&self.loaded.config, &self.home, opened);
             self.conversation.refresh(cx, err);
         }
+        if let (Some(t), Some(dir)) = (self.opened.as_mut(), self.conversation.credentials()) {
+            reconcile((&self.loaded.config, &self.home, &dir), t, err)?;
+        }
         Ok(stats)
+    }
+
+    pub fn submit_request(
+        &mut self,
+        credentials: &Path,
+        (binding, id): (&Binding, &str),
+        text: &str,
+    ) -> Result<Receipt, String> {
+        let t = self.opened.as_mut().ok_or("HOST_ERROR: trail not open")?;
+        admit(
+            (&self.loaded.config, &self.home, credentials),
+            t,
+            (binding, id),
+            text,
+        )
+    }
+
+    pub fn launch_request(
+        &mut self,
+        credentials: &Path,
+        seat: &str,
+    ) -> Result<Option<Candidate>, String> {
+        let t = self.opened.as_mut().ok_or("HOST_ERROR: trail not open")?;
+        recheck((&self.loaded.config, &self.home, credentials), t, seat)
     }
 
     pub(in super::super) fn serve_conversation(&mut self, keys: Keys) {

@@ -24,6 +24,7 @@ mod config_types;
 mod config_update;
 mod configuration;
 mod context;
+mod conversation_admit;
 mod conversation_auth;
 mod conversation_endpoint;
 mod conversation_focus;
