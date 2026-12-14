@@ -27,6 +27,7 @@ mod context;
 mod conversation_auth;
 mod conversation_endpoint;
 mod conversation_focus;
+mod conversation_history;
 mod conversation_host;
 mod conversation_wire;
 #[cfg(test)]
@@ -115,7 +116,7 @@ use self::context::{
     use_instance,
 };
 pub use self::conversation_auth::Binding;
-pub use self::conversation_endpoint::{ConversationEndpoint, NoHistory, Page, SnapshotSource};
+pub use self::conversation_endpoint::{ConversationEndpoint, Page, Paged, SnapshotSource};
 pub use self::conversation_focus::{FocusEnv, FocusTarget, request_focus};
 pub use self::conversation_host::{Authority, ConversationDriver, ConversationService};
 pub use self::disk::{

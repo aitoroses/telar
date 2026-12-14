@@ -1,3 +1,4 @@
+import type { ConversationItem } from "../conversation.js";
 import { parseIsoUtc } from "../iso.js";
 
 export interface ClaudeUsage {
@@ -141,14 +142,14 @@ function assistants(text: string, session: string, iv: ClaudeInterval): Assistan
   return out;
 }
 
-function identities(rows: readonly Assistant[]): string[] | undefined {
+function identities(rows: readonly Pick<Assistant, "primary" | "uuid">[]): string[] | undefined {
   const alias = new Map<string, string>();
   for (const { primary, uuid } of rows) {
     if (primary === undefined || uuid === undefined) continue;
     if ((alias.get(uuid) ?? primary) !== primary) return undefined;
     alias.set(uuid, primary);
   }
-  const resolved = (a: Assistant) => {
+  const resolved = (a: Pick<Assistant, "primary" | "uuid">) => {
     const p = a.primary ?? (a.uuid === undefined ? undefined : alias.get(a.uuid));
     return p === undefined ? `u:${a.uuid ?? ""}` : `m:${p}`;
   };
@@ -186,4 +187,83 @@ export function claudeIntervalMessages(
   }
   const out = [...last].map(([id, usage]) => ({ model: priced.get(id), usage }));
   return out.length > 0 ? out : undefined;
+}
+
+type Role = ConversationItem["role"];
+interface Visible {
+  readonly line: number;
+  readonly role: Role;
+  readonly primary: string | undefined;
+  readonly uuid: string | undefined;
+  readonly indexed: boolean;
+  readonly blocks: readonly (readonly [number, string])[];
+}
+const HIDDEN = ["isSidechain", "isMeta", "isCompactSummary", "isVisibleInTranscriptOnly"];
+
+function textBlocks(content: unknown, first: number): Checked<(readonly [number, string])[]> {
+  if (typeof content === "string") return content ? [[first, content]] : [];
+  if (!Array.isArray(content)) return null;
+  const out: (readonly [number, string])[] = [];
+  for (const [j, b] of content.entries()) {
+    if (!isRec(b) || b["type"] !== "text") continue;
+    if (typeof b["text"] !== "string") return null;
+    if (b["text"]) out.push([first + j, b["text"]]);
+  }
+  return out;
+}
+
+function visible(rec: Rec, line: number): Checked<Visible | undefined> {
+  const [role, msg] = [rec["type"], rec["message"]];
+  if (role !== "user" && role !== "assistant") return undefined;
+  if (!isRec(msg) || msg["role"] !== role) return null;
+  const [primary, uuid] = [
+    role === "assistant" ? idText(msg["id"]) : undefined,
+    idText(rec["uuid"]),
+  ];
+  const index = optional(rec, "apiBlockIndex", isCount);
+  if (primary === null || uuid === null || index === null) return null;
+  if (HIDDEN.some((k) => rec[k] === true) || msg["model"] === SYNTHETIC) return undefined;
+  const blocks = textBlocks(msg["content"], index ?? 0);
+  if (blocks === null || (blocks.length > 0 && uuid === undefined && primary === undefined))
+    return null;
+  return { line, role, primary, uuid, indexed: index !== undefined, blocks };
+}
+
+function visibleRows(text: string, session: string, cwd: string): Visible[] | undefined {
+  const recs = records(text);
+  if (recs === undefined) return undefined;
+  const out: Visible[] = [];
+  for (const [line, { rec, repeat }] of recs.entries()) {
+    if (Object.hasOwn(rec, "sessionId") && rec["sessionId"] !== session) return undefined;
+    if (Object.hasOwn(rec, "cwd") && rec["cwd"] !== cwd) return undefined;
+    const row = visible(rec, line);
+    if (row === null) return undefined;
+    if (row && !repeat) out.push(row);
+  }
+  return out;
+}
+
+export function claudeConversationItems(
+  text: string,
+  session: string,
+  cwd: string,
+): readonly ConversationItem[] | undefined {
+  const rows = visibleRows(text, session, cwd);
+  const ids = rows && identities(rows.filter((r) => r.role === "assistant"));
+  if (!rows || !ids) return undefined;
+  const [items, owner] = [new Map<string, ConversationItem>(), new Map<string, string>()];
+  let a = 0;
+  for (const r of rows) {
+    const native = r.role === "assistant" ? ids[a++] : `u:${r.uuid ?? ""}`;
+    for (const [slot, body] of r.blocks) {
+      const id = `${r.role}:${native ?? ""}:${slot}`;
+      const was = items.get(id);
+      if (was && owner.get(id) !== (r.uuid ?? "") && !r.indexed) return undefined;
+      if (was?.text === body) continue;
+      const order = was?.order ?? items.size;
+      items.set(id, { id, order, revision: r.line, role: r.role, text: body });
+      owner.set(id, r.uuid ?? "");
+    }
+  }
+  return [...items.values()];
 }

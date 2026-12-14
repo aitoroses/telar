@@ -28,6 +28,7 @@ mod cli_scenarios;
 mod context_cli;
 mod conversation_auth;
 mod conversation_focus;
+mod conversation_history;
 mod conversation_kit;
 mod conversation_lifecycle;
 mod conversation_progress;
