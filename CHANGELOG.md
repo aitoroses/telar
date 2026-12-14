@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.48.0](https://github.com/aitoroses/telar/compare/v6.47.0...v6.48.0) (2026-12-14)
+
+
+### Features
+
+* **attach:** resume an active seat by role in the terminal ([#708](https://github.com/aitoroses/telar/issues/708)) ([e3a0397](https://github.com/aitoroses/telar/commit/e3a039762471b48ab53a8fe18b8999127018fc9c))
+
 ## [6.47.0](https://github.com/aitoroses/telar/compare/v6.46.1...v6.47.0) (2026-12-14)
 
 
