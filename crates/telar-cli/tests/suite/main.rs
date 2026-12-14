@@ -1,6 +1,7 @@
 mod acp_idle;
 mod acp_live;
 mod acp_live_switch;
+mod acp_quota;
 mod acp_release_cache;
 mod acp_runtime;
 mod acp_stalls;

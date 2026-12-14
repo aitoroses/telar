@@ -145,9 +145,9 @@ for raw in sys.stdin:
             if perm_line:
                 log({"permReply": json.loads(perm_line)})
         if script.get("failReason"):
-            err_obj = {"code": script.get("failCode", -32000), "message": script["failReason"]}
-            if "failData" in script:
-                err_obj["data"] = script["failData"]
+            for chunk in script.get("failChunks", []):
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}}})
+            err_obj = {"code": script.get("failCode", -32000), "message": script["failReason"], **({"data": script["failData"]} if "failData" in script else {})}
             send({"jsonrpc": "2.0", "id": mid, "error": err_obj})
             continue
         if script.get("bogusUsageUpdateCost"):
@@ -1590,17 +1590,17 @@ for raw in sys.stdin:
         w.telar().arg("replay").assert().code(0);
     }
 
-    fn write_named_fake_acp(w: &World, name: &str, script_cfg: &Value) -> (String, String) {
+    pub(crate) fn write_named_fake_acp(w: &World, name: &str, cfg: &Value) -> (String, String) {
         let exe = w.bin.join("fake-acp");
         if !exe.exists() {
             write_exec(&exe, FAKE_ACP_PY);
         }
         let cfg_path = w.dir.join(format!("fake-acp-{name}.json"));
-        fs::write(&cfg_path, serde_json::to_string_pretty(script_cfg).unwrap()).unwrap();
+        fs::write(&cfg_path, serde_json::to_string_pretty(cfg).unwrap()).unwrap();
         (exe.display().to_string(), cfg_path.display().to_string())
     }
 
-    fn install_acp_reviewer_profiles(w: &World, steps_kind: Steps, profiles_json: &str) {
+    pub(crate) fn install_acp_reviewer_profiles(w: &World, steps_kind: Steps, profiles_json: &str) {
         let steps = match steps_kind {
             Steps::Two => {
                 r#"states: ["open", "mid", "done"], start: "open", final: ["done"], steps: [step("step1", { from: "open", to: "mid", needs: [answer(reviewer, empty)] }), step("step2", { from: "mid", to: "done", needs: [answer(reviewer, empty)] })]"#
@@ -1658,7 +1658,7 @@ for raw in sys.stdin:
             .count()
     }
 
-    fn read_next_retry_at_ms(w: &World, seat: &str) -> i64 {
+    pub(crate) fn read_next_retry_at_ms(w: &World, seat: &str) -> i64 {
         let p = w.xdg[2].join("telar/acme/runner-errors.json");
         let map: BTreeMap<String, Value> =
             serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap();
@@ -1711,7 +1711,7 @@ for raw in sys.stdin:
         assert_pid_gone(&pid2);
     }
 
-    fn assert_work_meta(work: &Value, outcome: &str, profile: &str, session: &str) {
+    pub(crate) fn assert_work_meta(work: &Value, outcome: &str, profile: &str, session: &str) {
         assert_eq!(work["outcome"], json!(outcome));
         assert_eq!(work["profile"], json!(profile));
         assert_eq!(work["session"], json!(session));
