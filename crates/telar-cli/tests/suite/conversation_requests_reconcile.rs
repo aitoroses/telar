@@ -8,9 +8,8 @@ mod tests {
         Rig, SEAT, SESSION, TEXT, binding, machine_case_count, prefer_profile_b, rig,
         setup_machine_policy_world, setup_two_seat_host,
     };
-    use crate::support::telar_process;
-    use std::fs::{self, Permissions};
-    use std::os::unix::fs::PermissionsExt;
+    use crate::support::{TemporaryMode, telar_process};
+    use std::fs;
     use std::path::Path;
     use telar_cli::cli::{ConversationRequests, Reason, Receipt};
 
@@ -68,7 +67,7 @@ mod tests {
         assert_eq!(rig.status("r1"), Some(Receipt::Pending));
         assert_eq!(rig.prompts(), 1);
         let key = key_path(&rig.keys.host, "surface", CHAT);
-        fs::set_permissions(&key, Permissions::from_mode(0o000)).unwrap();
+        let guard = TemporaryMode::set(&key, 0o000);
         let (stderr, log) = run_once_cli(&rig, args, Some(&rig.keys.host));
         let diag = if all_mode { log } else { stderr };
         assert!(diag.contains("REQUESTS_BLOCKED"), "{diag}");
@@ -76,7 +75,7 @@ mod tests {
         assert!(!diag.contains(TEXT) && !diag.contains("r1"), "{diag}");
         assert!(!sock.exists());
         assert_eq!(rig.status("r1"), Some(Receipt::Pending));
-        fs::set_permissions(&key, Permissions::from_mode(0o600)).unwrap();
+        drop(guard);
         rig.open();
         rig.pass();
         assert_eq!(rig.launch(), Ok(Some(String::from(TEXT))));
@@ -195,7 +194,7 @@ mod tests {
         );
         let state_dir = w.xdg[2].join("telar/acme");
         let seat_path = state_dir.join(format!("seats/{SEAT}.json"));
-        fs::set_permissions(&seat_path, Permissions::from_mode(0o000)).unwrap();
+        let guard = TemporaryMode::set(&seat_path, 0o000);
         let (_, err) = run_session_pass(&mut host, &mut clock, 121_000);
         assert!(err.contains("STATE_ERROR: unreadable seat state"), "{err}");
         assert!(!err.contains("Permission denied"), "{err}");
@@ -210,7 +209,7 @@ mod tests {
         );
         let raw = fs::read_to_string(state_dir.join(format!("requests/{SEAT}.json"))).unwrap();
         assert!(raw.contains(TEXT), "{raw}");
-        fs::set_permissions(&seat_path, Permissions::from_mode(0o600)).unwrap();
+        drop(guard);
         let mut launch_err = Vec::new();
         let recovered = host
             .launch_request(&keys.host, SEAT, &mut launch_err)

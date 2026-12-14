@@ -90,7 +90,10 @@ mod tests {
     use crate::cli::lib::host_runner_test::unresolved_launch_crash::{
         gated_team, session_pass, test_cli_env, work_recorded,
     };
+    use std::fs::{File, Permissions};
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+    use std::thread;
     use telar_core::world::{ManualClock, TimestampMs};
     use telar_scratch::{scratch, socket_dir};
 
@@ -156,14 +159,32 @@ mod tests {
         String::from_utf8_lossy(&err).into_owned()
     }
 
+    struct RestoreMode(File, Permissions);
+
+    impl RestoreMode {
+        fn set(path: &Path, mode: u32) -> Self {
+            let file = File::open(path).unwrap();
+            let prev = file.metadata().unwrap().permissions();
+            file.set_permissions(Permissions::from_mode(mode)).unwrap();
+            Self(file, prev)
+        }
+    }
+
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let res = self.0.set_permissions(self.1.clone());
+            if !thread::panicking() {
+                res.unwrap();
+            }
+        }
+    }
+
     #[test]
     fn conversation_requests_sync_failure_refusal_recovers_notice_once() {
         use crate::cli::lib::conversation_auth::Binding;
         use crate::cli::lib::conversation_requests::{
             ConversationRequests, Notice, Reason, Receipt, Target,
         };
-        use std::fs::{self, Permissions};
-        use std::os::unix::fs::PermissionsExt;
 
         let root = scratch("conv-req-sync-refusal").unwrap();
         let (team, home, _) = gated_team(&root, &test_cli_env(&root));
@@ -185,7 +206,7 @@ mod tests {
             Ok(true)
         );
         let req_dir = home.state_dir.join("requests");
-        fs::set_permissions(&req_dir, Permissions::from_mode(0o300)).unwrap();
+        let guard = RestoreMode::set(&req_dir, 0o300);
         let clock = ManualClock::new(TimestampMs::new(NOW));
         let mut first = session(&team, &home);
         let err1 = pass_err(&mut first, &clock);
@@ -193,7 +214,7 @@ mod tests {
         assert!(!err1.contains("conversation request is refused"), "{err1}");
         assert_eq!(work_recorded(&home), 0);
         drop(first);
-        fs::set_permissions(&req_dir, Permissions::from_mode(0o700)).unwrap();
+        drop(guard);
         assert_eq!(journal.reserved("s-000001"), Ok(true));
         let mut second = session(&team, &home);
         let err2 = pass_err(&mut second, &clock);
