@@ -1,15 +1,20 @@
 mod census;
+mod drain;
+mod intent;
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/retire_test.rs"]
 mod tests;
 
-use self::census::{Census, Ident, Node, Pinned, ancestry, open_dir, open_tag};
+use self::census::{Census, Ident, Node, Pinned, ancestry, changed, errno, open_dir, open_tag};
+use self::drain::Work;
+use self::intent::{CONFLICT, Header, lookup, name, release, stage};
 use super::FilesPower;
 use super::remove::open_root_no_follow;
 use RetireError::{Conflict, Deferred, Invalid, Rejected};
-use rustix::fs::{FileType, RawMode};
-use std::ffi::OsStr;
+use rustix::fs::{AtFlags, FileType, Mode, RawMode, fsync, mkdirat};
+use rustix::io::Errno;
+use std::ffi::{OsStr, OsString};
 use std::iter;
 use std::os::fd::OwnedFd;
 use thiserror::Error;
@@ -23,6 +28,8 @@ const MAX_COMPONENT: usize = 255;
 const GROUP_OR_OTHER: RawMode = 0o077;
 
 type Checked<T> = Result<T, RetireError>;
+type Published = (Work, Pinned);
+type Ends<'chain> = (&'chain Pinned, &'chain Pinned, &'chain str);
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RetireError {
@@ -36,6 +43,18 @@ pub enum RetireError {
     Conflict(&'static str),
     #[error("retirement I/O error: {0}")]
     Io(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reclaimed {
+    Absent,
+    Complete {
+        removed_bytes: u64,
+    },
+    Partial {
+        removed_bytes: u64,
+        error: RetireError,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +76,11 @@ pub struct RetireScope {
 pub struct RetireSelection {
     scope: RetireScope,
     seen: Observation,
+}
+
+#[derive(Debug)]
+pub struct Retired {
+    work: Work,
 }
 
 #[derive(Debug)]
@@ -99,6 +123,20 @@ impl RetireScope {
         let seen = self.observe()?;
         let scope = self.clone();
         Ok(RetireSelection { scope, seen })
+    }
+
+    pub fn recover(&self) -> Checked<Reclaimed> {
+        let opened = lookup(self)?.map(|found| found.open(self)).transpose()?;
+        let intent = opened.flatten().map(|it| it.acquire(self)).transpose()?;
+        let Some(intent) = intent.flatten() else {
+            return Ok(Reclaimed::Absent);
+        };
+        intent.authority(self)?;
+        if intent.phase == CONFLICT {
+            return Err(Conflict("the operation recorded a conflict"));
+        }
+        let scope = self.clone();
+        Ok(Work { scope, intent }.finish())
     }
 
     fn observe(&self) -> Checked<Observation> {
@@ -149,6 +187,16 @@ impl RetireSelection {
     }
 
     pub fn recheck(&self) -> Checked<()> {
+        self.current(None).map(drop)
+    }
+
+    pub fn detach(self) -> Checked<Retired> {
+        let (mut work, slot) = self.publish()?;
+        work.detach(&self, &slot)?;
+        Ok(Retired { work })
+    }
+
+    fn current(&self, created: Option<Node>) -> Checked<Observation> {
         let fresh = self.scope.observe().map_err(|err| match err {
             Invalid(reason) | Rejected(reason) => Conflict(reason),
             other @ (Deferred(_) | Conflict(_) | RetireError::Io(_)) => other,
@@ -156,10 +204,85 @@ impl RetireSelection {
         let seen = self.seen.chain.nodes();
         let held = self.seen.chain.pinned().map(|(fd, _)| Node::of(fd));
         let held: Vec<_> = held.collect::<Checked<_>>()?;
-        if fresh.chain.nodes() != seen || held != seen || fresh.census != self.seen.census {
+        let expected: Vec<_> = seen.iter().copied().chain(created).collect();
+        if fresh.chain.nodes() != expected || held != seen || fresh.census != self.seen.census {
             return Err(Conflict("the selection changed; select again"));
         }
-        Ok(())
+        Ok(fresh)
+    }
+
+    fn publish(&self) -> Checked<Published> {
+        self.recheck()?;
+        let private = self.establish()?;
+        let (target, out) = (&self.scope.target, &self.seen.chain.out.0);
+        let (file, intent) = stage(&private.0, &target.operation)?;
+        let staging = (name(&target.operation, "staging"), intent.ident);
+        let staged = |err: RetireError| {
+            let undone = release((&private.0, &staging.0, staging.1), AtFlags::empty(), None);
+            undone.err().unwrap_or(err)
+        };
+        let slot = self.reserve().map_err(staged)?;
+        let header = self.header(&private, intent, &slot)?;
+        let (published, slot_name) = (
+            header.publish(file, &self.scope, &private.0),
+            slot_name(&target.operation),
+        );
+        let intent = published.map_err(|err| {
+            let undone = release((out, &slot_name, slot.1.ident), AtFlags::REMOVEDIR, None);
+            staged(undone.err().unwrap_or(err))
+        })?;
+        let scope = self.scope.clone();
+        Ok((Work { scope, intent }, slot))
+    }
+
+    fn establish(&self) -> Checked<Pinned> {
+        let (state, node) = &self.seen.chain.state;
+        let created = if self.seen.chain.private.is_some() {
+            None
+        } else {
+            mkdirat(state, STATE_DIR, Mode::RWXU).map_err(errno)?;
+            let dir = open_dir(state, OsStr::new(STATE_DIR), node.mount)?;
+            dir.map(|(_, created)| created)
+        };
+        let private = self.current(created)?.chain.private.ok_or_else(changed)?;
+        fsync(state)
+            .and_then(|()| fsync(&private.0))
+            .map_err(|_unsynced| Deferred("the retirement state is not durable"))?;
+        Ok(private)
+    }
+
+    fn reserve(&self) -> Checked<Pinned> {
+        let (out, node) = &self.seen.chain.out;
+        let name = slot_name(&self.scope.target.operation);
+        mkdirat(out, &name, Mode::RWXU).map_err(|err| match err {
+            Errno::EXIST => Deferred("the private slot already exists"),
+            other => errno(other),
+        })?;
+        let slot = open_dir(out, &name, node.mount)?.ok_or_else(changed)?;
+        fsync(out).map_err(errno)?;
+        Ok(slot)
+    }
+
+    fn header(&self, private: &Pinned, intent: Node, slot: &Pinned) -> Checked<Header> {
+        let chain = &self.seen.chain;
+        let (parent, leaf, _) = chain.ends(&self.scope.target.relative)?;
+        let pinned = [&chain.out, &chain.state, private, parent];
+        let mut ids = [intent.ident; 8];
+        for (id, (_, node)) in ids
+            .iter_mut()
+            .zip(pinned.into_iter().chain([leaf, &chain.tag, slot]))
+        {
+            *id = node.ident;
+        }
+        let mounts = [chain.out.1.mount, intent.mount];
+        Ok(Header { ids, mounts })
+    }
+}
+
+impl Retired {
+    #[must_use]
+    pub fn drain(self) -> Reclaimed {
+        self.work.finish()
     }
 }
 
@@ -171,6 +294,12 @@ impl Chain {
 
     fn nodes(&self) -> Vec<Node> {
         self.pinned().map(|(_, node)| *node).collect()
+    }
+
+    fn ends<'chain>(&'chain self, relative: &'chain str) -> Checked<Ends<'chain>> {
+        let (leaf, dirs) = self.path.split_last().ok_or(Invalid("empty path"))?;
+        let name = relative.rsplit('/').next().unwrap_or(relative);
+        Ok((dirs.last().unwrap_or(&self.out), leaf, name))
     }
 }
 
@@ -193,6 +322,10 @@ fn open_root(power: &FilesPower) -> Checked<Pinned> {
     let root = root.ok_or(Deferred("a granted root does not exist"))?;
     let node = Node::of(&root)?;
     Ok((root, node.admit(node.mount, FileType::Directory)?))
+}
+
+fn slot_name(operation: &str) -> OsString {
+    OsString::from(format!(".telar-retire-{operation}"))
 }
 
 fn portable(part: &str) -> bool {

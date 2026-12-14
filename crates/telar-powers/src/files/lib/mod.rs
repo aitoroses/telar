@@ -25,7 +25,7 @@ mod socket;
 mod wal_snapshot;
 mod watch;
 pub use self::identity::{EntryKind, FileIdentity};
-pub use self::retire::{RetireError, RetireScope, RetireSelection, RetireTarget};
+pub use self::retire::*;
 pub use self::socket::{
     LineError, Lines, PeerRead, UnixEndpoint, UnixPeer, fresh_nonce, read_private,
 };

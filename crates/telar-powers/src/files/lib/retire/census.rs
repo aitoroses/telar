@@ -17,9 +17,9 @@ use rustix::fs::{fstat, major, minor, statat};
 
 pub(super) type Pinned = (OwnedFd, Node);
 
-const OVERFLOW: RetireError = Deferred("the byte count overflows");
+pub(super) const OVERFLOW: RetireError = Deferred("the byte count overflows");
 const MAX_ANCESTRY: usize = 4096;
-const TAG: &str = "CACHEDIR.TAG";
+pub(super) const TAG: &str = "CACHEDIR.TAG";
 const SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
 const OPEN_DIR: OFlags = NOFOLLOW_DIR.union(OFlags::NONBLOCK);
 const OPEN_FILE: OFlags = OFlags::RDONLY
@@ -52,7 +52,7 @@ impl Node {
         stat(fd.as_fd(), None).map_err(errno)
     }
 
-    fn at(dir: &OwnedFd, name: &OsStr) -> Checked<Option<Self>> {
+    pub(super) fn at(dir: &OwnedFd, name: &OsStr) -> Checked<Option<Self>> {
         match stat(dir.as_fd(), Some(name)) {
             Ok(node) => Ok(Some(node)),
             Err(Errno::NOENT) => Ok(None),
@@ -74,7 +74,7 @@ impl Node {
     }
 }
 
-fn errno(err: Errno) -> RetireError {
+pub(super) fn errno(err: Errno) -> RetireError {
     match err {
         Errno::NOTSUP => Deferred("mount identity cannot be verified here"),
         Errno::ACCESS | Errno::PERM => Rejected("an entry is inaccessible"),
@@ -176,13 +176,13 @@ pub(super) fn ancestry(fd: &OwnedFd) -> Checked<Vec<Ident>> {
     ))
 }
 
-const fn changed() -> RetireError {
+pub(super) const fn changed() -> RetireError {
     Conflict("an entry changed while it was opened")
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Census {
-    entries: Vec<(Ident, OsString, Node)>,
+    pub(super) entries: Vec<(Ident, OsString, Node)>,
     pub(super) dirs: BTreeSet<Ident>,
     aliases: BTreeMap<Ident, (u64, u64)>,
     pub(super) bytes: u64,
@@ -280,7 +280,7 @@ impl Census {
     }
 }
 
-fn sorted_names(fd: &OwnedFd) -> Checked<Vec<OsString>> {
+pub(super) fn sorted_names(fd: &OwnedFd) -> Checked<Vec<OsString>> {
     let mut names = dir_names(fd).map_err(errno)?;
     names.sort_by(|a, b| b.cmp(a));
     Ok(names)
