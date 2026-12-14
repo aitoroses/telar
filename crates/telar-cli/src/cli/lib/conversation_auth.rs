@@ -179,7 +179,7 @@ pub(super) fn generation(profile: &str, session: &str) -> String {
     sha256_hex(&format!("{profile}\0{session}"))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes
         .iter()
         .flat_map(|b| [b / 16, b % 16])
