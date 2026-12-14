@@ -9,7 +9,7 @@ mod tests {
     use crate::attach_conversation::tests::{CHAT, TERMINAL, install_chat, methods};
     use crate::conversation_kit::{Keys, UI_KEY, key_path, write_key};
     use crate::host_runners::tests::World;
-    use crate::support::telar_process;
+    use crate::support::{TemporaryMode, telar_process};
     use serde_json::{Value, json};
     use std::fs::{self, File, Permissions};
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -370,7 +370,7 @@ mod tests {
         fs::write(&seat_path, &saved_seat).unwrap();
         assert_eq!(rig.launch(), Ok(Some(String::from(TEXT))));
         let key = key_path(&rig.keys.host, "surface", CHAT);
-        fs::set_permissions(&key, Permissions::from_mode(0o000)).unwrap();
+        let guard = TemporaryMode::set(&key, 0o000);
         assert!(
             rig.launch()
                 .is_err_and(|e| e.starts_with("REQUESTS_BLOCKED"))
@@ -378,7 +378,7 @@ mod tests {
         assert_eq!(rig.status("r1"), Some(Receipt::Pending));
         let raw = fs::read_to_string(rig.state().join(format!("requests/{SEAT}.json"))).unwrap();
         assert!(raw.contains(TEXT), "{raw}");
-        fs::set_permissions(&key, Permissions::from_mode(0o600)).unwrap();
+        drop(guard);
         assert_eq!(rig.launch(), Ok(Some(String::from(TEXT))));
     }
 
@@ -425,14 +425,14 @@ mod tests {
             .resolve(&binding(SESSION), "r1", "turn-1", Some("work-1"))
             .unwrap();
         let dir = rig.state().join("requests");
-        fs::set_permissions(&dir, Permissions::from_mode(0o300)).unwrap();
+        let guard = TemporaryMode::set(&dir, 0o300);
         let deferred = rig.pass();
         assert!(deferred.contains("REQUESTS_BLOCKED"), "{deferred}");
         assert_eq!(rig.prompts(), 1);
         let out = rig.attach(&[]);
         assert!(out.contains("REQUESTS_BLOCKED"), "{out}");
         assert!(!hold_file_path(&rig.w).exists());
-        fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+        drop(guard);
         rig.pass();
         assert_eq!(rig.prompts(), 2);
     }
