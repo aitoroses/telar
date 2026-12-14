@@ -26,7 +26,9 @@ use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
 use super::seat_hold::mark_working_unless_held;
 use super::seat_identity::is_manual_seat;
-use super::seat_state::{deferred, is_seat_busy, is_seat_local, read_held, write_seat_state};
+use super::seat_state::{
+    deferred, is_seat_busy, is_seat_local, read_held, report_seat_failure, write_seat_state,
+};
 use super::turn_pool::{CancelReason, TurnMeta, TurnPool, WorkerDone, WorkerTurn};
 use core::{mem, slice};
 use serde_json::{Map, Value, json};
@@ -189,10 +191,6 @@ impl From<String> for SeatPassError {
     fn from(e: String) -> Self {
         Self::Host(e)
     }
-}
-
-fn report_seat_failure(err: &mut impl Write, seat: &str, e: &str) -> Result<(), String> {
-    writeln!(err, "seat {seat}: {e}").map_err(|e| e.to_string())
 }
 
 fn report_relay_refusals(

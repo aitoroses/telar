@@ -21,9 +21,13 @@ mod tests {
     use crate::cli::lib::attach::{AttachArgs, cmd_attach};
     use crate::cli::lib::config_update::cmd_update;
     use crate::cli::lib::conversation_auth::{Binding, generation};
-    use crate::cli::lib::conversation_requests::{ConversationRequests, Reason, Receipt};
+    use crate::cli::lib::conversation_requests::{
+        ConversationRequests, Reason, Receipt, blocked, fault,
+    };
+    use crate::cli::lib::draft::{SeatAnswerArgs, SeatAnswerMode, cmd_answer};
     use crate::cli::lib::home::{CliEnv, InstallationHome, Terminal};
     use crate::cli::lib::host::{HostSession, ensure_trail_initialized, load_host_state};
+    use crate::cli::lib::seat_state::{is_seat_local, report_seat_failure};
     use core::sync::atomic::{AtomicBool, Ordering};
     use serde_json::{Value, json};
     use std::fs::{self, Permissions};
@@ -379,5 +383,303 @@ for raw in sys.stdin:
         assert!(!rig.home.state_dir.join("host-refusals").exists());
         rig.assert_writers_blocked(prompts);
         verify_real_session_change_refuses_once(&mut rig, &seat_path, &raw_seat, &b);
+    }
+
+    fn binding_for(seat: &str) -> Binding {
+        Binding {
+            instance: String::from("acme"),
+            surface: String::from(CHAT),
+            seat: seat.to_owned(),
+            generation: generation(PROFILE_B, "sess-b"),
+        }
+    }
+
+    fn setup_two_seat_profile_b(tag: &str) -> MultiRig {
+        let root = scratch(tag).unwrap();
+        let (dir, env) = write_team_files(&root);
+        let b =
+            [json!({ "stopReason": "end_turn", "usage": { "inputTokens": 3, "outputTokens": 1 } })];
+        let profile = profile_entry(&dir, "b", &b);
+        let cfg = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", pollIntervalMs: 5000, initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"One\" }} }}, {{ kind: \"open\", protocol: \"review\", data: {{ title: \"Two\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", surface: \"{CHAT}\", profiles: [{profile}] }} }} }} }} as never);\n"
+        );
+        fs::write(dir.join("telar.config.ts"), cfg).unwrap();
+        let mut streams = Streams {
+            out: &mut Vec::new(),
+            err: &mut Vec::new(),
+            format: Format::Text,
+        };
+        assert_eq!(
+            cmd_update(&dir, &env, &mut streams).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let home = InstallationHome::resolve("acme", &env).unwrap();
+        home.ensure_created(&dir).unwrap();
+        let loaded = load_host_state(&dir).unwrap();
+        ensure_trail_initialized(&loaded.config, &loaded.plugins, &home).unwrap();
+        let mut host =
+            HostSession::from_loaded(dir.clone(), loaded, home.clone(), None).join_turns();
+        host.run_pass_with_clock(&ManualClock::new(TimestampMs::new(T0)), &mut Vec::new())
+            .unwrap();
+        let creds = write_creds(&root);
+        MultiRig {
+            _root: root,
+            dir,
+            env,
+            home,
+            creds,
+            host,
+            at: T0,
+        }
+    }
+
+    fn prepare_refusing_b(rig: &mut MultiRig, active_b: &str) -> String {
+        assert_eq!(
+            rig.host
+                .submit_request(&rig.creds, (&binding_for(active_b), "r1"), TEXT),
+            Ok(Receipt::Pending)
+        );
+        let target_seat = active_b.to_owned();
+        let arm = fault::FaultGuard::arm(move |step, _, seat, _| {
+            if step == fault::Step::Report && seat == target_seat {
+                return Err(blocked(seat, "injected report fault"));
+            }
+            Ok(())
+        });
+        let journal = ConversationRequests::open(&rig.home.state_dir, "acme");
+        assert!(
+            journal
+                .refuse_pending(active_b, Reason::Revoked)
+                .is_err_and(|e| e.starts_with("REQUESTS_BLOCKED"))
+        );
+        drop(arm);
+        let raw = fs::read_to_string(rig.home.state_dir.join(format!("requests/{active_b}.json")))
+            .unwrap();
+        assert!(raw.contains("\"refusing\"") && !raw.contains(TEXT), "{raw}");
+        assert!(
+            !rig.home
+                .state_dir
+                .join(format!("host-refusals/{active_b}.0.log"))
+                .exists()
+        );
+        raw
+    }
+
+    fn write_bad_completion(state: &Path, seat: &str) -> PathBuf {
+        let dir = state.join("completions");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join(format!("{seat}.json"));
+        fs::write(&path, "{").unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    fn answer_seat_case(rig: &MultiRig, seat: &str, case_id: &str) {
+        let ans = rig.dir.join(format!("ans-{seat}.json"));
+        fs::write(&ans, "{}").unwrap();
+        let mut seat_env = rig.env.clone();
+        seat_env.telar_seat = Some(format!("acme/{seat}"));
+        let mut streams = Streams {
+            out: &mut Vec::new(),
+            err: &mut Vec::new(),
+            format: Format::Text,
+        };
+        let args = SeatAnswerArgs {
+            target: case_id.to_owned(),
+            payload_file: Some(ans.display().to_string()),
+            seat: Some(format!("acme/{seat}")),
+            mode: SeatAnswerMode::Submit,
+        };
+        assert_eq!(
+            cmd_answer(&args, &seat_env, &mut streams).unwrap(),
+            ExitCode::SUCCESS
+        );
+    }
+
+    fn assert_conflict_kept_and_b_recovered(
+        rig: &mut MultiRig,
+        bad_a: &str,
+        active_b: &str,
+        bad_file: &Path,
+    ) {
+        let state = &rig.home.state_dir;
+        let seat_a = fs::read_to_string(state.join(format!("seats/{bad_a}.json"))).unwrap();
+        assert!(seat_a.contains("COMPLETION_CONFLICT"), "{seat_a}");
+        assert!(bad_file.exists());
+        let report_b =
+            fs::read_to_string(state.join(format!("host-refusals/{active_b}.0.log"))).unwrap();
+        assert_eq!(
+            report_b,
+            format!(
+                "seat {active_b}: its conversation request is refused: its surface authority was revoked\n"
+            )
+        );
+        let req_b = fs::read_to_string(state.join(format!("requests/{active_b}.json"))).unwrap();
+        assert!(
+            req_b.contains("\"refused\"") && !req_b.contains("\"refusing\""),
+            "{req_b}"
+        );
+        let mut healthy = Vec::new();
+        rig.host
+            .run_pass_with_clock(
+                &ManualClock::new(TimestampMs::new(T0 + 180_000)),
+                &mut healthy,
+            )
+            .unwrap();
+        let diag = String::from_utf8(healthy).unwrap();
+        assert!(
+            diag.contains(bad_a) && diag.contains("COMPLETION_CONFLICT"),
+            "{diag}"
+        );
+        assert!(!diag.contains("host-refusals/"), "{diag}");
+        let journal = ConversationRequests::open(state, "acme");
+        assert_eq!(
+            journal.status(&binding_for(active_b), "r1"),
+            Ok(Some(Receipt::Refused(Reason::Revoked)))
+        );
+    }
+
+    fn check_completion_conflict_order(tag: &str, bad_a: &str, active_b: &str) {
+        let mut rig = setup_two_seat_profile_b(tag);
+        let before_b = prepare_refusing_b(&mut rig, active_b);
+        let bad_file = write_bad_completion(&rig.home.state_dir, bad_a);
+        let pass = rig.host.run_pass_with_clock(
+            &ManualClock::new(TimestampMs::new(T0 + 120_000)),
+            &mut [0_u8; 0].as_mut_slice(),
+        );
+        let b_changed =
+            fs::read_to_string(rig.home.state_dir.join(format!("requests/{active_b}.json")))
+                .unwrap()
+                != before_b;
+        let b_report = rig
+            .home
+            .state_dir
+            .join(format!("host-refusals/{active_b}.0.log"))
+            .exists();
+        assert!(
+            pass.is_ok(),
+            "completion conflict pass failed ({bad_a} bad, {active_b} changed={b_changed} report={b_report}): {pass:?}"
+        );
+        assert_conflict_kept_and_b_recovered(&mut rig, bad_a, active_b, &bad_file);
+    }
+
+    fn check_ended_completion_conflict_order(tag: &str, bad_a: &str, case_a: &str, active_b: &str) {
+        let mut rig = setup_two_seat_profile_b(tag);
+        let _before_b = prepare_refusing_b(&mut rig, active_b);
+        answer_seat_case(&rig, bad_a, case_a);
+        let bad_file = write_bad_completion(&rig.home.state_dir, bad_a);
+        let pass = rig.host.run_pass_with_clock(
+            &ManualClock::new(TimestampMs::new(T0 + 120_000)),
+            &mut [0_u8; 0].as_mut_slice(),
+        );
+        assert!(
+            pass.is_ok(),
+            "ended completion conflict pass failed ({bad_a} bad): {pass:?}"
+        );
+        assert_conflict_kept_and_b_recovered(&mut rig, bad_a, active_b, &bad_file);
+    }
+
+    fn check_genuine_host_error_stops_pass_order(tag: &str, active_b: &str) {
+        let mut rig = setup_two_seat_profile_b(tag);
+        let before_b = prepare_refusing_b(&mut rig, active_b);
+        let bad_dir = rig.home.state_dir.join("completions");
+        if bad_dir.is_dir() {
+            fs::remove_dir_all(&bad_dir).unwrap();
+        }
+        fs::write(&bad_dir, "not-a-directory").unwrap();
+        let err = rig
+            .host
+            .run_pass_with_clock(
+                &ManualClock::new(TimestampMs::new(T0 + 120_000)),
+                &mut [0_u8; 0].as_mut_slice(),
+            )
+            .unwrap_err();
+        assert!(!is_seat_local(&err), "expected fatal host error, got {err}");
+        assert_eq!(
+            fs::read_to_string(rig.home.state_dir.join(format!("requests/{active_b}.json")))
+                .unwrap(),
+            before_b
+        );
+        assert!(
+            !rig.home
+                .state_dir
+                .join(format!("host-refusals/{active_b}.0.log"))
+                .exists()
+        );
+        fs::remove_file(&bad_dir).unwrap();
+        rig.host
+            .run_pass_with_clock(
+                &ManualClock::new(TimestampMs::new(T0 + 180_000)),
+                &mut [0_u8; 0].as_mut_slice(),
+            )
+            .unwrap();
+        assert!(
+            rig.home
+                .state_dir
+                .join(format!("host-refusals/{active_b}.0.log"))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn conversation_requests_shared_reporter_classifies_all_seat_local_errors_consistently() {
+        let seat_local = [
+            "SEAT_BUSY: seat s-000001 is locked",
+            "STATE_ERROR: invalid seat state for s-000001",
+            "STATE_ERROR: unreadable seat state for s-000001",
+            "COMPLETION_CONFLICT: seat s-000001 staged completion is malformed",
+            "REQUESTS_BLOCKED: seat s-000001: its refusal report does not match",
+        ];
+        for msg in seat_local {
+            assert!(is_seat_local(msg), "{msg}");
+            assert_eq!(
+                report_seat_failure(&mut [0_u8; 0].as_mut_slice(), SEAT, msg),
+                Ok(())
+            );
+            let mut buf = Vec::new();
+            assert_eq!(report_seat_failure(&mut buf, SEAT, msg), Ok(()));
+            assert_eq!(
+                String::from_utf8(buf).unwrap(),
+                format!("seat {SEAT}: {msg}\n")
+            );
+        }
+        for fatal in [
+            "HOST_ERROR: trail store unavailable",
+            "RUNNER_ERROR: overloaded",
+        ] {
+            assert!(!is_seat_local(fatal), "{fatal}");
+            assert!(report_seat_failure(&mut [0_u8; 0].as_mut_slice(), SEAT, fatal).is_err());
+        }
+    }
+
+    #[test]
+    fn conversation_requests_completion_conflict_diagnostic_write_advances_sibling_forward() {
+        check_completion_conflict_order("req-cc-fwd", "s-000001", "s-000002");
+    }
+
+    #[test]
+    fn conversation_requests_completion_conflict_diagnostic_write_advances_sibling_reverse() {
+        check_completion_conflict_order("req-cc-rev", "s-000002", "s-000001");
+    }
+
+    #[test]
+    fn conversation_requests_ended_completion_conflict_diagnostic_write_advances_sibling_forward() {
+        check_ended_completion_conflict_order("req-ecc-fwd", "s-000001", "c-000001", "s-000002");
+    }
+
+    #[test]
+    fn conversation_requests_ended_completion_conflict_diagnostic_write_advances_sibling_reverse() {
+        check_ended_completion_conflict_order("req-ecc-rev", "s-000002", "c-000002", "s-000001");
+    }
+
+    #[test]
+    fn conversation_requests_genuine_host_error_still_stops_pass_forward() {
+        check_genuine_host_error_stops_pass_order("req-host-err-fwd", "s-000002");
+    }
+
+    #[test]
+    fn conversation_requests_genuine_host_error_still_stops_pass_reverse() {
+        check_genuine_host_error_stops_pass_order("req-host-err-rev", "s-000001");
     }
 }

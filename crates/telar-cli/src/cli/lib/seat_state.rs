@@ -24,6 +24,14 @@ pub(super) fn deferred(err: &mut impl Write, seat: &str, e: &str) {
     drop(writeln!(err, "seat {seat}: {e}"));
 }
 
+pub(super) fn report_seat_failure(err: &mut impl Write, seat: &str, e: &str) -> Result<(), String> {
+    if is_seat_local(e) {
+        deferred(err, seat, e);
+        return Ok(());
+    }
+    writeln!(err, "seat {seat}: {e}").map_err(|w| w.to_string())
+}
+
 thread_local!(static HELD: RefCell<BTreeSet<PathBuf>> = const { RefCell::new(BTreeSet::new()) });
 
 pub(super) struct SeatGuard(Option<(HeldLock, PathBuf)>);
