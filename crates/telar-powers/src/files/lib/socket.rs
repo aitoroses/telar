@@ -1,5 +1,7 @@
 use super::{FilesError, FilesPower};
 use crate::fd_exclusive;
+#[cfg(test)]
+use crate::fd_exclusive_test::window_open;
 use crate::process::Monotonic;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags, open};
@@ -134,6 +136,8 @@ const ATOMIC: SocketFlags = SocketFlags::NONBLOCK.union(SocketFlags::CLOEXEC);
 fn connect_now(path: &Path) -> io::Result<UnixStream> {
     let fd = fd_exclusive(|| {
         let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, ATOMIC, None)?;
+        #[cfg(test)]
+        window_open(&fd);
         fcntl_setfd(&fd, FdFlags::CLOEXEC).map(|()| fd)
     })?;
     ioctl_fionbio(&fd, true)?;
