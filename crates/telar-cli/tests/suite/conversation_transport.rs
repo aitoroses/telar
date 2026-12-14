@@ -1,18 +1,21 @@
 #[cfg(test)]
 mod tests {
     use crate::attach::tests::{files_at, mkfifo};
-    use crate::conversation_kit::{private_dir, socket};
+    use crate::conversation_kit::{StepTime, private_dir, socket, within};
     use core::time::Duration;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::net::UnixListener;
     use std::path::Path;
+    use std::sync::Arc;
     use telar_powers::files::{LineError, Lines, PeerRead, UnixEndpoint, UnixPeer, read_private};
+    use telar_powers::process::Monotonic;
     use telar_scratch::{scratch, socket_dir};
 
     const PREFACE: usize = 4096;
     const FRAME: usize = 1_048_576;
     const WAIT: Duration = Duration::from_secs(20);
+    const SOCK: (&str, &str) = ("conversation", "host.sock");
 
     fn line_of(len: usize) -> Vec<u8> {
         let mut bytes = vec![b'x'; len];
@@ -101,7 +104,7 @@ mod tests {
         let busy = UnixEndpoint::bind(&files, "conversation", "host.sock").unwrap();
         let mut queued = Vec::new();
         let refused = loop {
-            match UnixPeer::connect(&files, ("conversation", "host.sock"), WAIT) {
+            match UnixPeer::connect(&files, SOCK, within(WAIT)) {
                 Ok(peer) => queued.push(peer),
                 Err(e) => break e,
             }
@@ -117,7 +120,7 @@ mod tests {
         let dir = socket_dir(tag).unwrap();
         let files = files_at(&dir);
         let host = UnixEndpoint::bind(&files, "conversation", "host.sock").unwrap();
-        let client = UnixPeer::connect(&files, ("conversation", "host.sock"), WAIT).unwrap();
+        let client = UnixPeer::connect(&files, SOCK, within(WAIT)).unwrap();
         host.wait(&[], WAIT).unwrap();
         let served = host.accept().unwrap().unwrap();
         (dir, host, client, served)
@@ -193,9 +196,44 @@ mod tests {
         let files = files_at(&dir);
         let _host = UnixEndpoint::bind(&files, "conversation", "host.sock").unwrap();
         let expired = Duration::ZERO;
-        let mut client = UnixPeer::connect(&files, ("conversation", "host.sock"), expired).unwrap();
+        let mut client = UnixPeer::connect(&files, SOCK, within(expired)).unwrap();
         let err = client.recv_line(PREFACE).unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn conversation_peer_expiry_is_terminal_for_a_ready_line_and_any_further_write() {
+        let dir = socket_dir("tr-expire").unwrap();
+        let files = files_at(&dir);
+        let host = UnixEndpoint::bind(&files, "conversation", "host.sock").unwrap();
+        let time = Arc::new(StepTime::default());
+        let shared: Arc<dyn Monotonic> = Arc::<StepTime>::clone(&time);
+        let mut client = UnixPeer::connect(&files, SOCK, (shared, WAIT)).unwrap();
+        host.wait(&[], WAIT).unwrap();
+        let mut served = host.accept().unwrap().unwrap();
+        client.send_line("hello").unwrap();
+        assert_eq!(served.write_some(b"ready\nqueued\n").unwrap(), 13);
+        assert_eq!(client.recv_line(PREFACE).unwrap(), "ready");
+        time.jump(WAIT);
+        let read = client.recv_line(PREFACE).unwrap_err();
+        let wrote = client.send_line("proof").unwrap_err();
+        for err in [read, wrote] {
+            assert!(err.to_string().contains("timed out"), "{err}");
+        }
+        drop(client);
+        assert_eq!(served.recv_line(PREFACE).unwrap(), "hello");
+        let rest = served.recv_line(PREFACE).unwrap_err();
+        assert!(rest.to_string().contains("closed"), "{rest}");
+    }
+
+    #[test]
+    fn conversation_peer_refuses_a_deadline_the_clock_cannot_hold_before_connecting() {
+        let dir = socket_dir("tr-overflow").unwrap();
+        let files = files_at(&dir);
+        let host = UnixEndpoint::bind(&files, "conversation", "host.sock").unwrap();
+        let err = UnixPeer::connect(&files, SOCK, within(Duration::MAX)).unwrap_err();
+        assert!(err.to_string().contains("deadline"), "{err}");
+        assert!(host.accept().unwrap().is_none());
     }
 
     #[test]

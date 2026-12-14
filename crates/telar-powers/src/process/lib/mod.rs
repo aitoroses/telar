@@ -100,7 +100,7 @@ impl CallDeadline {
     }
 }
 
-pub trait Monotonic: Send + Sync {
+pub trait Monotonic: Send + Sync + fmt::Debug {
     fn elapsed(&self) -> Duration;
 }
 
@@ -349,7 +349,7 @@ impl ProcessPower {
             clippy::disallowed_methods,
             reason = "ProcessPower is the sole A3 process execution boundary"
         )]
-        let err = Command::new(executable).args(args).exec();
+        let err = crate::fd_exclusive(|| Command::new(executable).args(args).exec());
         spawn_error(executable, &err)
     }
 
@@ -732,13 +732,12 @@ fn spawn_verified(
         cmd.current_dir(dir);
     }
     cmd.process_group(0);
-    let mut child = cmd
-        .args(args)
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| spawn_error(executable, &err))?;
+        .stderr(Stdio::piped());
+    let mut child =
+        crate::fd_exclusive(|| cmd.spawn()).map_err(|err| spawn_error(executable, &err))?;
     let stdin_tx = child.stdin.take().map(|pipe| {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || write_stdin_loop(pipe, &rx));

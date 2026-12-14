@@ -14,10 +14,12 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use telar_cli::cli::{Authority, ConversationDriver};
 use telar_powers::files::{Lines, PeerRead, UnixEndpoint, UnixPeer};
+use telar_powers::process::{Monotonic, Stopwatch};
 use telar_scratch::{Scratch, scratch};
 
 pub(crate) const INSTANCE: &str = "acme";
@@ -31,6 +33,26 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
         write!(out, "{b:02x}").unwrap();
         out
     })
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct StepTime(AtomicU64);
+
+impl StepTime {
+    pub(crate) fn jump(&self, by: Duration) {
+        self.0
+            .fetch_add(u64::try_from(by.as_millis()).unwrap(), Ordering::SeqCst);
+    }
+}
+
+impl Monotonic for StepTime {
+    fn elapsed(&self) -> Duration {
+        Duration::from_millis(self.0.load(Ordering::SeqCst))
+    }
+}
+
+pub(crate) fn within(wait: Duration) -> (Arc<dyn Monotonic>, Duration) {
+    (Arc::new(Stopwatch::start()), wait)
 }
 
 pub(crate) fn private_dir(path: &Path) {

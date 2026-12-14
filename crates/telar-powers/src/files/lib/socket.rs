@@ -1,4 +1,6 @@
 use super::{FilesError, FilesPower};
+use crate::fd_exclusive;
+use crate::process::Monotonic;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags, open};
 use rustix::io::{Errno, FdFlags, fcntl_setfd, ioctl_fionbio};
@@ -9,11 +11,14 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 const SUN_PATH_MAX: usize = 104;
 const GROUP_OR_OTHER: u32 = 0o077;
 const CHUNK: usize = 4096;
+
+type Deadline = Option<(Arc<dyn Monotonic>, Duration)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineError {
@@ -77,7 +82,7 @@ pub struct UnixEndpoint {
 pub struct UnixPeer {
     stream: UnixStream,
     lines: Lines,
-    deadline: Option<Instant>,
+    deadline: Deadline,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,8 +132,10 @@ const ATOMIC: SocketFlags = SocketFlags::empty();
 const ATOMIC: SocketFlags = SocketFlags::NONBLOCK.union(SocketFlags::CLOEXEC);
 
 fn connect_now(path: &Path) -> io::Result<UnixStream> {
-    let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, ATOMIC, None)?;
-    fcntl_setfd(&fd, FdFlags::CLOEXEC)?;
+    let fd = fd_exclusive(|| {
+        let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, ATOMIC, None)?;
+        fcntl_setfd(&fd, FdFlags::CLOEXEC).map(|()| fd)
+    })?;
     ioctl_fionbio(&fd, true)?;
     connect(&fd, &SocketAddrUnix::new(path)?)?;
     Ok(UnixStream::from(fd))
@@ -168,7 +175,7 @@ impl UnixEndpoint {
         }
         reclaim(&path)?;
         reclaim(&staged)?;
-        let listener = UnixListener::bind(&staged).map_err(|e| io_err(&e))?;
+        let listener = fd_exclusive(|| UnixListener::bind(&staged)).map_err(|e| io_err(&e))?;
         fs::set_permissions(&staged, Permissions::from_mode(0o600))
             .and_then(|()| listener.set_nonblocking(true))
             .and_then(|()| fs::rename(&staged, &path))
@@ -187,7 +194,7 @@ impl UnixEndpoint {
     }
 
     pub fn accept(&self) -> Result<Option<UnixPeer>, FilesError> {
-        match self.listener.accept() {
+        match fd_exclusive(|| self.listener.accept()) {
             Ok((stream, _)) => {
                 stream.set_nonblocking(true).map_err(|e| io_err(&e))?;
                 Ok(Some(UnixPeer::new(stream, None)))
@@ -228,7 +235,7 @@ impl Drop for UnixEndpoint {
 }
 
 impl UnixPeer {
-    fn new(stream: UnixStream, deadline: Option<Instant>) -> Self {
+    fn new(stream: UnixStream, deadline: Deadline) -> Self {
         Self {
             stream,
             lines: Lines::default(),
@@ -239,12 +246,18 @@ impl UnixPeer {
     pub fn connect(
         files: &FilesPower,
         (dir, name): (&str, &str),
-        timeout: Duration,
+        (time, timeout): (Arc<dyn Monotonic>, Duration),
     ) -> Result<Self, FilesError> {
+        let at = time
+            .elapsed()
+            .checked_add(timeout)
+            .ok_or_else(|| FilesError::Io {
+                message: String::from("the deadline is past what the clock can hold"),
+            })?;
         let path = child(&child(files.root(), dir)?, name)?;
         let stream = connect_now(&path).map_err(|e| io_err(&e))?;
         stream.set_nonblocking(false).map_err(|e| io_err(&e))?;
-        Ok(Self::new(stream, Instant::now().checked_add(timeout)))
+        Ok(Self::new(stream, Some((time, at))))
     }
 
     pub fn read_some(&mut self, buf: &mut [u8]) -> Result<PeerRead, FilesError> {
@@ -268,19 +281,18 @@ impl UnixPeer {
     }
 
     fn arm(&self) -> Result<(), FilesError> {
-        let left = self
-            .deadline
-            .map(|d| d.saturating_duration_since(Instant::now()));
-        let s = &self.stream;
-        let armed = match left {
-            None => Ok(()),
-            Some(Duration::ZERO) => s.set_nonblocking(true),
-            Some(left) => s
-                .set_nonblocking(false)
-                .and_then(|()| s.set_read_timeout(Some(left)))
-                .and_then(|()| s.set_write_timeout(Some(left))),
+        let Some((time, at)) = &self.deadline else {
+            return Ok(());
         };
-        armed.map_err(|e| io_err(&e))
+        let left = at.saturating_sub(time.elapsed());
+        if left.is_zero() {
+            return Err(refused(Path::new("peer"), "timed out"));
+        }
+        let s = &self.stream;
+        s.set_nonblocking(false)
+            .and_then(|()| s.set_read_timeout(Some(left)))
+            .and_then(|()| s.set_write_timeout(Some(left)))
+            .map_err(|e| io_err(&e))
     }
 
     pub fn send_line(&mut self, line: &str) -> Result<(), FilesError> {
@@ -293,6 +305,7 @@ impl UnixPeer {
 
     pub fn recv_line(&mut self, max: usize) -> Result<String, FilesError> {
         loop {
+            self.arm()?;
             match self.lines.next_line(max, 0) {
                 Some(Ok(line)) => return Ok(line),
                 Some(Err(LineError::Oversized)) => {
@@ -303,7 +316,6 @@ impl UnixPeer {
                 }
                 None => {}
             }
-            self.arm()?;
             let mut chunk = [0_u8; CHUNK];
             match self.read_some(&mut chunk)? {
                 PeerRead::Data(n) => self.lines.feed(chunk.get(..n).unwrap_or_default(), 0),

@@ -6,7 +6,9 @@ use super::home::files_for_dir;
 use core::time::Duration;
 use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::Arc;
 use telar_powers::files::UnixPeer;
+use telar_powers::process::Monotonic;
 
 #[derive(Debug, Clone, Copy)]
 pub struct FocusTarget<'a> {
@@ -15,11 +17,12 @@ pub struct FocusTarget<'a> {
     pub seat: &'a str,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct FocusEnv<'a> {
     pub state_dir: &'a Path,
     pub credentials: Option<&'a Path>,
     pub seat_context: Option<&'a str>,
+    pub time: Arc<dyn Monotonic>,
     pub wait: Duration,
 }
 
@@ -44,7 +47,8 @@ pub fn request_focus(env: &FocusEnv<'_>, target: &FocusTarget<'_>) -> Result<(),
         nonce: nonce.clone(),
     }))?;
     let files = files_for_dir(env.state_dir).map_err(|e| offline(&e))?;
-    let mut io = UnixPeer::connect(&files, SOCKET, env.wait).map_err(|e| offline(&e))?;
+    let wait = (Arc::clone(&env.time), env.wait);
+    let mut io = UnixPeer::connect(&files, SOCKET, wait).map_err(|e| offline(&e))?;
     let reply = exchange(&mut io, Some(&hello))?;
     let offer: Offer = serde_json::from_str(&reply)
         .ok()

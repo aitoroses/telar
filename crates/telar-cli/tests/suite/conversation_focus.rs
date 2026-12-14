@@ -1,17 +1,19 @@
 #[cfg(test)]
 mod tests {
     use crate::conversation_kit::{
-        CHAT, INSTANCE, Keys, OPERATOR_KEY, Responder, SEAT, Script, UI_KEY, hex, key_path, mac,
-        offer_for, private_dir, recv, send, socket,
+        CHAT, INSTANCE, Keys, OPERATOR_KEY, Responder, SEAT, Script, StepTime, UI_KEY, hex,
+        key_path, mac, offer_for, private_dir, recv, send, socket,
     };
     use core::time::Duration;
     use serde_json::{Value, json};
     use std::fs;
-    use std::io::ErrorKind;
+    use std::io::{ErrorKind, Read};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::path::Path;
+    use std::sync::Arc;
     use telar_cli::cli::{FocusEnv, FocusTarget, request_focus};
+    use telar_powers::process::{Monotonic, Stopwatch};
     use telar_scratch::socket_dir;
 
     const WAIT: Duration = Duration::from_secs(20);
@@ -26,6 +28,7 @@ mod tests {
             state_dir: state,
             credentials: Some(keys),
             seat_context: None,
+            time: Arc::new(Stopwatch::start()),
             wait,
         }
     }
@@ -128,23 +131,51 @@ mod tests {
     #[test]
     fn a_silent_host_times_out_and_an_absent_host_is_offline() {
         let keys = Keys::new("focus-silent");
-        let silent: Script = Box::new(|io, _| Some(recv(io)));
-        let host = Responder::serve("focus-silent", silent);
-        let short = env(&host.state, &keys.operator, Duration::ZERO);
+        let state = socket_dir("focus-silent").unwrap();
+        private_dir(&state.join("conversation"));
+        let silent = UnixListener::bind(socket(&state)).unwrap();
+        let short = env(&state, &keys.operator, Duration::ZERO);
         let err = request_focus(&short, &TARGET).unwrap_err();
         assert!(
             err.starts_with("CONVERSATION_HOST_OFFLINE") && err.contains("timed out"),
             "{err}"
         );
-        let heard = host.join();
-        assert_eq!(
-            serde_json::from_str::<Value>(&heard[0]).unwrap()["seat"],
-            SEAT
-        );
-        assert_eq!(heard[1], "");
+        let mut heard = String::new();
+        silent
+            .accept()
+            .unwrap()
+            .0
+            .read_to_string(&mut heard)
+            .unwrap();
+        assert_eq!(heard, "", "a requester out of time wrote a line");
         let empty = socket_dir("focus-absent").unwrap();
         let err = request_focus(&env(&empty, &keys.operator, WAIT), &TARGET).unwrap_err();
         assert!(err.starts_with("CONVERSATION_HOST_OFFLINE"), "{err}");
+    }
+
+    #[test]
+    fn a_deadline_that_expires_after_the_hello_ends_the_exchange_before_a_ready_offer() {
+        let keys = Keys::new("focus-expire");
+        let time = Arc::new(StepTime::default());
+        let clock = Arc::clone(&time);
+        let late: Script = Box::new(move |io, hello| {
+            clock.jump(WAIT);
+            proven(OPERATOR_KEY, SEAT, "FOCUSED")(io, hello)
+        });
+        let host = Responder::serve("focus-expire", late);
+        let shared: Arc<dyn Monotonic> = time;
+        let expiring = FocusEnv {
+            time: shared,
+            ..env(&host.state, &keys.operator, WAIT)
+        };
+        let err = request_focus(&expiring, &TARGET).unwrap_err();
+        assert!(
+            err.starts_with("CONVERSATION_HOST_OFFLINE") && err.contains("timed out"),
+            "{err}"
+        );
+        let heard = host.join();
+        assert_eq!(heard.len(), 2);
+        assert_eq!(heard[1], "", "the requester answered after its deadline");
     }
 
     fn surface_for(len: usize) -> String {
@@ -209,8 +240,8 @@ mod tests {
         let op = key_path(&keys.operator, "operator", "");
         fs::set_permissions(&op, fs::Permissions::from_mode(0o640)).unwrap();
         let shared = env(&state, &keys.operator, WAIT);
-        for attempt in [unset, shared] {
-            let err = request_focus(&attempt, &TARGET).unwrap_err();
+        for attempt in [&unset, &shared] {
+            let err = request_focus(attempt, &TARGET).unwrap_err();
             assert!(err.starts_with("CONVERSATION_UNAUTHORIZED"), "{err}");
         }
         fs::remove_file(&op).unwrap();

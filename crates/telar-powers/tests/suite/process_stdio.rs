@@ -5,14 +5,17 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::ExitCode;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::Instant;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
+    use telar_powers::files::{FilesPower, UnixPeer};
     use telar_powers::process::{
         CallDeadline, CommandRequest, LinePoll, ProcessError, ProcessPower, StdioRequest,
-        is_pgid_gone,
+        Stopwatch, is_pgid_gone,
     };
-    use telar_scratch::scratch;
+    use telar_scratch::{scratch, socket_dir};
 
     fn process_power(allowed: Vec<AllowedCommand>) -> ProcessPower {
         let kind = PowerKind::Process {
@@ -307,6 +310,40 @@ mod tests {
             ExitCode::SUCCESS
         );
         assert_eq!(fs::read_to_string(&out).unwrap(), "unset|kept\n");
+    }
+
+    #[test]
+    fn a_child_spawned_while_sockets_are_being_created_never_inherits_one() {
+        let dir = socket_dir("powers-inherit").unwrap();
+        let kind = PowerKind::Files {
+            root: dir.display().to_string(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let files = FilesPower::from_grant(grant).unwrap();
+        let list = sh_args("for f in /dev/fd/*; do [ -S \"$f\" ] && echo \"$f\"; done; true");
+        let power = process_power(vec![AllowedCommand::new("/bin/sh", list.clone()).unwrap()]);
+        let req = CommandRequest::new("/bin/sh", list);
+        let quiet = power.run_command(&req).unwrap().stdout().to_owned();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let churn = thread::spawn(move || {
+            let mut made = 0_u32;
+            while !stopped.load(Ordering::SeqCst) {
+                let time = Arc::new(Stopwatch::start());
+                drop(UnixPeer::connect(
+                    &files,
+                    ("absent", "host.sock"),
+                    (time, Duration::ZERO),
+                ));
+                made += 1;
+            }
+            made
+        });
+        for _ in 0..200 {
+            assert_eq!(power.run_command(&req).unwrap().stdout(), quiet);
+        }
+        stop.store(true, Ordering::SeqCst);
+        assert!(churn.join().unwrap() > 0);
     }
 
     #[test]

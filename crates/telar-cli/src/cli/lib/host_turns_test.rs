@@ -172,6 +172,7 @@ mod pool {
         );
     }
 
+    #[derive(Debug)]
     struct HeldTime {
         now_ms: AtomicU64,
         step_ms: AtomicU64,
