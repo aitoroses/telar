@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.48.1](https://github.com/aitoroses/telar/compare/v6.48.0...v6.48.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **attach:** distinguish seats by project or ancestor when choosing a role ([#711](https://github.com/aitoroses/telar/issues/711)) ([4a984e4](https://github.com/aitoroses/telar/commit/4a984e489befadab9260a3aae8a194e96f651638))
+
 ## [6.48.0](https://github.com/aitoroses/telar/compare/v6.47.0...v6.48.0) (2026-12-14)
 
 
