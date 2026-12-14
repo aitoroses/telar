@@ -1,16 +1,17 @@
 #[cfg(test)]
 mod tests {
-    use rustix::fs::{CWD, FileType, Mode, mknodat};
     use std::env;
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
     use std::slice;
-    use telar_core::world::{GrantIssuer, PowerKind};
+    use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
     use telar_powers::files::{
         FilesPower, RetireError, RetireScope, RetireSelection, RetireTarget,
     };
-    use telar_scratch::{Scratch, scratch};
+    use telar_powers::process::ProcessPower;
+    use telar_scratch::{Scratch, scratch, socket_dir};
 
     const SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
     const TAG_BYTES: u64 = 43 + 200;
@@ -18,6 +19,7 @@ mod tests {
 
     type Snapshot = Vec<(PathBuf, u64, u32, u64, Vec<u8>)>;
     type Change<'a> = (&'a dyn Fn(), &'a dyn Fn());
+    type Special = (&'static str, fn(&Path));
 
     struct Fixture {
         output: Scratch,
@@ -109,6 +111,26 @@ mod tests {
             rows.extend(children.iter().flat_map(|child| snapshot(child)));
         }
         rows
+    }
+
+    fn mkfifo(path: &Path) {
+        let args = vec![path.to_str().unwrap().to_owned()];
+        let kind = PowerKind::Process {
+            allowed_execs: vec![AllowedCommand::new("mkfifo", args.clone()).unwrap()],
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let made = ProcessPower::from_grant(grant)
+            .unwrap()
+            .spawn_stdio("mkfifo", &args)
+            .unwrap();
+        assert_eq!(made.close_stdin_and_wait().unwrap().exit_code(), 0);
+    }
+
+    fn socket(path: &Path) {
+        let short = socket_dir("retire").unwrap();
+        symlink(path.parent().unwrap(), short.join("d")).unwrap();
+        let name = path.file_name().unwrap();
+        drop(UnixListener::bind(short.join("d").join(name)).unwrap());
     }
 
     fn is_invalid(result: &Result<RetireScope, RetireError>) -> bool {
@@ -301,9 +323,9 @@ mod tests {
             || rm("deps/d"),
             rejected,
         );
-        for (name, kind) in [("deps/p", FileType::Fifo), ("deps/s", FileType::Socket)] {
-            let make = || mknodat(CWD, cache.join(name), kind, Mode::RUSR | Mode::WUSR, 0).unwrap();
-            refuse(&fx, make, || rm(name), rejected);
+        let special: [Special; 2] = [("deps/p", mkfifo), ("deps/s", socket)];
+        for (name, make) in special {
+            refuse(&fx, || make(&cache.join(name)), || rm(name), rejected);
         }
         refuse(
             &fx,
