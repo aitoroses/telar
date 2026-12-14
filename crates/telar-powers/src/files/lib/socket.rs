@@ -113,7 +113,15 @@ pub(super) fn owned_private(meta: &Metadata) -> bool {
 }
 
 pub(super) fn private_dir(path: &Path) -> Result<(), FilesError> {
-    let meta = fs::symlink_metadata(path).map_err(|e| io_err(&e))?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(FilesError::NotFound {
+                path: path.display().to_string(),
+            });
+        }
+        Err(e) => return Err(io_err(&e)),
+    };
     if meta.is_dir() && owned_private(&meta) {
         return Ok(());
     }
@@ -379,31 +387,38 @@ impl UnixPeer {
     }
 }
 
-pub fn read_private(files: &FilesPower, name: &str, max: u64) -> Result<Vec<u8>, FilesError> {
+pub(super) fn open_private(files: &FilesPower, name: &str) -> Result<(File, PathBuf), FilesError> {
     private_dir(files.root())?;
     let path = child(files.root(), name)?;
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = open(&path, flags, Mode::empty())
         .map(File::from)
-        .map_err(|e| {
-            if e == Errno::NOENT {
-                FilesError::NotFound {
-                    path: name.to_owned(),
-                }
-            } else {
-                refused(&path, "is not a private file of this user")
-            }
+        .map_err(|e| match e {
+            Errno::NOENT => FilesError::NotFound {
+                path: name.to_owned(),
+            },
+            Errno::LOOP | Errno::NOTDIR => refused(&path, "is not a private file of this user"),
+            other => io_err(&other.into()),
         })?;
     let meta = file.metadata().map_err(|e| io_err(&e))?;
     if !meta.is_file() || meta.nlink() != 1 || !owned_private(&meta) {
         return Err(refused(&path, "is not a private file of this user"));
     }
+    Ok((file, path))
+}
+
+pub(super) fn read_bounded(file: &File, path: &Path, max: u64) -> Result<Vec<u8>, FilesError> {
     let mut raw = Vec::new();
     io::copy(&mut file.take(max.saturating_add(1)), &mut raw).map_err(|e| io_err(&e))?;
     if u64::try_from(raw.len()).map_or(true, |n| n > max) {
-        return Err(refused(&path, "is larger than a key may be"));
+        return Err(refused(path, "is larger than a key may be"));
     }
     Ok(raw)
+}
+
+pub fn read_private(files: &FilesPower, name: &str, max: u64) -> Result<Vec<u8>, FilesError> {
+    let (file, path) = open_private(files, name)?;
+    read_bounded(&file, &path, max)
 }
 
 pub fn fresh_nonce() -> Result<[u8; 32], FilesError> {

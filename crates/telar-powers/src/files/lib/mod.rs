@@ -26,7 +26,9 @@ mod socket;
 mod wal_snapshot;
 mod watch;
 pub use self::identity::{EntryKind, FileIdentity};
-pub use self::private::{remove_private, replace_private};
+pub use self::private::{
+    list_private_names, read_durable_private, remove_private, replace_private,
+};
 pub use self::retire::{RetireError, RetireScope, RetireSelection, RetireTarget};
 pub use self::socket::{
     LineError, Lines, PeerRead, UnixEndpoint, UnixPeer, fresh_nonce, read_private,
@@ -515,13 +517,11 @@ impl FilesPower {
         let mut temporary = private::stage(parent, &target).map_err(io_error)?;
         temporary.write_all(content).map_err(io_error)?;
         match mode {
-            PublishMode::Create => {
-                return match temporary.persist_noclobber(&target) {
-                    Ok(_) => Ok(true),
-                    Err(err) if err.error.kind() == ErrorKind::AlreadyExists => Ok(false),
-                    Err(err) => Err(io_error(err.error)),
-                };
-            }
+            PublishMode::Create => match temporary.persist_noclobber(&target) {
+                Ok(_) => return Ok(true),
+                Err(err) if err.error.kind() == ErrorKind::AlreadyExists => return Ok(false),
+                Err(err) => return Err(io_error(err.error)),
+            },
             PublishMode::ReplaceExecutable => {
                 fs::set_permissions(temporary.path(), Permissions::from_mode(EXECUTABLE_MODE))
                     .map_err(io_error)?;
