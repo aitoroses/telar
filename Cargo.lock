@@ -1990,7 +1990,7 @@ checksum = "876fef147edbcbddc8ac5cbbba92c7b86519e314e86638596c09673b2ed01e7f"
 
 [[package]]
 name = "telar-cli"
-version = "6.48.2"
+version = "6.48.3"
 dependencies = [
  "anstream",
  "anstyle",
@@ -2023,7 +2023,7 @@ dependencies = [
 
 [[package]]
 name = "telar-core"
-version = "6.48.2"
+version = "6.48.3"
 dependencies = [
  "proptest",
  "serde",
@@ -2036,7 +2036,7 @@ dependencies = [
 
 [[package]]
 name = "telar-js"
-version = "6.48.2"
+version = "6.48.3"
 dependencies = [
  "jiff",
  "rquickjs",
@@ -2046,7 +2046,7 @@ dependencies = [
 
 [[package]]
 name = "telar-powers"
-version = "6.48.2"
+version = "6.48.3"
 dependencies = [
  "notify",
  "rusqlite",
@@ -2062,7 +2062,7 @@ dependencies = [
 
 [[package]]
 name = "telar-scenario"
-version = "6.48.2"
+version = "6.48.3"
 dependencies = [
  "serde_json",
  "telar-core",
@@ -2074,14 +2074,14 @@ dependencies = [
 
 [[package]]
 name = "telar-scratch"
-version = "6.48.2"
+version = "6.48.3"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "telar-source-check"
-version = "6.48.2"
+version = "6.48.3"
 dependencies = [
  "assert_cmd",
  "predicates",
@@ -2092,7 +2092,7 @@ dependencies = [
 
 [[package]]
 name = "telar-std"
-version = "6.48.2"
+version = "6.48.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2103,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "telar-store"
-version = "6.48.2"
+version = "6.48.3"
 dependencies = [
  "rusqlite",
  "serde_json",
@@ -2114,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "telar-view"
-version = "6.48.2"
+version = "6.48.3"
 dependencies = [
  "jiff",
  "serde",
