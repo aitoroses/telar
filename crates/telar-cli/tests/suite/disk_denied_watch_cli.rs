@@ -33,6 +33,38 @@ mod tests {
         );
     }
 
+    fn assert_restarted_watch_sees_pre_restart_and_growth(
+        env: &Env,
+        args: &[&str],
+        locked: &Path,
+        inner: &Path,
+        expected_exact: u64,
+    ) {
+        let mut restarted = env.spawn_status_watch(args);
+        let initial = restarted.read_frame();
+        assert_alpha_exact_state(
+            &initial,
+            expected_exact.saturating_add(1_000_000),
+            &Value::Bool(true),
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let after = watched_inodes(restarted.pid());
+            assert!(after.contains(&dir_ino(locked)));
+            assert!(after.contains(&dir_ino(inner)));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = locked;
+        wait_watcher_idle(restarted.pid());
+        fs::remove_file(inner.join("pre-restart.bin")).unwrap();
+        let recovered = restarted
+            .read_frame_until(|d| d["instances"][0]["disk"]["overBudget"] == Value::Bool(false));
+        assert_alpha_exact_state(&recovered, expected_exact, &Value::Bool(false));
+        wait_watcher_idle(restarted.pid());
+        grow_inner_and_assert_over_budget(&mut restarted, inner, expected_exact);
+        restarted.stop();
+    }
+
     fn assert_restarted_watch_covers_inner(
         env: &Env,
         args: &[&str],
@@ -53,6 +85,30 @@ mod tests {
         let _ = locked;
         grow_inner_and_assert_over_budget(&mut restarted, inner, exact_now);
         restarted.stop();
+    }
+
+    fn write_quiet_pre_restart_and_stop(
+        watcher: WatchChild,
+        inner: &Path,
+        #[cfg(target_os = "linux")] inner_ino: u64,
+    ) {
+        wait_watcher_idle(watcher.pid());
+        fs::File::create(inner.join("pre-restart.bin"))
+            .unwrap()
+            .set_len(1_000_000)
+            .unwrap();
+        wait_watcher_idle(watcher.pid());
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!watched_inodes(watcher.pid()).contains(&inner_ino));
+            let extra = watcher.stop_and_drain();
+            assert!(
+                extra.is_empty(),
+                "old watcher should stay quiet on restored inner write: {extra:?}"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        watcher.stop();
     }
 
     fn run_real_watch_order_a(tag: &str, mode: u32) {
@@ -87,11 +143,20 @@ mod tests {
         fs::write(locked.parent().unwrap().join("wake.bin"), b"").unwrap();
         let restored = watcher.read_frame_until(|d| d["instances"][0].get("disk").is_some());
         assert_alpha_exact_state(&restored, expected_exact, &Value::Bool(false));
-        #[cfg(target_os = "linux")]
-        assert!(!watched_inodes(watcher.pid()).contains(&inodes.1));
-        watcher.stop();
+        write_quiet_pre_restart_and_stop(
+            watcher,
+            &inner,
+            #[cfg(target_os = "linux")]
+            inodes.1,
+        );
 
-        assert_restarted_watch_covers_inner(&env, &args, &locked, &inner, expected_exact);
+        assert_restarted_watch_sees_pre_restart_and_growth(
+            &env,
+            &args,
+            &locked,
+            &inner,
+            expected_exact,
+        );
         assert_tmp_root_denial_fails(&env, &mut guard, mode);
     }
 
@@ -276,7 +341,7 @@ mod tests {
     }
 
     fn run_cli_burst_case(tag: &str, mode: BurstCase) {
-        let (env, locked, _, _) = setup_watch_pair(tag, 500_000);
+        let (env, locked, expected_partial, expected_exact) = setup_watch_pair(tag, 500_000);
         let burst_root = locked.parent().unwrap().join("burst");
         fs::create_dir_all(&burst_root).unwrap();
         let mut guard = ModeGuard::new();
@@ -290,8 +355,8 @@ mod tests {
             Value::Bool(true)
         );
 
-        let mut dirs = Vec::with_capacity(261);
-        for i in 0..260 {
+        let mut dirs = Vec::with_capacity(301);
+        for i in 1..=300 {
             let sub = burst_root.join(format!("d{i:03}"));
             fs::create_dir(&sub).unwrap();
             dirs.push(sub);
@@ -304,7 +369,7 @@ mod tests {
 
         wait_pid_watches_all(watcher.pid(), &dirs);
         wait_watcher_idle(watcher.pid());
-        fs::File::create(burst_root.join("d259/cross.bin"))
+        fs::File::create(burst_root.join("d300/cross.bin"))
             .unwrap()
             .set_len(1_000_000)
             .unwrap();
@@ -313,6 +378,18 @@ mod tests {
             alpha["disk"]["overBudget"] == Value::Bool(true)
                 || alpha["diskLowerBound"]["overBudget"] == Value::Bool(true)
         });
+        if mode == BurstCase::BesideDenial {
+            assert_eq!(
+                json_u64(&crossed["instances"][0]["diskLowerBound"]["stateBytesAtLeast"]),
+                expected_partial.saturating_add(1_000_000)
+            );
+        } else {
+            assert_alpha_exact_state(
+                &crossed,
+                expected_exact.saturating_add(1_000_000),
+                &Value::Bool(true),
+            );
+        }
         assert!(crossed["instances"][1].get("disk").is_some());
         watcher.stop();
     }
@@ -391,6 +468,57 @@ mod tests {
             json_u64(&partial["instances"][0]["diskLowerBound"]["stateBytesAtLeast"]),
             25
         );
+        watcher.stop();
+    }
+
+    #[test]
+    fn status_denied_watch_refuses_nested_failure_then_fresh_watch_wakes_on_later_dir() {
+        let (env, locked, expected_partial, _) =
+            setup_watch_pair("cli-watch-nested-refusal", 500_000);
+        let branch = env.state_dir("alpha").join("healthy-branch");
+        let broken = branch.join("a-broken");
+        let later = branch.join("z-later");
+        fs::create_dir_all(&broken).unwrap();
+        fs::create_dir_all(&later).unwrap();
+
+        let mut locked_guard = ModeGuard::new();
+        locked_guard.lock(&locked, 0o300);
+        let mut broken_guard = ModeGuard::new();
+        broken_guard.lock(&broken, 0o300);
+
+        let (_, check_doc) = env.status_json(&["-i", "alpha", "status", "--check", "--json"], 1);
+        assert_eq!(check_doc["instances"][0]["error"]["code"], "STATE_ERROR");
+        assert!(check_doc["instances"][0].get("diskLowerBound").is_none());
+        #[cfg(target_os = "linux")]
+        {
+            let failed = env
+                .telar(env.outside_dir())
+                .args(["-i", "alpha", "status", "--watch", "--json"])
+                .output()
+                .unwrap();
+            assert!(!failed.status.success());
+            let refusal: Value = serde_json::from_slice(&failed.stdout).unwrap();
+            assert_eq!(refusal["error"]["code"], "TRAIL_ERROR");
+        }
+
+        broken_guard.restore_all();
+        let mut watcher = env.spawn_status_watch(&["status", "--all", "--watch", "--json"]);
+        let first = watcher.read_frame();
+        assert_partial_with_healthy_beta(&first, expected_partial, 2);
+        wait_watcher_idle(watcher.pid());
+
+        fs::File::create(later.join("cross.bin"))
+            .unwrap()
+            .set_len(1_000_000)
+            .unwrap();
+        let crossed = watcher.read_frame_until(|d| {
+            d["instances"][0]["diskLowerBound"]["overBudget"] == Value::Bool(true)
+        });
+        assert_eq!(
+            json_u64(&crossed["instances"][0]["diskLowerBound"]["stateBytesAtLeast"]),
+            expected_partial.saturating_add(1_000_000)
+        );
+        assert!(crossed["instances"][1].get("disk").is_some());
         watcher.stop();
     }
 }

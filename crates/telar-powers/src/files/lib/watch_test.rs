@@ -2,8 +2,7 @@
 
 use super::super::FilesError;
 use super::{
-    ScopedRoot, WatchChange, build_tree_watcher, is_ignored_access, register_tree_with,
-    scoped_denied_path,
+    ScopedRoot, build_tree_watcher, is_ignored_access, register_tree_with, scoped_denied_path,
 };
 use notify::{Config, Event, RecommendedWatcher, Watcher};
 use std::collections::BTreeSet;
@@ -37,18 +36,27 @@ fn allow_under_allowed(rel: &Path) -> bool {
     comps.next().is_some_and(|c| c.as_os_str() == "allowed") && comps.next().is_some()
 }
 
-fn new_test_watcher(tx: mpsc::Sender<WatchChange>) -> RecommendedWatcher {
+fn new_test_watcher(tx: mpsc::Sender<Vec<PathBuf>>) -> RecommendedWatcher {
     let config = Config::default().with_follow_symlinks(false);
     RecommendedWatcher::new(
         move |res: notify::Result<Event>| {
             if let Ok(event) = res
                 && !is_ignored_access(event.kind)
-                && tx.send(WatchChange::Dir).is_err()
+                && tx.send(event.paths).is_err()
             {}
         },
         config,
     )
     .unwrap()
+}
+
+fn wait_for_path(rx: &mpsc::Receiver<Vec<PathBuf>>, target: &Path) {
+    loop {
+        let paths = rx.recv().unwrap();
+        if paths.iter().any(|path| path == target) {
+            return;
+        }
+    }
 }
 
 #[test]
@@ -58,7 +66,7 @@ fn vanished_queued_sibling_root_tolerated_while_healthy_sibling_watches() {
     let locked = root.join("allowed/locked");
     let sib_a = root.join("allowed/sib-a");
     let sib_b = root.join("allowed/sib-b");
-    for path in [&locked, &sib_a, &sib_b] {
+    for path in [&locked, &sib_a.join("deep"), &sib_b.join("deep")] {
         fs::create_dir_all(path).unwrap();
     }
     let mut guard = ModeGuard(Vec::new());
@@ -94,10 +102,9 @@ fn vanished_queued_sibling_root_tolerated_while_healthy_sibling_watches() {
     .unwrap();
 
     assert!(removed_first);
-    fs::create_dir_all(surviving.join("deep")).unwrap();
-    while rx.try_recv().is_ok() {}
-    fs::write(surviving.join("deep/alive.bin"), b"ok").unwrap();
-    assert!(rx.recv().is_ok());
+    let alive = surviving.join("deep/alive.bin");
+    fs::write(&alive, b"ok").unwrap();
+    wait_for_path(&rx, &alive);
 }
 
 fn run_nested_not_found_case(
@@ -153,6 +160,19 @@ fn missing_nested_descendant_in_queued_sibling_fails_instead_of_truncating_cover
         matches!(err_pathless, FilesError::Io { .. }),
         "{err_pathless:?}"
     );
+
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = new_test_watcher(tx);
+    register_tree_with(
+        &root,
+        root.clone(),
+        &allow_under_allowed,
+        &mut |path, mode| watcher.watch(path, mode),
+    )
+    .unwrap();
+    let alive = later.join("alive.bin");
+    fs::write(&alive, b"ok").unwrap();
+    wait_for_path(&rx, &alive);
 }
 
 #[test]

@@ -277,6 +277,13 @@ export const { declare, call } = NAME;
             drop(self.child.kill());
             drop(self.child.wait());
         }
+
+        #[cfg(target_os = "linux")]
+        pub(crate) fn stop_and_drain(mut self) -> Vec<String> {
+            drop(self.child.kill());
+            drop(self.child.wait());
+            (&mut self.stdout).lines().map(Result::unwrap).collect()
+        }
     }
 
     impl Drop for WatchChild {
