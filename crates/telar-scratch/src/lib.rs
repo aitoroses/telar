@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::{Builder, TempDir};
 
-const MODE_WATCHDOG: &str = "import os, sys\ntry:\n os.setsid()\nexcept OSError:\n pass\nos.write(1, b'R')\nos.close(1)\nsys.stdin.buffer.read()\ntry:\n os.chmod(sys.argv[1], int(sys.argv[2], 8))\nexcept OSError:\n pass\n";
+const MODE_WATCHDOG: &str = "import os, sys\ntry:\n os.setsid()\nexcept OSError:\n sys.exit(1)\nos.write(1, b'R')\nos.close(1)\nsys.stdin.buffer.read()\ntry:\n os.chmod(sys.argv[1], int(sys.argv[2], 8))\nexcept OSError:\n pass\n";
 
 #[derive(Debug)]
 #[must_use]
@@ -51,6 +51,11 @@ impl TemporaryMode {
             drop(stdin);
             drop(child.wait());
             return Err(err);
+        }
+        if ready != *b"R" {
+            drop(stdin);
+            drop(child.wait());
+            return Err(io::Error::other("mode watchdog failed to detach"));
         }
         let guard = Self {
             file,
@@ -155,10 +160,12 @@ pub fn wait_until(
 #[cfg(test)]
 mod tests {
     use super::{SOCKET_NAME_MAX, TemporaryMode, scratch, socket_dir, wait_until};
+    use std::ffi::OsString;
     use std::fs::{self, Permissions};
     use std::io::ErrorKind;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
+    use std::path::Path;
     use std::time::Duration;
 
     #[test]
@@ -236,6 +243,94 @@ mod tests {
         assert_eq!(
             fs::metadata(&sub).unwrap().permissions().mode() & 0o777,
             0o700
+        );
+    }
+
+    #[test]
+    #[ignore = "helper child process invoked by temporary_mode_rejects_failed_watchdog_detach_without_lowering_mode"]
+    fn temporary_mode_reject_detach_child() {
+        use std::io;
+        use std::path::PathBuf;
+
+        let mut line = String::new();
+        io::stdin().read_line(&mut line).unwrap();
+        let path = PathBuf::from(line.trim());
+        let res = TemporaryMode::set(&path, 0o300);
+        assert!(
+            res.is_err(),
+            "expected TemporaryMode::set to fail when setsid fails"
+        );
+    }
+
+    fn write_setsid_python_wrapper(bin: &Path) -> OsString {
+        use std::env;
+
+        let real_py = if Path::new("/usr/bin/python3").exists() {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        };
+        let wrapper = bin.join("python3");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!{real_py}\nimport os, sys\nos.setsid()\nos.execv({real_py:?}, [{real_py:?}, *sys.argv[1:]])\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, Permissions::from_mode(0o700)).unwrap();
+        let mut path_env = bin.as_os_str().to_os_string();
+        path_env.push(":");
+        path_env.push(env::var_os("PATH").unwrap_or_default());
+        path_env
+    }
+
+    #[test]
+    fn temporary_mode_rejects_failed_watchdog_detach_without_lowering_mode() {
+        use std::env;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let dir = scratch("mode-detach-fail").unwrap();
+        let target = dir.join("requests");
+        let bin = dir.join("bin");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        fs::set_permissions(&target, Permissions::from_mode(0o700)).unwrap();
+        let path_env = write_setsid_python_wrapper(&bin);
+        let exe = env::current_exe().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test spawns its own binary with a setsid-exhausting python3 wrapper"
+        )]
+        let mut child = Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::temporary_mode_reject_detach_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("PATH", path_env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{}", target.display()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(&target, Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            out.status.success(),
+            "child failed (mode={mode:o}): stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            mode, 0o700,
+            "directory mode changed to {mode:o} after failed detach"
         );
     }
 }

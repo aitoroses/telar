@@ -33,6 +33,38 @@ pub enum Reason {
     SessionChanged,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Invalidation {
+    SeatEnded,
+    Revoked,
+    SessionChanged,
+}
+
+impl From<Invalidation> for Reason {
+    fn from(reason: Invalidation) -> Self {
+        match reason {
+            Invalidation::SeatEnded => Self::SeatEnded,
+            Invalidation::Revoked => Self::Revoked,
+            Invalidation::SessionChanged => Self::SessionChanged,
+        }
+    }
+}
+
+impl TryFrom<Reason> for Invalidation {
+    type Error = String;
+
+    fn try_from(reason: Reason) -> Result<Self, Self::Error> {
+        match reason {
+            Reason::SeatEnded => Ok(Self::SeatEnded),
+            Reason::Revoked => Ok(Self::Revoked),
+            Reason::SessionChanged => Ok(Self::SessionChanged),
+            Reason::Held | Reason::SecondPending => Err(String::from(
+                "REFUSED: admission-only reason cannot invalidate a pending request",
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Receipt {
     Pending,
@@ -568,13 +600,13 @@ impl ConversationRequests {
     }
 
     pub fn refuse_pending(&self, seat: &str, reason: Reason) -> Result<bool, String> {
-        self.refuse_pending_with(seat, reason, None)
+        self.refuse_pending_with(seat, Invalidation::try_from(reason)?, None)
     }
 
     pub(super) fn refuse_pending_with(
         &self,
         seat: &str,
-        reason: Reason,
+        reason: Invalidation,
         mut err: Option<&mut (dyn Write + '_)>,
     ) -> Result<bool, String> {
         let _guard = self.guard(seat)?;
@@ -587,7 +619,9 @@ impl ConversationRequests {
         let Some(row) = pending else {
             return Ok(false);
         };
-        row.state = State::Refusing { reason };
+        row.state = State::Refusing {
+            reason: reason.into(),
+        };
         self.store(&journal, 0)?;
         self.finish_refusing(&mut journal, err).map(|()| true)
     }
@@ -622,7 +656,7 @@ impl ConversationRequests {
 
     pub(super) fn end(&self, seat: &str, err: &mut impl Write) -> Result<(), String> {
         let _guard = self.guard(seat)?;
-        let _ = self.refuse_pending_with(seat, Reason::SeatEnded, Some(err))?;
+        let _ = self.refuse_pending_with(seat, Invalidation::SeatEnded, Some(err))?;
         #[cfg(test)]
         fault::hit(fault::Step::Remove, &self.state_dir, seat, 0)?;
         self.close(seat)

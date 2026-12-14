@@ -521,7 +521,7 @@ pub(in super::super) fn sweep_ended_seats(
                     Err(e) => finish_seat_local(err, seat, e),
                 },
                 Ok(false) => Ok(()),
-                Err(e) => report_seat_failure(err, seat, &e),
+                Err(e) => finish_seat_local(err, seat, e),
             }
         });
         if let Err(e) = swept

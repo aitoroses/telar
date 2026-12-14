@@ -3,7 +3,7 @@ use super::config::HostConfig;
 use super::conversation_auth::{Binding, Credentials, KeyError, Purpose, generation};
 use super::conversation_host::{Keys, admitted};
 use super::conversation_requests::{
-    Candidate, ConversationRequests, Reason, Receipt, Target, blocked,
+    Candidate, ConversationRequests, Invalidation, Reason, Receipt, Target, blocked,
 };
 use super::draft::OpenedTrail;
 use super::home::InstallationHome;
@@ -18,7 +18,7 @@ pub(super) type Host<'a> = (&'a HostConfig, &'a InstallationHome, &'a Keys);
 enum Check {
     Valid(Target),
     Unchecked,
-    Invalid(Reason),
+    Invalid(Invalidation),
     Uncertain(String),
 }
 
@@ -30,7 +30,7 @@ fn check_key(
 ) -> Check {
     let dir = match keys {
         Keys::At(dir) => dir.as_path(),
-        Keys::Unset => return Check::Invalid(Reason::Revoked),
+        Keys::Unset => return Check::Invalid(Invalidation::Revoked),
         Keys::Off => return Check::Unchecked,
     };
     let unavail = || Check::Uncertain(blocked(&b.seat, "its surface credentials are unavailable"));
@@ -40,10 +40,10 @@ fn check_key(
     match creds.distinct_key(&b.instance, (Purpose::Surface, &b.surface), surfaces) {
         Ok(key) => key
             .authority(b)
-            .map_or(Check::Invalid(Reason::Revoked), |a| {
+            .map_or(Check::Invalid(Invalidation::Revoked), |a| {
                 Check::Valid(Target::new(profile, session, &a))
             }),
-        Err(KeyError::Invalid(_)) => Check::Invalid(Reason::Revoked),
+        Err(KeyError::Invalid(_)) => Check::Invalid(Invalidation::Revoked),
         Err(KeyError::Unavailable(_)) => unavail(),
     }
 }
@@ -61,16 +61,16 @@ fn current_target(
     scope: Scope,
 ) -> Check {
     let Ok(sid) = SeatId::new(b.seat.as_str()) else {
-        return Check::Invalid(Reason::SeatEnded);
+        return Check::Invalid(Invalidation::SeatEnded);
     };
     let seat = t.engine.seats().get(&sid);
     let Some(seat) = seat.filter(|r| r.phase() == SeatPhase::Active) else {
-        return Check::Invalid(Reason::SeatEnded);
+        return Check::Invalid(Invalidation::SeatEnded);
     };
     let role = seat.role().as_str().to_owned();
     let surfaces = match admitted(cfg, home, t) {
         Ok(Some(s)) if s.contains(&b.surface) => s,
-        Ok(_) => return Check::Invalid(Reason::Revoked),
+        Ok(_) => return Check::Invalid(Invalidation::Revoked),
         Err(_) => {
             return Check::Uncertain(blocked(&b.seat, "its surface authority cannot be checked"));
         }
@@ -85,11 +85,11 @@ fn current_target(
         return unread();
     }
     let Ok((profile, session)) = pick_session_from(cfg, t, (&sid, &role), state.as_ref()) else {
-        return Check::Invalid(Reason::SessionChanged);
+        return Check::Invalid(Invalidation::SessionChanged);
     };
     let profile = profile.key();
     if generation(&profile, &session) != b.generation {
-        return Check::Invalid(Reason::SessionChanged);
+        return Check::Invalid(Invalidation::SessionChanged);
     }
     check_key(keys, b, surfaces.into_iter(), (&profile, &session))
 }
@@ -133,7 +133,7 @@ fn recheck_seat(
         };
         let invalid = match current_target(host, tr, &found.binding, Scope::Recheck) {
             Check::Valid(now) if now == found.target => None,
-            Check::Valid(_) => Some(Reason::Revoked),
+            Check::Valid(_) => Some(Invalidation::Revoked),
             Check::Unchecked => None,
             Check::Invalid(reason) => Some(reason),
             Check::Uncertain(msg) => return Err(msg),

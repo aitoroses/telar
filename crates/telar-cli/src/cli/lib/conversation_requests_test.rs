@@ -51,8 +51,8 @@ mod tests {
     use super::{FaultGuard, Step};
     use crate::cli::lib::conversation_auth::Binding;
     use crate::cli::lib::conversation_requests::{
-        ConversationRequests, DIR, REPORTS_DIR, Reason, Receipt, Target, blocked, refusal_note,
-        report_name,
+        ConversationRequests, DIR, Invalidation, REPORTS_DIR, Reason, Receipt, Target, blocked,
+        refusal_note, report_name,
     };
     use core::cell::RefCell;
     use serde_json::{Value, json};
@@ -211,7 +211,7 @@ mod tests {
         let mut err = Vec::new();
         let res = f
             .req
-            .refuse_pending_with(SEAT, Reason::Revoked, Some(&mut err));
+            .refuse_pending_with(SEAT, Invalidation::Revoked, Some(&mut err));
         assert!(res.is_err_and(|e| e.starts_with("REQUESTS_BLOCKED")));
         let raw = fs::read_to_string(f.state.join(DIR).join(format!("{SEAT}.json"))).unwrap();
         assert!(!raw.contains(TEXT), "{raw}");
@@ -241,7 +241,7 @@ mod tests {
         let mut err = Vec::new();
         let res = f
             .req
-            .refuse_pending_with(SEAT, Reason::Revoked, Some(&mut err));
+            .refuse_pending_with(SEAT, Invalidation::Revoked, Some(&mut err));
         assert!(res.is_err_and(|e| e.starts_with("REQUESTS_BLOCKED")));
         assert_eq!(report.exists(), point == DurablePoint::DirSync);
         let raw = fs::read_to_string(f.state.join(DIR).join(format!("{SEAT}.json"))).unwrap();
@@ -280,7 +280,7 @@ mod tests {
         let mut err = Vec::new();
         let res = f
             .req
-            .refuse_pending_with(SEAT, Reason::Revoked, Some(&mut err));
+            .refuse_pending_with(SEAT, Invalidation::Revoked, Some(&mut err));
         assert!(res.is_err_and(|e| e.starts_with("REQUESTS_BLOCKED")));
         assert_eq!(report_files(&f.state), vec![report_name(SEAT, 0)]);
         let raw = fs::read_to_string(&jpath).unwrap();
@@ -535,7 +535,7 @@ mod tests {
         let mut short = PartialWriter(5);
         assert_eq!(
             f.req
-                .refuse_pending_with(SEAT, Reason::Revoked, Some(&mut short)),
+                .refuse_pending_with(SEAT, Invalidation::Revoked, Some(&mut short)),
             Ok(true)
         );
         assert_eq!(
@@ -554,7 +554,7 @@ mod tests {
         let mut healthy = Vec::new();
         assert_eq!(
             f.req
-                .refuse_pending_with(SEAT, Reason::SessionChanged, Some(&mut healthy)),
+                .refuse_pending_with(SEAT, Invalidation::SessionChanged, Some(&mut healthy)),
             Ok(true)
         );
         let locator = String::from_utf8(healthy).unwrap();
@@ -567,6 +567,57 @@ mod tests {
         assert!(
             !locator.contains(TEXT) && !locator.contains("r2"),
             "{locator}"
+        );
+    }
+
+    #[test]
+    fn conversation_requests_refuse_pending_rejects_admission_only_reasons_without_poisoning() {
+        let f = fixture("req-fault-admission-reason");
+        let b = binding(SEAT);
+        assert_eq!(
+            f.req.submit(&b, "r1", &target(), TEXT),
+            Ok(Receipt::Pending)
+        );
+        let report_fault = DurableFault::arm(
+            DurablePoint::FileSync,
+            &f.state.join(REPORTS_DIR).join(report_name(SEAT, 0)),
+        );
+        for reason in [Reason::SecondPending, Reason::Held] {
+            let err = f.req.refuse_pending(SEAT, reason).unwrap_err();
+            assert!(err.starts_with("REFUSED:"), "{reason:?}: {err}");
+        }
+        drop(report_fault);
+        let restarted = ConversationRequests::open(&f.state, "demo");
+        assert_eq!(restarted.status(&b, "r1"), Ok(Some(Receipt::Pending)));
+        assert_eq!(
+            restarted.candidate(SEAT).unwrap().map(|c| c.text),
+            Some(String::from(TEXT))
+        );
+        assert_eq!(report_files(&f.state), Vec::<String>::new());
+        let second_fault = DurableFault::arm(
+            DurablePoint::FileSync,
+            &f.state.join(REPORTS_DIR).join(report_name(SEAT, 1)),
+        );
+        assert!(
+            restarted
+                .submit(&b, "r2", &target(), "second")
+                .is_err_and(|e| e.starts_with("REQUESTS_BLOCKED"))
+        );
+        drop(second_fault);
+        let recovered = ConversationRequests::open(&f.state, "demo");
+        assert_eq!(
+            recovered.submit(&b, "r2", &target(), "second"),
+            Ok(Receipt::Refused(Reason::SecondPending))
+        );
+        assert_eq!(recovered.status(&b, "r1"), Ok(Some(Receipt::Pending)));
+        assert_eq!(
+            recovered.candidate(SEAT).unwrap().map(|c| c.text),
+            Some(String::from(TEXT))
+        );
+        assert_eq!(report_files(&f.state), vec![report_name(SEAT, 1)]);
+        assert_eq!(
+            read_report(&f.state, SEAT, 1),
+            format!("{}\n", refusal_note(SEAT, Reason::SecondPending))
         );
     }
 }

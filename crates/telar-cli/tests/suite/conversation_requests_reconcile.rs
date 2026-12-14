@@ -548,6 +548,14 @@ mod tests {
         );
     }
 
+    fn move_session(state: &Path, seat: &str) {
+        let p = state.join(format!("seats/{seat}.json"));
+        let updated = fs::read_to_string(&p)
+            .unwrap()
+            .replace(SESSION, "sess-moved");
+        fs::write(&p, updated).unwrap();
+    }
+
     fn check_failed_diag_reconcile_order(tag: &str, blocked_seat: &str, healthy_seat: &str) {
         let (w, mut host, mut clock) = setup_two_seat_host(tag);
         let state = w.xdg[2].join("telar/acme");
@@ -557,20 +565,16 @@ mod tests {
                 host.submit_request(&keys.host, (&seat_binding(seat, SESSION), "r1"), TEXT),
                 Ok(Receipt::Pending)
             );
-            let p = state.join(format!("seats/{seat}.json"));
-            fs::write(
-                &p,
-                fs::read_to_string(&p)
-                    .unwrap()
-                    .replace(SESSION, "sess-moved"),
-            )
-            .unwrap();
+            move_session(&state, seat);
         }
         let bad = write_mismatched_report(&state, blocked_seat);
         clock.set(TimestampMs::new(121_000));
+        let pass = host.run_pass_with_clock(&clock, &mut [0_u8; 0].as_mut_slice());
+        let healthy_report = state.join(format!("host-refusals/{healthy_seat}.0.log"));
         assert!(
-            host.run_pass_with_clock(&clock, &mut [0_u8; 0].as_mut_slice())
-                .is_ok()
+            pass.is_ok(),
+            "reconcile pass failed ({blocked_seat} blocked, {healthy_seat} report exists={}): {pass:?}",
+            healthy_report.exists()
         );
         let journal = ConversationRequests::open(&state, "acme");
         assert_eq!(
@@ -646,15 +650,116 @@ mod tests {
         assert_refusal_report(&state, blocked_seat, "the seat ended");
     }
 
+    fn prepare_mixed_ended_and_active_refusing(
+        tag: &str,
+        ended_seat: &str,
+        ended_case: &str,
+        active_seat: &str,
+    ) -> (World, HostSession, ManualClock, PathBuf, String) {
+        let (w, mut host, mut clock) = setup_two_seat_host(tag);
+        let state = w.xdg[2].join("telar/acme");
+        let keys = Keys::new(&format!("{tag}-keys"));
+        for seat in ["s-000001", "s-000002"] {
+            assert_eq!(
+                host.submit_request(&keys.host, (&seat_binding(seat, SESSION), "r1"), TEXT),
+                Ok(Receipt::Pending)
+            );
+        }
+        let bad_a = write_mismatched_report(&state, ended_seat);
+        let bad_b = write_mismatched_report(&state, active_seat);
+        answer_case(&w, ended_seat, ended_case);
+        let b_seat = state.join(format!("seats/{active_seat}.json"));
+        fs::write(
+            &b_seat,
+            fs::read_to_string(&b_seat)
+                .unwrap()
+                .replace(SESSION, "sess-moved"),
+        )
+        .unwrap();
+        run_session_pass(&mut host, &mut clock, 121_000);
+        fs::remove_file(&bad_b).unwrap();
+        let a_seat = state.join(format!("seats/{ended_seat}.json"));
+        let saved_a = fs::read_to_string(&a_seat).unwrap();
+        fs::write(&a_seat, "{").unwrap();
+        (w, host, clock, bad_a, saved_a)
+    }
+
+    fn check_ended_seat_state_error_advances_active_order(
+        tag: &str,
+        ended_seat: &str,
+        ended_case: &str,
+        active_seat: &str,
+    ) {
+        let (w, mut host, mut clock, bad_a, saved_a) =
+            prepare_mixed_ended_and_active_refusing(tag, ended_seat, ended_case, active_seat);
+        let state = w.xdg[2].join("telar/acme");
+        clock.set(TimestampMs::new(181_000));
+        let pass = host.run_pass_with_clock(&clock, &mut [0_u8; 0].as_mut_slice());
+        assert!(pass.is_ok(), "mixed pass failed: {pass:?}");
+        assert_refusal_report(&state, active_seat, "its session changed");
+        let b_journal =
+            fs::read_to_string(state.join(format!("requests/{active_seat}.json"))).unwrap();
+        assert!(
+            b_journal.contains("\"refused\"") && !b_journal.contains("\"refusing\""),
+            "{b_journal}"
+        );
+        assert!(state.join(format!("requests/{ended_seat}.json")).exists());
+        fs::write(state.join(format!("seats/{ended_seat}.json")), saved_a).unwrap();
+        fs::remove_file(&bad_a).unwrap();
+        let (_, recovered) = run_session_pass(&mut host, &mut clock, 241_000);
+        assert!(recovered.contains("host-refusals/"), "{recovered}");
+        assert!(!state.join(format!("requests/{ended_seat}.json")).exists());
+        assert_refusal_report(&state, ended_seat, "the seat ended");
+        assert_eq!(
+            report_names(&state),
+            vec![
+                String::from("s-000001.0.log"),
+                String::from("s-000002.0.log")
+            ]
+        );
+        let (_, repeat) = run_session_pass(&mut host, &mut clock, 301_000);
+        assert!(!repeat.contains("host-refusals/"), "{repeat}");
+    }
+
     #[test]
-    fn conversation_requests_failed_diagnostic_write_reconcile_advances_sibling_both_orders() {
+    fn conversation_requests_failed_diagnostic_write_reconcile_advances_sibling_forward() {
         check_failed_diag_reconcile_order("req-diag-fwd", "s-000001", "s-000002");
+    }
+
+    #[test]
+    fn conversation_requests_failed_diagnostic_write_reconcile_advances_sibling_reverse() {
         check_failed_diag_reconcile_order("req-diag-rev", "s-000002", "s-000001");
     }
 
     #[test]
-    fn conversation_requests_failed_diagnostic_write_reservation_and_end_advance_sibling() {
+    fn conversation_requests_failed_diagnostic_write_reservation_and_end_forward() {
         check_failed_diag_reservation_and_end_order("req-diag-end-fwd", "s-000001", "s-000002");
+    }
+
+    #[test]
+    fn conversation_requests_failed_diagnostic_write_reservation_and_end_reverse() {
         check_failed_diag_reservation_and_end_order("req-diag-end-rev", "s-000002", "s-000001");
+    }
+
+    #[test]
+    fn conversation_requests_failed_diagnostic_write_ended_seat_state_error_advances_active_forward()
+     {
+        check_ended_seat_state_error_advances_active_order(
+            "req-diag-mix-fwd",
+            "s-000001",
+            "c-000001",
+            "s-000002",
+        );
+    }
+
+    #[test]
+    fn conversation_requests_failed_diagnostic_write_ended_seat_state_error_advances_active_reverse()
+     {
+        check_ended_seat_state_error_advances_active_order(
+            "req-diag-mix-rev",
+            "s-000002",
+            "c-000002",
+            "s-000001",
+        );
     }
 }
