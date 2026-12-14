@@ -98,6 +98,18 @@ impl Key {
         Some(hex(&self.mac(side, t)?.finalize().into_bytes()))
     }
 
+    pub(super) fn authority(&self, binding: &Binding) -> Option<String> {
+        let (purpose, epoch, nonce, challenge) = (Purpose::Surface, "", "", "");
+        let t = Transcript {
+            purpose,
+            binding,
+            epoch,
+            nonce,
+            challenge,
+        };
+        self.prove("authority", &t)
+    }
+
     pub(super) fn verify(&self, side: &str, t: &Transcript<'_>, proof: &str) -> bool {
         let wanted = unhex(proof);
         let mac = self.mac(side, t);

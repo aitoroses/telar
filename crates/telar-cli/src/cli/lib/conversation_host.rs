@@ -141,6 +141,13 @@ impl ConversationLink {
         self.service = None;
     }
 
+    pub(super) fn credentials(&self) -> Option<PathBuf> {
+        let Keys::At(dir) = &self.keys else {
+            return None;
+        };
+        Some(dir.clone())
+    }
+
     pub(super) fn refresh(
         &mut self,
         (cfg, home, t): (&HostConfig, &InstallationHome, &OpenedTrail),
@@ -210,7 +217,11 @@ fn report_keyless(
     now
 }
 
-fn admitted(cfg: &HostConfig, home: &InstallationHome, t: &OpenedTrail) -> Option<Surfaces> {
+pub(super) fn admitted(
+    cfg: &HostConfig,
+    home: &InstallationHome,
+    t: &OpenedTrail,
+) -> Option<Surfaces> {
     let seats = t.engine.seats();
     let (sid, _) = seats.iter().find(|(_, r)| r.phase() == SeatPhase::Active)?;
     let roles = cfg
