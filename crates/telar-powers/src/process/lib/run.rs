@@ -185,7 +185,8 @@ fn spawn_inherited(req: &CommandRequest, stdin: Stdio) -> Result<Child, ProcessE
         .stdin(stdin)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    cmd.envs(req.env.iter().map(|(k, v)| (k, v)));
+    cmd.env_remove(super::PRIVATE_ENV)
+        .envs(req.env.iter().map(|(k, v)| (k, v)));
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);
     }
@@ -300,7 +301,8 @@ fn prepare_one_shot(req: &CommandRequest) -> Command {
         reason = "ProcessPower is the sole A3 process execution boundary"
     )]
     let mut cmd = Command::new(&req.executable);
-    cmd.args(&req.args)
+    cmd.env_remove(super::PRIVATE_ENV)
+        .args(&req.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

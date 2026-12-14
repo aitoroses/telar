@@ -1,6 +1,6 @@
 use super::Streams;
 use super::context::refuse_seat_host;
-use super::exe_watch::ExeWatch;
+use super::exe_watch::{ExeWatch, ExecGate};
 use super::home::{
     CliEnv, HostLastError, InstallationHome, PauseState, RegisteredEntry, RegisteredInstance,
     try_lock_host_with_retry,
@@ -80,17 +80,6 @@ impl Supervisor {
             reported_invalid: BTreeMap::new(),
             policy: (HostMode::Loop, NewTurns::Start),
         }
-    }
-
-    fn park_for_exec(&mut self) -> bool {
-        let held = self.instances.values().any(SupervisedInstance::has_turns);
-        let sessions = self
-            .instances
-            .values_mut()
-            .filter_map(|i| i.session.as_mut());
-        held || sessions
-            .map(HostSession::park_for_exec)
-            .fold(false, |a, b| a | b)
     }
 
     fn enforce_turns(&mut self) {
@@ -265,8 +254,7 @@ fn run_all_loop<O: Write, E: Write>(
     let mut watch = ExeWatch::start(&cli_env.argv);
     while !stop.requested() {
         if let Some(watch) = watch.as_mut() {
-            supervisor.policy.1 =
-                watch.reexec_if_replaced(streams.err, || supervisor.park_for_exec())?;
+            supervisor.policy.1 = watch.reexec_if_replaced(streams.err, &mut supervisor)?;
         }
         supervisor.enforce_turns();
         if let Err(msg) = supervisor.tick(cli_env, &clock, || stop.requested()) {
@@ -283,6 +271,9 @@ fn run_all_loop<O: Write, E: Write>(
 }
 
 fn drain_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
+    if let Some(session) = inst.session.as_mut() {
+        session.close_conversation();
+    }
     let mut log = StampedLines::new(clock);
     let collect = |s: &mut HostSession| s.collect_turns(clock, &mut log, HostMode::Loop);
     let result = inst.session.as_mut().map_or(Ok(()), collect);
@@ -481,6 +472,25 @@ fn parse_error_parts(raw: &str) -> (String, String) {
         return (head.to_owned(), rest.to_owned());
     }
     (String::from("HOST_ERROR"), trimmed.to_owned())
+}
+
+impl ExecGate for Supervisor {
+    fn park(&mut self) -> bool {
+        let held = self.instances.values().any(SupervisedInstance::has_turns);
+        let sessions = self
+            .instances
+            .values_mut()
+            .filter_map(|i| i.session.as_mut());
+        held || sessions.map(ExecGate::park).fold(false, |a, b| a | b)
+    }
+
+    fn close_conversation(&mut self) {
+        let sessions = self
+            .instances
+            .values_mut()
+            .filter_map(|i| i.session.as_mut());
+        sessions.for_each(ExecGate::close_conversation);
+    }
 }
 
 #[cfg(test)]

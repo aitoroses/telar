@@ -115,4 +115,49 @@ mod supervisor {
         );
         release.send(()).unwrap();
     }
+
+    #[test]
+    fn conversation_multi_host_sibling_turns_progress_and_pause_closes_only_its_own_service() {
+        use crate::cli::lib::exe_watch::ExecGate;
+        use crate::cli::lib::home::{HOST_LOCK, files_for_dir};
+        use crate::cli::lib::host::turns::conversation_host_test::kit::{
+            ping, serve, socket, stalled,
+        };
+        use telar_scratch::socket_dir;
+        let root = scratch("conv-multi").unwrap();
+        let env = test_env(&root);
+        let (home_a, _) = register_team(&root, &env, "acme");
+        let (home_b, _) = register_team(&root, &env, "bravo");
+        let mut sup = Supervisor::new();
+        sup.policy = (HostMode::Once, NewTurns::Hold);
+        sup.sync_registered(&env, &mint_clock_power().unwrap())
+            .unwrap();
+        tick_due(&mut sup, "acme");
+        tick_due(&mut sup, "bravo");
+        assert_eq!(work_recorded(&home_a) + work_recorded(&home_b), 0);
+        let (a, b) = (
+            socket_dir("conv-ma").unwrap(),
+            socket_dir("conv-mb").unwrap(),
+        );
+        for (name, state) in [("acme", &a), ("bravo", &b)] {
+            let inst = sup.instances.get_mut(name).unwrap();
+            serve(inst.session.as_mut().unwrap(), state);
+        }
+        let stuck = stalled(&a);
+        sup.policy.1 = NewTurns::Start;
+        tick_due(&mut sup, "acme");
+        tick_due(&mut sup, "bravo");
+        assert_eq!((work_recorded(&home_a), work_recorded(&home_b)), (1, 1));
+        assert!(!sup.park());
+        home_a.set_paused(PauseState::Paused).unwrap();
+        tick_due(&mut sup, "acme");
+        assert!(!sup.instances.contains_key("acme"));
+        assert!(!socket(&a).exists());
+        let lock = files_for_dir(&home_a.state_dir).unwrap();
+        assert!(!lock.is_locked(HOST_LOCK).unwrap());
+        assert_eq!(ping(&b, "sibling"), "ok sibling\n");
+        sup.close_conversation();
+        assert!(!socket(&b).exists());
+        drop(stuck);
+    }
 }

@@ -23,6 +23,7 @@ use telar_core::world::{AllowedCommand, Grant, GrantError, PowerKind};
 use thiserror::Error;
 
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const PRIVATE_ENV: &str = "TELAR_CONVERSATION_CREDENTIALS";
 const ESRCH: Errno = Errno::SRCH;
 const MAX_STDERR_BYTES: usize = 65_536;
 const TERMINATE_STDERR_WAIT: Duration = Duration::from_millis(200);
@@ -725,7 +726,8 @@ fn spawn_verified(
         reason = "ProcessPower is the sole A3 process execution boundary"
     )]
     let mut cmd = Command::new(executable);
-    cmd.envs(env.iter().map(|(k, v)| (k, v)));
+    cmd.env_remove(PRIVATE_ENV)
+        .envs(env.iter().map(|(k, v)| (k, v)));
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
