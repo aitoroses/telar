@@ -66,7 +66,10 @@ impl FileWatcher {
     }
 
     pub fn add_tree(&mut self, files: &FilesPower, relative_path: &str) -> Result<(), FilesError> {
-        let watcher = build_tree_watcher(files.root(), relative_path, self.tx.clone())?;
+        let tx = self.tx.clone();
+        let watcher = build_tree_watcher(files.root(), relative_path, move |event| {
+            dispatch_tree_event(event, &tx);
+        })?;
         self.watchers.push(watcher);
         Ok(())
     }
@@ -245,7 +248,7 @@ fn matches_json_dir_event(event: &Event, dir: &Path, subdirs: &[OsString]) -> bo
 fn build_tree_watcher(
     root: &Path,
     relative_path: &str,
-    tx: Sender<WatchChange>,
+    dispatch: impl Fn(&Event) + Send + 'static,
 ) -> Result<RecommendedWatcher, FilesError> {
     let Some(canonical_root) = canonical_root_if_present(root)? else {
         return Err(FilesError::NotFound {
@@ -262,7 +265,7 @@ fn build_tree_watcher(
     let mut watcher = RecommendedWatcher::new(
         move |res: notify::Result<Event>| {
             if let Ok(event) = res {
-                dispatch_tree_event(&event, &tx);
+                dispatch(&event);
             }
         },
         config,
@@ -295,14 +298,47 @@ fn watch_err(err: &notify::Error) -> FilesError {
 #[cfg(test)]
 mod tests {
     use super::{
-        WatchChange, dispatch_file_event, dispatch_tree_event, matches_file_event,
-        matches_json_dir_event,
+        WatchChange, build_tree_watcher, dispatch_file_event, dispatch_tree_event,
+        is_ignored_access, matches_file_event, matches_json_dir_event,
     };
     use notify::event::{AccessKind, AccessMode, DataChange, ModifyKind};
     use notify::{Event, EventKind};
     use std::ffi::OsString;
+    use std::fs;
+    use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use std::sync::mpsc;
+    use telar_scratch::scratch;
+
+    #[test]
+    fn files_watcher_add_tree_does_not_follow_symlinks_outside_root() {
+        let state = scratch("watch-tree-state").unwrap();
+        let root = state.canonicalize().unwrap();
+        let outside = scratch("watch-tree-outside").unwrap();
+        let outside_file = outside.join("target.txt");
+        fs::write(&outside_file, "before").unwrap();
+        symlink("/", root.join("loop")).unwrap();
+        symlink(&outside, root.join("outside-link")).unwrap();
+        symlink(&outside_file, root.join("outside-file-link")).unwrap();
+        symlink(outside.join("missing.txt"), root.join("dangling")).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let _watcher = build_tree_watcher(&root, ".", move |event| {
+            if !is_ignored_access(event.kind) {
+                drop(tx.send(event.paths.clone()));
+            }
+        })
+        .unwrap();
+        let mut paths = rx.into_iter().flatten();
+        let ready = root.join("ready");
+        fs::write(&ready, "ready").unwrap();
+        assert!(paths.any(|path| path == ready));
+        fs::write(&outside_file, "outside-file").unwrap();
+        fs::write(outside.join("external.txt"), "outside-dir").unwrap();
+        let marker = root.join("inside.txt");
+        fs::write(&marker, "ok").unwrap();
+        assert_eq!(paths.find(|path| path != &ready), Some(marker));
+    }
 
     #[test]
     fn wal_close_write_wakes_watcher_while_read_access_stays_silent() {
