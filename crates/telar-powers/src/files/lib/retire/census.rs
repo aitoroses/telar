@@ -1,7 +1,7 @@
 use super::super::remove::{NOFOLLOW_DIR, dir_names};
 use super::Checked;
 use super::RetireError::{self, Conflict, Deferred, Rejected};
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawMode, openat};
 use rustix::io::Errno;
 use rustix::process::geteuid;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,7 +34,7 @@ pub(super) struct Ident(pub(super) u64, pub(super) u64);
 pub(super) struct Node {
     pub(super) ident: Ident,
     pub(super) mount: u64,
-    pub(super) mode: u32,
+    pub(super) mode: RawMode,
     pub(super) uid: u32,
     pub(super) links: u64,
     pub(super) size: u64,
@@ -82,6 +82,10 @@ fn errno(err: Errno) -> RetireError {
     }
 }
 
+pub(super) fn checked_mode(raw: u64) -> Result<RawMode, Errno> {
+    RawMode::try_from(raw).map_err(|_wide| Errno::OVERFLOW)
+}
+
 fn dev_pair(major: u32, minor: u32) -> u64 {
     u64::from(major).wrapping_shl(32) | u64::from(minor)
 }
@@ -100,7 +104,7 @@ fn stat(dir: BorrowedFd<'_>, name: Option<&OsStr>) -> Result<Node, Errno> {
     let node = Node {
         ident: Ident(dev, st.stx_ino),
         mount: st.stx_mnt_id,
-        mode: u32::from(st.stx_mode),
+        mode: checked_mode(u64::from(st.stx_mode))?,
         uid: st.stx_uid,
         links: u64::from(st.stx_nlink),
         size: st.stx_size,
@@ -118,7 +122,7 @@ fn stat(dir: BorrowedFd<'_>, name: Option<&OsStr>) -> Result<Node, Errno> {
     let node = Node {
         ident: Ident(dev, st.st_ino),
         mount: dev,
-        mode: u32::from(st.st_mode),
+        mode: checked_mode(u64::from(st.st_mode))?,
         uid: st.st_uid,
         links: u64::from(st.st_nlink),
         size: u64::try_from(st.st_size).map_err(|_negative| Errno::OVERFLOW)?,

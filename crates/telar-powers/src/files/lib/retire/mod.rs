@@ -8,7 +8,7 @@ use self::census::{Census, Ident, Node, Pinned, ancestry, open_dir, open_tag};
 use super::FilesPower;
 use super::remove::open_root_no_follow;
 use RetireError::{Conflict, Deferred, Invalid, Rejected};
-use rustix::fs::FileType;
+use rustix::fs::{FileType, RawMode};
 use std::ffi::OsStr;
 use std::iter;
 use std::os::fd::OwnedFd;
@@ -20,7 +20,7 @@ const MAX_KEY: usize = 4096;
 const MAX_OPERATION: usize = 64;
 const MAX_RELATIVE: usize = 1024;
 const MAX_COMPONENT: usize = 255;
-const GROUP_OR_OTHER: u32 = 0o077;
+const GROUP_OR_OTHER: RawMode = 0o077;
 
 type Checked<T> = Result<T, RetireError>;
 

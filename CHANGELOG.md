@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.45.1](https://github.com/aitoroses/telar/compare/v6.45.0...v6.45.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **powers:** check the stat mode into the target RawMode for the retirement census ([#694](https://github.com/aitoroses/telar/issues/694)) ([0d35a88](https://github.com/aitoroses/telar/commit/0d35a88cf7959ab0723b55d80c8af91f908a4d1f)), closes [#692](https://github.com/aitoroses/telar/issues/692)
+
 ## [6.45.0](https://github.com/aitoroses/telar/compare/v6.44.0...v6.45.0) (2026-12-14)
 
 
