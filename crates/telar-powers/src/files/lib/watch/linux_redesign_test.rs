@@ -2,8 +2,8 @@
 mod tests {
     use super::super::backend::{InotifyBackend, PollOutcome, RawInotifyEvent, RealInotify};
     use super::super::engine::{
-        BlockedFrontier, BranchState, CoverageState, Engine, NodeId, STEP_BUDGET, ScanPhase,
-        SubState,
+        BlockedFrontier, BranchState, CoverageState, Engine, NodeId, STEP_BUDGET, ScanBlockState,
+        ScanPhase, SubState,
     };
     use super::super::linux_test::tests::{
         ModeGuard, allow_under_allowed, dir_dev_ino, drain_engine, drain_rx, node_state_for,
@@ -709,5 +709,221 @@ mod tests {
             matches!(err, super::super::super::FilesError::Io { .. }),
             "{err:?}"
         );
+    }
+
+    struct SweepHandoffFixture {
+        _dir: telar_scratch::Scratch,
+        engine: super::super::linux_test::tests::RealEngine,
+        rx: mpsc::Receiver<WatchSignal>,
+        sticky: Arc<Mutex<Option<super::super::super::FilesError>>>,
+        locked: PathBuf,
+        moved: PathBuf,
+        sibling: PathBuf,
+        locked_id: NodeId,
+        child_wd: i32,
+        child_dev_ino: (u64, u64),
+        locked_epoch: u64,
+        before_events: u64,
+        guard: ModeGuard,
+    }
+
+    struct SweepTree {
+        dir: telar_scratch::Scratch,
+        root: PathBuf,
+        locked: PathBuf,
+        healthy: PathBuf,
+        filler: PathBuf,
+    }
+
+    fn seed_sweep_handoff_tree(tag: &str) -> SweepTree {
+        let dir = scratch(tag).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let locked = root.join("allowed/locked");
+        let child = locked.join("child");
+        let healthy = root.join("ordinary/healthy");
+        let sibling = healthy.join("sibling");
+        let filler = root.join("ordinary/filler");
+        for p in [&child, &sibling, &filler] {
+            fs::create_dir_all(p).unwrap();
+        }
+        for i in 1..=39 {
+            fs::create_dir(locked.join(format!("e{i:02}"))).unwrap();
+        }
+        SweepTree {
+            dir,
+            root,
+            locked,
+            healthy,
+            filler,
+        }
+    }
+
+    fn stage_locked_sweep_before_handoff(
+        engine: &mut super::super::linux_test::tests::RealEngine,
+        tree: &SweepTree,
+        locked_id: NodeId,
+        healthy_id: NodeId,
+    ) -> u64 {
+        fs::set_permissions(&tree.locked, Permissions::from_mode(0o750)).unwrap();
+        fs::create_dir(tree.healthy.join("trigger")).unwrap();
+        engine.step_turn().unwrap();
+        let locked_epoch = {
+            let scan = engine
+                .active_scans
+                .iter()
+                .find(|s| s.node_id == locked_id)
+                .expect("locked sweep must still be active after turn 1");
+            assert_eq!(scan.block_state, ScanBlockState::Clear);
+            assert!(matches!(scan.phase, ScanPhase::SweepingStale { .. }));
+            scan.scan_epoch
+        };
+        assert_eq!(
+            engine.active_scans.front().map(|s| s.node_id),
+            Some(healthy_id)
+        );
+        locked_epoch
+    }
+
+    fn setup_sweep_handoff_fixture(tag: &str) -> SweepHandoffFixture {
+        let tree = seed_sweep_handoff_tree(tag);
+        let child = tree.locked.join("child");
+        let sibling = tree.healthy.join("sibling");
+        let (mut engine, rx, sticky) = real_engine(&tree.root);
+        engine.initialize().unwrap();
+        let locked_id = node_id_for(&engine, "allowed/locked");
+        let healthy_id = node_id_for(&engine, "ordinary/healthy");
+        let old_node = node_id_for(&engine, "allowed/locked/child");
+        let child_wd = engine.nodes[&old_node].wd;
+        let child_dev_ino = dir_dev_ino(&child);
+        let locked_epoch =
+            stage_locked_sweep_before_handoff(&mut engine, &tree, locked_id, healthy_id);
+
+        for i in 1..=128 {
+            fs::create_dir(tree.filler.join(format!("f{i:03}"))).unwrap();
+        }
+        let moved = tree.healthy.join("moved");
+        fs::rename(&child, &moved).unwrap();
+        let mut guard = ModeGuard::new();
+        guard.lock(&tree.locked, 0o400);
+        assert_eq!(
+            fs::symlink_metadata(&child).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        let before_events = engine.metrics.events_ingested;
+        SweepHandoffFixture {
+            _dir: tree.dir,
+            engine,
+            rx,
+            sticky,
+            locked: tree.locked,
+            moved,
+            sibling,
+            locked_id,
+            child_wd,
+            child_dev_ino,
+            locked_epoch,
+            before_events,
+            guard,
+        }
+    }
+
+    fn assert_sweep_handoff_recovery(fx: &mut SweepHandoffFixture, moved_node: NodeId) {
+        drain_engine(&mut fx.engine);
+        assert!(!fx.engine.has_pending_work());
+        assert_eq!(
+            node_state_for(&fx.engine, "allowed/locked"),
+            Some(BranchState::Blocked)
+        );
+        for target in [fx.moved.join("moved.bin"), fx.sibling.join("sib.bin")] {
+            drop(drain_rx(&fx.rx));
+            fs::write(target, b"while-denied").unwrap();
+            drain_engine(&mut fx.engine);
+            assert_eq!(drain_rx(&fx.rx), vec![WatchChange::Dir]);
+        }
+
+        fx.guard.restore();
+        drain_engine(&mut fx.engine);
+        assert!(!fx.engine.has_pending_work());
+        assert_eq!(
+            node_state_for(&fx.engine, "allowed/locked"),
+            Some(BranchState::Covered)
+        );
+        assert_eq!(
+            node_state_for(&fx.engine, "ordinary/healthy/moved"),
+            Some(BranchState::Covered)
+        );
+        assert_eq!(fx.engine.wd_to_node.get(&fx.child_wd), Some(&moved_node));
+        let owner_count = fx
+            .engine
+            .nodes
+            .values()
+            .filter(|n| n.identity.dev_ino() == fx.child_dev_ino)
+            .count();
+        assert_eq!(owner_count, 1);
+        for target in [fx.locked.join("after.bin"), fx.moved.join("after.bin")] {
+            drop(drain_rx(&fx.rx));
+            fs::write(target, b"after-restore").unwrap();
+            drain_engine(&mut fx.engine);
+            assert_eq!(drain_rx(&fx.rx), vec![WatchChange::Dir]);
+        }
+    }
+
+    fn run_handoff_turn_before_sweep_finish(fx: &mut SweepHandoffFixture) -> NodeId {
+        fx.engine.step_turn().unwrap();
+        let ingested = fx
+            .engine
+            .metrics
+            .events_ingested
+            .saturating_sub(fx.before_events);
+        assert_eq!(ingested, 64);
+        assert_eq!(
+            fx.engine.nodes[&fx.locked_id].coverage,
+            CoverageState::Blocked
+        );
+        let moved_node = node_id_for(&fx.engine, "ordinary/healthy/moved");
+        assert_eq!(fx.engine.wd_to_node.get(&fx.child_wd), Some(&moved_node));
+        assert!(
+            fx.engine
+                .active_scans
+                .iter()
+                .any(|s| s.node_id == fx.locked_id && s.scan_epoch == fx.locked_epoch)
+        );
+        assert_eq!(
+            fx.engine.active_scans.front().map(|s| s.node_id),
+            Some(fx.locked_id)
+        );
+        drop(drain_rx(&fx.rx));
+        moved_node
+    }
+
+    #[test]
+    fn linux_watch_burst_pending_arrivals_handoff_preserves_old_parent_denial_during_sweep() {
+        let mut fx = setup_sweep_handoff_fixture("lx-sweep-handoff-denial");
+        let moved_node = run_handoff_turn_before_sweep_finish(&mut fx);
+
+        fx.engine.step_turn().unwrap();
+        let ingested = fx
+            .engine
+            .metrics
+            .events_ingested
+            .saturating_sub(fx.before_events);
+        assert_eq!(ingested, 128);
+        assert!(
+            !fx.engine
+                .active_scans
+                .iter()
+                .any(|s| s.node_id == fx.locked_id && s.scan_epoch == fx.locked_epoch)
+        );
+        let cov_after_sweep = fx.engine.nodes[&fx.locked_id].coverage;
+        let state_after_sweep = fx.engine.nodes[&fx.locked_id].state;
+        assert_eq!(
+            cov_after_sweep,
+            CoverageState::Blocked,
+            "older sweep cleared newer handoff denial before record 129: state={state_after_sweep:?}"
+        );
+        assert_eq!(state_after_sweep, BranchState::Blocked);
+        assert_eq!(fx.engine.sub_state, SubState::Active);
+        assert!(fx.sticky.lock().unwrap().is_none());
+        assert_sweep_handoff_recovery(&mut fx, moved_node);
     }
 }
