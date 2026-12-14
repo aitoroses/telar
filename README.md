@@ -232,4 +232,13 @@ Run `telar context` to see which instance and seat a command will use. See the [
 
 Start with the [glossary](GLOSSARY.md), [architecture](docs/structure.md) and [decision records](docs/adr/). Read the [speed rules](AGENTS.md#speed) before opening a PR. Run `just check` for the affected work or `just test --all` for the full suite.
 
+CI's `check (lint)` job also runs Clippy for the shipped `aarch64-apple-darwin` target, so a change that breaks only the macOS build fails before merge. Run the same check on Linux:
+
+```sh
+rustup target add aarch64-apple-darwin
+TELAR_CHECK_DARWIN=1 just lint
+```
+
+The check covers the whole workspace with all targets. It builds into `target/darwin-check` and uses `scripts/darwin-cc.sh` as the target's C compiler. That script writes empty objects, so the check proves Rust types, `cfg` code and lints only. It links nothing and runs nothing. The macOS release build still compiles the C code, links the binary and runs it.
+
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)

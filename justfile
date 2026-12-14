@@ -27,6 +27,9 @@ lint:
         pids+=("$!")
     }
     run_bg "cargo" bash -euo pipefail -c 'cargo clippy --workspace --all-targets --locked -- -D warnings && cargo check -p telar-core --all-targets --locked && cargo run --quiet --locked -p telar-source-check -- .'
+    if [ "${TELAR_CHECK_DARWIN:-}" = 1 ]; then
+        run_bg "aarch64-apple-darwin" env CC_aarch64_apple_darwin="$PWD/scripts/darwin-cc.sh" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/darwin-check" bash -euo pipefail -c 'cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings && echo "lint: cargo clippy --workspace --all-targets --target aarch64-apple-darwin passed in ${SECONDS}s"'
+    fi
     run_bg "ast-grep" ast-grep test --skip-snapshot-tests
     if [ -n "$base" ]; then
         run_bg "rules" scripts/rules.sh check "$base"
