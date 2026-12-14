@@ -18,6 +18,7 @@ use thiserror::Error;
 
 mod held_lock;
 mod identity;
+mod private;
 mod remove;
 mod retire;
 mod size;
@@ -25,6 +26,7 @@ mod socket;
 mod wal_snapshot;
 mod watch;
 pub use self::identity::{EntryKind, FileIdentity};
+pub use self::private::{remove_private, replace_private};
 pub use self::retire::{RetireError, RetireScope, RetireSelection, RetireTarget};
 pub use self::socket::{
     LineError, Lines, PeerRead, UnixEndpoint, UnixPeer, fresh_nonce, read_private,
@@ -63,6 +65,7 @@ enum PublishMode {
     Replace,
     ReplaceExecutable,
     Create,
+    Durable,
 }
 
 impl FilesPower {
@@ -501,9 +504,7 @@ impl FilesPower {
         content: &[u8],
         mode: PublishMode,
     ) -> Result<bool, FilesError> {
-        let io_error = |err: io::Error| FilesError::Io {
-            message: err.to_string(),
-        };
+        let io_error = |err: io::Error| socket::io_err(&err);
         let rel = parse_relative_path(relative_path)?;
         reject_if_symlink(&self.root)?;
         let canonical_root = canonical_root_dir(&self.root)?;
@@ -511,29 +512,28 @@ impl FilesPower {
         let parent = target.parent().ok_or_else(|| FilesError::PathEscape {
             path: relative_path.to_owned(),
         })?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
+        let mut temporary = private::stage(parent, &target).map_err(io_error)?;
         temporary.write_all(content).map_err(io_error)?;
         match mode {
-            PublishMode::Create => match temporary.persist_noclobber(target) {
-                Ok(_) => Ok(true),
-                Err(err) if err.error.kind() == ErrorKind::AlreadyExists => Ok(false),
-                Err(err) => Err(io_error(err.error)),
-            },
+            PublishMode::Create => {
+                return match temporary.persist_noclobber(&target) {
+                    Ok(_) => Ok(true),
+                    Err(err) if err.error.kind() == ErrorKind::AlreadyExists => Ok(false),
+                    Err(err) => Err(io_error(err.error)),
+                };
+            }
             PublishMode::ReplaceExecutable => {
                 fs::set_permissions(temporary.path(), Permissions::from_mode(EXECUTABLE_MODE))
                     .map_err(io_error)?;
-                temporary
-                    .persist(target)
-                    .map_err(|err| io_error(err.error))?;
-                Ok(true)
             }
-            PublishMode::Replace => {
-                temporary
-                    .persist(target)
-                    .map_err(|err| io_error(err.error))?;
-                Ok(true)
-            }
+            PublishMode::Durable => temporary.as_file().sync_all().map_err(io_error)?,
+            PublishMode::Replace => {}
         }
+        temporary.persist(&target).map_err(|e| io_error(e.error))?;
+        if matches!(mode, PublishMode::Durable) {
+            private::sync_dir(parent)?;
+        }
+        Ok(true)
     }
 
     pub fn expand_scenario_paths(&self, relative_path: &str) -> Result<Vec<String>, FilesError> {

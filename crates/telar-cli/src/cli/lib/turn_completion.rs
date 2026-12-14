@@ -1,24 +1,14 @@
 use super::acp_client::turn_work_id;
 use super::home::{InstallationHome, RunnerErrorRecord, state_err};
+use super::sealed::{seal, unseal};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::BTreeMap;
-use telar_core::protocol::{
-    CaseId, NonEmptyString, canonicalize_json, parse_exact_json, sha256_hex,
-};
+use telar_core::protocol::{CaseId, NonEmptyString, parse_exact_json};
 use telar_core::trail::{Work, WorkEvidence, WorkOutcome};
 use telar_powers::files::FilesError;
 use telar_std::host::{ActiveLease, StuckReason, TurnRecord};
 
 const FORMAT: &str = "telar.completion/1";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Envelope {
-    format: String,
-    checksum: String,
-    body: Value,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -222,20 +212,7 @@ impl Ready {
 }
 
 fn decode(home: &InstallationHome, seat: &str, raw: &str) -> Result<Staged, String> {
-    let envelope: Envelope = serde_json::from_str(raw)
-        .map_err(|e| format!("its completion record is malformed: {e}"))?;
-    if envelope.format != FORMAT {
-        return Err(format!(
-            "its completion record has format {:?}",
-            envelope.format
-        ));
-    }
-    let canonical = canonicalize_json(&envelope.body).map_err(|e| e.to_string())?;
-    if sha256_hex(&canonical) != envelope.checksum {
-        return Err(String::from("its completion record fails its checksum"));
-    }
-    let staged: Staged = serde_json::from_value(envelope.body)
-        .map_err(|e| format!("its completion record is malformed: {e}"))?;
+    let staged: Staged = unseal(FORMAT, "completion record", raw)?;
     match &staged {
         Staged::Resolving(launch) => launch.check(home, seat)?,
         Staged::Ready(ready) => ready.check(home, seat)?,
@@ -260,17 +237,6 @@ pub(super) fn load(home: &InstallationHome, seat: &str) -> Result<Option<Staged>
         .map_err(|detail| completion_conflict(seat, &detail))
 }
 
-fn encode(staged: &Staged) -> Result<String, String> {
-    let body = serde_json::to_value(staged).map_err(|e| e.to_string())?;
-    let canonical = canonicalize_json(&body).map_err(|e| e.to_string())?;
-    let envelope = Envelope {
-        format: FORMAT.to_owned(),
-        checksum: sha256_hex(&canonical),
-        body,
-    };
-    serde_json::to_string(&envelope).map_err(|e| e.to_string())
-}
-
 fn unwritable(e: &FilesError) -> String {
     format!("its completion record cannot be written: {e}")
 }
@@ -280,7 +246,7 @@ pub(super) fn create(
     seat: &str,
     launch: &Launch,
 ) -> Result<String, String> {
-    let text = encode(&Staged::Resolving(Box::new(launch.clone())))?;
+    let text = seal(FORMAT, &Staged::Resolving(Box::new(launch.clone())))?;
     let files = home.state_files()?;
     if !files
         .write_new_string(&slot(seat), &text)
@@ -307,7 +273,7 @@ pub(super) fn promote(
             "its completion record changed while it resolved",
         ));
     }
-    let text = encode(&Staged::Ready(Box::new(ready.clone())))?;
+    let text = seal(FORMAT, &Staged::Ready(Box::new(ready.clone())))?;
     files
         .replace_string(&slot(seat), &text)
         .map_err(|e| unwritable(&e))
