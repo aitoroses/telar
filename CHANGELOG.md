@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.46.1](https://github.com/aitoroses/telar/compare/v6.46.0...v6.46.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **acp:** classify the explicit individual spend limit error as limited ([#699](https://github.com/aitoroses/telar/issues/699)) ([c5b277a](https://github.com/aitoroses/telar/commit/c5b277a8b1e147c0d193292b37332ee85fd481c8)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.46.0](https://github.com/aitoroses/telar/compare/v6.45.1...v6.46.0) (2026-12-14)
 
 
