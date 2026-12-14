@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod tests {
     use crate::conversation_kit::{
-        CHAT, INSTANCE, Keys, OPERATOR_KEY, Responder, SEAT, Script, StepTime, UI_KEY, hex,
-        key_path, mac, offer_for, private_dir, recv, send, socket,
+        CHAT, INSTANCE, Keys, OPERATOR_KEY, Responder, SEAT, Script, UI_KEY, hex, key_path, mac,
+        offer_for, private_dir, recv, send, socket,
     };
     use core::time::Duration;
     use serde_json::{Value, json};
@@ -12,6 +12,7 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::path::Path;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use telar_cli::cli::{FocusEnv, FocusTarget, request_focus};
     use telar_powers::process::{Monotonic, Stopwatch};
     use telar_scratch::socket_dir;
@@ -153,19 +154,25 @@ mod tests {
         assert!(err.starts_with("CONVERSATION_HOST_OFFLINE"), "{err}");
     }
 
+    #[derive(Debug, Default)]
+    struct ExpiresOnFourthRead(AtomicU32);
+
+    impl Monotonic for ExpiresOnFourthRead {
+        fn elapsed(&self) -> Duration {
+            if self.0.fetch_add(1, Ordering::SeqCst) < 3 {
+                Duration::ZERO
+            } else {
+                WAIT
+            }
+        }
+    }
+
     #[test]
     fn a_deadline_that_expires_after_the_hello_ends_the_exchange_before_a_ready_offer() {
         let keys = Keys::new("focus-expire");
-        let time = Arc::new(StepTime::default());
-        let clock = Arc::clone(&time);
-        let late: Script = Box::new(move |io, hello| {
-            clock.jump(WAIT);
-            proven(OPERATOR_KEY, SEAT, "FOCUSED")(io, hello)
-        });
-        let host = Responder::serve("focus-expire", late);
-        let shared: Arc<dyn Monotonic> = time;
+        let host = Responder::serve("focus-expire", proven(OPERATOR_KEY, SEAT, "FOCUSED"));
         let expiring = FocusEnv {
-            time: shared,
+            time: Arc::new(ExpiresOnFourthRead::default()),
             ..env(&host.state, &keys.operator, WAIT)
         };
         let err = request_focus(&expiring, &TARGET).unwrap_err();
@@ -175,6 +182,10 @@ mod tests {
         );
         let heard = host.join();
         assert_eq!(heard.len(), 2);
+        assert_eq!(
+            serde_json::from_str::<Value>(&heard[0]).unwrap()["seat"],
+            SEAT
+        );
         assert_eq!(heard[1], "", "the requester answered after its deadline");
     }
 

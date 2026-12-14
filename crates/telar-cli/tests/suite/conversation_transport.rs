@@ -231,7 +231,9 @@ mod tests {
         let dir = socket_dir("tr-overflow").unwrap();
         let files = files_at(&dir);
         let host = UnixEndpoint::bind(&files, "conversation", "host.sock").unwrap();
-        let err = UnixPeer::connect(&files, SOCK, within(Duration::MAX)).unwrap_err();
+        let time = Arc::new(StepTime::default());
+        time.jump(Duration::from_millis(1));
+        let err = UnixPeer::connect(&files, SOCK, (time, Duration::MAX)).unwrap_err();
         assert!(err.to_string().contains("deadline"), "{err}");
         assert!(host.accept().unwrap().is_none());
     }
