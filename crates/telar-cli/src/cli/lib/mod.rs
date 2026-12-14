@@ -109,7 +109,9 @@ use self::context::{
     Context, describe, pause_instance, resume_instance, seat_address, unresolved_names,
     use_instance,
 };
-pub use self::disk::{ReclaimCandidate, ReclaimClass, ReclaimPlan, ReclaimRefusal, plan_reclaim};
+pub use self::disk::{
+    MeasuredDisk, ReclaimCandidate, ReclaimClass, ReclaimPlan, ReclaimRefusal, plan_reclaim,
+};
 pub use self::disposable_caches::{DisposableCache, DisposableOwner};
 use self::draft::{SeatAnswerArgs, cmd_answer};
 use self::explore::{ExploreArgs, cmd_explore};

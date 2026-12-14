@@ -7,27 +7,60 @@ pub(super) fn measure_disk_usage(
     home: &InstallationHome,
     budget_bytes: u64,
 ) -> Result<DiskUsageInput, String> {
-    let share_bytes = verified_bytes("share directory", home.share_files()?.dir_size_bytes("."))?;
-    let state_bytes = verified_bytes("state directory", home.state_files()?.dir_size_bytes("."))?;
-    let total_bytes = share_bytes
-        .checked_add(state_bytes)
-        .ok_or_else(|| String::from("disk usage total overflows a 64-bit byte count"))?;
-    Ok(DiskUsageInput {
-        total_bytes,
-        share_bytes,
-        state_bytes,
-        budget_bytes,
-        over_budget: total_bytes > budget_bytes,
-    })
+    let share = scanned("share directory", home.share_files()?.dir_size_bytes("."))?;
+    let state = scanned("state directory", home.state_files()?.dir_size_bytes("."))?;
+    Ok(MeasuredDisk::new(share, state, budget_bytes)?.usage())
 }
 
-fn verified_bytes(label: &str, scanned: Result<u64, impl Display>) -> Result<u64, String> {
-    match scanned {
-        Ok(u64::MAX) => Err(format!(
-            "{label}: size overflows a 64-bit byte count and cannot be verified"
-        )),
-        Ok(bytes) => Ok(bytes),
-        Err(err) => Err(format!("{label}: {err}")),
+fn scanned(label: &str, scan: Result<u64, impl Display>) -> Result<u64, String> {
+    scan.map_err(|err| format!("{label}: {err}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeasuredDisk {
+    share: u64,
+    state: u64,
+    total: u64,
+    budget: u64,
+}
+
+impl MeasuredDisk {
+    pub fn new(share_bytes: u64, state_bytes: u64, budget_bytes: u64) -> Result<Self, String> {
+        for (label, bytes) in [
+            ("share directory", share_bytes),
+            ("state directory", state_bytes),
+        ] {
+            if bytes == u64::MAX {
+                return Err(format!(
+                    "{label}: size overflows a 64-bit byte count and cannot be verified"
+                ));
+            }
+        }
+        let total_bytes = share_bytes
+            .checked_add(state_bytes)
+            .ok_or_else(|| String::from("disk usage total overflows a 64-bit byte count"))?;
+        Ok(Self {
+            share: share_bytes,
+            state: state_bytes,
+            total: total_bytes,
+            budget: budget_bytes,
+        })
+    }
+
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total
+    }
+
+    #[must_use]
+    pub const fn usage(&self) -> DiskUsageInput {
+        DiskUsageInput {
+            total_bytes: self.total,
+            share_bytes: self.share,
+            state_bytes: self.state,
+            budget_bytes: self.budget,
+            over_budget: self.total > self.budget,
+        }
     }
 }
 
@@ -56,7 +89,6 @@ pub struct ReclaimPlan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReclaimRefusal {
-    InconsistentUsage,
     DuplicateKey(String),
     Overflow,
     InconsistentInventory {
@@ -66,12 +98,12 @@ pub enum ReclaimRefusal {
 }
 
 pub fn plan_reclaim(
-    usage: &DiskUsageInput,
+    usage: &MeasuredDisk,
     mut candidates: Vec<ReclaimCandidate>,
 ) -> Result<ReclaimPlan, ReclaimRefusal> {
     let disposable_bytes = inventory_bytes(usage, &candidates)?;
-    let protected_bytes = usage.total_bytes.saturating_sub(disposable_bytes);
-    let required_bytes = usage.total_bytes.saturating_sub(usage.budget_bytes);
+    let protected_bytes = usage.total.saturating_sub(disposable_bytes);
+    let required_bytes = usage.total.saturating_sub(usage.budget);
     candidates.retain(|c| c.bytes > 0);
     candidates.sort_by(|a, b| {
         a.class
@@ -92,19 +124,16 @@ pub fn plan_reclaim(
         selected,
         required_bytes,
         protected_bytes,
-        headroom_bytes: usage.budget_bytes.saturating_sub(protected_bytes),
+        headroom_bytes: usage.budget.saturating_sub(protected_bytes),
         proposed_bytes,
         residual_bytes: required_bytes.saturating_sub(proposed_bytes),
     })
 }
 
 fn inventory_bytes(
-    usage: &DiskUsageInput,
+    usage: &MeasuredDisk,
     candidates: &[ReclaimCandidate],
 ) -> Result<u64, ReclaimRefusal> {
-    if usage.share_bytes.checked_add(usage.state_bytes) != Some(usage.total_bytes) {
-        return Err(ReclaimRefusal::InconsistentUsage);
-    }
     let mut keys = BTreeSet::new();
     let mut disposable_bytes: u64 = 0;
     for candidate in candidates {
@@ -115,10 +144,10 @@ fn inventory_bytes(
             .checked_add(candidate.bytes)
             .ok_or(ReclaimRefusal::Overflow)?;
     }
-    if disposable_bytes > usage.state_bytes {
+    if disposable_bytes > usage.state {
         return Err(ReclaimRefusal::InconsistentInventory {
             disposable_bytes,
-            state_bytes: usage.state_bytes,
+            state_bytes: usage.state,
         });
     }
     Ok(disposable_bytes)

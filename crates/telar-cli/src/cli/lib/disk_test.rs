@@ -1,22 +1,13 @@
 #[cfg(test)]
 mod tests {
     use super::super::disk::{
-        ReclaimCandidate, ReclaimClass, ReclaimPlan, ReclaimRefusal, plan_reclaim,
+        MeasuredDisk, ReclaimCandidate, ReclaimClass, ReclaimPlan, ReclaimRefusal, plan_reclaim,
     };
-    use telar_view::build::DiskUsageInput;
 
     const GIB: u64 = 1 << 30;
 
-    fn usage(budget_gib: u64, share: u64, state: u64) -> DiskUsageInput {
-        let total_bytes = share.checked_add(state).unwrap();
-        let budget_bytes = budget_gib.checked_mul(GIB).unwrap();
-        DiskUsageInput {
-            total_bytes,
-            share_bytes: share,
-            state_bytes: state,
-            budget_bytes,
-            over_budget: total_bytes > budget_bytes,
-        }
+    fn usage(budget_gib: u64, share: u64, state: u64) -> MeasuredDisk {
+        MeasuredDisk::new(share, state, budget_gib.checked_mul(GIB).unwrap()).unwrap()
     }
 
     fn cand(class: ReclaimClass, key: &str, bytes: u64) -> ReclaimCandidate {
@@ -105,7 +96,7 @@ mod tests {
             vec![cand(ReclaimClass::EndedSeat, "seat", GIB)],
         )
         .unwrap();
-        assert!(!usage(50, 0, 50 * GIB).over_budget);
+        assert!(!usage(50, 0, 50 * GIB).usage().over_budget);
         assert_eq!(plan.required_bytes, 0);
         assert_eq!(keys(&plan), Vec::<&str>::new());
         assert_eq!(plan.headroom_bytes, GIB);
@@ -148,11 +139,21 @@ mod tests {
             ),
             Err(ReclaimRefusal::Overflow)
         );
-        let mut torn = base;
-        torn.total_bytes = u64::MAX;
-        assert_eq!(
-            plan_reclaim(&torn, Vec::new()),
-            Err(ReclaimRefusal::InconsistentUsage)
-        );
+    }
+
+    #[test]
+    fn unverifiable_measurements_never_reach_a_plan() {
+        for (share, state) in [(0, u64::MAX), (u64::MAX, 0)] {
+            let refused = MeasuredDisk::new(share, state, GIB).unwrap_err();
+            assert!(refused.contains("cannot be verified"), "{refused}");
+        }
+        let overflow = MeasuredDisk::new(u64::MAX - 1, 2, GIB).unwrap_err();
+        assert!(overflow.contains("overflows"), "{overflow}");
+        let exact = MeasuredDisk::new(u64::MAX - 1, 1, GIB).unwrap();
+        assert_eq!(exact.total_bytes(), u64::MAX);
+        let plan = plan_reclaim(&exact, vec![cand(ReclaimClass::EndedSeat, "seat", 1)]).unwrap();
+        assert_eq!(keys(&plan), ["seat"]);
+        assert_eq!(plan.required_bytes, u64::MAX - GIB);
+        assert_eq!(plan.residual_bytes, u64::MAX - GIB - 1);
     }
 }

@@ -1,6 +1,6 @@
 use super::config::is_valid_shared_cache_name;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use telar_core::protocol::{FilesGrantMode, GranteeGrants};
 use telar_core::seat::SeatId;
 
@@ -8,6 +8,8 @@ const SEAT_TOKEN: &str = "{seat}";
 const SEAT_SAMPLE: &str = "s-000001";
 const KEY_VERSION: &str = "disposable-cache/1";
 const FIELDS: [&str; 4] = ["grantee", "root", "path", "owner"];
+const SEAT_MAX_DIGITS: u8 = 20;
+const SEAT_MIN_DIGITS: u8 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisposableOwner {
@@ -82,13 +84,7 @@ impl DisposableCache {
     #[must_use]
     pub fn capture_seat(&self, concrete: &str) -> Option<SeatId> {
         let (before, after) = self.path.split_once(SEAT_TOKEN)?;
-        let middle = concrete.strip_prefix(before)?.strip_suffix(after)?;
-        let digits = middle.strip_prefix("s-")?;
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let seat = SeatId::from_counter(digits.parse().ok()?);
-        (seat.as_str() == middle).then_some(seat)
+        canonical_seat(concrete.strip_prefix(before)?.strip_suffix(after)?)
     }
 
     fn physical(&self) -> Vec<Part> {
@@ -125,7 +121,8 @@ impl Part {
             | (Self::Seat { prefix, suffix }, Self::Literal(text)) => text
                 .strip_prefix(prefix.as_str())
                 .and_then(|rest| rest.strip_suffix(suffix.as_str()))
-                .is_some_and(is_seat_shape),
+                .and_then(canonical_seat)
+                .is_some(),
             (
                 Self::Seat {
                     prefix: p1,
@@ -135,45 +132,115 @@ impl Part {
                     prefix: p2,
                     suffix: s2,
                 },
-            ) => prefixes_fit(p1, p2) && suffixes_fit(s1, s2),
+            ) => SeatPattern::new(p1, s1).meets(&SeatPattern::new(p2, s2)),
         }
     }
 }
 
-fn prefixes_fit(a: &str, b: &str) -> bool {
-    a.strip_prefix(b)
-        .or_else(|| b.strip_prefix(a))
-        .is_some_and(may_start_seat)
+fn canonical_seat(middle: &str) -> Option<SeatId> {
+    let digits = middle.strip_prefix("s-")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seat = SeatId::from_counter(digits.parse().ok()?);
+    (seat.as_str() == middle).then_some(seat)
 }
 
-fn suffixes_fit(a: &str, b: &str) -> bool {
-    a.strip_suffix(b)
-        .or_else(|| b.strip_suffix(a))
-        .is_some_and(may_end_seat)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SeatPos {
+    Before(usize),
+    Digits { count: u8, zero_first: bool },
+    After(usize),
 }
 
-fn may_start_seat(text: &str) -> bool {
-    "s-".starts_with(text) || text.strip_prefix("s-").is_some_and(all_digits)
+struct SeatPattern {
+    before: Vec<u8>,
+    after: Vec<u8>,
 }
 
-fn may_end_seat(text: &str) -> bool {
-    all_digits(text)
-        || text.strip_prefix('-').is_some_and(all_digits)
-        || text.strip_prefix("s-").is_some_and(all_digits)
-}
+impl SeatPattern {
+    fn new(prefix: &str, suffix: &str) -> Self {
+        Self {
+            before: [prefix, "s-"].concat().into_bytes(),
+            after: suffix.as_bytes().to_vec(),
+        }
+    }
 
-fn all_digits(text: &str) -> bool {
-    text.bytes().all(|b| b.is_ascii_digit())
-}
+    fn closure(pos: SeatPos) -> Vec<SeatPos> {
+        match pos {
+            SeatPos::Digits { count, zero_first }
+                if count == SEAT_MIN_DIGITS || (count > SEAT_MIN_DIGITS && !zero_first) =>
+            {
+                vec![pos, SeatPos::After(0)]
+            }
+            SeatPos::Before(_) | SeatPos::Digits { .. } | SeatPos::After(_) => vec![pos],
+        }
+    }
 
-fn is_seat_shape(text: &str) -> bool {
-    let Some(digits) = text.strip_prefix("s-") else {
-        return false;
-    };
-    let len = digits.len();
-    (6..=20).contains(&len)
-        && digits.bytes().all(|b| b.is_ascii_digit())
-        && (len == 6 || !digits.starts_with('0'))
+    fn expects(&self, pos: SeatPos) -> Vec<u8> {
+        match pos {
+            SeatPos::Before(i) => self.before.get(i).copied().into_iter().collect(),
+            SeatPos::Digits { count, .. } if count < SEAT_MAX_DIGITS => (b'0'..=b'9').collect(),
+            SeatPos::Digits { .. } => Vec::new(),
+            SeatPos::After(i) => self.after.get(i).copied().into_iter().collect(),
+        }
+    }
+
+    fn step(&self, pos: SeatPos, byte: u8) -> Option<SeatPos> {
+        match pos {
+            SeatPos::Before(i) => (self.before.get(i) == Some(&byte)).then(|| {
+                let next = i.saturating_add(1);
+                if next == self.before.len() {
+                    SeatPos::Digits {
+                        count: 0,
+                        zero_first: false,
+                    }
+                } else {
+                    SeatPos::Before(next)
+                }
+            }),
+            SeatPos::Digits { count, zero_first } => {
+                (count < SEAT_MAX_DIGITS && byte.is_ascii_digit()).then(|| SeatPos::Digits {
+                    count: count.saturating_add(1),
+                    zero_first: if count == 0 { byte == b'0' } else { zero_first },
+                })
+            }
+            SeatPos::After(i) => {
+                (self.after.get(i) == Some(&byte)).then(|| SeatPos::After(i.saturating_add(1)))
+            }
+        }
+    }
+
+    fn accepts(&self, pos: SeatPos) -> bool {
+        pos == SeatPos::After(self.after.len())
+    }
+
+    fn meets(&self, other: &Self) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut queue = vec![(SeatPos::Before(0), SeatPos::Before(0))];
+        while let Some((mine, theirs)) = queue.pop() {
+            if !seen.insert((mine, theirs)) {
+                continue;
+            }
+            if self.accepts(mine) && other.accepts(theirs) {
+                return true;
+            }
+            queue.extend(self.successors(other, mine, theirs));
+        }
+        false
+    }
+
+    fn successors(&self, other: &Self, mine: SeatPos, theirs: SeatPos) -> Vec<(SeatPos, SeatPos)> {
+        self.expects(mine)
+            .into_iter()
+            .filter_map(|byte| Some((self.step(mine, byte)?, other.step(theirs, byte)?)))
+            .flat_map(|(a, b)| {
+                Self::closure(a)
+                    .into_iter()
+                    .flat_map(move |x| Self::closure(b).into_iter().map(move |y| (x, y)))
+            })
+            .collect()
+    }
 }
 
 pub(super) fn check_disposable_caches(

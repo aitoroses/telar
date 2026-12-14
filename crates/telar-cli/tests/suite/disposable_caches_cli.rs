@@ -151,6 +151,10 @@ export const { declare, call } = acme;
                 r#"{ grantee: "guild", root: "cache", path: "t-{seat}", owner: "shared" }"#,
                 "[1].path",
             ),
+            (
+                r#"{ grantee: "guild", root: "cache", path: "telar/{seat}-x-s-000002", owner: "ended-seat" }, { grantee: "other", root: "cache", path: "telar/s-000001-x-{seat}/child", owner: "ended-seat" }"#,
+                "[2] overlaps",
+            ),
         ];
         for (second, needle) in cases {
             w.configure(&format!(
@@ -162,6 +166,32 @@ export const { declare, call } = acme;
             assert!(
                 message.contains(&format!("disposableCaches{needle}")),
                 "{second}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_literals_fail_the_config_type_check_first() {
+        let w = World::new("disposable-types");
+        let cases = [
+            (
+                r#"{ grantee: "guild", root: "cache", path: "a", owner: "unknown" }"#,
+                r#""ended-seat" | "shared""#,
+            ),
+            (r#"{ grantee: "guild", root: "cache", path: "a" }"#, "owner"),
+            (
+                r#"{ grantee: "guild", root: "cache", path: "a", owner: "shared", maxBytes: 1 }"#,
+                "maxBytes",
+            ),
+        ];
+        for (entry, field) in cases {
+            w.configure(&format!(", disposableCaches: [{entry}]"));
+            let refusal = w.refusal(&["check"]);
+            assert_eq!(refusal["code"], "CHECK_FAILED", "{entry}: {refusal}");
+            let message = refusal["message"].as_str().unwrap();
+            assert!(
+                message.contains("CONFIG_TYPES") && message.contains(field),
+                "{entry}: {message}"
             );
         }
     }

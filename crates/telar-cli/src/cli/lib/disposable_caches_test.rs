@@ -184,6 +184,64 @@ mod tests {
     }
 
     #[test]
+    fn templates_that_name_one_directory_for_two_seats_overlap() {
+        let pairs = [
+            ("build/{seat}-x-s-000002", "build/s-000001-x-{seat}"),
+            ("build/{seat}-x-s-000002", "build/s-000001-x-{seat}/child"),
+            ("build/{seat}-x-s-000002/child", "build/s-000001-x-{seat}"),
+            ("a-{seat}-b-s-000001", "a-s-1234567-b-{seat}"),
+            ("{seat}", "{seat}"),
+        ];
+        for (first, second) in pairs {
+            refused(
+                &json!([
+                    entry("guild", "cache", first, "ended-seat"),
+                    entry("other", "cache", second, "ended-seat"),
+                ]),
+                "disposableCaches[1] overlaps disposableCaches[0]",
+            );
+        }
+        let disjoint = [
+            ("build/{seat}-x-s-000002", "build/s-000001-y-{seat}"),
+            ("build/{seat}-x", "build/s-000001-{seat}"),
+            ("a-{seat}", "a-{seat}-b"),
+            ("a-{seat}-b", "a-s-1234567-b-{seat}-b"),
+        ];
+        for (first, second) in disjoint {
+            let pair = json!([
+                entry("guild", "cache", first, "ended-seat"),
+                entry("other", "cache", second, "ended-seat"),
+            ]);
+            assert_eq!(check(&pair), Ok(2), "{first} vs {second}");
+        }
+    }
+
+    #[test]
+    fn literals_meet_a_template_only_at_a_seat_capture_would_accept() {
+        let template = entry("guild", "cache", "t/{seat}", "ended-seat");
+        for (literal, meets) in [
+            ("t/s-18446744073709551615", true),
+            ("t/s-18446744073709551616", false),
+            ("t/s-99999999999999999999", false),
+            ("t/S-000042/deep", true),
+            ("t/s-00000042", false),
+        ] {
+            let pair = json!([template.clone(), entry("other", "cache", literal, "shared")]);
+            if meets {
+                refused(&pair, "disposableCaches[1] overlaps disposableCaches[0]");
+            } else {
+                assert_eq!(check(&pair), Ok(2), "{literal}");
+            }
+        }
+        let caches = caches(vec![template]);
+        let [cache] = caches.as_slice() else {
+            panic!("{caches:?}");
+        };
+        assert!(cache.capture_seat("t/s-18446744073709551615").is_some());
+        assert!(cache.capture_seat("t/s-18446744073709551616").is_none());
+    }
+
+    #[test]
     fn sibling_trees_that_never_meet_are_accepted() {
         let accepted = json!([
             entry("guild", "cache", "telar/cargo-target", "shared"),
