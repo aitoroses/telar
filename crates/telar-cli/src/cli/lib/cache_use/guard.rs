@@ -36,7 +36,7 @@ impl Drop for ActivePathToken {
 }
 
 pub(super) fn path_guard_active() -> bool {
-    HELD_PATH_GUARDS.with(Cell::get) > 0
+    HELD_PATH_GUARDS.with(Cell::get) == usize::MAX
 }
 
 pub(super) struct OrderedSeatGuards {
