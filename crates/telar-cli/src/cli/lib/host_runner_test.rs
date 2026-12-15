@@ -151,7 +151,11 @@ for raw in sys.stdin:
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}}) + "\n")
     elif m == "session/prompt":
         if "setClockMs" in turn:
-            open(cfg["clockFile"], "w").write(str(turn["setClockMs"]))
+            clock = cfg["clockFile"]
+            staged = f"{clock}.{os.getpid()}"
+            with open(staged, "w", encoding="ascii") as update:
+                update.write(str(turn["setClockMs"]))
+            os.replace(staged, clock)
         res = {"stopReason": turn.get("stopReason", "end_turn")}
         if "retryAfter" in turn:
             res["retryAfter"] = turn["retryAfter"]
