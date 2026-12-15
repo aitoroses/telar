@@ -276,9 +276,6 @@ pub(super) fn verify_creation_binding(
             "the creation identity belongs to another instance",
         ));
     }
-    if creation.root != root.root {
-        return Err(Conflict("the state grant is not the creation's"));
-    }
     if creation.root_id != root.ident || creation.root_mount != root.mount {
         return Err(Conflict("the physical state root changed"));
     }

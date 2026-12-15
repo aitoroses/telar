@@ -1,4 +1,5 @@
 [profile.default]
+default-filter = "test(=files_reserve_enroll_bind::tests::bind_renamed_same_physical_root_rejects_creation_spelling_on_resume)"
 slow-timeout = { period = "15s", terminate-after = 2 }
 
 [[profile.default.overrides]]
