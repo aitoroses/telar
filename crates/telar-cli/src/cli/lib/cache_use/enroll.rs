@@ -1,5 +1,7 @@
 use super::CachePolicy;
 use super::coverage::{CoveragePlan, ResolvedTarget};
+#[cfg(test)]
+use super::guard::hook::{HookPoint, fire};
 use super::guard::{
     OrderedSeatGuards, first_outstanding, map_acquire_error, observe_store, require_clean_baseline,
 };
@@ -85,6 +87,7 @@ impl CachePolicy<'_> {
                 ),
             ));
         }
+        self.inst.recheck()?;
         reservations.extend(reserves).map_err(map_acquire_error)?;
         let expected_rev = if reserves.is_empty() {
             before.revision()
@@ -170,6 +173,9 @@ impl CachePolicy<'_> {
         if let Some(reason) = first_outstanding(&plan) {
             return Err(PolicyOutcome::Deferred(reason));
         }
+        #[cfg(test)]
+        fire(HookPoint::EnrollPlan);
+        self.inst.recheck()?;
         Ok(())
     }
 }

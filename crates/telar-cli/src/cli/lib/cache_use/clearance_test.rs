@@ -6,13 +6,15 @@ mod tests {
     };
     use super::super::{
         ChildRetainedObjects, DeferReason, ExitProof, HandoffAction, ObservedConsumers,
-        PhysicalWitness, PolicyDecision, PublisherEntry, PublisherParticipation, PublisherState,
-        RetainedDescriptor, SharedUseRequest, StaticObserver, Subject, SurvivingChild,
+        PhysicalWitness, PolicyDecision, PolicyObserver, PublisherEntry, PublisherParticipation,
+        PublisherState, RetainedDescriptor, SharedUseRequest, StaticObserver, Subject,
+        SurvivingChild,
     };
+    use std::cell::RefCell;
     use std::fs::{self, File};
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use telar_core::seat::SeatId;
     use telar_powers::files::inspect_open_file_witness;
 
@@ -631,5 +633,263 @@ mod tests {
         assert_eq!(seen.uses().len(), 2);
         assert_eq!(seen.revision(), rev_before);
         fx.set_declarations(&[decl_shared("telar/a"), decl_shared("telar/b")]);
+    }
+
+    struct CreateOnSnapshotObserver {
+        base: ObservedConsumers,
+        calls: AtomicUsize,
+        trigger_at: usize,
+        dir_to_create: RefCell<Option<PathBuf>>,
+    }
+
+    impl PolicyObserver for CreateOnSnapshotObserver {
+        fn snapshot(&self) -> Result<ObservedConsumers, DeferReason> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == self.trigger_at
+                && let Some(dir) = self.dir_to_create.borrow_mut().take()
+            {
+                fs::create_dir_all(&dir).map_err(|e| DeferReason::Io(e.to_string()))?;
+                fs::write(dir.join("payload.bin"), b"transient-leaf")
+                    .map_err(|e| DeferReason::Io(e.to_string()))?;
+            }
+            Ok(self.base.clone())
+        }
+    }
+
+    #[test]
+    fn transient_leaf_appearing_during_shared_acquisition_preserves_uncertainty_against_moved_reader()
+     {
+        let mut fx = Fixture::new(
+            "cache-use-transient-leaf",
+            &[decl_shared("telar/a"), decl_shared("telar/b")],
+        );
+        let sid = fx.add_active_seat();
+        fx.create_tagged_dir("cache", "telar/b");
+        fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
+
+        let dir_a = fx.granted_dir().join("cache").join("telar/a");
+        let obs = CreateOnSnapshotObserver {
+            base: fx.clean_consumers(),
+            calls: AtomicUsize::new(0),
+            trigger_at: 2,
+            dir_to_create: RefCell::new(Some(dir_a.clone())),
+        };
+        let sreq = shared_req(
+            vec![target("telar/a"), target("telar/b")],
+            sid.as_str(),
+            "att-transient-a",
+            "launch-transient-a",
+        );
+        let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &obs));
+        assert_eq!(obs.calls.load(Ordering::SeqCst), 3);
+        let grant = permit.grant().to_owned();
+
+        let temp_moved = dir_a.parent().unwrap().join("a-temp-moved");
+        fs::rename(&dir_a, &temp_moved).unwrap();
+        drop(permit.associate().unwrap());
+
+        fx.create_tagged_dir("cache", "telar/a");
+        let moved_2 = dir_a.parent().unwrap().join("a-moved-2");
+        let open_reader = File::open(dir_a.join("payload.bin")).unwrap();
+        fs::rename(&dir_a, &moved_2).unwrap();
+        fx.create_tagged_dir("cache", "telar/a");
+        let moved_payload = moved_2.join("payload.bin");
+        let witness = PhysicalWitness::from_power(
+            inspect_open_file_witness(&open_reader, Some(&moved_payload)).unwrap(),
+        );
+        assert_transient_reader_blocks_then_clears(
+            &mut fx,
+            &grant,
+            (&moved_payload, witness),
+            open_reader,
+        );
+    }
+
+    fn assert_transient_reader_blocks_then_clears(
+        fx: &mut Fixture,
+        grant: &str,
+        (moved_payload, witness): (&Path, PhysicalWitness),
+        open_reader: File,
+    ) {
+        let rev_before = fx.observe_ready().revision();
+        let make_obs = |fx: &Fixture, keep_reader: bool| {
+            let mut obs = fx.clean_consumers();
+            obs.exit_proofs.push(proof_exited(
+                "att-transient-a",
+                "launch-transient-a",
+                grant,
+                both_paths(fx, 0, 0),
+            ));
+            if keep_reader {
+                obs.retained_descriptors.push(RetainedDescriptor {
+                    holder: String::from("reader-after-transient-leaf"),
+                    launch_id: None,
+                    path: moved_payload.to_path_buf(),
+                    witness: Some(witness.clone()),
+                });
+            }
+            obs
+        };
+        let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-transient");
+        let called = AtomicBool::new(false);
+        assert!(matches!(
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &StaticObserver(make_obs(fx, true)), |_| {
+                    called.store(true, Ordering::SeqCst);
+                    (HandoffAction::Abort, ())
+                }),
+            PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
+        ));
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(fx.observe_ready().uses().len(), 2);
+        assert_eq!(fx.observe_ready().revision(), rev_before);
+
+        fx.set_declarations(&[]);
+        let seen = expect_admitted(
+            fx.policy()
+                .reconcile(&[], &StaticObserver(make_obs(fx, true))),
+        );
+        assert_eq!(seen.uses().len(), 2);
+        assert_eq!(seen.revision(), rev_before);
+
+        drop(open_reader);
+        let cleared = expect_admitted(
+            fx.policy()
+                .reconcile(&[], &StaticObserver(make_obs(fx, false))),
+        );
+        assert_eq!(cleared.uses(), []);
+    }
+
+    #[test]
+    fn surviving_child_prospective_output_without_open_descriptors_blocks_unestablished_target() {
+        let mut fx = Fixture::new(
+            "cache-use-child-prosp-unest",
+            &[decl_shared("telar/a"), decl_shared("telar/b")],
+        );
+        let sid = fx.add_active_seat();
+        fx.create_tagged_dir("cache", "telar/b");
+        fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
+
+        let sreq = shared_req(
+            vec![target("telar/a"), target("telar/b")],
+            sid.as_str(),
+            "att-ch-prosp",
+            "launch-ch-prosp",
+        );
+        let permit = expect_admitted(
+            fx.policy()
+                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
+        );
+        let grant = permit.grant().to_owned();
+        drop(permit.associate().unwrap());
+
+        let dir_a = fx.create_tagged_dir("cache", "telar/a");
+        let moved_a = dir_a.parent().unwrap().join("a-child-moved");
+        fs::rename(&dir_a, &moved_a).unwrap();
+        fx.create_tagged_dir("cache", "telar/a");
+        let moved_payload = moved_a.join("payload.bin");
+        assert_child_prospective_blocks_then_established_disjoint_passes(
+            &mut fx,
+            &sid,
+            &grant,
+            &moved_payload,
+        );
+    }
+
+    fn make_child_prosp_obs(fx: &Fixture, grant: &str, out: Option<&Path>) -> ObservedConsumers {
+        let mut obs = fx.clean_consumers();
+        obs.exit_proofs.push(proof_exited(
+            "att-ch-prosp",
+            "launch-ch-prosp",
+            grant,
+            both_paths(fx, 0, 0),
+        ));
+        if let Some(path) = out {
+            obs.surviving_children.push(SurvivingChild {
+                launch_id: String::from("launch-other-child"),
+                seat: None,
+                prospective_outputs: vec![path.to_path_buf()],
+                retained_objects: ChildRetainedObjects::Proven(Vec::new()),
+            });
+        }
+        obs
+    }
+
+    fn assert_child_prospective_blocks_then_established_disjoint_passes(
+        fx: &mut Fixture,
+        sid: &SeatId,
+        grant: &str,
+        moved_payload: &Path,
+    ) {
+        let rev_before = fx.observe_ready().revision();
+        let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-ch-prosp");
+        let called = AtomicBool::new(false);
+        let obs_h = make_child_prosp_obs(fx, grant, Some(moved_payload));
+        assert!(matches!(
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &StaticObserver(obs_h), |_| {
+                    called.store(true, Ordering::SeqCst);
+                    (HandoffAction::Abort, ())
+                }),
+            PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
+        ));
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(fx.observe_ready().uses().len(), 2);
+        assert_eq!(fx.observe_ready().revision(), rev_before);
+
+        fx.set_declarations(&[]);
+        let obs_r = make_child_prosp_obs(fx, grant, Some(moved_payload));
+        let seen = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(obs_r)));
+        assert_eq!(seen.uses().len(), 2);
+        assert_eq!(seen.revision(), rev_before);
+
+        let obs_c = make_child_prosp_obs(fx, grant, None);
+        let cleared = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(obs_c)));
+        assert_eq!(cleared.uses(), []);
+        assert_established_disjoint_child_clears(fx, sid);
+    }
+
+    fn assert_established_disjoint_child_clears(fx: &mut Fixture, sid: &SeatId) {
+        fx.set_declarations(&[decl_shared("telar/a"), decl_shared("telar/b")]);
+        let sreq = shared_req(
+            vec![target("telar/a"), target("telar/b")],
+            sid.as_str(),
+            "att-ch-est",
+            "launch-ch-est",
+        );
+        let permit = expect_admitted(
+            fx.policy()
+                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
+        );
+        let grant = permit.grant().to_owned();
+        drop(permit.associate().unwrap());
+
+        let unrelated = fx.home.state_dir.join("outside-disjoint-child");
+        fs::create_dir_all(&unrelated).unwrap();
+        let unrelated_file = unrelated.join("other.bin");
+        fs::write(&unrelated_file, b"disjoint").unwrap();
+        let mut obs = fx.clean_consumers();
+        obs.exit_proofs.push(proof_exited(
+            "att-ch-est",
+            "launch-ch-est",
+            &grant,
+            both_paths(fx, 0, 0),
+        ));
+        obs.surviving_children.push(SurvivingChild {
+            launch_id: String::from("launch-disjoint-child"),
+            seat: None,
+            prospective_outputs: vec![unrelated_file],
+            retained_objects: ChildRetainedObjects::Proven(Vec::new()),
+        });
+        let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-ch-est");
+        assert!(matches!(
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &StaticObserver(obs), |_| (
+                    HandoffAction::Abort,
+                    ()
+                )),
+            PolicyDecision::Admitted(())
+        ));
+        assert_eq!(fx.observe_ready().uses(), []);
     }
 }

@@ -619,11 +619,11 @@ mod tests {
         }
         assert!(SendProbe::<String>(PhantomData).is_send());
         assert!(!(&SendProbe::<ActivePathToken>(PhantomData)).is_send());
-        assert!(!(&SendProbe::<ReservedUsePermit>(PhantomData)).is_send());
+        assert!(!(&SendProbe::<ReservedUsePermit<'_>>(PhantomData)).is_send());
         assert!(!(&SendProbe::<AssociatedUsePermit>(PhantomData)).is_send());
         assert!(SyncProbe::<String>(PhantomData).is_sync());
         assert!(!(&SyncProbe::<ActivePathToken>(PhantomData)).is_sync());
-        assert!(!(&SyncProbe::<ReservedUsePermit>(PhantomData)).is_sync());
+        assert!(!(&SyncProbe::<ReservedUsePermit<'_>>(PhantomData)).is_sync());
         assert!(!(&SyncProbe::<AssociatedUsePermit>(PhantomData)).is_sync());
         assert_cross_thread_independent_release_and_reacquire();
     }

@@ -1,6 +1,6 @@
 use super::super::seat_state::{SeatGuard, guard_seat_in, held_seats_in, is_seat_busy};
 use super::coverage::{CoveragePlan, ResolvedTarget, UserStatus};
-use super::physical::PhysicalWitness;
+use super::physical::{PhysicalWitness, merge_continuous_witness};
 use super::reconcile::{check_route_union, generation_key, map_retire_defer};
 use super::{
     AttemptEvidence, BaselineStatus, DeferReason, DenyReason, HandoffAction, ObservedConsumers,
@@ -13,8 +13,8 @@ use std::path::Path;
 use std::rc::Rc;
 use telar_core::seat::SeatId;
 use telar_powers::files::{
-    Binding, CacheUse, Handoff, Observed, Outcome, Pending, Reservations, Reserve, ReservedPath,
-    RetireError,
+    Binding, CacheUse, FilesPower, Handoff, Observed, Outcome, Pending, Reservations, Reserve,
+    ReservedPath, RetireError,
 };
 
 thread_local!(static HELD_PATH_GUARDS: Cell<usize> = const { Cell::new(0) });
@@ -224,20 +224,49 @@ pub(super) fn verify_handoff_delta(
     Ok(mine.paths.clone())
 }
 
+pub(super) struct BoundTarget {
+    pub gkey: String,
+    pub out_power: FilesPower,
+    pub relative: String,
+}
+
 pub(super) type PathKeysAndWitnesses =
     (BTreeMap<String, String>, BTreeMap<String, PhysicalWitness>);
 
-pub(super) fn collect_path_keys_and_witnesses(targets: &[ResolvedTarget]) -> PathKeysAndWitnesses {
-    let mut keys = BTreeMap::new();
-    let mut witnesses = BTreeMap::new();
-    for target in targets {
+pub(super) fn collect_continuous_keys_and_witnesses(
+    initial_targets: &[ResolvedTarget],
+    acquired_targets: &[ResolvedTarget],
+) -> (PathKeysAndWitnesses, Vec<BoundTarget>) {
+    let mut initial_by_key = BTreeMap::new();
+    for target in initial_targets {
         if let Some(root_str) = target.out_power.root().to_str() {
-            let gkey = generation_key(root_str, &target.relative);
-            keys.insert(gkey.clone(), target.key.clone());
-            witnesses.insert(gkey, target.witness.clone());
+            initial_by_key.insert(generation_key(root_str, &target.relative), &target.witness);
         }
     }
-    (keys, witnesses)
+    let mut keys = BTreeMap::new();
+    let mut witnesses = BTreeMap::new();
+    let mut bound = Vec::with_capacity(acquired_targets.len());
+    for target in acquired_targets {
+        if let Some(root_str) = target.out_power.root().to_str() {
+            let gkey = generation_key(root_str, &target.relative);
+            let merged = initial_by_key.get(&gkey).map_or_else(
+                || PhysicalWitness {
+                    leaf: None,
+                    complete_ancestry: false,
+                    ..target.witness.clone()
+                },
+                |initial| merge_continuous_witness(initial, &target.witness),
+            );
+            keys.insert(gkey.clone(), target.key.clone());
+            witnesses.insert(gkey.clone(), merged);
+            bound.push(BoundTarget {
+                gkey,
+                out_power: target.out_power.clone(),
+                relative: target.relative.clone(),
+            });
+        }
+    }
+    ((keys, witnesses), bound)
 }
 
 pub(super) fn require_clean_baseline(consumers: &ObservedConsumers) -> Result<(), DenyReason> {
@@ -432,4 +461,51 @@ pub(super) fn check_shared_preconditions(
         }
     }
     check_route_union(&req.subject, &plan.targets, all_uses)
+}
+
+#[cfg(test)]
+pub(super) mod hook {
+    use core::cell::RefCell;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(in super::super) enum HookPoint {
+        ClearCommit,
+        FinalHandoffPlan,
+        FinalSharedPlan,
+        EnrollPlan,
+    }
+
+    type HookEntry = (HookPoint, Box<dyn FnOnce()>);
+
+    thread_local! {
+        static ARMED: RefCell<Option<HookEntry>> = RefCell::new(None);
+    }
+
+    pub(in super::super) struct ArmedHook;
+
+    impl ArmedHook {
+        pub(in super::super) fn arm(point: HookPoint, action: impl FnOnce() + 'static) -> Self {
+            ARMED.with_borrow_mut(|slot| *slot = Some((point, Box::new(action))));
+            Self
+        }
+    }
+
+    impl Drop for ArmedHook {
+        fn drop(&mut self) {
+            ARMED.with_borrow_mut(|slot| *slot = None);
+        }
+    }
+
+    pub(in super::super) fn fire(point: HookPoint) {
+        let action = ARMED.with_borrow_mut(|slot| {
+            if slot.as_ref().is_some_and(|(p, _)| *p == point) {
+                slot.take().map(|(_, f)| f)
+            } else {
+                None
+            }
+        });
+        if let Some(run) = action {
+            run();
+        }
+    }
 }

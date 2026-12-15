@@ -124,6 +124,69 @@ pub(super) fn compare_witness_to_prospective_path(
     compare_prospective_witnesses(target, &cand)
 }
 
+pub(super) fn compare_historical_target_to_prospective_path(
+    target: &PhysicalWitness,
+    candidate: &Path,
+) -> PhysicalRelation {
+    if !candidate.is_absolute() {
+        return PhysicalRelation::Unknown;
+    }
+    let Some(cand) = witness_absolute(candidate) else {
+        return PhysicalRelation::Unknown;
+    };
+    if target.leaf.is_some_and(|id| cand.ancestors.contains(&id))
+        || cand.leaf.is_some_and(|id| target.ancestors.contains(&id))
+    {
+        return PhysicalRelation::Overlap;
+    }
+    if target.leaf.is_none()
+        || !target.complete_ancestry
+        || target.is_multi_link()
+        || cand.is_multi_link()
+        || target.resolved.as_os_str().is_empty()
+        || cand.resolved.as_os_str().is_empty()
+    {
+        return PhysicalRelation::Unknown;
+    }
+    if folded_paths_overlap(&target.resolved, candidate)
+        || folded_paths_overlap(&target.resolved, &cand.resolved)
+    {
+        return PhysicalRelation::Overlap;
+    }
+    PhysicalRelation::Disjoint
+}
+
+pub(super) fn merge_continuous_witness(
+    earlier: &PhysicalWitness,
+    later: &PhysicalWitness,
+) -> PhysicalWitness {
+    let continuous = earlier.leaf.is_some()
+        && earlier.leaf == later.leaf
+        && earlier.complete_ancestry
+        && later.complete_ancestry
+        && !earlier.is_multi_link()
+        && !later.is_multi_link();
+    let mut ancestors = earlier.ancestors.clone();
+    ancestors.extend(later.ancestors.iter().copied());
+    let link_kind = if earlier.is_multi_link() || later.is_multi_link() {
+        WitnessLinkKind::MultiLinkFile
+    } else {
+        WitnessLinkKind::SingleOrDir
+    };
+    PhysicalWitness {
+        resolved: if later.resolved.as_os_str().is_empty() {
+            earlier.resolved.clone()
+        } else {
+            later.resolved.clone()
+        },
+        ancestors,
+        leaf: if continuous { later.leaf } else { None },
+        link_kind,
+        source: later.source,
+        complete_ancestry: continuous,
+    }
+}
+
 pub(super) fn compare_witness_to_open_object(
     target: &PhysicalWitness,
     open_witness: Option<&PhysicalWitness>,

@@ -11,6 +11,8 @@ mod store;
 mod types;
 
 #[cfg(test)]
+mod authority_test;
+#[cfg(test)]
 mod clearance_test;
 #[cfg(test)]
 mod coverage_test;
@@ -35,15 +37,18 @@ use self::coverage::{
     CoveragePlan, ResolvedTarget, build_coverage, require_canonical_route_seat,
     seat_routes_provably_disjoint, subject_label,
 };
+#[cfg(test)]
+use self::guard::hook::{HookPoint, fire};
 use self::guard::{
     ActivePathToken, OrderedSeatGuards, PathKeysAndWitnesses, add_subject_seat,
-    check_acquired_generations, check_shared_preconditions, collect_path_keys_and_witnesses,
+    check_acquired_generations, check_shared_preconditions, collect_continuous_keys_and_witnesses,
     extract_attempt_grant, finish_handoff, first_outstanding, map_acquire_error,
     next_two_revisions, observe_store, unwind_handoff, unwind_shared, verify_handoff_delta,
     verify_shared_delta,
 };
 #[cfg(test)]
 pub(super) use self::permit::AssociatedUsePermit;
+use self::permit::{AssocMembership, build_assoc_membership};
 pub(super) use self::permit::{ExclusiveScope, ReservedUsePermit};
 #[cfg(test)]
 pub(super) use self::physical::PhysicalWitness;
@@ -237,14 +242,13 @@ impl<'a> CachePolicy<'a> {
             )));
         }
         let rctx = self.reconcile_ctx(&consumers_2, seat_guards.seats(), ready.receipt.digest());
-        let after_uses = reconcile_attempts_under_guards(&ready.reservations, &rctx, seen_2)
-            .map_err(PolicyOutcome::Deferred)?;
+        let after_uses = reconcile_attempts_under_guards(&ready.reservations, &rctx, seen_2)?;
         let after_pending = resolve_explicit_pending(
+            &self.inst,
             &ready.reservations,
             &consumers_2.pending_resolutions,
             after_uses,
-        )
-        .map_err(PolicyOutcome::Deferred)?;
+        )?;
         drop(seat_guards);
         Ok(after_pending)
     }
@@ -253,7 +257,7 @@ impl<'a> CachePolicy<'a> {
         &self,
         req: &SharedUseRequest,
         observer: &dyn PolicyObserver,
-    ) -> PolicyDecision<ReservedUsePermit> {
+    ) -> PolicyDecision<ReservedUsePermit<'a>> {
         if let Some(early) = self.check_dormant_or_empty() {
             return early;
         }
@@ -308,18 +312,18 @@ impl<'a> CachePolicy<'a> {
         ready: ReadyStore,
         req: &SharedUseRequest,
         observer: &dyn PolicyObserver,
-    ) -> Result<ReservedUsePermit, PolicyOutcome> {
+    ) -> Result<ReservedUsePermit<'a>, PolicyOutcome> {
         let reservations = &ready.reservations;
         let prep = self.prepare_shared_under_seats(reservations, req, observer)?;
         let rctx = self.reconcile_ctx(&prep.snap, prep.seat_guards.seats(), ready.receipt.digest());
-        let seen_rec = reconcile_attempts_under_guards(reservations, &rctx, prep.seen)
-            .map_err(PolicyOutcome::Deferred)?;
+        let seen_rec = reconcile_attempts_under_guards(reservations, &rctx, prep.seen)?;
         let reserves: Vec<Reserve> = prep
             .plan
             .targets
             .iter()
             .map(ResolvedTarget::to_reserve)
             .collect();
+        self.inst.recheck()?;
         reservations.extend(&reserves).map_err(map_acquire_error)?;
         let attempt = Attempt {
             seat: subject_label(&req.subject),
@@ -353,7 +357,7 @@ impl<'a> CachePolicy<'a> {
         (guard, path_token): (CacheUse, ActivePathToken),
         observer: &dyn PolicyObserver,
         check: &SharedRecheck<'_>,
-    ) -> Result<ReservedUsePermit, PolicyOutcome> {
+    ) -> Result<ReservedUsePermit<'a>, PolicyOutcome> {
         match self.revalidate_after_shared_acquire(&ready.reservations, observer, check) {
             Ok(acquired) => {
                 let evidence = AttemptEvidence::for_request(
@@ -368,11 +372,10 @@ impl<'a> CachePolicy<'a> {
                 );
                 drop(seat_guards);
                 Ok(ReservedUsePermit::new(
-                    ready.reservations,
-                    guard,
-                    path_token,
-                    acquired.paths,
-                    evidence,
+                    self.inst.clone(),
+                    (ready.reservations, guard, path_token),
+                    (acquired.paths, evidence),
+                    acquired.membership,
                 ))
             }
             Err(outcome) => {
@@ -504,11 +507,13 @@ impl<'a> CachePolicy<'a> {
     ) -> Result<HandoffPrep, PolicyOutcome> {
         let reservations = &ready.reservations;
         let rctx = self.reconcile_ctx(&snap_2, seat_guards.seats(), ready.receipt.digest());
-        let seen_rec = reconcile_attempts_under_guards(reservations, &rctx, seen_2)
-            .map_err(PolicyOutcome::Deferred)?;
-        let seen_rec =
-            resolve_explicit_pending(reservations, &snap_2.pending_resolutions, seen_rec)
-                .map_err(PolicyOutcome::Deferred)?;
+        let seen_rec = reconcile_attempts_under_guards(reservations, &rctx, seen_2)?;
+        let seen_rec = resolve_explicit_pending(
+            &self.inst,
+            reservations,
+            &snap_2.pending_resolutions,
+            seen_rec,
+        )?;
         let plan_2 = self.plan_coverage(
             &snap_2,
             &req.targets,
@@ -522,6 +527,7 @@ impl<'a> CachePolicy<'a> {
         }
         self.verify_all_cleared_for_handoff(&plan_2, seat_guards.seats())?;
         let selections = self.select_existing_candidates(&plan_2.targets, &req.operation)?;
+        self.inst.recheck()?;
         Ok(HandoffPrep {
             plan: plan_2,
             snap: snap_2,
@@ -677,6 +683,7 @@ impl<'a> CachePolicy<'a> {
                 String::from("new seat user appeared between snapshot and guard acquisition"),
             )));
         }
+        self.inst.recheck()?;
         Ok((snap_2, seen_2))
     }
 
@@ -718,11 +725,17 @@ impl<'a> CachePolicy<'a> {
             )));
         }
         check_acquired_generations(&plan_3.targets, &paths)?;
-        let keys_and_witnesses = collect_path_keys_and_witnesses(&plan_3.targets);
+        let (keys_and_witnesses, bound_targets) =
+            collect_continuous_keys_and_witnesses(&check.plan.targets, &plan_3.targets);
+        let membership = build_assoc_membership(&self.inst, &check.plan.seat_ids, bound_targets)?;
+        #[cfg(test)]
+        fire(HookPoint::FinalSharedPlan);
+        self.inst.recheck()?;
         Ok(SharedAcquired {
             paths,
             grant,
             keys_and_witnesses,
+            membership,
         })
     }
 
@@ -767,6 +780,9 @@ impl<'a> CachePolicy<'a> {
         if let Some(reason) = first_outstanding(&plan_3) {
             return Err(PolicyOutcome::Deferred(reason));
         }
+        #[cfg(test)]
+        fire(HookPoint::FinalHandoffPlan);
+        self.inst.recheck()?;
         Ok(paths)
     }
 
@@ -860,9 +876,7 @@ impl<'a> CachePolicy<'a> {
         enrollment_digest: &'r str,
     ) -> ReconcileCtx<'r> {
         ReconcileCtx {
-            engine: self.inst.engine(),
-            home: self.inst.home(),
-            pool: self.inst.pool(),
+            inst: &self.inst,
             consumers,
             guarded_seats,
             enrollment_digest,
@@ -874,6 +888,7 @@ struct SharedAcquired {
     paths: Vec<ReservedPath>,
     grant: String,
     keys_and_witnesses: PathKeysAndWitnesses,
+    membership: AssocMembership,
 }
 
 struct SharedPrep {

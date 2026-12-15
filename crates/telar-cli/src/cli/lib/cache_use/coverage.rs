@@ -5,8 +5,9 @@ use super::super::home::{SEAT_ROOTS_DIR, SeatRunnerEntry};
 use super::capability::CheckedInstallation;
 use super::contain::{is_physically_contained, verify_target_physical_path};
 use super::physical::{
-    PhysicalWitness, compare_prospective_witnesses, compare_witness_to_open_object,
-    compare_witness_to_prospective_path, folded_path, witness_absolute, witness_target,
+    PhysicalWitness, compare_historical_target_to_prospective_path, compare_prospective_witnesses,
+    compare_witness_to_open_object, compare_witness_to_prospective_path, folded_path,
+    witness_absolute, witness_target,
 };
 use super::reconcile::generation_key;
 use super::store::ENROLLMENT_DIR;
@@ -863,8 +864,11 @@ fn collect_surviving_children(
     plan: &mut CoveragePlan,
 ) -> Result<(), PolicyOutcome> {
     for child in &consumers.surviving_children {
-        let prospective_blocks =
-            any_prospective_may_overlap(&plan.protected_witnesses, &child.prospective_outputs);
+        let prospective_blocks = child.prospective_outputs.iter().any(|p| {
+            plan.protected_witnesses
+                .iter()
+                .any(|w| compare_historical_target_to_prospective_path(w, p).may_overlap())
+        });
         let retained_blocks = match &child.retained_objects {
             ChildRetainedObjects::Unknown => true,
             ChildRetainedObjects::Proven(witnesses) => witnesses.iter().any(|cw| {

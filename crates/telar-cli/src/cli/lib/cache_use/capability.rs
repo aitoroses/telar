@@ -36,6 +36,7 @@ pub(in super::super) struct InstallationProvenance {
     pub generation: String,
 }
 
+#[derive(Clone)]
 pub(in super::super) struct CheckedInstallation<'a> {
     home: &'a InstallationHome,
     config: &'a HostConfig,

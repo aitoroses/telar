@@ -1,12 +1,13 @@
 use super::super::disk::canonical_seat_id;
-use super::super::home::InstallationHome;
-use super::super::turn_pool::TurnPool;
+use super::capability::CheckedInstallation;
 use super::clearance::{ClearanceMode, check_paid_turn_settled, check_seat_cleared_readonly};
 use super::coverage::{ResolvedTarget, binding_witnesses, reserved_full_path, subject_label};
 use super::guard::PathKeysAndWitnesses;
+#[cfg(test)]
+use super::guard::hook::{HookPoint, fire};
 use super::physical::{
-    PhysicalWitness, compare_witness_to_open_object, compare_witness_to_prospective_path,
-    witness_absolute, witness_covers_prior,
+    PhysicalWitness, compare_historical_target_to_prospective_path, compare_witness_to_open_object,
+    merge_continuous_witness, witness_absolute, witness_covers_prior,
 };
 use super::types::PublisherEntry;
 use super::{
@@ -15,13 +16,10 @@ use super::{
     Subject,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use telar_core::case::Engine;
 use telar_core::seat::SeatId;
-use telar_core::world::ManualClock;
 use telar_powers::files::{
     Binding, Observed, Outcome, Pending, Reservations, ReservedPath, RetireError,
 };
-use telar_store::sqlite::SqliteTrailStore;
 
 pub(super) const EVIDENCE_FORMAT: &str = "telar.cache-use.evidence/2";
 
@@ -121,9 +119,7 @@ pub(super) fn check_route_union(
 }
 
 pub(super) struct ReconcileCtx<'a> {
-    pub engine: &'a Engine<SqliteTrailStore, ManualClock>,
-    pub home: &'a InstallationHome,
-    pub pool: &'a TurnPool,
+    pub inst: &'a CheckedInstallation<'a>,
     pub consumers: &'a ObservedConsumers,
     pub guarded_seats: &'a BTreeSet<SeatId>,
     pub enrollment_digest: &'a str,
@@ -133,7 +129,7 @@ pub(super) fn reconcile_attempts_under_guards(
     reservations: &Reservations,
     ctx: &ReconcileCtx<'_>,
     mut seen: Observed,
-) -> Result<Observed, DeferReason> {
+) -> Result<Observed, PolicyOutcome> {
     let attempt_ids = unique_attempt_ids(seen.uses());
     for attempt in attempt_ids {
         let rows: Vec<Binding> = seen
@@ -142,46 +138,57 @@ pub(super) fn reconcile_attempts_under_guards(
             .filter(|b| b.attempt == attempt)
             .cloned()
             .collect();
-        if rows.is_empty() {
+        if rows.is_empty() || verify_attempt_clearable(&rows, seen.uses(), ctx).is_err() {
             continue;
         }
-        if verify_attempt_clearable(&rows, seen.uses(), ctx).is_err() {
-            continue;
-        }
+        ctx.inst.recheck()?;
         let prev = seen;
         match reservations.clear(&prev, &attempt) {
             Ok(()) => {
-                let next = reservations.observe().map_err(map_retire_defer)?;
-                verify_clear_delta(&prev, &next, &attempt)?;
+                let next = reservations
+                    .observe()
+                    .map_err(|e| PolicyOutcome::Deferred(map_retire_defer(e)))?;
+                verify_clear_delta(&prev, &next, &attempt).map_err(PolicyOutcome::Deferred)?;
+                #[cfg(test)]
+                fire(HookPoint::ClearCommit);
                 seen = next;
             }
             Err(RetireError::Conflict(msg)) => {
-                return Err(DeferReason::StaleObservation(msg.to_owned()));
+                return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+                    msg.to_owned(),
+                )));
             }
-            Err(other) => return Err(map_retire_defer(other)),
+            Err(other) => return Err(PolicyOutcome::Deferred(map_retire_defer(other))),
         }
     }
     Ok(seen)
 }
 
 pub(super) fn resolve_explicit_pending(
+    inst: &CheckedInstallation<'_>,
     reservations: &Reservations,
     resolutions: &[PendingResolution],
     mut seen: Observed,
-) -> Result<Observed, DeferReason> {
-    let validated = validate_pending_resolutions(seen.pending(), resolutions)?;
+) -> Result<Observed, PolicyOutcome> {
+    let validated = validate_pending_resolutions(seen.pending(), resolutions)
+        .map_err(PolicyOutcome::Deferred)?;
     for (operation, outcome) in validated {
+        inst.recheck()?;
         let prev = seen;
         match reservations.resolve(&prev, &operation, outcome) {
             Ok(()) => {
-                let next = reservations.observe().map_err(map_retire_defer)?;
-                verify_resolve_delta(&prev, &next, &operation)?;
+                let next = reservations
+                    .observe()
+                    .map_err(|e| PolicyOutcome::Deferred(map_retire_defer(e)))?;
+                verify_resolve_delta(&prev, &next, &operation).map_err(PolicyOutcome::Deferred)?;
                 seen = next;
             }
             Err(RetireError::Conflict(msg)) => {
-                return Err(DeferReason::StaleObservation(msg.to_owned()));
+                return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+                    msg.to_owned(),
+                )));
             }
-            Err(other) => return Err(map_retire_defer(other)),
+            Err(other) => return Err(PolicyOutcome::Deferred(map_retire_defer(other))),
         }
     }
     Ok(seen)
@@ -449,16 +456,16 @@ fn verify_subject_cleared(
                 )));
             }
             check_seat_cleared_readonly(
-                ctx.engine,
-                ctx.home,
-                ctx.pool,
+                ctx.inst.engine(),
+                ctx.inst.home(),
+                ctx.inst.pool(),
                 &sid,
                 ClearanceMode::UserAttempt,
             )?;
             if exit_kind == ExitProofKind::Ran
                 && let Some(ordinal) = evidence.paid_ordinal
             {
-                check_paid_turn_settled(ctx.engine, ctx.home, &sid, ordinal)?;
+                check_paid_turn_settled(ctx.inst.engine(), ctx.inst.home(), &sid, ordinal)?;
             }
             Ok(())
         }
@@ -497,7 +504,7 @@ fn verify_no_surviving_or_retained(
         let prospective_overlap = child.prospective_outputs.iter().any(|p| {
             row_witnesses
                 .iter()
-                .any(|rw| compare_witness_to_prospective_path(rw, p).may_overlap())
+                .any(|rw| compare_historical_target_to_prospective_path(rw, p).may_overlap())
         });
         let retained_blocks = match &child.retained_objects {
             ChildRetainedObjects::Unknown => true,
@@ -543,8 +550,20 @@ fn collect_row_witnesses(
             )));
         };
         out.push(bound.clone());
-        if let Some(live) = witness_absolute(&reserved_full_path(&row.path)) {
-            out.push(live);
+        match witness_absolute(&reserved_full_path(&row.path)) {
+            Some(live) => {
+                if bound.leaf != live.leaf {
+                    out.push(merge_continuous_witness(bound, &live));
+                }
+                out.push(live);
+            }
+            None => {
+                out.push(PhysicalWitness {
+                    complete_ancestry: false,
+                    leaf: None,
+                    ..bound.clone()
+                });
+            }
         }
     }
     Ok(out)

@@ -324,6 +324,7 @@ pub(super) fn promote_ready_with_readback(
             anchor_hex: encode_hex(&anchor.to_bytes()),
         },
     )?;
+    inst.recheck()?;
     write_and_readback_record(&meta_power, inst, &expected)?;
     let _reopened = Reservations::reopen(&state_power, inst.instance(), creation, anchor)
         .map_err(map_u1_reopen_err)?;
