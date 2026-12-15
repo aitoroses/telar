@@ -17,3 +17,7 @@ platform = 'cfg(target_os = "macos")'
 filter = "test(conversation_history_coalesces_pre_ack_writes_and_bounds_detached_checkpoints)"
 priority = 100
 threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+filter = "test(reserve_before_produce_throwing_transport_256_and_262084_and_credit)"
+priority = 100

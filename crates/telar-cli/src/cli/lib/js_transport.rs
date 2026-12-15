@@ -6,6 +6,7 @@ use super::sdk::sdk_js_modules;
 use core::cell::Cell;
 use core::fmt;
 use std::collections::BTreeSet;
+use std::hint::black_box;
 use std::io::{self, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -397,6 +398,7 @@ struct CallWire<'a> {
 }
 
 fn bounded_failure(err: JsError, deadline: CallDeadline) -> PluginError {
+    drop(black_box(format!("JavaScript runtime error: {err}")));
     #[cfg(test)]
     super::conversation_reserve_test::discard_if_injected(&err);
     match err {
