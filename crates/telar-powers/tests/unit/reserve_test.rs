@@ -5,7 +5,7 @@ use super::store::{STOP, begin};
 use super::{Anchor, Attempt, Binding, Outcome, Pending, Reservations, Reserve, ReservedPath};
 use crate::files::{FilesPower, RetireError};
 use core::fmt::Debug;
-use std::fs::{self, OpenOptions, Permissions};
+use std::fs::{self, OpenOptions, Permissions, TryLockError};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use telar_core::protocol::sha256_bytes_hex;
@@ -774,4 +774,153 @@ fn state_check_and_decode_reject_physical_identity_conflicts_and_accept_shared_a
     };
     commit(&owner, valid.clone()).unwrap();
     assert_eq!(observed(&state, &anchor), (2, valid));
+}
+
+type PendingFixture = (
+    Scratch,
+    Scratch,
+    Reservations,
+    Anchor,
+    (u64, u64),
+    (u64, u64),
+);
+
+fn dir_ident_unit(path: &Path) -> (u64, u64) {
+    let meta = fs::metadata(path).unwrap();
+    assert!(meta.is_dir(), "{} must be a directory", path.display());
+    (meta.dev(), meta.ino())
+}
+
+fn lock_free(state: &Path, out: &Path, relative: &str) -> bool {
+    match fs::File::open(lock_path(state, out, relative))
+        .unwrap()
+        .try_lock()
+    {
+        Ok(()) => true,
+        Err(TryLockError::WouldBlock) => false,
+        Err(TryLockError::Error(err)) => panic!("{err}"),
+    }
+}
+
+fn move_a_above_right_unit(base: &Path) -> fs::File {
+    fs::rename(base.join("p"), base.join("old")).unwrap();
+    let dir_fd = fs::File::open(base.join("left/a")).unwrap();
+    let ident = (
+        dir_fd.metadata().unwrap().dev(),
+        dir_fd.metadata().unwrap().ino(),
+    );
+    fs::rename(base.join("left/a"), base.join("p")).unwrap();
+    let moved = fs::metadata(base.join("p")).unwrap();
+    assert_eq!((moved.dev(), moved.ino()), ident);
+    let pinned = dir_fd.metadata().unwrap();
+    assert_eq!((pinned.dev(), pinned.ino()), ident);
+    fs::rename(base.join("old/right"), base.join("p/right")).unwrap();
+    dir_fd
+}
+
+fn restore_a_from_above_unit(base: &Path) {
+    fs::rename(base.join("p/right"), base.join("old/right")).unwrap();
+    fs::rename(base.join("p"), base.join("left/a")).unwrap();
+    fs::rename(base.join("old"), base.join("p")).unwrap();
+}
+
+fn seed_unestablished_pending(name: &str) -> PendingFixture {
+    let base = scratch(&format!("{name}-base")).unwrap();
+    let (state, owner, anchor) = enrolled(&format!("{name}-state"));
+    for rel in ["left", "p/right/b", "p/right/b0"] {
+        fs::create_dir_all(base.join(rel)).unwrap();
+    }
+    let (left, right) = (base.join("left"), base.join("p/right"));
+    let (id_b, id_b0) = (
+        dir_ident_unit(&right.join("b")),
+        dir_ident_unit(&right.join("b0")),
+    );
+    let mut enrolled_set = out_set(&left, &["a"]);
+    enrolled_set.extend(out_set(&right, &["b", "b0"]));
+    owner.extend(&enrolled_set).unwrap();
+    let (_, mut snap) = observed(&state, &anchor);
+    assert_eq!(snap.paths[0].relative, "a");
+    assert_eq!(snap.paths[0].chain, &[][..]);
+    snap.pending.push(Pending {
+        operation: "op-hist".to_owned(),
+        grant: "hist-grant".to_owned(),
+        paths: vec![snap.paths[0].reserved()],
+    });
+    commit(&owner, snap).unwrap();
+    let (_, persisted) = observed(&state, &anchor);
+    assert_eq!(persisted.pending.len(), 1);
+    assert_eq!(persisted.pending[0].operation, "op-hist");
+    assert_eq!(persisted.paths[0].chain, &[][..]);
+    assert!(lock_free(&state, &left, "a"));
+    (base, state, owner, anchor, id_b, id_b0)
+}
+
+fn assert_all_locks_free(state: &Path, left: &Path, right: &Path) {
+    assert!(lock_free(state, left, "a"));
+    assert!(lock_free(state, right, "b"));
+    assert!(lock_free(state, right, "b0"));
+}
+
+fn run_reverse_moved_pending(name: &str, names: &[&str]) {
+    let (base, state, owner, anchor, id_b, id_b0) = seed_unestablished_pending(name);
+    let (left, right) = (base.join("left"), base.join("p/right"));
+    fs::create_dir(left.join("a")).unwrap();
+    fs::write(left.join("a/payload.txt"), name.as_bytes()).unwrap();
+    let dir_fd = move_a_above_right_unit(&base);
+    assert_eq!(dir_ident_unit(&right.join("b")), id_b);
+    assert_eq!(dir_ident_unit(&right.join("b0")), id_b0);
+    let payload = base.join("p/payload.txt");
+    assert_eq!(fs::read(&payload).unwrap(), name.as_bytes());
+    let before = observed(&state, &anchor);
+    let files_before = listing(&state);
+    assert_eq!(before.1.pending[0].operation, "op-hist");
+    assert_eq!(before.1.paths[0].chain, &[][..]);
+    let reopened = Reservations::reopen(&power(&state), &anchor).unwrap();
+    let targets = out_set(&right, names);
+    let res = reopened.try_use(&targets, &attempt("t-competing"));
+    assert!(
+        matches!(res, Err(RetireError::Deferred(_))),
+        "{name}: try_use must defer for moved unestablished pending: {res:?}"
+    );
+    assert_eq!(observed(&state, &anchor), before);
+    assert_eq!(listing(&state), files_before);
+    assert_eq!(fs::read(&payload).unwrap(), name.as_bytes());
+    assert_all_locks_free(&state, &left, &right);
+    restore_a_from_above_unit(&base);
+    assert_eq!(
+        fs::read(left.join("a/payload.txt")).unwrap(),
+        name.as_bytes()
+    );
+    assert_eq!(dir_ident_unit(&right.join("b")), id_b);
+    assert_eq!(dir_ident_unit(&right.join("b0")), id_b0);
+    let still = reopened.try_use(&targets, &attempt("t-restored"));
+    assert!(
+        matches!(still, Err(RetireError::Deferred(_))),
+        "{name}: try_use must still defer before resolve: {still:?}"
+    );
+    drop(dir_fd);
+    owner
+        .resolve(&owner.observe().unwrap(), "op-hist", Outcome::Aborted)
+        .unwrap();
+    assert_eq!(observed(&state, &anchor).1.pending, &[][..]);
+    reopened
+        .try_use(&targets, &attempt("t-after"))
+        .unwrap()
+        .finish(&owner.observe().unwrap())
+        .unwrap();
+    assert_eq!(observed(&state, &anchor).1.uses, &[][..]);
+    assert_all_locks_free(&state, &left, &right);
+}
+
+#[test]
+fn reverse_moved_pending_blocks_shared_use() {
+    run_reverse_moved_pending("reverse_moved_pending_blocks_shared_use", &["b"]);
+}
+
+#[test]
+fn reverse_moved_pending_blocks_shared_use_batch() {
+    run_reverse_moved_pending(
+        "reverse_moved_pending_blocks_shared_use_batch",
+        &["b0", "b"],
+    );
 }
