@@ -605,10 +605,9 @@ impl<'a> CachePolicy<'a> {
         let Ok(hold_opt) = self.inst.home().read_seat_hold(sid.as_str()) else {
             return false;
         };
-        let Ok(state_opt) = super::seat_state::read_seat_state_opt(self.inst.home(), sid.as_str())
-        else {
-            return false;
-        };
+        let state_opt = super::seat_state::read_seat_state_opt(self.inst.home(), sid.as_str())
+            .ok()
+            .flatten();
         let has_local_state = hold_opt.is_some() || state_opt.is_some();
         let is_active_or_tracked = runners.contains_key(sid.as_str())
             || self.inst.pool().has_live_or_pending(sid.as_str())
