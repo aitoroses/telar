@@ -108,7 +108,12 @@ impl State {
     pub(super) fn decode(raw: &[u8], anchor: &Anchor, revision: u64) -> Checked<Self> {
         let mut dec = Dec::open(raw, MAGIC)?;
         let (instance, nonce) = (dec.text(MAX_KEY)?, dec.bytes(MAX_KEY)?);
-        if instance != anchor.instance || nonce != anchor.nonce || dec.num()? != revision {
+        let seen_revision = dec.num()?;
+        if seen_revision == 0
+            || instance != anchor.instance
+            || nonce != anchor.nonce
+            || seen_revision != revision
+        {
             return Err(Rejected("a reservation snapshot belongs elsewhere"));
         }
         let mut state = Self::default();

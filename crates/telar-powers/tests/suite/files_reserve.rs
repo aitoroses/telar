@@ -10,7 +10,8 @@ mod tests {
     use telar_core::protocol::sha256_bytes_hex;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
     use telar_powers::files::{
-        Anchor, Attempt, Binding, FilesPower, Outcome, Pending, Reservations, Reserve, RetireError,
+        Anchor, Attempt, Binding, Creation, Enrollment, FilesPower, Outcome, Pending, Reservations,
+        Reserve, RetireError,
     };
     use telar_powers::process::{GrantedStdioProcess, ProcessPower};
     use telar_scratch::{Scratch, scratch};
@@ -21,6 +22,7 @@ mod tests {
         out: Scratch,
         state: Scratch,
         owner: Reservations,
+        creation: Creation,
         anchor: Anchor,
     }
 
@@ -79,17 +81,7 @@ mod tests {
 
     impl Fixture {
         fn new(name: &str, paths: &[&str]) -> Self {
-            let out = scratch(&format!("{name}-out")).unwrap();
-            let state = scratch(&format!("{name}-state")).unwrap();
-            let (owner, anchor) = Reservations::enroll(&power(&state), "inst").unwrap();
-            let fx = Self {
-                out,
-                state,
-                owner,
-                anchor,
-            };
-            fx.owner.extend(&fx.set(paths)).unwrap();
-            fx
+            fixture_with_dirs(name, &[], paths)
         }
 
         fn set(&self, paths: &[&str]) -> Vec<Reserve> {
@@ -100,7 +92,7 @@ mod tests {
         }
 
         fn reopened(&self) -> Reservations {
-            Reservations::reopen(&power(&self.state), &self.anchor).unwrap()
+            Reservations::reopen(&power(&self.state), "inst", &self.creation, &self.anchor).unwrap()
         }
 
         fn locks(&self) -> Vec<(String, u64)> {
@@ -152,6 +144,7 @@ mod tests {
                 .unwrap();
             let fields = [
                 self.state.to_str().unwrap(),
+                &hex(&self.creation.to_bytes()),
                 &hex(&self.anchor.to_bytes()),
                 self.out.to_str().unwrap(),
                 op,
@@ -213,11 +206,13 @@ mod tests {
             return;
         }
         let fields: Vec<&str> = line.trim_end().split('\t').collect();
-        let [state, anchor, out, op, paths, id] = fields[..] else {
+        let [state, creation, anchor, out, op, paths, id] = fields[..] else {
             panic!("bad child request: {line}");
         };
+        let creation = Creation::from_bytes(&unhex(creation)).unwrap();
         let anchor = Anchor::from_bytes(&unhex(anchor)).unwrap();
-        let owner = Reservations::reopen(&power(Path::new(state)), &anchor).unwrap();
+        let owner =
+            Reservations::reopen(&power(Path::new(state)), "inst", &creation, &anchor).unwrap();
         let set: Vec<Reserve> = paths
             .split(',')
             .map(|p| reserve_in(Path::new(out), p, "k1"))
@@ -549,11 +544,16 @@ mod tests {
             fs::create_dir_all(out.join(rel)).unwrap();
         }
         let state = scratch(&format!("{name}-state")).unwrap();
-        let (owner, anchor) = Reservations::enroll(&power(&state), "inst").unwrap();
+        let root = power(&state);
+        let fresh = Reservations::prepare(&root, "inst").unwrap();
+        let creation = fresh.creation().clone();
+        let mode = Enrollment::start(fresh, |bytes| Ok(bytes.to_vec()));
+        let (owner, anchor) = Reservations::enroll(&root, "inst", mode).unwrap();
         let fx = Fixture {
             out,
             state,
             owner,
+            creation,
             anchor,
         };
         fx.owner.extend(&fx.set(enroll)).unwrap();
@@ -858,28 +858,28 @@ mod tests {
         let dir = fx.state.join("reserve");
         let mut control = fs::read(dir.join("control")).unwrap();
         let c_seal = control.len().checked_sub(64).unwrap();
-        let c_dig = c_seal.checked_sub(64).unwrap();
-        let old_digest = &control[c_dig..c_seal];
         let slot_path = ["slot-0", "slot-1"]
             .into_iter()
             .map(|n| dir.join(n))
-            .find(|p| sha256_bytes_hex(&fs::read(p).unwrap()).as_bytes() == old_digest)
+            .find(|p| {
+                let d = sha256_bytes_hex(&fs::read(p).unwrap());
+                control[..c_seal].windows(64).any(|w| w == d.as_bytes())
+            })
             .unwrap();
         let mut slot = fs::read(&slot_path).unwrap();
+        let old_digest = sha256_bytes_hex(&slot);
         let s_seal = slot.len().checked_sub(64).unwrap();
-        replace_once(&mut slot[..s_seal], &ino_b, &ino_a);
-        let slot_seal = sha256_bytes_hex(&slot[..s_seal]);
-        slot[s_seal..].copy_from_slice(slot_seal.as_bytes());
+        let (s_body, s_tail) = slot.split_at_mut(s_seal);
+        replace_once(s_body, &ino_b, &ino_a);
+        s_tail.copy_from_slice(sha256_bytes_hex(s_body).as_bytes());
         fs::write(&slot_path, &slot).unwrap();
         let new_digest = sha256_bytes_hex(&slot);
-        control[c_dig..c_seal].copy_from_slice(new_digest.as_bytes());
-        let ctrl_seal = sha256_bytes_hex(&control[..c_seal]);
-        control[c_seal..].copy_from_slice(ctrl_seal.as_bytes());
+        let (c_body, c_tail) = control.split_at_mut(c_seal);
+        replace_once(c_body, old_digest.as_bytes(), new_digest.as_bytes());
+        c_tail.copy_from_slice(sha256_bytes_hex(c_body).as_bytes());
         fs::write(dir.join("control"), &control).unwrap();
-        assert!(rejected(&Reservations::reopen(
-            &power(&fx.state),
-            &fx.anchor
-        )));
+        let res = Reservations::reopen(&power(&fx.state), "inst", &fx.creation, &fx.anchor);
+        assert!(rejected(&res));
     }
 
     #[test]

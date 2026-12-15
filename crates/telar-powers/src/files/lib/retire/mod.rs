@@ -7,8 +7,8 @@ mod tests;
 
 use self::census::{Census, Ident, Node, Pinned, ancestry, open_dir, open_tag};
 pub use self::reserve::{
-    Anchor, Attempt, Binding, CacheUse, Handoff, Observed, Outcome, Pending, Reservations, Reserve,
-    ReservedPath,
+    Anchor, Attempt, Binding, CacheUse, Creation, Enrollment, Fresh, Handoff, Observed, Outcome,
+    Pending, Reservations, Reserve, ReservedPath,
 };
 use super::FilesPower;
 use super::remove::open_root_no_follow;

@@ -51,16 +51,22 @@ impl Enc {
 
 impl<'a> Dec<'a> {
     pub(super) fn open(raw: &'a [u8], magic: &str) -> Checked<Self> {
+        let (found, dec) = Self::open_any(raw, magic.len())?;
+        if found != magic {
+            return Err(Rejected(MALFORMED));
+        }
+        Ok(dec)
+    }
+
+    pub(super) fn open_any(raw: &'a [u8], max_magic: usize) -> Checked<(String, Self)> {
         let split = raw.len().checked_sub(DIGEST).ok_or(Rejected(MALFORMED))?;
         let (body, digest) = raw.split_at(split);
         if sha256_bytes_hex(body).as_bytes() != digest {
             return Err(Rejected("a reservation record fails its digest"));
         }
         let mut dec = Self(body);
-        if dec.text(magic.len())? != magic {
-            return Err(Rejected(MALFORMED));
-        }
-        Ok(dec)
+        let magic = dec.text(max_magic)?;
+        Ok((magic, dec))
     }
 
     fn take(&mut self, count: usize) -> Checked<&'a [u8]> {
