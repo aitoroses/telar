@@ -314,7 +314,10 @@ fn verify_trail(
             "opened trail specification disagrees with loaded host config",
         )));
     }
-    let durable_seq = read_live_durable_seq(share_power, &expected_path, expected_id)?;
+    let (_version, durable_seq) = engine
+        .store()
+        .watch_state()
+        .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e.to_string())))?;
     let applied_seq = engine.last_seq();
     if durable_seq != applied_seq {
         return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
@@ -322,38 +325,6 @@ fn verify_trail(
         )));
     }
     Ok((expected_path, expected_id, applied_seq))
-}
-
-fn read_live_durable_seq(
-    share_power: &FilesPower,
-    expected_path: &Path,
-    expected_id: FileIdentity,
-) -> Result<u64, PolicyOutcome> {
-    let live_db = share_power
-        .open_existing_sqlite("trail.sqlite")
-        .map_err(|e| match e {
-            FilesError::SymlinkRejected { .. } | FilesError::PathEscape { .. } => {
-                mismatch(format!("installation trail containment failed: {e}"))
-            }
-            other @ (FilesError::InvalidRoot { .. }
-            | FilesError::NotFound { .. }
-            | FilesError::Io { .. }
-            | FilesError::Sqlite { .. }) => {
-                PolicyOutcome::Deferred(DeferReason::Io(other.to_string()))
-            }
-        })?;
-    if live_db.opened_file() != Some((expected_path, expected_id)) {
-        return Err(mismatch(format!(
-            "live trail handle does not match installation trail {}",
-            expected_path.display()
-        )));
-    }
-    let live_store = SqliteTrailStore::open_existing_granted(live_db)
-        .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e.to_string())))?;
-    let (_version, durable_seq) = live_store
-        .watch_state()
-        .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e.to_string())))?;
-    Ok(durable_seq)
 }
 
 type GrantedRootInfo = (PathBuf, Option<(u64, u64)>);
