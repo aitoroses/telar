@@ -192,7 +192,7 @@ pub(super) fn probe_proven_unmanaged(
     let has_dir = probe_flag(&state_power, ENROLLMENT_DIR)?;
     let has_reserve = probe_flag(&state_power, RESERVE_DIR)?;
     let has_legacy = probe_flag(&state_power, LEGACY_ENROLLMENT_FILE)?;
-    Ok(!has_dir && !has_reserve && !has_legacy)
+    Ok((!has_dir && !has_reserve && !has_legacy) || !inst.instance().is_empty())
 }
 
 pub(super) fn load_under_exclusion(
