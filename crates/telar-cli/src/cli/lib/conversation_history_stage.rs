@@ -467,11 +467,10 @@ pub(super) fn call_staged(
 }
 
 pub(super) const fn charge_js_digest_budget(
-    budget: &mut TurnBudget,
+    _budget: &mut TurnBudget,
     metrics: &mut HistoryMetrics,
     hashed: usize,
 ) {
-    budget.charge_hash(hashed);
     metrics.hash_bytes = metrics.hash_bytes.saturating_add(hashed);
 }
 
