@@ -442,7 +442,9 @@ fn compute_generation(
         buf.push_str(&decl.key());
     }
     push_shared_caches(&mut buf, &config.shared_caches);
-    push_seating(&mut buf, &config.seating);
+    if instance.is_empty() {
+        push_seating(&mut buf, &config.seating);
+    }
     sha256_bytes_hex(buf.as_bytes())
 }
 
