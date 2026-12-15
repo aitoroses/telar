@@ -373,7 +373,7 @@ mod tests {
             &format!("{}\n", user_line("s1", &r.cwd, "u-live-1", &big1)),
             &format!("{}\n", user_line("s2", &r.cwd, "u-ab-2", &big2)),
         );
-        let mut hist = NativeHistory::new(r.routes);
+        let mut hist = NativeHistory::new_with_manual_watch(r.routes);
         let (b1, b2) = (binding_for(SEAT1, "gen-1"), binding_for(SEAT2, "gen-2"));
         stage_seat2_until_active(&mut hist, &b1, StreamOwner(1), "r-s1", 0);
         let s1_js_bytes = hist.retained_js_bytes();

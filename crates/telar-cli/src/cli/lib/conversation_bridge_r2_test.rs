@@ -565,7 +565,7 @@ export function call(frame) {
             dir.join("s3.jsonl"),
         );
         seed_three_churn_routes(&routes, &cwd, (&f1_big, &f2, &f3));
-        let hist = Arc::new(Mutex::new(NativeHistory::new(routes)));
+        let hist = Arc::new(Mutex::new(NativeHistory::new_with_manual_watch(routes)));
         let (source, _) = PeerMeteredSource::new(Arc::clone(&hist));
         let auth = auth_surfaces_and_seats(
             &[CHAT, CHAT2],
