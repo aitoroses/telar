@@ -801,6 +801,8 @@ pub(super) fn apply_pull_chunk(
         return None;
     };
     let complete = obj.get("complete")?.as_bool()?;
+    #[cfg(test)]
+    let raw_addr = text.as_ptr().addr();
     let slot = items.get_mut(idx)?;
     if let Some(existing) = slot {
         if existing.complete
@@ -812,6 +814,9 @@ pub(super) fn apply_pull_chunk(
         {
             return None;
         }
+        #[cfg(test)]
+        live_ledger::observe_allocations(|| existing.text.push_str(&text));
+        #[cfg(not(test))]
         existing.text.push_str(&text);
         existing.complete = complete;
     } else {
@@ -827,26 +832,37 @@ pub(super) fn apply_pull_chunk(
             complete,
         });
     }
+    #[cfg(test)]
+    live_ledger::release_raw_text(raw_addr);
     Some(())
 }
 
 pub(super) fn finalize_pulled_items(
     items: Vec<Option<PullItemBuilder>>,
 ) -> Option<Vec<CompactHistoryItem>> {
-    let mut out = Vec::with_capacity(items.len());
-    for slot in items {
-        let b = slot?;
-        if !b.complete {
-            return None;
+    let assemble = || {
+        let mut out = Vec::with_capacity(items.len());
+        for slot in items {
+            let b = slot?;
+            if !b.complete {
+                return None;
+            }
+            out.push(CompactHistoryItem {
+                id: b.id,
+                order: b.order,
+                revision: b.revision,
+                role: b.role,
+                text: b.text,
+            });
+            #[cfg(test)]
+            live_ledger::maybe_inject_transient_copy(&out);
         }
-        out.push(CompactHistoryItem {
-            id: b.id,
-            order: b.order,
-            revision: b.revision,
-            role: b.role,
-            text: b.text,
-        });
-    }
+        Some(out)
+    };
+    #[cfg(test)]
+    let out = live_ledger::observe_allocations(assemble)?;
+    #[cfg(not(test))]
+    let out = assemble()?;
     #[cfg(test)]
     {
         live_ledger::set_pull_changes(&out);

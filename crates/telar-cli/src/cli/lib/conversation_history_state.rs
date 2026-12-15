@@ -887,16 +887,21 @@ impl Stream {
             return None;
         }
         let (cl, changes) = red.commit_index(&mut self.index)?;
+        let enqueue = || {
+            for item in changes {
+                let shared = item.re_intern_id(&mut self.index.interner);
+                let id = shared.id.clone();
+                let order = fold_one_item_id(&mut self.item_ids, id.clone(), shared.order)?;
+                self.sent = self.sent.saturating_add(1);
+                self.log.push_back((id, order));
+                self.pending.push_back((self.sent, shared));
+            }
+            Some(())
+        };
         #[cfg(test)]
-        live_ledger::maybe_inject_transient_copy(&changes);
-        for item in changes {
-            let shared = item.re_intern_id(&mut self.index.interner);
-            let id = shared.id.clone();
-            let order = fold_one_item_id(&mut self.item_ids, id.clone(), shared.order)?;
-            self.sent = self.sent.saturating_add(1);
-            self.log.push_back((id, order));
-            self.pending.push_back((self.sent, shared));
-        }
+        live_ledger::observe_allocations(enqueue)?;
+        #[cfg(not(test))]
+        enqueue()?;
         #[cfg(test)]
         {
             live_ledger::set_stream_items(&self.items, &self.item_ids);

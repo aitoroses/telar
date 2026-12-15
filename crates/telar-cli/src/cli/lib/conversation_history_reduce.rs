@@ -181,6 +181,7 @@ impl ChunkReducerPass {
         {
             live_ledger::clear_owner(live_ledger::OwnerTag::RawReply);
             live_ledger::clear_owner(live_ledger::OwnerTag::PullAssembly);
+            live_ledger::clear_owner(live_ledger::OwnerTag::StagePools);
         }
         self.transfer_to_closing();
         let _ = drain_owner_closing(world, self.owner_id, &self.tracker, (budget, metrics));
@@ -916,13 +917,20 @@ impl ChunkReducerPass {
             return PullReplyStep::Tick(self.pending_or_fail(max_bytes, world, (budget, metrics)));
         }
         let ReducePhase::Pulling {
-            items, str_pool, ..
+            items,
+            str_pool,
+            #[cfg(test)]
+            delta,
+            ..
         } = &mut self.phase
         else {
             return PullReplyStep::Tick(self.fail_and_close(world, (budget, metrics)));
         };
         #[cfg(test)]
-        live_ledger::set_raw_reply_chunks(chunks);
+        {
+            live_ledger::set_pull_pools((str_pool, &self.pinned), delta);
+            live_ledger::set_raw_reply_chunks(chunks);
+        }
         for raw in chunks.drain(..) {
             if apply_pull_chunk(items, raw, (str_pool, &self.pinned)).is_none() {
                 #[cfg(test)]

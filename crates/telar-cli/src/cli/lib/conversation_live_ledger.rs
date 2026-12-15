@@ -1,13 +1,17 @@
 #[cfg(test)]
 pub(super) mod live_ledger {
+    use super::super::conversation_history_batch::PoolRef;
+    use super::super::conversation_history_compact::CompactItemDelta;
     use super::super::conversation_history_compact::{
         CompactHistoryItem, CompactItemId, PendingItem,
     };
-    use super::super::conversation_history_index::HistoryIndex;
+    use super::super::conversation_history_index::{AliasDelta, HistoryIndex, ItemDelta};
+    use super::super::conversation_history_stage::ReduceDelta;
     use super::super::conversation_history_stage::{PullItemBuilder, ReducedChunk};
     use core::cell::{Cell, RefCell};
     use serde_json::Value;
     use std::collections::{BTreeMap, VecDeque};
+    use std::hint::black_box;
     use std::sync::Arc;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -19,7 +23,7 @@ pub(super) mod live_ledger {
         StreamItems,
         StreamPending,
         StreamIndex,
-        TransientCopy,
+        AllocationPeak,
     }
 
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -77,7 +81,7 @@ pub(super) mod live_ledger {
                 OwnerTag::StreamItems,
                 OwnerTag::StreamPending,
                 OwnerTag::StreamIndex,
-                OwnerTag::TransientCopy,
+                OwnerTag::AllocationPeak,
             ];
             let combined = self.sum_tags(&all);
             self.peaks.combined = self.peaks.combined.max(combined);
@@ -86,7 +90,7 @@ pub(super) mod live_ledger {
                 OwnerTag::PullAssembly,
                 OwnerTag::PullChanges,
                 OwnerTag::StagePools,
-                OwnerTag::TransientCopy,
+                OwnerTag::AllocationPeak,
             ]);
             self.peaks.pull = self.peaks.pull.max(pull);
             let index = self.sum_tags(&[OwnerTag::StreamIndex]);
@@ -95,7 +99,7 @@ pub(super) mod live_ledger {
                 OwnerTag::StreamIndex,
                 OwnerTag::StreamItems,
                 OwnerTag::StreamPending,
-                OwnerTag::TransientCopy,
+                OwnerTag::AllocationPeak,
             ]);
             self.peaks.stream = self.peaks.stream.max(stream);
             let queue = self.sum_tags(&[OwnerTag::StreamPending]);
@@ -205,6 +209,17 @@ pub(super) mod live_ledger {
         LEDGER.with(|l| l.borrow_mut().replace_owner(OwnerTag::RawReply, map, 0));
     }
 
+    pub(in super::super) fn release_raw_text(addr: usize) {
+        if !is_active() {
+            return;
+        }
+        LEDGER.with(|l| {
+            if let Some(raw) = l.borrow_mut().owners.get_mut(&OwnerTag::RawReply) {
+                raw.remove(&addr);
+            }
+        });
+    }
+
     pub(in super::super) fn clear_owner(tag: OwnerTag) {
         if !is_active() {
             return;
@@ -267,24 +282,53 @@ pub(super) mod live_ledger {
     }
 
     pub(in super::super) fn set_stage_pools(red: &ReducedChunk) {
+        set_pools(
+            (&red.str_pool, &red.pinned),
+            &red.seen_delta,
+            &red.alias_delta,
+            &red.item_delta,
+            &red.item_delta_compact,
+        );
+    }
+
+    pub(in super::super) fn set_pull_pools(pools: PoolRef<'_>, delta: &ReduceDelta) {
+        set_pools(
+            pools,
+            &delta.seen_delta,
+            &delta.alias_delta,
+            &delta.item_delta,
+            &delta.item_delta_compact,
+        );
+    }
+
+    fn set_pools(
+        (strings, pinned): PoolRef<'_>,
+        seen: &[String],
+        aliases: &AliasDelta,
+        legacy: &ItemDelta,
+        compact: &[CompactItemDelta],
+    ) {
         if !is_active() {
             return;
         }
         let mut map = BTreeMap::new();
         let mut fixed = 0_usize;
-        for s in &red.str_pool {
+        for s in strings {
             record_str(&mut map, s);
         }
-        for s in red.pinned.strings() {
+        for s in pinned.strings() {
             record_str(&mut map, s);
         }
-        for s in &red.seen_delta {
+        for s in seen {
             fixed = fixed.saturating_add(s.len());
         }
-        for (k, v) in &red.alias_delta {
+        for (k, v) in aliases {
             fixed = fixed.saturating_add(k.len().saturating_add(v.len()));
         }
-        for d in &red.item_delta_compact {
+        for (k, v) in legacy {
+            fixed = fixed.saturating_add(k.len().saturating_add(v.hash.len()).saturating_add(16));
+        }
+        for d in compact {
             fixed = fixed.saturating_add(d.hash.len().saturating_add(16));
         }
         LEDGER.with(|l| {
@@ -369,28 +413,33 @@ pub(super) mod live_ledger {
                 OwnerTag::StreamPending,
                 OwnerTag::PullChanges,
                 OwnerTag::StagePools,
-                OwnerTag::TransientCopy,
+                OwnerTag::AllocationPeak,
             ]);
             st.peaks.commit = st.peaks.commit.max(c);
         });
     }
 
-    pub(in super::super) fn maybe_inject_transient_copy(changes: &[CompactHistoryItem]) {
-        if !is_active() || !INJECT_TRANSIENT_COPY.with(Cell::get) {
-            return;
+    pub(in super::super) fn observe_allocations<T>(f: impl FnOnce() -> T) -> T {
+        if !is_active() {
+            return f();
         }
-        let temp_copies: Vec<String> = changes.iter().map(|c| c.text.clone()).collect();
-        let mut map = BTreeMap::new();
-        for s in &temp_copies {
-            record_str(&mut map, s);
-        }
+        let mut result = None;
+        let stats = allocation_counter::measure(|| result = Some(f()));
+        let bytes = usize::try_from(stats.bytes_max).unwrap_or(usize::MAX);
         LEDGER.with(|l| {
             l.borrow_mut()
-                .replace_owner(OwnerTag::TransientCopy, map, 0);
+                .replace_owner(OwnerTag::AllocationPeak, BTreeMap::new(), bytes);
         });
         mark_commit_peak();
-        drop(temp_copies);
-        clear_owner(OwnerTag::TransientCopy);
+        clear_owner(OwnerTag::AllocationPeak);
+        result.unwrap()
+    }
+
+    pub(in super::super) fn maybe_inject_transient_copy(changes: &[CompactHistoryItem]) {
+        if changes.len() == 500 && INJECT_TRANSIENT_COPY.get() {
+            let copy: Vec<String> = changes.iter().map(|c| c.text.clone()).collect();
+            drop(black_box(copy));
+        }
     }
 }
 
