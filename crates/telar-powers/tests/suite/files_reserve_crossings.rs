@@ -6,7 +6,8 @@ mod tests {
     use telar_core::protocol::sha256_bytes_hex;
     use telar_core::world::{GrantIssuer, PowerKind};
     use telar_powers::files::{
-        Anchor, Attempt, Binding, FilesPower, Outcome, Pending, Reservations, Reserve, RetireError,
+        Anchor, Attempt, Binding, Creation, Enrollment, FilesPower, Outcome, Pending, Reservations,
+        Reserve, RetireError,
     };
     use telar_scratch::scratch;
 
@@ -110,10 +111,19 @@ mod tests {
         dir_fd
     }
 
+    fn enroll_fresh(state: &Path) -> (Reservations, Creation, Anchor) {
+        let p = power(state);
+        let fresh = Reservations::prepare(&p, "inst").unwrap();
+        let creation = fresh.creation().clone();
+        let (owner, anchor) =
+            Reservations::enroll(&p, "inst", Enrollment::start(fresh, |b| Ok(b.to_vec()))).unwrap();
+        (owner, creation, anchor)
+    }
+
     fn verify_recreated_source(name: &str, mode: &str) {
         let out = scratch(&format!("{name}-out")).unwrap();
         let state = scratch(&format!("{name}-state")).unwrap();
-        let (owner, anchor) = Reservations::enroll(&power(&state), "inst").unwrap();
+        let (owner, creation, anchor) = enroll_fresh(&state);
         owner
             .extend(&[reserve(&out, "a"), reserve(&out, "a0"), reserve(&out, "b")])
             .unwrap();
@@ -129,7 +139,7 @@ mod tests {
         }
         let payload = out.join("b/payload.txt");
         let before = snapshot(&owner, &state, &payload);
-        let reopened = Reservations::reopen(&power(&state), &anchor).unwrap();
+        let reopened = Reservations::reopen(&power(&state), "inst", &creation, &anchor).unwrap();
         let ho = reopened.try_handoff(&[reserve(&out, "b")], "op1");
         assert!(
             deferred(&ho),
@@ -169,6 +179,7 @@ mod tests {
         telar_scratch::Scratch,
         telar_scratch::Scratch,
         Reservations,
+        Creation,
         Anchor,
     ) {
         let base = scratch(&format!("{name}-base")).unwrap();
@@ -177,7 +188,7 @@ mod tests {
             fs::create_dir_all(base.join(rel)).unwrap();
         }
         fs::write(base.join("left/a/payload.txt"), name.as_bytes()).unwrap();
-        let (owner, anchor) = Reservations::enroll(&power(&state), "inst").unwrap();
+        let (owner, creation, anchor) = enroll_fresh(&state);
         owner
             .extend(&[
                 reserve(&base.join("left"), "a"),
@@ -186,7 +197,7 @@ mod tests {
                 reserve(&base.join("other"), "sib"),
             ])
             .unwrap();
-        (base, state, owner, anchor)
+        (base, state, owner, creation, anchor)
     }
 
     fn move_a_above_right(base: &Path) -> File {
@@ -212,7 +223,7 @@ mod tests {
     }
 
     fn verify_above_root_use() {
-        let (base, state, owner, anchor) = setup_two_grants("reserve-above-use");
+        let (base, state, owner, creation, anchor) = setup_two_grants("reserve-above-use");
         let (left, right) = (base.join("left"), base.join("p/right"));
         let use_a = owner
             .try_use(&[reserve(&left, "a")], &attempt("t1"))
@@ -220,7 +231,7 @@ mod tests {
         let dir_fd = move_a_above_right(&base);
         let payload = base.join("p/payload.txt");
         let before = snapshot(&owner, &state, &payload);
-        let reopened = Reservations::reopen(&power(&state), &anchor).unwrap();
+        let reopened = Reservations::reopen(&power(&state), "inst", &creation, &anchor).unwrap();
         let ho = reopened.try_handoff(&[reserve(&right, "b")], "op1");
         assert!(deferred(&ho), "try_handoff(b) should defer: {ho:?}");
         let batch = reopened.try_handoff(&[reserve(&right, "b0"), reserve(&right, "b")], "op2");
@@ -249,13 +260,13 @@ mod tests {
     }
 
     fn verify_above_root_handoff() {
-        let (base, state, owner, anchor) = setup_two_grants("reserve-above-ho");
+        let (base, state, owner, creation, anchor) = setup_two_grants("reserve-above-ho");
         let (left, right) = (base.join("left"), base.join("p/right"));
         let ho_a = owner.try_handoff(&[reserve(&left, "a")], "op1").unwrap();
         let dir_fd = move_a_above_right(&base);
         let payload = base.join("p/payload.txt");
         let before = snapshot(&owner, &state, &payload);
-        let reopened = Reservations::reopen(&power(&state), &anchor).unwrap();
+        let reopened = Reservations::reopen(&power(&state), "inst", &creation, &anchor).unwrap();
         let u = reopened.try_use(&[reserve(&right, "b")], &attempt("t1"));
         assert!(deferred(&u), "try_use(b) should defer: {u:?}");
         let batch = reopened.try_use(
@@ -296,13 +307,13 @@ mod tests {
     fn assert_deferred_handoff(
         owner: &Reservations,
         state: &Path,
-        anchor: &Anchor,
+        pair: (&Creation, &Anchor),
         out: &Path,
         mode: &str,
     ) {
         let payload = out.join("b/payload.txt");
         let before = snapshot(owner, state, &payload);
-        let reopened = Reservations::reopen(&power(state), anchor).unwrap();
+        let reopened = Reservations::reopen(&power(state), "inst", pair.0, pair.1).unwrap();
         let ho = reopened.try_handoff(&[reserve(out, "b")], "op1");
         assert!(
             deferred(&ho),
@@ -325,7 +336,7 @@ mod tests {
     fn verify_intervening_live_use(name: &str, mode: &str) {
         let out = scratch(&format!("{name}-out")).unwrap();
         let state = scratch(&format!("{name}-state")).unwrap();
-        let (owner, anchor) = Reservations::enroll(&power(&state), "inst").unwrap();
+        let (owner, creation, anchor) = enroll_fresh(&state);
         owner
             .extend(&[reserve(&out, "a"), reserve(&out, "a0"), reserve(&out, "b")])
             .unwrap();
@@ -350,7 +361,7 @@ mod tests {
             "associate" => first.associate("ev").unwrap(),
             _ => pre.unwrap().finish(&owner.observe().unwrap()).unwrap(),
         }
-        assert_deferred_handoff(&owner, &state, &anchor, &out, mode);
+        assert_deferred_handoff(&owner, &state, (&creation, &anchor), &out, mode);
         fs::remove_dir(out.join("a")).unwrap();
         fs::rename(out.join("b"), out.join("a")).unwrap();
         if mode == "second-use" {
@@ -385,6 +396,7 @@ mod tests {
         telar_scratch::Scratch,
         telar_scratch::Scratch,
         Reservations,
+        Creation,
         Anchor,
     ) {
         let base = scratch(&format!("{name}-base")).unwrap();
@@ -392,7 +404,7 @@ mod tests {
         for rel in ["left", "p/right", "other/sib"] {
             fs::create_dir_all(base.join(rel)).unwrap();
         }
-        let (owner, anchor) = Reservations::enroll(&power(&state), "inst").unwrap();
+        let (owner, creation, anchor) = enroll_fresh(&state);
         owner
             .extend(&[
                 reserve(&base.join("left"), "a"),
@@ -401,13 +413,14 @@ mod tests {
                 reserve(&base.join("other"), "sib"),
             ])
             .unwrap();
-        (base, state, owner, anchor)
+        (base, state, owner, creation, anchor)
     }
 
     type ConcreteGrants = (
         telar_scratch::Scratch,
         telar_scratch::Scratch,
         Reservations,
+        Creation,
         Anchor,
         (u64, u64),
         (u64, u64),
@@ -421,7 +434,7 @@ mod tests {
         }
         let right = base.join("p/right");
         let (id_b, id_b0) = (dir_ident(&right.join("b")), dir_ident(&right.join("b0")));
-        let (owner, anchor) = Reservations::enroll(&power(&state), "inst").unwrap();
+        let (owner, creation, anchor) = enroll_fresh(&state);
         owner
             .extend(&[
                 reserve(&base.join("left"), "a"),
@@ -430,7 +443,7 @@ mod tests {
                 reserve(&base.join("other"), "sib"),
             ])
             .unwrap();
-        (base, state, owner, anchor, id_b, id_b0)
+        (base, state, owner, creation, anchor, id_b, id_b0)
     }
 
     type StoreSnap = (u64, Vec<Binding>, Vec<Pending>, Vec<FileSnap>);
@@ -459,7 +472,7 @@ mod tests {
 
     #[test]
     fn absent_handoff_single_defers_for_missing_leaf() {
-        let (base, state, owner, _anchor) = setup_absent_grants("reserve-abs-single");
+        let (base, state, owner, _creation, _anchor) = setup_absent_grants("reserve-abs-single");
         let (left, right) = (base.join("left"), base.join("p/right"));
         let before = store_state(&owner, &state);
         let ho_a = owner.try_handoff(&[reserve(&left, "a")], "op0");
@@ -484,7 +497,7 @@ mod tests {
 
     #[test]
     fn absent_handoff_batch_with_concrete_prefix_defers_for_missing_leaf() {
-        let (base, state, owner, _anchor) = setup_absent_grants("reserve-abs-batch");
+        let (base, state, owner, _creation, _anchor) = setup_absent_grants("reserve-abs-batch");
         let right = base.join("p/right");
         fs::create_dir(right.join("b")).unwrap();
         let _id_b = dir_ident(&right.join("b"));
@@ -512,7 +525,8 @@ mod tests {
     }
 
     fn run_forward_concrete_handoff(name: &str, names: &[&str]) {
-        let (base, state, owner, anchor, id_b, id_b0) = setup_absent_left_concrete_right(name);
+        let (base, state, owner, creation, anchor, id_b, id_b0) =
+            setup_absent_left_concrete_right(name);
         let (left, right) = (base.join("left"), base.join("p/right"));
         let use_a = owner
             .try_use(&[reserve(&left, "a")], &attempt("t1"))
@@ -524,7 +538,7 @@ mod tests {
         assert_eq!(dir_ident(&right.join("b0")), id_b0);
         let payload = base.join("p/payload.txt");
         let before = snapshot(&owner, &state, &payload);
-        let reopened = Reservations::reopen(&power(&state), &anchor).unwrap();
+        let reopened = Reservations::reopen(&power(&state), "inst", &creation, &anchor).unwrap();
         let targets = target_set(&right, names);
         let ho = reopened.try_handoff(&targets, "op1");
         assert!(deferred(&ho), "{name}: try_handoff must defer: {ho:?}");
@@ -573,7 +587,8 @@ mod tests {
     }
 
     fn run_established_reverse_handoff(name: &str, names: &[&str]) {
-        let (base, state, owner, anchor, id_b, id_b0) = setup_absent_left_concrete_right(name);
+        let (base, state, owner, creation, anchor, id_b, id_b0) =
+            setup_absent_left_concrete_right(name);
         let (left, right) = (base.join("left"), base.join("p/right"));
         fs::create_dir(left.join("a")).unwrap();
         fs::write(left.join("a/payload.txt"), name.as_bytes()).unwrap();
@@ -583,7 +598,7 @@ mod tests {
         assert_eq!(dir_ident(&right.join("b0")), id_b0);
         let payload = base.join("p/payload.txt");
         let before = snapshot(&owner, &state, &payload);
-        let reopened = Reservations::reopen(&power(&state), &anchor).unwrap();
+        let reopened = Reservations::reopen(&power(&state), "inst", &creation, &anchor).unwrap();
         let targets = target_set(&right, names);
         let u = reopened.try_use(&targets, &attempt("t1"));
         assert!(deferred(&u), "{name}: try_use must defer: {u:?}");

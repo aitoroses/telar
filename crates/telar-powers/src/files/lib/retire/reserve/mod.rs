@@ -1,4 +1,5 @@
 mod codec;
+mod enroll;
 mod paths;
 mod state;
 mod store;
@@ -7,18 +8,26 @@ mod store;
 #[path = "../../../../../tests/unit/reserve_test.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "../../../../../tests/unit/reserve_enroll_test.rs"]
+mod enroll_tests;
+
 use self::codec::{Dec, Enc};
+use self::enroll::{
+    ANCHOR_V1, ANCHOR_V2, CREATION_V1, MAX_ANCHOR_BYTES, MAX_CREATION_BYTES, NONCE_LEN, SEED_LEN,
+    canonical_root, distinct_idents, enroll_store, prepare_fresh, verify_reopen_inputs,
+};
 use self::paths::{Check, admit, enroll, establish, hold, lexical, pick, settle};
 use self::state::State;
-use self::store::{Share, Txn, begin, create};
+use self::store::{Share, Txn, begin};
 use super::census::Ident;
 use super::{Checked, FilesPower, MAX_INSTANCE, MAX_KEY, MAX_OPERATION, bounded};
 use crate::files::RetireError::{Conflict, Io, Rejected};
 use crate::files::fresh_nonce;
+use core::fmt;
 use std::fs::File;
 use telar_core::protocol::sha256_bytes_hex;
 
-const ANCHOR: &str = "telar.reserve.anchor/1";
 const STALE: &str = "the observation is stale; observe again";
 
 type Picked<'s> = Vec<(ReservedPath, &'s str)>;
@@ -62,10 +71,30 @@ pub struct Pending {
     pub paths: Vec<ReservedPath>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
+pub struct Creation {
+    instance: String,
+    root: String,
+    root_id: Ident,
+    root_mount: u64,
+    seed: Vec<u8>,
+}
+
+pub struct Fresh {
+    creation: Creation,
+}
+
+pub enum Enrollment<'a, F = fn(&[u8]) -> Checked<Vec<u8>>> {
+    Start { fresh: Fresh, confirm: F },
+    Resume(&'a Creation),
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Anchor {
     instance: String,
     root: String,
+    root_id: Ident,
+    root_mount: u64,
     files: [Ident; 4],
     nonce: Vec<u8>,
 }
@@ -76,11 +105,108 @@ pub struct Reservations {
     anchor: Anchor,
 }
 
-#[derive(Debug)]
 pub struct Observed {
     nonce: Vec<u8>,
     revision: u64,
     state: State,
+}
+
+impl fmt::Debug for Creation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Creation(<redacted>)")
+    }
+}
+
+impl fmt::Debug for Fresh {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Fresh(<redacted>)")
+    }
+}
+
+impl<F> fmt::Debug for Enrollment<'_, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Start { .. } => f.write_str("Enrollment::Start(<redacted>)"),
+            Self::Resume(_) => f.write_str("Enrollment::Resume(<redacted>)"),
+        }
+    }
+}
+
+impl fmt::Debug for Anchor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Anchor(<redacted>)")
+    }
+}
+
+impl fmt::Debug for Observed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Observed")
+            .field("revision", &self.revision)
+            .field("uses", &self.state.uses.len())
+            .field("pending", &self.state.pending.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Fresh {
+    #[must_use]
+    pub const fn creation(&self) -> &Creation {
+        &self.creation
+    }
+}
+
+impl<F: FnOnce(&[u8]) -> Checked<Vec<u8>>> Enrollment<'_, F> {
+    #[must_use]
+    pub const fn start(fresh: Fresh, confirm: F) -> Self {
+        Self::Start { fresh, confirm }
+    }
+}
+
+impl<'a> Enrollment<'a, fn(&[u8]) -> Checked<Vec<u8>>> {
+    #[must_use]
+    pub const fn resume(creation: &'a Creation) -> Self {
+        Self::Resume(creation)
+    }
+}
+
+impl Creation {
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut enc = Enc::new(CREATION_V1);
+        enc.text(&self.instance)
+            .text(&self.root)
+            .ident(self.root_id)
+            .num(self.root_mount)
+            .bytes(&self.seed)
+            .seal()
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Checked<Self> {
+        if raw.len() > MAX_CREATION_BYTES {
+            return Err(Rejected("a reservation record exceeds its bounds"));
+        }
+        let (magic, mut dec) = Dec::open_any(raw, 64)?;
+        if magic != CREATION_V1 {
+            return Err(Rejected("unsupported reservation creation version"));
+        }
+        let (instance, root) = (dec.text(MAX_INSTANCE)?, dec.text(MAX_KEY)?);
+        let (root_id, root_mount) = (dec.ident()?, dec.num()?);
+        let seed = dec.bytes(SEED_LEN)?.to_vec();
+        dec.end()?;
+        let malformed = |_| Rejected("a reservation record is malformed");
+        bounded(&instance, MAX_INSTANCE).map_err(malformed)?;
+        canonical_root(&root).map_err(malformed)?;
+        if seed.len() != SEED_LEN {
+            return Err(Rejected("a reservation record is malformed"));
+        }
+        Ok(Self {
+            instance,
+            root,
+            root_id,
+            root_mount,
+            seed,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,10 +239,25 @@ impl Binding {
 }
 
 impl Anchor {
+    pub(super) fn from_parts(creation: &Creation, files: [Ident; 4], nonce: Vec<u8>) -> Self {
+        Self {
+            instance: creation.instance.clone(),
+            root: creation.root.clone(),
+            root_id: creation.root_id,
+            root_mount: creation.root_mount,
+            files,
+            nonce,
+        }
+    }
+
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut enc = Enc::new(ANCHOR);
-        enc.text(&self.instance).text(&self.root).bytes(&self.nonce);
+        let mut enc = Enc::new(ANCHOR_V2);
+        enc.text(&self.instance)
+            .text(&self.root)
+            .ident(self.root_id)
+            .num(self.root_mount)
+            .bytes(&self.nonce);
         self.files
             .iter()
             .fold(&mut enc, |enc, id| enc.ident(*id))
@@ -124,14 +265,35 @@ impl Anchor {
     }
 
     pub fn from_bytes(raw: &[u8]) -> Checked<Self> {
-        let mut dec = Dec::open(raw, ANCHOR)?;
+        if raw.len() > MAX_ANCHOR_BYTES {
+            return Err(Rejected("a reservation record exceeds its bounds"));
+        }
+        let (magic, mut dec) = Dec::open_any(raw, 64)?;
+        if magic == ANCHOR_V1 {
+            return Err(Rejected(
+                "legacy v1 reservation anchor lacks physical root binding",
+            ));
+        }
+        if magic != ANCHOR_V2 {
+            return Err(Rejected("unsupported reservation anchor version"));
+        }
         let (instance, root) = (dec.text(MAX_INSTANCE)?, dec.text(MAX_KEY)?);
-        let nonce = dec.bytes(64)?.to_vec();
+        let (root_id, root_mount) = (dec.ident()?, dec.num()?);
+        let nonce = dec.bytes(NONCE_LEN)?.to_vec();
         let files = [dec.ident()?, dec.ident()?, dec.ident()?, dec.ident()?];
         dec.end()?;
+        let malformed = |_| Rejected("a reservation record is malformed");
+        bounded(&instance, MAX_INSTANCE).map_err(malformed)?;
+        canonical_root(&root).map_err(malformed)?;
+        if nonce.len() != NONCE_LEN {
+            return Err(Rejected("a reservation record is malformed"));
+        }
+        distinct_idents(root_id, &files)?;
         Ok(Self {
             instance,
             root,
+            root_id,
+            root_mount,
             files,
             nonce,
         })
@@ -139,9 +301,19 @@ impl Anchor {
 }
 
 impl Reservations {
-    pub fn enroll(state: &FilesPower, instance: &str) -> Checked<(Self, Anchor)> {
-        bounded(instance, MAX_INSTANCE)?;
-        let anchor = create(state, instance)?;
+    pub fn prepare(state: &FilesPower, expected_instance: &str) -> Checked<Fresh> {
+        prepare_fresh(state, expected_instance)
+    }
+
+    pub fn enroll<F>(
+        state: &FilesPower,
+        expected_instance: &str,
+        mode: Enrollment<'_, F>,
+    ) -> Checked<(Self, Anchor)>
+    where
+        F: FnOnce(&[u8]) -> Checked<Vec<u8>>,
+    {
+        let anchor = enroll_store(state, expected_instance, mode)?;
         let owner = Self {
             state: state.clone(),
             anchor: anchor.clone(),
@@ -149,10 +321,13 @@ impl Reservations {
         Ok((owner, anchor))
     }
 
-    pub fn reopen(state: &FilesPower, anchor: &Anchor) -> Checked<Self> {
-        if state.root().to_str() != Some(anchor.root.as_str()) {
-            return Err(Conflict("the state grant is not the anchor's"));
-        }
+    pub fn reopen(
+        state: &FilesPower,
+        expected_instance: &str,
+        expected_creation: &Creation,
+        anchor: &Anchor,
+    ) -> Checked<Self> {
+        verify_reopen_inputs(state, expected_instance, expected_creation, anchor)?;
         let owner = Self {
             state: state.clone(),
             anchor: anchor.clone(),
