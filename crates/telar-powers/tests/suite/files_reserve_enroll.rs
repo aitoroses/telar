@@ -833,22 +833,39 @@ mod tests {
         (state, fresh_dbg, owner, creation, anchor)
     }
 
+    fn swap_magic(raw: &[u8], old_magic: &str, new_magic: &str) -> Vec<u8> {
+        let body = &raw[..raw.len().checked_sub(64).unwrap()];
+        let old_prefix_len = 8_usize.checked_add(old_magic.len()).unwrap();
+        let mut out = Vec::new();
+        push_text(&mut out, new_magic);
+        out.extend_from_slice(&body[old_prefix_len..]);
+        seal_record(&out)
+    }
+
     #[test]
     fn bind_codec_rejects_unknown_version() {
-        for tag in ["telar.reserve.anchor/99", "telar.reserve.creation/99"] {
-            let mut buf = Vec::new();
-            push_text(&mut buf, tag);
-            let sealed = seal_record(&buf);
-            assert_rejected_codec(&sealed, &sealed);
-        }
+        let (_s, _dbg, _o, creation, anchor) = enroll_codec_sample("enroll-bind-ver");
+        let bad_c = swap_magic(
+            &creation.to_bytes(),
+            "telar.reserve.creation/1",
+            "telar.reserve.creation/9",
+        );
+        let bad_a = swap_magic(
+            &anchor.to_bytes(),
+            "telar.reserve.anchor/2",
+            "telar.reserve.anchor/9",
+        );
+        assert_rejected_codec(&bad_c, &bad_a);
     }
 
     #[test]
     fn bind_codec_rejects_bad_seal() {
         let (_s, _dbg, _o, creation, anchor) = enroll_codec_sample("enroll-bind-seal");
         let (mut bad_c, mut bad_a) = (creation.to_bytes(), anchor.to_bytes());
-        bad_c[5] ^= 1;
-        bad_a[5] ^= 1;
+        let c_seal = bad_c.len().checked_sub(1).unwrap();
+        let a_seal = bad_a.len().checked_sub(1).unwrap();
+        bad_c[c_seal] ^= 1;
+        bad_a[a_seal] ^= 1;
         assert_rejected_codec(&bad_c, &bad_a);
     }
 
@@ -865,12 +882,37 @@ mod tests {
         assert_rejected_codec(&seal_record(&trail_c), &seal_record(&trail_a));
     }
 
+    fn oversized_instance_record(raw: &[u8], magic: &str) -> Vec<u8> {
+        let body = &raw[..raw.len().checked_sub(64).unwrap()];
+        let after_magic = 8_usize.checked_add(magic.len()).unwrap();
+        let inst_len = usize::try_from(u64::from_le_bytes(
+            body[after_magic..after_magic.checked_add(8).unwrap()]
+                .try_into()
+                .unwrap(),
+        ))
+        .unwrap();
+        let rest_at = after_magic
+            .checked_add(8)
+            .unwrap()
+            .checked_add(inst_len)
+            .unwrap();
+        let mut out = Vec::new();
+        push_text(&mut out, magic);
+        push_text(&mut out, &"x".repeat(300));
+        out.extend_from_slice(&body[rest_at..]);
+        seal_record(&out)
+    }
+
     #[test]
     fn bind_codec_rejects_oversized_records_and_redacts_opaque_bytes() {
         let (_s, fresh_dbg, owner, creation, anchor) = enroll_codec_sample("enroll-bind-size");
         assert_rejected_codec(&vec![0_u8; 9000], &vec![0_u8; 9000]);
         let creation_bytes = creation.to_bytes();
         let anchor_bytes = anchor.to_bytes();
+        assert_rejected_codec(
+            &oversized_instance_record(&creation_bytes, "telar.reserve.creation/1"),
+            &oversized_instance_record(&anchor_bytes, "telar.reserve.anchor/2"),
+        );
         let c_body = creation_bytes.len().checked_sub(64).unwrap();
         let a_body = anchor_bytes.len().checked_sub(64).unwrap();
         let observed = owner.observe().unwrap();
