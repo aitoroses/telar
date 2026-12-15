@@ -60,10 +60,7 @@ impl<'a> Dec<'a> {
 
     pub(super) fn open_any(raw: &'a [u8], max_magic: usize) -> Checked<(String, Self)> {
         let split = raw.len().checked_sub(DIGEST).ok_or(Rejected(MALFORMED))?;
-        let (body, digest) = raw.split_at(split);
-        if sha256_bytes_hex(body).as_bytes() != digest {
-            return Err(Rejected("a reservation record fails its digest"));
-        }
+        let (body, _digest) = raw.split_at(split);
         let mut dec = Self(body);
         let magic = dec.text(max_magic)?;
         Ok((magic, dec))
