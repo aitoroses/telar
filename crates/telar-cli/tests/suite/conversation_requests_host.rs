@@ -7,7 +7,7 @@ pub(crate) mod tests {
     use crate::acp_runtime::tests::{run_session_pass, world_watch_env, write_fake_acp};
     use crate::attach::tests::files_at;
     use crate::attach::tests::{
-        FifoGuard, acp_turns, attach_cfg, combined_out, hold_file_path, mkfifo, read_fifo_signal,
+        acp_turns, attach_cfg, combined_out, hold_file_path, mkfifo, wait_for_attach,
         write_fake_resume,
     };
     use crate::attach_conversation::tests::{CHAT, TERMINAL, install_chat, methods};
@@ -180,8 +180,7 @@ pub(crate) mod tests {
         thread::scope(|s| {
             let args = ["attach", SEAT, "--surface", TERMINAL];
             let attach = s.spawn(move || w.telar().args(args).output().unwrap());
-            let rel = FifoGuard(release);
-            read_fifo_signal(&enter);
+            let rel = wait_for_attach(&enter, &release);
             let mut host = HostSession::open(world_watch_env(w)).unwrap().join_turns();
             let mut clock = ManualClock::new(TimestampMs::new(500_000));
             run_session_pass(&mut host, &mut clock, 500_000);

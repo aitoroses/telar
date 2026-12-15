@@ -11,7 +11,7 @@ pub(crate) mod tests {
     use crate::host_runners::tests::World;
     use serde_json::{Value, json};
     use std::fs::{self, OpenOptions};
-    use std::io::Read as _;
+    use std::io::{Read as _, Write as _};
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
     use std::process::{self, Output};
@@ -64,12 +64,12 @@ if cfg.get("killParent"):
     os.dup2(devnull, 2)
 
 if cfg.get("enterFifo"):
-    with open(cfg["enterFifo"], "w", encoding="utf-8") as ef:
-        ef.write("attached\n")
-
-if cfg.get("releaseFifo"):
-    with open(cfg["releaseFifo"], "r", encoding="utf-8") as rf:
-        rf.read()
+    with open(cfg["enterFifo"], "wb", buffering=0) as ef:
+        ef.write(b"A")
+        with open(cfg["releaseFifo"], "rb") as rf:
+            if rf.read(1) != b"R":
+                raise RuntimeError("missing release")
+            ef.write(b"D")
 
 exit_fifo = open(cfg["exitFifo"], "w", encoding="utf-8") if cfg.get("exitFifo") else None
 
@@ -105,18 +105,24 @@ sys.exit(cfg.get("exitCode", 0))
             .success();
     }
 
-    pub(crate) fn read_fifo_signal(path: &Path) {
-        let mut buf = String::new();
-        fs::File::open(path)
-            .unwrap()
-            .read_to_string(&mut buf)
-            .unwrap();
+    pub(crate) struct FifoGuard(fs::File, fs::File);
+    pub(crate) fn wait_for_attach(enter: &Path, release: &Path) -> FifoGuard {
+        let mut reader = fs::File::open(enter).unwrap();
+        let mut signal = [0];
+        reader.read_exact(&mut signal).unwrap();
+        assert_eq!(&signal, b"A");
+        FifoGuard(
+            reader,
+            OpenOptions::new().write(true).open(release).unwrap(),
+        )
     }
 
-    pub(crate) struct FifoGuard(pub(crate) PathBuf);
     impl Drop for FifoGuard {
         fn drop(&mut self) {
-            drop(OpenOptions::new().write(true).open(&self.0).unwrap());
+            self.1.write_all(b"R").unwrap();
+            let mut signal = [0];
+            self.0.read_exact(&mut signal).unwrap();
+            assert_eq!(&signal, b"D");
         }
     }
 
@@ -655,8 +661,7 @@ sys.exit(cfg.get("exitCode", 0))
         let before = read_acp_log(&acp_log).len();
         thread::scope(|s| {
             let attach = s.spawn(|| w.telar().args(["attach", "s-000001"]).output().unwrap());
-            let rel = FifoGuard(rel_r);
-            read_fifo_signal(&enter_r);
+            let rel = wait_for_attach(&enter_r, &rel_r);
             w.host_once();
             assert_eq!(read_acp_log(&acp_log).len(), before);
             let second = w.telar().args(["attach", "s-000001"]).output().unwrap();
@@ -677,8 +682,7 @@ sys.exit(cfg.get("exitCode", 0))
         let before = read_acp_log(&acp_log).len();
         thread::scope(|s| {
             let attach = s.spawn(|| w.telar().args(["attach", "s-000001"]).output().unwrap());
-            let rel = FifoGuard(rel_r);
-            read_fifo_signal(&enter_r);
+            let rel = wait_for_attach(&enter_r, &rel_r);
             assert_eq!(latest_seat_held(&w).as_deref(), Some(TERMINAL));
             let want = json!([{ "role": "reviewer", "case": "c-000001", "surface": TERMINAL }]);
             assert_eq!(status_json(&w)["instances"][0]["heldSeats"], want);
@@ -715,8 +719,7 @@ sys.exit(cfg.get("exitCode", 0))
         set_resume_flag(&w, "killParent");
         thread::scope(|s| {
             let attach = s.spawn(|| w.telar().args(["attach", "s-000001"]).output().unwrap());
-            let rel = FifoGuard(rel_r);
-            read_fifo_signal(&enter_r);
+            let rel = wait_for_attach(&enter_r, &rel_r);
             assert!(!attach.join().unwrap().status.success());
             w.host_once();
             assert_eq!(latest_seat_held(&w).as_deref(), Some(TERMINAL));

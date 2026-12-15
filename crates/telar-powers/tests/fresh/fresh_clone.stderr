@@ -1,0 +1,5 @@
+error[E0599]: no method named `clone` found for struct `Fresh` in the current scope
+  --> tests/fresh/fresh_clone.rs:12:22
+   |
+12 |     let copy = fresh.clone();
+   |                      ^^^^^ method not found in `Fresh`

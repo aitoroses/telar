@@ -5,9 +5,9 @@ mod tests {
         write_fake_acp,
     };
     use crate::attach::tests::{
-        FifoGuard, acp_turns, assert_replay_ok, attach_cfg, blocking_resume_world, combined_out,
-        files_at, hold_file_path, install, latest_seat_held, mkfifo, read_fifo_signal,
-        two_answering_turns, wait_for_trail_hold, write_fake_resume,
+        acp_turns, assert_replay_ok, attach_cfg, blocking_resume_world, combined_out, files_at,
+        hold_file_path, install, latest_seat_held, mkfifo, two_answering_turns, wait_for_attach,
+        wait_for_trail_hold, write_fake_resume,
     };
     use crate::host_runners::tests::World;
     use crate::recovery_fixture::tests::spawn_group;
@@ -194,13 +194,13 @@ mod tests {
         let before = seat_files(&w);
         let out = thread::scope(|s| {
             let attach = s.spawn(|| w.telar().args(["attach", "s-000001"]).output().unwrap());
-            read_fifo_signal(&enter);
+            let rel = wait_for_attach(&enter, &release);
             let state = files_at(&w.xdg[2].join("telar/acme"));
             let lock = state.try_lock("seats/s-000001.lock").unwrap();
             assert!(lock.is_some());
             edit_seat_file(&w, |s| s["launchUnresolved"] = json!(true));
             drop(lock);
-            drop(FifoGuard(release));
+            drop(rel);
             attach.join().unwrap()
         });
         let text = combined_out(&out);
@@ -228,12 +228,12 @@ mod tests {
             .collect()
     }
 
-    fn attach_released_by(w: &World, enter: &Path, release: PathBuf, f: impl FnOnce()) -> Output {
+    fn attach_released_by(w: &World, enter: &Path, release: &Path, f: impl FnOnce()) -> Output {
         thread::scope(|s| {
             let attach = s.spawn(|| w.telar().args(["attach", "s-000001"]).output().unwrap());
-            read_fifo_signal(enter);
+            let rel = wait_for_attach(enter, release);
             f();
-            drop(FifoGuard(release));
+            drop(rel);
             attach.join().unwrap()
         })
     }
@@ -264,10 +264,10 @@ mod tests {
                 serde_json::from_str(&fs::read_to_string(hold_file_path(&w)).unwrap()).unwrap();
             let ready = hold_file_path(&w).with_extension("ready");
             fs::write(ready, hold["pid"].to_string()).unwrap();
-            read_fifo_signal(&enter);
+            let rel = wait_for_attach(&enter, &release);
             let seat = state.try_lock("seats/s-000001.lock").unwrap().unwrap();
-            drop(FifoGuard(release));
-            read_fifo_signal(&exit);
+            drop(rel);
+            drop(fs::read(&exit).unwrap());
             let boundary = wall_now();
             drop(seat);
             (attach.join().unwrap(), boundary)
@@ -288,7 +288,7 @@ mod tests {
         let (w, enter, release) = blocking_resume_world("attach-release-fail", "sess-rel-1");
         let holds = hold_file_path(&w).parent().unwrap().to_owned();
         let mode = |m| fs::set_permissions(&holds, fs::Permissions::from_mode(m)).unwrap();
-        let out = attach_released_by(&w, &enter, release, || mode(0o555));
+        let out = attach_released_by(&w, &enter, &release, || mode(0o555));
         mode(0o755);
         let text = combined_out(&out);
         assert!(

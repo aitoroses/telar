@@ -1,0 +1,5 @@
+error[E0599]: no associated function or constant named `from_bytes` found for struct `Fresh` in the current scope
+ --> tests/fresh/fresh_decode.rs:4:25
+  |
+4 |     let forged = Fresh::from_bytes(&[]);
+  |                         ^^^^^^^^^^ associated function or constant not found in `Fresh`

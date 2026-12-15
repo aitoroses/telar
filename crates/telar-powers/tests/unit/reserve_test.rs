@@ -2,7 +2,10 @@ use super::super::census::Ident;
 use super::codec::{Dec, Enc};
 use super::state::{PathRow, State, fold};
 use super::store::{STOP, begin};
-use super::{Anchor, Attempt, Binding, Outcome, Pending, Reservations, Reserve, ReservedPath};
+use super::{
+    Anchor, Attempt, Binding, Creation, Enrollment, Outcome, Pending, Reservations, Reserve,
+    ReservedPath,
+};
 use crate::files::{FilesPower, RetireError};
 use core::fmt::Debug;
 use std::fs::{self, OpenOptions, Permissions, TryLockError};
@@ -22,10 +25,18 @@ fn power(root: &Path) -> FilesPower {
     FilesPower::from_grant(GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap()).unwrap()
 }
 
-fn enrolled(name: &str) -> (Scratch, Reservations, Anchor) {
+fn enrolled(name: &str) -> (Scratch, Reservations, Creation, Anchor) {
     let state = scratch(name).unwrap();
-    let (owner, anchor) = Reservations::enroll(&power(&state), "inst").unwrap();
-    (state, owner, anchor)
+    let p = power(&state);
+    let fresh = Reservations::prepare(&p, "inst").unwrap();
+    let creation = fresh.creation().clone();
+    let (owner, anchor) = Reservations::enroll(
+        &p,
+        "inst",
+        Enrollment::start(fresh, |bytes| Ok(bytes.to_vec())),
+    )
+    .unwrap();
+    (state, owner, creation, anchor)
 }
 
 fn dir(state: &Path) -> PathBuf {
@@ -101,21 +112,21 @@ fn commit(owner: &Reservations, state: State) -> Result<(), RetireError> {
     txn.commit(&owner.anchor)
 }
 
-fn observed(state: &Path, anchor: &Anchor) -> (u64, State) {
-    let seen = Reservations::reopen(&power(state), anchor)
+fn observed(state: &Path, creation: &Creation, anchor: &Anchor) -> (u64, State) {
+    let seen = Reservations::reopen(&power(state), "inst", creation, anchor)
         .unwrap()
         .observe()
         .unwrap();
     (seen.revision(), seen.state)
 }
 
-fn refused(state: &Path, anchor: &Anchor) -> RetireError {
-    Reservations::reopen(&power(state), anchor).unwrap_err()
+fn refused(state: &Path, creation: &Creation, anchor: &Anchor) -> RetireError {
+    Reservations::reopen(&power(state), "inst", creation, anchor).unwrap_err()
 }
 
 #[test]
 fn enrollment_creates_only_private_coordination_files_and_reopens_from_its_anchor() {
-    let (state, owner, anchor) = enrolled("reserve-enroll");
+    let (state, owner, creation, anchor) = enrolled("reserve-enroll");
     let names: Vec<_> = listing(&state).into_iter().map(|r| (r.0, r.2)).collect();
     let file = 0o100_600;
     let expected = [("control", file), ("slot-0", file), ("slot-1", file)];
@@ -128,23 +139,28 @@ fn enrollment_creates_only_private_coordination_files_and_reopens_from_its_ancho
     );
     let carried = Anchor::from_bytes(&anchor.to_bytes()).unwrap();
     assert_eq!(carried, anchor);
-    assert_eq!(observed(&state, &carried), (1, State::default()));
+    let carried_creation = Creation::from_bytes(&creation.to_bytes()).unwrap();
+    assert_eq!(carried_creation, creation);
+    assert_eq!(
+        observed(&state, &carried_creation, &carried),
+        (1, State::default())
+    );
 }
 
 #[test]
 fn a_second_enrollment_is_refused_and_changes_nothing() {
-    let (state, _owner, _anchor) = enrolled("reserve-twice");
+    let (state, _owner, _creation, _anchor) = enrolled("reserve-twice");
     let before = listing(&state);
-    let again = Reservations::enroll(&power(&state), "inst").unwrap_err();
+    let again = Reservations::prepare(&power(&state), "inst").unwrap_err();
     assert!(matches!(again, RetireError::Rejected(_)), "{again:?}");
     assert_eq!(listing(&state), before);
 }
 
 #[test]
 fn a_committed_snapshot_is_what_a_fresh_reopen_reads() {
-    let (state, owner, anchor) = enrolled("reserve-commit");
+    let (state, owner, creation, anchor) = enrolled("reserve-commit");
     commit(&owner, sample()).unwrap();
-    assert_eq!(observed(&state, &anchor), (2, sample()));
+    assert_eq!(observed(&state, &creation, &anchor), (2, sample()));
     let seen = owner.observe().unwrap();
     assert_eq!(seen.uses(), &[binding("t1", "a")]);
     assert_eq!(seen.pending()[0].paths, vec![reserved("bb")]);
@@ -153,30 +169,30 @@ fn a_committed_snapshot_is_what_a_fresh_reopen_reads() {
 #[test]
 fn a_stop_before_the_control_record_keeps_the_prior_snapshot() {
     for point in ["slot-written", "slot-synced"] {
-        let (state, owner, anchor) = enrolled(&format!("reserve-stop-{point}"));
+        let (state, owner, creation, anchor) = enrolled(&format!("reserve-stop-{point}"));
         STOP.set(point);
         let stopped = commit(&owner, sample());
         STOP.set("");
         assert_eq!(stopped, Err(RetireError::Io(point.to_owned())));
-        assert_eq!(observed(&state, &anchor), (1, State::default()));
+        assert_eq!(observed(&state, &creation, &anchor), (1, State::default()));
         commit(&owner, sample()).unwrap();
-        assert_eq!(observed(&state, &anchor), (2, sample()));
+        assert_eq!(observed(&state, &creation, &anchor), (2, sample()));
     }
 }
 
 #[test]
 fn a_stop_after_the_control_record_reads_the_whole_successor() {
-    let (state, owner, anchor) = enrolled("reserve-stop-control");
+    let (state, owner, creation, anchor) = enrolled("reserve-stop-control");
     STOP.set("control-written");
     let stopped = commit(&owner, sample());
     STOP.set("");
     assert_eq!(stopped, Err(RetireError::Io("control-written".to_owned())));
-    assert_eq!(observed(&state, &anchor), (2, sample()));
+    assert_eq!(observed(&state, &creation, &anchor), (2, sample()));
 }
 
 #[test]
 fn an_open_transaction_defers_another() {
-    let (_state, owner, _anchor) = enrolled("reserve-busy");
+    let (_state, owner, _creation, _anchor) = enrolled("reserve-busy");
     let held = begin(&owner).unwrap();
     let busy = owner.observe().unwrap_err();
     assert!(matches!(busy, RetireError::Deferred(_)), "{busy:?}");
@@ -186,7 +202,7 @@ fn an_open_transaction_defers_another() {
 
 #[test]
 fn an_inconsistent_state_is_never_committed() {
-    let (state, owner, anchor) = enrolled("reserve-inconsistent");
+    let (state, owner, creation, anchor) = enrolled("reserve-inconsistent");
     let before = listing(&state);
     let mut dangling = sample();
     dangling.uses.push(binding("t2", "missing"));
@@ -208,14 +224,14 @@ fn an_inconsistent_state_is_never_committed() {
         assert!(matches!(refused, RetireError::Rejected(_)), "{refused:?}");
     }
     assert_eq!(listing(&state), before);
-    assert_eq!(observed(&state, &anchor), (1, State::default()));
+    assert_eq!(observed(&state, &creation, &anchor), (1, State::default()));
 }
 
 fn tamper(name: &str, change: impl Fn(&Path)) -> RetireError {
-    let (state, owner, anchor) = enrolled(&format!("reserve-tamper-{name}"));
+    let (state, owner, creation, anchor) = enrolled(&format!("reserve-tamper-{name}"));
     commit(&owner, sample()).unwrap();
     change(&dir(&state));
-    refused(&state, &anchor)
+    refused(&state, &creation, &anchor)
 }
 
 fn rewrite(path: &Path, change: impl Fn(&mut Vec<u8>)) {
@@ -289,25 +305,31 @@ fn reopen_fails_closed_on_torn_stale_or_replaced_state() {
 
 #[test]
 fn a_missing_state_directory_is_refused_and_never_recreated() {
-    let (state, _owner, anchor) = enrolled("reserve-missing");
+    let (state, _owner, creation, anchor) = enrolled("reserve-missing");
     fs::rename(dir(&state), state.join("moved")).unwrap();
-    assert!(matches!(refused(&state, &anchor), RetireError::Rejected(_)));
+    assert!(matches!(
+        refused(&state, &creation, &anchor),
+        RetireError::Rejected(_)
+    ));
     assert!(!dir(&state).exists());
     fs::rename(state.join("moved"), dir(&state)).unwrap();
-    assert_eq!(observed(&state, &anchor), (1, State::default()));
+    assert_eq!(observed(&state, &creation, &anchor), (1, State::default()));
 }
 
 #[test]
 fn another_enrollments_records_never_read_as_this_one() {
-    let (state, _owner, anchor) = enrolled("reserve-copied-a");
-    let (other, other_owner, _) = enrolled("reserve-copied-b");
+    let (state, _owner, creation, anchor) = enrolled("reserve-copied-a");
+    let (other, other_owner, _, _) = enrolled("reserve-copied-b");
     commit(&other_owner, sample()).unwrap();
     for name in ["control", "slot-0", "slot-1"] {
         let bytes = fs::read(dir(&other).join(name)).unwrap();
         rewrite(&dir(&state).join(name), |b| b.clone_from(&bytes));
     }
-    assert!(matches!(refused(&state, &anchor), RetireError::Rejected(_)));
-    let wrong_root = Reservations::reopen(&power(&other), &anchor).unwrap_err();
+    assert!(matches!(
+        refused(&state, &creation, &anchor),
+        RetireError::Rejected(_)
+    ));
+    let wrong_root = Reservations::reopen(&power(&other), "inst", &creation, &anchor).unwrap_err();
     assert!(
         matches!(wrong_root, RetireError::Conflict(_)),
         "{wrong_root:?}"
@@ -337,7 +359,7 @@ fn records_are_bounded_digested_and_exact() {
         Dec::open(b"short", "m"),
         Err(RetireError::Rejected(_))
     ));
-    let (_state, _owner, anchor) = enrolled("reserve-anchor-bytes");
+    let (_state, _owner, _creation, anchor) = enrolled("reserve-anchor-bytes");
     let mut bytes = anchor.to_bytes();
     bytes[3] ^= 1;
     assert!(matches!(
@@ -379,33 +401,39 @@ fn lock_inodes(state: &Path) -> Vec<u64> {
 
 #[test]
 fn an_enrollment_stopped_after_its_lock_file_adopts_that_inode_on_retry() {
-    let (state, owner, anchor) = enrolled("reserve-stop-lock");
+    let (state, owner, creation, anchor) = enrolled("reserve-stop-lock");
     let out = scratch("reserve-stop-lock-out").unwrap();
     stopped("lock-created", || owner.extend(&out_set(&out, &["a"])));
     let orphan = lock_inodes(&state);
     assert_eq!(
-        (orphan.len(), observed(&state, &anchor).1),
+        (orphan.len(), observed(&state, &creation, &anchor).1),
         (1, State::default())
     );
     owner.extend(&out_set(&out, &["a"])).unwrap();
     assert_eq!(lock_inodes(&state), orphan);
-    assert_eq!(observed(&state, &anchor).1.paths[0].lock.1, orphan[0]);
+    assert_eq!(
+        observed(&state, &creation, &anchor).1.paths[0].lock.1,
+        orphan[0]
+    );
 }
 
 #[test]
 fn a_use_stopped_before_its_record_grants_nothing_and_releases_its_locks() {
-    let (state, owner, anchor) = enrolled("reserve-stop-use");
+    let (state, owner, creation, anchor) = enrolled("reserve-stop-use");
     let out = scratch("reserve-stop-use-out").unwrap();
     for leaf in ["a", "b"] {
         fs::create_dir(out.join(leaf)).unwrap();
     }
     owner.extend(&out_set(&out, &["a", "b"])).unwrap();
-    let (revision, before) = observed(&state, &anchor);
+    let (revision, before) = observed(&state, &creation, &anchor);
     for point in ["slot-written", "slot-synced"] {
         stopped(point, || {
             owner.try_use(&out_set(&out, &["a", "b"]), &attempt("t1"))
         });
-        assert_eq!(observed(&state, &anchor), (revision, before.clone()));
+        assert_eq!(
+            observed(&state, &creation, &anchor),
+            (revision, before.clone())
+        );
     }
     let handoff = owner
         .try_handoff(&out_set(&out, &["a", "b"]), "op1")
@@ -429,7 +457,7 @@ fn a_use_stopped_before_its_record_grants_nothing_and_releases_its_locks() {
 
 #[test]
 fn a_clear_stopped_before_its_record_keeps_the_binding() {
-    let (state, owner, anchor) = enrolled("reserve-stop-clear");
+    let (state, owner, creation, anchor) = enrolled("reserve-stop-clear");
     let out = scratch("reserve-stop-clear-out").unwrap();
     owner.extend(&out_set(&out, &["a"])).unwrap();
     drop(
@@ -439,9 +467,9 @@ fn a_clear_stopped_before_its_record_keeps_the_binding() {
     );
     let seen = owner.observe().unwrap();
     stopped("slot-synced", || owner.clear(&seen, "t1"));
-    assert_eq!(observed(&state, &anchor).1.uses.len(), 1);
+    assert_eq!(observed(&state, &creation, &anchor).1.uses.len(), 1);
     owner.clear(&seen, "t1").unwrap();
-    assert_eq!(observed(&state, &anchor).1.uses, []);
+    assert_eq!(observed(&state, &creation, &anchor).1.uses, []);
 }
 
 fn bounds_cases() -> Vec<(&'static str, State)> {
@@ -491,7 +519,7 @@ fn bounds_cases() -> Vec<(&'static str, State)> {
 
 #[test]
 fn a_state_past_any_bound_is_never_published() {
-    let (state, owner, anchor) = enrolled("reserve-bounds");
+    let (state, owner, creation, anchor) = enrolled("reserve-bounds");
     commit(&owner, sample()).unwrap();
     let before = listing(&state);
     for (name, bad) in bounds_cases() {
@@ -502,7 +530,7 @@ fn a_state_past_any_bound_is_never_published() {
         );
     }
     assert_eq!(listing(&state), before);
-    assert_eq!(observed(&state, &anchor), (2, sample()));
+    assert_eq!(observed(&state, &creation, &anchor), (2, sample()));
 }
 
 fn lock_path(state: &Path, out: &Path, relative: &str) -> PathBuf {
@@ -518,7 +546,7 @@ fn private(path: &Path, bytes: &[u8]) {
 
 #[test]
 fn an_empty_guard_is_inert_and_a_stale_guard_cannot_touch_a_reused_attempt() {
-    let (state, owner, anchor) = enrolled("reserve-inert");
+    let (state, owner, creation, anchor) = enrolled("reserve-inert");
     let out = scratch("reserve-inert-out").unwrap();
     for leaf in ["a", "b"] {
         fs::create_dir(out.join(leaf)).unwrap();
@@ -530,12 +558,12 @@ fn an_empty_guard_is_inert_and_a_stale_guard_cannot_touch_a_reused_attempt() {
         .try_use(&out_set(&out, &["a"]), &attempt("t1"))
         .unwrap();
     let handoff = owner.try_handoff(&out_set(&out, &["b"]), "op1").unwrap();
-    let before = observed(&state, &anchor);
+    let before = observed(&state, &creation, &anchor);
     let seen = owner.observe().unwrap();
     empty_use.associate("forged").unwrap();
     empty_use.finish(&seen).unwrap();
     empty_handoff.resolve(&seen, Outcome::Transferred).unwrap();
-    assert_eq!(observed(&state, &anchor), before);
+    assert_eq!(observed(&state, &creation, &anchor), before);
     owner.clear(&seen, "t1").unwrap();
     let fresh = owner
         .try_use(&out_set(&out, &["a"]), &attempt("t1"))
@@ -549,7 +577,7 @@ fn an_empty_guard_is_inert_and_a_stale_guard_cannot_touch_a_reused_attempt() {
             .all(|e| matches!(e, RetireError::Conflict(_))),
         "{refused:?}"
     );
-    assert_eq!(observed(&state, &anchor).1, later.state);
+    assert_eq!(observed(&state, &creation, &anchor).1, later.state);
     fresh.associate("ok").unwrap();
     handoff
         .resolve(&owner.observe().unwrap(), Outcome::Aborted)
@@ -559,7 +587,7 @@ fn an_empty_guard_is_inert_and_a_stale_guard_cannot_touch_a_reused_attempt() {
 
 #[test]
 fn a_leaf_created_under_a_use_is_recorded_and_its_replacement_refused() {
-    let (_state, owner, _anchor) = enrolled("reserve-leaf");
+    let (_state, owner, _creation, _anchor) = enrolled("reserve-leaf");
     let out = scratch("reserve-leaf-out").unwrap();
     owner.extend(&out_set(&out, &["a", "b"])).unwrap();
     let finished = owner
@@ -596,14 +624,14 @@ fn a_leaf_created_under_a_use_is_recorded_and_its_replacement_refused() {
 
 #[test]
 fn a_lock_file_must_carry_its_own_record() {
-    let (state, owner, anchor) = enrolled("reserve-lock-record");
+    let (state, owner, creation, anchor) = enrolled("reserve-lock-record");
     let out = scratch("reserve-lock-record-out").unwrap();
     private(&lock_path(&state, &out, "a"), b"");
     private(&lock_path(&state, &out, "b"), b"garbage");
     let orphans = lock_inodes(&state);
     owner.extend(&out_set(&out, &["a", "b"])).unwrap();
     assert_eq!(lock_inodes(&state), orphans);
-    let before = observed(&state, &anchor);
+    let before = observed(&state, &creation, &anchor);
     let lock = lock_path(&state, &out, "a");
     let record = fs::read(&lock).unwrap();
     assert!(record.len() > 64);
@@ -624,22 +652,26 @@ fn a_lock_file_must_carry_its_own_record() {
             .all(|e| matches!(e, RetireError::Rejected(_))),
         "{refused:?}"
     );
-    assert_eq!(observed(&state, &anchor), before);
+    assert_eq!(observed(&state, &creation, &anchor), before);
     drop(held);
 }
 
 #[test]
 fn an_enrollment_stopped_before_its_lock_record_is_durable_retries_on_the_same_inode() {
     for point in ["lock-emptied", "lock-written"] {
-        let (state, owner, anchor) = enrolled(&format!("reserve-{point}"));
+        let (state, owner, creation, anchor) = enrolled(&format!("reserve-{point}"));
         let out = scratch(&format!("reserve-{point}-out")).unwrap();
         stopped(point, || owner.extend(&out_set(&out, &["a"])));
         let orphan = lock_inodes(&state);
         stopped(point, || owner.extend(&out_set(&out, &["a"])));
-        assert_eq!(observed(&state, &anchor), (1, State::default()), "{point}");
+        assert_eq!(
+            observed(&state, &creation, &anchor),
+            (1, State::default()),
+            "{point}"
+        );
         assert_eq!(lock_inodes(&state), orphan, "{point}");
         owner.extend(&out_set(&out, &["a"])).unwrap();
-        let (revision, enrolled) = observed(&state, &anchor);
+        let (revision, enrolled) = observed(&state, &creation, &anchor);
         assert_eq!(
             (revision, enrolled.paths[0].lock.1),
             (2, orphan[0]),
@@ -655,7 +687,7 @@ fn an_enrollment_stopped_before_its_lock_record_is_durable_retries_on_the_same_i
 
 #[test]
 fn a_short_lock_record_left_by_an_interrupted_enrollment_is_rewritten() {
-    let (state, owner, anchor) = enrolled("reserve-short-lock");
+    let (state, owner, creation, anchor) = enrolled("reserve-short-lock");
     let out = scratch("reserve-short-lock-out").unwrap();
     stopped("lock-created", || owner.extend(&out_set(&out, &["a"])));
     let lock = lock_path(&state, &out, "a");
@@ -667,7 +699,7 @@ fn a_short_lock_record_left_by_an_interrupted_enrollment_is_rewritten() {
     owner.extend(&out_set(&out, &["a"])).unwrap();
     assert_eq!(lock_inodes(&state), orphan);
     assert_eq!(fs::read(&lock).unwrap().len(), full.len());
-    assert_eq!(observed(&state, &anchor).1.paths.len(), 1);
+    assert_eq!(observed(&state, &creation, &anchor).1.paths.len(), 1);
     drop(
         owner
             .try_use(&out_set(&out, &["a"]), &attempt("t1"))
@@ -677,20 +709,20 @@ fn a_short_lock_record_left_by_an_interrupted_enrollment_is_rewritten() {
 
 #[test]
 fn a_refused_extension_preserves_an_enrolled_lock_record() {
-    let (state, owner, anchor) = enrolled("reserve-preserve-enrolled");
+    let (state, owner, creation, anchor) = enrolled("reserve-preserve-enrolled");
     let out = scratch("reserve-preserve-enrolled-out").unwrap();
     owner.extend(&out_set(&out, &["a"])).unwrap();
     let first = owner
         .try_use(&out_set(&out, &["a"]), &attempt("t1"))
         .unwrap();
-    let before = observed(&state, &anchor);
+    let before = observed(&state, &creation, &anchor);
     let lock_a = lock_path(&state, &out, "a");
     let lock_b = lock_path(&state, &out, "b");
     let bytes = fs::read(&lock_a).unwrap();
     fs::rename(&lock_a, &lock_b).unwrap();
     let refused = owner.extend(&out_set(&out, &["b"])).unwrap_err();
     assert!(matches!(refused, RetireError::Rejected(_)), "{refused:?}");
-    assert_eq!(observed(&state, &anchor), before);
+    assert_eq!(observed(&state, &creation, &anchor), before);
     fs::rename(&lock_b, &lock_a).unwrap();
     assert_eq!(
         fs::read(&lock_a).unwrap(),
@@ -700,7 +732,7 @@ fn a_refused_extension_preserves_an_enrolled_lock_record() {
     let second = owner
         .try_use(&out_set(&out, &["a"]), &attempt("t2"))
         .unwrap();
-    assert_eq!(observed(&state, &anchor).1.uses.len(), 2);
+    assert_eq!(observed(&state, &creation, &anchor).1.uses.len(), 2);
     drop((second, first));
 }
 
@@ -743,7 +775,7 @@ fn identity_bad_states() -> Vec<(&'static str, State)> {
 
 #[test]
 fn state_check_and_decode_reject_physical_identity_conflicts_and_accept_shared_ancestors() {
-    let (state, owner, anchor) = enrolled("reserve-ident-check");
+    let (state, owner, creation, anchor) = enrolled("reserve-ident-check");
     let before = listing(&state);
     for (name, bad) in identity_bad_states() {
         let refused = commit(&owner, bad.clone()).unwrap_err();
@@ -773,13 +805,14 @@ fn state_check_and_decode_reject_physical_identity_conflicts_and_accept_shared_a
         ..State::default()
     };
     commit(&owner, valid.clone()).unwrap();
-    assert_eq!(observed(&state, &anchor), (2, valid));
+    assert_eq!(observed(&state, &creation, &anchor), (2, valid));
 }
 
 type PendingFixture = (
     Scratch,
     Scratch,
     Reservations,
+    Creation,
     Anchor,
     (u64, u64),
     (u64, u64),
@@ -826,7 +859,7 @@ fn restore_a_from_above_unit(base: &Path) {
 
 fn seed_unestablished_pending(name: &str) -> PendingFixture {
     let base = scratch(&format!("{name}-base")).unwrap();
-    let (state, owner, anchor) = enrolled(&format!("{name}-state"));
+    let (state, owner, creation, anchor) = enrolled(&format!("{name}-state"));
     for rel in ["left", "p/right/b", "p/right/b0"] {
         fs::create_dir_all(base.join(rel)).unwrap();
     }
@@ -838,7 +871,7 @@ fn seed_unestablished_pending(name: &str) -> PendingFixture {
     let mut enrolled_set = out_set(&left, &["a"]);
     enrolled_set.extend(out_set(&right, &["b", "b0"]));
     owner.extend(&enrolled_set).unwrap();
-    let (_, mut snap) = observed(&state, &anchor);
+    let (_, mut snap) = observed(&state, &creation, &anchor);
     assert_eq!(snap.paths[0].relative, "a");
     assert_eq!(snap.paths[0].chain, &[][..]);
     snap.pending.push(Pending {
@@ -847,12 +880,12 @@ fn seed_unestablished_pending(name: &str) -> PendingFixture {
         paths: vec![snap.paths[0].reserved()],
     });
     commit(&owner, snap).unwrap();
-    let (_, persisted) = observed(&state, &anchor);
+    let (_, persisted) = observed(&state, &creation, &anchor);
     assert_eq!(persisted.pending.len(), 1);
     assert_eq!(persisted.pending[0].operation, "op-hist");
     assert_eq!(persisted.paths[0].chain, &[][..]);
     assert!(lock_free(&state, &left, "a"));
-    (base, state, owner, anchor, id_b, id_b0)
+    (base, state, owner, creation, anchor, id_b, id_b0)
 }
 
 fn assert_all_locks_free(state: &Path, left: &Path, right: &Path) {
@@ -862,7 +895,7 @@ fn assert_all_locks_free(state: &Path, left: &Path, right: &Path) {
 }
 
 fn run_reverse_moved_pending(name: &str, names: &[&str]) {
-    let (base, state, owner, anchor, id_b, id_b0) = seed_unestablished_pending(name);
+    let (base, state, owner, creation, anchor, id_b, id_b0) = seed_unestablished_pending(name);
     let (left, right) = (base.join("left"), base.join("p/right"));
     fs::create_dir(left.join("a")).unwrap();
     fs::write(left.join("a/payload.txt"), name.as_bytes()).unwrap();
@@ -871,18 +904,18 @@ fn run_reverse_moved_pending(name: &str, names: &[&str]) {
     assert_eq!(dir_ident_unit(&right.join("b0")), id_b0);
     let payload = base.join("p/payload.txt");
     assert_eq!(fs::read(&payload).unwrap(), name.as_bytes());
-    let before = observed(&state, &anchor);
+    let before = observed(&state, &creation, &anchor);
     let files_before = listing(&state);
     assert_eq!(before.1.pending[0].operation, "op-hist");
     assert_eq!(before.1.paths[0].chain, &[][..]);
-    let reopened = Reservations::reopen(&power(&state), &anchor).unwrap();
+    let reopened = Reservations::reopen(&power(&state), "inst", &creation, &anchor).unwrap();
     let targets = out_set(&right, names);
     let res = reopened.try_use(&targets, &attempt("t-competing"));
     assert!(
         matches!(res, Err(RetireError::Deferred(_))),
         "{name}: try_use must defer for moved unestablished pending: {res:?}"
     );
-    assert_eq!(observed(&state, &anchor), before);
+    assert_eq!(observed(&state, &creation, &anchor), before);
     assert_eq!(listing(&state), files_before);
     assert_eq!(fs::read(&payload).unwrap(), name.as_bytes());
     assert_all_locks_free(&state, &left, &right);
@@ -902,13 +935,13 @@ fn run_reverse_moved_pending(name: &str, names: &[&str]) {
     owner
         .resolve(&owner.observe().unwrap(), "op-hist", Outcome::Aborted)
         .unwrap();
-    assert_eq!(observed(&state, &anchor).1.pending, &[][..]);
+    assert_eq!(observed(&state, &creation, &anchor).1.pending, &[][..]);
     reopened
         .try_use(&targets, &attempt("t-after"))
         .unwrap()
         .finish(&owner.observe().unwrap())
         .unwrap();
-    assert_eq!(observed(&state, &anchor).1.uses, &[][..]);
+    assert_eq!(observed(&state, &creation, &anchor).1.uses, &[][..]);
     assert_all_locks_free(&state, &left, &right);
 }
 

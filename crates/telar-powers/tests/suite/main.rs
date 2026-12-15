@@ -1,6 +1,8 @@
 mod files_durable;
 mod files_reserve;
 mod files_reserve_crossings;
+mod files_reserve_enroll;
+mod files_reserve_enroll_bind;
 mod files_retire;
 mod files_scope;
 mod files_watch_scope;
