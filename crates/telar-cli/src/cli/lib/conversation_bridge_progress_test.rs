@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::conversation_auth::Binding;
     use super::super::conversation_budget::{TURN_ENCODE_CAP, TURN_HASH_CAP, TurnBudget, observe};
     use super::super::conversation_endpoint::{ConversationEndpoint, Paged, SnapshotSource};
@@ -67,7 +67,7 @@ mod tests {
     }
 
     #[test]
-    fn history_bridge_final_more_864_interval_and_adjacent_lengths() {
+    pub(in super::super) fn history_bridge_final_more_864_interval_and_adjacent_lengths() {
         let req_fixed = 530_usize;
         let avail = TURN_ENCODE_CAP.saturating_sub(req_fixed);
         let max_hash = TURN_HASH_CAP.saturating_sub(1);
@@ -148,7 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn history_bridge_final_more_392644_spilled_row_and_sibling_progress() {
+    pub(in super::super) fn history_bridge_final_more_392644_spilled_row_and_sibling_progress() {
         let (root, sock_dir) = (
             scratch("hb-fm-392k").unwrap(),
             socket_dir("hb-fm-392k").unwrap(),
@@ -303,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn history_bridge_cleanup_64_rejected_513_block_stages_and_live_peer() {
+    pub(in super::super) fn history_bridge_cleanup_64_rejected_513_block_stages_and_live_peer() {
         let r = setup_cleanup_routes("hb-clean-64");
         let big1 = "中".repeat(70_000);
         let mut hist = init_three_cleanup_routes(&r, &big1);

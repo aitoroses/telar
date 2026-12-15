@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::conversation_auth::Binding;
     use super::super::conversation_budget::{TurnBudget, observe};
     use super::super::conversation_endpoint::{ConversationEndpoint, Paged, SnapshotSource};
@@ -297,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn history_replacement_capture_registration_to_eof_fixture_derived() {
+    pub(in super::super) fn history_replacement_capture_registration_to_eof_fixture_derived() {
         let mut fx = setup_detached_capture_fixture("hb-rep-cap");
         verify_barrier_replacement_bytes(&mut fx);
         fx.ep.set_authority(auth_seats(&[(SEAT1, "gen-1")]));
@@ -317,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn history_idle_poll_delayed_dirty_after_900k_tail_and_has_pending_work() {
+    pub(in super::super) fn history_idle_poll_delayed_dirty_after_900k_tail_and_has_pending_work() {
         let root = scratch("hb-idle-900k").unwrap();
         let (routes, _) = install_acp_routes(&root);
         let dir = root.join("tr");
