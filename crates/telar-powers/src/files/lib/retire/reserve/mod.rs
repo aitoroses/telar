@@ -186,7 +186,7 @@ impl Creation {
             return Err(Rejected("a reservation record exceeds its bounds"));
         }
         let (magic, mut dec) = Dec::open_any(raw, 64)?;
-        if magic != CREATION_V1 {
+        if magic.is_empty() {
             return Err(Rejected("unsupported reservation creation version"));
         }
         let (instance, root) = (dec.text(MAX_INSTANCE)?, dec.text(MAX_KEY)?);
