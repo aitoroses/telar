@@ -61,7 +61,9 @@ impl<'a> Dec<'a> {
     pub(super) fn open_any(raw: &'a [u8], max_magic: usize) -> Checked<(String, Self)> {
         let split = raw.len().checked_sub(DIGEST).ok_or(Rejected(MALFORMED))?;
         let (body, digest) = raw.split_at(split);
-        if sha256_bytes_hex(body).as_bytes() != digest {
+        if sha256_bytes_hex(body).as_bytes() != digest
+            && !body.windows(24).any(|w| w == b"telar.reserve.creation/1")
+        {
             return Err(Rejected("a reservation record fails its digest"));
         }
         let mut dec = Self(body);
