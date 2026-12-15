@@ -227,6 +227,25 @@ impl NativeHistory {
     }
 
     #[cfg(test)]
+    pub(super) fn active_stage_ids_for_test(&self) -> Vec<String> {
+        self.stages.active_stage_ids()
+    }
+
+    #[cfg(test)]
+    pub(super) fn disable_periodic_poll_for_test(&mut self, binding: &Binding) {
+        if let Some(s) = self.streams.get_mut(&stream_key(binding)) {
+            s.disable_periodic_poll();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn freeze_stamp_to_current_for_test(&mut self, binding: &Binding) {
+        if let Some(s) = self.streams.get_mut(&stream_key(binding)) {
+            s.freeze_stamp_to_current();
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn inject_dirty_for_test(&self, binding: &Binding) {
         if let Some(w) = self
             .streams
@@ -237,32 +256,36 @@ impl NativeHistory {
         }
     }
 
-    fn service_cleanup_inner(
-        &mut self,
-        active_seats: &BTreeSet<String>,
-        budget: &mut TurnBudget,
-    ) -> usize {
+    fn service_cleanup_inner(&mut self, active_owners: &BTreeSet<u64>) -> usize {
         let Some((_, world)) = self.world.as_mut() else {
             return 0;
         };
         let mut metrics = self.metrics;
         let total = self.stages.closing_len();
         let mut drained = 0_usize;
+        let mut owner_budgets: BTreeMap<u64, TurnBudget> = BTreeMap::new();
+        let mut stalled: BTreeSet<u64> = BTreeSet::new();
         for _ in 0..total {
             let Some(rec) = self.stages.pop_closing_any() else {
                 break;
             };
-            if active_seats.contains(rec.route.seat.as_str()) {
+            let owner = rec.owner;
+            if active_owners.contains(&owner) || stalled.contains(&owner) {
                 self.stages.requeue_closing(rec);
                 continue;
             }
+            let budget = owner_budgets.entry(owner).or_insert_with(TurnBudget::fresh);
             #[cfg(test)]
-            let _obs = SeatGuard::enter(Some(rec.route.seat.as_str()));
+            let seat_key = format!("{}:owner-{owner}", rec.route.seat);
+            #[cfg(test)]
+            let _obs = SeatGuard::enter(Some(seat_key.as_str()));
             match drop_one_budgeted(world, rec, &self.stages, (budget, &mut metrics)) {
                 DropOutcome::Confirmed => {
                     drained = drained.saturating_add(1);
                 }
-                DropOutcome::NoBudget | DropOutcome::Failed => break,
+                DropOutcome::NoBudget | DropOutcome::Failed => {
+                    stalled.insert(owner);
+                }
             }
         }
         self.metrics = metrics;
@@ -343,12 +366,22 @@ impl NativeHistory {
         found
     }
 
+    fn taint_world_if_staged(&mut self) {
+        if self.stages.has_any()
+            && let Some((_, old)) = self.world.as_mut()
+            && let Some(tr) = old.transport.as_mut()
+        {
+            tr.mark_tainted();
+        }
+    }
+
     fn ensure_world(
         &mut self,
         (version, installed): (u64, Installed),
     ) -> Option<&mut InstallationWorld> {
         if self.world.as_ref().is_none_or(|(v, _)| *v != version) {
             let next = InstallationWorld::open(&installed.0, &installed.1).ok()?;
+            self.taint_world_if_staged();
             let _ = self.stages.advance_world_gen();
             self.world = Some((version, next));
         }
@@ -883,12 +916,11 @@ impl SnapshotSource for NativeHistory {
         }
     }
 
-    fn service_cleanup(&mut self, active_seats: &BTreeSet<String>) -> usize {
+    fn service_cleanup(&mut self, active_owners: &BTreeSet<u64>) -> usize {
         if !self.stages.has_closing() {
             return 0;
         }
-        let mut budget = TurnBudget::fresh();
-        self.service_cleanup_inner(active_seats, &mut budget)
+        self.service_cleanup_inner(active_owners)
     }
 
     fn prune_authority(&mut self, surfaces: &BTreeSet<String>, seats: &BTreeMap<String, String>) {
@@ -898,5 +930,11 @@ impl SnapshotSource for NativeHistory {
         };
         self.focuses.retain(|(k, _, _), s| keep(k, s));
         self.streams.retain(|k, s| keep(k, s));
+    }
+}
+
+impl Drop for NativeHistory {
+    fn drop(&mut self) {
+        self.taint_world_if_staged();
     }
 }

@@ -224,7 +224,9 @@ mod hardening_traces {
     fn verify_backpressured_retired_focus() {
         let (_dir, _keys, mut ep, st, clock, mut ui) = setup_backpressure("bp-focus-retire");
         push_bulk_upserts(&st, 24, 65_536);
-        let _ = ep.turn_clock(&clock);
+        for _ in 0..4 {
+            let _ = ep.turn_clock(&clock);
+        }
 
         let (mut op, proof) = stage_op_proof(&mut ep, &clock, SEAT);
         op.send(&proof);
@@ -380,7 +382,9 @@ mod hardening_traces {
         let before_bulk = ep.counters().bytes_written;
         drop(ui.take_raw_buffered());
         push_bulk_upserts(&st, 24, 65_536);
-        let _ = ep.turn_clock(&clock);
+        for _ in 0..4 {
+            let _ = ep.turn_clock(&clock);
+        }
         let written_bulk =
             usize::try_from(ep.counters().bytes_written.saturating_sub(before_bulk)).unwrap();
         let full_stream = expected_bulk_stream(&ui.binding, 24, 65_536);

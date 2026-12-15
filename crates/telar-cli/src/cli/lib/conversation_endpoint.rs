@@ -7,7 +7,7 @@ use super::conversation_budget::observe::SeatGuard;
 use super::conversation_delivery::WriteBlock;
 use super::conversation_delivery::{
     ACCEPTS_PER_TURN, FOCUS_MS, FRAMES_PER_TURN, FlushOutcome, HANDSHAKE_MS, LINE_MS,
-    MAX_HANDSHAKES, MAX_PEERS, Peer, WitnessMode, deliver_peer, stream_peer,
+    MAX_HANDSHAKES, MAX_PEERS, Peer, deliver_peer, stream_peer,
 };
 use super::conversation_focus::{
     run_ack, step_focus_ack_verify, step_focus_pending, step_register_ack_verify,
@@ -15,13 +15,18 @@ use super::conversation_focus::{
 use super::conversation_host::{Authority, ConversationDriver};
 use super::conversation_lifecycle::{
     AuthorityUpdate, Client, ClientPhase, EndpointCounters, LivePermissions, PageKind, Permissions,
-    Stage, StepAction, StreamOwner, apply_offered_page, apply_overflow_seats,
-    deliver_activity_events, detach_dead_same_gen, lock_perms, next_step_action,
-    pending_route_info, read_peer, retire_peer_focus, retire_peer_on_shutdown,
+    Stage, StepAction, StreamOwner, apply_overflow_seats, deliver_activity_events,
+    detach_dead_same_gen, lock_perms, next_step_action, pending_route_info, read_peer,
+    retire_peer_focus, retire_peer_on_shutdown,
 };
 #[cfg(test)]
 use super::conversation_lifecycle::{DeliverySeamHook, DeliverySeamPoint, SeamKind};
-use super::conversation_wire::Decoder;
+use super::conversation_wire::{
+    Decoder, InboundStep, PendingInbound, PreStepWire, ValidateStep, WireDirection,
+    WireValidateJob, clear_peer_all_wire, clear_peer_focus_wire, clear_peer_non_control_wire,
+    queue_error_frame, queue_initial_activity, queue_offer_frame, step_closing_peer,
+    step_pending_control, step_pending_inbound, step_wire_before_action,
+};
 use super::home::files_for_dir;
 use core::time::Duration;
 use core::{fmt, mem};
@@ -214,6 +219,7 @@ impl ConversationEndpoint {
             Stage::Client(_) => {
                 peer.clear_out();
                 peer.dead = true;
+                clear_peer_all_wire(&mut self.decoder, &mut peer);
                 self.retire_client_on_loss(id, &mut peer);
                 self.release_peer_deferred(&mut peer);
                 self.peers.insert(id, peer);
@@ -221,6 +227,7 @@ impl ConversationEndpoint {
             Stage::Hello | Stage::Proving(_) | Stage::Closing => {
                 peer.clear_out();
                 peer.dead = true;
+                clear_peer_all_wire(&mut self.decoder, &mut peer);
                 self.peers.insert(id, peer);
             }
         }
@@ -230,6 +237,7 @@ impl ConversationEndpoint {
         let Some(mut peer) = self.peers.remove(&client_id) else {
             return;
         };
+        clear_peer_focus_wire(&mut self.decoder, &mut peer, request);
         if retire_peer_focus(&mut *self.source, &mut peer, owner, request) {
             self.counters.focus_aborted = self.counters.focus_aborted.saturating_add(1);
         }
@@ -256,6 +264,7 @@ impl ConversationEndpoint {
         if retire_peer_focus(&mut *self.source, peer, owner, &req) {
             self.counters.focus_aborted = self.counters.focus_aborted.saturating_add(1);
         }
+        clear_peer_focus_wire(&mut self.decoder, peer, &req);
         self.finish_waiting_operator(op_id, (client_id, owner, &req), override_code);
     }
 
@@ -297,7 +306,7 @@ impl ConversationEndpoint {
         c.phase = ClientPhase::Unregistered;
         c.pending_upserts.clear();
         c.upsert_encoder = None;
-        c.ready_upsert = None;
+        clear_peer_non_control_wire(&mut self.decoder, peer);
         peer.discard_non_control_or_cut();
         Some((binding, owner))
     }
@@ -349,8 +358,21 @@ impl ConversationEndpoint {
             return 0;
         }
         #[cfg(test)]
-        let _obs = SeatGuard::enter(peer.stage.client().map(|c| c.binding.seat.as_str()));
-        let mut work = read_peer(&mut peer, clock.now_utc_ms().as_i64());
+        let seat_obs = peer
+            .stage
+            .client()
+            .map(|c| c.binding.seat.as_str())
+            .or(peer.wire.closing_seat.as_deref())
+            .map(ToOwned::to_owned);
+        #[cfg(test)]
+        let _obs = SeatGuard::enter(seat_obs.as_deref());
+        if matches!(peer.stage, Stage::Closing) {
+            let work = step_closing_peer(self, &mut peer);
+            self.peers.insert(id, peer);
+            return work;
+        }
+        let mut work = step_pending_control(self, &mut peer);
+        work = work.saturating_add(read_peer(&mut peer, clock.now_utc_ms().as_i64()));
         if peer.dead {
             self.on_peer_eof(id, &mut peer);
             self.peers.insert(id, peer);
@@ -370,7 +392,7 @@ impl ConversationEndpoint {
                 self.on_peer_eof(id, &mut peer);
             }
         }
-        let more = !peer.dead && peer.lines.has_line();
+        let more = !peer.dead && (peer.lines.has_line() || peer.wire.has_pending());
         self.peers.insert(id, peer);
         work.saturating_add(usize::from(more))
     }
@@ -380,6 +402,22 @@ impl ConversationEndpoint {
         for _ in 0..FRAMES_PER_TURN {
             if peer.dead || matches!(peer.stage, Stage::Closing) {
                 break;
+            }
+            match step_pending_inbound(&mut self.decoder, peer) {
+                InboundStep::Pending => return work.saturating_add(1),
+                InboundStep::Failed { seen, code } => {
+                    peer.seen = seen;
+                    self.malformed(id, peer, &code);
+                    work = work.saturating_add(1);
+                    continue;
+                }
+                InboundStep::Ready { seen, line } => {
+                    peer.seen = seen;
+                    self.dispatch_validated_client((id, clock), peer, &line);
+                    work = work.saturating_add(1);
+                    continue;
+                }
+                InboundStep::None => {}
             }
             let now = clock.now_utc_ms().as_i64();
             match peer.lines.next_line(peer.max_line(), now) {
@@ -399,6 +437,7 @@ impl ConversationEndpoint {
     }
 
     fn on_peer_eof(&mut self, id: u64, peer: &mut Peer) {
+        clear_peer_all_wire(&mut self.decoder, peer);
         if let Stage::Operator(o) = &mut peer.stage {
             if let Some(w) = o.waiting.take() {
                 self.abort_client_focus(w.client, w.owner, &w.request);
@@ -430,16 +469,17 @@ impl ConversationEndpoint {
     fn malformed(&mut self, id: u64, peer: &mut Peer, code: &str) {
         match &peer.stage {
             Stage::Client(c) => {
-                let line = self
-                    .decoder
-                    .encode(&c.binding, "error", &json!({ "code": code }));
+                let binding = c.binding.clone();
+                #[cfg(test)]
+                {
+                    peer.wire.closing_seat = Some(binding.seat.clone());
+                }
                 self.retire_client_on_loss(id, peer);
                 self.release_peer(peer);
+                clear_peer_non_control_wire(&mut self.decoder, peer);
                 peer.discard_non_control_or_cut();
-                if !peer.dead
-                    && let Some(line) = line
-                {
-                    let _ = peer.queue_control(&line);
+                if !peer.dead {
+                    queue_error_frame(self, peer, &binding, &json!({ "code": code }));
                 }
                 peer.stage = Stage::Closing;
             }
@@ -472,64 +512,27 @@ impl ConversationEndpoint {
     pub(super) fn offer(
         &mut self,
         peer: &mut Peer,
-        (op_id, request, kind): (u64, &str, PageKind),
+        target: (u64, &str, PageKind),
         page: Page,
         deadline: i64,
     ) {
-        let Some((binding, _owner)) = peer
-            .stage
-            .client()
-            .and_then(|c| Some((c.binding.clone(), c.owner()?)))
-        else {
-            return;
-        };
-        let line = if let Some(pre_encoded) = page.encoded_line {
-            if !self.decoder.validate_outbound(&pre_encoded, &binding) {
-                return self.gap(peer, request);
-            }
-            pre_encoded
-        } else {
-            let body = json!({
-                "requestId": request,
-                "cursor": page.cursor,
-                "items": page.items,
-                "complete": page.complete
-            });
-            let Some(encoded) = self.decoder.encode(&binding, "snapshot", &body) else {
-                return self.gap(peer, request);
-            };
-            encoded
-        };
-        let focus = (kind == PageKind::Focus).then(|| (op_id, request.to_owned()));
-        let Some(tag) = peer.client_frame_tag(Some(request.to_owned()), focus, WitnessMode::Check)
-        else {
-            return;
-        };
-        let end = if page.complete {
-            let Some(end) = peer.queue_boundary_owned(&line, tag) else {
-                return;
-            };
-            Some(end)
-        } else {
-            if !peer.queue_owned(&line, tag) {
-                return;
-            }
-            None
-        };
-        apply_offered_page(peer, (op_id, request, kind), page.cursor, end, deadline);
+        let _ = queue_offer_frame(self, peer, target, page, deadline);
     }
 
     pub(super) fn gap(&mut self, peer: &mut Peer, request: &str) {
-        let line = peer.stage.client().and_then(|c| {
-            let body = json!({ "code": "CAPABILITY_UNAVAILABLE", "requestId": request });
-            self.decoder.encode(&c.binding, "error", &body)
-        });
+        let binding = peer.stage.client().map(|c| c.binding.clone());
+        #[cfg(test)]
+        if let Some(b) = &binding {
+            peer.wire.closing_seat = Some(b.seat.clone());
+        }
         self.release_peer(peer);
+        clear_peer_non_control_wire(&mut self.decoder, peer);
         peer.discard_non_control_or_cut();
         if !peer.dead
-            && let Some(line) = line
+            && let Some(b) = binding
         {
-            let _ = peer.queue_control(&line);
+            let body = json!({ "code": "CAPABILITY_UNAVAILABLE", "requestId": request });
+            queue_error_frame(self, peer, &b, &body);
         }
         peer.stage = Stage::Closing;
     }
@@ -548,9 +551,29 @@ impl ConversationEndpoint {
             return;
         };
         let binding = c.binding.clone();
-        let frame = match self.decoder.decode(line, &binding) {
-            Ok(frame) => frame,
-            Err(code) => return self.malformed(id, peer, &code),
+        let vid = self.decoder.next_id();
+        let mut job =
+            WireValidateJob::new(vid, line.to_owned(), binding, WireDirection::ClientToHost);
+        match self.decoder.step_validate(&mut job, &mut peer.budget) {
+            ValidateStep::Pending => {
+                peer.wire.inbound = Some(PendingInbound {
+                    job,
+                    seen: peer.seen,
+                });
+            }
+            ValidateStep::Err(code) => self.malformed(id, peer, &code),
+            ValidateStep::Ok(valid) => self.dispatch_validated_client((id, clock), peer, &valid),
+        }
+    }
+
+    fn dispatch_validated_client(
+        &mut self,
+        (id, clock): (u64, &dyn Clock),
+        peer: &mut Peer,
+        line: &str,
+    ) {
+        let Ok(frame) = serde_json::from_str::<Value>(line) else {
+            return self.malformed(id, peer, "INVALID_FRAME");
         };
         let text = |k: &str| frame.get(k).and_then(Value::as_str).map(ToOwned::to_owned);
         let request = text("requestId").unwrap_or_default();
@@ -587,13 +610,11 @@ impl ConversationEndpoint {
     }
 
     pub(super) fn reply_error(&mut self, peer: &mut Peer, request: &str, code: &str) {
-        let Stage::Client(c) = &peer.stage else {
+        let Some(binding) = peer.stage.client().map(|c| c.binding.clone()) else {
             return;
         };
         let body = json!({ "code": code, "requestId": request });
-        if let Some(line) = self.decoder.encode(&c.binding, "error", &body) {
-            let _ = peer.queue_control(&line);
-        }
+        queue_error_frame(self, peer, &binding, &body);
     }
 
     fn register(
@@ -707,35 +728,19 @@ impl ConversationEndpoint {
         work
     }
 
-    fn emit_initial_activity(&mut self, peer: &mut Peer) {
-        let Some(tag) = peer.client_frame_tag(None, None, WitnessMode::Skip) else {
-            return;
-        };
-        let Stage::Client(c) = &mut peer.stage else {
-            return;
-        };
-        let shown = self
-            .perms
-            .activity
-            .get(&c.binding.seat)
-            .cloned()
-            .unwrap_or_else(|| json!({ "state": "idle" }));
-        if c.activity.replace(shown.clone()).as_ref() != Some(&shown)
-            && let Some(line) = self.decoder.encode(&c.binding, "activity", &shown)
-        {
-            let _ = peer.queue_owned(&line, tag);
-        }
-    }
-
     fn step(&mut self, id: u64, peer: &mut Peer, clock: &dyn Clock) -> usize {
-        self.emit_initial_activity(peer);
+        queue_initial_activity(self, peer);
         if peer.dead {
             return 0;
         }
-        let Some(action) = next_step_action(peer) else {
-            return 0;
+        let wire_work = match step_wire_before_action(self, peer, clock) {
+            PreStepWire::Stop(work) => return work,
+            PreStepWire::Continue(work) => work,
         };
-        match action {
+        let Some(action) = next_step_action(peer) else {
+            return wire_work;
+        };
+        wire_work.saturating_add(match action {
             StepAction::PendingRoute => self.registering(peer, clock),
             StepAction::RegisterAckVerify {
                 binding,
@@ -773,7 +778,7 @@ impl ConversationEndpoint {
                 owner,
                 request,
             } => stream_peer(self, peer, &binding, owner, &request),
-        }
+        })
     }
 
     fn step_page(
@@ -844,7 +849,12 @@ impl ConversationEndpoint {
         let gone: Vec<u64> = self
             .peers
             .iter()
-            .filter(|(_, p)| p.dead || matches!(p.stage, Stage::Closing) && p.out_empty())
+            .filter(|(_, p)| {
+                p.dead
+                    || matches!(p.stage, Stage::Closing)
+                        && p.out_empty()
+                        && !p.wire.has_pending_control()
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in gone {
@@ -914,6 +924,10 @@ impl ConversationDriver for ConversationEndpoint {
             .collect();
         for id in ids {
             if let Some(mut peer) = self.peers.remove(&id) {
+                #[cfg(test)]
+                let seat = peer.stage.client().map(|c| c.binding.seat.clone());
+                #[cfg(test)]
+                let _obs = SeatGuard::enter(seat.as_deref());
                 let req = peer
                     .stage
                     .client()
@@ -938,11 +952,11 @@ impl ConversationDriver for ConversationEndpoint {
             peer.budget.reset();
         }
         self.invalidate_stale_peers();
-        let mut active: BTreeSet<String> = self
+        let mut active: BTreeSet<u64> = self
             .peers
             .values()
             .filter(|p| !p.dead)
-            .filter_map(|p| p.stage.client().map(|c| c.binding.seat.clone()))
+            .filter_map(|p| p.stage.client().and_then(Client::owner).map(|o| o.0))
             .collect();
         let mut work = self.accept(clock);
         self.expire(clock);
@@ -953,7 +967,7 @@ impl ConversationDriver for ConversationEndpoint {
         active.extend(
             self.peers
                 .values()
-                .filter_map(|p| p.stage.client().map(|c| c.binding.seat.clone())),
+                .filter_map(|p| p.stage.client().and_then(Client::owner).map(|o| o.0)),
         );
         work = work.saturating_add(self.pump(clock));
         self.reap();

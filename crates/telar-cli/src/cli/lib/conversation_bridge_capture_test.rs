@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use super::super::conversation_auth::Binding;
+    use super::super::conversation_auth::{Binding, Credentials, Purpose, Transcript};
     use super::super::conversation_budget::{TurnBudget, observe};
     use super::super::conversation_endpoint::{ConversationEndpoint, Paged, SnapshotSource};
     use super::super::conversation_history::{NativeHistory, set_test_route};
@@ -8,7 +8,7 @@ mod tests {
         ClientSock, PullStatus, auth_seats, handshake, install_acp_routes, user_line,
     };
     use super::super::conversation_host::ConversationDriver;
-    use super::super::conversation_lifecycle::StreamOwner;
+    use super::super::conversation_lifecycle::{DeliverySeamPoint, SeamKind, StreamOwner};
     use super::super::conversation_turn_budget_test::tests::PeerMeteredSource;
     use serde_json::{Value, json};
     use std::fs::{self, OpenOptions};
@@ -58,6 +58,110 @@ mod tests {
             frames.push(serde_json::from_slice(&line).unwrap());
         }
         (status, frames)
+    }
+
+    fn write_hex(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+        for b in bytes {
+            use core::fmt::Write as _;
+            write!(&mut out, "{b:02x}").unwrap();
+        }
+        out
+    }
+
+    fn operator_focus_status(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        creds: &Path,
+    ) -> Option<String> {
+        let mut op = ClientSock::connect(ep.socket());
+        let nonce = write_hex(&[19_u8; 32]);
+        op.send(
+            &json!({
+                "auth": "telar.conversation-auth/1",
+                "purpose": "operator",
+                "surface": CHAT,
+                "seat": SEAT1,
+                "nonce": nonce
+            })
+            .to_string(),
+        );
+        let _ = ep.turn_clock(clock);
+        let offer = op.drain().1.into_iter().next()?;
+        let binding: Binding = serde_json::from_value(offer["binding"].clone()).ok()?;
+        let t = Transcript {
+            purpose: Purpose::Operator,
+            binding: &binding,
+            epoch: offer["epoch"].as_str()?,
+            nonce: &nonce,
+            challenge: offer["challenge"].as_str()?,
+        };
+        let key = Credentials::open(creds)
+            .ok()?
+            .key("acme", Purpose::Operator, "")
+            .ok()?;
+        let proof = key.prove("peer", &t)?;
+        op.send(&json!({ "proof": proof }).to_string());
+        for _ in 0..8 {
+            let _ = ep.turn_clock(clock);
+            if let Some(res) = op.drain().1.into_iter().find_map(|f| {
+                f.get("result")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            }) {
+                return Some(res);
+            }
+        }
+        None
+    }
+
+    fn expected_error(req: &str, code: &str) -> String {
+        format!(
+            "{}\n",
+            json!({
+                "code": code,
+                "format": "telar.conversation/1",
+                "generation": "gen-1",
+                "instance": "acme",
+                "kind": "error",
+                "requestId": req,
+                "seat": SEAT1,
+                "surface": CHAT
+            })
+        )
+    }
+
+    fn expected_upsert(epoch: &str, offset: u64, item: &Value) -> String {
+        format!(
+            "{}\n",
+            json!({
+                "cursor": { "epoch": epoch, "offset": offset },
+                "format": "telar.conversation/1",
+                "generation": "gen-1",
+                "instance": "acme",
+                "item": item,
+                "kind": "upsert",
+                "seat": SEAT1,
+                "surface": CHAT
+            })
+        )
+    }
+
+    fn drain_to_eof_raw(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        ui: &mut ClientSock,
+        raw: &mut Vec<u8>,
+    ) {
+        for _ in 0..64 {
+            let st = ui.pull_eof_checked(raw);
+            assert_ne!(st, PullStatus::Err, "socket read error is not EOF");
+            if st == PullStatus::Eof {
+                return;
+            }
+            let _ = ep.turn_clock(clock);
+        }
+        panic!("socket never reached genuine zero-byte EOF");
     }
 
     fn drain_to_genuine_eof(
@@ -244,6 +348,73 @@ mod tests {
         panic!("fresh epoch snapshot never arrived");
     }
 
+    fn await_live_upsert_raw(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        ui: &mut ClientSock,
+        raw: &mut Vec<u8>,
+    ) {
+        for _ in 0..64 {
+            let _ = ep.turn_clock(clock);
+            let (_, frames) = pull_frames_raw(ui, raw);
+            if frames.iter().any(|f| f["kind"] == json!("upsert")) {
+                return;
+            }
+        }
+        panic!("expected live upsert after ACK never arrived");
+    }
+
+    fn assert_barrier_replacement_wire(raw_b: &[u8], epoch_b: &str) {
+        let snap_items = json!([{
+            "id": "user:u:u-new:0",
+            "order": 0,
+            "revision": 0,
+            "role": "user",
+            "text": "fresh-row"
+        }]);
+        let live_item = json!({
+            "id": "user:u:u-live:0",
+            "order": 1,
+            "revision": 1,
+            "role": "user",
+            "text": "post-ack-live"
+        });
+        let expected = format!(
+            "{}{}{}",
+            expected_activity_idle(),
+            expected_snapshot("r-b", epoch_b, 1, &snap_items),
+            expected_upsert(epoch_b, 2, &live_item),
+        );
+        assert_eq!(String::from_utf8_lossy(raw_b), expected);
+    }
+
+    fn ack_live_and_revoke_barrier(
+        fx: &mut CaptureFixture,
+        ui_b: &mut ClientSock,
+        raw_b: &mut Vec<u8>,
+        epoch_b: &str,
+    ) {
+        let acks_before = fx.ep.counters().ack_accepted;
+        ui_b.send(&ui_b.frame(
+            "ack",
+            &json!({ "requestId": "r-b", "cursor": { "epoch": epoch_b, "offset": 1 } }),
+        ));
+        let _ = fx.ep.turn_clock(&fx.clock);
+        assert_eq!(fx.ep.counters().ack_accepted, acks_before.saturating_add(1));
+        append_raw(
+            &fx.file,
+            &format!("{}\n", user_line("s1", &fx.cwd, "u-live", "post-ack-live")),
+        );
+        await_live_upsert_raw(&mut fx.ep, &fx.clock, ui_b, raw_b);
+        fx.ep.set_authority(auth_seats(&[]));
+        drain_to_genuine_eof(&mut fx.ep, &fx.clock, ui_b, raw_b);
+        fx.ep.set_authority(auth_seats(&[(SEAT1, "gen-1")]));
+        assert_eq!(
+            operator_focus_status(&mut fx.ep, &fx.clock, &fx.creds).as_deref(),
+            Some("NO_CLIENT")
+        );
+    }
+
     fn verify_barrier_replacement_bytes(fx: &mut CaptureFixture) {
         let epoch_a = fx.init_cur["epoch"].as_str().unwrap().to_owned();
         append_raw(
@@ -266,6 +437,10 @@ mod tests {
         let _ = fx.ep.turn_clock(&fx.clock);
         let (_, early_frames) = pull_frames_raw(&mut ui_b, &mut raw_b);
         assert!(early_frames.iter().all(|f| f["kind"] != json!("snapshot")));
+        assert_eq!(
+            operator_focus_status(&mut fx.ep, &fx.clock, &fx.creds).as_deref(),
+            Some("NO_CLIENT")
+        );
         fs::write(
             &fx.tmp,
             format!("{}\n", user_line("s1", &fx.cwd, "u-new", "fresh-row")),
@@ -274,26 +449,12 @@ mod tests {
         fs::rename(&fx.tmp, &fx.file).unwrap();
         let epoch_b = await_fresh_epoch_snapshot(&mut fx.ep, &fx.clock, &mut ui_b, &mut raw_b);
         assert_ne!(epoch_b, epoch_a);
-        let expected_items = json!([{
-            "id": "user:u:u-new:0",
-            "order": 0,
-            "revision": 0,
-            "role": "user",
-            "text": "fresh-row"
-        }]);
-        ui_b.send(&ui_b.frame(
-            "ack",
-            &json!({ "requestId": "r-b", "cursor": { "epoch": epoch_b, "offset": 1 } }),
-        ));
-        let _ = fx.ep.turn_clock(&fx.clock);
-        fx.ep.set_authority(auth_seats(&[]));
-        drain_to_genuine_eof(&mut fx.ep, &fx.clock, &mut ui_b, &mut raw_b);
-        let expected = format!(
-            "{}{}",
-            expected_activity_idle(),
-            expected_snapshot("r-b", &epoch_b, 1, &expected_items),
+        assert_eq!(
+            operator_focus_status(&mut fx.ep, &fx.clock, &fx.creds).as_deref(),
+            Some("NO_CLIENT")
         );
-        assert_eq!(String::from_utf8_lossy(&raw_b), expected);
+        ack_live_and_revoke_barrier(fx, &mut ui_b, &mut raw_b, &epoch_b);
+        assert_barrier_replacement_wire(&raw_b, &epoch_b);
     }
 
     #[test]
@@ -384,6 +545,35 @@ mod tests {
         assert_eq!(after.read_bytes.saturating_sub(before.read_bytes), TURN_CAP);
     }
 
+    fn assert_periodic_equal_stamp_49_then_50(hist: &mut NativeHistory, b: &Binding) {
+        for _ in 1..=49_usize {
+            assert!(!hist.has_pending_work(b, StreamOwner(1)));
+            let (m0, _) = hist.metrics_snapshot();
+            assert_eq!(
+                hist.changes(b, StreamOwner(1), &mut TurnBudget::fresh())
+                    .unwrap()
+                    .len(),
+                0
+            );
+            let (m1, _) = hist.metrics_snapshot();
+            assert_eq!(m1.read_bytes, m0.read_bytes);
+            assert_eq!(m1.hash_bytes, m0.hash_bytes);
+        }
+        assert!(hist.has_pending_work(b, StreamOwner(1)));
+        let mut got = Vec::new();
+        for _ in 0..16 {
+            got.extend(
+                hist.changes(b, StreamOwner(1), &mut TurnBudget::fresh())
+                    .unwrap(),
+            );
+            if !got.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1["text"], json!("same-len-row"));
+    }
+
     #[test]
     fn history_idle_poll_periodic_equal_stamp_rewrite_and_concurrent_dirty() {
         let root = scratch("hb-idle-eq").unwrap();
@@ -424,18 +614,8 @@ mod tests {
         );
         drain_idle_changes(&mut hist, &b, 8);
         fs::write(&file, &with_lf).unwrap();
-        let mut got = Vec::new();
-        for _ in 0..64 {
-            got.extend(
-                hist.changes(&b, StreamOwner(1), &mut TurnBudget::fresh())
-                    .unwrap(),
-            );
-            if !got.is_empty() {
-                break;
-            }
-        }
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].1["text"], json!("same-len-row"));
+        hist.freeze_stamp_to_current_for_test(&b);
+        assert_periodic_equal_stamp_49_then_50(&mut hist, &b);
     }
 
     #[test]
@@ -478,7 +658,13 @@ mod tests {
         assert_eq!(got[0].1["text"], json!("real-watch-ok"));
     }
 
-    fn verify_partial_24b_replacement(fx: &mut CaptureFixture) {
+    fn verify_partial_snapshot_cut(fx: &mut CaptureFixture) {
+        fs::write(
+            &fx.tmp,
+            format!("{}\n", user_line("s1", &fx.cwd, "u-cut-seed", "cut-seed")),
+        )
+        .unwrap();
+        fs::rename(&fx.tmp, &fx.file).unwrap();
         let mut ui = ClientSock::connect(fx.ep.socket());
         handshake(
             &mut fx.ep,
@@ -487,45 +673,53 @@ mod tests {
             ("surface", SEAT1),
             &fx.creds,
         );
+        let (f_hook, t_hook, c_hook) = (fx.file.clone(), fx.tmp.clone(), fx.cwd.clone());
+        fx.ep
+            .set_delivery_seam(Some(Arc::new(move |point, kind, sent| {
+                if point == DeliverySeamPoint::AfterPreflight
+                    && kind == SeamKind::Stream
+                    && sent == 24
+                {
+                    fs::write(
+                        &t_hook,
+                        format!("{}\n", user_line("s1", &c_hook, "u-rep2", "after-24b")),
+                    )
+                    .unwrap();
+                    fs::rename(&t_hook, &f_hook).unwrap();
+                }
+            })));
         fx.ep.set_client_write_cap(Some(24));
-        ui.send(&ui.frame("register", &json!({ "requestId": "r-cap" })));
         let mut raw = Vec::new();
-        let mut saw_bytes = false;
-        for _ in 0..64 {
-            let _ = fx.ep.turn_clock(&fx.clock);
-            drop(pull_frames_raw(&mut ui, &mut raw));
-            if raw.len() >= 24 {
-                saw_bytes = true;
-                break;
-            }
-        }
-        assert!(saw_bytes);
-        fs::write(
-            &fx.tmp,
-            format!("{}\n", user_line("s1", &fx.cwd, "u-rep2", "after-24b")),
-        )
-        .unwrap();
-        fs::rename(&fx.tmp, &fx.file).unwrap();
+        ui.send(&ui.frame("register", &json!({ "requestId": "r-cap" })));
+        drain_to_eof_raw(&mut fx.ep, &fx.clock, &mut ui, &mut raw);
+        fx.ep.set_delivery_seam(None);
         fx.ep.set_client_write_cap(None);
-        drain_to_genuine_eof(&mut fx.ep, &fx.clock, &mut ui, &mut raw);
+        assert_eq!(raw.len(), 48, "exact 48-byte partial snapshot cut expected");
+        let prefix = String::from_utf8_lossy(&raw);
+        assert!(prefix.starts_with("{\"complete\":true,\"cursor\":{\"epoch\":\""));
+        assert!(!prefix.contains("after-24b"));
+        assert_eq!(
+            operator_focus_status(&mut fx.ep, &fx.clock, &fx.creds).as_deref(),
+            Some("NO_CLIENT")
+        );
     }
 
-    #[test]
-    fn history_replacement_capture_partial_prefix_pre_ack_post_ack_and_same_name() {
-        let mut fx = setup_detached_capture_fixture("hb-rep-orders");
-        verify_partial_24b_replacement(&mut fx);
-
-        let mut ui2 = ClientSock::connect(fx.ep.socket());
+    fn verify_pre_ack_same_name_reset(fx: &mut CaptureFixture) {
+        let mut ui = ClientSock::connect(fx.ep.socket());
         handshake(
             &mut fx.ep,
             &fx.clock,
-            &mut ui2,
+            &mut ui,
             ("surface", SEAT1),
             &fx.creds,
         );
-        let mut raw2 = Vec::new();
-        ui2.send(&ui2.frame("register", &json!({ "requestId": "r-preack" })));
-        let ep2 = await_fresh_epoch_snapshot(&mut fx.ep, &fx.clock, &mut ui2, &mut raw2);
+        let mut raw = Vec::new();
+        ui.send(&ui.frame("register", &json!({ "requestId": "r-preack" })));
+        let ep = await_fresh_epoch_snapshot(&mut fx.ep, &fx.clock, &mut ui, &mut raw);
+        assert_eq!(
+            operator_focus_status(&mut fx.ep, &fx.clock, &fx.creds).as_deref(),
+            Some("NO_CLIENT")
+        );
         fs::write(
             &fx.file,
             format!(
@@ -534,13 +728,151 @@ mod tests {
             ),
         )
         .unwrap();
-        ui2.send(&ui2.frame(
+        let acks_before = fx.ep.counters().ack_accepted;
+        ui.send(&ui.frame(
             "ack",
-            &json!({ "requestId": "r-preack", "cursor": { "epoch": ep2, "offset": 1 } }),
+            &json!({ "requestId": "r-preack", "cursor": { "epoch": ep, "offset": 1 } }),
         ));
-        drain_to_genuine_eof(&mut fx.ep, &fx.clock, &mut ui2, &mut raw2);
-        let text2 = String::from_utf8_lossy(&raw2);
-        assert!(text2.contains("CAPABILITY_UNAVAILABLE"));
-        assert!(!text2.contains("same-name-reset"));
+        drain_to_genuine_eof(&mut fx.ep, &fx.clock, &mut ui, &mut raw);
+        assert_eq!(fx.ep.counters().ack_accepted, acks_before);
+        assert_eq!(
+            operator_focus_status(&mut fx.ep, &fx.clock, &fx.creds).as_deref(),
+            Some("NO_CLIENT")
+        );
+        let snap_items = json!([{
+            "id": "user:u:u-rep2:0",
+            "order": 0,
+            "revision": 0,
+            "role": "user",
+            "text": "after-24b"
+        }]);
+        let expected = format!(
+            "{}{}{}",
+            expected_snapshot("r-preack", &ep, 1, &snap_items),
+            expected_activity_idle(),
+            expected_error("r-preack", "CAPABILITY_UNAVAILABLE"),
+        );
+        assert_eq!(String::from_utf8_lossy(&raw), expected);
+    }
+
+    #[derive(Clone, Copy)]
+    enum PostAckReplace {
+        Rename,
+        SameName,
+    }
+
+    impl PostAckReplace {
+        const fn labels(
+            self,
+        ) -> (
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+        ) {
+            match self {
+                Self::Rename => (
+                    "r-post-ren",
+                    "u-post-r",
+                    "post-seed-r",
+                    "u-live-r",
+                    "live-ready-r",
+                ),
+                Self::SameName => (
+                    "r-post-same",
+                    "u-post-s",
+                    "post-seed-s",
+                    "u-live-s",
+                    "live-ready-s",
+                ),
+            }
+        }
+    }
+
+    fn assert_post_ack_wire(mode: PostAckReplace, ep: &str, raw: &[u8]) {
+        let (req, seed_id, seed_txt, live_id, live_txt) = mode.labels();
+        let snap_items = json!([{
+            "id": format!("user:u:{seed_id}:0"),
+            "order": 0,
+            "revision": 0,
+            "role": "user",
+            "text": seed_txt
+        }]);
+        let live_item = json!({
+            "id": format!("user:u:{live_id}:0"),
+            "order": 1,
+            "revision": 1,
+            "role": "user",
+            "text": live_txt
+        });
+        let expected = format!(
+            "{}{}{}{}",
+            expected_snapshot(req, ep, 1, &snap_items),
+            expected_activity_idle(),
+            expected_upsert(ep, 2, &live_item),
+            expected_error(req, "CAPABILITY_UNAVAILABLE"),
+        );
+        assert_eq!(String::from_utf8_lossy(raw), expected);
+    }
+
+    fn verify_post_ack_rename_and_same_name(fx: &mut CaptureFixture, mode: PostAckReplace) {
+        let (req, seed_id, seed_txt, live_id, live_txt) = mode.labels();
+        fs::write(
+            &fx.tmp,
+            format!("{}\n", user_line("s1", &fx.cwd, seed_id, seed_txt)),
+        )
+        .unwrap();
+        fs::rename(&fx.tmp, &fx.file).unwrap();
+        let mut ui = ClientSock::connect(fx.ep.socket());
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui,
+            ("surface", SEAT1),
+            &fx.creds,
+        );
+        let mut raw = Vec::new();
+        ui.send(&ui.frame("register", &json!({ "requestId": req })));
+        let ep = await_fresh_epoch_snapshot(&mut fx.ep, &fx.clock, &mut ui, &mut raw);
+        assert_eq!(
+            operator_focus_status(&mut fx.ep, &fx.clock, &fx.creds).as_deref(),
+            Some("NO_CLIENT")
+        );
+        let acks_before = fx.ep.counters().ack_accepted;
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": req, "cursor": { "epoch": ep, "offset": 1 } }),
+        ));
+        let _ = fx.ep.turn_clock(&fx.clock);
+        assert_eq!(fx.ep.counters().ack_accepted, acks_before.saturating_add(1));
+        append_raw(
+            &fx.file,
+            &format!("{}\n", user_line("s1", &fx.cwd, live_id, live_txt)),
+        );
+        await_live_upsert_raw(&mut fx.ep, &fx.clock, &mut ui, &mut raw);
+        let repl = format!("{}\n", user_line("s1", &fx.cwd, "u-after", "must-not-leak"));
+        match mode {
+            PostAckReplace::SameName => fs::write(&fx.file, repl).unwrap(),
+            PostAckReplace::Rename => {
+                fs::write(&fx.tmp, repl).unwrap();
+                fs::rename(&fx.tmp, &fx.file).unwrap();
+            }
+        }
+        drain_to_genuine_eof(&mut fx.ep, &fx.clock, &mut ui, &mut raw);
+        assert_eq!(
+            operator_focus_status(&mut fx.ep, &fx.clock, &fx.creds).as_deref(),
+            Some("NO_CLIENT")
+        );
+        assert_post_ack_wire(mode, &ep, &raw);
+    }
+
+    #[test]
+    fn history_replacement_capture_partial_prefix_pre_ack_post_ack_and_same_name() {
+        let mut fx = setup_detached_capture_fixture("hb-rep-orders");
+        verify_partial_snapshot_cut(&mut fx);
+        verify_pre_ack_same_name_reset(&mut fx);
+        verify_post_ack_rename_and_same_name(&mut fx, PostAckReplace::Rename);
+        verify_post_ack_rename_and_same_name(&mut fx, PostAckReplace::SameName);
     }
 }

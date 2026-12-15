@@ -5,14 +5,14 @@ use super::conversation_budget::TurnBudget;
 use super::conversation_budget::observe;
 use super::conversation_endpoint::Page;
 use super::conversation_history_index::{
-    ChunkStep, HASH_CHUNK_BYTES, HistoryIndex, HistoryMetrics, MAX_BYTES, PAGE_BYTES, PageEnd,
-    VerifyOutcome, VerifyPass, digest_hex, fold_snapshot_items, hash_update, item_id_order,
-    read_chunk_step,
+    ChunkStep, HASH_CHUNK_BYTES, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, PAGE_BYTES,
+    PageEnd, VerifyOutcome, VerifyPass, digest_hex, fold_snapshot_items, hash_update,
+    item_id_order, read_chunk_step,
 };
 use super::conversation_history_reduce::{ChunkReducerPass, ReduceStep, ReducedChunk};
 use super::conversation_history_state::{
-    IncompleteRecheck, IncompleteWitness, MAX_LOG, PrefixCheck, RebuildMode, RebuildState,
-    ResumeState, ResumeStep, SeedPhase, StampCheck, Stream, StreamPhase,
+    IncompleteRecheck, IncompleteWitness, MAX_LOG, PrefixCheck, RebuildMode, ResumeStep, SeedPhase,
+    StampCheck, Stream, StreamPhase,
 };
 use super::conversation_json_writer::{JsonWriter, WriteStep};
 use super::conversation_lifecycle::StreamOwner;
@@ -25,6 +25,44 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use telar_powers::files::FileStamp;
+
+pub(super) struct ResumeState {
+    pub(super) owner: StreamOwner,
+    pub(super) from_off: u64,
+    pub(super) target_prefix: u64,
+    pub(super) high_water: u64,
+    pub(super) scan_offset: u64,
+    pub(super) rebuild: RebuildMode,
+    pub(super) prefix: PrefixCheck,
+    pub(super) verify_hasher: Sha256,
+    pub(super) staged_index: HistoryIndex,
+    pub(super) staged_items: Vec<Value>,
+    pub(super) staged_log: VecDeque<(String, usize)>,
+    pub(super) staged_sent: u64,
+    pub(super) delta_encoded: BTreeMap<usize, Vec<u8>>,
+    pub(super) delta_total_bytes: usize,
+    pub(super) env_builder: Option<EnvelopeBuilder>,
+    pub(super) env: Option<SnapshotEnvelope>,
+    pub(super) active_encode: Option<(usize, JsonWriter)>,
+    pub(super) seed_queue: VecDeque<usize>,
+    pub(super) suffix_encode_queue: VecDeque<usize>,
+    pub(super) seed_phase: SeedPhase,
+    pub(super) validated_stamp: FileStamp,
+    pub(super) verify: Option<VerifyPass>,
+    pub(super) spill: Option<LineSpill>,
+    pub(super) pending_reduce: Option<ChunkReducerPass>,
+    pub(super) incomplete: Option<IncompleteWitness>,
+}
+
+pub(super) struct RebuildState {
+    pub(super) scan_offset: u64,
+    pub(super) target_prefix: u64,
+    pub(super) verify_hasher: Sha256,
+    pub(super) staged_index: HistoryIndex,
+    pub(super) staged_items: Vec<Value>,
+    pub(super) spill: Option<LineSpill>,
+    pub(super) pending_reduce: Option<ChunkReducerPass>,
+}
 
 pub(super) fn begin_resume(
     s: &mut Stream,

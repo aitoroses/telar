@@ -65,6 +65,7 @@ pub(super) struct ChunkReducerPass {
     cl: Option<ChunkLines>,
     stage_id: String,
     owner_id: u64,
+    #[cfg(test)]
     seat: String,
     base_line: u64,
     base_order: u64,
@@ -112,10 +113,13 @@ impl ChunkReducerPass {
         tracker: StageTracker,
     ) -> Self {
         let id = NEXT_STAGE_ID.fetch_add(1, Ordering::Relaxed);
+        #[cfg(not(test))]
+        drop(seat);
         Self {
             cl: Some(cl),
             stage_id: format!("o{owner_id}-p{id}"),
             owner_id,
+            #[cfg(test)]
             seat,
             base_line: index.line,
             base_order: index.next_order,
@@ -256,6 +260,7 @@ impl ChunkReducerPass {
             owner: self.owner_id,
             stage_id: self.stage_id.clone(),
             route: DropRoute {
+                #[cfg(test)]
                 seat: self.seat.clone(),
                 profile: route_meta.0.clone(),
                 session: route_meta.1.to_owned(),

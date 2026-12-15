@@ -13,18 +13,17 @@ pub(super) use super::conversation_history_index::{
     StampCheck,
 };
 use super::conversation_history_reduce::{ChunkReducerPass, ReduceStep, ReducedChunk};
-use super::conversation_history_resume::{start_rebuild_for_tail, step_rebuild_for_tail};
-use super::conversation_history_stage::StageTracker;
-use super::conversation_json_writer::JsonWriter;
-use super::conversation_lifecycle::StreamOwner;
-use super::conversation_page_writer::{
-    EnvelopeBuilder, PageBuildStep, PageBuilder, SnapshotEnvelope,
+use super::conversation_history_resume::{
+    RebuildState, ResumeState, start_rebuild_for_tail, step_rebuild_for_tail,
 };
+use super::conversation_history_stage::StageTracker;
+use super::conversation_lifecycle::StreamOwner;
+use super::conversation_page_writer::{PageBuildStep, PageBuilder};
 use super::runner_impl::InstallationWorld;
 use core::mem;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use telar_powers::files::{FileIdentity, FileStamp};
 
 pub(super) const MAX_LOG: usize = 256;
@@ -47,44 +46,6 @@ pub(super) struct OpenState {
     pub(super) page_builder: Option<PageBuilder>,
 }
 
-pub(super) struct ResumeState {
-    pub(super) owner: StreamOwner,
-    pub(super) from_off: u64,
-    pub(super) target_prefix: u64,
-    pub(super) high_water: u64,
-    pub(super) scan_offset: u64,
-    pub(super) rebuild: RebuildMode,
-    pub(super) prefix: PrefixCheck,
-    pub(super) verify_hasher: Sha256,
-    pub(super) staged_index: HistoryIndex,
-    pub(super) staged_items: Vec<Value>,
-    pub(super) staged_log: VecDeque<(String, usize)>,
-    pub(super) staged_sent: u64,
-    pub(super) delta_encoded: BTreeMap<usize, Vec<u8>>,
-    pub(super) delta_total_bytes: usize,
-    pub(super) env_builder: Option<EnvelopeBuilder>,
-    pub(super) env: Option<SnapshotEnvelope>,
-    pub(super) active_encode: Option<(usize, JsonWriter)>,
-    pub(super) seed_queue: VecDeque<usize>,
-    pub(super) suffix_encode_queue: VecDeque<usize>,
-    pub(super) seed_phase: SeedPhase,
-    pub(super) validated_stamp: FileStamp,
-    pub(super) verify: Option<VerifyPass>,
-    pub(super) spill: Option<LineSpill>,
-    pub(super) pending_reduce: Option<ChunkReducerPass>,
-    pub(super) incomplete: Option<IncompleteWitness>,
-}
-
-pub(super) struct RebuildState {
-    pub(super) scan_offset: u64,
-    pub(super) target_prefix: u64,
-    pub(super) verify_hasher: Sha256,
-    pub(super) staged_index: HistoryIndex,
-    pub(super) staged_items: Vec<Value>,
-    pub(super) spill: Option<LineSpill>,
-    pub(super) pending_reduce: Option<ChunkReducerPass>,
-}
-
 pub(super) enum StreamPhase {
     Opening(Box<OpenState>),
     Resuming(Box<ResumeState>),
@@ -104,6 +65,13 @@ pub(super) enum ResumeStep {
     Pending,
     Fallback,
     YieldFallback,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeriodicMode {
+    Enabled,
+    Disabled,
 }
 
 pub(super) struct Stream {
@@ -135,6 +103,8 @@ pub(super) struct Stream {
     pub(super) tail_reduce: Option<ChunkReducerPass>,
     pub(super) stages: StageTracker,
     pub(super) idle: u32,
+    #[cfg(test)]
+    periodic_mode: PeriodicMode,
     pub(super) touched: u64,
     pub(super) phase: StreamPhase,
 }
@@ -211,6 +181,8 @@ impl Stream {
             tail_reduce: None,
             stages,
             idle: 0,
+            #[cfg(test)]
+            periodic_mode: PeriodicMode::Enabled,
             touched,
             phase: StreamPhase::Opening(open),
         })
@@ -246,6 +218,29 @@ impl Stream {
         self.watch.as_ref().is_some_and(WatchSource::is_dirty)
     }
 
+    #[cfg(test)]
+    pub(super) fn freeze_stamp_to_current(&mut self) {
+        if let Some(cur) = self.at.stamp() {
+            self.validated_stamp = cur;
+            if let Some(w) = self.incomplete.as_mut() {
+                w.stamp = cur;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn disable_periodic_poll(&mut self) {
+        self.periodic_mode = PeriodicMode::Disabled;
+    }
+
+    pub(super) fn periodic_poll_due(&self) -> bool {
+        #[cfg(test)]
+        if matches!(self.periodic_mode, PeriodicMode::Disabled) {
+            return false;
+        }
+        self.idle.saturating_add(1) >= POLL && self.pending.is_empty()
+    }
+
     pub(super) fn has_pending_work(&self) -> bool {
         matches!(
             self.phase,
@@ -256,7 +251,7 @@ impl Stream {
             || self.tail_reduce.is_some()
             || self.recheck_incomplete == IncompleteRecheck::Pending
             || self.watch_is_dirty()
-            || (self.idle >= POLL && self.pending.is_empty())
+            || self.periodic_poll_due()
             || self.at.stamp().is_some_and(|st| {
                 st.size() > self.known_end() || self.incomplete.is_some_and(|w| st != w.stamp)
             })
@@ -799,7 +794,6 @@ impl Stream {
             return self.consume_verified_uncommitted(world, budget, metrics);
         }
         let woke = self.take_dirty();
-        self.idle = self.idle.saturating_add(1);
         let draining = self.validated_stamp.size() > self.known_end()
             || self.tail_spill.is_some()
             || self.tail_reduce.is_some();
@@ -807,7 +801,8 @@ impl Stream {
             st != self.validated_stamp
                 && (st.size() > self.known_end() || self.incomplete.is_some_and(|w| st != w.stamp))
         });
-        let periodic = self.idle >= POLL && !draining && self.pending.is_empty();
+        let periodic = self.periodic_poll_due() && !draining;
+        self.idle = self.idle.saturating_add(1);
         if self.pending.len() < UPSERT_TURN_ITEMS && (woke || periodic || draining || stamp_moved) {
             let mode = if stamp_moved || periodic || (woke && !draining) {
                 TailCheckMode::ForceHash

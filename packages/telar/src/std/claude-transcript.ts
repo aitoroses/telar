@@ -19,6 +19,8 @@ import {
   finishDigest,
   handlePullPhase,
   hasLoneSurrogate,
+  internStagedStr,
+  notifyStageRetainedObserver,
   stepStagedBodyHashes,
   takeItemKeysPage,
   takeKeysPage,
@@ -586,10 +588,10 @@ const collectItemKeys = (
 };
 
 const runStagedReduction = (
+  staged: StagedChunk,
   rows: readonly ParsedVisibleRow[],
   seen: Set<string>,
   aliases: Map<string, string>,
-  items: Map<string, ClaudeItemMeta>,
   startNextOrder: number,
   bodyHashes: Map<string, string>,
 ):
@@ -597,14 +599,13 @@ const runStagedReduction = (
       readonly nextOrder: number;
       readonly seenDelta: string[];
       readonly aliasDelta: Record<string, string>;
-      readonly anchors: string[];
       readonly changes: ReducedChangeRef[];
     }
   | undefined => {
   const seenDelta: string[] = [];
   const aliasDelta: Record<string, string> = {};
-  const anchors: string[] = [];
   const changes: ReducedChangeRef[] = [];
+  const items = new Map(staged.inItems);
   let nextOrder = startNextOrder;
   for (const [rowIdx, r] of rows.entries()) {
     if (r.replayKey !== undefined) {
@@ -614,19 +615,21 @@ const runStagedReduction = (
     }
     const native = resolveRowAnchor(r, aliases, aliasDelta);
     if (native === undefined) return undefined;
-    const anchorIdx = anchors.length;
-    if (r.blocks.length > 0) anchors.push(native);
+    if (r.blocks.length === 0) continue;
+    const anchorIdx = internStagedStr(staged, native);
+    const ownerId = internStagedStr(staged, r.uuid ?? "");
+    if (anchorIdx === undefined || ownerId === undefined) return undefined;
     for (const [blkIdx, [slot, body]] of r.blocks.entries()) {
       const id = `${r.role}:${native}:${slot}`;
       if (utf8ByteLen(id) > MAX_KEY_BYTES) return undefined;
-      const was = items.get(id);
-      if (was && was.owner !== (r.uuid ?? "") && !r.indexed) return undefined;
+      const compactKey = `${r.role}:${anchorIdx}:${slot}`;
+      const was = items.get(compactKey);
+      if (was && was.ownerId !== ownerId && !r.indexed) return undefined;
       const hash = bodyHashes.get(`${rowIdx}:${blkIdx}`);
       if (hash === undefined) return undefined;
       if (was?.hash === hash) continue;
       const order = was ? was.order : nextOrder++;
-      const nextMeta: ClaudeItemMeta = { order, hash, owner: r.uuid ?? "" };
-      items.set(id, nextMeta);
+      items.set(compactKey, { order, hash, ownerId });
       changes.push({
         anchorIdx,
         role: r.role,
@@ -634,12 +637,12 @@ const runStagedReduction = (
         order,
         revision: r.line,
         hash,
-        owner: r.uuid ?? "",
+        ownerId,
         text: body,
       });
     }
   }
-  return { nextOrder, seenDelta, aliasDelta, anchors, changes };
+  return { nextOrder, seenDelta, aliasDelta, changes };
 };
 
 const addStagedSeenAndAliases = (
@@ -678,12 +681,22 @@ const addStagedItems = (
     const kb = utf8ByteLen(k);
     const ob = utf8ByteLen(v.owner);
     if (kb > MAX_KEY_BYTES || ob > MAX_KEY_BYTES) return false;
-    if (!staged.inItems.has(k)) {
+    const first = k.indexOf(":");
+    const last = k.lastIndexOf(":");
+    if (first <= 0 || last <= first + 1 || last + 1 >= k.length) return false;
+    const role = k.slice(0, first);
+    const anchor = k.slice(first + 1, last);
+    const slot = k.slice(last + 1);
+    const anchorId = internStagedStr(staged, anchor);
+    const ownerId = internStagedStr(staged, v.owner);
+    if (anchorId === undefined || ownerId === undefined) return false;
+    const compactKey = `${role}:${anchorId}:${slot}`;
+    if (!staged.inItems.has(compactKey)) {
       if (staged.inItems.size >= MAX_CHUNK_KEYS) return false;
-      staged.retainedInputBytes += kb + ob + utf8ByteLen(v.hash) + 16;
+      staged.retainedInputBytes += compactKey.length + utf8ByteLen(v.hash) + 16;
       if (staged.retainedInputBytes > MAX_STAGED_BYTES) return false;
     }
-    staged.inItems.set(k, v);
+    staged.inItems.set(compactKey, { order: v.order, hash: v.hash, ownerId });
   }
   return true;
 };
@@ -739,6 +752,24 @@ const runReduction = (
 };
 
 export function claudeConversationReducer(
+  text: string,
+  session: string,
+  cwd: string,
+  input: ClaudeReducerInput,
+): ClaudeReducerOutput | undefined {
+  const observeRetained =
+    input.phase === "drop" ||
+    input.phase === "stage" ||
+    input.phase === "pull" ||
+    input.stageId !== undefined;
+  try {
+    return runClaudeConversationReducer(text, session, cwd, input);
+  } finally {
+    if (observeRetained) notifyStageRetainedObserver();
+  }
+}
+
+function runClaudeConversationReducer(
   text: string,
   session: string,
   cwd: string,
@@ -801,7 +832,20 @@ export function claudeConversationReducer(
           STAGED_CHUNKS.delete(stageId);
           return undefined;
         }
-        staged.itemAnchors = anchors;
+        const interned: number[] = [];
+        for (const a of anchors) {
+          if (a === undefined || a === "") {
+            interned.push(-1);
+          } else {
+            const id = internStagedStr(staged, a);
+            if (id === undefined) {
+              STAGED_CHUNKS.delete(stageId);
+              return undefined;
+            }
+            interned.push(id);
+          }
+        }
+        staged.itemAnchors = interned;
         staged.itemRowPos = 0;
         staged.itemBlkPos = 0;
         staged.emittedItemKeys.clear();
@@ -831,10 +875,10 @@ export function claudeConversationReducer(
       const hashedBytes = step.hashed;
       if (!step.done) return { phase: "reduce", done: false, hashedBytes };
       const res = runStagedReduction(
+        staged,
         rows,
         new Set(staged.inSeen),
         new Map(staged.inAliases),
-        new Map(staged.inItems),
         input.nextOrder,
         staged.bodyHashes,
       );
@@ -849,7 +893,6 @@ export function claudeConversationReducer(
       staged.seenDeltaPos = 0;
       staged.pendingAliasDelta = Object.entries(res.aliasDelta);
       staged.aliasDeltaPos = 0;
-      staged.reducedAnchors = res.anchors;
       staged.reducedChanges = res.changes;
       staged.itemDeltaPos = 0;
       staged.parsed = undefined;

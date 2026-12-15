@@ -10,9 +10,10 @@ use super::conversation_delivery::{
 };
 use super::conversation_endpoint::{ConversationEndpoint, Page, Paged, WitnessStatus};
 use super::conversation_lifecycle::{
-    AckMatch, ClientPhase, FocusPhase, PageKind, Stage, StreamOwner, Waiter, catchup_match,
-    clear_focus_slot, lock_perms, retire_peer_focus, set_focus_verifying_ack,
+    AckMatch, ClientPhase, FocusPhase, Stage, StreamOwner, Waiter, catchup_match, clear_focus_slot,
+    lock_perms, retire_peer_focus, set_focus_verifying_ack,
 };
+use super::conversation_wire::queue_focus_lead_frame;
 use super::home::files_for_dir;
 use core::time::Duration;
 use serde_json::{Value, json};
@@ -330,7 +331,6 @@ fn queue_focus_first(
     (op_id, owner, binding, request): (u64, StreamOwner, &Binding, &str),
     first: Page,
 ) -> bool {
-    let body = json!({ "requestId": request });
     let Some(tag) = peer.client_frame_tag(
         Some(request.to_owned()),
         Some((op_id, request.to_owned())),
@@ -338,11 +338,17 @@ fn queue_focus_first(
     ) else {
         return false;
     };
-    if let Some(lead) = ep.decoder.encode(binding, "focus", &body)
-        && peer.queue_owned(&lead, tag)
+    if let Stage::Client(c) = &mut peer.stage
+        && let ClientPhase::Ready { focus, .. } = &mut c.phase
     {
-        ep.offer(peer, (op_id, request, PageKind::Focus), first, 0);
+        *focus = Some(FocusPhase::PendingSnapshot {
+            operator: op_id,
+            request: request.to_owned(),
+        });
     }
+    #[cfg(test)]
+    let _obs = SeatGuard::enter(Some(binding.seat.as_str()));
+    queue_focus_lead_frame(ep, peer, (op_id, binding, request), tag, first);
     !peer.dead
         && peer.stage.client().is_some_and(
             |c| matches!(c.active_focus(), Some((o, _, r)) if o == owner && r == request),

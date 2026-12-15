@@ -185,6 +185,12 @@ impl JsTransport {
                 super::conversation_budget::observe::record_js_source_digest,
             )))
             .map_err(startup_error)?;
+        #[cfg(test)]
+        plugin
+            .set_stage_retained_observer(Some(Arc::new(
+                super::conversation_budget::observe::record_stage_retained,
+            )))
+            .map_err(startup_error)?;
         Ok(Self {
             plugin,
             declaration,
@@ -214,6 +220,10 @@ impl JsTransport {
 
     pub(super) const fn is_tainted(&self) -> bool {
         self.tainted
+    }
+
+    pub(super) const fn mark_tainted(&mut self) {
+        self.tainted = true;
     }
 
     pub(super) fn rebind_powers(&mut self, bridges: HostBridges) -> Result<(), PluginError> {
@@ -290,7 +300,19 @@ impl JsTransport {
             .call_line_bounded(&line, max_resp, move || deadline.is_expired());
         self.last_wire_bytes.1 = resp_bytes;
         #[cfg(test)]
-        super::conversation_budget::observe::record_bridge_resp(resp_bytes);
+        {
+            let prod = self.plugin.last_bounded_production();
+            let actual = prod
+                .sink
+                .saturating_add(prod.converted_err.max(prod.error_message));
+            let excess_conv = prod
+                .converted_str
+                .saturating_add(prod.converted_key)
+                .saturating_sub(prod.sink);
+            super::conversation_budget::observe::record_bridge_resp(
+                resp_bytes.max(actual.saturating_add(excess_conv)),
+            );
+        }
         let reply = raw.map_err(|err| {
             self.tainted = true;
             js_error(&err, deadline, |message| PluginError::InvalidAnswer {

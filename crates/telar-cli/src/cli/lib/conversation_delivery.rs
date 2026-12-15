@@ -9,7 +9,10 @@ use super::conversation_lifecycle::{
     AuthorityStamp, Permissions, Scoped, Stage, StreamOwner, lock_perms, retire_peer_focus,
 };
 use super::conversation_page_writer::{UpsertEncodeStep, UpsertEncoder};
-use super::conversation_wire::MAX_LINE;
+use super::conversation_wire::{
+    MAX_LINE, PeerWireState, ReadyUpsert, UpsertQueueOutcome, WireDirection, WireValidateJob,
+    step_ready_upsert_wire,
+};
 use serde_json::json;
 use std::collections::VecDeque;
 use telar_core::world::Clock;
@@ -117,6 +120,7 @@ pub(super) struct Peer {
     pub(super) dead: bool,
     pub(super) stage: Stage,
     pub(super) budget: TurnBudget,
+    pub(super) wire: PeerWireState,
     #[cfg(test)]
     write_cap: Option<usize>,
     #[cfg(test)]
@@ -146,6 +150,7 @@ impl Peer {
             dead: false,
             stage: Stage::Hello,
             budget: TurnBudget::fresh(),
+            wire: PeerWireState::default(),
             #[cfg(test)]
             write_cap: None,
             #[cfg(test)]
@@ -861,40 +866,25 @@ fn take_upsert_encoder(peer: &mut Peer, binding: &Binding) -> Option<UpsertEncod
     Some(UpsertEncoder::new(binding, &cur, &item, PAGE_BYTES))
 }
 
-enum QueueReady {
-    Queued,
-    Deferred,
-    Failed,
-}
-
 fn queue_ready_upsert(
     ep: &mut ConversationEndpoint,
     peer: &mut Peer,
-    (binding, request): (&Binding, &str),
-    line: String,
+    request: &str,
+    ready: ReadyUpsert,
     cap: &mut StreamDrainCap,
-) -> QueueReady {
-    if line.len() > cap.bytes_rem && cap.items_rem < UPSERT_TURN_ITEMS {
-        if let Stage::Client(c) = &mut peer.stage {
-            c.ready_upsert = Some(line);
-        }
-        return QueueReady::Deferred;
+) -> UpsertQueueOutcome {
+    let (res, len) = step_ready_upsert_wire(
+        ep,
+        peer,
+        request,
+        ready,
+        (cap.items_rem, cap.bytes_rem, OUT_BYTES, UPSERT_TURN_ITEMS),
+    );
+    if matches!(res, UpsertQueueOutcome::Queued) {
+        cap.items_rem = cap.items_rem.saturating_sub(1);
+        cap.bytes_rem = cap.bytes_rem.saturating_sub(len);
     }
-    let fit = peer.out_len().saturating_add(line.len()) < OUT_BYTES;
-    if !fit || !ep.decoder.validate_outbound(&line, binding) {
-        ep.gap(peer, request);
-        return QueueReady::Failed;
-    }
-    let Some(tag) = peer.client_frame_tag(None, None, WitnessMode::Check) else {
-        return QueueReady::Deferred;
-    };
-    let len = line.len();
-    let _ = peer.queue_owned(&line, tag);
-    #[cfg(test)]
-    super::conversation_budget::observe::record_live_upsert_queued(len);
-    cap.items_rem = cap.items_rem.saturating_sub(1);
-    cap.bytes_rem = cap.bytes_rem.saturating_sub(len);
-    QueueReady::Queued
+    res
 }
 
 fn drain_pending_upserts(
@@ -910,12 +900,12 @@ fn drain_pending_upserts(
         && !peer.dead
         && peer.out_len() < OUT_BYTES / 2
         && let Stage::Client(c) = &mut peer.stage
-        && let Some(line) = c.ready_upsert.take()
+        && let Some(job) = c.ready_upsert.take()
     {
-        match queue_ready_upsert(ep, peer, (binding, request), line, cap) {
-            QueueReady::Queued => count = count.saturating_add(1),
-            QueueReady::Deferred => return count,
-            QueueReady::Failed => return count.max(1),
+        match queue_ready_upsert(ep, peer, request, job, cap) {
+            UpsertQueueOutcome::Queued => count = count.saturating_add(1),
+            UpsertQueueOutcome::Deferred => return count,
+            UpsertQueueOutcome::Failed => return count.max(1),
         }
     }
     while cap.items_rem > 0
@@ -939,10 +929,13 @@ fn drain_pending_upserts(
                 return count.max(1);
             }
             UpsertEncodeStep::Ready(line) => {
-                match queue_ready_upsert(ep, peer, (binding, request), line, cap) {
-                    QueueReady::Queued => count = count.saturating_add(1),
-                    QueueReady::Deferred => break,
-                    QueueReady::Failed => return count.max(1),
+                let id = ep.decoder.next_id();
+                let job =
+                    WireValidateJob::new(id, line, binding.clone(), WireDirection::HostToClient);
+                match queue_ready_upsert(ep, peer, request, ReadyUpsert::Validating(job), cap) {
+                    UpsertQueueOutcome::Queued => count = count.saturating_add(1),
+                    UpsertQueueOutcome::Deferred => break,
+                    UpsertQueueOutcome::Failed => return count.max(1),
                 }
             }
         }

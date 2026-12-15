@@ -180,8 +180,8 @@ pub(super) mod tests {
             });
         }
 
-        fn service_cleanup(&mut self, active_seats: &BTreeSet<String>) -> usize {
-            self.hist.lock().unwrap().service_cleanup(active_seats)
+        fn service_cleanup(&mut self, active_owners: &BTreeSet<u64>) -> usize {
+            self.hist.lock().unwrap().service_cleanup(active_owners)
         }
 
         fn prune_authority(

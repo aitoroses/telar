@@ -559,12 +559,15 @@ mod tests {
         assert_eq!(page.items.len(), 3);
         assert!(!hist.has_pending_work(&b, StreamOwner(1)));
         let (before, _) = hist.metrics_snapshot();
-        for _ in 0..100 {
+        for i in 0..100_usize {
             assert_eq!(
                 hist.changes(&b, StreamOwner(1), &mut tb()).unwrap(),
                 Vec::new()
             );
-            assert!(!hist.has_pending_work(&b, StreamOwner(1)));
+            assert_eq!(
+                hist.has_pending_work(&b, StreamOwner(1)),
+                i.saturating_add(1) % 50 == 49
+            );
         }
         let (after, _) = hist.metrics_snapshot();
         assert!(after.read_bytes.saturating_sub(before.read_bytes) < 2_500);

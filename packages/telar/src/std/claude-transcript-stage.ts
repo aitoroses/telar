@@ -47,6 +47,12 @@ export interface HashAllowance {
   used: number;
 }
 
+export interface CompactItemMeta {
+  readonly order: number;
+  readonly hash: string;
+  readonly ownerId: number;
+}
+
 export interface ReducedChangeRef {
   readonly anchorIdx: number;
   readonly role: ConversationItem["role"];
@@ -54,7 +60,7 @@ export interface ReducedChangeRef {
   readonly order: number;
   readonly revision: number;
   readonly hash: string;
-  readonly owner: string;
+  readonly ownerId: number;
   readonly text: string;
 }
 
@@ -157,6 +163,41 @@ const notifyDigestObserver = (bytes: number): void => {
   if (bytes <= 0) return;
   const obs: unknown = Reflect.get(globalThis, "__telar_observe_digest");
   if (typeof obs === "function") Reflect.apply(obs, undefined, [bytes]);
+};
+
+export const measureStagedChunkBytes = (st: StagedChunk): number => {
+  let bytes = utf8ByteLen(st.curLine);
+  for (const r of st.rawLines) bytes += utf8ByteLen(r.text) + utf8ByteLen(r.replayKey);
+  if (st.parsed) {
+    for (const r of st.parsed) {
+      if (r.uuid !== undefined) bytes += utf8ByteLen(r.uuid);
+      if (r.primary !== undefined) bytes += utf8ByteLen(r.primary);
+      if (r.replayKey !== undefined) bytes += utf8ByteLen(r.replayKey);
+      for (const [, text] of r.blocks) bytes += utf8ByteLen(text);
+    }
+  }
+  for (const s of st.strPool) bytes += utf8ByteLen(s);
+  for (const k of st.keysReplay) bytes += utf8ByteLen(k);
+  for (const k of st.keysAlias) bytes += utf8ByteLen(k);
+  for (const k of st.inSeen) bytes += utf8ByteLen(k);
+  for (const [k, v] of st.inAliases) bytes += utf8ByteLen(k) + utf8ByteLen(v);
+  for (const [k, v] of st.inItems) bytes += utf8ByteLen(k) + utf8ByteLen(v.hash);
+  for (const k of st.emittedItemKeys) bytes += utf8ByteLen(k);
+  for (const [k, v] of st.bodyHashes) bytes += utf8ByteLen(k) + utf8ByteLen(v);
+  for (const k of st.pendingSeenDelta) bytes += utf8ByteLen(k);
+  for (const [k, v] of st.pendingAliasDelta) bytes += utf8ByteLen(k) + utf8ByteLen(v);
+  for (const ref of st.reducedChanges) {
+    if (ref) bytes += utf8ByteLen(ref.hash) + utf8ByteLen(ref.text);
+  }
+  return bytes;
+};
+
+export const notifyStageRetainedObserver = (): void => {
+  const obs: unknown = Reflect.get(globalThis, "__telar_observe_stage_retained");
+  if (typeof obs !== "function") return;
+  let total = 0;
+  for (const st of STAGED_CHUNKS.values()) total += measureStagedChunkBytes(st);
+  Reflect.apply(obs, undefined, [total]);
 };
 
 export const updateDigest = (
@@ -284,10 +325,12 @@ export interface StagedChunk {
   keysAlias: string[];
   keysReplayPos: number;
   keysAliasPos: number;
+  strPool: string[];
+  strIds: Map<string, number>;
   inSeen: Set<string>;
   inAliases: Map<string, string>;
-  inItems: Map<string, ClaudeItemMeta>;
-  itemAnchors: (string | undefined)[] | undefined;
+  inItems: Map<string, CompactItemMeta>;
+  itemAnchors: number[] | undefined;
   itemRowPos: number;
   itemBlkPos: number;
   emittedItemKeys: Set<string>;
@@ -303,12 +346,23 @@ export interface StagedChunk {
   seenDeltaPos: number;
   pendingAliasDelta: (readonly [string, string])[];
   aliasDeltaPos: number;
-  reducedAnchors: string[];
   reducedChanges: (ReducedChangeRef | undefined)[];
   itemDeltaPos: number;
   pullIndex: number;
   pullPos: number;
 }
+
+export const internStagedStr = (st: StagedChunk, s: string): number | undefined => {
+  const existing = st.strIds.get(s);
+  if (existing !== undefined) return existing;
+  const b = utf8ByteLen(s);
+  if (st.retainedInputBytes + b > MAX_STAGED_BYTES) return undefined;
+  st.retainedInputBytes += b;
+  const id = st.strPool.length;
+  st.strPool.push(s);
+  st.strIds.set(s, id);
+  return id;
+};
 
 export const STAGED_CHUNKS: Map<string, StagedChunk> = new Map<string, StagedChunk>();
 
@@ -338,6 +392,8 @@ export const createStagedChunk = (
     keysAlias: [],
     keysReplayPos: 0,
     keysAliasPos: 0,
+    strPool: [],
+    strIds: new Map(),
     inSeen: new Set(),
     inAliases: new Map(),
     inItems: new Map(),
@@ -357,7 +413,6 @@ export const createStagedChunk = (
     seenDeltaPos: 0,
     pendingAliasDelta: [],
     aliasDeltaPos: 0,
-    reducedAnchors: [],
     reducedChanges: [],
     itemDeltaPos: 0,
     pullIndex: 0,
@@ -501,8 +556,9 @@ export const takeItemKeysPage = (
   const itemKeys: string[] = [];
   while (st.itemRowPos < rows.length) {
     const r = rows[st.itemRowPos];
-    const anchor = anchors[st.itemRowPos];
-    if (!r || anchor === undefined || anchor === "") {
+    const anchorId = anchors[st.itemRowPos];
+    const anchor = anchorId === undefined || anchorId < 0 ? undefined : st.strPool[anchorId];
+    if (!r || anchorId === undefined || anchorId < 0 || anchor === undefined || anchor === "") {
       st.itemRowPos += 1;
       st.itemBlkPos = 0;
       continue;
@@ -517,16 +573,17 @@ export const takeItemKeysPage = (
       st.itemBlkPos += 1;
       continue;
     }
+    const compactKey = `${r.role}:${anchorId}:${blk[0]}`;
     const key = `${r.role}:${anchor}:${blk[0]}`;
     if (utf8ByteLen(key) > MAX_KEY_BYTES) return undefined;
-    if (st.emittedItemKeys.has(key)) {
+    if (st.emittedItemKeys.has(compactKey)) {
       st.itemBlkPos += 1;
       continue;
     }
     if (st.emittedItemKeys.size >= MAX_CHUNK_KEYS) return undefined;
     const cost = jsonStrUtf8Bytes(key) + 1;
     if (used + cost > cap) break;
-    st.emittedItemKeys.add(key);
+    st.emittedItemKeys.add(compactKey);
     itemKeys.push(key);
     used += cost;
     st.itemBlkPos += 1;
@@ -675,8 +732,12 @@ export const takeReduceDeltaPage = (
       st.itemDeltaPos += 1;
       continue;
     }
-    const id = changeRefId(st.reducedAnchors, ref);
-    const meta: ClaudeItemMeta = { order: ref.order, hash: ref.hash, owner: ref.owner };
+    const id = changeRefId(st.strPool, ref);
+    const meta: ClaudeItemMeta = {
+      order: ref.order,
+      hash: ref.hash,
+      owner: st.strPool[ref.ownerId] ?? "",
+    };
     const cost = itemMetaJsonBytes(id, meta);
     if (used + cost > cap) break;
     itemDelta[id] = meta;
@@ -706,7 +767,7 @@ export const takeReduceDeltaPage = (
   if (canInline && totalChanges > 0) {
     for (const ref of st.reducedChanges) {
       if (!ref) continue;
-      const id = changeRefId(st.reducedAnchors, ref);
+      const id = changeRefId(st.strPool, ref);
       changesCost += inlineChangeJsonBytes(id, ref);
       if (used + changesCost > cap) {
         canInline = false;
@@ -719,7 +780,7 @@ export const takeReduceDeltaPage = (
     for (const ref of st.reducedChanges) {
       if (!ref) continue;
       allChanges.push({
-        id: changeRefId(st.reducedAnchors, ref),
+        id: changeRefId(st.strPool, ref),
         order: ref.order,
         revision: ref.revision,
         role: ref.role,
@@ -779,7 +840,7 @@ export const handlePullPhase = (
       st.pullPos = 0;
       continue;
     }
-    const id = changeRefId(st.reducedAnchors, ref);
+    const id = changeRefId(st.strPool, ref);
     const overhead =
       76 +
       String(st.pullIndex).length +

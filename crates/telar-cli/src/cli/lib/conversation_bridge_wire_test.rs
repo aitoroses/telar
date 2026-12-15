@@ -1,12 +1,14 @@
 #[cfg(test)]
 mod tests {
-    use super::super::conversation_budget::observe;
-    use super::super::conversation_endpoint::ConversationEndpoint;
+    use super::super::conversation_auth::Binding;
+    use super::super::conversation_budget::{SettleMode, TURN_HASH_CAP, TurnBudget, observe};
+    use super::super::conversation_endpoint::{ConversationEndpoint, Paged, SnapshotSource};
     use super::super::conversation_history::{NativeHistory, Routes, set_test_route};
     use super::super::conversation_history_test::tests::{
         ClientSock, auth_seats, handshake, install_acp_routes, user_line,
     };
     use super::super::conversation_host::ConversationDriver;
+    use super::super::conversation_lifecycle::StreamOwner;
     use super::super::conversation_turn_budget_test::tests::PeerMeteredSource;
     use super::super::js_transport::JsTransport;
     use serde_json::{Value, json};
@@ -237,39 +239,97 @@ mod tests {
         format!("{}\n{}\n", row("a-uuid-1"), row("a-uuid-2"))
     }
 
+    fn binding_s1() -> Binding {
+        Binding {
+            instance: String::from("acme"),
+            surface: String::from("acme/surface/chat/1"),
+            seat: String::from(SEAT1),
+            generation: String::from("gen-1"),
+        }
+    }
+
+    fn drive_rejected_digest_turns(
+        hist: &mut NativeHistory,
+        b: &Binding,
+        owner: StreamOwner,
+        first_turn_hash_cap: usize,
+    ) -> Vec<(usize, usize, usize)> {
+        let mut per_turn = Vec::new();
+        for step in 0..16_usize {
+            observe::reset();
+            let _guard = observe::SeatGuard::enter(Some(SEAT1));
+            let cap = if step == 0 {
+                first_turn_hash_cap
+            } else {
+                TURN_HASH_CAP
+            };
+            let mut budget = TurnBudget::with_caps(TURN_CAP, cap, TURN_CAP);
+            let res = hist.page(b, owner, ("r-dig", None), &mut budget);
+            let obs = observe::seat_bytes(SEAT1);
+            let used_budget = cap.saturating_sub(budget.hash_rem());
+            assert!(
+                obs.js_source_digest <= cap,
+                "turn {step}: source digest {} exceeded cap {cap}",
+                obs.js_source_digest
+            );
+            assert!(
+                obs.js_digest >= obs.js_source_digest,
+                "turn {step}: settled debit ({}) < source updateDigest ({})",
+                obs.js_digest,
+                obs.js_source_digest
+            );
+            assert!(
+                used_budget >= obs.js_source_digest,
+                "turn {step}: TurnBudget consumed ({used_budget}) < source digest ({})",
+                obs.js_source_digest
+            );
+            per_turn.push((obs.js_source_digest, obs.js_digest, used_budget));
+            assert!(
+                !matches!(res, Paged::Ready(_)),
+                "step {step}: unexpected Ready"
+            );
+            if matches!(res, Paged::Unavailable) {
+                return per_turn;
+            }
+        }
+        panic!("conflicting unindexed assistant rows never failed");
+    }
+
     #[test]
     fn history_bridge_digest_rejected_60000_byte_reduction_metered_at_source() {
         let rows = unindexed_assistant_pair();
         let sib = format!("{}\n", user_line("s2", "__CWD__", "s2-0", "sib"));
-        let mut h = open_wire_harness("hb-digest-60k", &rows, &sib);
-        let mut ui1 = ClientSock::connect(h.ep.socket());
-        handshake(&mut h.ep, &h.clock, &mut ui1, ("surface", SEAT1), &h.creds);
-        ui1.send(&ui1.frame("register", &json!({ "requestId": "r-dig" })));
-        let (mut saw_err, mut src_tot, mut obs_tot) = (false, 0_usize, 0_usize);
-        for step in 0..64_usize {
-            observe::reset();
-            let _ = h.ep.turn_clock(&h.clock);
-            let obs = assert_bounded_turn("digest-60k", step);
-            src_tot = src_tot.saturating_add(obs.js_source_digest);
-            obs_tot = obs_tot.saturating_add(obs.js_digest);
-            if ui1.drain().1.into_iter().any(|f| {
-                f["kind"] == json!("error") && f["code"] == json!("CAPABILITY_UNAVAILABLE")
-            }) {
-                saw_err = true;
-                break;
-            }
-        }
-        let metrics_hash = h.hist.lock().unwrap().metrics_snapshot().0.hash_bytes;
-        assert!(saw_err, "conflicting unindexed assistant rows must fail");
-        assert!(src_tot > 0, "updateDigest source probe must observe work");
-        assert_eq!(
-            obs_tot, src_tot,
-            "transport digest observer ({obs_tot}) missed source updateDigest work ({src_tot})"
+        let h = open_wire_harness("hb-digest-60k", &rows, &sib);
+        let b1 = binding_s1();
+        let mut hist = h.hist.lock().unwrap();
+        let full = drive_rejected_digest_turns(&mut hist, &b1, StreamOwner(1), TURN_HASH_CAP);
+        let full_src: usize = full.iter().map(|t| t.0).sum();
+        let full_deb: usize = full.iter().map(|t| t.1).sum();
+        assert!(
+            full_src >= 120_000,
+            "full turn must hash stage + both 30,000-byte bodies (got {full_src})"
+        );
+        assert!(full_deb >= full_src);
+
+        let split = drive_rejected_digest_turns(&mut hist, &b1, StreamOwner(2), 130_000);
+        drop(hist);
+        assert!(
+            split.len() >= 2,
+            "130k first-turn hash allowance must pause body hashing before rejection"
+        );
+        let turn0_src = split[0].0;
+        let later_src: usize = split[1..].iter().map(|t| t.0).sum();
+        let later_deb: usize = split[1..].iter().map(|t| t.1).sum();
+        assert!(
+            turn0_src > 0 && turn0_src <= 75_000,
+            "turn0_src={turn0_src}"
         );
         assert!(
-            metrics_hash >= src_tot,
-            "accounted hash_bytes ({metrics_hash}) < source digest ({src_tot})"
+            later_src >= 50_000,
+            "subsequent failing reduce turn must hash remaining body bytes (got {later_src})"
         );
+        assert!(later_deb >= later_src);
+        assert!(turn0_src.saturating_add(later_src) >= 120_000);
     }
 
     #[test]
@@ -334,13 +394,21 @@ export function call(f) {
             .unwrap();
         observe::reset();
         let _guard = observe::SeatGuard::enter(Some(SEAT1));
+        let mut budget = TurnBudget::fresh();
+        let res = budget.reserve_hash(20_000).unwrap();
         assert!(
             transport
                 .exchange_bounded(&call, (1_024, 1_024), CallDeadline::default_call())
                 .is_ok()
         );
+        budget.settle_hash(res, 0, SettleMode::Exact);
         let obs = observe::seat_bytes(SEAT1);
         assert_eq!(obs.js_source_digest, 12_345);
-        assert_eq!(obs.js_digest, 12_345);
+        assert_eq!(obs.js_digest, 0);
+        assert_eq!(TURN_HASH_CAP.saturating_sub(budget.hash_rem()), 0);
+        assert!(
+            obs.js_digest < obs.js_source_digest,
+            "understated settle_hash debit must diverge from source digest probe"
+        );
     }
 }

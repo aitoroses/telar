@@ -131,6 +131,7 @@ pub(super) struct ReduceDelta {
 
 #[derive(Clone)]
 pub(super) struct DropRoute {
+    #[cfg(test)]
     pub(super) seat: String,
     pub(super) profile: Value,
     pub(super) session: String,
@@ -437,6 +438,11 @@ impl StageTracker {
         !self.lock().closing.is_empty()
     }
 
+    pub(super) fn has_any(&self) -> bool {
+        let st = self.lock();
+        !st.active.is_empty() || !st.closing.is_empty()
+    }
+
     pub(super) fn has_closing_for_owner(&self, owner: u64) -> bool {
         self.lock().closing.iter().any(|r| r.owner == owner)
     }
@@ -457,6 +463,11 @@ impl StageTracker {
 
     pub(super) fn closing_len(&self) -> usize {
         self.lock().closing.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_stage_ids(&self) -> Vec<String> {
+        self.lock().active.keys().cloned().collect()
     }
 
     #[cfg(test)]

@@ -820,12 +820,12 @@ mod tests {
             if prev_380_and_160
                 && obs.upserts_queued == 1
                 && obs.encode == 0
-                && obs.upsert_bytes_queued > 150_000
+                && obs.upsert_bytes_queued > 85_000
             {
                 hit_byte_defer = true;
             }
             prev_380_and_160 = obs.upserts_queued == 1
-                && obs.upsert_bytes_queued > 370_000
+                && obs.upsert_bytes_queued > 440_000
                 && obs.encode > 200_000;
             s2_hits = s2_hits.saturating_add(drain_upsert_texts(&mut h.ui2).len());
             all_texts.extend(drain_upsert_texts(h.ui1_a.as_mut().unwrap()));
@@ -840,11 +840,7 @@ mod tests {
     fn proof_live_upsert_turn_item_and_byte_caps_and_530k_gap() {
         let mut h = open_enc_harness("prf-r3-live-caps", "live");
         let mut want_texts: Vec<String> = (0..16_usize).map(|i| format!("s-{i}")).collect();
-        want_texts.extend([
-            "a".repeat(200_000),
-            "b".repeat(380_000),
-            "c".repeat(160_000),
-        ]);
+        want_texts.extend(["a".repeat(100_000), "b".repeat(450_000), "c".repeat(90_000)]);
         append_line(
             &h.f1,
             &multi_block_user_row("s1", &h.cwd, "u-live-19", &want_texts),

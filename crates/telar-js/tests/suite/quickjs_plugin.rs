@@ -687,25 +687,36 @@ export function call(frame) {
         assert!(reply2.contains(r#""hasFiles":"undefined""#), "{reply2}");
     }
 
-    #[test]
-    fn call_line_bounded_enforces_cap_depth_surrogates_and_plain_objects() {
-        let src = verified(
+    fn bounded_plugin_source() -> VerifiedModule {
+        verified(
             r#"export const declare = { type: "declare", v: 1, name: "b", capabilities: [], opens: [], fills: [], wraps: [] };
+class CustomBox { constructor() { this.x = 1; } }
 export function call(frame) {
   const m = frame.args.mode;
   if (m === "ok") return { type: "answer", id: frame.id, value: { s: "😀\"\t\\\u0001\u001f", n: [1, true, null] } };
   if (m === "big") return { type: "answer", id: frame.id, value: { s: "x".repeat(50000) } };
+  if (m === "big_key") return { type: "answer", id: frame.id, value: { ["k".repeat(50000)]: 1 } };
   if (m === "lone") return { type: "answer", id: frame.id, value: { s: "\ud800" } };
   if (m === "nan") return { type: "answer", id: frame.id, value: { n: Number.NaN } };
   if (m === "proxy") return { type: "answer", id: frame.id, value: new Proxy({}, {}) };
+  if (m === "class_inst") return { type: "answer", id: frame.id, value: new CustomBox() };
+  if (m === "date_inst") return { type: "answer", id: frame.id, value: new Date(0) };
   if (m === "deep") {
     let cur = { end: 1 };
     for (let i = 0; i < 70; i += 1) cur = { next: cur };
     return { type: "answer", id: frame.id, value: cur };
   }
+  if (m === "partial_throw") {
+    return { type: "answer", id: frame.id, value: { a: "x".repeat(180), get b() { throw new Error("e".repeat(4000)); } } };
+  }
   throw new Error("boom-" + "z".repeat(4000));
 }"#,
-        );
+        )
+    }
+
+    #[test]
+    fn call_line_bounded_enforces_cap_depth_surrogates_and_plain_objects() {
+        let src = bounded_plugin_source();
         let mut plugin = JsPlugin::load(&src, Limits::standard(), || false).unwrap();
         plugin.declare_line().unwrap();
 
@@ -721,12 +732,34 @@ export function call(frame) {
             "{ok_line}"
         );
 
-        for mode in ["big", "lone", "nan", "proxy", "deep", "throw"] {
+        for mode in [
+            "big",
+            "big_key",
+            "lone",
+            "nan",
+            "proxy",
+            "class_inst",
+            "date_inst",
+            "deep",
+            "partial_throw",
+            "throw",
+        ] {
             let req =
                 format!(r#"{{"type":"call","id":"x","point":"p","args":{{"mode":"{mode}"}}}}"#);
             let (err_bytes, res) = plugin.call_line_bounded(&req, 256, || false);
             let err = res.unwrap_err();
+            let prod = plugin.last_bounded_production();
             assert!(err_bytes <= 256, "{mode}: encoded {err_bytes} > 256");
+            assert!(
+                prod.converted_str <= 256 && prod.converted_key <= 256 && prod.converted_err <= 256,
+                "{mode}: excess pre-cap conversion {prod:?}"
+            );
+            assert!(
+                prod.sink
+                    .saturating_add(prod.converted_err.max(prod.error_message))
+                    <= 256,
+                "{mode}: additive sink+error exceeded 256 ({prod:?})"
+            );
             assert!(err.to_string().len() <= 512, "{mode}: error not truncated");
         }
     }

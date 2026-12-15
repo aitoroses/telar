@@ -4,6 +4,7 @@ use super::conversation_delivery::{Peer, WitnessMode};
 use super::conversation_endpoint::ConversationEndpoint;
 use super::conversation_host::Authority;
 use super::conversation_page_writer::UpsertEncoder;
+use super::conversation_wire::{ReadyUpsert, clear_peer_all_wire, queue_activity_frame};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -91,7 +92,7 @@ pub trait SnapshotSource: Send {
     fn release_budgeted(&mut self, binding: &Binding, owner: StreamOwner, _: &mut TurnBudget) {
         self.release(binding, owner);
     }
-    fn service_cleanup(&mut self, _: &BTreeSet<String>) -> usize {
+    fn service_cleanup(&mut self, _: &BTreeSet<u64>) -> usize {
         0
     }
     fn prune_authority(&mut self, _: &BTreeSet<String>, _: &BTreeMap<String, String>) {}
@@ -444,7 +445,7 @@ pub(super) struct Client {
     pub(super) activity: Option<Value>,
     pub(super) pending_upserts: VecDeque<(Value, Value)>,
     pub(super) upsert_encoder: Option<UpsertEncoder>,
-    pub(super) ready_upsert: Option<String>,
+    pub(super) ready_upsert: Option<ReadyUpsert>,
 }
 
 pub(super) type ActiveFocus<'a> = (StreamOwner, u64, &'a str);
@@ -846,10 +847,14 @@ pub(super) fn retire_peer_on_shutdown(ep: &mut ConversationEndpoint, id: u64) {
         Stage::Client(_) => {
             peer.clear_out();
             peer.dead = true;
+            clear_peer_all_wire(&mut ep.decoder, &mut peer);
             ep.retire_client_focus_with(id, &mut peer, Some("HOST_STOPPED"));
             ep.release_peer(&mut peer);
         }
-        Stage::Hello | Stage::Proving(_) | Stage::Closing => peer.clear_out(),
+        Stage::Hello | Stage::Proving(_) | Stage::Closing => {
+            clear_peer_all_wire(&mut ep.decoder, &mut peer);
+            peer.clear_out();
+        }
     }
 }
 
@@ -873,17 +878,19 @@ fn deliver_peer_activity(ep: &mut ConversationEndpoint, peer: &mut Peer, ev: &Ac
     let Some(tag) = peer.client_frame_tag(None, None, WitnessMode::Skip) else {
         return;
     };
-    let Stage::Client(c) = &mut peer.stage else {
-        return;
+    let binding = {
+        let Stage::Client(c) = &mut peer.stage else {
+            return;
+        };
+        if c.binding.seat != ev.seat || c.stamp.seat != ev.seat_token {
+            return;
+        }
+        if c.activity.replace(ev.activity.clone()).as_ref() == Some(&ev.activity) {
+            return;
+        }
+        c.binding.clone()
     };
-    if c.binding.seat != ev.seat || c.stamp.seat != ev.seat_token {
-        return;
-    }
-    if c.activity.replace(ev.activity.clone()).as_ref() != Some(&ev.activity)
-        && let Some(line) = ep.decoder.encode(&c.binding, "activity", &ev.activity)
-    {
-        let _ = peer.queue_owned(&line, tag);
-    }
+    queue_activity_frame(ep, peer, &binding, &ev.activity, tag);
 }
 
 pub(super) fn apply_overflow_seats(

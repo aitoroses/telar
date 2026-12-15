@@ -132,21 +132,41 @@ impl TurnBudget {
         Some(BudgetReservation { reserved: want })
     }
 
+    const fn settle_hash_core(
+        &mut self,
+        res: BudgetReservation,
+        actual: usize,
+        mode: SettleMode,
+    ) -> usize {
+        match mode {
+            SettleMode::Exact => {
+                let refund = res.reserved.saturating_sub(actual);
+                let next = self.hash.saturating_add(refund);
+                self.hash = if next > TURN_HASH_CAP {
+                    TURN_HASH_CAP
+                } else {
+                    next
+                };
+                res.reserved.saturating_sub(refund)
+            }
+            SettleMode::Conservative => res.reserved,
+        }
+    }
+
+    #[cfg(not(test))]
     pub(super) const fn settle_hash(
         &mut self,
         res: BudgetReservation,
         actual: usize,
         mode: SettleMode,
     ) {
-        if matches!(mode, SettleMode::Exact) {
-            let refund = res.reserved.saturating_sub(actual);
-            let next = self.hash.saturating_add(refund);
-            self.hash = if next > TURN_HASH_CAP {
-                TURN_HASH_CAP
-            } else {
-                next
-            };
-        }
+        let _ = self.settle_hash_core(res, actual, mode);
+    }
+
+    #[cfg(test)]
+    pub(super) fn settle_hash(&mut self, res: BudgetReservation, actual: usize, mode: SettleMode) {
+        let debited = self.settle_hash_core(res, actual, mode);
+        observe::record_js_digest(debited);
     }
 
     #[cfg(test)]
@@ -192,6 +212,7 @@ pub(super) mod observe {
         static ACTIVE_SEAT: RefCell<Option<String>> = const { RefCell::new(None) };
         static BY_SEAT: RefCell<BTreeMap<String, ObservedTurnBytes>> = const { RefCell::new(BTreeMap::new()) };
         static POST_READ_HOOK: RefCell<Option<PostReadHook>> = const { RefCell::new(None) };
+        static STAGE_RETAINED: RefCell<(usize, usize)> = const { RefCell::new((0, 0)) };
     }
 
     pub(in super::super) struct SeatGuard {
@@ -267,13 +288,34 @@ pub(super) mod observe {
         }
     }
 
+    pub(in super::super) fn record_js_digest(bytes: usize) {
+        if bytes > 0 {
+            record(|o| o.js_digest = o.js_digest.saturating_add(bytes));
+        }
+    }
+
     pub(in super::super) fn record_js_source_digest(bytes: usize) {
         if bytes > 0 {
-            record(|o| {
-                o.js_digest = o.js_digest.saturating_add(bytes);
-                o.js_source_digest = o.js_source_digest.saturating_add(bytes);
-            });
+            record(|o| o.js_source_digest = o.js_source_digest.saturating_add(bytes));
         }
+    }
+
+    pub(in super::super) fn record_stage_retained(bytes: usize) {
+        STAGE_RETAINED.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.0 = bytes;
+            st.1 = st.1.max(bytes);
+        });
+    }
+
+    pub(in super::super) fn reset_stage_retained() {
+        STAGE_RETAINED.with(|cell| {
+            *cell.borrow_mut() = (0, 0);
+        });
+    }
+
+    pub(in super::super) fn stage_retained_snapshot() -> (usize, usize) {
+        STAGE_RETAINED.with(|cell| *cell.borrow())
     }
 
     pub(in super::super) fn record_live_upsert_queued(bytes: usize) {

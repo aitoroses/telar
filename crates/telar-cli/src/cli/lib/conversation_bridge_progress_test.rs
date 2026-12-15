@@ -447,13 +447,32 @@ mod tests {
             DropOutcome::NoBudget
         );
         assert_eq!(tracker.closing_len(), 1);
-        let bad_rec = tracker.pop_closing_for_owner(9).unwrap();
+        let mut bad_rec = tracker.pop_closing_for_owner(9).unwrap();
         let mut fresh_b = TurnBudget::fresh();
         assert_eq!(
-            drop_one_budgeted(world, bad_rec, &tracker, (&mut fresh_b, metrics)),
+            drop_one_budgeted(world, bad_rec.clone(), &tracker, (&mut fresh_b, metrics)),
             DropOutcome::Failed
         );
         assert_eq!(tracker.closing_len(), 1);
+        drop(tracker.pop_closing_for_owner(9).unwrap());
+        bad_rec.route.profile = json!({
+            "runtime": "telar.std/runtime/acp/1",
+            "account": "acct-test",
+            "cfg": {
+                "executable": "/bin/echo",
+                "args": [],
+                "env": { "CLAUDE_CONFIG_DIR": cwd },
+                "transcriptLayout": "claude-project"
+            }
+        });
+        tracker.requeue_closing(bad_rec);
+        let recovered = tracker.pop_closing_for_owner(9).unwrap();
+        let mut rec_b = TurnBudget::fresh();
+        assert_eq!(
+            drop_one_budgeted(world, recovered, &tracker, (&mut rec_b, metrics)),
+            DropOutcome::Confirmed
+        );
+        assert_eq!(tracker.closing_len(), 0);
     }
 
     #[test]
