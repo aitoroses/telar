@@ -504,7 +504,7 @@ fn resume_existing(
     creation: &Creation,
 ) -> Checked<Anchor> {
     let Some((dir, dir_node)) = open_dir(&base, OsStr::new(DIR), root.mount)? else {
-        return Err(Deferred("the reservation state was not created"));
+        return Err(Rejected("the reservation state was not created"));
     };
     if dir_node.mode & PERMS != 0o700 {
         return Err(Rejected("the reservation state is not private"));
