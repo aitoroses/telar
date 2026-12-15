@@ -61,14 +61,14 @@ mod tests {
         Now,
     }
 
-    const SEAT: &str = "s-000001";
-    const CHAT: &str = "acme/surface/chat/1";
+    pub(super) const SEAT: &str = "s-000001";
+    pub(super) const CHAT: &str = "acme/surface/chat/1";
     const TERMINAL: &str = "telar.std/surface/terminal/1";
     const PROFILE_B: &str = "telar.std/runtime/acp/1@acct-b";
-    const TEXT: &str = "check the restored multi-profile seat";
-    const T0: i64 = 1_797_069_600_000;
+    pub(super) const TEXT: &str = "check the restored multi-profile seat";
+    pub(super) const T0: i64 = 1_797_069_600_000;
 
-    const FAKE_ACP_PY: &str = r#"#!/usr/bin/env python3
+    pub(super) const FAKE_ACP_PY: &str = r#"#!/usr/bin/env python3
 import json, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 turn = cfg["turn"]
@@ -101,14 +101,14 @@ for raw in sys.stdin:
 
     const INSTALLATION: &str = "import { answer, contract, defineClass, defineInstallation, defineSurface, fields, installation, protocol, role, step, t } from \"telar/spec\";\nimport { acpRuntime, terminalSurface } from \"telar/std\";\nconst reviewer = role(\"reviewer\", { view: \"all\" });\nconst ops = defineClass(\"ops\", { authorized: [reviewer] });\nconst empty = contract(\"empty\", {});\nconst review = protocol(\"review\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(reviewer, empty)] })] });\nconst chat = defineSurface({ id: \"acme/surface/chat/1\", mode: \"conversation\", conversation: 1, cfg: terminalSurface.cfg, inbox: terminalSurface.inbox, attach: () => ({ mode: \"conversation\" }) });\nexport const acme = defineInstallation({ name: \"acme\", runtimes: [acpRuntime], surfaces: [chat], spec: () => installation({ name: \"acme\", roles: [reviewer], classes: [ops], protocols: [review], root: review, roster: { seating: {}, caps: {}, bindings: { reviewer: { by: \"case\" } } } }) });\nexport const { declare, call } = acme;\n";
 
-    struct MultiRig {
-        _root: Scratch,
-        dir: PathBuf,
-        env: CliEnv,
-        home: InstallationHome,
-        creds: PathBuf,
-        host: HostSession,
-        at: i64,
+    pub(super) struct MultiRig {
+        pub(super) _root: Scratch,
+        pub(super) dir: PathBuf,
+        pub(super) env: CliEnv,
+        pub(super) home: InstallationHome,
+        pub(super) creds: PathBuf,
+        pub(super) host: HostSession,
+        pub(super) at: i64,
     }
 
     fn binding_b() -> Binding {
@@ -120,7 +120,7 @@ for raw in sys.stdin:
         }
     }
 
-    fn write_creds(root: &Path) -> PathBuf {
+    pub(super) fn write_creds(root: &Path) -> PathBuf {
         let creds = root.join("creds");
         fs::create_dir_all(&creds).unwrap();
         fs::set_permissions(&creds, Permissions::from_mode(0o700)).unwrap();
@@ -133,7 +133,7 @@ for raw in sys.stdin:
         creds
     }
 
-    fn profile_entry(dir: &Path, name: &str, turn: &Value) -> String {
+    pub(super) fn profile_entry(dir: &Path, name: &str, turn: &Value) -> String {
         let cfg = dir.join(format!("{name}.json"));
         let doc = json!({
             "log": dir.join(format!("acp-{name}.jsonl")),
@@ -151,7 +151,7 @@ for raw in sys.stdin:
         )
     }
 
-    fn profile_b(dir: &Path) -> String {
+    pub(super) fn profile_b(dir: &Path) -> String {
         profile_entry(
             dir,
             "b",
@@ -385,7 +385,7 @@ for raw in sys.stdin:
         verify_real_session_change_refuses_once(&mut rig, &seat_path, &raw_seat, &b);
     }
 
-    fn binding_for(seat: &str) -> Binding {
+    pub(super) fn binding_for(seat: &str) -> Binding {
         Binding {
             instance: String::from("acme"),
             surface: String::from(CHAT),
@@ -394,7 +394,7 @@ for raw in sys.stdin:
         }
     }
 
-    fn setup_two_seat_profile_b(tag: &str) -> MultiRig {
+    pub(super) fn setup_two_seat_profile_b(tag: &str) -> MultiRig {
         let root = scratch(tag).unwrap();
         let (dir, env) = write_team_files(&root);
         let profile = profile_b(&dir);
@@ -431,7 +431,7 @@ for raw in sys.stdin:
         }
     }
 
-    fn prepare_refusing_b(rig: &mut MultiRig, active_b: &str) -> String {
+    pub(super) fn prepare_refusing_b(rig: &mut MultiRig, active_b: &str) -> String {
         assert_eq!(
             rig.host
                 .submit_request(&rig.creds, (&binding_for(active_b), "r1"), TEXT),
@@ -463,7 +463,7 @@ for raw in sys.stdin:
         raw
     }
 
-    fn write_bad_completion(state: &Path, seat: &str) -> PathBuf {
+    pub(super) fn write_bad_completion(state: &Path, seat: &str) -> PathBuf {
         let dir = state.join("completions");
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
@@ -473,7 +473,7 @@ for raw in sys.stdin:
         path
     }
 
-    fn answer_seat_case(rig: &MultiRig, seat: &str, case_id: &str) {
+    pub(super) fn answer_seat_case(rig: &MultiRig, seat: &str, case_id: &str) {
         let ans = rig.dir.join(format!("ans-{seat}.json"));
         fs::write(&ans, "{}").unwrap();
         let mut seat_env = rig.env.clone();
@@ -681,3 +681,7 @@ for raw in sys.stdin:
         check_genuine_host_error_stops_pass_order("req-host-err-rev", "s-000001");
     }
 }
+
+#[cfg(test)]
+#[path = "conversation_reporter_test.rs"]
+mod reporter_tests;
