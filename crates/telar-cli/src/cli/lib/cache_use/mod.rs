@@ -695,7 +695,6 @@ impl<'a> CachePolicy<'a> {
     ) -> Result<SharedAcquired, PolicyOutcome> {
         self.inst.recheck()?;
         let snap_3 = self.checked_snapshot(observer)?;
-        self.inst.recheck()?;
         if snap_3.revision != check.expected_obs_rev {
             return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
                 String::from("new user or revision arrived during shared path acquisition"),
@@ -730,7 +729,6 @@ impl<'a> CachePolicy<'a> {
         let membership = build_assoc_membership(&self.inst, &check.plan.seat_ids, bound_targets)?;
         #[cfg(test)]
         fire(HookPoint::FinalSharedPlan);
-        self.inst.recheck()?;
         Ok(SharedAcquired {
             paths,
             grant,
