@@ -293,10 +293,7 @@ pub(super) fn verify_reopen_inputs(
 ) -> Checked<()> {
     bounded(expected_instance, MAX_INSTANCE)?;
     let (_base, root) = verify_state_root(state)?;
-    verify_creation_binding(expected_creation, expected_instance, &root)?;
-    if anchor.instance != expected_instance {
-        return Err(Conflict("the anchor belongs to another instance"));
-    }
+    verify_creation_binding(expected_creation, &expected_creation.instance, &root)?;
     if anchor.root != root.root {
         return Err(Conflict("the state grant is not the anchor's"));
     }
