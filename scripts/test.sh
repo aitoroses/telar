@@ -214,7 +214,7 @@ lock=()
 if [ -z "$packages" ] || [[ " $packages " == *" telar-core "* ]]; then
   lock=(scripts/explore-lock.sh)
 fi
-${lock[@]+"${lock[@]}"} cargo nextest run --workspace --locked ${filter[@]+"${filter[@]}"}
+${lock[@]+"${lock[@]}"} cargo nextest run --workspace --locked --no-fail-fast ${filter[@]+"${filter[@]}"}
 
 if [ -z "$packages" ] || [[ " $packages " == *" telar-cli "* ]]; then
   load_metadata

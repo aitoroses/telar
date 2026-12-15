@@ -357,6 +357,10 @@ pub(super) mod tests {
         assert_500_items(&reconn, &uuid, "b", 1);
     }
 
+    pub(in super::super) fn matches_snapshot_prefix(raw: &[u8]) -> bool {
+        raw.starts_with(b"{\"complete\":true,\"cursor\":{\"epoch\":\"")
+    }
+
     fn send_and_wait_frame(
         fx: &mut SingleEp,
         ui: &mut ClientSock,
@@ -368,7 +372,7 @@ pub(super) mod tests {
         let mut off = 0_usize;
         for step in 0..128_usize {
             if off < bytes.len() {
-                let end = off.saturating_add(32_768).min(bytes.len());
+                let end = off.saturating_add(4_096).min(bytes.len());
                 ui.send_raw_nonblocking(&bytes[off..end], &mut off);
             }
             observe::reset();
@@ -878,7 +882,7 @@ export function call(frame) {
         assert!(reached_eof, "socket must reach genuine EOF after 24b cut");
         assert_eq!(raw.len(), 48, "got {:?}", String::from_utf8_lossy(&raw));
         assert_eq!(ui.buf.len(), 48);
-        assert!(raw.starts_with(b"{\"complete\":true,\"cursor\":{\"epoch\":\""));
+        assert!(matches_snapshot_prefix(&raw));
     }
 
     fn verify_49_quiescent_then_due_turn_50(hist: &mut NativeHistory, b: &Binding) {

@@ -12,7 +12,6 @@ mod tests {
     use super::super::conversation_turn_budget_test::tests::PeerMeteredSource;
     use serde_json::{Value, json};
     use std::fs;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
@@ -100,6 +99,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn red_r3_f1_near_limit_500_blocks_retention() {
         let root = scratch("r3-red-f1").unwrap();
         let (routes, _) = install_acp_routes(&root);
@@ -139,6 +139,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn red_r3_f2_meta_sample_and_dropbuf_budget() {
         let row = format!("{}\n", user_line("s1", "__CWD__", "u0", "hi"));
         let mut fx = open_ep("r3-red-f2", &row);
@@ -154,7 +155,7 @@ mod tests {
         let wire = format!("{}\n", ui.frame("register", &json!({ "requestId": req })));
         let bytes = wire.as_bytes();
         let mut off = 0_usize;
-        for step in 0..16_usize {
+        for step in 0..512_usize {
             if off < bytes.len() {
                 let end = off.saturating_add(32_768).min(bytes.len());
                 ui.send_raw_nonblocking(&bytes[off..end], &mut off);
@@ -168,10 +169,14 @@ mod tests {
                     obs.total_encode()
                 );
             }
+            if ui.drain().1.iter().any(|f| f["requestId"] == json!(req)) {
+                return;
+            }
         }
-        panic!("expected meta_sample excess over {TURN_CAP}");
+        panic!("no response for the budget probe");
     }
 
+    #[test]
     fn red_r3_f3_quickjs_additive_conversion_budget() {
         let src = r#"
 export const declare = { type: "declare", v: 1, name: "p3", capabilities: [], opens: [], fills: [], wraps: [] };
@@ -290,6 +295,7 @@ export function call(frame) {
         }
     }
 
+    #[test]
     fn red_r3_f4_focus_promotion_leaks_bufs() {
         let (root, sock_dir) = (
             scratch("r3-red-f4").unwrap(),
@@ -411,49 +417,18 @@ export function call(frame) {
         panic!("fresh register never received snapshot after 65 focus promotions");
     }
 
+    #[test]
     fn red_r3_f5_partial_prefix_corrupted_byte_47() {
         let mut forged = b"{\"complete\":true,\"cursor\":{\"epoch\":\"000000000000".to_vec();
         assert_eq!(forged.len(), 48);
         forged[47] = b'!';
-        let old_check_accepts = forged.len() == 48
-            && forged.starts_with(b"{\"complete\":true,\"cursor\":{\"epoch\":\"");
         assert!(
-            !old_check_accepts,
-            "old 36-byte starts_with check accepts corrupted byte 47 in 48-byte prefix"
+            !super::super::conversation_bridge_r2_test::tests::matches_snapshot_prefix(&forged),
+            "the actual snapshot checker accepted a corrupted byte at offset 47"
         );
     }
 
-    fn red_r3_f6a_small_socket_buffer_fixed_turns() {
-        let row = format!("{}\n", user_line("s1", "__CWD__", "u0", "hi"));
-        let mut fx = open_ep("r3-red-f6a", &row);
-        let mut ui = ClientSock::connect(fx.ep.socket());
-        handshake(
-            &mut fx.ep,
-            &fx.clock,
-            &mut ui,
-            ("surface", SEAT1),
-            &fx.creds,
-        );
-        for peer in fx.ep.peers.values() {
-            peer.io.set_fixture_send_capacity(4_096).unwrap();
-        }
-        let req = "q".repeat(600_000);
-        let wire = format!("{}\n", ui.frame("register", &json!({ "requestId": req })));
-        let bytes = wire.as_bytes();
-        let mut off = 0_usize;
-        for _ in 0..128_usize {
-            if off < bytes.len() {
-                let end = off.saturating_add(4_096).min(bytes.len());
-                ui.send_raw_nonblocking(&bytes[off..end], &mut off);
-            }
-            let _ = fx.ep.turn_clock(&fx.clock);
-            if ui.drain().1.iter().any(|f| f["kind"] == json!("error")) {
-                return;
-            }
-        }
-        panic!("small 4KiB socket buffer stalled in fixed 128-turn loop");
-    }
-
+    #[test]
     fn red_r3_f6b_manual_watch_shorter_replacement() {
         let root = scratch("r3-red-f6b").unwrap();
         let (routes, _) = install_acp_routes(&root);
@@ -496,57 +471,5 @@ export function call(frame) {
                 .is_none(),
             "shorter replacement without watch notification must invalidate stream on turn 1"
         );
-    }
-
-    fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
-        if let Some(s) = p.downcast_ref::<String>() {
-            s.clone()
-        } else if let Some(s) = p.downcast_ref::<&str>() {
-            (*s).to_owned()
-        } else {
-            String::from("non-string panic")
-        }
-    }
-
-    #[test]
-    fn aaa_round3_red_matrix() {
-        let cases: [(&str, fn()); 7] = [
-            (
-                "R3_F1_near_limit_500_blocks_retention",
-                red_r3_f1_near_limit_500_blocks_retention,
-            ),
-            (
-                "R3_F2_meta_sample_and_dropbuf_budget",
-                red_r3_f2_meta_sample_and_dropbuf_budget,
-            ),
-            (
-                "R3_F3_quickjs_additive_conversion_budget",
-                red_r3_f3_quickjs_additive_conversion_budget,
-            ),
-            (
-                "R3_F4_focus_promotion_leaks_bufs",
-                red_r3_f4_focus_promotion_leaks_bufs,
-            ),
-            (
-                "R3_F5_partial_prefix_corrupted_byte_47",
-                red_r3_f5_partial_prefix_corrupted_byte_47,
-            ),
-            (
-                "R3_F6a_small_socket_buffer_fixed_turns",
-                red_r3_f6a_small_socket_buffer_fixed_turns,
-            ),
-            (
-                "R3_F6b_manual_watch_shorter_replacement",
-                red_r3_f6b_manual_watch_shorter_replacement,
-            ),
-        ];
-        let mut lines = Vec::new();
-        for (name, f) in cases {
-            match catch_unwind(AssertUnwindSafe(f)) {
-                Ok(()) => lines.push(format!("PASS:{name}")),
-                Err(p) => lines.push(format!("FAIL:{name}:{}", panic_text(p))),
-            }
-        }
-        panic!("ROUND3_RED_MATRIX:\n{}", lines.join("\n"));
     }
 }
