@@ -74,6 +74,8 @@ mod conversation_page_writer;
 mod conversation_partial_test;
 mod conversation_requests;
 #[cfg(test)]
+mod conversation_reserve_test;
+#[cfg(test)]
 mod conversation_stage_proof_test;
 #[cfg(test)]
 mod conversation_turn_budget_test;

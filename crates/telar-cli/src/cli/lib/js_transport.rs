@@ -435,10 +435,10 @@ fn encode_wire_frame_bounded(
             });
             (written, line)
         }
-        Err(err) => (
+        Err(_) => (
             sink.buf.len(),
             Err(PluginError::InvalidAnswer {
-                message: err.to_string(),
+                message: String::new(),
             }),
         ),
     }

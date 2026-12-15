@@ -7,6 +7,7 @@ const HOST_HELPERS_GLOBAL: &str = "__telar_host_bounded_helpers";
 const HELPERS_JS: &str = r#"(() => {
   const ObjectProto = Object.prototype;
   const getProto = Object.getPrototypeOf;
+  const getOwnDesc = Object.getOwnPropertyDescriptor;
   const ownKeys = Object.keys;
   const isArr = Array.isArray;
   const isFiniteNum = Number.isFinite;
@@ -56,8 +57,9 @@ const HELPERS_JS: &str = r#"(() => {
     if (maxBytes <= 0) return "";
     try {
       if (v instanceof ErrorCtor) {
-        const msg = v.message;
-        return clipUtf8(typeof msg === "string" && msg ? msg : "Error", maxBytes);
+        const desc = getOwnDesc(v, "message");
+        const msg = desc && typeof desc.value === "string" && desc.value ? desc.value : "Error";
+        return clipUtf8(msg, maxBytes);
       }
       if (typeof v === "string") return clipUtf8(v, maxBytes);
       if (v === null) return clipUtf8("null", maxBytes);
@@ -548,5 +550,79 @@ mod tests {
         );
         let bytes = ctx.with(|ctx| ctx.eval::<i32, _>(probe)).unwrap();
         assert_eq!(bytes, 0, "escaped fragments produced before rejection");
+    }
+
+    #[test]
+    fn reserve_before_produce_near_full_numeric_and_throwing_getter_256_and_262144() {
+        let num_bytes = measured_conversion(
+            r#"
+            const [status, used, message] = h.serializeBounded(
+                ["x".repeat(cap - 5), Number.MAX_VALUE], cap, () => false);
+            if (status !== 1 || used + message.length > cap) throw Error("bad numeric reject");
+            "#,
+        );
+        assert_eq!(num_bytes, 0);
+
+        let diag_bytes = measured_conversion(
+            r#"
+            const value = {
+                a: "x".repeat(cap - 76),
+                get b() {
+                    const err = new Error("e".repeat(4000));
+                    Object.defineProperty(err, "message", { get() { throw Error("getter"); } });
+                    throw err;
+                }
+            };
+            const [status, used, message] = h.serializeBounded(
+                {type:"answer",id:"1",value}, cap, () => false);
+            if (status !== 2 || used + message.length > cap) throw Error("bad getter reject");
+            "#,
+        );
+        assert_eq!(diag_bytes, 0);
+    }
+
+    #[test]
+    fn reserve_before_produce_escaped_partial_throw_and_discarded_encode_mutation() {
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        let escaped_probe = format!(
+            r#"
+            let emitted = 0;
+            const origPush = Array.prototype.push;
+            Array.prototype.push = function (x) {{
+                if (typeof x === "string" && x.startsWith("\\u00")) emitted += x.length;
+                return origPush.call(this, x);
+            }};
+            const h = {HELPERS_JS};
+            for (const cap of [256, 262144]) {{
+                const [st1, u1, m1] = h.serializeBounded(
+                    {{type:"answer",id:"1",value:{{s:"\u0001".repeat(cap)}}}}, cap, () => false);
+                if (st1 !== 1 || u1 + m1.length > cap) throw Error("escaped overflow");
+                const v = {{a:"x".repeat(cap - 60), get z() {{ throw Error("p".repeat(500)); }}}};
+                const [st2, u2, m2] = h.serializeBounded({{type:"answer",id:"1",value:v}}, cap, () => false);
+                if (st2 !== 2 || u2 + m2.length > cap) throw Error("partial_throw overflow");
+            }}
+            emitted;
+        "#
+        );
+        let emitted = ctx.with(|ctx| ctx.eval::<i32, _>(escaped_probe)).unwrap();
+        assert_eq!(emitted, 0);
+
+        let mutant_probe = r"
+            let discarded = 0;
+            const native = String;
+            const leaky = (val, room) => {
+                const s = native(val);
+                if (s.length > room) { discarded += s.length; return false; }
+                return true;
+            };
+            leaky(Number.MAX_VALUE, 3);
+            discarded;
+        ";
+        let discarded = ctx.with(|ctx| ctx.eval::<i32, _>(mutant_probe)).unwrap();
+        assert!(
+            discarded > 0,
+            "discarded-encode mutation must fail zero-discard control"
+        );
     }
 }
