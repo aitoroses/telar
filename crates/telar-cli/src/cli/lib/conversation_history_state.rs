@@ -106,17 +106,23 @@ pub(super) struct Stream {
     pub(super) idle: u32,
     #[cfg(test)]
     periodic_mode: PeriodicMode,
+    #[cfg(test)]
+    pub(super) batch_commits: usize,
     pub(super) touched: u64,
     pub(super) phase: StreamPhase,
 }
 
 impl Stream {
-    pub(super) fn open_watch(&self) -> Option<WatchSource> {
-        match self.watch_mode {
-            WatchMode::Real => self.at.watch().map(WatchSource::real),
+    fn open_watch_for_mode(at: &Transcript, watch_mode: WatchMode) -> Option<WatchSource> {
+        match watch_mode {
+            WatchMode::Real => at.watch().map(WatchSource::real),
             #[cfg(test)]
             WatchMode::Manual => Some(WatchSource::manual()),
         }
+    }
+
+    pub(super) fn open_watch(&self) -> Option<WatchSource> {
+        Self::open_watch_for_mode(&self.at, self.watch_mode)
     }
 
     pub(super) fn begin_open(
@@ -127,11 +133,7 @@ impl Stream {
         (stages, watch_mode): (StageTracker, WatchMode),
     ) -> Option<Self> {
         let at = Transcript::locate(&route.root, &route.path)?;
-        let watch = match watch_mode {
-            WatchMode::Real => WatchSource::real(at.watch()?),
-            #[cfg(test)]
-            WatchMode::Manual => WatchSource::manual(),
-        };
+        let watch = Self::open_watch_for_mode(&at, watch_mode)?;
         let stamp = at.stamp()?;
         if stamp.size() > MAX_BYTES {
             return None;
@@ -172,6 +174,8 @@ impl Stream {
             idle: 0,
             #[cfg(test)]
             periodic_mode: PeriodicMode::Enabled,
+            #[cfg(test)]
+            batch_commits: 0,
             touched,
             phase: StreamPhase::Opening(open),
         })
@@ -500,8 +504,11 @@ impl Stream {
             stamp: cl.stamp,
         });
         #[cfg(test)]
-        if observe::tracking_rust_peaks() {
-            observe::record_rust_stream_peak(self.retained_bytes());
+        {
+            self.batch_commits = self.batch_commits.saturating_add(1);
+            if observe::tracking_rust_peaks() {
+                observe::record_rust_stream_peak(self.retained_bytes());
+            }
         }
         Some(cl.has_more_before_limit || o.deferred.is_some())
     }
@@ -895,9 +902,12 @@ impl Stream {
             stamp: cl.stamp,
         });
         #[cfg(test)]
-        if observe::tracking_rust_peaks() {
-            observe::record_rust_queue_peak(self.pending_retained_bytes());
-            observe::record_rust_stream_peak(self.retained_bytes());
+        {
+            self.batch_commits = self.batch_commits.saturating_add(1);
+            if observe::tracking_rust_peaks() {
+                observe::record_rust_queue_peak(self.pending_retained_bytes());
+                observe::record_rust_stream_peak(self.retained_bytes());
+            }
         }
         Some(())
     }

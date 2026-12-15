@@ -27,6 +27,8 @@ mod context;
 mod conversation_admit;
 mod conversation_auth;
 #[cfg(test)]
+mod conversation_batch_split_test;
+#[cfg(test)]
 mod conversation_bridge_capture_test;
 #[cfg(test)]
 mod conversation_bridge_progress_test;
@@ -62,6 +64,8 @@ mod conversation_history_state;
 mod conversation_history_test;
 mod conversation_host;
 mod conversation_json_writer;
+#[cfg(test)]
+mod conversation_lf_boundary_test;
 mod conversation_lifecycle;
 #[cfg(test)]
 mod conversation_native_history_test;

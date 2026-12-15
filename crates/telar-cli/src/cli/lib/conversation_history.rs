@@ -171,6 +171,15 @@ pub(super) struct NativeHistory {
     watch_mode: WatchMode,
 }
 
+#[cfg(test)]
+pub(super) struct StreamStateSnapshot {
+    pub(super) committed_end: u64,
+    pub(super) line: u64,
+    pub(super) next_order: u64,
+    pub(super) batch_commits: usize,
+    pub(super) prefix_digest: String,
+}
+
 impl NativeHistory {
     pub(super) fn new(routes: Routes) -> Self {
         Self {
@@ -244,6 +253,23 @@ impl NativeHistory {
     #[cfg(test)]
     pub(super) fn closing_stage_ids_for_test(&self) -> Vec<String> {
         self.stages.closing_stage_ids()
+    }
+
+    #[cfg(test)]
+    pub(super) fn world_for_test_mut(&mut self) -> Option<&mut InstallationWorld> {
+        self.world.as_mut().map(|(_, w)| w)
+    }
+
+    #[cfg(test)]
+    pub(super) fn stream_state_for_test(&self, binding: &Binding) -> Option<StreamStateSnapshot> {
+        let s = self.streams.get(&stream_key(binding))?;
+        Some(StreamStateSnapshot {
+            committed_end: s.committed_end,
+            line: s.index.line,
+            next_order: s.index.next_order,
+            batch_commits: s.batch_commits,
+            prefix_digest: s.prefix_digest.clone(),
+        })
     }
 
     #[cfg(test)]
