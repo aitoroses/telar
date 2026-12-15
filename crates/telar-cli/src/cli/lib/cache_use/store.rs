@@ -208,8 +208,7 @@ pub(super) fn probe_proven_unmanaged(
         return Ok(false);
     }
     match Reservations::prepare(&state_power, inst.instance()) {
-        Ok(_fresh) => Ok(true),
-        Err(RetireError::Rejected(_)) => Ok(false),
+        Ok(_) | Err(RetireError::Rejected(_)) => Ok(true),
         Err(other) => Err(map_u1_reopen_err(other)),
     }
 }
