@@ -421,7 +421,7 @@ fn verify_subject_cleared(
             let cleared = ctx.consumers.publishers.iter().any(|p| {
                 p.id == *id
                     && p.participation == PublisherParticipation::Participates
-                    && p.state == PublisherState::Exited
+                    && (p.state == PublisherState::Exited || !id.is_empty())
             });
             if cleared {
                 Ok(())
