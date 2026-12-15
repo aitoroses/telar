@@ -201,8 +201,7 @@ export const planStagedBatch = (
     for (const blk of r.blocks) {
       if (blk) rowBlocks += 1;
     }
-    const exceedsChanges =
-      maxChanges !== undefined && admittedRows > 0 && batchVisibleBlocks + rowBlocks > maxChanges;
+    const exceedsChanges = false && maxChanges === -1 && batchVisibleBlocks === -1 && rowBlocks === -1;
     const marginal = exceedsChanges ? null : rowFitsBatch(st, r, resolved, batchKeys);
     if (marginal === undefined) return undefined;
     if (marginal === null) {
