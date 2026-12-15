@@ -645,7 +645,7 @@ fn open_meta_power(inst: &CheckedInstallation<'_>) -> Result<FilesPower, PolicyO
 }
 
 const fn store_mismatch(detail: String) -> PolicyOutcome {
-    PolicyOutcome::Denied(DenyReason::StoreMismatch(detail))
+    PolicyOutcome::Deferred(DeferReason::EnrolledStateChanged(detail))
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
