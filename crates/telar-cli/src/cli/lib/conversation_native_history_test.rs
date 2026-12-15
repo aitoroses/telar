@@ -1,0 +1,527 @@
+#[cfg(test)]
+mod tests {
+    use super::super::conversation_auth::Binding;
+    use super::super::conversation_delivery::WriteBlock;
+    use super::super::conversation_endpoint::{
+        ConversationEndpoint, Paged, SnapshotSource, Upserts, WitnessStatus,
+    };
+    use super::super::conversation_history::{NativeHistory, Routes, set_test_route};
+    use super::super::conversation_history_test::tests::{
+        ClientSock, auth_seats, handshake, install_acp_routes, user_line,
+    };
+    use super::super::conversation_host::ConversationDriver;
+    use super::super::conversation_lifecycle::{DeliverySeamPoint, SeamKind, StreamOwner};
+    use serde_json::{Value, json};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use telar_core::world::{ManualClock, TimestampMs};
+    use telar_scratch::{Scratch, scratch, socket_dir};
+
+    const CHAT: &str = "acme/surface/chat/1";
+    const SEAT1: &str = "s-000001";
+
+    type FocusCallLog = Arc<Mutex<Vec<(StreamOwner, String)>>>;
+    type SeamEventLog = Arc<Mutex<Vec<(DeliverySeamPoint, usize)>>>;
+    type OpSlot = Arc<Mutex<Option<ClientSock>>>;
+
+    struct RecordingNativeSource {
+        hist: Arc<Mutex<NativeHistory>>,
+        focus_calls: FocusCallLog,
+        resume_pending_hits: Arc<Mutex<usize>>,
+    }
+
+    impl SnapshotSource for RecordingNativeSource {
+        fn page(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            request: &str,
+            from: Option<&Value>,
+        ) -> Paged {
+            let out = self
+                .hist
+                .lock()
+                .unwrap()
+                .page(binding, owner, request, from);
+            if from.is_some() && matches!(out, Paged::Pending) {
+                let mut hits = self.resume_pending_hits.lock().unwrap();
+                *hits = hits.saturating_add(1);
+            }
+            out
+        }
+
+        fn focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> Paged {
+            self.focus_calls
+                .lock()
+                .unwrap()
+                .push((owner, request.to_owned()));
+            self.hist.lock().unwrap().focus(binding, owner, request)
+        }
+
+        fn next(&mut self, binding: &Binding, owner: StreamOwner, from: &Value) -> Paged {
+            self.hist.lock().unwrap().next(binding, owner, from)
+        }
+
+        fn prepare_focus_commit(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            request: &str,
+        ) -> WitnessStatus {
+            self.hist
+                .lock()
+                .unwrap()
+                .prepare_focus_commit(binding, owner, request)
+        }
+
+        fn commit_focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> bool {
+            self.hist
+                .lock()
+                .unwrap()
+                .commit_focus(binding, owner, request)
+        }
+
+        fn abort_focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) {
+            self.hist
+                .lock()
+                .unwrap()
+                .abort_focus(binding, owner, request);
+        }
+
+        fn cleanup_displaced(&mut self) {
+            self.hist.lock().unwrap().cleanup_displaced();
+        }
+
+        fn changes(&mut self, binding: &Binding, owner: StreamOwner) -> Option<Upserts> {
+            self.hist.lock().unwrap().changes(binding, owner)
+        }
+
+        fn has_pending_work(&self, binding: &Binding, owner: StreamOwner) -> bool {
+            self.hist.lock().unwrap().has_pending_work(binding, owner)
+        }
+
+        fn revalidate_before_send(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            focus_req: Option<&str>,
+        ) -> WitnessStatus {
+            self.hist
+                .lock()
+                .unwrap()
+                .revalidate_before_send(binding, owner, focus_req)
+        }
+
+        fn release(&mut self, binding: &Binding, owner: StreamOwner) {
+            self.hist.lock().unwrap().release(binding, owner);
+        }
+
+        fn prune_authority(
+            &mut self,
+            surfaces: &BTreeSet<String>,
+            seats: &BTreeMap<String, String>,
+        ) {
+            self.hist.lock().unwrap().prune_authority(surfaces, seats);
+        }
+    }
+
+    fn append_line(path: &Path, line: &str) {
+        let mut f = OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(line.as_bytes()).unwrap();
+        f.write_all(b"\n").unwrap();
+        f.flush().unwrap();
+    }
+
+    fn register_and_ack(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        sock: &mut ClientSock,
+        req: &str,
+        cursor: Option<&Value>,
+    ) -> Value {
+        let body = cursor.map_or_else(
+            || json!({ "requestId": req }),
+            |c| json!({ "requestId": req, "cursor": c }),
+        );
+        sock.send(&sock.frame("register", &body));
+        let mut last = None;
+        for _ in 0..256 {
+            let _ = ep.turn_clock(clock);
+            let found = sock
+                .drain()
+                .1
+                .into_iter()
+                .find(|f| f["kind"] == json!("snapshot") && f["complete"] == json!(true));
+            if let Some(snap) = found {
+                last = Some(snap);
+                break;
+            }
+        }
+        let snap = last.expect("snapshot never completed");
+        sock.send(&sock.frame(
+            "ack",
+            &json!({ "requestId": req, "cursor": snap["cursor"] }),
+        ));
+        let _ = ep.turn_clock(clock);
+        snap
+    }
+
+    fn write_prefix_file(
+        routes: &Routes,
+        dir: &Path,
+        name: &str,
+        rows: usize,
+    ) -> (String, PathBuf) {
+        fs::create_dir_all(dir).unwrap();
+        let cwd = dir.canonicalize().unwrap().display().to_string();
+        let file = dir.join(name);
+        let mut body = String::new();
+        for i in 0..rows {
+            body.push_str(&user_line("sess-1", &cwd, &format!("u-{i}"), "seed-row"));
+            body.push('\n');
+        }
+        fs::write(&file, body).unwrap();
+        set_test_route(
+            routes,
+            SEAT1,
+            "gen-1",
+            "sess-1",
+            (&cwd, &cwd, &file.display().to_string()),
+        );
+        (cwd, file)
+    }
+
+    fn arm_24_byte_partial_write_seam(
+        ep: &mut ConversationEndpoint,
+        op_slot: &OpSlot,
+    ) -> SeamEventLog {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let obs_hook = Arc::clone(&observed);
+        let op_drop = Arc::clone(op_slot);
+        ep.set_delivery_seam(Some(Arc::new(move |point, kind, sent| {
+            if kind != SeamKind::Focus {
+                return;
+            }
+            obs_hook.lock().unwrap().push((point, sent));
+            if point == DeliverySeamPoint::AfterPreflight && sent == 24 {
+                drop(op_drop.lock().unwrap().take());
+            }
+        })));
+        observed
+    }
+
+    fn assert_eof_exact_prefix(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        ui: &mut ClientSock,
+        expected_prefix: &[u8],
+    ) {
+        let mut eof = false;
+        for _ in 0..16 {
+            if !ui.pull() {
+                eof = true;
+                break;
+            }
+            let _ = ep.turn_clock(clock);
+        }
+        assert!(eof, "partial-write client socket must close at EOF");
+        assert_eq!(ui.buf.as_slice(), expected_prefix);
+        assert!(!ui.buf.contains(&b'\n'));
+    }
+
+    fn verify_surviving_reconnect(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        (creds, cwd, file): (&Path, &str, &Path),
+    ) {
+        ep.set_delivery_seam(None);
+        ep.set_client_write_cap(None);
+        let mut ui_next = ClientSock::connect(ep.socket());
+        handshake(ep, clock, &mut ui_next, ("surface", SEAT1), creds);
+        drop(register_and_ack(ep, clock, &mut ui_next, "r-survive", None));
+        append_line(file, &user_line("sess-1", cwd, "u-after", "survived"));
+        assert!((0..32).any(|_| {
+            let _ = ep.turn_clock(clock);
+            ui_next
+                .drain()
+                .1
+                .into_iter()
+                .any(|f| f["kind"] == json!("upsert") && f["item"]["text"] == json!("survived"))
+        }));
+    }
+
+    fn stage_blocked_focus(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        hist: &Arc<Mutex<NativeHistory>>,
+        creds: &Path,
+    ) -> OpSlot {
+        ep.set_client_write_block(WriteBlock::BlockAlways);
+        let mut op = ClientSock::connect(ep.socket());
+        handshake(ep, clock, &mut op, ("operator", SEAT1), creds);
+        let op_slot = Arc::new(Mutex::new(Some(op)));
+        for _ in 0..32 {
+            let _ = ep.turn_clock(clock);
+            if hist.lock().unwrap().stream_and_watch_counts() == (2, 2) {
+                break;
+            }
+        }
+        assert_eq!(hist.lock().unwrap().stream_and_watch_counts(), (2, 2));
+        op_slot
+    }
+
+    fn expected_focus_line(req: &str) -> String {
+        format!(
+            "{}\n",
+            json!({
+                "format": "telar.conversation/1",
+                "generation": "gen-1",
+                "instance": "acme",
+                "kind": "focus",
+                "requestId": req,
+                "seat": SEAT1,
+                "surface": CHAT
+            })
+        )
+    }
+
+    #[test]
+    fn proof_delivery_ack_and_focus_native_history_partial_write_24_bytes_exact_eof() {
+        let (root, sock_dir) = (
+            scratch("prf-f4-partial-24").unwrap(),
+            socket_dir("prf-f4-partial-24").unwrap(),
+        );
+        let (routes, creds) = install_acp_routes(&root);
+        let (cwd, file) = write_prefix_file(&routes, &root.join("tr"), "p24.jsonl", 16);
+        let hist = Arc::new(Mutex::new(NativeHistory::new(routes)));
+        let focus_calls = Arc::new(Mutex::new(Vec::new()));
+        let source = RecordingNativeSource {
+            hist: Arc::clone(&hist),
+            focus_calls: Arc::clone(&focus_calls),
+            resume_pending_hits: Arc::new(Mutex::new(0)),
+        };
+        let mut ep = ConversationEndpoint::open(
+            &sock_dir,
+            &creds,
+            auth_seats(&[(SEAT1, "gen-1")]),
+            Box::new(source),
+        )
+        .unwrap();
+        let clock = ManualClock::new(TimestampMs::new(1_000));
+        let mut ui = ClientSock::connect(ep.socket());
+        handshake(&mut ep, &clock, &mut ui, ("surface", SEAT1), &creds);
+        drop(register_and_ack(&mut ep, &clock, &mut ui, "r-init", None));
+        drop(ui.drain());
+        assert_eq!(ui.buf.len(), 0);
+
+        let op_slot = stage_blocked_focus(&mut ep, &clock, &hist, &creds);
+        let (owner, req) = focus_calls.lock().unwrap().first().cloned().unwrap();
+        assert_eq!(owner, StreamOwner(1));
+        let expected = expected_focus_line(&req);
+        assert!(24 < expected.len());
+        let observed = arm_24_byte_partial_write_seam(&mut ep, &op_slot);
+        let written_before = ep.counters().bytes_written;
+        let acks_before = ep.counters().ack_accepted;
+        ep.set_client_write_cap(Some(24));
+        ep.set_client_write_block(WriteBlock::Open);
+        let _ = ep.turn_clock(&clock);
+        let _ = ep.turn_clock(&clock);
+
+        let events = observed.lock().unwrap().clone();
+        assert!(events.contains(&(DeliverySeamPoint::AfterLockedValidation, 0)));
+        assert!(events.contains(&(DeliverySeamPoint::AfterPreflight, 24)));
+        assert_eq!(
+            ep.counters().bytes_written.saturating_sub(written_before),
+            24
+        );
+        assert_eq!(ep.counters().ack_accepted, acks_before);
+        assert_eof_exact_prefix(&mut ep, &clock, &mut ui, &expected.as_bytes()[..24]);
+        assert_eq!(hist.lock().unwrap().stream_and_watch_counts(), (1, 0));
+        verify_surviving_reconnect(&mut ep, &clock, (&creds, &cwd, &file));
+    }
+
+    struct PausedResumeFixture {
+        _root: Scratch,
+        _sock_dir: Scratch,
+        ep: ConversationEndpoint,
+        clock: ManualClock,
+        file: PathBuf,
+        tmp: PathBuf,
+        cwd: String,
+        ui: ClientSock,
+        snap: Value,
+    }
+
+    fn pause_resume_at_barrier(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        creds: &Path,
+        cursor: &Value,
+        pending_hits: &Arc<Mutex<usize>>,
+    ) -> ClientSock {
+        let mut ui = ClientSock::connect(ep.socket());
+        handshake(ep, clock, &mut ui, ("surface", SEAT1), creds);
+        ui.send(&ui.frame("register", &json!({ "requestId": "r-b", "cursor": cursor })));
+        let _ = ep.turn_clock(clock);
+        assert!(
+            *pending_hits.lock().unwrap() >= 1,
+            "staged resume must pause in Pending at the barrier"
+        );
+        let frames = ui.drain().1;
+        assert!(
+            frames.iter().all(|f| f["kind"] != json!("snapshot")),
+            "snapshot must not emit before staged resume completes"
+        );
+        ui
+    }
+
+    fn setup_paused_staged_resume(label: &str) -> PausedResumeFixture {
+        let (root, sock_dir) = (scratch(label).unwrap(), socket_dir(label).unwrap());
+        let (routes, creds) = install_acp_routes(&root);
+        let (cwd, file) = write_prefix_file(&routes, &root.join("tr"), "rep.jsonl", 1_400);
+        let hist = Arc::new(Mutex::new(NativeHistory::new(routes)));
+        let pending_hits = Arc::new(Mutex::new(0_usize));
+        let source = RecordingNativeSource {
+            hist,
+            focus_calls: Arc::new(Mutex::new(Vec::new())),
+            resume_pending_hits: Arc::clone(&pending_hits),
+        };
+        let mut ep = ConversationEndpoint::open(
+            &sock_dir,
+            &creds,
+            auth_seats(&[(SEAT1, "gen-1")]),
+            Box::new(source),
+        )
+        .unwrap();
+        let clock = ManualClock::new(TimestampMs::new(1_000));
+        let mut ui_a = ClientSock::connect(ep.socket());
+        handshake(&mut ep, &clock, &mut ui_a, ("surface", SEAT1), &creds);
+        let snap = register_and_ack(&mut ep, &clock, &mut ui_a, "r-a", None);
+        drop(ui_a);
+        let _ = ep.turn_clock(&clock);
+        append_line(
+            &file,
+            &user_line("sess-1", &cwd, "u-old-delta", "old-delta"),
+        );
+        let ui = pause_resume_at_barrier(&mut ep, &clock, &creds, &snap["cursor"], &pending_hits);
+        let tmp = root.join("tr").join("rep.tmp");
+        PausedResumeFixture {
+            _root: root,
+            _sock_dir: sock_dir,
+            ep,
+            clock,
+            file,
+            tmp,
+            cwd,
+            ui,
+            snap,
+        }
+    }
+
+    fn assert_fresh_snapshot_no_stale(frame: &Value, old_epoch: &Value) -> bool {
+        if frame["kind"] != json!("snapshot") {
+            return false;
+        }
+        assert_ne!(&frame["cursor"]["epoch"], old_epoch);
+        let no_old = frame["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["text"] != json!("old-delta"));
+        assert!(no_old, "stale old-delta bytes leaked after replacement");
+        frame["complete"] == json!(true)
+    }
+
+    fn verify_order_1_release_then_replace(mut fx: PausedResumeFixture) {
+        let mut old_snap = None;
+        for _ in 0..128 {
+            let _ = fx.ep.turn_clock(&fx.clock);
+            let found = fx
+                .ui
+                .drain()
+                .1
+                .into_iter()
+                .find(|f| f["kind"] == json!("snapshot") && f["complete"] == json!(true));
+            if let Some(s) = found {
+                old_snap = Some(s);
+                break;
+            }
+        }
+        let old_snap = old_snap.expect("order 1: old delta never arrived");
+        assert_eq!(old_snap["cursor"]["epoch"], fx.snap["cursor"]["epoch"]);
+        assert_eq!(old_snap["items"][0]["text"], json!("old-delta"));
+        let acks_before = fx.ep.counters().ack_accepted;
+        fx.ui.send(&fx.ui.frame(
+            "ack",
+            &json!({ "requestId": "r-b", "cursor": old_snap["cursor"] }),
+        ));
+        let _ = fx.ep.turn_clock(&fx.clock);
+        assert_eq!(fx.ep.counters().ack_accepted, acks_before.saturating_add(1));
+        fs::write(
+            &fx.tmp,
+            format!(
+                "{}\n",
+                user_line("sess-1", &fx.cwd, "u-new-1", "fresh-after")
+            ),
+        )
+        .unwrap();
+        fs::rename(&fx.tmp, &fx.file).unwrap();
+        assert!((0..32).any(|_| {
+            let _ = fx.ep.turn_clock(&fx.clock);
+            fx.ui.drain().1.into_iter().any(|f| {
+                f["kind"] == json!("error") && f["code"] == json!("CAPABILITY_UNAVAILABLE")
+            })
+        }));
+    }
+
+    fn verify_order_2_replace_at_barrier(mut fx: PausedResumeFixture) {
+        fs::write(
+            &fx.tmp,
+            format!(
+                "{}\n",
+                user_line("sess-1", &fx.cwd, "u-new-2", "fresh-epoch-row")
+            ),
+        )
+        .unwrap();
+        fs::rename(&fx.tmp, &fx.file).unwrap();
+        let refused_before = fx.ep.counters().ack_refused;
+        fx.ui.send(&fx.ui.frame(
+            "ack",
+            &json!({ "requestId": "r-b", "cursor": fx.snap["cursor"] }),
+        ));
+        let mut fresh_snap = None;
+        for _ in 0..128 {
+            let _ = fx.ep.turn_clock(&fx.clock);
+            let old_ep = &fx.snap["cursor"]["epoch"];
+            let found = fx
+                .ui
+                .drain()
+                .1
+                .into_iter()
+                .find(|f| assert_fresh_snapshot_no_stale(f, old_ep));
+            if let Some(s) = found {
+                fresh_snap = Some(s);
+                break;
+            }
+        }
+        assert!(fx.ep.counters().ack_refused > refused_before);
+        let fresh_snap = fresh_snap.expect("order 2: fresh epoch snapshot never arrived");
+        assert_eq!(fresh_snap["items"][0]["text"], json!("fresh-epoch-row"));
+        let acks_before = fx.ep.counters().ack_accepted;
+        fx.ui.send(&fx.ui.frame(
+            "ack",
+            &json!({ "requestId": "r-b", "cursor": fresh_snap["cursor"] }),
+        ));
+        let _ = fx.ep.turn_clock(&fx.clock);
+        assert_eq!(fx.ep.counters().ack_accepted, acks_before.saturating_add(1));
+    }
+
+    #[test]
+    fn proof_resume_revalidation_native_history_replacement_both_orders_at_endpoint() {
+        verify_order_1_release_then_replace(setup_paused_staged_resume("prf-f4-order-1"));
+        verify_order_2_replace_at_barrier(setup_paused_staged_resume("prf-f4-order-2"));
+    }
+}
