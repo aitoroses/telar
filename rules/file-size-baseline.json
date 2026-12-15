@@ -17,7 +17,7 @@
   "crates/telar-cli/tests/suite/host_runners.rs": 4545,
   "crates/telar-cli/tests/suite/multi_instance_cli.rs": 1414,
   "crates/telar-cli/tests/suite/show_parity.rs": 1233,
-  "crates/telar-cli/tests/suite/status_cli.rs": 1306,
+  "crates/telar-cli/tests/suite/status_cli.rs": 1305,
   "crates/telar-cli/tests/suite/stuck_escalation.rs": 1120,
   "crates/telar-cli/tests/suite/watch_links_completion.rs": 1317,
   "crates/telar-core/src/case/lib/effects.rs": 1621,
