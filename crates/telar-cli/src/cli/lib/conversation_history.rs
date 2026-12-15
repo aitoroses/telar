@@ -271,6 +271,23 @@ impl NativeHistory {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn inject_focus_dirty_for_test(
+        &self,
+        binding: &Binding,
+        owner: StreamOwner,
+        request: &str,
+    ) {
+        let key = (stream_key(binding), owner, request.to_owned());
+        self.focuses
+            .get(&key)
+            .unwrap()
+            .watch
+            .as_ref()
+            .unwrap()
+            .inject_dirty();
+    }
+
     fn service_cleanup_inner(&mut self, active_owners: &BTreeSet<u64>) -> usize {
         let Some((_, world)) = self.world.as_mut() else {
             return 0;

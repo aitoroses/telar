@@ -637,6 +637,22 @@ mod tests {
         assert_eq!(hist.stream_and_watch_counts(), (0, 0));
     }
 
+    fn verify_delayed_focus_event(hist: &mut NativeHistory, b: &Binding) {
+        hist.inject_focus_dirty_for_test(b, StreamOwner(1), "r-foc-fast");
+        for step in 0..64 {
+            let (before, _) = hist.metrics_snapshot();
+            let st = hist.prepare_focus_commit(b, StreamOwner(1), "r-foc-fast", &mut tb());
+            let (after, _) = hist.metrics_snapshot();
+            assert!(after.read_bytes.saturating_sub(before.read_bytes) <= 262_144);
+            assert!(after.hash_bytes.saturating_sub(before.hash_bytes) <= 262_144);
+            if step > 0 && st == WitnessStatus::Valid {
+                return;
+            }
+            assert_eq!(st, WitnessStatus::Pending);
+        }
+        panic!("focus verification never settled after the delayed event");
+    }
+
     fn verify_chunked_focus_ack_and_fast_path(
         hist: &mut NativeHistory,
         (b1, b2): (&Binding, &Binding),
@@ -678,6 +694,7 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].1["text"], json!("appended-before-ack"));
         drop(drain_focus_pages(hist, b1, StreamOwner(1), "r-foc-fast"));
+        verify_delayed_focus_event(hist, b1);
         let (before_fast, _) = hist.metrics_snapshot();
         assert_eq!(
             hist.prepare_focus_commit(b1, StreamOwner(1), "r-foc-fast", &mut tb()),
@@ -723,7 +740,7 @@ mod tests {
             "s2",
             (&cwd2, &cwd2, &p2.display().to_string()),
         );
-        let mut hist2 = NativeHistory::new(Arc::clone(&routes2));
+        let mut hist2 = NativeHistory::new_with_manual_watch(Arc::clone(&routes2));
         let (b_s1, b_s2) = (binding_for(SEAT1, "gen-1"), binding_for(SEAT2, "gen-2"));
         verify_chunked_focus_ack_and_fast_path(&mut hist2, (&b_s1, &b_s2), (&p_big, &p2), &cwd2);
     }
