@@ -112,7 +112,7 @@ pub(super) fn begin(owner: &Reservations) -> Checked<Txn> {
         return Err(Conflict("the physical state root changed"));
     }
     let [dir_id, ctrl_id, s0_id, s1_id] = anchor.files;
-    let missing = Rejected("the reservation state is missing");
+    let missing = Deferred("the reservation state is missing");
     let (dir, dir_node) = open_dir(&base, OsStr::new(DIR), root.mount)?.ok_or(missing)?;
     if dir_node.ident != dir_id || dir_node.mode & PERMS != 0o700 {
         return Err(Rejected("the reservation state was replaced"));
