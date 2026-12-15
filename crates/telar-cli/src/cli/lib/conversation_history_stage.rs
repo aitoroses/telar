@@ -118,8 +118,9 @@ impl ReducedChunk {
         #[cfg(test)]
         if observe::tracking_rust_peaks() {
             let mut before = ArcByteTracker::new();
+            before.add_index(index);
             before.add_reduced_chunk(&self);
-            observe::record_rust_commit_peak(index.meta_bytes.saturating_add(before.total()));
+            observe::record_rust_commit_peak(before.total());
         }
         index.apply_compact_validated(
             (self.next_line, self.next_order),

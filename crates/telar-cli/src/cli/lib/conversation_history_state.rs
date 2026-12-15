@@ -6,8 +6,8 @@ use super::conversation_budget::observe;
 use super::conversation_endpoint::{Page, Paged, Upserts, WitnessStatus};
 use super::conversation_history::Route;
 use super::conversation_history_compact::{
-    CompactHistoryItem, CompactItemId, MAX_PENDING_ITEMS, PendingItem, fold_one_compact_item,
-    pop_bounded_pending, validate_fold_compact_items,
+    CompactHistoryItem, CompactItemId, MAX_PENDING_ITEMS, PendingItem, fold_compact_items,
+    fold_one_compact_item, pop_bounded_pending, validate_fold_compact_items,
 };
 use super::conversation_history_index::{
     ChunkStep, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, VerifyOutcome, VerifyPass,
@@ -99,8 +99,6 @@ pub(super) struct Stream {
     pub(super) index: HistoryIndex,
     pub(super) index_ready: bool,
     pub(super) items: Vec<Arc<CompactHistoryItem>>,
-    #[cfg(test)]
-    pub(super) items_text_bytes: usize,
     pub(super) pending: VecDeque<PendingItem>,
     pub(super) sent: u64,
     pub(super) log: VecDeque<(CompactItemId, usize)>,
@@ -179,8 +177,6 @@ impl Stream {
             index: HistoryIndex::default(),
             index_ready: false,
             items: Vec::new(),
-            #[cfg(test)]
-            items_text_bytes: 0,
             pending: VecDeque::new(),
             sent: 0,
             log: VecDeque::new(),
@@ -331,8 +327,6 @@ impl Stream {
         self.watch = None;
         self.touched = touched;
         self.items.clear();
-        #[cfg(test)]
-        self.reset_items_text_bytes();
         self.page_cursor = None;
         self.page_builder = None;
         self.prefix_verify = None;
@@ -544,12 +538,7 @@ impl Stream {
     fn commit_open_reduced(&mut self, o: &mut OpenState, red: ReducedChunk) -> Option<bool> {
         validate_fold_compact_items(&self.items, &red.changes)?;
         let (cl, changes) = red.commit_index(&mut self.index)?;
-        for item in changes {
-            let shared = item.re_intern_id(&mut self.index.interner);
-            #[cfg(test)]
-            self.track_folded_item_bytes(&shared);
-            let _ = fold_one_compact_item(&mut self.items, shared)?;
-        }
+        fold_compact_items(&mut self.items, changes, &mut self.index.interner)?;
         self.prefix_hasher = cl.new_hasher;
         o.read_offset = cl.new_end;
         self.committed_end = cl.new_end;
@@ -931,8 +920,6 @@ impl Stream {
         for item in changes {
             let shared = item.re_intern_id(&mut self.index.interner);
             let id = shared.id.clone();
-            #[cfg(test)]
-            self.track_folded_item_bytes(&shared);
             let order = fold_one_compact_item(&mut self.items, Arc::clone(&shared))?;
             self.sent = self.sent.saturating_add(1);
             self.log.push_back((id, order));

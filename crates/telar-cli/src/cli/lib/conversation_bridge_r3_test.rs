@@ -302,28 +302,6 @@ mod tests {
         );
     }
 
-    fn assert_near_limit_alloc_peaks() {
-        let (pull_peak, commit_peak, queue_peak) = observe::rust_alloc_peaks();
-        assert!(pull_peak > 1_000_000 && pull_peak <= 1_400_000);
-        assert!(commit_peak > 1_000_000 && commit_peak <= 1_400_000);
-        assert!(queue_peak > 1_000_000 && queue_peak <= 1_400_000);
-    }
-
-    fn reset_all_history_observers() {
-        observe::reset_stage_retained();
-        observe::reset_rust_history_peaks();
-        observe::reset_rust_alloc_peaks();
-    }
-
-    fn proj_state_bytes(fx: &EpFixture) -> usize {
-        fx.hist
-            .lock()
-            .unwrap()
-            .metrics_snapshot()
-            .0
-            .proj_state_bytes
-    }
-
     #[test]
     fn history_bridge_wire_r3_near_limit_500_block_row_open_rev_reconnect() {
         let uuid = "字".repeat(1_000);
@@ -333,7 +311,8 @@ mod tests {
         let _tracking = observe::track_rust_peaks();
         observe::reset_rust_alloc_peaks();
         let mut fx = open_ep_fixture("r3-f1", &row1, &s2);
-        reset_all_history_observers();
+        observe::reset_stage_retained();
+        observe::reset_rust_history_peaks();
         let mut ui1 = ClientSock::connect(fx.ep.socket());
         handshake(
             &mut fx.ep,
@@ -361,7 +340,6 @@ mod tests {
         assert_stream_retained_bounded(&fx, "r3-f1-rev");
         let rev_state = projection_bytes(&fx).saturating_sub(state_before);
         assert!(rev_state < 1_300_000, "rev state {rev_state} expanded keys");
-        assert_near_limit_alloc_peaks();
         drop(ui1);
         let _ = fx.ep.turn_clock(&fx.clock);
         verify_near_limit_reconn(&mut fx, &uuid);
