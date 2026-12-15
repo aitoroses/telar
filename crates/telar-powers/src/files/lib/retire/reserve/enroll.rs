@@ -613,7 +613,11 @@ fn recover_committed(
     sync_file(&store.control, "recover-control-sync")?;
     fsync(&store.dir)?;
     fsync(&store.base)?;
-    store.recheck(state, &rec.raw)
+    store.recheck(state, &rec.raw)?;
+    if rec.revision == 1 && rec.active == 0 {
+        store.publish_committed(state, anchor, &rec.digest)?;
+    }
+    Ok(())
 }
 
 fn open_private_node(dir: &OwnedFd, name: &str, mount: u64) -> Checked<(File, Node)> {
