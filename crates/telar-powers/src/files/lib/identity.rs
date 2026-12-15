@@ -1,5 +1,6 @@
 use super::{
-    FilesError, canonical_root_if_present, parse_relative_path, walk_existing_without_symlinks,
+    FilesError, FilesPower, canonical_root_if_present, parse_relative_path,
+    walk_existing_without_symlinks,
 };
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -22,6 +23,11 @@ impl FileIdentity {
             dev: meta.dev(),
             ino: meta.ino(),
         }
+    }
+
+    #[must_use]
+    pub const fn parts(self) -> (u64, u64) {
+        (self.dev, self.ino)
     }
 
     #[cfg(target_os = "linux")]
@@ -74,18 +80,26 @@ pub(super) fn entry_identity(
 }
 
 pub(super) fn file_identity(root: &Path, relative: &str) -> Result<FileIdentity, FilesError> {
-    let path = root.join(parse_relative_path(relative)?);
+    let path = if relative.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(parse_relative_path(relative)?)
+    };
     fs::metadata(&path)
         .map(|meta| FileIdentity::of(&meta))
         .map_err(|err| missing_or_io(&err, relative))
 }
 
 pub(super) fn real_path(root: &Path, relative: &str) -> Result<PathBuf, FilesError> {
-    let path = root.join(parse_relative_path(relative)?);
+    let path = if relative.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(parse_relative_path(relative)?)
+    };
     fs::canonicalize(&path).map_err(|err| missing_or_io(&err, relative))
 }
 
-fn missing_or_io(err: &io::Error, relative: &str) -> FilesError {
+pub(super) fn missing_or_io(err: &io::Error, relative: &str) -> FilesError {
     if err.kind() == ErrorKind::NotFound {
         FilesError::NotFound {
             path: relative.to_owned(),
@@ -190,6 +204,255 @@ fn present(found: io::Result<Metadata>) -> Result<Option<Metadata>, FilesError> 
             Ok(None)
         }
         Err(err) => Err(io_err(&err)),
+    }
+}
+
+pub fn check_contained_entry(files: &FilesPower, relative: &str) -> Result<(), FilesError> {
+    super::remove::check_contained_entry(&files.root, relative)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeafLinkState {
+    SingleOrDir,
+    MultiLinkFile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WitnessOrigin {
+    ProspectivePath,
+    OpenObject,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathWitness {
+    pub resolved: PathBuf,
+    pub ancestors: BTreeSet<(u64, u64)>,
+    pub leaf: Option<(u64, u64)>,
+    pub link_state: LeafLinkState,
+    pub origin: WitnessOrigin,
+    pub complete_ancestry: bool,
+}
+
+pub fn inspect_path_witness(files: &FilesPower, relative: &str) -> Result<PathWitness, FilesError> {
+    let raw = if relative.is_empty() {
+        files.root.clone()
+    } else {
+        files.root.join(parse_relative_path(relative)?)
+    };
+    let Some(phys) = resolve_physical(&raw) else {
+        return Err(FilesError::Io {
+            message: format!("unable to resolve physical path {}", raw.display()),
+        });
+    };
+    Ok(physical_to_witness(phys))
+}
+
+#[must_use]
+pub fn inspect_absolute_witness(path: &Path) -> Option<PathWitness> {
+    if !path.is_absolute()
+        || path
+            .to_str()
+            .is_some_and(|s| s.is_empty() || s.chars().any(char::is_control))
+    {
+        return None;
+    }
+    resolve_physical(path).map(physical_to_witness)
+}
+
+pub fn inspect_open_file_witness(
+    file: &fs::File,
+    origin_path: Option<&Path>,
+) -> Result<PathWitness, FilesError> {
+    let meta = file.metadata().map_err(|err| io_err(&err))?;
+    let leaf = FileIdentity::of(&meta).parts();
+    let link_state = if meta.is_file() && meta.nlink() != 1 {
+        LeafLinkState::MultiLinkFile
+    } else {
+        LeafLinkState::SingleOrDir
+    };
+    let mut ancestors = BTreeSet::from([leaf]);
+    let mut resolved = PathBuf::new();
+    let complete_ancestry = if let Some(path) = origin_path
+        && let Some(phys) = resolve_physical(path)
+    {
+        ancestors.extend(phys.ids.iter().map(|id| id.parts()));
+        resolved = phys.resolved;
+        phys.self_id.map(FileIdentity::parts) == Some(leaf)
+    } else {
+        false
+    };
+    Ok(PathWitness {
+        resolved,
+        ancestors,
+        leaf: Some(leaf),
+        link_state,
+        origin: WitnessOrigin::OpenObject,
+        complete_ancestry,
+    })
+}
+
+pub(super) fn sqlite_file_provenance(path: &Path) -> Result<(PathBuf, FileIdentity), FilesError> {
+    let canon = fs::canonicalize(path).map_err(|err| io_err(&err))?;
+    let meta = fs::metadata(&canon).map_err(|err| io_err(&err))?;
+    Ok((canon, FileIdentity::of(&meta)))
+}
+
+fn physical_to_witness(phys: PhysicalPath) -> PathWitness {
+    let ancestors = phys.ids.iter().map(|id| id.parts()).collect();
+    let leaf = phys.self_id.map(FileIdentity::parts);
+    let link_state = if phys.leaf_multi_link_file {
+        LeafLinkState::MultiLinkFile
+    } else {
+        LeafLinkState::SingleOrDir
+    };
+    PathWitness {
+        resolved: phys.resolved,
+        ancestors,
+        leaf,
+        link_state,
+        origin: WitnessOrigin::ProspectivePath,
+        complete_ancestry: leaf.is_some(),
+    }
+}
+
+struct PhysicalPath {
+    resolved: PathBuf,
+    ids: BTreeSet<FileIdentity>,
+    self_id: Option<FileIdentity>,
+    leaf_multi_link_file: bool,
+}
+
+struct PhysicalWalk {
+    ids: BTreeSet<FileIdentity>,
+    hops: usize,
+    dir: PathBuf,
+    tail: Option<Vec<OsString>>,
+    self_id: Option<FileIdentity>,
+    leaf_multi_link_file: bool,
+    pending: Vec<Step>,
+}
+
+fn resolve_physical(path: &Path) -> Option<PhysicalPath> {
+    let abs = absolute(path).ok()?;
+    let mut walk = PhysicalWalk {
+        ids: BTreeSet::new(),
+        hops: 0,
+        dir: PathBuf::new(),
+        tail: None,
+        self_id: None,
+        leaf_multi_link_file: false,
+        pending: Vec::new(),
+    };
+    walk.queue(&abs);
+    if !walk.run() {
+        return None;
+    }
+    let mut resolved = fs::canonicalize(&walk.dir).ok()?;
+    if let Some(tail) = walk.tail {
+        for part in tail {
+            resolved.push(part);
+        }
+    }
+    Some(PhysicalPath {
+        resolved,
+        ids: walk.ids,
+        self_id: walk.self_id,
+        leaf_multi_link_file: walk.leaf_multi_link_file,
+    })
+}
+
+impl PhysicalWalk {
+    fn queue(&mut self, path: &Path) {
+        let steps = path.components().rev().filter_map(|part| match part {
+            Component::Prefix(_) | Component::RootDir => Some(Step::Root),
+            Component::CurDir => None,
+            Component::ParentDir => Some(Step::Up),
+            Component::Normal(name) => Some(Step::Name(name.to_owned())),
+        });
+        self.pending.extend(steps);
+    }
+
+    fn run(&mut self) -> bool {
+        while let Some(step) = self.pending.pop() {
+            if !self.step(step) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn step(&mut self, step: Step) -> bool {
+        match step {
+            Step::Root => self.enter_root(),
+            Step::Up => {
+                if self.tail.is_some() {
+                    return false;
+                }
+                self.dir.pop();
+                true
+            }
+            Step::Name(name) => {
+                if let Some(tail) = self.tail.as_mut() {
+                    tail.push(name);
+                    true
+                } else {
+                    self.enter_name(name)
+                }
+            }
+        }
+    }
+
+    fn enter_root(&mut self) -> bool {
+        self.tail = None;
+        self.self_id = None;
+        self.leaf_multi_link_file = false;
+        let root = PathBuf::from("/");
+        let Ok(meta) = fs::symlink_metadata(&root) else {
+            return false;
+        };
+        let id = FileIdentity::of(&meta);
+        self.ids.insert(id);
+        self.dir = root;
+        if self.pending.is_empty() {
+            self.self_id = Some(id);
+        }
+        true
+    }
+
+    fn enter_name(&mut self, name: OsString) -> bool {
+        let next = self.dir.join(&name);
+        match fs::symlink_metadata(&next) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                self.tail = Some(vec![name]);
+                true
+            }
+            Err(_) => false,
+            Ok(meta) if meta.file_type().is_symlink() => self.follow(&next),
+            Ok(meta) => {
+                let id = FileIdentity::of(&meta);
+                self.ids.insert(id);
+                self.dir = next;
+                if self.pending.is_empty() {
+                    self.self_id = Some(id);
+                    self.leaf_multi_link_file = meta.is_file() && meta.nlink() != 1;
+                    true
+                } else {
+                    meta.is_dir()
+                }
+            }
+        }
+    }
+
+    fn follow(&mut self, link: &Path) -> bool {
+        self.hops = self.hops.saturating_add(1);
+        if self.hops > SYMLINK_HOPS {
+            return false;
+        }
+        let Ok(target) = fs::read_link(link) else {
+            return false;
+        };
+        self.queue(&target);
+        true
     }
 }
 

@@ -1,3 +1,4 @@
+use super::disposable_caches::{DisposableCache, check_disposable_caches};
 use super::installation::evaluate_locked_config_in;
 use super::js_transport::JsPool;
 use super::refusal::cli_refusal;
@@ -152,6 +153,7 @@ pub(super) struct HostConfig {
     pub poll_interval_ms: u64,
     pub disk_budget_bytes: u64,
     pub shared_caches: BTreeMap<String, SharedCacheConfig>,
+    pub disposable_caches: Vec<DisposableCache>,
     pub js_pool: Option<Arc<JsPool>>,
 }
 
@@ -190,6 +192,8 @@ fn parse_host_config(
     let poll_interval_ms = parse_poll_ms(raw.get("pollIntervalMs"))?;
     let disk_budget_bytes = parse_disk_budget_bytes(raw.get("diskBudgetBytes"))?;
     let shared_caches = parse_shared_caches(raw.get("sharedCaches"))?;
+    let disposable_caches = check_disposable_caches(&raw.to_value(), &spec.roster().grants)
+        .map_err(|problem| format!("INVALID_CONFIG: {problem}"))?;
     Ok(HostConfig {
         name,
         checkout_dir,
@@ -207,6 +211,7 @@ fn parse_host_config(
         poll_interval_ms,
         disk_budget_bytes,
         shared_caches,
+        disposable_caches,
         js_pool: None,
     })
 }
