@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use super::super::super::home::{InstallationHome, files_for_dir};
+    use super::super::super::home::{InstallationHome, SeatRunnerRoute, files_for_dir};
     use super::super::super::seat_state::write_seat_state;
     use super::super::fixture_test::fixture::{
         Fixture, decl_shared, expect_admitted, handoff_req, open_rw_engine_at, proof_exited,
@@ -17,7 +17,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use telar_core::case::Engine;
-    use telar_core::protocol::{FieldName, InstallationSpec, NonEmptyString, RoleName};
+    use telar_core::protocol::{ExactJson, FieldName, InstallationSpec, NonEmptyString, RoleName};
     use telar_core::seat::SeatKey;
     use telar_core::world::ManualClock;
     use telar_powers::files::{Outcome, Reserve};
@@ -457,5 +457,48 @@ mod tests {
             generations,
             outcome: Outcome::Transferred,
         }
+    }
+
+    #[test]
+    fn baseline_subject_route_change_before_associate_at_unchanged_trail_must_defer() {
+        let mut fx = Fixture::new(
+            "cache-use-base-assoc-subj",
+            &[decl_shared("telar/a"), decl_shared("telar/b")],
+        );
+        let sid = fx.add_active_seat();
+        let dir_a = fx.create_tagged_dir("cache", "telar/a");
+        let dir_b = fx.create_tagged_dir("cache", "telar/b");
+        fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
+        let initial_route = SeatRunnerRoute {
+            runner: String::from("demo/runner/fake/1"),
+            options: BTreeMap::from([(
+                String::from("targetDir"),
+                ExactJson::String(dir_a.to_str().unwrap().to_owned()),
+            )]),
+        };
+        fx.home
+            .write_seat_runner(sid.as_str(), &initial_route)
+            .unwrap();
+        let sreq = shared_req(vec![target("telar/a")], sid.as_str(), "att-subj", "l-subj");
+        let obs = StaticObserver(fx.clean_consumers());
+        let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &obs));
+        let changed_route = SeatRunnerRoute {
+            runner: String::from("demo/runner/fake/1"),
+            options: BTreeMap::from([(
+                String::from("targetDir"),
+                ExactJson::String(dir_b.to_str().unwrap().to_owned()),
+            )]),
+        };
+        fx.home
+            .write_seat_runner(sid.as_str(), &changed_route)
+            .unwrap();
+        let outcome = permit.associate();
+        assert!(
+            matches!(
+                outcome,
+                Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(_)))
+            ),
+            "expected MembershipChanged on subject route change at unchanged trail, got {outcome:?}"
+        );
     }
 }
