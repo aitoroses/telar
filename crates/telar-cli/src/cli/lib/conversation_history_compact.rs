@@ -345,6 +345,16 @@ impl CompactHistoryItem {
         Arc::new(self)
     }
 
+    pub(super) fn without_text(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            order: self.order,
+            revision: self.revision,
+            role: self.role,
+            text: String::new(),
+        }
+    }
+
     pub(super) fn estimated_json_bytes(&self) -> usize {
         96_usize
             .saturating_add(self.id.expanded_len())

@@ -1,15 +1,12 @@
 use super::attach_transcript::RangeRead;
 use super::conversation_auth::Binding;
 use super::conversation_budget::TurnBudget;
-#[cfg(test)]
-use super::conversation_budget::observe;
-use super::conversation_endpoint::Page;
 use super::conversation_history_batch::{
-    DeferredSuffix, fold_item_ids, read_or_take_deferred, validate_fold_item_ids,
+    DeferredSuffix, OpenRetire, all_retired_replaced, assemble_resume_page, compute_seed_orders,
+    fold_compact_items_filtered, fold_item_ids, read_or_take_deferred, validate_fold_item_ids,
 };
 use super::conversation_history_compact::{
-    CompactHistoryItem, CompactItemId, fold_compact_items, fold_one_compact_item,
-    validate_fold_compact_items,
+    CompactHistoryItem, CompactItemId, fold_one_compact_item, validate_fold_compact_items,
 };
 use super::conversation_history_index::{
     ChunkStep, HASH_CHUNK_BYTES, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, PAGE_BYTES,
@@ -22,9 +19,9 @@ use super::conversation_history_state::{
 };
 use super::conversation_json_writer::{JsonWriter, WriteStep};
 use super::conversation_lifecycle::StreamOwner;
-use super::conversation_page_writer::{
-    EnvelopeBuilder, EnvelopeStep, EnvelopeUse, SnapshotEnvelope,
-};
+#[cfg(test)]
+use super::conversation_live_ledger::live_ledger;
+use super::conversation_page_writer::{EnvelopeBuilder, EnvelopeStep, SnapshotEnvelope};
 use super::runner_impl::InstallationWorld;
 use core::mem;
 use serde_json::Value;
@@ -44,6 +41,8 @@ pub(super) struct ResumeState {
     pub(super) verify_hasher: Sha256,
     pub(super) staged_index: HistoryIndex,
     pub(super) staged_items: Vec<Arc<CompactHistoryItem>>,
+    pub(super) seed_orders: BTreeSet<usize>,
+    pub(super) retired_orders: BTreeSet<usize>,
     pub(super) staged_log: VecDeque<(CompactItemId, usize)>,
     pub(super) staged_sent: u64,
     pub(super) delta_encoded: BTreeMap<usize, Vec<u8>>,
@@ -129,6 +128,8 @@ fn build_resume_state(
         verify_hasher: Sha256::new(),
         staged_index: HistoryIndex::default(),
         staged_items: Vec::new(),
+        seed_orders: compute_seed_orders(&s.log, s.sent, from_off),
+        retired_orders: BTreeSet::new(),
         staged_log: s.log.clone(),
         staged_sent: s.sent,
         delta_encoded: BTreeMap::new(),
@@ -336,6 +337,9 @@ fn reconcile_resume_stamp(
     if cur == r.validated_stamp {
         return StampCheck::Clean;
     }
+    if !r.retired_orders.is_empty() {
+        return StampCheck::Failed;
+    }
     r.spill = None;
     r.deferred = None;
     r.pending_reduce = None;
@@ -413,15 +417,35 @@ fn step_resume_prefix_reduce(
         s.route.session.as_str(),
         s.route.cwd.as_str(),
     );
-    match pass.step(world, route_meta, &r.staged_index, (budget, metrics)) {
+    let open_retire = OpenRetire {
+        items: &mut r.staged_items,
+        retired: &mut r.retired_orders,
+    };
+    match pass.step_open(
+        world,
+        route_meta,
+        (&r.staged_index, open_retire),
+        (budget, metrics),
+    ) {
         ReduceStep::Pending => {
             r.pending_reduce = Some(pass);
             Some(true)
         }
         ReduceStep::Done(red) => {
+            if !all_retired_replaced(&r.retired_orders, &red.changes) {
+                return None;
+            }
             validate_fold_compact_items(&r.staged_items, &red.changes)?;
             let (cl, changes) = red.commit_index(&mut r.staged_index)?;
-            fold_compact_items(&mut r.staged_items, changes, &mut r.staged_index.interner)?;
+            fold_compact_items_filtered(
+                &mut r.staged_items,
+                changes,
+                &r.seed_orders,
+                &mut r.staged_index.interner,
+            )?;
+            r.retired_orders.clear();
+            #[cfg(test)]
+            live_ledger::finish_commit_items(&r.staged_items, &[]);
             r.verify_hasher = cl.new_hasher;
             r.scan_offset = cl.new_end;
             r.deferred = cl.deferred;
@@ -622,22 +646,34 @@ fn commit_resume_suffix_reduced(
     red: ReducedChunk,
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> SuffixStep {
-    if validate_fold_compact_items(&r.staged_items, &red.changes).is_none() {
+    if !all_retired_replaced(&r.retired_orders, &red.changes)
+        || validate_fold_compact_items(&r.staged_items, &red.changes).is_none()
+    {
+        #[cfg(test)]
+        live_ledger::clear_owner(live_ledger::OwnerTag::PullChanges);
         return SuffixStep::Failed;
     }
     let max_log_u64 = u64::try_from(MAX_LOG).unwrap_or(u64::MAX);
     let add = u64::try_from(red.changes.len()).unwrap_or(u64::MAX);
     if r.staged_sent.saturating_add(add).saturating_sub(r.from_off) > max_log_u64 {
+        #[cfg(test)]
+        live_ledger::clear_owner(live_ledger::OwnerTag::PullChanges);
         return SuffixStep::Overflow;
     }
     let Some((cl, changes)) = red.commit_index(&mut r.staged_index) else {
+        #[cfg(test)]
+        live_ledger::clear_owner(live_ledger::OwnerTag::PullChanges);
         return SuffixStep::Failed;
     };
-    match ingest_suffix_changes(r, changes) {
+    let ingested = ingest_suffix_changes(r, changes);
+    #[cfg(test)]
+    live_ledger::finish_commit_items(&r.staged_items, &[]);
+    match ingested {
         Some(true) => {}
         Some(false) => return SuffixStep::Overflow,
         None => return SuffixStep::Failed,
     }
+    r.retired_orders.clear();
     r.verify_hasher = cl.new_hasher;
     r.scan_offset = cl.new_end;
     r.deferred = cl.deferred;
@@ -671,7 +707,16 @@ fn step_resume_suffix_reduce(
         s.route.session.as_str(),
         s.route.cwd.as_str(),
     );
-    match pass.step(world, route_meta, &r.staged_index, (budget, metrics)) {
+    let open_retire = OpenRetire {
+        items: &mut r.staged_items,
+        retired: &mut r.retired_orders,
+    };
+    match pass.step_open(
+        world,
+        route_meta,
+        (&r.staged_index, open_retire),
+        (budget, metrics),
+    ) {
         ReduceStep::Pending => {
             r.pending_reduce = Some(pass);
             SuffixStep::More
@@ -682,6 +727,9 @@ fn step_resume_suffix_reduce(
 }
 
 fn handle_resume_stamp_change(s: &Stream, r: &mut ResumeState, stamp: FileStamp) -> SuffixStep {
+    if !r.retired_orders.is_empty() {
+        return SuffixStep::Failed;
+    }
     r.spill = None;
     r.deferred = None;
     r.pending_reduce = None;
@@ -762,6 +810,9 @@ fn finish_resume(
     }
     budget.charge_encode(need_finish);
     metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(need_finish);
+    if !r.retired_orders.is_empty() {
+        return ResumeStep::YieldFallback;
+    }
     let Some(page) = assemble_resume_page(s, &r) else {
         return ResumeStep::YieldFallback;
     };
@@ -783,36 +834,6 @@ fn finish_resume(
     s.touched = touched;
     s.phase = StreamPhase::Live;
     ResumeStep::Ready(page)
-}
-
-fn assemble_resume_page(s: &Stream, r: &ResumeState) -> Option<Page> {
-    let base = r
-        .staged_sent
-        .saturating_sub(u64::try_from(r.staged_log.len()).unwrap_or(u64::MAX));
-    if r.from_off < base {
-        return None;
-    }
-    let env = r.env.as_ref()?;
-    let cursor = s.cursor(r.staged_sent);
-    let sep_total = r.delta_encoded.len().saturating_sub(1);
-    let mut body = Vec::with_capacity(r.delta_total_bytes.saturating_add(sep_total));
-    let mut items = Vec::with_capacity(r.delta_encoded.len());
-    for (&ord, bytes) in &r.delta_encoded {
-        if !body.is_empty() {
-            body.push(b',');
-            #[cfg(test)]
-            observe::record_encode(1);
-        }
-        body.extend_from_slice(bytes);
-        items.push(r.staged_items.get(ord)?.to_value());
-    }
-    let line = env.assemble(r.staged_sent, PageEnd::Complete, &body, EnvelopeUse::First)?;
-    Some(Page {
-        cursor,
-        items,
-        complete: true,
-        encoded_line: Some(line),
-    })
 }
 
 pub(super) fn start_rebuild_for_tail(s: &mut Stream) {
@@ -857,6 +878,8 @@ fn step_rebuild_reduce(
                 changes,
                 &mut rb.staged_index.interner,
             )?;
+            #[cfg(test)]
+            live_ledger::finish_commit_items(&[], &rb.staged_item_ids);
             rb.verify_hasher = cl.new_hasher;
             rb.scan_offset = cl.new_end;
             rb.deferred = cl.deferred;

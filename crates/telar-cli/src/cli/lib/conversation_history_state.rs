@@ -6,7 +6,8 @@ use super::conversation_budget::observe;
 use super::conversation_endpoint::{Page, Paged, Upserts, WitnessStatus};
 use super::conversation_history::Route;
 use super::conversation_history_batch::{
-    DeferredSuffix, OpenState, fold_one_item_id, read_or_take_deferred, validate_fold_item_ids,
+    DeferredSuffix, OpenRetire, OpenState, adopt_verified_stamp_for_stream, all_retired_replaced,
+    fold_one_item_id, read_or_take_deferred, validate_fold_item_ids,
 };
 use super::conversation_history_compact::{
     CompactHistoryItem, CompactItemId, MAX_PENDING_ITEMS, PendingItem, fold_compact_items,
@@ -345,39 +346,12 @@ impl Stream {
         self.incomplete = None;
         self.recheck_incomplete = IncompleteRecheck::Idle;
         self.phase = StreamPhase::Detached;
+        #[cfg(test)]
+        live_ledger::clear_stream_owners();
     }
 
     pub(super) fn adopt_verified_stamp(&mut self, verified: FileStamp) {
-        if self
-            .tail_spill
-            .as_ref()
-            .is_some_and(|sp| !sp.matches(verified, self.committed_end))
-        {
-            self.tail_spill = None;
-        }
-        if self
-            .tail_deferred
-            .as_ref()
-            .is_some_and(|def| !def.matches(verified, self.committed_end))
-        {
-            self.tail_deferred = None;
-        }
-        if verified != self.validated_stamp {
-            self.tail_reduce = None;
-        }
-        if verified.size() <= self.committed_end
-            || self.incomplete.is_some_and(|w| w.stamp != verified)
-        {
-            self.incomplete = None;
-        }
-        if verified != self.validated_stamp || verified.size() > self.committed_end {
-            self.recheck_incomplete = if verified.size() > self.committed_end {
-                IncompleteRecheck::Pending
-            } else {
-                IncompleteRecheck::Idle
-            };
-        }
-        self.validated_stamp = verified;
+        adopt_verified_stamp_for_stream(self, verified);
     }
 
     pub(super) fn verify_prefix_cut(
@@ -502,9 +476,13 @@ impl Stream {
     }
 
     fn commit_open_reduced(&mut self, o: &mut OpenState, red: ReducedChunk) -> Option<bool> {
+        if !all_retired_replaced(&o.retired_orders, &red.changes) {
+            return None;
+        }
         validate_fold_compact_items(&self.items, &red.changes)?;
         let (cl, changes) = red.commit_index(&mut self.index)?;
         fold_compact_items(&mut self.items, changes, &mut self.index.interner)?;
+        o.retired_orders.clear();
         self.prefix_hasher = cl.new_hasher;
         o.read_offset = cl.new_end;
         o.deferred = cl.deferred;
@@ -516,14 +494,13 @@ impl Stream {
         });
         #[cfg(test)]
         {
-            live_ledger::set_stream_items(&self.items, &self.item_ids);
-            live_ledger::clear_owner(live_ledger::OwnerTag::PullChanges);
+            live_ledger::finish_commit_items(&self.items, &self.item_ids);
             self.batch_commits = self.batch_commits.saturating_add(1);
             if observe::tracking_rust_peaks() {
                 observe::record_rust_stream_peak(self.retained_bytes());
             }
         }
-        Some(cl.has_more_before_limit || o.deferred.is_some())
+        Some(cl.has_more_before_limit || o.deferred.is_some() || o.force_verify)
     }
 
     fn step_open_reduce(
@@ -538,7 +515,16 @@ impl Stream {
             self.route.session.as_str(),
             self.route.cwd.as_str(),
         );
-        match pass.step(world, route_meta, &self.index, (budget, metrics)) {
+        let open_retire = OpenRetire {
+            items: &mut self.items,
+            retired: &mut o.retired_orders,
+        };
+        match pass.step_open(
+            world,
+            route_meta,
+            (&self.index, open_retire),
+            (budget, metrics),
+        ) {
             ReduceStep::Pending => {
                 o.pending_reduce = Some(pass);
                 Some(true)
@@ -602,6 +588,9 @@ impl Stream {
                 return OpenStep::Pending;
             }
             StampCheck::Failed => return OpenStep::Failed,
+        }
+        if !o.retired_orders.is_empty() || o.force_verify {
+            return OpenStep::Failed;
         }
         let builder = o
             .page_builder

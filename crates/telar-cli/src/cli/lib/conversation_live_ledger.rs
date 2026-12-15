@@ -158,6 +158,10 @@ pub(super) mod live_ledger {
         LEDGER.with(|l| l.borrow().peaks)
     }
 
+    pub(in super::super) fn current_owner_bytes(tag: OwnerTag) -> usize {
+        LEDGER.with(|l| l.borrow().sum_tags(&[tag]))
+    }
+
     #[derive(Clone, Copy)]
     pub(in super::super) enum CopyMode {
         Clean,
@@ -206,6 +210,22 @@ pub(super) mod live_ledger {
             return;
         }
         LEDGER.with(|l| l.borrow_mut().replace_owner(tag, BTreeMap::new(), 0));
+    }
+
+    pub(in super::super) fn clear_stream_owners() {
+        set_stream_items(&[], &[]);
+        clear_owner(OwnerTag::StreamPending);
+        clear_owner(OwnerTag::StreamIndex);
+        clear_owner(OwnerTag::PullChanges);
+        clear_owner(OwnerTag::PullAssembly);
+    }
+
+    pub(in super::super) fn finish_commit_items(
+        items: &[Arc<CompactHistoryItem>],
+        item_ids: &[CompactItemId],
+    ) {
+        set_stream_items(items, item_ids);
+        clear_owner(OwnerTag::PullChanges);
     }
 
     pub(in super::super) fn set_pull_assembly(
@@ -379,7 +399,7 @@ mod tests {
     use super::super::conversation_auth::Binding;
     use super::super::conversation_budget::{TurnBudget, observe};
     use super::super::conversation_endpoint::{Paged, SnapshotSource};
-    use super::super::conversation_history::{NativeHistory, set_test_route};
+    use super::super::conversation_history::{NativeHistory, Routes, set_test_route};
     use super::super::conversation_history_test::tests::install_acp_routes;
     use super::super::conversation_lifecycle::StreamOwner;
     use super::live_ledger;
@@ -566,5 +586,291 @@ mod tests {
                 && mutated.combined > clean.combined.saturating_add(900_000),
             "injected transient deep copy did not fail ceiling: clean={clean:?}, mutated={mutated:?}"
         );
+    }
+
+    fn collect_snapshot_from(
+        hist: &mut NativeHistory,
+        b: &Binding,
+        owner: StreamOwner,
+        req: &str,
+        from: Option<&Value>,
+    ) -> (Vec<Value>, Value, usize) {
+        let mut cur = None;
+        let mut items = Vec::new();
+        let mut peak_rust_reducer = 0_usize;
+        for _ in 0..8_192 {
+            let mut tb = TurnBudget::fresh();
+            let step = match &cur {
+                None => hist.page(b, owner, (req, from), &mut tb),
+                Some(c) => hist.next(b, owner, c, &mut tb),
+            };
+            peak_rust_reducer = peak_rust_reducer.max(hist.reducer_retained_bytes_for_test());
+            let Paged::Ready(p) = step else {
+                continue;
+            };
+            items.extend(p.items);
+            if p.complete {
+                return (items, p.cursor, peak_rust_reducer);
+            }
+            cur = Some(p.cursor);
+        }
+        panic!("snapshot {req} did not finish");
+    }
+
+    fn assert_live_peak_bounds(
+        label: &str,
+        peaks: live_ledger::LivePeaks,
+        peak_js: usize,
+        peak_rust: usize,
+        payload: usize,
+    ) {
+        assert!(payload > 1_000_000, "{label} payload {payload} <= 1000000");
+        assert!(peak_js <= 1_048_576, "{label} js {peak_js} > 1048576");
+        assert!(peak_rust <= 1_048_576, "{label} rust {peak_rust} > 1048576");
+        assert!(
+            peaks.index <= 100_000,
+            "{label} index {} > 100000",
+            peaks.index
+        );
+        assert!(
+            peaks.combined <= 1_400_000,
+            "{label} combined {} > 1400000 ({peaks:?})",
+            peaks.combined
+        );
+        assert!(
+            peaks.pull <= 1_400_000,
+            "{label} pull {} > 1400000",
+            peaks.pull
+        );
+        assert!(
+            peaks.commit <= 1_400_000,
+            "{label} commit {} > 1400000",
+            peaks.commit
+        );
+        assert!(
+            peaks.stream <= 1_400_000,
+            "{label} stream {} > 1400000",
+            peaks.stream
+        );
+        assert!(
+            peaks.queue <= 1_400_000,
+            "{label} queue {} > 1400000",
+            peaks.queue
+        );
+    }
+
+    fn text_payload_bytes(items: &[Value], prefix: &str) -> usize {
+        for item in items {
+            let text = item["text"].as_str().unwrap();
+            let head: String = text.chars().take(16).collect();
+            assert!(
+                text.starts_with(prefix),
+                "expected prefix {prefix}, got {head}"
+            );
+        }
+        items
+            .iter()
+            .map(|it| it["text"].as_str().unwrap().len())
+            .sum()
+    }
+
+    fn measure_snapshot_phase(
+        hist: &mut NativeHistory,
+        b: &Binding,
+        owner: StreamOwner,
+        (label, req, prefix): (&str, &str, &str),
+        from: Option<&Value>,
+    ) -> Value {
+        observe::reset_stage_retained();
+        live_ledger::reset_peaks();
+        let (items, cursor, peak_rust) = collect_snapshot_from(hist, b, owner, req, from);
+        assert_eq!(items.len(), 500);
+        let payload = text_payload_bytes(&items, prefix);
+        let (_, peak_js) = observe::stage_retained_snapshot();
+        assert_live_peak_bounds(label, live_ledger::snapshot(), peak_js, peak_rust, payload);
+        cursor
+    }
+
+    fn setup_peak_binding(
+        routes: &Routes,
+        seat: &str,
+        cwd: &str,
+        path: &Path,
+        initial: &str,
+    ) -> Binding {
+        fs::write(path, initial).unwrap();
+        set_test_route(
+            routes,
+            seat,
+            "g1",
+            SESS,
+            (cwd, cwd, &path.display().to_string()),
+        );
+        Binding {
+            instance: String::from("acme"),
+            surface: String::from(CHAT),
+            seat: String::from(seat),
+            generation: String::from("g1"),
+        }
+    }
+
+    #[test]
+    fn live_peak_ledger_500_block_open_and_reconnect_simultaneous_peak() {
+        let root = scratch("live-peak-open-reconnect").unwrap();
+        let (routes, _) = install_acp_routes(&root);
+        let tdir = root.join("t");
+        fs::create_dir_all(&tdir).unwrap();
+        let cwd = tdir.display().to_string();
+        let path = tdir.join("s1.jsonl");
+        let uuid = "字".repeat(1_000);
+        let two_rows = format!(
+            "{}{}",
+            near_limit_500_row(&cwd, &uuid, "a"),
+            near_limit_500_row(&cwd, &uuid, "b")
+        );
+        let b = setup_peak_binding(&routes, "s-peak", &cwd, &path, &two_rows);
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
+        let _ledger = live_ledger::start();
+        let _peaks = observe::track_rust_peaks();
+
+        let open_cur = measure_snapshot_phase(
+            &mut hist,
+            &b,
+            StreamOwner(1),
+            ("open", "r-open", "b-"),
+            None,
+        );
+        hist.release(&b, StreamOwner(1));
+
+        let stale = json!({ "epoch": "stale-epoch", "offset": 0 });
+        let fallback_cur = measure_snapshot_phase(
+            &mut hist,
+            &b,
+            StreamOwner(2),
+            ("reconnect-fallback", "r-reconnect-fallback", "b-"),
+            Some(&stale),
+        );
+        assert_ne!(open_cur["epoch"], fallback_cur["epoch"]);
+        hist.release(&b, StreamOwner(2));
+
+        append_str(&path, &near_limit_500_row(&cwd, &uuid, "c"));
+        drop(measure_snapshot_phase(
+            &mut hist,
+            &b,
+            StreamOwner(3),
+            ("reconnect-rev", "r-reconnect-rev", "c-"),
+            Some(&fallback_cur),
+        ));
+    }
+
+    fn step_until_second_batch_pull(hist: &mut NativeHistory, b: &Binding, owner: StreamOwner) {
+        let mut saw_first_commit = false;
+        for _ in 0..2_048 {
+            let mut tb = TurnBudget::fresh();
+            assert!(matches!(
+                hist.page(b, owner, ("r-open", None), &mut tb),
+                Paged::Pending
+            ));
+            let cur_items = live_ledger::current_owner_bytes(live_ledger::OwnerTag::StreamItems);
+            let cur_pull = live_ledger::current_owner_bytes(live_ledger::OwnerTag::PullAssembly);
+            if !saw_first_commit && cur_items > 1_000_000 {
+                saw_first_commit = true;
+            } else if saw_first_commit && cur_items < 100_000 && cur_pull > 100_000 {
+                return;
+            }
+        }
+        panic!("never reached second-batch open pull after retirement");
+    }
+
+    fn run_mid_pull_append_control(routes: &Routes, cwd: &str, path: &Path, initial: &str) {
+        let row2 = format!(
+            "{}\n",
+            json!({
+                "type": "user",
+                "uuid": "u-tail",
+                "sessionId": SESS,
+                "cwd": cwd,
+                "timestamp": "2026-12-14T10:01:00.000Z",
+                "message": { "role": "user", "content": "tail-after-pull" },
+            })
+        );
+        fs::write(path, initial).unwrap();
+        set_test_route(
+            routes,
+            "s-ok",
+            "g1",
+            SESS,
+            (cwd, cwd, &path.display().to_string()),
+        );
+        let b = Binding {
+            instance: String::from("acme"),
+            surface: String::from(CHAT),
+            seat: String::from("s-ok"),
+            generation: String::from("g1"),
+        };
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(routes));
+        step_until_second_batch_pull(&mut hist, &b, StreamOwner(1));
+        append_str(path, &row2);
+        let (items, _, _) = collect_snapshot_from(&mut hist, &b, StreamOwner(1), "r-open", None);
+        assert_eq!(items.len(), 500);
+        let _ = text_payload_bytes(&items, "b-");
+        hist.inject_dirty_for_test(&b);
+        let (tail, _) = collect_upserts(&mut hist, &b, StreamOwner(1), 1);
+        assert_eq!(tail[0]["text"], "tail-after-pull");
+    }
+
+    fn run_mid_pull_corrupt_control(routes: &Routes, cwd: &str, path: &Path, initial: &str) {
+        fs::write(path, initial).unwrap();
+        set_test_route(
+            routes,
+            "s-bad",
+            "g1",
+            SESS,
+            (cwd, cwd, &path.display().to_string()),
+        );
+        let b = Binding {
+            instance: String::from("acme"),
+            surface: String::from(CHAT),
+            seat: String::from("s-bad"),
+            generation: String::from("g1"),
+        };
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(routes));
+        live_ledger::reset_peaks();
+        step_until_second_batch_pull(&mut hist, &b, StreamOwner(2));
+        let mut corrupted = fs::read(path).unwrap();
+        let pos = corrupted.windows(4).position(|w| w == b"a-00").unwrap();
+        corrupted[pos] = b'z';
+        fs::write(path, &corrupted).unwrap();
+        let mut failed = false;
+        for _ in 0..2_048 {
+            let mut tb = TurnBudget::fresh();
+            match hist.page(&b, StreamOwner(2), ("r-open", None), &mut tb) {
+                Paged::Pending => {}
+                Paged::Unavailable => {
+                    failed = true;
+                    break;
+                }
+                Paged::Ready(_) => panic!("corrupted mid-pull open must not publish"),
+            }
+        }
+        assert!(failed, "corrupted mid-pull open did not fail");
+    }
+
+    #[test]
+    fn live_peak_ledger_open_pull_stamp_change_reverifies_full_prefix() {
+        let root = scratch("live-peak-open-stamp").unwrap();
+        let (routes, _) = install_acp_routes(&root);
+        let tdir = root.join("t");
+        fs::create_dir_all(&tdir).unwrap();
+        let cwd = tdir.display().to_string();
+        let uuid = "字".repeat(1_000);
+        let initial = format!(
+            "{}{}",
+            near_limit_500_row(&cwd, &uuid, "a"),
+            near_limit_500_row(&cwd, &uuid, "b")
+        );
+        let _ledger = live_ledger::start();
+        run_mid_pull_append_control(&routes, &cwd, &tdir.join("ok.jsonl"), &initial);
+        run_mid_pull_corrupt_control(&routes, &cwd, &tdir.join("bad.jsonl"), &initial);
     }
 }

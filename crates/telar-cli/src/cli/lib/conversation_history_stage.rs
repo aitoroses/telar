@@ -380,6 +380,30 @@ impl StageTracker {
         true
     }
 
+    pub(super) fn reserve_pass(
+        &self,
+        (owner, stage_id, seat): (u64, &str, &str),
+        route_meta: RouteMeta<'_>,
+        raw_len: usize,
+    ) -> bool {
+        #[cfg(not(test))]
+        let _ = (seat, raw_len);
+        self.try_reserve(StageRecord {
+            world_gen: self.current_world_gen(),
+            owner,
+            stage_id: stage_id.to_owned(),
+            route: DropRoute {
+                #[cfg(test)]
+                seat: seat.to_owned(),
+                profile: route_meta.0.clone(),
+                session: route_meta.1.to_owned(),
+                cwd: route_meta.2.to_owned(),
+            },
+            #[cfg(test)]
+            bytes: raw_len,
+        })
+    }
+
     pub(super) fn mark_confirmed_absent(&self, id: &str) {
         self.lock().active.remove(id);
     }

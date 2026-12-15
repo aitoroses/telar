@@ -1,8 +1,9 @@
 use super::conversation_budget::{BudgetReservation, SettleMode, TurnBudget};
 use super::conversation_history_batch::{
-    ExchangeStep, PinnedPool, StageInputs, build_alias_handles, exchange_max_bytes,
-    pack_items_inputs, pack_reduce_inputs, pick_stage_span_for_chunk, seal_chunk_prefix,
-    settle_stage_hash,
+    ExchangeStep, IncompleteReduceDecision, OpenRetire, PinnedPool, StageInputs,
+    build_alias_handles, continue_incomplete_reduce_decision, exchange_max_bytes,
+    pack_items_inputs, pack_reduce_inputs, pick_stage_span_for_chunk, retire_replaced_open_items,
+    seal_chunk_prefix, settle_stage_hash,
 };
 use super::conversation_history_compact::{
     CompactItemRef, CompactLookupCursor, StageMode, build_items_req, build_keys_req,
@@ -15,13 +16,12 @@ use super::conversation_history_compact::{
 };
 use super::conversation_history_index::{ChunkLines, HistoryIndex, HistoryMetrics, json_u64};
 use super::conversation_history_stage::{
-    AccumDelta, DropRoute, InputEdge, ItemsBatch, ItemsPick, KeysDone, MIN_LARGE_KEY_ROOM,
-    MIN_PAGE_ROOM, PullItemBuilder, RESP_WIRE_OVERHEAD, ReduceBatch, ReduceDelta, ReducePick,
-    RouteMeta, STAGE_ACK_RESP, StageEdge, StagePick, StageRecord, StageSpan, StageTracker,
-    apply_pull_chunk, base_req_bytes, call_staged_bounded, clamp_req_max_bytes,
-    drain_owner_closing, exact_req_cap, finalize_pulled_items, json_str_utf8_bytes,
-    merge_delta_fields, parse_done_header, parse_keys_page, read_hashed_bytes,
-    record_js_digest_metrics, split_caps,
+    AccumDelta, InputEdge, ItemsBatch, ItemsPick, KeysDone, MIN_LARGE_KEY_ROOM, MIN_PAGE_ROOM,
+    PullItemBuilder, RESP_WIRE_OVERHEAD, ReduceBatch, ReduceDelta, ReducePick, RouteMeta,
+    STAGE_ACK_RESP, StageEdge, StagePick, StageSpan, StageTracker, apply_pull_chunk,
+    base_req_bytes, call_staged_bounded, clamp_req_max_bytes, drain_owner_closing, exact_req_cap,
+    finalize_pulled_items, json_str_utf8_bytes, merge_delta_fields, parse_done_header,
+    parse_keys_page, read_hashed_bytes, record_js_digest_metrics, split_caps,
 };
 pub(super) use super::conversation_history_stage::{ReduceStep, ReducedChunk};
 #[cfg(test)]
@@ -177,6 +177,11 @@ impl ChunkReducerPass {
         world: &mut InstallationWorld,
         (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     ) -> StepTick {
+        #[cfg(test)]
+        {
+            live_ledger::clear_owner(live_ledger::OwnerTag::RawReply);
+            live_ledger::clear_owner(live_ledger::OwnerTag::PullAssembly);
+        }
         self.transfer_to_closing();
         let _ = drain_owner_closing(world, self.owner_id, &self.tracker, (budget, metrics));
         StepTick::Failed
@@ -202,6 +207,26 @@ impl ChunkReducerPass {
         index: &HistoryIndex,
         (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     ) -> ReduceStep {
+        self.step_inner(world, route_meta, (index, None), (budget, metrics))
+    }
+
+    pub(super) fn step_open(
+        &mut self,
+        world: &mut InstallationWorld,
+        route_meta: RouteMeta<'_>,
+        (index, open): (&HistoryIndex, OpenRetire<'_>),
+        (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+    ) -> ReduceStep {
+        self.step_inner(world, route_meta, (index, Some(open)), (budget, metrics))
+    }
+
+    fn step_inner(
+        &mut self,
+        world: &mut InstallationWorld,
+        route_meta: RouteMeta<'_>,
+        (index, mut open): (&HistoryIndex, Option<OpenRetire<'_>>),
+        (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+    ) -> ReduceStep {
         loop {
             let tick = match &self.phase {
                 ReducePhase::Staging { .. } => {
@@ -214,7 +239,7 @@ impl ChunkReducerPass {
                     self.step_items(world, route_meta, (budget, metrics))
                 }
                 ReducePhase::Reducing { .. } => {
-                    self.step_reduce(world, route_meta, index, (budget, metrics))
+                    self.step_reduce(world, route_meta, (index, open.as_mut()), (budget, metrics))
                 }
                 ReducePhase::Pulling { .. } => self.step_pull(world, route_meta, (budget, metrics)),
                 ReducePhase::Finished => StepTick::Failed,
@@ -243,23 +268,14 @@ impl ChunkReducerPass {
     }
 
     fn reserve_stage_slot(&mut self, route_meta: RouteMeta<'_>, raw_len: usize) -> bool {
+        #[cfg(test)]
+        let seat = self.seat.as_str();
         #[cfg(not(test))]
-        let _ = raw_len;
-        let rec = StageRecord {
-            world_gen: self.tracker.current_world_gen(),
-            owner: self.owner_id,
-            stage_id: self.stage_id.clone(),
-            route: DropRoute {
-                #[cfg(test)]
-                seat: self.seat.clone(),
-                profile: route_meta.0.clone(),
-                session: route_meta.1.to_owned(),
-                cwd: route_meta.2.to_owned(),
-            },
-            #[cfg(test)]
-            bytes: raw_len,
-        };
-        if !self.tracker.try_reserve(rec) {
+        let seat = "";
+        if !self
+            .tracker
+            .reserve_pass((self.owner_id, &self.stage_id, seat), route_meta, raw_len)
+        {
             return false;
         }
         self.js_active = true;
@@ -705,7 +721,7 @@ impl ChunkReducerPass {
         &mut self,
         world: &mut InstallationWorld,
         route_meta: RouteMeta<'_>,
-        index: &HistoryIndex,
+        (index, open): (&HistoryIndex, Option<&mut OpenRetire<'_>>),
         (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     ) -> StepTick {
         let Some(lines) = self.cl.as_ref().map(|c| c.lines) else {
@@ -743,18 +759,18 @@ impl ChunkReducerPass {
                 }
             };
         self.finish_reduce_reply(
-            &out,
-            lines,
+            (&out, lines),
             (&batch, hash_res, hash_need),
+            open,
             (world, budget, metrics),
         )
     }
 
     fn finish_reduce_reply(
         &mut self,
-        out: &Value,
-        expected_lines: u64,
+        (out, expected_lines): (&Value, u64),
         (batch, hash_res, hash_need): (&ReduceBatch, BudgetReservation, usize),
+        open: Option<&mut OpenRetire<'_>>,
         (world, budget, metrics): (&mut InstallationWorld, &mut TurnBudget, &mut HistoryMetrics),
     ) -> StepTick {
         if out.get("phase").and_then(Value::as_str) != Some("reduce") {
@@ -782,45 +798,25 @@ impl ChunkReducerPass {
         };
         let hashing_done = delta.hashing_done;
         if out.get("done").and_then(Value::as_bool) == Some(false) {
-            return self.continue_incomplete_reduce(
-                world,
+            return match continue_incomplete_reduce_decision(
                 (batch.input_edge, hashing_done),
-                (hashed, added, batch.max_bytes),
-                (budget, metrics),
-            );
-        }
-        self.complete_reduce_done(world, out, expected_lines, (budget, metrics))
-    }
-
-    fn continue_incomplete_reduce(
-        &mut self,
-        world: &mut InstallationWorld,
-        (input_edge, hashing_done): (InputEdge, bool),
-        (hashed, added, max_bytes): (usize, usize, usize),
-        (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
-    ) -> StepTick {
-        if input_edge == InputEdge::More {
-            return StepTick::Continue;
-        }
-        if !hashing_done {
-            return if budget.hash_rem() < 4 || hashed == 0 {
-                StepTick::Pending
-            } else {
-                StepTick::Continue
+                (hashed, added, budget.hash_rem()),
+            ) {
+                IncompleteReduceDecision::Continue => StepTick::Continue,
+                IncompleteReduceDecision::Pending => StepTick::Pending,
+                IncompleteReduceDecision::PendingOrFail => {
+                    self.pending_or_fail(batch.max_bytes, world, (budget, metrics))
+                }
             };
         }
-        if added == 0 {
-            return self.pending_or_fail(max_bytes, world, (budget, metrics));
-        }
-        StepTick::Continue
+        self.complete_reduce_done((out, expected_lines), open, (world, budget, metrics))
     }
 
     fn complete_reduce_done(
         &mut self,
-        world: &mut InstallationWorld,
-        out: &Value,
-        expected_lines: u64,
-        (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+        (out, expected_lines): (&Value, u64),
+        open: Option<&mut OpenRetire<'_>>,
+        (world, budget, metrics): (&mut InstallationWorld, &mut TurnBudget, &mut HistoryMetrics),
     ) -> StepTick {
         let Some(hdr) = parse_done_header(out, (self.base_line, self.base_order, expected_lines))
         else {
@@ -853,7 +849,12 @@ impl ChunkReducerPass {
                 hdr.inline_changes,
             )));
         }
-        if !hdr.inline_changes.is_empty() || hdr.change_count > MAX_PULL_CHUNKS {
+        if !hdr.inline_changes.is_empty()
+            || hdr.change_count > MAX_PULL_CHUNKS
+            || open.is_some_and(|r| {
+                retire_replaced_open_items(r, &full, (&str_pool, &self.pinned)).is_none()
+            })
+        {
             return self.fail_and_close(world, (budget, metrics));
         }
         let items = (0..hdr.change_count).map(|_| None).collect();
@@ -952,8 +953,15 @@ impl ChunkReducerPass {
         };
         let pinned = mem::take(&mut self.pinned);
         let Some(changes) = finalize_pulled_items(items) else {
+            #[cfg(test)]
+            live_ledger::clear_owner(live_ledger::OwnerTag::PullAssembly);
             return StepTick::Failed;
         };
+        #[cfg(test)]
+        {
+            live_ledger::set_pull_changes(&changes);
+            live_ledger::clear_owner(live_ledger::OwnerTag::PullAssembly);
+        }
         if changes.len() != change_count {
             return StepTick::Failed;
         }

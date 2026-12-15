@@ -1,27 +1,127 @@
 use super::attach_transcript::Transcript;
+#[cfg(test)]
+use super::conversation_budget::observe;
 use super::conversation_budget::{BudgetReservation, SettleMode, TurnBudget};
+use super::conversation_endpoint::Page;
 use super::conversation_history_compact::{
     CompactHistoryItem, CompactItemId, CompactLookupCursor, StringInterner, clear_if_consumed,
-    pack_compact_item_meta_batch,
+    fold_one_compact_item, pack_compact_item_meta_batch,
 };
 use super::conversation_history_index::{
-    AliasDelta, ChunkLines, ChunkStep, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES,
-    MAX_CHUNK_KEYS, MAX_KEY_BYTES, StampCheck, VerifyOutcome, VerifyPass, read_chunk_step,
+    AliasDelta, ChunkLines, ChunkStep, HistoryIndex, HistoryMetrics, IncompleteRecheck, LineSpill,
+    MAX_BYTES, MAX_CHUNK_KEYS, MAX_KEY_BYTES, PageEnd, StampCheck, VerifyOutcome, VerifyPass,
+    read_chunk_step,
 };
 use super::conversation_history_reduce::ChunkReducerPass;
+use super::conversation_history_resume::ResumeState;
 use super::conversation_history_stage::{
     InputEdge, ItemsBatch, ItemsPick, MIN_LARGE_KEY_ROOM, MIN_PAGE_ROOM, RESP_WIRE_OVERHEAD,
-    ReduceBatch, ReducePick, RouteMeta, StagePick, base_req_bytes, call_staged_bounded,
-    clamp_req_max_bytes, exact_req_cap, json_str_utf8_bytes, json_value_utf8_bytes, pack_str_batch,
-    pick_stage_span_from_rest, record_js_digest_metrics, split_caps,
+    ReduceBatch, ReduceDelta, ReducePick, RouteMeta, StagePick, base_req_bytes,
+    call_staged_bounded, clamp_req_max_bytes, exact_req_cap, json_str_utf8_bytes,
+    json_value_utf8_bytes, pack_str_batch, pick_stage_span_from_rest, record_js_digest_metrics,
+    split_caps,
 };
-use super::conversation_page_writer::PageBuilder;
+use super::conversation_history_state::Stream;
+#[cfg(test)]
+use super::conversation_live_ledger::live_ledger;
+use super::conversation_page_writer::{EnvelopeUse, PageBuilder};
 use super::runner_impl::InstallationWorld;
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use telar_powers::files::{FileIdentity, FileStamp};
+
+pub(super) struct OpenRetire<'a> {
+    pub(super) items: &'a mut [Arc<CompactHistoryItem>],
+    pub(super) retired: &'a mut BTreeSet<usize>,
+}
+
+pub(super) fn retire_replaced_open_items(
+    open: &mut OpenRetire<'_>,
+    delta: &ReduceDelta,
+    (str_pool, pinned): PoolRef<'_>,
+) -> Option<()> {
+    let mut to_retire = Vec::new();
+    for d in &delta.item_delta_compact {
+        let id = CompactItemId::from_compact_ref(d.item_ref, str_pool, pinned)?;
+        let ord = usize::try_from(d.order).ok()?;
+        if let Some(existing) = open.items.get(ord) {
+            if existing.id != id {
+                return None;
+            }
+            to_retire.push(ord);
+        }
+    }
+    for (raw_id, meta) in &delta.item_delta {
+        let ord = usize::try_from(meta.order).ok()?;
+        if let Some(existing) = open.items.get(ord) {
+            if existing.id.to_string_id() != *raw_id {
+                return None;
+            }
+            to_retire.push(ord);
+        }
+    }
+    let mut changed = false;
+    for ord in to_retire {
+        if let Some(slot) = open.items.get_mut(ord)
+            && !slot.text.is_empty()
+        {
+            *slot = Arc::new(slot.without_text());
+            open.retired.insert(ord);
+            changed = true;
+        }
+    }
+    #[cfg(test)]
+    if changed {
+        live_ledger::set_stream_items(open.items, &[]);
+    }
+    #[cfg(not(test))]
+    let _ = changed;
+    Some(())
+}
+
+pub(super) fn all_retired_replaced(
+    retired: &BTreeSet<usize>,
+    changes: &[CompactHistoryItem],
+) -> bool {
+    if retired.is_empty() {
+        return true;
+    }
+    let present: BTreeSet<usize> = changes
+        .iter()
+        .filter_map(|c| usize::try_from(c.order).ok())
+        .collect();
+    retired.iter().all(|ord| present.contains(ord))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IncompleteReduceDecision {
+    Continue,
+    Pending,
+    PendingOrFail,
+}
+
+pub(super) fn continue_incomplete_reduce_decision(
+    (input_edge, hashing_done): (InputEdge, bool),
+    (hashed, added, hash_rem): (usize, usize, usize),
+) -> IncompleteReduceDecision {
+    if input_edge == InputEdge::More {
+        return IncompleteReduceDecision::Continue;
+    }
+    if !hashing_done {
+        return if hash_rem < 4 || hashed == 0 {
+            IncompleteReduceDecision::Pending
+        } else {
+            IncompleteReduceDecision::Continue
+        };
+    }
+    if added == 0 {
+        IncompleteReduceDecision::PendingOrFail
+    } else {
+        IncompleteReduceDecision::Continue
+    }
+}
 
 pub(super) type PoolRef<'a> = (&'a [Arc<str>], &'a PinnedPool);
 pub(super) type PoolMut<'a> = (&'a mut Vec<Arc<str>>, &'a PinnedPool);
@@ -581,6 +681,8 @@ pub(super) struct OpenState {
     pub(super) spill: Option<LineSpill>,
     pub(super) deferred: Option<Box<DeferredSuffix>>,
     pub(super) pending_reduce: Option<ChunkReducerPass>,
+    pub(super) retired_orders: BTreeSet<usize>,
+    pub(super) force_verify: bool,
     pub(super) page_builder: Option<PageBuilder>,
 }
 
@@ -594,6 +696,8 @@ impl OpenState {
             spill: None,
             deferred: None,
             pending_reduce: None,
+            retired_orders: BTreeSet::new(),
+            force_verify: false,
             page_builder: None,
         }
     }
@@ -615,6 +719,7 @@ impl OpenState {
             }
             VerifyOutcome::Verified(ok) => {
                 *validated_stamp = ok;
+                self.force_verify = false;
                 self.high_water = self.high_water.min(ok.size());
                 StampCheck::Pending
             }
@@ -643,7 +748,14 @@ impl OpenState {
         if cur.id() != file_id || cur.size() < self.read_offset || cur.size() > MAX_BYTES {
             return StampCheck::Failed;
         }
-        if cur == *validated_stamp {
+        if cur == *validated_stamp && !self.force_verify {
+            return StampCheck::Clean;
+        }
+        if !self.retired_orders.is_empty() {
+            if self.pending_reduce.is_none() {
+                return StampCheck::Failed;
+            }
+            self.force_verify = true;
             return StampCheck::Clean;
         }
         self.spill = None;
@@ -651,6 +763,7 @@ impl OpenState {
         self.pending_reduce = None;
         if self.read_offset == 0 {
             *validated_stamp = cur;
+            self.force_verify = false;
             self.high_water = self.high_water.min(cur.size());
             return StampCheck::Clean;
         }
@@ -669,6 +782,9 @@ impl OpenState {
         validated_stamp: &mut FileStamp,
         stamp: FileStamp,
     ) -> Option<bool> {
+        if !self.retired_orders.is_empty() {
+            return None;
+        }
         self.spill = None;
         self.deferred = None;
         self.pending_reduce = None;
@@ -680,6 +796,7 @@ impl OpenState {
             return Some(true);
         }
         *validated_stamp = stamp;
+        self.force_verify = false;
         self.high_water = self.high_water.min(stamp.size());
         Some(true)
     }
@@ -717,4 +834,94 @@ pub(super) fn fold_item_ids(
         let _ = fold_one_item_id(item_ids, id, item.order)?;
     }
     Some(())
+}
+
+pub(super) fn compute_seed_orders(
+    log: &VecDeque<(CompactItemId, usize)>,
+    sent: u64,
+    from_off: u64,
+) -> BTreeSet<usize> {
+    let base = sent.saturating_sub(u64::try_from(log.len()).unwrap_or(u64::MAX));
+    if from_off < base || from_off >= sent {
+        return BTreeSet::new();
+    }
+    let skip = usize::try_from(from_off.saturating_sub(base)).unwrap_or(log.len());
+    log.iter().skip(skip).map(|(_, ord)| *ord).collect()
+}
+
+pub(super) fn fold_compact_items_filtered(
+    items: &mut Vec<Arc<CompactHistoryItem>>,
+    changes: Vec<CompactHistoryItem>,
+    keep_bodies: &BTreeSet<usize>,
+    interner: &mut StringInterner,
+) -> Option<()> {
+    for mut item in changes {
+        let keep = usize::try_from(item.order).is_ok_and(|ord| keep_bodies.contains(&ord));
+        if !keep {
+            item.text.clear();
+            item.text.shrink_to_fit();
+        }
+        let shared = item.re_intern_id(interner);
+        let _ = fold_one_compact_item(items, shared)?;
+    }
+    Some(())
+}
+
+pub(super) fn adopt_verified_stamp_for_stream(s: &mut Stream, verified: FileStamp) {
+    if s.tail_spill
+        .as_ref()
+        .is_some_and(|sp| !sp.matches(verified, s.committed_end))
+    {
+        s.tail_spill = None;
+    }
+    if s.tail_deferred
+        .as_ref()
+        .is_some_and(|def| !def.matches(verified, s.committed_end))
+    {
+        s.tail_deferred = None;
+    }
+    if verified != s.validated_stamp {
+        s.tail_reduce = None;
+    }
+    if verified.size() <= s.committed_end || s.incomplete.is_some_and(|w| w.stamp != verified) {
+        s.incomplete = None;
+    }
+    if verified != s.validated_stamp || verified.size() > s.committed_end {
+        s.recheck_incomplete = if verified.size() > s.committed_end {
+            IncompleteRecheck::Pending
+        } else {
+            IncompleteRecheck::Idle
+        };
+    }
+    s.validated_stamp = verified;
+}
+
+pub(super) fn assemble_resume_page(s: &Stream, r: &ResumeState) -> Option<Page> {
+    let base = r
+        .staged_sent
+        .saturating_sub(u64::try_from(r.staged_log.len()).unwrap_or(u64::MAX));
+    if r.from_off < base {
+        return None;
+    }
+    let env = r.env.as_ref()?;
+    let cursor = s.cursor(r.staged_sent);
+    let sep_total = r.delta_encoded.len().saturating_sub(1);
+    let mut body = Vec::with_capacity(r.delta_total_bytes.saturating_add(sep_total));
+    let mut items = Vec::with_capacity(r.delta_encoded.len());
+    for (&ord, bytes) in &r.delta_encoded {
+        if !body.is_empty() {
+            body.push(b',');
+            #[cfg(test)]
+            observe::record_encode(1);
+        }
+        body.extend_from_slice(bytes);
+        items.push(r.staged_items.get(ord)?.to_value());
+    }
+    let line = env.assemble(r.staged_sent, PageEnd::Complete, &body, EnvelopeUse::First)?;
+    Some(Page {
+        cursor,
+        items,
+        complete: true,
+        encoded_line: Some(line),
+    })
 }
