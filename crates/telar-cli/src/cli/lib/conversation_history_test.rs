@@ -571,6 +571,9 @@ pub(super) mod tests {
 
         let mut ui_b = ClientSock::connect(ep.socket());
         handshake(&mut ep, &clock, &mut ui_b, ("surface", SEAT1), &creds);
+        for peer in ep.peers.values() {
+            peer.io.set_fixture_send_capacity(4096).unwrap();
+        }
         assert!(register_and_ack_all_pages(&mut ep, &clock, &mut ui_b, "r-b", None).0 >= 2);
 
         let (old_binding, old_owner) = held.lock().unwrap().pop().unwrap();
