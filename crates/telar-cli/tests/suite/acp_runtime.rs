@@ -184,19 +184,18 @@ for raw in sys.stdin:
             chk = subprocess.run(check_cmd, check=True, capture_output=True, text=True)
             log({"checkCmd": check_cmd, "stdout": chk.stdout.strip()})
         if script.get("readUnread"): read_unread()
-        if script.get("answerCases"):
+        answers = script.get("answerCases") or ([script["answerCase"]] if script.get("answerCase") else [])
+        if answers:
             telar_bin = cfg.get("telarBin", "telar")
             ans_path = cfg["answerFile"]
             with open(ans_path, "w", encoding="utf-8") as af:
                 json.dump(script.get("answerPayload", {}), af)
-            for cid in script["answerCases"]:
+            for cid in answers:
                 subprocess.run([telar_bin, "answer", cid, ans_path], check=True)
-        elif script.get("answerCase"):
-            telar_bin = cfg.get("telarBin", "telar")
-            ans_path = cfg["answerFile"]
-            with open(ans_path, "w", encoding="utf-8") as af:
-                json.dump(script.get("answerPayload", {}), af)
-            subprocess.run([telar_bin, "answer", script["answerCase"], ans_path], check=True)
+            if script.get("answeredSocket"):
+                import socket
+                with socket.socket(socket.AF_UNIX) as ready:
+                    ready.connect(script["answeredSocket"])
         elif script.get("answerBySeat") and os.environ.get("TELAR_SEAT", "") in script["answerBySeat"]:
             telar_bin = cfg.get("telarBin", "telar")
             ans_path = cfg["answerFile"]
