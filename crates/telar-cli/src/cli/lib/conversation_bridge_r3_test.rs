@@ -308,6 +308,7 @@ mod tests {
         let row1 = near_limit_500_row("__CWD__", &uuid, "a");
         assert!(row1.len() > 1_040_000 && row1.len() <= MAX_STAGED_BYTES);
         let s2 = format!("{}\n", user_line("s2", "__CWD__", "s2-0", "ok"));
+        let _tracking = observe::track_rust_peaks();
         observe::reset_rust_alloc_peaks();
         let mut fx = open_ep_fixture("r3-f1", &row1, &s2);
         observe::reset_stage_retained();
@@ -328,13 +329,7 @@ mod tests {
         assert_stream_retained_bounded(&fx, "r3-f1-open");
         ui1.send(&ui1.frame("ack", &json!({ "requestId": "r-open", "cursor": cur })));
         let _ = fx.ep.turn_clock(&fx.clock);
-        let state_before = fx
-            .hist
-            .lock()
-            .unwrap()
-            .metrics_snapshot()
-            .0
-            .proj_state_bytes;
+        let state_before = projection_bytes(&fx);
         observe::reset_stage_retained();
         observe::reset_rust_history_peaks();
         append_raw(&fx.f1, &near_limit_500_row(&fx.cwd, &uuid, "b"));
@@ -343,14 +338,7 @@ mod tests {
         assert_500_near_limit(&rev_items, &uuid, "b", 1);
         assert_stage_and_rust_peaks("r3-f1-rev", peak_rust_rev);
         assert_stream_retained_bounded(&fx, "r3-f1-rev");
-        let rev_state = fx
-            .hist
-            .lock()
-            .unwrap()
-            .metrics_snapshot()
-            .0
-            .proj_state_bytes
-            .saturating_sub(state_before);
+        let rev_state = projection_bytes(&fx).saturating_sub(state_before);
         assert!(rev_state < 1_300_000, "rev state {rev_state} expanded keys");
         drop(ui1);
         let _ = fx.ep.turn_clock(&fx.clock);
@@ -762,6 +750,7 @@ mod tests {
     }
 
     fn verify_boundary_row_cycle(label: &str, count: usize, open_len: usize, rev_len: usize) {
+        let _tracking = observe::track_rust_peaks();
         let uuid = "字".repeat(1_000);
         let s2 = format!("{}\n", user_line("s2", "__CWD__", "s2-0", "ok"));
         let mut fx = open_ep_fixture(label, "", &s2);
@@ -797,6 +786,15 @@ mod tests {
         drop(ui);
         let _ = fx.ep.turn_clock(&fx.clock);
         verify_boundary_reconn(&mut fx, label, &rev_items);
+    }
+
+    fn projection_bytes(fx: &EpFixture) -> usize {
+        fx.hist
+            .lock()
+            .unwrap()
+            .metrics_snapshot()
+            .0
+            .proj_state_bytes
     }
 
     fn assert_allocation_sites_compact() {
