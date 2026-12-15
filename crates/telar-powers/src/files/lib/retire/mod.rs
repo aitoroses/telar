@@ -1,17 +1,25 @@
 mod census;
+mod reserve;
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/retire_test.rs"]
 mod tests;
 
 use self::census::{Census, Ident, Node, Pinned, ancestry, open_dir, open_tag};
+pub use self::reserve::{
+    Anchor, Attempt, Binding, CacheUse, Handoff, Observed, Outcome, Pending, Reservations, Reserve,
+    ReservedPath,
+};
 use super::FilesPower;
 use super::remove::open_root_no_follow;
 use RetireError::{Conflict, Deferred, Invalid, Rejected};
 use rustix::fs::{FileType, RawMode};
+use rustix::io::Errno;
 use std::ffi::OsStr;
+use std::io;
 use std::iter;
 use std::os::fd::OwnedFd;
+use std::path::Path;
 use thiserror::Error;
 
 const STATE_DIR: &str = "retire";
@@ -36,6 +44,18 @@ pub enum RetireError {
     Conflict(&'static str),
     #[error("retirement I/O error: {0}")]
     Io(String),
+}
+
+impl From<io::Error> for RetireError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err.to_string())
+    }
+}
+
+impl From<Errno> for RetireError {
+    fn from(err: Errno) -> Self {
+        Self::Io(err.to_string())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,8 +122,8 @@ impl RetireScope {
     }
 
     fn observe(&self) -> Checked<Observation> {
-        let out = open_root(&self.out)?;
-        let state = open_root(&self.state)?;
+        let out = open_root(self.out.root())?;
+        let state = open_root(self.state.root())?;
         let private = open_dir(&state.0, OsStr::new(STATE_DIR), state.1.mount)?;
         if let Some((_, node)) = &private
             && node.mode & GROUP_OR_OTHER != 0
@@ -188,8 +208,8 @@ impl Observation {
     }
 }
 
-fn open_root(power: &FilesPower) -> Checked<Pinned> {
-    let root = open_root_no_follow(power.root()).map_err(|_err| Rejected("a root is invalid"))?;
+fn open_root(root: &Path) -> Checked<Pinned> {
+    let root = open_root_no_follow(root).map_err(|_err| Rejected("a root is invalid"))?;
     let root = root.ok_or(Deferred("a granted root does not exist"))?;
     let node = Node::of(&root)?;
     Ok((root, node.admit(node.mount, FileType::Directory)?))
