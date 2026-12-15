@@ -762,6 +762,8 @@ pub(super) struct HistoryMetrics {
     pub(super) hash_bytes: usize,
     pub(super) page_encode_bytes: usize,
     pub(super) worst_pump_bytes: usize,
+    #[cfg(test)]
+    pub(super) pull_calls: usize,
 }
 
 impl HistoryMetrics {

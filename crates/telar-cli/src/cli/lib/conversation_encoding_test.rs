@@ -528,7 +528,7 @@ mod tests {
         let start_idx = target_offset.saturating_sub(2);
         let raw_items = build_exact_262k_pair(binding, "r-exact", "e-1", start_idx);
         let mut interner = StringInterner::default();
-        let items: Vec<Arc<CompactHistoryItem>> = raw_items
+        let mut items: Vec<Arc<CompactHistoryItem>> = raw_items
             .iter()
             .map(|v| Arc::new(CompactHistoryItem::from_value(v, &mut interner).unwrap()))
             .collect();
@@ -538,7 +538,7 @@ mod tests {
             turns = turns.saturating_add(1);
             observe::reset();
             let (mut turn_b, mut turn_m) = (TurnBudget::fresh(), HistoryMetrics::default());
-            let step = pb.step(&items, &mut turn_b, &mut turn_m);
+            let step = pb.step(&mut items, &mut turn_b, &mut turn_m);
             let obs = observe::seat_bytes("_unscoped");
             assert!(
                 obs.encode <= TURN_CAP,

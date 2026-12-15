@@ -190,17 +190,7 @@ impl NativeHistory {
             focuses: BTreeMap::new(),
             displaced: None,
             clock: 0,
-            metrics: HistoryMetrics {
-                proj_calls: 0,
-                proj_input_bytes: 0,
-                proj_state_bytes: 0,
-                proj_wire_bytes: 0,
-                key_visits: 0,
-                read_bytes: 0,
-                hash_bytes: 0,
-                page_encode_bytes: 0,
-                worst_pump_bytes: 0,
-            },
+            metrics: HistoryMetrics::default(),
             watch_mode: WatchMode::Real,
         }
     }

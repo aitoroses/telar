@@ -6,6 +6,8 @@ use super::conversation_endpoint::Page;
 use super::conversation_history_compact::CompactHistoryItem;
 use super::conversation_history_index::{HistoryMetrics, PAGE_BYTES, PageEnd, u64_decimal_len};
 use super::conversation_json_writer::{JsonWriter, WriteStep};
+#[cfg(test)]
+use super::conversation_live_ledger::live_ledger;
 use core::mem;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -496,10 +498,20 @@ impl PageBuilder {
             encoded_line: Some(line),
         };
         self.body.clear();
+        #[cfg(test)]
+        live_ledger::set_page_writer_bytes(self.writer_live_bytes());
         PageBuildStep::Ready {
             page,
             next_index: self.cur_index,
         }
+    }
+
+    #[cfg(test)]
+    fn writer_live_bytes(&self) -> usize {
+        self.body
+            .len()
+            .saturating_add(self.carry.as_ref().map_or(0, |(_, _, b)| b.len()))
+            .saturating_add(self.pending_accept.as_ref().map_or(0, |(_, b)| b.len()))
     }
 
     fn accept_encoded_item(
@@ -548,12 +560,14 @@ impl PageBuilder {
         self.body.extend_from_slice(&encoded);
         self.page_items.push(item);
         self.cur_index = next_idx;
+        #[cfg(test)]
+        live_ledger::set_page_writer_bytes(self.writer_live_bytes());
         AcceptItem::Added
     }
 
     fn prepare_active_item(
         &mut self,
-        items: &[Arc<CompactHistoryItem>],
+        items: &mut [Arc<CompactHistoryItem>],
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
     ) -> AcceptItem {
@@ -570,10 +584,15 @@ impl PageBuilder {
         if self.cur_index >= items.len() {
             return AcceptItem::PageReady(self.begin_finish_page(items.len(), budget, metrics));
         }
-        let Some(compact) = items.get(self.cur_index) else {
+        let Some(slot) = items.get_mut(self.cur_index) else {
             return AcceptItem::Impossible;
         };
-        let item = compact.to_value();
+        let item = slot.to_value();
+        if !slot.text.is_empty() {
+            *slot = Arc::new(slot.without_text());
+            #[cfg(test)]
+            live_ledger::set_stream_items(items, &[]);
+        }
         let next_idx = self.cur_index.saturating_add(1);
         let Ok(next_u64) = u64::try_from(next_idx) else {
             return AcceptItem::Impossible;
@@ -624,7 +643,7 @@ impl PageBuilder {
 
     pub(super) fn step(
         &mut self,
-        items: &[Arc<CompactHistoryItem>],
+        items: &mut [Arc<CompactHistoryItem>],
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
     ) -> PageBuildStep {

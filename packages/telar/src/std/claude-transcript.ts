@@ -296,6 +296,7 @@ export type ClaudeReducerInput =
       readonly localExtLinks?: readonly LocalExtLinkTuple[] | undefined;
       readonly moreInputs?: boolean | undefined;
       readonly maxBytes?: number | undefined;
+      readonly maxChanges?: number | undefined;
     }
   | {
       readonly phase: "reduce";
@@ -312,6 +313,8 @@ export type ClaudeReducerInput =
       readonly itemMeta?: readonly CompactItemMetaTuple[] | undefined;
       readonly moreInputs?: boolean | undefined;
       readonly maxBytes?: number | undefined;
+      readonly maxChanges?: number | undefined;
+      readonly maxChangeBytes?: number | undefined;
     }
   | {
       readonly phase: "pull";
@@ -365,6 +368,7 @@ export type ClaudeReducerOutput =
       readonly itemDeltaCompact?: readonly CompactItemMetaTuple[] | undefined;
       readonly changes: readonly ConversationItem[];
       readonly changeCount?: number | undefined;
+      readonly changeBytes?: number | undefined;
     }
   | {
       readonly phase: "pull";
@@ -748,7 +752,7 @@ function runClaudeConversationReducer(
       if (input.moreInputs === true)
         return { phase: "items", itemKeys: [], itemPool: [], itemRefs: [], done: false };
       if (!staged.planned) {
-        const anchors = planStagedBatch(staged, stagedRows);
+        const anchors = planStagedBatch(staged, stagedRows, input.maxChanges);
         if (anchors === undefined) {
           STAGED_CHUNKS.delete(stageId);
           return undefined;
@@ -807,9 +811,23 @@ function runClaudeConversationReducer(
       staged.inItems.clear();
       staged.inItemCount = 0;
       staged.latestChangeIdx.clear();
-      return takeReduceDeltaPage(stageId, staged, step.hashed, input.maxBytes);
+      return takeReduceDeltaPage(
+        stageId,
+        staged,
+        step.hashed,
+        input.maxBytes,
+        input.maxChanges,
+        input.maxChangeBytes,
+      );
     }
-    return takeReduceDeltaPage(stageId, staged, 0, input.maxBytes);
+    return takeReduceDeltaPage(
+      stageId,
+      staged,
+      0,
+      input.maxBytes,
+      input.maxChanges,
+      input.maxChangeBytes,
+    );
   }
   const res = runReduction(
     rows,

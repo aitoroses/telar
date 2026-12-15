@@ -275,7 +275,9 @@ mod tests {
                         .map(CompactHistoryItem::to_value)
                         .collect();
                 }
-                ReduceStep::Failed => panic!("reducer pass failed for len {}", raw.len()),
+                ReduceStep::CapacityExceeded | ReduceStep::Failed => {
+                    panic!("reducer pass failed for len {}", raw.len())
+                }
             }
         }
         panic!("reducer pass did not finish");

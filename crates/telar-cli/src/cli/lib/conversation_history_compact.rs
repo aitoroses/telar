@@ -764,7 +764,7 @@ pub(super) fn build_pull_req(stage_id: &str, base_line: u64, max_bytes: usize) -
 pub(super) fn build_reduce_req(
     (stage_id, base_line, base_order): (&str, u64, u64),
     batch: &super::conversation_history_stage::ReduceBatch,
-    hash_need: usize,
+    (hash_need, limits): (usize, super::conversation_history_stage::ReduceLimits),
 ) -> Value {
     use super::conversation_history_stage::InputEdge;
     let mut req = json!({
@@ -780,8 +780,15 @@ pub(super) fn build_reduce_req(
         "moreInputs": batch.input_edge == InputEdge::More,
         "hashCap": hash_need,
         "maxBytes": batch.max_bytes,
+        "maxChanges": limits.max_changes,
     });
     if let Some(obj) = req.as_object_mut() {
+        if limits.max_change_bytes < usize::MAX {
+            obj.insert(
+                String::from("maxChangeBytes"),
+                json!(limits.max_change_bytes),
+            );
+        }
         if !batch.alias_handles.is_empty() {
             obj.insert(String::from("aliasHandles"), json!(batch.alias_handles));
         }
@@ -795,6 +802,7 @@ pub(super) fn build_reduce_req(
 pub(super) fn build_items_req(
     (stage_id, base_line): (&str, u64),
     batch: &super::conversation_history_stage::ItemsBatch,
+    max_changes: Option<usize>,
 ) -> Value {
     use super::conversation_history_stage::InputEdge;
     let mut req = json!({
@@ -807,6 +815,9 @@ pub(super) fn build_items_req(
         "maxBytes": batch.max_bytes,
     });
     if let Some(obj) = req.as_object_mut() {
+        if let Some(limit) = max_changes {
+            obj.insert(String::from("maxChanges"), json!(limit));
+        }
         if !batch.alias_handles.is_empty() {
             obj.insert(String::from("aliasHandles"), json!(batch.alias_handles));
         }

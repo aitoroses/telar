@@ -13,6 +13,7 @@ use super::conversation_history_index::{
     PageEnd, VerifyOutcome, VerifyPass, digest_hex, hash_update,
 };
 use super::conversation_history_reduce::{ChunkReducerPass, ReduceStep, ReducedChunk};
+use super::conversation_history_stage::ReduceLimits;
 use super::conversation_history_state::{
     IncompleteRecheck, IncompleteWitness, MAX_LOG, PrefixCheck, RebuildMode, ResumeStep, SeedPhase,
     StampCheck, Stream, StreamPhase,
@@ -451,7 +452,7 @@ fn step_resume_prefix_reduce(
             r.deferred = cl.deferred;
             Some(r.deferred.is_some())
         }
-        ReduceStep::Failed => None,
+        ReduceStep::CapacityExceeded | ReduceStep::Failed => None,
     }
 }
 
@@ -722,6 +723,7 @@ fn step_resume_suffix_reduce(
             SuffixStep::More
         }
         ReduceStep::Done(red) => commit_resume_suffix_reduced(r, *red, (budget, metrics)),
+        ReduceStep::CapacityExceeded => SuffixStep::Overflow,
         ReduceStep::Failed => SuffixStep::Failed,
     }
 }
@@ -772,12 +774,20 @@ fn step_resume_suffix(
             if cl.stamp != r.validated_stamp {
                 return handle_resume_stamp_change(s, r, cl.stamp);
             }
+            let used_log =
+                usize::try_from(r.staged_sent.saturating_sub(r.from_off)).unwrap_or(MAX_LOG);
+            let limits = ReduceLimits {
+                item_max_changes: None,
+                max_changes: MAX_LOG.saturating_sub(used_log),
+                max_change_bytes: PAGE_BYTES.saturating_sub(r.delta_total_bytes),
+            };
             let pass = ChunkReducerPass::new(
                 *cl,
                 &r.staged_index,
                 (r.owner.0, s.seat.clone()),
                 s.stages.clone(),
-            );
+            )
+            .with_limits(limits);
             step_resume_suffix_reduce(s, r, world, pass, (budget, metrics))
         }
         ChunkStep::Invalid => SuffixStep::Failed,
@@ -885,7 +895,7 @@ fn step_rebuild_reduce(
             rb.deferred = cl.deferred;
             Some(())
         }
-        ReduceStep::Failed => None,
+        ReduceStep::CapacityExceeded | ReduceStep::Failed => None,
     }
 }
 

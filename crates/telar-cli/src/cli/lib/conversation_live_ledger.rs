@@ -1,10 +1,11 @@
 #[cfg(test)]
 pub(super) mod live_ledger {
+    use super::super::conversation_history_batch::PinnedPool;
     use super::super::conversation_history_compact::{
         CompactHistoryItem, CompactItemId, PendingItem,
     };
     use super::super::conversation_history_index::HistoryIndex;
-    use super::super::conversation_history_stage::{PullItemBuilder, ReducedChunk};
+    use super::super::conversation_history_stage::{PullItemBuilder, ReduceDelta, ReducedChunk};
     use core::cell::{Cell, RefCell};
     use serde_json::Value;
     use std::collections::{BTreeMap, VecDeque};
@@ -19,7 +20,8 @@ pub(super) mod live_ledger {
         StreamItems,
         StreamPending,
         StreamIndex,
-        TransientCopy,
+        PageWriter,
+        LoopAlloc,
     }
 
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -30,6 +32,7 @@ pub(super) mod live_ledger {
         pub(in super::super) index: usize,
         pub(in super::super) stream: usize,
         pub(in super::super) queue: usize,
+        pub(in super::super) writer: usize,
     }
 
     #[derive(Default)]
@@ -77,7 +80,8 @@ pub(super) mod live_ledger {
                 OwnerTag::StreamItems,
                 OwnerTag::StreamPending,
                 OwnerTag::StreamIndex,
-                OwnerTag::TransientCopy,
+                OwnerTag::PageWriter,
+                OwnerTag::LoopAlloc,
             ];
             let combined = self.sum_tags(&all);
             self.peaks.combined = self.peaks.combined.max(combined);
@@ -86,7 +90,7 @@ pub(super) mod live_ledger {
                 OwnerTag::PullAssembly,
                 OwnerTag::PullChanges,
                 OwnerTag::StagePools,
-                OwnerTag::TransientCopy,
+                OwnerTag::LoopAlloc,
             ]);
             self.peaks.pull = self.peaks.pull.max(pull);
             let index = self.sum_tags(&[OwnerTag::StreamIndex]);
@@ -95,11 +99,13 @@ pub(super) mod live_ledger {
                 OwnerTag::StreamIndex,
                 OwnerTag::StreamItems,
                 OwnerTag::StreamPending,
-                OwnerTag::TransientCopy,
+                OwnerTag::LoopAlloc,
             ]);
             self.peaks.stream = self.peaks.stream.max(stream);
             let queue = self.sum_tags(&[OwnerTag::StreamPending]);
             self.peaks.queue = self.peaks.queue.max(queue);
+            let writer = self.sum_tags(&[OwnerTag::PageWriter]);
+            self.peaks.writer = self.peaks.writer.max(writer);
         }
 
         fn replace_owner(&mut self, tag: OwnerTag, map: BTreeMap<usize, usize>, fixed: usize) {
@@ -172,8 +178,40 @@ pub(super) mod live_ledger {
         INJECT_TRANSIENT_COPY.with(|c| c.set(matches!(mode, CopyMode::InjectTransient)));
     }
 
+    pub(in super::super) fn unannounced_pull_clone_enabled() -> bool {
+        INJECT_TRANSIENT_COPY.with(Cell::get)
+    }
+
     pub(in super::super) fn is_active() -> bool {
         LEDGER.with(|l| l.borrow().active)
+    }
+
+    pub(in super::super) fn measure_loop_alloc<T>(f: impl FnOnce() -> T) -> T {
+        if !is_active() {
+            return f();
+        }
+        let mut out = None;
+        let info = allocation_counter::measure(|| out = Some(f()));
+        let peak_bytes = usize::try_from(info.bytes_max).unwrap_or(usize::MAX);
+        if peak_bytes > 0 {
+            LEDGER.with(|l| {
+                l.borrow_mut()
+                    .replace_owner(OwnerTag::LoopAlloc, BTreeMap::new(), peak_bytes);
+            });
+            mark_commit_peak();
+            clear_owner(OwnerTag::LoopAlloc);
+        }
+        out.unwrap()
+    }
+
+    pub(in super::super) fn set_page_writer_bytes(bytes: usize) {
+        if !is_active() {
+            return;
+        }
+        LEDGER.with(|l| {
+            l.borrow_mut()
+                .replace_owner(OwnerTag::PageWriter, BTreeMap::new(), bytes);
+        });
     }
 
     fn record_str(map: &mut BTreeMap<usize, usize>, s: &str) {
@@ -218,6 +256,8 @@ pub(super) mod live_ledger {
         clear_owner(OwnerTag::StreamIndex);
         clear_owner(OwnerTag::PullChanges);
         clear_owner(OwnerTag::PullAssembly);
+        clear_owner(OwnerTag::StagePools);
+        clear_owner(OwnerTag::PageWriter);
     }
 
     pub(in super::super) fn finish_commit_items(
@@ -263,6 +303,39 @@ pub(super) mod live_ledger {
         LEDGER.with(|l| {
             l.borrow_mut()
                 .replace_owner(OwnerTag::PullChanges, map, fixed);
+        });
+    }
+
+    pub(in super::super) fn set_stage_pools_live(
+        str_pool: &[Arc<str>],
+        pinned: &PinnedPool,
+        delta: Option<&ReduceDelta>,
+    ) {
+        if !is_active() {
+            return;
+        }
+        let mut map = BTreeMap::new();
+        let mut fixed = 0_usize;
+        for s in str_pool {
+            record_str(&mut map, s);
+        }
+        for s in pinned.strings() {
+            record_str(&mut map, s);
+        }
+        if let Some(d) = delta {
+            for s in &d.seen_delta {
+                fixed = fixed.saturating_add(s.len());
+            }
+            for (k, v) in &d.alias_delta {
+                fixed = fixed.saturating_add(k.len().saturating_add(v.len()));
+            }
+            for item in &d.item_delta_compact {
+                fixed = fixed.saturating_add(item.hash.len().saturating_add(16));
+            }
+        }
+        LEDGER.with(|l| {
+            l.borrow_mut()
+                .replace_owner(OwnerTag::StagePools, map, fixed);
         });
     }
 
@@ -369,28 +442,10 @@ pub(super) mod live_ledger {
                 OwnerTag::StreamPending,
                 OwnerTag::PullChanges,
                 OwnerTag::StagePools,
-                OwnerTag::TransientCopy,
+                OwnerTag::LoopAlloc,
             ]);
             st.peaks.commit = st.peaks.commit.max(c);
         });
-    }
-
-    pub(in super::super) fn maybe_inject_transient_copy(changes: &[CompactHistoryItem]) {
-        if !is_active() || !INJECT_TRANSIENT_COPY.with(Cell::get) {
-            return;
-        }
-        let temp_copies: Vec<String> = changes.iter().map(|c| c.text.clone()).collect();
-        let mut map = BTreeMap::new();
-        for s in &temp_copies {
-            record_str(&mut map, s);
-        }
-        LEDGER.with(|l| {
-            l.borrow_mut()
-                .replace_owner(OwnerTag::TransientCopy, map, 0);
-        });
-        mark_commit_peak();
-        drop(temp_copies);
-        clear_owner(OwnerTag::TransientCopy);
     }
 }
 

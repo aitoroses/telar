@@ -271,6 +271,7 @@ mod tests {
             hash_bytes: a.hash_bytes.saturating_sub(b.hash_bytes),
             page_encode_bytes: a.page_encode_bytes.saturating_sub(b.page_encode_bytes),
             worst_pump_bytes: a.worst_pump_bytes,
+            pull_calls: a.pull_calls.saturating_sub(b.pull_calls),
         }
     }
 

@@ -755,6 +755,7 @@ export type ClaudeReduceDeltaPage =
       readonly itemDeltaCompact: readonly CompactItemMetaTuple[];
       readonly changes: readonly ConversationItem[];
       readonly changeCount: number;
+      readonly changeBytes: number;
     };
 
 export const takeReduceDeltaPage = (
@@ -762,6 +763,8 @@ export const takeReduceDeltaPage = (
   st: StagedChunk,
   hashedBytes: number,
   maxBytes: number | undefined,
+  maxChanges?: number,
+  maxChangeBytes?: number,
 ): ClaudeReduceDeltaPage => {
   const cap = maxBytes === undefined ? Number.MAX_SAFE_INTEGER : Math.max(0, maxBytes - 288);
   const usedRef = { used: 0 };
@@ -855,8 +858,14 @@ export const takeReduceDeltaPage = (
   st.pendingSeenDigests = [];
   st.pendingAliasDelta = [];
   const totalChanges = st.reducedChanges.length;
+  let totalChangeBytes = 0;
+  for (const ref of st.reducedChanges) {
+    if (ref) totalChangeBytes += utf8ByteLen(ref.text);
+  }
+  const overChanges = maxChanges !== undefined && totalChanges > maxChanges;
+  const overBytes = maxChangeBytes !== undefined && totalChangeBytes > maxChangeBytes;
   let changesCost = 0;
-  let canInline = totalChanges === 0 || maxBytes !== undefined;
+  let canInline = !overChanges && !overBytes && (totalChanges === 0 || maxBytes !== undefined);
   if (canInline && totalChanges > 0) {
     for (const ref of st.reducedChanges) {
       if (!ref) continue;
@@ -872,7 +881,7 @@ export const takeReduceDeltaPage = (
       }
     }
   }
-  if (totalChanges === 0 || canInline) {
+  if ((totalChanges === 0 || canInline) && !overChanges && !overBytes) {
     const allChanges: ConversationItem[] = [];
     for (const ref of st.reducedChanges) {
       if (!ref) continue;
@@ -899,6 +908,7 @@ export const takeReduceDeltaPage = (
       itemDeltaCompact,
       changes: allChanges,
       changeCount: allChanges.length,
+      changeBytes: totalChangeBytes,
     };
   }
   return {
@@ -915,5 +925,6 @@ export const takeReduceDeltaPage = (
     itemDeltaCompact,
     changes: [] as readonly ConversationItem[],
     changeCount: totalChanges,
+    changeBytes: totalChangeBytes,
   };
 };

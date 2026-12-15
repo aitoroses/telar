@@ -14,8 +14,8 @@ use super::conversation_history_compact::{
     pop_bounded_pending, validate_fold_compact_items,
 };
 use super::conversation_history_index::{
-    ChunkStep, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, VerifyOutcome, VerifyPass,
-    WatchMode, WatchSource, digest_hex,
+    ChunkStep, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, MAX_CHUNK_KEYS, VerifyOutcome,
+    VerifyPass, WatchMode, WatchSource, digest_hex,
 };
 pub(super) use super::conversation_history_index::{
     IncompleteRecheck, IncompleteWitness, PageCursor, PrefixCheck, RebuildMode, SeedPhase,
@@ -25,7 +25,7 @@ use super::conversation_history_reduce::{ChunkReducerPass, ReduceStep, ReducedCh
 use super::conversation_history_resume::{
     RebuildState, ResumeState, start_rebuild_for_tail, step_rebuild_for_tail,
 };
-use super::conversation_history_stage::StageTracker;
+use super::conversation_history_stage::{ReduceLimits, StageTracker};
 use super::conversation_lifecycle::StreamOwner;
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
@@ -276,7 +276,7 @@ impl Stream {
         let Some(builder) = self.page_builder.as_mut() else {
             return Paged::Unavailable;
         };
-        let step = builder.step(&self.items, budget, metrics);
+        let step = builder.step(&mut self.items, budget, metrics);
         self.apply_next_page_step(step)
     }
 
@@ -481,6 +481,11 @@ impl Stream {
         }
         validate_fold_compact_items(&self.items, &red.changes)?;
         let (cl, changes) = red.commit_index(&mut self.index)?;
+        #[cfg(test)]
+        live_ledger::measure_loop_alloc(|| {
+            fold_compact_items(&mut self.items, changes, &mut self.index.interner)
+        })?;
+        #[cfg(not(test))]
         fold_compact_items(&mut self.items, changes, &mut self.index.interner)?;
         o.retired_orders.clear();
         self.prefix_hasher = cl.new_hasher;
@@ -530,7 +535,7 @@ impl Stream {
                 Some(true)
             }
             ReduceStep::Done(red) => self.commit_open_reduced(o, *red),
-            ReduceStep::Failed => None,
+            ReduceStep::CapacityExceeded | ReduceStep::Failed => None,
         }
     }
 
@@ -595,7 +600,7 @@ impl Stream {
         let builder = o
             .page_builder
             .get_or_insert_with(|| PageBuilder::new(binding, &o.request, &self.epoch, 0));
-        match builder.step(&self.items, budget, metrics) {
+        match builder.step(&mut self.items, budget, metrics) {
             PageBuildStep::Pending => {
                 self.phase = StreamPhase::Opening(o);
                 OpenStep::Pending
@@ -877,7 +882,7 @@ impl Stream {
                 Some(())
             }
             ReduceStep::Done(red) => self.commit_tail_reduced(*red),
-            ReduceStep::Failed => None,
+            ReduceStep::CapacityExceeded | ReduceStep::Failed => None,
         }
     }
 
@@ -887,16 +892,21 @@ impl Stream {
             return None;
         }
         let (cl, changes) = red.commit_index(&mut self.index)?;
+        let fold = || -> Option<()> {
+            for item in changes {
+                let shared = item.re_intern_id(&mut self.index.interner);
+                let id = shared.id.clone();
+                let order = fold_one_item_id(&mut self.item_ids, id.clone(), shared.order)?;
+                self.sent = self.sent.saturating_add(1);
+                self.log.push_back((id, order));
+                self.pending.push_back((self.sent, shared));
+            }
+            Some(())
+        };
         #[cfg(test)]
-        live_ledger::maybe_inject_transient_copy(&changes);
-        for item in changes {
-            let shared = item.re_intern_id(&mut self.index.interner);
-            let id = shared.id.clone();
-            let order = fold_one_item_id(&mut self.item_ids, id.clone(), shared.order)?;
-            self.sent = self.sent.saturating_add(1);
-            self.log.push_back((id, order));
-            self.pending.push_back((self.sent, shared));
-        }
+        live_ledger::measure_loop_alloc(fold)?;
+        #[cfg(not(test))]
+        fold()?;
         #[cfg(test)]
         {
             live_ledger::set_stream_items(&self.items, &self.item_ids);
@@ -935,6 +945,10 @@ impl Stream {
             self.incomplete = None;
             return Some(());
         }
+        let queue_rem = MAX_PENDING_ITEMS.saturating_sub(self.pending.len());
+        if queue_rem < MAX_CHUNK_KEYS && !self.pending.is_empty() {
+            return Some(());
+        }
         match read_or_take_deferred(
             &self.at,
             (self.file_id, self.validated_stamp),
@@ -966,7 +980,12 @@ impl Stream {
                     &self.index,
                     (owner_id, self.seat.clone()),
                     self.stages.clone(),
-                );
+                )
+                .with_limits(ReduceLimits {
+                    item_max_changes: Some(queue_rem),
+                    max_changes: queue_rem,
+                    max_change_bytes: usize::MAX,
+                });
                 self.step_tail_reduce(world, pass, (budget, metrics))
             }
             ChunkStep::Invalid => None,
