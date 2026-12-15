@@ -715,8 +715,8 @@ mod tests {
     }
 
     #[test]
-    fn live_peak_ledger_500_block_open_and_reconnect_simultaneous_peak() {
-        let root = scratch("live-peak-open-reconnect").unwrap();
+    fn live_peak_ledger_500_block_open_and_fallback_reconnect_simultaneous_peak() {
+        let root = scratch("live-peak-open-fallback").unwrap();
         let (routes, _) = install_acp_routes(&root);
         let tdir = root.join("t");
         fs::create_dir_all(&tdir).unwrap();
@@ -751,15 +751,43 @@ mod tests {
             Some(&stale),
         );
         assert_ne!(open_cur["epoch"], fallback_cur["epoch"]);
-        hist.release(&b, StreamOwner(2));
+    }
+
+    #[test]
+    fn live_peak_ledger_500_block_revision_reconnect_simultaneous_peak() {
+        let root = scratch("live-peak-rev-reconnect").unwrap();
+        let (routes, _) = install_acp_routes(&root);
+        let tdir = root.join("t");
+        fs::create_dir_all(&tdir).unwrap();
+        let cwd = tdir.display().to_string();
+        let path = tdir.join("s1.jsonl");
+        let uuid = "字".repeat(1_000);
+        let two_rows = format!(
+            "{}{}",
+            near_limit_500_row(&cwd, &uuid, "a"),
+            near_limit_500_row(&cwd, &uuid, "b")
+        );
+        let b = setup_peak_binding(&routes, "s-peak", &cwd, &path, &two_rows);
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
+        let _ledger = live_ledger::start();
+        let _peaks = observe::track_rust_peaks();
+
+        let open_cur = measure_snapshot_phase(
+            &mut hist,
+            &b,
+            StreamOwner(1),
+            ("open", "r-open", "b-"),
+            None,
+        );
+        hist.release(&b, StreamOwner(1));
 
         append_str(&path, &near_limit_500_row(&cwd, &uuid, "c"));
         drop(measure_snapshot_phase(
             &mut hist,
             &b,
-            StreamOwner(3),
+            StreamOwner(2),
             ("reconnect-rev", "r-reconnect-rev", "c-"),
-            Some(&fallback_cur),
+            Some(&open_cur),
         ));
     }
 
