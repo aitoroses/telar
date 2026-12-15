@@ -27,18 +27,20 @@ pub use self::size::DirSize;
 mod socket;
 mod wal_snapshot;
 mod watch;
-pub use self::identity::{EntryKind, FileIdentity};
+pub use self::identity::{EntryKind, FileIdentity, FileStamp};
 #[cfg(any(test, feature = "fixture"))]
 pub use self::private::{DurableFault, DurablePoint};
 pub use self::private::{
     list_private_names, read_durable_private, remove_private, replace_private,
 };
 pub use self::retire::*;
+pub use self::size::CheckedRange;
 pub use self::socket::{
-    LineError, Lines, PeerRead, UnixEndpoint, UnixPeer, fresh_nonce, read_private,
+    LineError, Lines, PeerProbe, PeerRead, PeerWrite, UnixEndpoint, UnixPeer, fresh_nonce,
+    read_private,
 };
 use self::wal_snapshot::open_guarded_ro_snapshot_connection;
-pub use self::watch::{FileWatcher, WatchChange};
+pub use self::watch::{FileDirty, FileWatcher, WatchChange};
 
 const SQLITE_SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
 const EXECUTABLE_MODE: u32 = 0o755;
@@ -177,15 +179,13 @@ impl FilesPower {
         let canonical_root = canonical_root_dir(&self.root)?;
         let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
         reject_if_symlink(&target)?;
-        let io = |err: io::Error| FilesError::Io {
-            message: err.to_string(),
-        };
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&target)
-            .map_err(io)?;
-        file.write_all(content.as_bytes()).map_err(io)
+            .map_err(|e| socket::io_err(&e))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| socket::io_err(&e))
     }
 
     pub fn try_lock(&self, relative_path: &str) -> Result<Option<HeldLock>, FilesError> {
@@ -193,19 +193,16 @@ impl FilesPower {
         let canonical_root = canonical_root_dir(&self.root)?;
         let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
         reject_if_symlink(&target)?;
-        let io = |err: io::Error| FilesError::Io {
-            message: err.to_string(),
-        };
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(&target)
-            .map_err(io)?;
+            .map_err(|e| socket::io_err(&e))?;
         match file.try_lock() {
             Ok(()) => Ok(Some(HeldLock(file))),
             Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(err)) => Err(io(err)),
+            Err(TryLockError::Error(err)) => Err(socket::io_err(&err)),
         }
     }
 

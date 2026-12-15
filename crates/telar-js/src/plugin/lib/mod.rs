@@ -1,3 +1,6 @@
+mod bounded_json;
+pub use self::bounded_json::BoundedProduction;
+
 use crate::config::ModuleSource;
 use core::error::Error as StdError;
 use core::fmt;
@@ -5,11 +8,12 @@ use core::str;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rquickjs::context::intrinsic;
+use rquickjs::function::Args;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::promise::PromiseState;
 use rquickjs::{
-    CatchResultExt, CaughtError, Context, Ctx, Error, Function, Module, Object, Persistent,
+    BigInt, CatchResultExt, CaughtError, Context, Ctx, Error, Function, Module, Object, Persistent,
     Runtime, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -265,6 +269,7 @@ pub trait JsReadBridge: Send + Sync {
 }
 
 type SharedReadBridge = Option<Arc<dyn JsReadBridge>>;
+pub type JsDigestObserver = Arc<dyn Fn(usize) + Send + Sync>;
 
 pub struct JsHostPowers {
     pub allowed_capabilities: BTreeSet<String>,
@@ -297,6 +302,7 @@ pub struct JsPlugin {
     files_bridge: AssertUnwindSafe<SharedFilesBridge>,
     network_bridge: AssertUnwindSafe<SharedNetworkBridge>,
     read_bridge: AssertUnwindSafe<SharedReadBridge>,
+    last_production: BoundedProduction,
 }
 
 impl fmt::Debug for JsPlugin {
@@ -422,16 +428,7 @@ impl JsPlugin {
         with_interrupt(
             &mut slot,
             move || check(),
-            |rt| {
-                let saved =
-                    context.with(|ctx| evaluate_module(&ctx, "plugin.js", &module.source))?;
-                if rt.is_job_pending() {
-                    return Err(JsError::Runtime {
-                        message: String::from("module left pending asynchronous jobs"),
-                    });
-                }
-                host_context.with(|ctx| store_namespace(&ctx, saved))
-            },
+            |rt| init_plugin_contexts(rt, &context, &host_context, &module.source),
         )?;
         Ok(Self {
             host_context,
@@ -444,6 +441,7 @@ impl JsPlugin {
             files_bridge: AssertUnwindSafe(host.files_bridge),
             network_bridge: AssertUnwindSafe(host.network_bridge),
             read_bridge: AssertUnwindSafe(host.read_bridge),
+            last_production: BoundedProduction::default(),
         })
     }
 
@@ -533,14 +531,128 @@ impl JsPlugin {
         })
     }
 
+    pub fn call_line_bounded(
+        &mut self,
+        line: &str,
+        max_reply_bytes: usize,
+        expired: impl FnMut() -> bool + Send + 'static,
+    ) -> (usize, Result<String, JsError>) {
+        let mut accounted = 0_usize;
+        let mut prod = BoundedProduction::default();
+        let result = with_interrupt(&mut self.runtime, expired, |_| {
+            let (saved, helpers) = self
+                .host_context
+                .with(|ctx| Ok((load_namespace(&ctx)?, bounded_json::load_helpers(&ctx)?)))?;
+            let (bytes, p, out) = self
+                .context
+                .with(|ctx| invoke_call_bounded(&ctx, (&saved, &helpers), line, max_reply_bytes));
+            accounted = bytes;
+            prod = p;
+            out
+        });
+        match result {
+            Ok(reply) => {
+                self.last_production = prod;
+                (accounted, Ok(reply))
+            }
+            Err(err) => {
+                let err_room = max_reply_bytes.saturating_sub(prod.sink);
+                let err = bounded_json::bound_js_error_to(err, err_room);
+                if prod.converted_err == 0 {
+                    prod.error_message = bounded_json::error_message_bytes(&err);
+                }
+                self.last_production = prod;
+                (prod.total_produced(), Err(err))
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn last_bounded_production(&self) -> BoundedProduction {
+        self.last_production
+    }
+
+    pub fn call_status(
+        &mut self,
+        export: &'static str,
+        id: u64,
+        fields: &[&str],
+        mut observe: impl FnMut(usize),
+    ) -> Option<i32> {
+        with_interrupt(
+            &mut self.runtime,
+            || false,
+            |_| {
+                let saved = self.host_context.with(|ctx| {
+                    let ns = ctx.globals().get::<_, Object<'_>>(HOST_NS_GLOBAL);
+                    discard_exception(&ctx, ns).map(|ns| Persistent::save(&ctx, ns))
+                });
+                let Some(ns) = saved else { return Ok(None) };
+                Ok(self.context.with(|ctx| {
+                    let result = invoke_status(&ctx, &ns, (export, id), fields, &mut observe);
+                    discard_exception(&ctx, result).flatten()
+                }))
+            },
+        )
+        .ok()
+        .flatten()
+    }
+
     pub fn run_gc(&self) {
         self.runtime.runtime.run_gc();
+    }
+
+    pub fn set_digest_observer(&self, observer: Option<JsDigestObserver>) -> Result<(), JsError> {
+        self.context.with(|ctx| {
+            apply_bridge_global(
+                &ctx,
+                observer,
+                install_digest_observer,
+                &["__telar_observe_digest"],
+            )
+        })
+    }
+
+    pub fn set_stage_retained_observer(
+        &self,
+        observer: Option<JsDigestObserver>,
+    ) -> Result<(), JsError> {
+        self.context.with(|ctx| {
+            apply_bridge_global(
+                &ctx,
+                observer,
+                install_stage_retained_observer,
+                &["__telar_observe_stage_retained"],
+            )
+        })
     }
 
     #[must_use]
     pub fn memory_usage_bytes(&self) -> usize {
         usize::try_from(self.runtime.runtime.memory_usage().malloc_size).unwrap_or(0)
     }
+}
+
+fn init_plugin_contexts(
+    rt: &Runtime,
+    context: &Context,
+    host_context: &Context,
+    source: &str,
+) -> Result<(), JsError> {
+    let (saved, helpers) = context.with(|ctx| {
+        let h = bounded_json::eval_helpers(&ctx)?;
+        let ns = evaluate_module(&ctx, "plugin.js", source)?;
+        Ok((ns, h))
+    })?;
+    if rt.is_job_pending() {
+        return Err(JsError::Runtime {
+            message: String::from("module left pending asynchronous jobs"),
+        });
+    }
+    host_context.with(|ctx| {
+        store_namespace(&ctx, saved)?;
+        bounded_json::store_helpers(&ctx, helpers)
+    })
 }
 
 fn new_runtime(limits: Limits) -> Result<Runtime, JsError> {
@@ -686,6 +798,33 @@ fn install_read_bridge(ctx: &Ctx<'_>, bridge: Arc<dyn JsReadBridge>) -> Result<(
         .map_err(map_caught)
 }
 
+fn install_digest_observer(ctx: &Ctx<'_>, observer: JsDigestObserver) -> Result<(), JsError> {
+    let func = Function::new(ctx.clone(), move |bytes: u64| {
+        observer(usize::try_from(bytes).unwrap_or(usize::MAX));
+    })
+    .catch(ctx)
+    .map_err(map_caught)?;
+    ctx.globals()
+        .set("__telar_observe_digest", func)
+        .catch(ctx)
+        .map_err(map_caught)
+}
+
+fn install_stage_retained_observer(
+    ctx: &Ctx<'_>,
+    observer: JsDigestObserver,
+) -> Result<(), JsError> {
+    let func = Function::new(ctx.clone(), move |bytes: u64| {
+        observer(usize::try_from(bytes).unwrap_or(usize::MAX));
+    })
+    .catch(ctx)
+    .map_err(map_caught)?;
+    ctx.globals()
+        .set("__telar_observe_stage_retained", func)
+        .catch(ctx)
+        .map_err(map_caught)
+}
+
 fn validate_declare_capabilities(
     json: &str,
     allowed: &BTreeSet<String>,
@@ -751,6 +890,86 @@ fn invoke_call(
     let arg = ctx.json_parse(line).catch(ctx).map_err(map_caught)?;
     let reply: Value<'_> = func.call((arg,)).catch(ctx).map_err(map_caught)?;
     stringify_value(ctx, reply)
+}
+
+fn invoke_call_bounded(
+    ctx: &Ctx<'_>,
+    (saved, saved_helpers): (&Persistent<Object<'static>>, &Persistent<Object<'static>>),
+    line: &str,
+    max_reply_bytes: usize,
+) -> bounded_json::BoundedOutcome {
+    let mut prod = BoundedProduction::default();
+    let helpers = match bounded_json::Helpers::restore(ctx, saved_helpers) {
+        Ok(h) => h,
+        Err(err) => {
+            let err = bounded_json::bound_js_error_to(err, max_reply_bytes);
+            prod.error_message = bounded_json::error_message_bytes(&err);
+            return (prod.error_message, prod, Err(err));
+        }
+    };
+    let ns = match saved.clone().restore(ctx) {
+        Ok(ns) => ns,
+        Err(err) => {
+            let err = helpers.map_quick_err(ctx, &err, max_reply_bytes, &mut prod);
+            return (prod.total_produced(), prod, Err(err));
+        }
+    };
+    let raw: Value<'_> = match ns.get("call") {
+        Ok(v) => v,
+        Err(err) => {
+            let err = helpers.map_quick_err(ctx, &err, max_reply_bytes, &mut prod);
+            return (prod.total_produced(), prod, Err(err));
+        }
+    };
+    let Some(func) = raw.into_function() else {
+        return (0, prod, Err(JsError::MissingExport { name: "call" }));
+    };
+    let arg = match ctx.json_parse(line) {
+        Ok(v) => v,
+        Err(err) => {
+            let err = helpers.map_quick_err(ctx, &err, max_reply_bytes, &mut prod);
+            return (prod.total_produced(), prod, Err(err));
+        }
+    };
+    let reply: Value<'_> = match func.call((arg,)) {
+        Ok(v) => v,
+        Err(err) => {
+            let err = helpers.map_quick_err(ctx, &err, max_reply_bytes, &mut prod);
+            return (prod.total_produced(), prod, Err(err));
+        }
+    };
+    bounded_json::encode_js_value_bounded(ctx, &helpers, &reply, max_reply_bytes)
+}
+
+fn discard_exception<T>(ctx: &Ctx<'_>, result: Result<T, Error>) -> Option<T> {
+    if matches!(result, Err(Error::Exception)) {
+        drop(ctx.catch());
+    }
+    result.ok()
+}
+
+fn invoke_status(
+    ctx: &Ctx<'_>,
+    saved: &Persistent<Object<'static>>,
+    (export, id): (&'static str, u64),
+    fields: &[&str],
+    observe: &mut impl FnMut(usize),
+) -> Result<Option<i32>, Error> {
+    let ns = saved.clone().restore(ctx)?;
+    let func: Function<'_> = ns.get(export)?;
+    let mut args = Args::new(ctx.clone(), fields.len().saturating_add(1));
+    args.push_arg(BigInt::from_u64(ctx.clone(), id)?)?;
+    observe(size_of_val(&id));
+    for field in fields {
+        args.push_arg(*field)?;
+        observe(field.len());
+    }
+    let reply: Value<'_> = func.call_arg(args)?;
+    let status = reply.as_int();
+    if let Some(code) = status {
+        observe(size_of_val(&code));
+    }
+    Ok(status)
 }
 
 const _: fn() = || {

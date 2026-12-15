@@ -1,9 +1,11 @@
 use super::cursor::{CursorItem, DirCursor, OpenCursor};
 use super::{
-    FilesError, canonical_root_if_present, parse_relative_path, walk_existing_without_symlinks,
+    FileDirty, FileStamp, FilesError, FilesPower, canonical_root_if_present, identity,
+    parse_relative_path, socket, walk_existing_without_symlinks,
 };
-use std::fs;
-use std::io::ErrorKind;
+use rustix::fs::{Mode, OFlags, open};
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::thread;
@@ -194,6 +196,70 @@ fn sum_dir_entries(
         }
     }
     Ok(subtotal)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedRange {
+    pub pre: FileStamp,
+    pub bytes: Vec<u8>,
+    pub post: FileStamp,
+}
+
+#[expect(clippy::multiple_inherent_impl, reason = "file-size ratchet")]
+impl FilesPower {
+    pub fn read_bytes_at_most(&self, path: &str, max: u64) -> Result<Vec<u8>, FilesError> {
+        let mut bytes = Vec::new();
+        File::open(self.resolve_readable_file(path)?)
+            .and_then(|f| f.take(max.saturating_add(1)).read_to_end(&mut bytes))
+            .map_err(|e| socket::io_err(&e))?;
+        let ok = u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= max;
+        ok.then_some(bytes).ok_or_else(|| FilesError::Io {
+            message: format!("{path} is larger than {max} bytes"),
+        })
+    }
+
+    pub fn regular_stamp(&self, path: &str) -> Result<FileStamp, FilesError> {
+        identity::regular_stamp(&self.root, path).map(|(_, stamp)| stamp)
+    }
+
+    pub fn read_range_checked(
+        &self,
+        path: &str,
+        offset: u64,
+        max_len: usize,
+        max_file: u64,
+    ) -> Result<CheckedRange, FilesError> {
+        let (entry, pre) = identity::regular_stamp(&self.root, path)?;
+        if pre.size() > max_file {
+            return Err(FilesError::Io {
+                message: format!("{path} is larger than {max_file} bytes"),
+            });
+        }
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut file = File::from(open(&entry, flags, Mode::empty()).map_err(|e| {
+            let io_e: io::Error = e.into();
+            socket::io_err(&io_e)
+        })?);
+        let meta = file.metadata().map_err(|e| socket::io_err(&e))?;
+        if !meta.is_file() || FileStamp::of(&meta).id() != pre.id() {
+            return Err(FilesError::Io {
+                message: format!("{path} changed while opening"),
+            });
+        }
+        let mut bytes = Vec::new();
+        if offset < pre.size() && max_len > 0 {
+            let cap = u64::try_from(max_len).unwrap_or(u64::MAX);
+            file.seek(SeekFrom::Start(offset))
+                .and_then(|_| file.take(cap).read_to_end(&mut bytes))
+                .map_err(|e| socket::io_err(&e))?;
+        }
+        let (_, post) = identity::regular_stamp(&self.root, path)?;
+        Ok(CheckedRange { pre, bytes, post })
+    }
+
+    pub fn watch_dirty(&self, relative_path: &str) -> Result<FileDirty, FilesError> {
+        FileDirty::for_file(&self.root, relative_path)
+    }
 }
 
 #[cfg(test)]

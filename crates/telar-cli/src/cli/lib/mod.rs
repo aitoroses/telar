@@ -26,10 +26,52 @@ mod configuration;
 mod context;
 mod conversation_admit;
 mod conversation_auth;
+#[cfg(test)]
+mod conversation_bridge_capture_test;
+#[cfg(test)]
+mod conversation_bridge_progress_test;
+#[cfg(test)]
+mod conversation_bridge_r2_test;
+#[cfg(test)]
+mod conversation_bridge_r3_test;
+#[cfg(test)]
+mod conversation_bridge_wire_test;
+mod conversation_budget;
+mod conversation_delivery;
+#[cfg(test)]
+mod conversation_delivery_test;
+#[cfg(test)]
+mod conversation_encoding_test;
 mod conversation_endpoint;
 mod conversation_focus;
+mod conversation_history;
+#[cfg(test)]
+mod conversation_history_budget_test;
+mod conversation_history_compact;
+mod conversation_history_index;
+#[cfg(test)]
+mod conversation_history_proof_test;
+mod conversation_history_reduce;
+mod conversation_history_resume;
+#[cfg(test)]
+mod conversation_history_retain_test;
+mod conversation_history_stage;
+mod conversation_history_state;
+#[cfg(test)]
+mod conversation_history_test;
 mod conversation_host;
+mod conversation_json_writer;
+mod conversation_lifecycle;
+#[cfg(test)]
+mod conversation_native_history_test;
+mod conversation_page_writer;
+#[cfg(test)]
+mod conversation_partial_test;
 mod conversation_requests;
+#[cfg(test)]
+mod conversation_stage_proof_test;
+#[cfg(test)]
+mod conversation_turn_budget_test;
 mod conversation_wire;
 #[cfg(test)]
 mod crash_seam_test;
@@ -119,9 +161,15 @@ use self::context::{
     use_instance,
 };
 pub use self::conversation_auth::Binding;
-pub use self::conversation_endpoint::{ConversationEndpoint, NoHistory, Page, SnapshotSource};
+pub use self::conversation_budget::TurnBudget;
+pub use self::conversation_endpoint::{
+    ConversationEndpoint, Page, Paged, SnapshotSource, WitnessStatus,
+};
 pub use self::conversation_focus::{FocusEnv, FocusTarget, request_focus};
 pub use self::conversation_host::{Authority, ConversationDriver, ConversationService};
+pub use self::conversation_lifecycle::{
+    ActivityEvent, AuthorityUpdate, EndpointCounters, LivePermissions, Permissions, StreamOwner,
+};
 pub use self::conversation_requests::{Candidate, ConversationRequests, Reason, Receipt, Target};
 pub use self::disk::{
     MeasuredDisk, ReclaimCandidate, ReclaimClass, ReclaimPlan, ReclaimRefusal, plan_reclaim,

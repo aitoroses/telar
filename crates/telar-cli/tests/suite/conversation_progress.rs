@@ -29,7 +29,7 @@ pub(crate) mod tests {
         pub(crate) w: World,
         pub(crate) keys: Keys,
         pub(crate) hold: UnixListener,
-        _sockets: Scratch,
+        pub(crate) _sockets: Scratch,
     }
 
     impl Chat {
@@ -268,6 +268,7 @@ pub(crate) mod tests {
                 cursor: json!({ "epoch": "e1", "offset": i }),
                 items: vec![item(i)],
                 complete: i == pages,
+                encoded_line: None,
             })
             .collect()
     }
