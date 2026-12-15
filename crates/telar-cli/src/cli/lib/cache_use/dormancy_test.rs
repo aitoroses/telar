@@ -1,0 +1,135 @@
+#[cfg(test)]
+mod tests {
+    use super::super::super::configuration::{ConfigFailure, admitted_config_with};
+    use super::super::super::host_runner::sweep_ended_seats;
+    use super::super::super::host_runner::turn_identity::is_seat_ended_in_trail;
+    use super::super::super::release::CachePolicy as ReleaseCachePolicy;
+    use super::super::super::seat_state::guard_seat_in;
+    use super::super::fixture_test::fixture::{
+        Fixture, clean_consumers, handoff_req, observe_count, shared_req, target,
+    };
+    use super::super::{HandoffAction, PolicyDecision};
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    #[test]
+    fn empty_declaration_performs_zero_guard_and_observer_work() {
+        let mut fx = Fixture::new("cache-use-empty-decl", &[]);
+        let sid = fx.add_active_seat();
+        let (locked, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let (dir, name) = (fx.home.state_dir.clone(), sid.as_str().to_owned());
+        let (l_bg, r_bg) = (Arc::clone(&locked), Arc::clone(&release));
+        let holder = thread::spawn(move || {
+            let _guard = guard_seat_in(&dir, &name).unwrap();
+            l_bg.wait();
+            r_bg.wait();
+        });
+        locked.wait();
+
+        let calls = AtomicUsize::new(0);
+        let obs = observe_count(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            clean_consumers()
+        });
+        let sreq = shared_req(vec![target("telar/shared")], sid.as_str(), "att-e", "l-e");
+        let hreq = handoff_req(vec![target("telar/shared")], "op-empty");
+        assert!(matches!(
+            fx.policy(None).enroll(&[], &[], &obs),
+            PolicyDecision::EmptyPass
+        ));
+        assert!(matches!(
+            fx.policy(None).reconcile(&[], &obs),
+            PolicyDecision::EmptyPass
+        ));
+        assert!(matches!(
+            fx.policy(None).try_shared_use(&sreq, &obs),
+            PolicyDecision::EmptyPass
+        ));
+        assert!(matches!(
+            fx.policy(None)
+                .with_exclusive_handoff(&hreq, &obs, |_| (HandoffAction::Abort, ())),
+            PolicyDecision::EmptyPass
+        ));
+        assert!(matches!(
+            fx.policy(None).check_empty_transition(),
+            PolicyDecision::EmptyPass
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!fx.home.state_dir.join("reserve").exists());
+        assert!(!fx.home.state_dir.join("retire").exists());
+
+        release.wait();
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn dormant_inactive_configuration_refusal_precedes_persistence() {
+        let dir = telar_scratch::scratch("cache-use-inactive-config").unwrap();
+        let cfg_dir = dir.join("cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("inst.ts"),
+            concat!(
+                "import { answer, contract, defineClass, defineInstallation, fields, installation, protocol, role, step } from \"telar/spec\";\n",
+                "const worker = role(\"worker\", { view: \"all\" });\n",
+                "const ops = defineClass(\"ops\", { authorized: [worker] });\n",
+                "const empty = contract(\"empty\", {});\n",
+                "const root = protocol(\"p\", { data: fields({}), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"go\", { from: \"open\", to: \"done\", needs: [answer(worker, empty)] })] });\n",
+                "export const demo = defineInstallation({ name: \"demo\", spec: () => installation({ name: \"demo\", roles: [worker], classes: [ops], protocols: [root], root, roster: { seating: {}, caps: {}, grants: { guild: { roots: [{ root: \"cache\" }], files: [{ root: \"cache\", mode: \"read-write\" }] } } } }) });\n",
+                "export const { declare, call } = demo;\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            cfg_dir.join("telar.config.ts"),
+            concat!(
+                "import { demo } from \"./inst.ts\";\n",
+                "export default {\n",
+                "  name: \"demo\",\n",
+                "  installation: demo,\n",
+                "  seating: { roles: { worker: { manual: true } } },\n",
+                "  disposableCaches: [{ grantee: \"guild\", root: \"cache\", path: \"telar/shared\", owner: \"shared\" }],\n",
+                "};\n"
+            ),
+        )
+        .unwrap();
+        let err = match admitted_config_with(&cfg_dir, ReleaseCachePolicy::ReadOnly) {
+            Ok(_) => panic!("expected DISPOSABLE_CACHES_INACTIVE refusal"),
+            Err(ConfigFailure::Refused(refusal)) => refusal,
+            Err(ConfigFailure::Failed(msg)) => panic!("expected refusal, got failure: {msg}"),
+        };
+        assert_eq!(err.code(), "DISPOSABLE_CACHES_INACTIVE");
+        assert!(!dir.join("state/reserve").exists());
+        assert!(!dir.join("state/retire").exists());
+        assert!(!cfg_dir.join("reserve").exists());
+        assert!(!cfg_dir.join("retire").exists());
+    }
+
+    #[test]
+    fn dormant_sweep_ended_seats_behavior_unchanged() {
+        let mut fx = Fixture::new("cache-use-sweep-ended-unchanged", &[]);
+        let sid = fx.add_active_seat();
+        let root = fx.home.ensure_seat_root(sid.as_str()).unwrap();
+        assert!(root.root.exists());
+
+        fx.end_seat(&sid);
+        assert!(is_seat_ended_in_trail(&fx.engine, sid.as_str()));
+
+        fx.write_staged_ready(sid.as_str());
+        let mut err = Vec::new();
+        sweep_ended_seats(&fx.engine, &fx.home, (&fx.pool, false, &mut err)).unwrap();
+        assert!(root.root.exists());
+
+        let comp = fx
+            .home
+            .state_dir
+            .join("completions")
+            .join(format!("{}.json", sid.as_str()));
+        fs::remove_file(&comp).unwrap();
+
+        sweep_ended_seats(&fx.engine, &fx.home, (&fx.pool, false, &mut err)).unwrap();
+        assert!(!root.root.exists());
+    }
+}

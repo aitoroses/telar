@@ -389,6 +389,34 @@ impl TurnPool {
         self.turns.contains_key(seat) || self.detached.contains(seat)
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
+        )
+    )]
+    pub(super) fn has_live_or_pending(&self, seat: &str) -> bool {
+        self.contains(seat) || self.idle.contains_key(seat) || self.recovery_pending.contains(seat)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
+        )
+    )]
+    pub(super) fn tracked_seats(&self) -> BTreeSet<String> {
+        self.turns
+            .keys()
+            .chain(self.idle.keys())
+            .chain(self.detached.iter())
+            .chain(self.recovery_pending.iter())
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn admits(&self, seat: &str) -> bool {
         !self.is_holding() && !self.contains(seat)
     }

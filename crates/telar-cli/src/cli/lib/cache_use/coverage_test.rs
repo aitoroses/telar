@@ -1,0 +1,415 @@
+#[cfg(test)]
+mod tests {
+    use super::super::super::config::{ProfileConfig, SharedCacheConfig};
+    use super::super::fixture_test::fixture::{
+        Fixture, clean_consumers, decl_shared, expect_admitted, handoff_req, shared_req, target,
+    };
+    use super::super::{
+        BaselineStatus, Confinement, DeferReason, DenyReason, ExitProof, HandoffAction,
+        HandoffRequest, Mediation, PluginAccess, PolicyDecision, PublisherEntry,
+        PublisherParticipation, StaticObserver, TargetSpec, WorkerOutput,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+    use telar_core::protocol::FilesGrantMode;
+    use telar_powers::files::Reservations;
+
+    #[test]
+    fn old_binding_from_replaced_profile_shares_path_until_prior_user_clears() {
+        let mut fx = Fixture::new(
+            "cache-use-old-binding-profiles",
+            &[decl_shared("telar/shared"), decl_shared("telar/alt")],
+        );
+        let old_seat = fx.add_active_seat();
+        let new_seat = fx.add_active_seat();
+        fx.create_tagged_dir("cache", "telar/shared");
+        fx.create_tagged_dir("cache", "telar/alt");
+        let (res, _anchor) = fx.enroll_clean(&[target("telar/shared"), target("telar/alt")]);
+        let obs = StaticObserver(clean_consumers());
+
+        let old_req = shared_req(
+            vec![target("telar/shared")],
+            old_seat.as_str(),
+            "att-old-prof",
+            "launch-old-prof",
+        );
+        let old_permit = expect_admitted(fx.policy(Some(&res)).try_shared_use(&old_req, &obs));
+        old_permit
+            .associate(&old_permit.evidence_for(&old_req))
+            .unwrap();
+        drop(old_permit);
+
+        fx.seating.roles.get_mut("worker").unwrap().profiles = vec![ProfileConfig {
+            runtime: String::from("telar.std/runtime/acp/1"),
+            account: String::from("acct-b"),
+            group: None,
+            cfg: BTreeMap::new(),
+        }];
+
+        let narrow = shared_req(vec![target("telar/alt")], old_seat.as_str(), "att-n", "l-n");
+        assert!(matches!(
+            fx.policy(Some(&res)).try_shared_use(&narrow, &obs),
+            PolicyDecision::Deferred(DeferReason::IncompleteRouteCoverage(_))
+        ));
+        assert_union_new_and_clear_profile(&fx, &res, old_seat.as_str(), new_seat.as_str());
+    }
+
+    fn assert_union_new_and_clear_profile(
+        fx: &Fixture,
+        res: &Reservations,
+        old_seat: &str,
+        new_seat: &str,
+    ) {
+        let obs = StaticObserver(clean_consumers());
+        let union = shared_req(
+            vec![target("telar/shared"), target("telar/alt")],
+            old_seat,
+            "att-u",
+            "l-u",
+        );
+        expect_admitted(fx.policy(Some(res)).try_shared_use(&union, &obs))
+            .finish(res)
+            .unwrap();
+        let new_req = shared_req(vec![target("telar/shared")], new_seat, "att-b", "l-b");
+        expect_admitted(fx.policy(Some(res)).try_shared_use(&new_req, &obs))
+            .finish(res)
+            .unwrap();
+
+        let hreq = handoff_req(vec![target("telar/shared")], "op-after-profile-change");
+        assert!(matches!(
+            fx.policy(Some(res))
+                .with_exclusive_handoff(&hreq, &obs, |_| (HandoffAction::Abort, ())),
+            PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
+        ));
+        let mut cleared = clean_consumers();
+        cleared
+            .exit_proofs
+            .push(ExitProof::GroupAndDescriptorsExited {
+                launch_id: String::from("launch-old-prof"),
+                paths: BTreeSet::from([(fx.root_str("cache"), String::from("telar/shared"))]),
+            });
+        assert!(matches!(
+            fx.policy(Some(res))
+                .with_exclusive_handoff(&hreq, &StaticObserver(cleared), |_| (
+                    HandoffAction::Abort,
+                    ()
+                )),
+            PolicyDecision::Admitted(())
+        ));
+    }
+
+    #[test]
+    fn revoked_grant_and_reload_to_empty_preserve_prior_coverage() {
+        let mut fx = Fixture::new("cache-use-revoked-reload", &[decl_shared("telar/shared")]);
+        let sid = fx.add_active_seat();
+        fx.create_tagged_dir("cache", "telar/shared");
+        let (res, _anchor) = fx.enroll_clean(&[target("telar/shared")]);
+        let obs = StaticObserver(clean_consumers());
+
+        let sreq = shared_req(
+            vec![target("telar/shared")],
+            sid.as_str(),
+            "att-rev",
+            "l-rev",
+        );
+        let permit = expect_admitted(fx.policy(Some(&res)).try_shared_use(&sreq, &obs));
+        permit.associate(&permit.evidence_for(&sreq)).unwrap();
+        drop(permit);
+
+        let saved_grants = fx.roster.grants.clone();
+        fx.roster
+            .grants
+            .get_mut("guild")
+            .unwrap()
+            .files
+            .retain(|f| f.root != "cache");
+        let denied = shared_req(
+            vec![target("telar/shared")],
+            sid.as_str(),
+            "att-rev2",
+            "l-r2",
+        );
+        assert!(matches!(
+            fx.policy(Some(&res)).try_shared_use(&denied, &obs),
+            PolicyDecision::Denied(DenyReason::UnauthorizedGrant(_))
+        ));
+        assert_eq!(res.observe().unwrap().uses().len(), 1);
+        fx.roster.grants = saved_grants;
+
+        fx.declarations.clear();
+        assert_reload_to_empty_transition(&fx, &res);
+    }
+
+    fn assert_reload_to_empty_transition(fx: &Fixture, res: &Reservations) {
+        let obs = StaticObserver(clean_consumers());
+        assert!(matches!(
+            fx.policy(Some(res)).check_empty_transition(),
+            PolicyDecision::Deferred(DeferReason::PriorObligationsRemain(1))
+        ));
+        let hreq = handoff_req(vec![target("telar/shared")], "op-empty-reload");
+        assert!(matches!(
+            fx.policy(Some(res))
+                .with_exclusive_handoff(&hreq, &obs, |_| (HandoffAction::Abort, ())),
+            PolicyDecision::Deferred(DeferReason::PriorObligationsRemain(1))
+        ));
+        let mut clear_obs = clean_consumers();
+        clear_obs
+            .exit_proofs
+            .push(ExitProof::GroupAndDescriptorsExited {
+                launch_id: String::from("l-rev"),
+                paths: BTreeSet::from([(fx.root_str("cache"), String::from("telar/shared"))]),
+            });
+        assert!(matches!(
+            fx.policy(Some(res))
+                .reconcile(&[], &StaticObserver(clear_obs)),
+            PolicyDecision::Admitted(_)
+        ));
+        assert!(matches!(
+            fx.policy(Some(res)).check_empty_transition(),
+            PolicyDecision::EmptyPass
+        ));
+    }
+
+    #[test]
+    fn generation_change_rejects_stale_expected_generation() {
+        let mut fx = Fixture::new("cache-use-generation", &[decl_shared("telar/gen")]);
+        let sid = fx.add_active_seat();
+        fx.create_tagged_dir("cache", "telar/gen");
+        let (res, _anchor) = fx.enroll_clean(&[target("telar/gen")]);
+        let obs = StaticObserver(clean_consumers());
+
+        let transfer = handoff_req(
+            vec![TargetSpec {
+                expected_generation: Some(0),
+                ..target("telar/gen")
+            }],
+            "op-transfer-0",
+        );
+        assert!(matches!(
+            fx.policy(Some(&res))
+                .with_exclusive_handoff(&transfer, &obs, |_| (HandoffAction::Transfer, ())),
+            PolicyDecision::Admitted(())
+        ));
+        fx.create_tagged_dir("cache", "telar/gen");
+
+        let stale = shared_req(
+            vec![TargetSpec {
+                expected_generation: Some(0),
+                ..target("telar/gen")
+            }],
+            sid.as_str(),
+            "att-stale-gen",
+            "launch-gen",
+        );
+        assert!(matches!(
+            fx.policy(Some(&res)).try_shared_use(&stale, &obs),
+            PolicyDecision::Denied(DenyReason::GenerationMismatch {
+                expected: 0,
+                actual: 1,
+                ..
+            })
+        ));
+        assert_eq!(res.observe().unwrap().uses(), []);
+
+        let fresh = shared_req(
+            vec![TargetSpec {
+                expected_generation: Some(1),
+                ..target("telar/gen")
+            }],
+            sid.as_str(),
+            "att-fresh-gen",
+            "launch-gen",
+        );
+        let permit = expect_admitted(fx.policy(Some(&res)).try_shared_use(&fresh, &obs));
+        assert_eq!(permit.paths()[0].generation, 1);
+        permit.finish(&res).unwrap();
+    }
+
+    #[test]
+    fn overlap_plugin_process_and_unknown_baseline_denied() {
+        let mut fx = Fixture::new(
+            "cache-use-overlap-plugin",
+            &[decl_shared("telar/shared"), decl_shared("telar/future-out")],
+        );
+        let sid = fx.add_active_seat();
+        let dir = fx.create_tagged_dir("cache", "telar/shared");
+
+        let mut unknown = clean_consumers();
+        unknown.baseline = Some(BaselineStatus::Unknown(String::from("pre-existing")));
+        assert!(matches!(
+            fx.policy(None)
+                .enroll(&[target("telar/shared")], &[], &StaticObserver(unknown)),
+            PolicyDecision::Denied(DenyReason::UnknownBaseline(_))
+        ));
+
+        let (res, _anchor) = fx.enroll_clean(&[target("telar/shared"), target("telar/future-out")]);
+        let future_req = shared_req(
+            vec![target("telar/future-out")],
+            sid.as_str(),
+            "att-f",
+            "l-f",
+        );
+        let future_permit = expect_admitted(
+            fx.policy(Some(&res))
+                .try_shared_use(&future_req, &StaticObserver(clean_consumers())),
+        );
+        assert!(!fx.roots.granted.join("cache/telar/future-out").exists());
+        future_permit.finish(&res).unwrap();
+
+        let listed = expect_admitted(fx.policy(Some(&res)).enumerate_consumers(
+            &[target("telar/shared")],
+            &[],
+            &StaticObserver(clean_consumers()),
+        ));
+        assert!(
+            listed
+                .iter()
+                .any(|c| { c.actor == "worker" && c.route == "seating" && c.paths.contains(&dir) })
+        );
+        assert_plugin_and_process_overlaps(&mut fx, &res);
+        assert_publisher_worker_and_host_overlaps(&mut fx, &res, &dir);
+    }
+
+    fn assert_plugin_and_process_overlaps(fx: &mut Fixture, res: &Reservations) {
+        let hreq = handoff_req(vec![target("telar/shared")], "op-overlap");
+        let mut unmediated = clean_consumers();
+        unmediated.plugin_accesses.push(PluginAccess {
+            piece: String::from("other/action/a/1"),
+            grantee: String::from("other"),
+            root: String::from("cache"),
+            mediated: Mediation::Unmediated,
+        });
+        assert!(matches!(
+            fx.policy(Some(res))
+                .with_exclusive_handoff(&hreq, &StaticObserver(unmediated), |_| (
+                    HandoffAction::Abort,
+                    ()
+                )),
+            PolicyDecision::Denied(DenyReason::OverlappingPluginAccess(_))
+        ));
+        let mut mediated = clean_consumers();
+        mediated.plugin_accesses.push(PluginAccess {
+            piece: String::from("other/action/a/1"),
+            grantee: String::from("other"),
+            root: String::from("cache"),
+            mediated: Mediation::Mediated,
+        });
+        assert!(matches!(
+            fx.policy(Some(res))
+                .with_exclusive_handoff(&hreq, &StaticObserver(mediated), |_| (
+                    HandoffAction::Abort,
+                    ()
+                )),
+            PolicyDecision::Admitted(())
+        ));
+        assert_files_and_process_grants(fx, res, &hreq);
+    }
+
+    fn assert_files_and_process_grants(
+        fx: &mut Fixture,
+        res: &Reservations,
+        hreq: &HandoffRequest,
+    ) {
+        fx.add_other_grantee_files("reader", "cache", FilesGrantMode::Read);
+        assert!(matches!(
+            fx.policy(Some(res)).with_exclusive_handoff(
+                hreq,
+                &StaticObserver(clean_consumers()),
+                |_| (HandoffAction::Abort, ())
+            ),
+            PolicyDecision::Denied(DenyReason::OverlappingFilesGrant { .. })
+        ));
+        fx.roster.grants.remove("reader");
+
+        fx.add_process_grant("guild", "/usr/bin/env");
+        assert!(matches!(
+            fx.policy(Some(res)).with_exclusive_handoff(
+                hreq,
+                &StaticObserver(clean_consumers()),
+                |_| (HandoffAction::Abort, ())
+            ),
+            PolicyDecision::Denied(DenyReason::UnconfinedProcessAccess { .. })
+        ));
+        let mut confined = clean_consumers();
+        confined.process_confinement = Confinement::ProvenConfined;
+        assert!(matches!(
+            fx.policy(Some(res))
+                .with_exclusive_handoff(hreq, &StaticObserver(confined), |_| (
+                    HandoffAction::Abort,
+                    ()
+                )),
+            PolicyDecision::Admitted(())
+        ));
+        fx.roster.grants.get_mut("guild").unwrap().process.clear();
+    }
+
+    fn assert_publisher_worker_and_host_overlaps(fx: &mut Fixture, res: &Reservations, dir: &Path) {
+        let hreq = handoff_req(vec![target("telar/shared")], "op-pub-host");
+        let mut non_pub = clean_consumers();
+        non_pub.publishers.push(PublisherEntry {
+            id: String::from("ext-pub"),
+            participation: PublisherParticipation::CannotParticipate,
+            reachable_paths: vec![dir.to_path_buf()],
+        });
+        assert!(matches!(
+            fx.policy(Some(res))
+                .with_exclusive_handoff(&hreq, &StaticObserver(non_pub), |_| (
+                    HandoffAction::Abort,
+                    ()
+                )),
+            PolicyDecision::Denied(DenyReason::NonParticipatingPublisher(_))
+        ));
+
+        let mut bad_out = hreq.clone();
+        bad_out.worker_outputs.push(WorkerOutput {
+            label: String::from("CARGO_TARGET_DIR"),
+            path: fx.home.state_dir.join("outside-target"),
+        });
+        assert!(matches!(
+            fx.policy(Some(res)).with_exclusive_handoff(
+                &bad_out,
+                &StaticObserver(clean_consumers()),
+                |_| (HandoffAction::Abort, ())
+            ),
+            PolicyDecision::Denied(DenyReason::UncoveredWorkerOutput(_))
+        ));
+        assert_covered_worker_and_legacy_overlap(fx, res, dir, hreq);
+    }
+
+    fn assert_covered_worker_and_legacy_overlap(
+        fx: &mut Fixture,
+        res: &Reservations,
+        dir: &Path,
+        mut good_out: HandoffRequest,
+    ) {
+        good_out.worker_outputs.push(WorkerOutput {
+            label: String::from("CARGO_TARGET_DIR"),
+            path: dir.join("debug"),
+        });
+        assert!(matches!(
+            fx.policy(Some(res)).with_exclusive_handoff(
+                &good_out,
+                &StaticObserver(clean_consumers()),
+                |_| (HandoffAction::Abort, ())
+            ),
+            PolicyDecision::Admitted(())
+        ));
+
+        let saved_granted = fx.roots.granted.clone();
+        fx.shared_caches.insert(
+            String::from("cargo"),
+            SharedCacheConfig { max_bytes: 1_024 },
+        );
+        fx.roots.granted = fx.home.state_dir.join("shared-caches");
+        let legacy = handoff_req(vec![target("telar/shared")], "op-legacy");
+        assert!(matches!(
+            fx.policy(Some(res)).with_exclusive_handoff(
+                &legacy,
+                &StaticObserver(clean_consumers()),
+                |_| (HandoffAction::Abort, ())
+            ),
+            PolicyDecision::Denied(DenyReason::UnmediatedHostOverlap(_))
+        ));
+        fx.roots.granted = saved_granted;
+    }
+}
