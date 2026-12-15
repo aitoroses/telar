@@ -213,6 +213,7 @@ pub(super) mod observe {
         static BY_SEAT: RefCell<BTreeMap<String, ObservedTurnBytes>> = const { RefCell::new(BTreeMap::new()) };
         static POST_READ_HOOK: RefCell<Option<PostReadHook>> = const { RefCell::new(None) };
         static STAGE_RETAINED: RefCell<(usize, usize)> = const { RefCell::new((0, 0)) };
+        static RUST_HISTORY_PEAKS: RefCell<(usize, usize, usize)> = const { RefCell::new((0, 0, 0)) };
     }
 
     pub(in super::super) struct SeatGuard {
@@ -316,6 +317,37 @@ pub(super) mod observe {
 
     pub(in super::super) fn stage_retained_snapshot() -> (usize, usize) {
         STAGE_RETAINED.with(|cell| *cell.borrow())
+    }
+
+    pub(in super::super) fn reset_rust_history_peaks() {
+        RUST_HISTORY_PEAKS.with(|cell| {
+            *cell.borrow_mut() = (0, 0, 0);
+        });
+    }
+
+    pub(in super::super) fn record_rust_commit_peak(bytes: usize) {
+        RUST_HISTORY_PEAKS.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.0 = st.0.max(bytes);
+        });
+    }
+
+    pub(in super::super) fn record_rust_index_peak(bytes: usize) {
+        RUST_HISTORY_PEAKS.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.1 = st.1.max(bytes);
+        });
+    }
+
+    pub(in super::super) fn record_rust_stream_peak(bytes: usize) {
+        RUST_HISTORY_PEAKS.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.2 = st.2.max(bytes);
+        });
+    }
+
+    pub(in super::super) fn rust_history_peaks() -> (usize, usize, usize) {
+        RUST_HISTORY_PEAKS.with(|cell| *cell.borrow())
     }
 
     pub(in super::super) fn record_live_upsert_queued(bytes: usize) {

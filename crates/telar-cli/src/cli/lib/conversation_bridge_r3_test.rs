@@ -235,6 +235,49 @@ mod tests {
             peak_rust <= MAX_STAGED_BYTES,
             "{tag}: rust peak {peak_rust}"
         );
+        let (commit_peak, index_peak, stream_peak) = observe::rust_history_peaks();
+        assert!(
+            commit_peak <= 1_400_000,
+            "{tag}: commit peak {commit_peak} > 1400000"
+        );
+        assert!(
+            index_peak <= 100_000,
+            "{tag}: index peak {index_peak} > 100000"
+        );
+        assert!(
+            stream_peak <= 1_400_000,
+            "{tag}: stream peak {stream_peak} > 1400000"
+        );
+    }
+
+    fn padded_block_row(cwd: &str, uuid: &str, tag: &str, count: usize, target: usize) -> String {
+        let mut blocks: Vec<String> = (0..count).map(|i| format!("{tag}{i}-")).collect();
+        let make = |bs: &[String]| {
+            let content: Vec<Value> = bs
+                .iter()
+                .map(|t| json!({ "type": "text", "text": t }))
+                .collect();
+            format!(
+                "{}\n",
+                json!({
+                    "sessionId": "s1",
+                    "cwd": cwd,
+                    "timestamp": "2026-12-14T10:00:00.000Z",
+                    "type": "user",
+                    "uuid": uuid,
+                    "message": { "role": "user", "content": content }
+                })
+            )
+        };
+        let pad = target.checked_sub(make(&blocks).len()).unwrap();
+        let per = pad.checked_div(count).unwrap();
+        let rem = pad.checked_rem(count).unwrap();
+        for (i, b) in blocks.iter_mut().enumerate() {
+            b.push_str(&"x".repeat(per.saturating_add(usize::from(i < rem))));
+        }
+        let row = make(&blocks);
+        assert_eq!(row.len(), target);
+        row
     }
 
     fn verify_near_limit_reconn(fx: &mut EpFixture, uuid: &str) {
@@ -251,6 +294,14 @@ mod tests {
         assert_500_near_limit(&reconn, uuid, "b", 1);
     }
 
+    fn assert_stream_retained_bounded(fx: &EpFixture, tag: &str) {
+        let retained = fx.hist.lock().unwrap().metrics_snapshot().1;
+        assert!(
+            retained <= 1_400_000,
+            "{tag}: retained {retained} > 1400000"
+        );
+    }
+
     #[test]
     fn history_bridge_wire_r3_near_limit_500_block_row_open_rev_reconnect() {
         let uuid = "字".repeat(1_000);
@@ -259,6 +310,7 @@ mod tests {
         let s2 = format!("{}\n", user_line("s2", "__CWD__", "s2-0", "ok"));
         let mut fx = open_ep_fixture("r3-f1", &row1, &s2);
         observe::reset_stage_retained();
+        observe::reset_rust_history_peaks();
         let mut ui1 = ClientSock::connect(fx.ep.socket());
         handshake(
             &mut fx.ep,
@@ -272,6 +324,7 @@ mod tests {
             collect_snapshot_tracked(&mut fx, &mut ui1, "r3-f1-open");
         assert_500_near_limit(&open_items, &uuid, "a", 0);
         assert_stage_and_rust_peaks("r3-f1-open", peak_rust_open);
+        assert_stream_retained_bounded(&fx, "r3-f1-open");
         ui1.send(&ui1.frame("ack", &json!({ "requestId": "r-open", "cursor": cur })));
         let _ = fx.ep.turn_clock(&fx.clock);
         let state_before = fx
@@ -282,11 +335,13 @@ mod tests {
             .0
             .proj_state_bytes;
         observe::reset_stage_retained();
+        observe::reset_rust_history_peaks();
         append_raw(&fx.f1, &near_limit_500_row(&fx.cwd, &uuid, "b"));
         let (rev_items, peak_rust_rev) =
             collect_upserts_tracked(&mut fx, &mut ui1, 500, "r3-f1-rev");
         assert_500_near_limit(&rev_items, &uuid, "b", 1);
         assert_stage_and_rust_peaks("r3-f1-rev", peak_rust_rev);
+        assert_stream_retained_bounded(&fx, "r3-f1-rev");
         let rev_state = fx
             .hist
             .lock()
@@ -688,5 +743,63 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["text"], json!("p".repeat(300_000)));
         verify_shorter_replacement_no_watch();
+    }
+
+    fn verify_boundary_reconn(fx: &mut EpFixture, label: &str, expected: &[Value]) {
+        let mut ui2 = ClientSock::connect(fx.ep.socket());
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui2,
+            ("surface", SEAT1),
+            &fx.creds,
+        );
+        ui2.send(&ui2.frame("register", &json!({ "requestId": "r-reconn" })));
+        let (reconn, _, _) = collect_snapshot_tracked(fx, &mut ui2, label);
+        assert_eq!(reconn, expected);
+    }
+
+    fn verify_boundary_row_cycle(label: &str, count: usize, open_len: usize, rev_len: usize) {
+        let uuid = "字".repeat(1_000);
+        let s2 = format!("{}\n", user_line("s2", "__CWD__", "s2-0", "ok"));
+        let mut fx = open_ep_fixture(label, "", &s2);
+        let row1 = padded_block_row(&fx.cwd, &uuid, "a", count, open_len);
+        fs::write(&fx.f1, &row1).unwrap();
+        observe::reset_stage_retained();
+        observe::reset_rust_history_peaks();
+        let mut ui = ClientSock::connect(fx.ep.socket());
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui,
+            ("surface", SEAT1),
+            &fx.creds,
+        );
+        ui.send(&ui.frame("register", &json!({ "requestId": "r-open" })));
+        let (open_items, cur, peak_open) = collect_snapshot_tracked(&mut fx, &mut ui, label);
+        assert_eq!(open_items.len(), count);
+        assert_eq!(open_items[0]["id"], json!(format!("user:u:{uuid}:0")));
+        assert_eq!(open_items[0]["revision"], json!(0));
+        assert_stage_and_rust_peaks(label, peak_open);
+        ui.send(&ui.frame("ack", &json!({ "requestId": "r-open", "cursor": cur })));
+        let _ = fx.ep.turn_clock(&fx.clock);
+        observe::reset_stage_retained();
+        observe::reset_rust_history_peaks();
+        let row2 = padded_block_row(&fx.cwd, &uuid, "b", count, rev_len);
+        append_raw(&fx.f1, &row2);
+        let (rev_items, peak_rev) = collect_upserts_tracked(&mut fx, &mut ui, count, label);
+        assert_eq!(rev_items.len(), count);
+        assert_eq!(rev_items[0]["id"], json!(format!("user:u:{uuid}:0")));
+        assert_eq!(rev_items[0]["revision"], json!(1));
+        assert_stage_and_rust_peaks(label, peak_rev);
+        drop(ui);
+        let _ = fx.ep.turn_clock(&fx.clock);
+        verify_boundary_reconn(&mut fx, label, &rev_items);
+    }
+
+    #[test]
+    fn history_bridge_wire_r4_lf_boundary_1048576_1048546_and_two_block_rows() {
+        verify_boundary_row_cycle("r4-lf-500", 500, 1_048_576, 1_048_546);
+        verify_boundary_row_cycle("r4-lf-2blk", 2, 1_043_191, 1_043_191);
     }
 }

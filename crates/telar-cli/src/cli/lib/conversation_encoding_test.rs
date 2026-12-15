@@ -4,6 +4,7 @@ mod tests {
     use super::super::conversation_budget::{TurnBudget, observe};
     use super::super::conversation_endpoint::ConversationEndpoint;
     use super::super::conversation_history::{NativeHistory, Routes, set_test_route};
+    use super::super::conversation_history_compact::{CompactHistoryItem, StringInterner};
     use super::super::conversation_history_index::HistoryMetrics;
     use super::super::conversation_history_test::tests::{
         ClientSock, auth_seats, handshake, install_acp_routes, user_line,
@@ -525,7 +526,12 @@ mod tests {
 
     fn verify_open_exact_262k_at_offset(binding: &Binding, target_offset: usize) {
         let start_idx = target_offset.saturating_sub(2);
-        let items = build_exact_262k_pair(binding, "r-exact", "e-1", start_idx);
+        let raw_items = build_exact_262k_pair(binding, "r-exact", "e-1", start_idx);
+        let mut interner = StringInterner::default();
+        let items: Vec<Arc<CompactHistoryItem>> = raw_items
+            .iter()
+            .map(|v| Arc::new(CompactHistoryItem::from_value(v, &mut interner).unwrap()))
+            .collect();
         let mut pb = PageBuilder::new(binding, "r-exact", "e-1", start_idx);
         let (mut turns, mut page) = (0_usize, None);
         for _ in 0..8 {

@@ -4,10 +4,13 @@ use super::conversation_budget::TurnBudget;
 #[cfg(test)]
 use super::conversation_budget::observe;
 use super::conversation_endpoint::Page;
+use super::conversation_history_compact::{
+    CompactHistoryItem, CompactItemId, fold_compact_items, fold_one_compact_item,
+    validate_fold_compact_items,
+};
 use super::conversation_history_index::{
     ChunkStep, HASH_CHUNK_BYTES, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, PAGE_BYTES,
-    PageEnd, VerifyOutcome, VerifyPass, digest_hex, fold_snapshot_items, hash_update,
-    item_id_order, read_chunk_step,
+    PageEnd, VerifyOutcome, VerifyPass, digest_hex, hash_update, read_chunk_step,
 };
 use super::conversation_history_reduce::{ChunkReducerPass, ReduceStep, ReducedChunk};
 use super::conversation_history_state::{
@@ -24,6 +27,7 @@ use core::mem;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 use telar_powers::files::FileStamp;
 
 pub(super) struct ResumeState {
@@ -36,8 +40,8 @@ pub(super) struct ResumeState {
     pub(super) prefix: PrefixCheck,
     pub(super) verify_hasher: Sha256,
     pub(super) staged_index: HistoryIndex,
-    pub(super) staged_items: Vec<Value>,
-    pub(super) staged_log: VecDeque<(String, usize)>,
+    pub(super) staged_items: Vec<Arc<CompactHistoryItem>>,
+    pub(super) staged_log: VecDeque<(CompactItemId, usize)>,
     pub(super) staged_sent: u64,
     pub(super) delta_encoded: BTreeMap<usize, Vec<u8>>,
     pub(super) delta_total_bytes: usize,
@@ -59,7 +63,7 @@ pub(super) struct RebuildState {
     pub(super) target_prefix: u64,
     pub(super) verify_hasher: Sha256,
     pub(super) staged_index: HistoryIndex,
-    pub(super) staged_items: Vec<Value>,
+    pub(super) staged_items: Vec<Arc<CompactHistoryItem>>,
     pub(super) spill: Option<LineSpill>,
     pub(super) pending_reduce: Option<ChunkReducerPass>,
 }
@@ -408,8 +412,9 @@ fn step_resume_prefix_reduce(
             Some(true)
         }
         ReduceStep::Done(red) => {
+            validate_fold_compact_items(&r.staged_items, &red.changes)?;
             let (cl, changes) = red.commit_index(&mut r.staged_index)?;
-            fold_snapshot_items(&mut r.staged_items, changes)?;
+            fold_compact_items(&mut r.staged_items, changes, &mut r.staged_index.interner)?;
             r.verify_hasher = cl.new_hasher;
             r.scan_offset = cl.new_end;
             Some(false)
@@ -546,11 +551,11 @@ fn step_encode_queue(
             let Some(ord) = next_ord else {
                 return SeedStep::Done;
             };
-            let Some(item) = r.staged_items.get(ord).cloned() else {
+            let Some(compact) = r.staged_items.get(ord) else {
                 return SeedStep::Failed;
             };
             let max_len = max_item_room(r, ord);
-            r.active_encode = Some((ord, JsonWriter::new_value(item, max_len)));
+            r.active_encode = Some((ord, JsonWriter::new_value(compact.to_value(), max_len)));
         }
         let Some((ord, mut writer)) = r.active_encode.take() else {
             return SeedStep::Failed;
@@ -585,11 +590,15 @@ fn step_seed_prior_delta(
     step
 }
 
-fn ingest_suffix_changes(r: &mut ResumeState, changes: Vec<Value>) -> Option<bool> {
+fn ingest_suffix_changes(
+    r: &mut ResumeState,
+    changes: Vec<Arc<CompactHistoryItem>>,
+) -> Option<bool> {
     let max_log_u64 = u64::try_from(MAX_LOG).unwrap_or(u64::MAX);
     for item in changes {
-        let (id, order) = item_id_order(&item)?;
-        fold_snapshot_items(&mut r.staged_items, vec![item])?;
+        let shared = item.re_intern_id(&mut r.staged_index.interner);
+        let id = shared.id.clone();
+        let order = fold_one_compact_item(&mut r.staged_items, shared)?;
         r.staged_sent = r.staged_sent.saturating_add(1);
         r.staged_log.push_back((id, order));
         if r.staged_log.len() > MAX_LOG {
@@ -608,6 +617,9 @@ fn commit_resume_suffix_reduced(
     red: ReducedChunk,
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> SuffixStep {
+    if validate_fold_compact_items(&r.staged_items, &red.changes).is_none() {
+        return SuffixStep::Failed;
+    }
     let Some((cl, changes)) = red.commit_index(&mut r.staged_index) else {
         return SuffixStep::Failed;
     };
@@ -778,7 +790,7 @@ fn assemble_resume_page(s: &Stream, r: &ResumeState) -> Option<Page> {
             observe::record_encode(1);
         }
         body.extend_from_slice(bytes);
-        items.push(r.staged_items.get(ord)?.clone());
+        items.push(r.staged_items.get(ord)?.to_value());
     }
     let line = env.assemble(r.staged_sent, PageEnd::Complete, &body, EnvelopeUse::First)?;
     Some(Page {
@@ -823,8 +835,9 @@ fn step_rebuild_reduce(
             Some(())
         }
         ReduceStep::Done(red) => {
+            validate_fold_compact_items(&rb.staged_items, &red.changes)?;
             let (cl, changes) = red.commit_index(&mut rb.staged_index)?;
-            fold_snapshot_items(&mut rb.staged_items, changes)?;
+            fold_compact_items(&mut rb.staged_items, changes, &mut rb.staged_index.interner)?;
             rb.verify_hasher = cl.new_hasher;
             rb.scan_offset = cl.new_end;
             Some(())

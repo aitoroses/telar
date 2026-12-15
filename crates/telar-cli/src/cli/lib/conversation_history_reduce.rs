@@ -23,6 +23,7 @@ use super::runner_impl::InstallationWorld;
 use core::mem;
 use core::sync::atomic::{AtomicU64, Ordering};
 use serde_json::Value;
+use std::sync::Arc;
 
 static NEXT_STAGE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -45,7 +46,7 @@ enum ReducePhase {
         seen_pos: usize,
         aliases: Vec<(String, Value)>,
         alias_pos: usize,
-        str_pool: Vec<String>,
+        str_pool: Vec<Arc<str>>,
         item_refs: Vec<CompactItemRef>,
     },
     Reducing {
@@ -53,14 +54,14 @@ enum ReducePhase {
         seen_pos: usize,
         aliases: Vec<(String, Value)>,
         alias_pos: usize,
-        str_pool: Vec<String>,
+        str_pool: Vec<Arc<str>>,
         item_refs: Vec<CompactItemRef>,
         item_ref_pos: usize,
         delta: AccumDelta,
     },
     Pulling {
         delta: ReduceDelta,
-        str_pool: Vec<String>,
+        str_pool: Vec<Arc<str>>,
         change_count: usize,
         items: Vec<Option<PullItemBuilder>>,
     },
@@ -952,9 +953,8 @@ impl ChunkReducerPass {
         else {
             return self.fail_and_close(world, (budget, metrics));
         };
-        let pool_len = str_pool.len();
         for raw in chunks {
-            if apply_pull_chunk(items, raw, pool_len).is_none() {
+            if apply_pull_chunk(items, raw, str_pool).is_none() {
                 return self.fail_and_close(world, (budget, metrics));
             }
         }
@@ -975,7 +975,7 @@ impl ChunkReducerPass {
         else {
             return StepTick::Failed;
         };
-        let Some(changes) = finalize_pulled_items(items, &str_pool) else {
+        let Some(changes) = finalize_pulled_items(items) else {
             return StepTick::Failed;
         };
         if changes.len() != change_count {
