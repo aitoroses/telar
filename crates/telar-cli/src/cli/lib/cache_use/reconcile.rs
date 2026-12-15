@@ -141,7 +141,6 @@ pub(super) fn reconcile_attempts_under_guards(
         if rows.is_empty() || verify_attempt_clearable(&rows, seen.uses(), ctx).is_err() {
             continue;
         }
-        ctx.inst.recheck()?;
         let prev = seen;
         match reservations.clear(&prev, &attempt) {
             Ok(()) => {
