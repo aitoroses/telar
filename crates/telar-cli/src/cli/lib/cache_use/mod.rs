@@ -730,7 +730,6 @@ impl<'a> CachePolicy<'a> {
         let membership = build_assoc_membership(&self.inst, &check.plan.seat_ids, bound_targets)?;
         #[cfg(test)]
         fire(HookPoint::FinalSharedPlan);
-        self.inst.recheck()?;
         Ok(SharedAcquired {
             paths,
             grant,
