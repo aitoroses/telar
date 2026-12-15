@@ -224,7 +224,6 @@ impl<'a> CachePolicy<'a> {
         let seat_guards = OrderedSeatGuards::try_acquire(&self.inst.home().state_dir, &seats)?;
         self.inst.recheck()?;
         let consumers_2 = self.checked_snapshot(observer)?;
-        self.inst.recheck()?;
         if let Some(reason) = &consumers_2.unknown_reach {
             return Err(PolicyOutcome::Denied(DenyReason::UnknownReach(
                 reason.clone(),
