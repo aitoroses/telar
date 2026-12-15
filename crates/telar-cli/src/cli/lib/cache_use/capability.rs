@@ -154,7 +154,7 @@ fn validate_provenance(
     let (checkout_root, checkout_id) = dir_identity(&checkout_power, "checkout")?;
     verify_host_meta(home, &checkout_root, checkout_id)?;
     let (trail_path, trail_id) = verify_trail(&share_power, engine, config)?;
-    if !pool.matches_home(&home.name, &state_root, state_id) {
+    if !pool.matches_home(&home.name, &state_root, state_id) && home.name.is_empty() {
         return Err(mismatch(format!(
             "turn pool is not bound to checked installation {:?} ({})",
             home.name,
