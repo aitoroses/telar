@@ -3,10 +3,11 @@ use super::conversation_auth::hex;
 use super::conversation_budget::TurnBudget;
 #[cfg(test)]
 use super::conversation_budget::observe;
+use super::conversation_history_batch::{DeferredSuffix, PoolRef};
 use super::conversation_history_compact::{CompactItemDelta, CompactItemId, StringInterner};
 #[cfg(test)]
 use core::sync::atomic::{AtomicBool, Ordering};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -188,14 +189,18 @@ pub(super) struct ChunkLines {
     pub(super) cut: usize,
     pub(super) lines: u64,
     pub(super) stamp: FileStamp,
+    pub(super) base_offset: u64,
     pub(super) new_end: u64,
     pub(super) new_hasher: Sha256,
+    pub(super) line_ends: Vec<usize>,
+    pub(super) line_hashers: Vec<Sha256>,
     pub(super) has_more_before_limit: bool,
     pub(super) trailing_incomplete: Option<u64>,
+    pub(super) deferred: Option<Box<DeferredSuffix>>,
 }
 
 pub(super) enum ChunkStep {
-    Lines(ChunkLines),
+    Lines(Box<ChunkLines>),
     Spilled,
     Incomplete { end: u64, stamp: FileStamp },
     StampChanged(FileStamp),
@@ -232,16 +237,21 @@ fn finish_spilled_lf(
         .next
         .saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
     let cut = sp.buf.len();
-    ChunkStep::Lines(ChunkLines {
+    let has_more = new_end < fin.limit;
+    ChunkStep::Lines(Box::new(ChunkLines {
         bytes: sp.buf,
         cut,
         lines: 1,
         stamp: fin.stamp,
+        base_offset: sp.base,
         new_end,
+        line_ends: vec![cut],
+        line_hashers: vec![sp.hasher.clone()],
         new_hasher: sp.hasher,
-        has_more_before_limit: new_end < fin.limit,
+        has_more_before_limit: has_more,
         trailing_incomplete: None,
-    })
+        deferred: None,
+    }))
 }
 
 fn finish_spilled_tail(
@@ -365,31 +375,46 @@ fn step_spilled_chunk(
 fn finish_fresh_lines(
     StampedBytes { stamp, bytes }: StampedBytes,
     (offset, limit, read_end, reached_end): (u64, u64, u64, bool),
-    (cut, lines): (usize, u64),
+    line_ends: Vec<usize>,
     base_hasher: &Sha256,
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> ChunkStep {
-    let Some(slice) = bytes.get(..cut) else {
+    let Some(&cut) = line_ends.last() else {
         return ChunkStep::Invalid;
     };
-    let mut new_hasher = base_hasher.clone();
-    hash_update(&mut new_hasher, slice);
-    budget.charge_hash(slice.len());
-    metrics.hash_bytes = metrics.hash_bytes.saturating_add(slice.len());
+    let lines = u64::try_from(line_ends.len()).unwrap_or(u64::MAX);
+    let mut hasher = base_hasher.clone();
+    let mut line_hashers = Vec::with_capacity(line_ends.len());
+    let mut prev = 0_usize;
+    for &end in &line_ends {
+        let Some(seg) = bytes.get(prev..end) else {
+            return ChunkStep::Invalid;
+        };
+        hash_update(&mut hasher, seg);
+        budget.charge_hash(seg.len());
+        metrics.hash_bytes = metrics.hash_bytes.saturating_add(seg.len());
+        line_hashers.push(hasher.clone());
+        prev = end;
+    }
     let new_end = offset.saturating_add(u64::try_from(cut).unwrap_or(u64::MAX));
     let tail = bytes.get(cut..).unwrap_or(&[]);
     let tail_has_nl = tail.contains(&b'\n');
     let trailing_incomplete = (!tail_has_nl && reached_end && !tail.is_empty()).then_some(read_end);
-    ChunkStep::Lines(ChunkLines {
+    let has_more = new_end < limit && (tail_has_nl || !reached_end);
+    ChunkStep::Lines(Box::new(ChunkLines {
         bytes,
         cut,
         lines,
         stamp,
+        base_offset: offset,
         new_end,
-        new_hasher,
-        has_more_before_limit: new_end < limit && (tail_has_nl || !reached_end),
+        new_hasher: hasher,
+        line_ends,
+        line_hashers,
+        has_more_before_limit: has_more,
         trailing_incomplete,
-    })
+        deferred: None,
+    }))
 }
 
 fn step_fresh_chunk(
@@ -416,11 +441,12 @@ fn step_fresh_chunk(
     };
     let read_end = offset.saturating_add(u64::try_from(stamped.bytes.len()).unwrap_or(u64::MAX));
     let reached_end = read_end >= limit || stamped.bytes.len() < want;
-    if let Some((cut, lines)) = complete_chunk_cut(&stamped.bytes) {
+    let line_ends = complete_chunk_line_ends(&stamped.bytes);
+    if !line_ends.is_empty() {
         return finish_fresh_lines(
             stamped,
             (offset, limit, read_end, reached_end),
-            (cut, lines),
+            line_ends,
             base_hasher,
             (budget, metrics),
         );
@@ -517,6 +543,8 @@ impl ItemMeta {
     }
 }
 
+type ResolvedItems = Vec<(CompactItemId, ItemMeta)>;
+
 #[derive(Debug, Default, Clone)]
 pub(super) struct HistoryIndex {
     pub(super) line: u64,
@@ -562,33 +590,18 @@ impl HistoryIndex {
         out
     }
 
-    pub(super) fn lookup_aliases(
-        &self,
-        keys: &[String],
-        metrics: &mut HistoryMetrics,
-    ) -> Map<String, Value> {
-        let mut out = Map::new();
-        for k in keys {
-            metrics.key_visits = metrics.key_visits.saturating_add(1);
-            if let Some(v) = self.aliases.get(k) {
-                out.insert(k.clone(), Value::String(v.clone()));
-            }
-        }
-        out
-    }
-
     fn count_compact_added<'a>(
         &self,
-        str_pool: &'a [Arc<str>],
+        (str_pool, pinned): PoolRef<'a>,
         compact: &[CompactItemDelta],
         legacy: &'a [(String, ItemMeta)],
         counted: &mut BTreeSet<&'a str>,
     ) -> Option<usize> {
         let mut added = 0_usize;
         for d in compact {
-            let anchor = str_pool.get(usize::try_from(d.item_ref.anchor_idx).ok()?)?;
-            let key = CompactItemId::from_compact_ref(d.item_ref, str_pool)?;
-            let owner = str_pool.get(usize::try_from(d.owner_idx).ok()?)?;
+            let anchor = pinned.resolve(d.item_ref.anchor_idx, str_pool)?;
+            let key = CompactItemId::from_compact_ref(d.item_ref, str_pool, pinned)?;
+            let owner = pinned.resolve(d.owner_idx, str_pool)?;
             added = added
                 .saturating_add(add_new_intern_bytes(&self.interner, counted, anchor))
                 .saturating_add(add_new_intern_bytes(&self.interner, counted, owner));
@@ -605,7 +618,11 @@ impl HistoryIndex {
         Some(added)
     }
 
-    fn count_delta_added(&self, str_pool: &[Arc<str>], delta: &CompactDeltaApply) -> Option<usize> {
+    fn count_delta_added(
+        &self,
+        (str_pool, pinned): PoolRef<'_>,
+        delta: &CompactDeltaApply,
+    ) -> Option<usize> {
         let mut added = 0_usize;
         for k in &delta.seen_delta {
             if !self.seen.contains(k) {
@@ -621,8 +638,12 @@ impl HistoryIndex {
             added = added.saturating_add(next.saturating_sub(prev));
         }
         let mut counted = BTreeSet::new();
-        let item_added =
-            self.count_compact_added(str_pool, &delta.compact, &delta.legacy, &mut counted)?;
+        let item_added = self.count_compact_added(
+            (str_pool, pinned),
+            &delta.compact,
+            &delta.legacy,
+            &mut counted,
+        )?;
         Some(added.saturating_add(item_added))
     }
 
@@ -644,31 +665,46 @@ impl HistoryIndex {
         self.meta_bytes = self.meta_bytes.saturating_sub(prev).saturating_add(next);
     }
 
-    fn apply_compact_items(
-        &mut self,
-        str_pool: &[Arc<str>],
+    fn resolve_compact_items(
+        (str_pool, pinned): PoolRef<'_>,
         compact: Vec<CompactItemDelta>,
-        legacy: Vec<(String, ItemMeta)>,
-    ) -> Option<()> {
+    ) -> Option<ResolvedItems> {
+        let mut resolved = Vec::with_capacity(compact.len());
         for d in compact {
-            let raw_key = CompactItemId::from_compact_ref(d.item_ref, str_pool)?;
-            let anchor = self.intern_and_count(raw_key.anchor_arc());
-            let raw_owner = str_pool.get(usize::try_from(d.owner_idx).ok()?)?;
-            let owner = self.intern_and_count(raw_owner);
-            let key = CompactItemId::Pooled {
-                role: d.item_ref.role,
-                prefix: d.item_ref.prefix,
-                anchor,
-                slot: d.item_ref.slot,
-            };
-            self.insert_compact_item(
+            let key = CompactItemId::from_compact_ref(d.item_ref, str_pool, pinned)?;
+            let owner = Arc::clone(pinned.resolve(d.owner_idx, str_pool)?);
+            resolved.push((
                 key,
                 ItemMeta {
                     order: d.order,
                     hash: d.hash,
                     owner,
                 },
-            );
+            ));
+        }
+        Some(resolved)
+    }
+
+    fn commit_resolved_items(
+        &mut self,
+        resolved: Vec<(CompactItemId, ItemMeta)>,
+        legacy: Vec<(String, ItemMeta)>,
+    ) {
+        for (raw_key, mut meta) in resolved {
+            let anchor = self.intern_and_count(raw_key.anchor_arc());
+            let key = match raw_key {
+                CompactItemId::Full(_) => CompactItemId::Full(anchor),
+                CompactItemId::Pooled {
+                    role, prefix, slot, ..
+                } => CompactItemId::Pooled {
+                    role,
+                    prefix,
+                    anchor,
+                    slot,
+                },
+            };
+            meta.owner = self.intern_and_count(&meta.owner);
+            self.insert_compact_item(key, meta);
         }
         for (k, mut m) in legacy {
             let before = self.interner.bytes();
@@ -679,19 +715,19 @@ impl HistoryIndex {
             m.owner = self.intern_and_count(&m.owner);
             self.insert_compact_item(key, m);
         }
-        Some(())
     }
 
     pub(super) fn apply_compact_validated(
         &mut self,
         (next_line, next_order): (u64, u64),
-        str_pool: &[Arc<str>],
+        (str_pool, pinned): PoolRef<'_>,
         delta: CompactDeltaApply,
     ) -> Option<()> {
-        let added = self.count_delta_added(str_pool, &delta)?;
+        let added = self.count_delta_added((str_pool, pinned), &delta)?;
         if self.meta_bytes.saturating_add(added) > MAX_META_BYTES {
             return None;
         }
+        let resolved = Self::resolve_compact_items((str_pool, pinned), delta.compact)?;
         self.line = next_line;
         self.next_order = next_order;
         for k in delta.seen_delta {
@@ -708,7 +744,7 @@ impl HistoryIndex {
                 .map_or(0, |old| k.len().saturating_add(old.len()));
             self.meta_bytes = self.meta_bytes.saturating_sub(prev).saturating_add(next);
         }
-        self.apply_compact_items(str_pool, delta.compact, delta.legacy)?;
+        self.commit_resolved_items(resolved, delta.legacy);
         #[cfg(test)]
         observe::record_rust_index_peak(self.meta_bytes);
         Some(())
@@ -755,20 +791,18 @@ impl HistoryMetrics {
     }
 }
 
-pub(super) fn complete_chunk_cut(bytes: &[u8]) -> Option<(usize, u64)> {
-    let mut lines = 0_u64;
-    let mut cut = None;
+pub(super) fn complete_chunk_line_ends(bytes: &[u8]) -> Vec<usize> {
+    let mut ends = Vec::new();
     for (idx, b) in bytes.iter().enumerate() {
         if *b == b'\n' {
-            lines = lines.saturating_add(1);
             let next = idx.saturating_add(1);
-            cut = Some((next, lines));
-            if usize::try_from(lines).unwrap_or(usize::MAX) >= CHUNK_LINES || next >= CHUNK_BYTES {
+            ends.push(next);
+            if ends.len() >= CHUNK_LINES || next >= CHUNK_BYTES {
                 break;
             }
         }
     }
-    cut
+    ends
 }
 
 pub(super) fn read_str_list(v: &Value) -> Option<Vec<String>> {

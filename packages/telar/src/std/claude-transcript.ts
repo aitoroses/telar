@@ -5,17 +5,22 @@ import {
   addStagedCompactItems,
   addStagedItems,
   addStagedSeenAndAliases,
-  collectStagedItemAnchors,
+  handlePullPhase,
+  planStagedBatch,
   resolveRowAnchor,
   stepStagedReduce,
+  takeItemKeysPage,
 } from "./claude-transcript-reduce.js";
 import {
+  type AliasHandleTuple,
   type ClaudeChangeChunk,
   type ClaudeItemMeta,
   type ClaudeKeysResult,
+  type CompactAliasDeltaTuple,
   type CompactItemMetaTuple,
   type CompactItemRefTuple,
   type HashAllowance,
+  type LocalExtLinkTuple,
   MAX_CHUNK_KEYS,
   MAX_KEY_BYTES,
   type ParsedVisibleRow,
@@ -26,12 +31,10 @@ import {
   digestHex,
   dropStagedChunks,
   feedStagedFragment,
-  finishDigest,
-  handlePullPhase,
+  finishDigestWords,
   hasLoneSurrogate,
   internStagedStr,
   notifyStageRetainedObserver,
-  takeItemKeysPage,
   takeKeysPage,
   takeReduceDeltaPage,
   updateDigestBounded,
@@ -289,6 +292,8 @@ export type ClaudeReducerInput =
       readonly line: number;
       readonly seen: readonly string[];
       readonly aliases: Readonly<Record<string, string>>;
+      readonly aliasHandles?: readonly AliasHandleTuple[] | undefined;
+      readonly localExtLinks?: readonly LocalExtLinkTuple[] | undefined;
       readonly moreInputs?: boolean | undefined;
       readonly maxBytes?: number | undefined;
     }
@@ -300,6 +305,8 @@ export type ClaudeReducerInput =
       readonly nextOrder: number;
       readonly seen: readonly string[];
       readonly aliases: Readonly<Record<string, string>>;
+      readonly aliasHandles?: readonly AliasHandleTuple[] | undefined;
+      readonly localExtLinks?: readonly LocalExtLinkTuple[] | undefined;
       readonly items: Readonly<Record<string, ClaudeItemMeta>>;
       readonly ownerPool?: readonly string[] | undefined;
       readonly itemMeta?: readonly CompactItemMetaTuple[] | undefined;
@@ -330,6 +337,7 @@ export type ClaudeReducerOutput =
       readonly itemKeys: readonly string[];
       readonly itemPool?: readonly string[] | undefined;
       readonly itemRefs?: readonly CompactItemRefTuple[] | undefined;
+      readonly admittedLines?: number | undefined;
       readonly done?: boolean | undefined;
     }
   | {
@@ -338,6 +346,7 @@ export type ClaudeReducerOutput =
       readonly hashedBytes: number;
       readonly seenDelta?: readonly string[] | undefined;
       readonly aliasDelta?: Readonly<Record<string, string>> | undefined;
+      readonly aliasDeltaCompact?: readonly CompactAliasDeltaTuple[] | undefined;
       readonly itemDelta?: Readonly<Record<string, ClaudeItemMeta>> | undefined;
       readonly deltaPool?: readonly string[] | undefined;
       readonly itemDeltaCompact?: readonly CompactItemMetaTuple[] | undefined;
@@ -350,6 +359,7 @@ export type ClaudeReducerOutput =
       readonly nextOrder: number;
       readonly seenDelta: readonly string[];
       readonly aliasDelta: Readonly<Record<string, string>>;
+      readonly aliasDeltaCompact?: readonly CompactAliasDeltaTuple[] | undefined;
       readonly itemDelta: Readonly<Record<string, ClaudeItemMeta>>;
       readonly deltaPool?: readonly string[] | undefined;
       readonly itemDeltaCompact?: readonly CompactItemMetaTuple[] | undefined;
@@ -423,13 +433,8 @@ const extractKeys = (rows: readonly ParsedVisibleRow[], count: number): ClaudeKe
 };
 
 function finishStagedLine(st: StagedChunk): boolean {
-  const parsed = parseOneLine(
-    st.curLine,
-    finishDigest(st.curDigest),
-    st.session,
-    st.cwd,
-    st.line + st.lineCount,
-  );
+  const words = finishDigestWords(st.curDigest);
+  const parsed = parseOneLine(st.curLine, "", st.session, st.cwd, st.line + st.lineCount);
   st.curLine = "";
   st.lineCount += 1;
   if (parsed === null) return false;
@@ -444,17 +449,18 @@ function finishStagedLine(st: StagedChunk): boolean {
     primaryId,
     indexed: parsed.indexed,
     blocks: parsed.blocks.map(([slot, body]) => [slot, body, utf8ByteLen(body)] as const),
-    replayKey: parsed.replayKey,
+    replayDigest: parsed.blocks.length > 0 ? words : undefined,
+    replayFlags: 0,
   });
   return true;
 }
 
 function prepareKeys(st: StagedChunk): void {
-  const replay = new Set<string>();
+  let hasVisible = false;
   const uuids = new Set<number>();
   const primary = new Set<number>();
   for (const row of st.pendingRows) {
-    if (row.replayKey !== undefined) replay.add(row.replayKey);
+    if (row.replayDigest !== undefined) hasVisible = true;
     if (row.uuidId >= 0 && !uuids.has(row.uuidId)) {
       uuids.add(row.uuidId);
       st.keysAlias.push(["u", row.uuidId], ["um", row.uuidId]);
@@ -466,8 +472,8 @@ function prepareKeys(st: StagedChunk): void {
   }
   st.parsed = st.pendingRows;
   st.pendingRows = [];
-  st.keysReplay = [...replay];
-  st.hasVisible = replay.size > 0;
+  st.admittedLines = st.lineCount;
+  st.hasVisible = hasVisible;
   st.hasAliases = st.keysAlias.length > 0;
 }
 
@@ -727,23 +733,27 @@ function runClaudeConversationReducer(
   }
   if (input.phase === "items") {
     if (staged !== undefined && stageId !== undefined) {
-      if (!addStagedSeenAndAliases(staged, input.seen, input.aliases)) {
+      if (
+        !addStagedSeenAndAliases(
+          staged,
+          input.seen,
+          input.aliases,
+          input.aliasHandles,
+          input.localExtLinks,
+        )
+      ) {
         STAGED_CHUNKS.delete(stageId);
         return undefined;
       }
       if (input.moreInputs === true)
         return { phase: "items", itemKeys: [], itemPool: [], itemRefs: [], done: false };
-      if (staged.itemAnchors === undefined) {
-        const anchors = collectStagedItemAnchors(
-          staged,
-          stagedRows,
-          new Set(staged.inSeen),
-          new Map(staged.inAliases),
-        );
+      if (!staged.planned) {
+        const anchors = planStagedBatch(staged, stagedRows);
         if (anchors === undefined) {
           STAGED_CHUNKS.delete(stageId);
           return undefined;
         }
+        stagedRows = staged.parsed ?? [];
         staged.itemAnchors = anchors;
         staged.itemRowPos = 0;
         staged.itemBlkPos = 0;
@@ -762,7 +772,13 @@ function runClaudeConversationReducer(
   if (staged !== undefined && stageId !== undefined) {
     if (!staged.reduced) {
       if (
-        !addStagedSeenAndAliases(staged, input.seen, input.aliases) ||
+        !addStagedSeenAndAliases(
+          staged,
+          input.seen,
+          input.aliases,
+          input.aliasHandles,
+          input.localExtLinks,
+        ) ||
         !addStagedItems(staged, input.items) ||
         !addStagedCompactItems(staged, input.ownerPool, input.itemMeta)
       ) {
@@ -780,13 +796,13 @@ function runClaudeConversationReducer(
         return { phase: "reduce", done: false, hashedBytes: step.hashed };
       }
       staged.reduced = true;
-      staged.resultLine = input.line + count;
+      staged.resultLine = input.line + (staged.planned ? staged.admittedLines : count);
       staged.resultNextOrder = staged.reduceNextOrder;
       staged.seenDeltaPos = 0;
       staged.aliasDeltaPos = 0;
       staged.itemDeltaPos = 0;
       staged.parsed = undefined;
-      staged.inSeen.clear();
+      staged.keysAlias = [];
       staged.inAliases.clear();
       staged.inItems.clear();
       staged.inItemCount = 0;

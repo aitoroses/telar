@@ -1,3 +1,4 @@
+use super::conversation_history_batch::{PinnedPool, parse_signed_handle};
 use super::conversation_history_index::{
     HistoryIndex, HistoryMetrics, ItemMeta, MAX_CHUNK_KEYS, MAX_KEY_BYTES, PAGE_BYTES, json_u64,
     read_str_list, u64_decimal_len,
@@ -71,6 +72,10 @@ impl StringInterner {
 
     pub(super) fn contains(&self, s: &str) -> bool {
         self.pool.contains(s)
+    }
+
+    pub(super) fn get_arc(&self, s: &str) -> Option<Arc<str>> {
+        self.pool.get(s).map(Arc::clone)
     }
 
     pub(super) const fn bytes(&self) -> usize {
@@ -156,7 +161,7 @@ impl AnchorPrefix {
 pub(super) struct CompactItemRef {
     pub(super) role: CompactRole,
     pub(super) prefix: AnchorPrefix,
-    pub(super) anchor_idx: u32,
+    pub(super) anchor_idx: i32,
     pub(super) slot: u64,
 }
 
@@ -191,9 +196,12 @@ fn parse_prefix_rest(rest: &str) -> (AnchorPrefix, &str) {
 }
 
 impl CompactItemId {
-    pub(super) fn from_compact_ref(item: CompactItemRef, pool: &[Arc<str>]) -> Option<Self> {
-        let idx = usize::try_from(item.anchor_idx).ok()?;
-        let anchor = Arc::clone(pool.get(idx)?);
+    pub(super) fn from_compact_ref(
+        item: CompactItemRef,
+        pool: &[Arc<str>],
+        pinned: &PinnedPool,
+    ) -> Option<Self> {
+        let anchor = Arc::clone(pinned.resolve(item.anchor_idx, pool)?);
         Some(Self::Pooled {
             role: item.role,
             prefix: item.prefix,
@@ -350,7 +358,7 @@ pub(super) struct CompactItemDelta {
     pub(super) item_ref: CompactItemRef,
     pub(super) order: u64,
     pub(super) hash: String,
-    pub(super) owner_idx: u32,
+    pub(super) owner_idx: i32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -390,16 +398,11 @@ pub(super) fn extend_str_pool(pool: &mut Vec<Arc<str>>, v: &Value) -> Option<usi
     Some(added)
 }
 
-fn parse_pool_index(v: &Value, pool_len: usize) -> Option<u32> {
-    let raw = json_u64(v)?;
-    let idx = usize::try_from(raw).ok()?;
-    if idx >= pool_len {
-        return None;
-    }
-    u32::try_from(idx).ok()
-}
-
-pub(super) fn read_compact_item_refs(v: &Value, pool_len: usize) -> Option<Vec<CompactItemRef>> {
+pub(super) fn read_compact_item_refs(
+    v: &Value,
+    pool_len: usize,
+    pinned_len: usize,
+) -> Option<Vec<CompactItemRef>> {
     let arr = v.as_array()?;
     if arr.len() > MAX_CHUNK_KEYS {
         return None;
@@ -412,7 +415,7 @@ pub(super) fn read_compact_item_refs(v: &Value, pool_len: usize) -> Option<Vec<C
         }
         let role = CompactRole::from_code(tuple.first()?.as_str()?)?;
         let prefix = AnchorPrefix::from_code(tuple.get(1)?.as_str()?)?;
-        let anchor_idx = parse_pool_index(tuple.get(2)?, pool_len)?;
+        let anchor_idx = parse_signed_handle(tuple.get(2)?, pool_len, pinned_len)?;
         let slot = json_u64(tuple.get(3)?)?;
         out.push(CompactItemRef {
             role,
@@ -427,6 +430,7 @@ pub(super) fn read_compact_item_refs(v: &Value, pool_len: usize) -> Option<Vec<C
 pub(super) fn read_compact_item_deltas(
     v: &Value,
     pool_len: usize,
+    pinned_len: usize,
 ) -> Option<Vec<CompactItemDelta>> {
     let arr = v.as_array()?;
     if arr.len() > MAX_CHUNK_KEYS {
@@ -440,14 +444,14 @@ pub(super) fn read_compact_item_deltas(
         }
         let role = CompactRole::from_code(tuple.first()?.as_str()?)?;
         let prefix = AnchorPrefix::from_code(tuple.get(1)?.as_str()?)?;
-        let anchor_idx = parse_pool_index(tuple.get(2)?, pool_len)?;
+        let anchor_idx = parse_signed_handle(tuple.get(2)?, pool_len, pinned_len)?;
         let slot = json_u64(tuple.get(3)?)?;
         let order = json_u64(tuple.get(4)?)?;
         let hash = tuple.get(5)?.as_str()?.to_owned();
         if hash.len() > MAX_KEY_BYTES {
             return None;
         }
-        let owner_idx = parse_pool_index(tuple.get(6)?, pool_len)?;
+        let owner_idx = parse_signed_handle(tuple.get(6)?, pool_len, pinned_len)?;
         out.push(CompactItemDelta {
             item_ref: CompactItemRef {
                 role,
@@ -463,11 +467,19 @@ pub(super) fn read_compact_item_deltas(
     Some(out)
 }
 
-fn compact_meta_tuple_bytes(item: CompactItemRef, meta: &ItemMeta, owner_idx: usize) -> usize {
-    let anchor_digits = u64_decimal_len(u64::from(item.anchor_idx));
+fn handle_decimal_len(h: i32) -> usize {
+    if h < 0 {
+        1_usize.saturating_add(u64_decimal_len(u64::from(h.unsigned_abs())))
+    } else {
+        u64_decimal_len(u64::from(h.unsigned_abs()))
+    }
+}
+
+fn compact_meta_tuple_bytes(item: CompactItemRef, meta: &ItemMeta, owner_handle: i32) -> usize {
+    let anchor_digits = handle_decimal_len(item.anchor_idx);
     let slot_digits = u64_decimal_len(item.slot);
     let order_digits = u64_decimal_len(meta.order);
-    let owner_digits = u64_decimal_len(u64::try_from(owner_idx).unwrap_or(u64::MAX));
+    let owner_digits = handle_decimal_len(owner_handle);
     20_usize
         .saturating_add(item.role.code().len())
         .saturating_add(item.prefix.as_str().len())
@@ -479,17 +491,31 @@ fn compact_meta_tuple_bytes(item: CompactItemRef, meta: &ItemMeta, owner_idx: us
 }
 
 fn resolve_owner_slot(
-    owner: &str,
-    pool_len: usize,
-    owner_map: &BTreeMap<&str, usize>,
-) -> (usize, usize) {
-    match owner_map.get(owner) {
-        Some(&existing) => (existing, 0_usize),
-        None => (pool_len, json_str_utf8_bytes(owner).saturating_add(1)),
+    owner: &Arc<str>,
+    str_pool: &[Arc<str>],
+    pinned: &mut PinnedPool,
+    owner_pool_len: usize,
+    owner_map: &BTreeMap<Arc<str>, i32>,
+) -> Option<(i32, usize, bool)> {
+    if let Some(ext) = pinned.lookup(owner.as_ref()) {
+        return Some((ext, 0, false));
     }
+    if str_pool.iter().any(|s| s.as_ref() == owner.as_ref()) {
+        if let Some(&existing) = owner_map.get(owner.as_ref()) {
+            return Some((existing, 0, false));
+        }
+        let slot = i32::try_from(owner_pool_len).ok()?;
+        return Some((
+            slot,
+            json_str_utf8_bytes(owner.as_ref()).saturating_add(1),
+            true,
+        ));
+    }
+    let ext = pinned.pin(Arc::clone(owner))?;
+    Some((ext, 0, false))
 }
 
-fn compact_meta_json(item: CompactItemRef, meta: &ItemMeta, owner_idx: usize) -> Value {
+fn compact_meta_json(item: CompactItemRef, meta: &ItemMeta, owner_handle: i32) -> Value {
     json!([
         item.role.code(),
         item.prefix.as_str(),
@@ -497,47 +523,64 @@ fn compact_meta_json(item: CompactItemRef, meta: &ItemMeta, owner_idx: usize) ->
         item.slot,
         meta.order,
         meta.hash,
-        owner_idx,
+        owner_handle,
     ])
+}
+
+const fn failed_meta_batch(
+    owner_pool: Vec<String>,
+    item_meta: Vec<Value>,
+    next: usize,
+    used: usize,
+) -> CompactMetaBatch {
+    CompactMetaBatch {
+        owner_pool,
+        item_meta,
+        next,
+        used,
+        failed: true,
+    }
 }
 
 pub(super) fn pack_compact_item_meta_batch(
     index: &HistoryIndex,
     cursor: CompactLookupCursor<'_>,
+    pinned: &mut PinnedPool,
     room: usize,
     metrics: &mut HistoryMetrics,
 ) -> CompactMetaBatch {
     let mut owner_pool: Vec<String> = Vec::new();
-    let mut owner_map: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut owner_map: BTreeMap<Arc<str>, i32> = BTreeMap::new();
     let mut item_meta: Vec<Value> = Vec::new();
     let mut next = cursor.pos;
     let mut used = 0_usize;
     while let Some(&item) = cursor.item_refs.get(next) {
-        let Some(key) = CompactItemId::from_compact_ref(item, cursor.str_pool) else {
-            return CompactMetaBatch {
-                owner_pool,
-                item_meta,
-                next,
-                used,
-                failed: true,
-            };
+        let Some(key) = CompactItemId::from_compact_ref(item, cursor.str_pool, pinned) else {
+            return failed_meta_batch(owner_pool, item_meta, next, used);
         };
         let Some(meta) = index.items.get(&key) else {
             metrics.key_visits = metrics.key_visits.saturating_add(1);
             next = next.saturating_add(1);
             continue;
         };
-        let (owner_idx, owner_cost) =
-            resolve_owner_slot(meta.owner.as_ref(), owner_pool.len(), &owner_map);
-        let add = owner_cost.saturating_add(compact_meta_tuple_bytes(item, meta, owner_idx));
+        let Some((owner_handle, owner_cost, add_pool)) = resolve_owner_slot(
+            &meta.owner,
+            cursor.str_pool,
+            pinned,
+            owner_pool.len(),
+            &owner_map,
+        ) else {
+            return failed_meta_batch(owner_pool, item_meta, next, used);
+        };
+        let add = owner_cost.saturating_add(compact_meta_tuple_bytes(item, meta, owner_handle));
         if used.saturating_add(add) > room {
             break;
         }
-        if owner_cost > 0 {
-            owner_map.insert(meta.owner.as_ref(), owner_idx);
+        if add_pool {
+            owner_map.insert(Arc::clone(&meta.owner), owner_handle);
             owner_pool.push(meta.owner.as_ref().to_owned());
         }
-        item_meta.push(compact_meta_json(item, meta, owner_idx));
+        item_meta.push(compact_meta_json(item, meta, owner_handle));
         metrics.key_visits = metrics.key_visits.saturating_add(1);
         used = used.saturating_add(add);
         next = next.saturating_add(1);
@@ -614,6 +657,7 @@ pub(super) fn clear_if_consumed<T>(vec: &mut Vec<T>, pos: &mut usize) {
 pub(super) fn parse_items_compact_reply(
     out: &Value,
     str_pool: &mut Vec<Arc<str>>,
+    pinned_len: usize,
     item_refs: &mut Vec<CompactItemRef>,
 ) -> Option<bool> {
     let pool_added = match out.get("itemPool") {
@@ -621,7 +665,7 @@ pub(super) fn parse_items_compact_reply(
         None => 0,
     };
     let refs = match out.get("itemRefs") {
-        Some(v) => read_compact_item_refs(v, str_pool.len())?,
+        Some(v) => read_compact_item_refs(v, str_pool.len(), pinned_len)?,
         None => Vec::new(),
     };
     let empty = pool_added == 0 && refs.is_empty();
@@ -629,7 +673,7 @@ pub(super) fn parse_items_compact_reply(
     Some(empty)
 }
 
-pub(super) const fn empty_reduced_chunk(
+pub(super) fn empty_reduced_chunk(
     cl: super::conversation_history_index::ChunkLines,
     next_line: u64,
     next_order: u64,
@@ -639,6 +683,7 @@ pub(super) const fn empty_reduced_chunk(
         next_line,
         next_order,
         str_pool: Vec::new(),
+        pinned: PinnedPool::default(),
         seen_delta: Vec::new(),
         alias_delta: Vec::new(),
         item_delta: Vec::new(),
@@ -650,7 +695,7 @@ pub(super) const fn empty_reduced_chunk(
 pub(super) fn into_reduced_chunk(
     cl: super::conversation_history_index::ChunkLines,
     delta: super::conversation_history_stage::ReduceDelta,
-    str_pool: Vec<Arc<str>>,
+    (str_pool, pinned): (Vec<Arc<str>>, PinnedPool),
     changes: Vec<CompactHistoryItem>,
 ) -> super::conversation_history_stage::ReducedChunk {
     super::conversation_history_stage::ReducedChunk {
@@ -658,6 +703,7 @@ pub(super) fn into_reduced_chunk(
         next_line: delta.next_line,
         next_order: delta.next_order,
         str_pool,
+        pinned,
         seen_delta: delta.seen_delta,
         alias_delta: delta.alias_delta,
         item_delta: delta.item_delta,
@@ -711,20 +757,29 @@ pub(super) fn build_reduce_req(
     hash_need: usize,
 ) -> Value {
     use super::conversation_history_stage::InputEdge;
-    json!({
+    let mut req = json!({
         "phase": "reduce",
         "stageId": stage_id,
         "line": base_line,
         "nextOrder": base_order,
         "seen": batch.seen,
-        "aliases": batch.aliases,
+        "aliases": {},
         "items": {},
         "ownerPool": batch.owner_pool,
         "itemMeta": batch.item_meta,
         "moreInputs": batch.input_edge == InputEdge::More,
         "hashCap": hash_need,
         "maxBytes": batch.max_bytes,
-    })
+    });
+    if let Some(obj) = req.as_object_mut() {
+        if !batch.alias_handles.is_empty() {
+            obj.insert(String::from("aliasHandles"), json!(batch.alias_handles));
+        }
+        if !batch.local_ext_links.is_empty() {
+            obj.insert(String::from("localExtLinks"), json!(batch.local_ext_links));
+        }
+    }
+    req
 }
 
 pub(super) fn build_items_req(
@@ -732,21 +787,31 @@ pub(super) fn build_items_req(
     batch: &super::conversation_history_stage::ItemsBatch,
 ) -> Value {
     use super::conversation_history_stage::InputEdge;
-    json!({
+    let mut req = json!({
         "phase": "items",
         "stageId": stage_id,
         "line": base_line,
         "seen": batch.seen,
-        "aliases": batch.aliases,
+        "aliases": {},
         "moreInputs": batch.input_edge == InputEdge::More,
         "maxBytes": batch.max_bytes,
-    })
+    });
+    if let Some(obj) = req.as_object_mut() {
+        if !batch.alias_handles.is_empty() {
+            obj.insert(String::from("aliasHandles"), json!(batch.alias_handles));
+        }
+        if !batch.local_ext_links.is_empty() {
+            obj.insert(String::from("localExtLinks"), json!(batch.local_ext_links));
+        }
+    }
+    req
 }
 
 pub(super) fn parse_pull_chunk_id(
     obj: &Map<String, Value>,
     role: CompactRole,
     str_pool: &[Arc<str>],
+    pinned: &PinnedPool,
 ) -> Option<CompactItemId> {
     let raw_id = obj.get("id")?.as_str()?;
     if !raw_id.is_empty() {
@@ -754,7 +819,7 @@ pub(super) fn parse_pull_chunk_id(
         return Some(CompactItemId::parse_interned(raw_id, &mut temp));
     }
     let prefix = AnchorPrefix::from_code(obj.get("anchorPrefix")?.as_str()?)?;
-    let anchor_idx = parse_pool_index(obj.get("anchorIdx")?, str_pool.len())?;
+    let anchor_idx = parse_signed_handle(obj.get("anchorIdx")?, str_pool.len(), pinned.len())?;
     let slot = json_u64(obj.get("slot")?)?;
     CompactItemId::from_compact_ref(
         CompactItemRef {
@@ -764,5 +829,6 @@ pub(super) fn parse_pull_chunk_id(
             slot,
         },
         str_pool,
+        pinned,
     )
 }

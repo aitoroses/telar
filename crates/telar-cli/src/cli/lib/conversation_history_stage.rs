@@ -1,12 +1,12 @@
 #[cfg(test)]
 use super::conversation_budget::observe;
 use super::conversation_budget::{SettleMode, TURN_ENCODE_CAP, TURN_HASH_CAP, TurnBudget};
+use super::conversation_history_batch::{PinnedPool, PoolMut, PoolRef, read_compact_alias_deltas};
 #[cfg(test)]
 use super::conversation_history_compact::ArcByteTracker;
 use super::conversation_history_compact::{
-    CompactHistoryItem, CompactItemDelta, CompactItemId, CompactLookupCursor, CompactRole,
-    StringInterner, extend_str_pool, pack_compact_item_meta_batch, parse_pull_chunk_id,
-    read_compact_item_deltas,
+    CompactHistoryItem, CompactItemDelta, CompactItemId, CompactRole, StringInterner,
+    extend_str_pool, parse_pull_chunk_id, read_compact_item_deltas,
 };
 use super::conversation_history_index::{
     AliasDelta, ChunkLines, CompactDeltaApply, HistoryIndex, HistoryMetrics, ItemDelta, json_u64,
@@ -14,7 +14,7 @@ use super::conversation_history_index::{
 };
 use super::js_transport::JsTransport;
 use super::runner_impl::InstallationWorld;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -29,7 +29,6 @@ pub(super) const STAGE_FRAG_CAP: usize = 262_144;
 pub(super) const MAX_TRACKED_STAGES: usize = 64;
 
 pub(super) type RouteMeta<'a> = (&'a Value, &'a str, &'a str);
-pub(super) type KvEntry = (String, Value);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum StageEdge {
@@ -59,11 +58,13 @@ pub(super) enum StagePick {
 
 pub(super) struct ReduceBatch {
     pub(super) seen: Vec<String>,
-    pub(super) aliases: Map<String, Value>,
+    pub(super) alias_handles: Vec<Value>,
+    pub(super) local_ext_links: Vec<Value>,
     pub(super) owner_pool: Vec<String>,
     pub(super) item_meta: Vec<Value>,
     pub(super) next_seen: usize,
     pub(super) next_alias: usize,
+    pub(super) next_link: usize,
     pub(super) next_item_ref: usize,
     pub(super) input_edge: InputEdge,
     pub(super) hashing_done: bool,
@@ -79,9 +80,11 @@ pub(super) enum ReducePick {
 
 pub(super) struct ItemsBatch {
     pub(super) seen: Vec<String>,
-    pub(super) aliases: Map<String, Value>,
+    pub(super) alias_handles: Vec<Value>,
+    pub(super) local_ext_links: Vec<Value>,
     pub(super) next_seen: usize,
     pub(super) next_alias: usize,
+    pub(super) next_link: usize,
     pub(super) input_edge: InputEdge,
     pub(super) max_bytes: usize,
 }
@@ -104,6 +107,7 @@ pub(super) struct ReducedChunk {
     pub(super) next_line: u64,
     pub(super) next_order: u64,
     pub(super) str_pool: Vec<Arc<str>>,
+    pub(super) pinned: PinnedPool,
     pub(super) seen_delta: Vec<String>,
     pub(super) alias_delta: AliasDelta,
     pub(super) item_delta: ItemDelta,
@@ -124,7 +128,7 @@ impl ReducedChunk {
         }
         index.apply_compact_validated(
             (self.next_line, self.next_order),
-            &self.str_pool,
+            (&self.str_pool, &self.pinned),
             CompactDeltaApply {
                 seen_delta: self.seen_delta,
                 alias_delta: self.alias_delta,
@@ -273,97 +277,6 @@ pub(super) fn pick_stage_span_from_rest(
         });
     }
     pick_more_stage_span((pos, raw_len), rest, (req_fixed, avail, max_hash))
-}
-
-pub(super) fn pack_reduce_inputs(
-    (seen, seen_pos): (&[String], usize),
-    (aliases, alias_pos): (&[KvEntry], usize),
-    (index, cursor): (&HistoryIndex, CompactLookupCursor<'_>),
-    (avail, hash_cap, hashing_done): (usize, usize, bool),
-    metrics: &mut HistoryMetrics,
-) -> ReducePick {
-    let has_inputs =
-        seen_pos < seen.len() || alias_pos < aliases.len() || cursor.pos < cursor.item_refs.len();
-    let req_room = avail.saturating_sub(MIN_PAGE_ROOM);
-    let (b_seen, n_seen, u_s) = pack_str_batch(seen, seen_pos, req_room);
-    let ab = pack_kv_batch(aliases, alias_pos, req_room.saturating_sub(u_s));
-    let ib = pack_compact_item_meta_batch(
-        index,
-        cursor,
-        req_room.saturating_sub(u_s).saturating_sub(ab.used),
-        metrics,
-    );
-    if ib.failed {
-        return ReducePick::Failed;
-    }
-    if has_inputs && n_seen == seen_pos && ab.next == alias_pos && ib.next == cursor.pos {
-        return if req_room < MIN_LARGE_KEY_ROOM {
-            ReducePick::Pending
-        } else {
-            ReducePick::Failed
-        };
-    }
-    let input_edge =
-        if n_seen < seen.len() || ab.next < aliases.len() || ib.next < cursor.item_refs.len() {
-            InputEdge::More
-        } else {
-            InputEdge::Done
-        };
-    if input_edge == InputEdge::Done && !hashing_done && hash_cap < 4 {
-        return ReducePick::Pending;
-    }
-    let max_bytes = avail.saturating_sub(u_s.saturating_add(ab.used).saturating_add(ib.used));
-    if max_bytes < MIN_PAGE_ROOM {
-        return ReducePick::Pending;
-    }
-    ReducePick::Ready(ReduceBatch {
-        seen: b_seen,
-        aliases: ab.map,
-        owner_pool: ib.owner_pool,
-        item_meta: ib.item_meta,
-        next_seen: n_seen,
-        next_alias: ab.next,
-        next_item_ref: ib.next,
-        input_edge,
-        hashing_done,
-        hash_cap,
-        max_bytes,
-    })
-}
-
-pub(super) fn pack_items_inputs(
-    (seen, seen_pos): (&[String], usize),
-    (aliases, alias_pos): (&[KvEntry], usize),
-    avail: usize,
-) -> ItemsPick {
-    let has_inputs = seen_pos < seen.len() || alias_pos < aliases.len();
-    let req_room = avail.saturating_sub(MIN_PAGE_ROOM);
-    let (b_seen, next_seen, u_s) = pack_str_batch(seen, seen_pos, req_room);
-    let ab = pack_kv_batch(aliases, alias_pos, req_room.saturating_sub(u_s));
-    if has_inputs && next_seen == seen_pos && ab.next == alias_pos {
-        return if req_room < MIN_LARGE_KEY_ROOM {
-            ItemsPick::Pending
-        } else {
-            ItemsPick::Failed
-        };
-    }
-    let max_bytes = avail.saturating_sub(u_s.saturating_add(ab.used));
-    if max_bytes < MIN_PAGE_ROOM {
-        return ItemsPick::Pending;
-    }
-    let input_edge = if next_seen < seen.len() || ab.next < aliases.len() {
-        InputEdge::More
-    } else {
-        InputEdge::Done
-    };
-    ItemsPick::Ready(ItemsBatch {
-        seen: b_seen,
-        aliases: ab.map,
-        next_seen,
-        next_alias: ab.next,
-        input_edge,
-        max_bytes,
-    })
 }
 
 pub(super) fn exact_req_cap(route_meta: RouteMeta<'_>, transcript: &str, req: &Value) -> usize {
@@ -629,12 +542,6 @@ pub(super) struct KeysPage {
     pub(super) done: KeysDone,
 }
 
-pub(super) struct KvBatch {
-    pub(super) map: Map<String, Value>,
-    pub(super) next: usize,
-    pub(super) used: usize,
-}
-
 fn json_char_escaped_len(ch: char) -> usize {
     match ch {
         '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
@@ -821,35 +728,17 @@ pub(super) fn pack_str_batch(
     (out, idx, used)
 }
 
-pub(super) fn pack_kv_batch(list: &[(String, Value)], pos: usize, room: usize) -> KvBatch {
-    let mut map = Map::new();
-    let mut next = pos;
-    let mut used = 0_usize;
-    while let Some((k, v)) = list.get(next) {
-        let cost = json_str_utf8_bytes(k)
-            .saturating_add(json_value_utf8_bytes(v))
-            .saturating_add(2);
-        if used.saturating_add(cost) > room {
-            break;
-        }
-        map.insert(k.clone(), v.clone());
-        used = used.saturating_add(cost);
-        next = next.saturating_add(1);
-    }
-    KvBatch { map, next, used }
-}
-
 pub(super) fn apply_pull_chunk(
     items: &mut [Option<PullItemBuilder>],
     raw: Value,
-    str_pool: &[Arc<str>],
+    (str_pool, pinned): PoolRef<'_>,
 ) -> Option<()> {
     let Value::Object(mut obj) = raw else {
         return None;
     };
     let idx = usize::try_from(json_u64(obj.get("index")?)?).ok()?;
     let role = CompactRole::from_name(obj.get("role")?.as_str()?)?;
-    let id = parse_pull_chunk_id(&obj, role, str_pool)?;
+    let id = parse_pull_chunk_id(&obj, role, str_pool, pinned)?;
     let order = json_u64(obj.get("order")?)?;
     let revision = json_u64(obj.get("revision")?)?;
     let Value::String(text) = obj.remove("text")? else {
@@ -914,7 +803,7 @@ pub(super) fn finalize_pulled_items(
 
 pub(super) fn merge_delta_fields(
     out: &Value,
-    str_pool: &mut Vec<Arc<str>>,
+    (str_pool, pinned): PoolMut<'_>,
     delta: &mut AccumDelta,
 ) -> Option<usize> {
     let mut added = 0_usize;
@@ -931,6 +820,12 @@ pub(super) fn merge_delta_fields(
         delta.seen_delta.extend(list);
         delta.hashing_done = true;
     }
+    if let Some(v) = out.get("aliasDeltaCompact") {
+        let list = read_compact_alias_deltas(v, str_pool, pinned)?;
+        added = added.saturating_add(list.len());
+        delta.alias_delta.extend(list);
+        delta.hashing_done = true;
+    }
     if let Some(v) = out.get("aliasDelta") {
         let list = read_alias_delta(v)?;
         added = added.saturating_add(list.len());
@@ -938,7 +833,7 @@ pub(super) fn merge_delta_fields(
         delta.hashing_done = true;
     }
     if let Some(v) = out.get("itemDeltaCompact") {
-        let list = read_compact_item_deltas(v, str_pool.len())?;
+        let list = read_compact_item_deltas(v, str_pool.len(), pinned.len())?;
         added = added.saturating_add(list.len());
         delta.item_delta_compact.extend(list);
         delta.hashing_done = true;

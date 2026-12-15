@@ -5,13 +5,16 @@ use super::conversation_budget::TurnBudget;
 use super::conversation_budget::observe;
 use super::conversation_endpoint::{Page, Paged, Upserts, WitnessStatus};
 use super::conversation_history::Route;
+use super::conversation_history_batch::{
+    DeferredSuffix, OpenState, fold_one_item_id, read_or_take_deferred, validate_fold_item_ids,
+};
 use super::conversation_history_compact::{
     CompactHistoryItem, CompactItemId, MAX_PENDING_ITEMS, PendingItem, fold_compact_items,
-    fold_one_compact_item, pop_bounded_pending, validate_fold_compact_items,
+    pop_bounded_pending, validate_fold_compact_items,
 };
 use super::conversation_history_index::{
     ChunkStep, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, VerifyOutcome, VerifyPass,
-    WatchMode, WatchSource, digest_hex, read_chunk_step,
+    WatchMode, WatchSource, digest_hex,
 };
 pub(super) use super::conversation_history_index::{
     IncompleteRecheck, IncompleteWitness, PageCursor, PrefixCheck, RebuildMode, SeedPhase,
@@ -40,16 +43,6 @@ pub(super) const UPSERT_TURN_ITEMS: usize = 16;
 enum TailCheckMode {
     OnStampChange,
     ForceHash,
-}
-
-pub(super) struct OpenState {
-    pub(super) high_water: u64,
-    pub(super) read_offset: u64,
-    pub(super) request: String,
-    pub(super) verify: Option<VerifyPass>,
-    pub(super) spill: Option<LineSpill>,
-    pub(super) pending_reduce: Option<ChunkReducerPass>,
-    pub(super) page_builder: Option<PageBuilder>,
 }
 
 pub(super) enum StreamPhase {
@@ -99,6 +92,7 @@ pub(super) struct Stream {
     pub(super) index: HistoryIndex,
     pub(super) index_ready: bool,
     pub(super) items: Vec<Arc<CompactHistoryItem>>,
+    pub(super) item_ids: Vec<CompactItemId>,
     pub(super) pending: VecDeque<PendingItem>,
     pub(super) sent: u64,
     pub(super) log: VecDeque<(CompactItemId, usize)>,
@@ -106,6 +100,7 @@ pub(super) struct Stream {
     pub(super) page_builder: Option<PageBuilder>,
     pub(super) prefix_verify: Option<VerifyPass>,
     pub(super) tail_spill: Option<LineSpill>,
+    pub(super) tail_deferred: Option<Box<DeferredSuffix>>,
     pub(super) tail_reduce: Option<ChunkReducerPass>,
     pub(super) stages: StageTracker,
     pub(super) idle: u32,
@@ -113,20 +108,6 @@ pub(super) struct Stream {
     periodic_mode: PeriodicMode,
     pub(super) touched: u64,
     pub(super) phase: StreamPhase,
-}
-
-impl OpenState {
-    const fn new(high_water: u64, request: String) -> Self {
-        Self {
-            high_water,
-            read_offset: 0,
-            request,
-            verify: None,
-            spill: None,
-            pending_reduce: None,
-            page_builder: None,
-        }
-    }
 }
 
 impl Stream {
@@ -177,6 +158,7 @@ impl Stream {
             index: HistoryIndex::default(),
             index_ready: false,
             items: Vec::new(),
+            item_ids: Vec::new(),
             pending: VecDeque::new(),
             sent: 0,
             log: VecDeque::new(),
@@ -184,6 +166,7 @@ impl Stream {
             page_builder: None,
             prefix_verify: None,
             tail_spill: None,
+            tail_deferred: None,
             tail_reduce: None,
             stages,
             idle: 0,
@@ -254,6 +237,7 @@ impl Stream {
         ) || !self.pending.is_empty()
             || self.prefix_verify.is_some()
             || self.tail_spill.is_some()
+            || self.tail_deferred.is_some()
             || self.tail_reduce.is_some()
             || self.recheck_incomplete == IncompleteRecheck::Pending
             || self.watch_is_dirty()
@@ -295,17 +279,26 @@ impl Stream {
             PageBuildStep::Impossible => {
                 self.page_cursor = None;
                 self.page_builder = None;
+                self.release_snapshot_bodies();
                 Paged::Unavailable
             }
             PageBuildStep::Ready { page, next_index } => {
                 if page.complete {
                     self.page_cursor = None;
                     self.page_builder = None;
+                    self.release_snapshot_bodies();
                 } else {
                     self.advance_next_page_cursor(next_index, &page.cursor);
                 }
                 Paged::Ready(page)
             }
+        }
+    }
+
+    pub(super) fn release_snapshot_bodies(&mut self) {
+        if !self.items.is_empty() {
+            self.items.clear();
+            self.items.shrink_to_fit();
         }
     }
 
@@ -326,11 +319,14 @@ impl Stream {
         self.owner = None;
         self.watch = None;
         self.touched = touched;
-        self.items.clear();
+        self.release_snapshot_bodies();
+        self.item_ids.clear();
+        self.item_ids.shrink_to_fit();
         self.page_cursor = None;
         self.page_builder = None;
         self.prefix_verify = None;
         self.tail_spill = None;
+        self.tail_deferred = None;
         self.tail_reduce = None;
         self.pending.clear();
         self.index.clear_metadata();
@@ -347,6 +343,13 @@ impl Stream {
             .is_some_and(|sp| !sp.matches(verified, self.committed_end))
         {
             self.tail_spill = None;
+        }
+        if self
+            .tail_deferred
+            .as_ref()
+            .is_some_and(|def| !def.matches(verified, self.committed_end))
+        {
+            self.tail_deferred = None;
         }
         if verified != self.validated_stamp {
             self.tail_reduce = None;
@@ -452,7 +455,7 @@ impl Stream {
             }
             StampCheck::Failed => return OpenStep::Failed,
         }
-        if o.pending_reduce.is_some() || o.read_offset < o.high_water {
+        if o.pending_reduce.is_some() || o.deferred.is_some() || o.read_offset < o.high_water {
             match self.advance_open_chunk(world, &mut o, budget, metrics) {
                 Some(true) => {
                     self.phase = StreamPhase::Opening(o);
@@ -465,74 +468,22 @@ impl Stream {
         self.finish_open(binding, o, budget, metrics)
     }
 
-    fn step_open_verify(
-        &mut self,
-        o: &mut OpenState,
-        mut pass: VerifyPass,
-        budget: &mut TurnBudget,
-        metrics: &mut HistoryMetrics,
-    ) -> StampCheck {
-        match pass.step(
-            &self.at,
-            self.file_id,
-            &self.prefix_digest,
-            (budget, metrics),
-        ) {
-            VerifyOutcome::Pending => {
-                o.verify = Some(pass);
-                StampCheck::Pending
-            }
-            VerifyOutcome::Verified(ok) => {
-                self.validated_stamp = ok;
-                o.high_water = o.high_water.min(ok.size());
-                StampCheck::Pending
-            }
-            VerifyOutcome::Failed => StampCheck::Failed,
-        }
-    }
-
     fn reconcile_open_stamp(
         &mut self,
         o: &mut OpenState,
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
     ) -> StampCheck {
-        if let Some(pass) = o.verify.take() {
-            return self.step_open_verify(o, pass, budget, metrics);
-        }
-        let Some(cur) = self.at.stamp() else {
-            return StampCheck::Failed;
-        };
-        if cur.id() != self.file_id || cur.size() < o.read_offset || cur.size() > MAX_BYTES {
-            return StampCheck::Failed;
-        }
-        if cur == self.validated_stamp {
-            return StampCheck::Clean;
-        }
-        o.spill = None;
-        o.pending_reduce = None;
-        if o.read_offset == 0 {
-            self.validated_stamp = cur;
-            o.high_water = o.high_water.min(cur.size());
-            return StampCheck::Clean;
-        }
-        let pass = VerifyPass::new(cur, o.read_offset);
-        self.step_open_verify(o, pass, budget, metrics)
+        o.reconcile_stamp(
+            &self.at,
+            (self.file_id, &self.prefix_digest),
+            &mut self.validated_stamp,
+            (budget, metrics),
+        )
     }
 
     fn handle_open_stamp_change(&mut self, o: &mut OpenState, stamp: FileStamp) -> Option<bool> {
-        o.spill = None;
-        o.pending_reduce = None;
-        if stamp.id() != self.file_id || stamp.size() < o.read_offset || stamp.size() > MAX_BYTES {
-            return None;
-        }
-        if o.read_offset > 0 {
-            o.verify = Some(VerifyPass::new(stamp, o.read_offset));
-            return Some(true);
-        }
-        self.validated_stamp = stamp;
-        o.high_water = o.high_water.min(stamp.size());
-        Some(true)
+        o.handle_stamp_change(self.file_id, &mut self.validated_stamp, stamp)
     }
 
     fn commit_open_reduced(&mut self, o: &mut OpenState, red: ReducedChunk) -> Option<bool> {
@@ -541,6 +492,7 @@ impl Stream {
         fold_compact_items(&mut self.items, changes, &mut self.index.interner)?;
         self.prefix_hasher = cl.new_hasher;
         o.read_offset = cl.new_end;
+        o.deferred = cl.deferred;
         self.committed_end = cl.new_end;
         self.prefix_digest = digest_hex(&self.prefix_hasher);
         self.incomplete = cl.trailing_incomplete.map(|end| IncompleteWitness {
@@ -551,7 +503,7 @@ impl Stream {
         if observe::tracking_rust_peaks() {
             observe::record_rust_stream_peak(self.retained_bytes());
         }
-        Some(cl.has_more_before_limit)
+        Some(cl.has_more_before_limit || o.deferred.is_some())
     }
 
     fn step_open_reduce(
@@ -586,11 +538,11 @@ impl Stream {
         if let Some(pass) = o.pending_reduce.take() {
             return self.step_open_reduce(world, o, pass, (budget, metrics));
         }
-        match read_chunk_step(
+        match read_or_take_deferred(
             &self.at,
             (self.file_id, self.validated_stamp),
             (o.read_offset, o.high_water),
-            (&mut o.spill, &self.prefix_hasher),
+            (&mut o.deferred, &mut o.spill, &self.prefix_hasher),
             (budget, metrics),
         ) {
             ChunkStep::BudgetExhausted | ChunkStep::Spilled => Some(true),
@@ -605,7 +557,7 @@ impl Stream {
                 }
                 let owner_id = self.owner.map_or(0, |id| id.0);
                 let pass = ChunkReducerPass::new(
-                    cl,
+                    *cl,
                     &self.index,
                     (owner_id, self.seat.clone()),
                     self.stages.clone(),
@@ -649,9 +601,11 @@ impl Stream {
                 };
                 self.sent = sent;
                 self.index_ready = true;
+                self.item_ids = self.items.iter().map(|i| i.id.clone()).collect();
                 if first.complete {
                     self.page_cursor = None;
                     self.page_builder = None;
+                    self.release_snapshot_bodies();
                 } else {
                     self.install_open_page_builder(
                         o.page_builder.take(),
@@ -742,12 +696,14 @@ impl Stream {
         !self.pending.is_empty()
             || self.validated_stamp.size() > self.known_end()
             || self.tail_spill.is_some()
+            || self.tail_deferred.is_some()
             || self.tail_reduce.is_some()
             || self.recheck_incomplete == IncompleteRecheck::Pending
     }
 
     fn handle_tail_stamp_change(&mut self, stamp: FileStamp) -> Option<()> {
         self.tail_spill = None;
+        self.tail_deferred = None;
         self.tail_reduce = None;
         if stamp.id() != self.file_id
             || stamp.size() < self.committed_end
@@ -775,6 +731,7 @@ impl Stream {
     ) -> Option<Upserts> {
         self.page_cursor = None;
         self.page_builder = None;
+        self.release_snapshot_bodies();
         if self.prefix_verify.is_some() {
             let cur = self.at.stamp()?;
             if cur.id() != self.file_id || cur.size() < self.committed_end || cur.size() > MAX_BYTES
@@ -801,6 +758,7 @@ impl Stream {
         let woke = self.take_dirty();
         let draining = self.validated_stamp.size() > self.known_end()
             || self.tail_spill.is_some()
+            || self.tail_deferred.is_some()
             || self.tail_reduce.is_some();
         let stamp_moved = self.at.stamp().is_none_or(|st| st != self.validated_stamp);
         let periodic = self.periodic_poll_due() && !draining;
@@ -848,6 +806,7 @@ impl Stream {
             }
             let need_tail = self.validated_stamp.size() > self.known_end()
                 || self.tail_spill.is_some()
+                || self.tail_deferred.is_some()
                 || self.recheck_incomplete == IncompleteRecheck::Pending
                 || (self.incomplete.is_some()
                     && self.validated_stamp.size() > self.committed_end
@@ -879,6 +838,7 @@ impl Stream {
         if cur != self.validated_stamp {
             self.tail_reduce = None;
             self.tail_spill = None;
+            self.tail_deferred = None;
             return match self.verify_prefix_cut(cur, budget, metrics) {
                 VerifyOutcome::Pending | VerifyOutcome::Verified(_) => Some(()),
                 VerifyOutcome::Failed => None,
@@ -912,7 +872,7 @@ impl Stream {
     }
 
     fn commit_tail_reduced(&mut self, red: ReducedChunk) -> Option<()> {
-        validate_fold_compact_items(&self.items, &red.changes)?;
+        validate_fold_item_ids(&self.item_ids, &red.changes)?;
         if self.pending.len().saturating_add(red.changes.len()) > MAX_PENDING_ITEMS {
             return None;
         }
@@ -920,7 +880,7 @@ impl Stream {
         for item in changes {
             let shared = item.re_intern_id(&mut self.index.interner);
             let id = shared.id.clone();
-            let order = fold_one_compact_item(&mut self.items, Arc::clone(&shared))?;
+            let order = fold_one_item_id(&mut self.item_ids, id.clone(), shared.order)?;
             self.sent = self.sent.saturating_add(1);
             self.log.push_back((id, order));
             self.pending.push_back((self.sent, shared));
@@ -928,6 +888,7 @@ impl Stream {
         self.log.drain(..self.log.len().saturating_sub(MAX_LOG));
         self.prefix_hasher = cl.new_hasher;
         self.committed_end = cl.new_end;
+        self.tail_deferred = cl.deferred;
         self.prefix_digest = digest_hex(&self.prefix_hasher);
         self.incomplete = cl.trailing_incomplete.map(|end| IncompleteWitness {
             end,
@@ -948,15 +909,19 @@ impl Stream {
         metrics: &mut HistoryMetrics,
     ) -> Option<()> {
         let limit = self.validated_stamp.size();
-        if limit <= self.committed_end {
+        if limit <= self.committed_end && self.tail_deferred.is_none() {
             self.incomplete = None;
             return Some(());
         }
-        match read_chunk_step(
+        match read_or_take_deferred(
             &self.at,
             (self.file_id, self.validated_stamp),
             (self.committed_end, limit),
-            (&mut self.tail_spill, &self.prefix_hasher),
+            (
+                &mut self.tail_deferred,
+                &mut self.tail_spill,
+                &self.prefix_hasher,
+            ),
             (budget, metrics),
         ) {
             ChunkStep::BudgetExhausted => {
@@ -975,7 +940,7 @@ impl Stream {
                 }
                 let owner_id = self.owner.map_or(0, |id| id.0);
                 let pass = ChunkReducerPass::new(
-                    cl,
+                    *cl,
                     &self.index,
                     (owner_id, self.seat.clone()),
                     self.stages.clone(),

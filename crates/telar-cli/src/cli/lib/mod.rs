@@ -45,6 +45,7 @@ mod conversation_encoding_test;
 mod conversation_endpoint;
 mod conversation_focus;
 mod conversation_history;
+mod conversation_history_batch;
 #[cfg(test)]
 mod conversation_history_budget_test;
 mod conversation_history_compact;

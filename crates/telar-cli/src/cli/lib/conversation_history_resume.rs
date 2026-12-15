@@ -4,13 +4,16 @@ use super::conversation_budget::TurnBudget;
 #[cfg(test)]
 use super::conversation_budget::observe;
 use super::conversation_endpoint::Page;
+use super::conversation_history_batch::{
+    DeferredSuffix, fold_item_ids, read_or_take_deferred, validate_fold_item_ids,
+};
 use super::conversation_history_compact::{
     CompactHistoryItem, CompactItemId, fold_compact_items, fold_one_compact_item,
     validate_fold_compact_items,
 };
 use super::conversation_history_index::{
     ChunkStep, HASH_CHUNK_BYTES, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, PAGE_BYTES,
-    PageEnd, VerifyOutcome, VerifyPass, digest_hex, hash_update, read_chunk_step,
+    PageEnd, VerifyOutcome, VerifyPass, digest_hex, hash_update,
 };
 use super::conversation_history_reduce::{ChunkReducerPass, ReduceStep, ReducedChunk};
 use super::conversation_history_state::{
@@ -54,6 +57,7 @@ pub(super) struct ResumeState {
     pub(super) validated_stamp: FileStamp,
     pub(super) verify: Option<VerifyPass>,
     pub(super) spill: Option<LineSpill>,
+    pub(super) deferred: Option<Box<DeferredSuffix>>,
     pub(super) pending_reduce: Option<ChunkReducerPass>,
     pub(super) incomplete: Option<IncompleteWitness>,
 }
@@ -63,8 +67,9 @@ pub(super) struct RebuildState {
     pub(super) target_prefix: u64,
     pub(super) verify_hasher: Sha256,
     pub(super) staged_index: HistoryIndex,
-    pub(super) staged_items: Vec<Arc<CompactHistoryItem>>,
+    pub(super) staged_item_ids: Vec<CompactItemId>,
     pub(super) spill: Option<LineSpill>,
+    pub(super) deferred: Option<Box<DeferredSuffix>>,
     pub(super) pending_reduce: Option<ChunkReducerPass>,
 }
 
@@ -137,6 +142,7 @@ fn build_resume_state(
         validated_stamp: stamp,
         verify: None,
         spill: None,
+        deferred: None,
         pending_reduce: None,
         incomplete: None,
     })
@@ -200,7 +206,7 @@ pub(super) fn step_resume(
     if r.active_encode.is_some() || !r.suffix_encode_queue.is_empty() {
         return step_resume_suffix_encode_phase(s, r, (budget, metrics), touched);
     }
-    if r.pending_reduce.is_some() || r.scan_offset < r.high_water {
+    if r.pending_reduce.is_some() || r.deferred.is_some() || r.scan_offset < r.high_water {
         return step_resume_suffix_phase(s, r, world, (budget, metrics), touched);
     }
     finish_resume(s, r, budget, metrics, touched)
@@ -234,7 +240,7 @@ fn step_resume_seed_phase(
             s.phase = StreamPhase::Resuming(r);
             ResumeStep::Pending
         }
-        SeedStep::Done if r.scan_offset < r.high_water => {
+        SeedStep::Done if r.deferred.is_some() || r.scan_offset < r.high_water => {
             s.phase = StreamPhase::Resuming(r);
             ResumeStep::Pending
         }
@@ -254,7 +260,7 @@ fn step_resume_suffix_encode_phase(
             s.phase = StreamPhase::Resuming(r);
             ResumeStep::Pending
         }
-        SeedStep::Done if r.scan_offset < r.high_water => {
+        SeedStep::Done if r.deferred.is_some() || r.scan_offset < r.high_water => {
             s.phase = StreamPhase::Resuming(r);
             ResumeStep::Pending
         }
@@ -331,6 +337,7 @@ fn reconcile_resume_stamp(
         return StampCheck::Clean;
     }
     r.spill = None;
+    r.deferred = None;
     r.pending_reduce = None;
     if r.scan_offset == 0 {
         r.validated_stamp = cur;
@@ -417,7 +424,8 @@ fn step_resume_prefix_reduce(
             fold_compact_items(&mut r.staged_items, changes, &mut r.staged_index.interner)?;
             r.verify_hasher = cl.new_hasher;
             r.scan_offset = cl.new_end;
-            Some(false)
+            r.deferred = cl.deferred;
+            Some(r.deferred.is_some())
         }
         ReduceStep::Failed => None,
     }
@@ -432,11 +440,11 @@ fn read_resume_prefix_rebuild(
     if let Some(pass) = r.pending_reduce.take() {
         return step_resume_prefix_reduce(s, r, world, pass, (budget, metrics));
     }
-    match read_chunk_step(
+    match read_or_take_deferred(
         &s.at,
         (s.file_id, r.validated_stamp),
         (r.scan_offset, r.target_prefix),
-        (&mut r.spill, &r.verify_hasher),
+        (&mut r.deferred, &mut r.spill, &r.verify_hasher),
         (budget, metrics),
     ) {
         ChunkStep::BudgetExhausted | ChunkStep::Spilled => Some(true),
@@ -446,7 +454,7 @@ fn read_resume_prefix_rebuild(
         },
         ChunkStep::Lines(cl) => {
             let pass = ChunkReducerPass::new(
-                cl,
+                *cl,
                 &r.staged_index,
                 (r.owner.0, s.seat.clone()),
                 s.stages.clone(),
@@ -469,7 +477,7 @@ fn step_resume_prefix(
     } else {
         step_resume_hash_chunk(s, r, budget, metrics)?
     };
-    if pending || r.scan_offset < r.target_prefix {
+    if pending || r.deferred.is_some() || r.scan_offset < r.target_prefix {
         return Some(true);
     }
     if digest_hex(&r.verify_hasher) != s.prefix_digest {
@@ -617,6 +625,11 @@ fn commit_resume_suffix_reduced(
     if validate_fold_compact_items(&r.staged_items, &red.changes).is_none() {
         return SuffixStep::Failed;
     }
+    let max_log_u64 = u64::try_from(MAX_LOG).unwrap_or(u64::MAX);
+    let add = u64::try_from(red.changes.len()).unwrap_or(u64::MAX);
+    if r.staged_sent.saturating_add(add).saturating_sub(r.from_off) > max_log_u64 {
+        return SuffixStep::Overflow;
+    }
     let Some((cl, changes)) = red.commit_index(&mut r.staged_index) else {
         return SuffixStep::Failed;
     };
@@ -627,6 +640,7 @@ fn commit_resume_suffix_reduced(
     }
     r.verify_hasher = cl.new_hasher;
     r.scan_offset = cl.new_end;
+    r.deferred = cl.deferred;
     r.incomplete = cl.trailing_incomplete.map(|end| IncompleteWitness {
         end,
         stamp: cl.stamp,
@@ -636,7 +650,7 @@ fn commit_resume_suffix_reduced(
         SeedStep::Overflow => SuffixStep::Overflow,
         SeedStep::Failed => SuffixStep::Failed,
         SeedStep::Done => {
-            if cl.has_more_before_limit {
+            if cl.has_more_before_limit || r.deferred.is_some() {
                 SuffixStep::More
             } else {
                 SuffixStep::Done
@@ -669,6 +683,7 @@ fn step_resume_suffix_reduce(
 
 fn handle_resume_stamp_change(s: &Stream, r: &mut ResumeState, stamp: FileStamp) -> SuffixStep {
     r.spill = None;
+    r.deferred = None;
     r.pending_reduce = None;
     if stamp.id() != s.file_id || stamp.size() < r.scan_offset || stamp.size() > MAX_BYTES {
         return SuffixStep::Failed;
@@ -692,11 +707,11 @@ fn step_resume_suffix(
     if let Some(pass) = r.pending_reduce.take() {
         return step_resume_suffix_reduce(s, r, world, pass, (budget, metrics));
     }
-    match read_chunk_step(
+    match read_or_take_deferred(
         &s.at,
         (s.file_id, r.validated_stamp),
         (r.scan_offset, r.high_water),
-        (&mut r.spill, &r.verify_hasher),
+        (&mut r.deferred, &mut r.spill, &r.verify_hasher),
         (budget, metrics),
     ) {
         ChunkStep::BudgetExhausted | ChunkStep::Spilled => SuffixStep::More,
@@ -710,7 +725,7 @@ fn step_resume_suffix(
                 return handle_resume_stamp_change(s, r, cl.stamp);
             }
             let pass = ChunkReducerPass::new(
-                cl,
+                *cl,
                 &r.staged_index,
                 (r.owner.0, s.seat.clone()),
                 s.stages.clone(),
@@ -752,7 +767,9 @@ fn finish_resume(
     };
     s.index = r.staged_index;
     s.index_ready = r.rebuild == RebuildMode::RebuildIndex;
-    s.items = r.staged_items;
+    s.item_ids = r.staged_items.iter().map(|i| i.id.clone()).collect();
+    s.release_snapshot_bodies();
+    s.tail_deferred = None;
     s.log = r.staged_log;
     s.sent = r.staged_sent;
     s.committed_end = r.scan_offset;
@@ -808,8 +825,9 @@ pub(super) fn start_rebuild_for_tail(s: &mut Stream) {
         target_prefix: s.committed_end,
         verify_hasher: Sha256::new(),
         staged_index: HistoryIndex::default(),
-        staged_items: Vec::new(),
+        staged_item_ids: Vec::new(),
         spill: None,
+        deferred: None,
         pending_reduce: None,
     }));
 }
@@ -832,11 +850,16 @@ fn step_rebuild_reduce(
             Some(())
         }
         ReduceStep::Done(red) => {
-            validate_fold_compact_items(&rb.staged_items, &red.changes)?;
+            validate_fold_item_ids(&rb.staged_item_ids, &red.changes)?;
             let (cl, changes) = red.commit_index(&mut rb.staged_index)?;
-            fold_compact_items(&mut rb.staged_items, changes, &mut rb.staged_index.interner)?;
+            fold_item_ids(
+                &mut rb.staged_item_ids,
+                changes,
+                &mut rb.staged_index.interner,
+            )?;
             rb.verify_hasher = cl.new_hasher;
             rb.scan_offset = cl.new_end;
+            rb.deferred = cl.deferred;
             Some(())
         }
         ReduceStep::Failed => None,
@@ -853,16 +876,17 @@ fn apply_rebuild_chunk(
     if let Some(pass) = rb.pending_reduce.take() {
         return step_rebuild_reduce(s, rb, world, pass, (budget, metrics));
     }
-    match read_chunk_step(
+    match read_or_take_deferred(
         &s.at,
         (s.file_id, s.validated_stamp),
         (rb.scan_offset, rb.target_prefix),
-        (&mut rb.spill, &rb.verify_hasher),
+        (&mut rb.deferred, &mut rb.spill, &rb.verify_hasher),
         (budget, metrics),
     ) {
         ChunkStep::BudgetExhausted | ChunkStep::Spilled => Some(()),
         ChunkStep::StampChanged(stamp) => {
             rb.spill = None;
+            rb.deferred = None;
             rb.pending_reduce = None;
             if stamp.id() != s.file_id || stamp.size() < s.committed_end || stamp.size() > MAX_BYTES
             {
@@ -874,7 +898,7 @@ fn apply_rebuild_chunk(
         ChunkStep::Lines(cl) => {
             let owner_id = s.owner.map_or(0, |id| id.0);
             let pass = ChunkReducerPass::new(
-                cl,
+                *cl,
                 &rb.staged_index,
                 (owner_id, s.seat.clone()),
                 s.stages.clone(),
@@ -900,6 +924,7 @@ pub(super) fn step_rebuild_for_tail(
     }
     if cur != s.validated_stamp && s.committed_end > 0 {
         rb.spill = None;
+        rb.deferred = None;
         rb.pending_reduce = None;
         s.phase = StreamPhase::Rebuilding(rb);
         match s.verify_prefix_cut(cur, budget, metrics) {
@@ -908,7 +933,7 @@ pub(super) fn step_rebuild_for_tail(
         }
     }
     apply_rebuild_chunk(s, &mut rb, world, budget, metrics)?;
-    if rb.scan_offset < rb.target_prefix {
+    if rb.deferred.is_some() || rb.scan_offset < rb.target_prefix {
         s.phase = StreamPhase::Rebuilding(rb);
         return Some(());
     }
@@ -916,7 +941,8 @@ pub(super) fn step_rebuild_for_tail(
         return None;
     }
     s.index = rb.staged_index;
-    s.items = rb.staged_items;
+    s.item_ids = rb.staged_item_ids;
+    s.release_snapshot_bodies();
     s.index_ready = true;
     s.phase = StreamPhase::Live;
     Some(())

@@ -1,24 +1,38 @@
 import type { ConversationItem } from "../conversation.js";
 import {
+  type AliasHandleTuple,
+  type ClaudeChangeChunk,
   type ClaudeItemMeta,
   type CompactAnchor,
   type CompactItemMeta,
   type CompactItemMetaTuple,
+  type CompactItemRefTuple,
+  type DigestWords,
   type HashAllowance,
+  type LocalExtLinkTuple,
   MAX_CHUNK_KEYS,
   MAX_KEY_BYTES,
+  REPLAY_DELTA,
+  REPLAY_SEEN,
+  STAGED_CHUNKS,
   type StagedChunk,
   type StagedParsedRow,
   aliasRef,
   aliasValueRef,
-  expandAlias,
+  canonicalHandle,
+  decodeTaggedHandle,
   digestWordsEqual,
+  encodeTaggedHandle,
   finishDigestWords,
-  formatAnchor,
+  flushNewPoolEntries,
+  handleByteLen,
   internStagedStr,
   newDigest,
   parseDigestHex,
+  prefixTagCode,
+  prefixTagName,
   roleCode,
+  sliceJsonBounded,
   sliceUtf8Bounded,
   splitAnchor,
   updateDigestBounded,
@@ -68,72 +82,137 @@ export function resolveRowAnchor(
   return anchor;
 }
 
-const resolveStagedRowAnchor = (
+const resolveStagedAnchorHandles = (
   st: StagedChunk,
   r: StagedParsedRow,
   aliases: Map<number, number>,
   aliasDelta?: (readonly [number, number])[],
-): string | undefined => {
-  const uuid = r.uuidId >= 0 ? st.strPool[r.uuidId] : undefined;
-  const primary = r.primaryId >= 0 ? st.strPool[r.primaryId] : undefined;
-  let failed = false;
-  const table = {
-    get(key: string) {
-      const k = aliasRef(st, key, false);
-      const ref = k === undefined ? undefined : aliases.get(k);
-      return ref === undefined ? undefined : expandAlias(st, ref);
-    },
-    set(key: string, value: string) {
-      const k = aliasRef(st, key, true);
-      const v = aliasValueRef(st, value);
-      if (k === undefined || v === undefined) {
-        failed = true;
-        return;
-      }
+): CompactAnchor | null | undefined => {
+  if (r.role !== "assistant") {
+    const uH = r.uuidId >= 0 ? canonicalHandle(st, r.uuidId) : internStagedStr(st, "");
+    return uH === undefined ? undefined : (["u", uH] as const);
+  }
+  const uH = r.uuidId >= 0 ? canonicalHandle(st, r.uuidId) : undefined;
+  const pH = r.primaryId >= 0 ? canonicalHandle(st, r.primaryId) : undefined;
+  const ua = uH === undefined ? undefined : aliases.get(encodeTaggedHandle(1, uH));
+  const um = uH === undefined ? undefined : aliases.get(encodeTaggedHandle(2, uH));
+  const ma = pH === undefined ? undefined : aliases.get(encodeTaggedHandle(3, pH));
+  if (pH !== undefined && um !== undefined && um !== encodeTaggedHandle(0, pH)) return undefined;
+  if (ua !== undefined && ma !== undefined && ua !== ma) return undefined;
+  const setAlias = (k: number, v: number) => {
+    if (aliases.get(k) !== v) {
       aliases.set(k, v);
       aliasDelta?.push([k, v]);
-    },
+    }
   };
-  const out = resolveRowAnchor(
-    {
-      line: r.line,
-      role: r.role,
-      uuid,
-      primary,
-      indexed: r.indexed,
-      blocks: r.blocks.length > 0 ? [[0, ""]] : [],
-    },
-    table,
-  );
-  return failed ? undefined : out;
+  if (r.blocks.length === 0) {
+    if (uH !== undefined && pH !== undefined) {
+      const anchorVal = ua ?? ma ?? encodeTaggedHandle(3, pH);
+      setAlias(encodeTaggedHandle(1, uH), anchorVal);
+      setAlias(encodeTaggedHandle(3, pH), anchorVal);
+      setAlias(encodeTaggedHandle(2, uH), encodeTaggedHandle(0, pH));
+    }
+    return null;
+  }
+  const anchorVal =
+    ua ??
+    ma ??
+    (pH !== undefined
+      ? encodeTaggedHandle(3, pH)
+      : uH !== undefined
+        ? encodeTaggedHandle(1, uH)
+        : undefined);
+  if (anchorVal === undefined) return undefined;
+  if (uH !== undefined) setAlias(encodeTaggedHandle(1, uH), anchorVal);
+  if (pH !== undefined) setAlias(encodeTaggedHandle(3, pH), anchorVal);
+  if (uH !== undefined && pH !== undefined)
+    setAlias(encodeTaggedHandle(2, uH), encodeTaggedHandle(0, pH));
+  const [aTag, aH] = decodeTaggedHandle(anchorVal);
+  return [prefixTagName(aTag), aH] as const;
 };
 
-export const collectStagedItemAnchors = (
+const seenInList = (list: readonly DigestWords[], d: DigestWords): boolean => {
+  for (const prev of list) {
+    if (digestWordsEqual(prev, d)) return true;
+  }
+  return false;
+};
+
+const rowFitsBatch = (
   st: StagedChunk,
-  rows: readonly StagedParsedRow[],
-  seen: Set<string>,
-  aliases: Map<number, number>,
-): (CompactAnchor | undefined)[] | undefined => {
-  const anchors: (CompactAnchor | undefined)[] = [];
-  for (const r of rows) {
-    if (r.replayKey !== undefined) {
-      if (seen.has(r.replayKey)) {
-        anchors.push(undefined);
-        continue;
-      }
-      seen.add(r.replayKey);
+  r: StagedParsedRow,
+  anchor: CompactAnchor,
+  batchKeys: Set<string>,
+): readonly string[] | undefined | null => {
+  const [prefix, anchorId] = anchor;
+  const bodyLen = handleByteLen(st, anchorId);
+  if (bodyLen === undefined) return undefined;
+  const anchorLen = prefix === "" ? bodyLen : prefix.length + 1 + bodyLen;
+  const rc = roleCode(r.role);
+  const marginal: string[] = [];
+  const rowSet = new Set<string>();
+  for (const blk of r.blocks) {
+    if (!blk) continue;
+    const keyBytes = r.role.length + 1 + anchorLen + 1 + String(blk[0]).length;
+    if (keyBytes > MAX_KEY_BYTES) return undefined;
+    const ck = `${rc}:${prefix}:${anchorId}:${blk[0]}`;
+    if (!batchKeys.has(ck) && !rowSet.has(ck)) {
+      rowSet.add(ck);
+      marginal.push(ck);
     }
-    const native = resolveStagedRowAnchor(st, r, aliases);
-    if (native === undefined) return undefined;
-    if (native === "") {
+  }
+  if (batchKeys.size + marginal.length > MAX_CHUNK_KEYS) return null;
+  return marginal;
+};
+
+export const planStagedBatch = (
+  st: StagedChunk,
+  rows: StagedParsedRow[],
+): (CompactAnchor | undefined)[] | undefined => {
+  const tentAliases = new Map(st.inAliases);
+  const batchSeen: DigestWords[] = [];
+  const batchKeys = new Set<string>();
+  const anchors: (CompactAnchor | undefined)[] = [];
+  let admittedRows = 0;
+  let sealed = false;
+  for (const r of rows) {
+    if (
+      r.replayDigest !== undefined &&
+      ((r.replayFlags & REPLAY_SEEN) !== 0 || seenInList(batchSeen, r.replayDigest))
+    ) {
       anchors.push(undefined);
+      admittedRows += 1;
       continue;
     }
-    const [prefix, body] = splitAnchor(native);
-    const id = internStagedStr(st, body);
-    if (id === undefined) return undefined;
-    anchors.push([prefix, id]);
+    const rowUpdates: (readonly [number, number])[] = [];
+    const probeAliases = new Map(tentAliases);
+    const resolved = resolveStagedAnchorHandles(st, r, probeAliases, rowUpdates);
+    if (resolved === undefined) return undefined;
+    if (resolved === null) {
+      for (const [k, v] of rowUpdates) tentAliases.set(k, v);
+      if (r.replayDigest !== undefined) batchSeen.push(r.replayDigest);
+      anchors.push(undefined);
+      admittedRows += 1;
+      continue;
+    }
+    const marginal = rowFitsBatch(st, r, resolved, batchKeys);
+    if (marginal === undefined) return undefined;
+    if (marginal === null) {
+      if (admittedRows === 0) return undefined;
+      st.admittedLines = r.line - st.line;
+      st.parsed = rows.slice(0, admittedRows);
+      sealed = true;
+      break;
+    }
+    for (const [k, v] of rowUpdates) tentAliases.set(k, v);
+    for (const ck of marginal) batchKeys.add(ck);
+    if (r.replayDigest !== undefined) batchSeen.push(r.replayDigest);
+    anchors.push(resolved);
+    admittedRows += 1;
   }
+  if (!sealed) st.admittedLines = st.lineCount;
+  st.planned = true;
+  st.keysAlias = [];
   return anchors;
 };
 
@@ -156,6 +235,14 @@ const setInItem = (
   return true;
 };
 
+const rowAlreadySeenInBatch = (rows: readonly StagedParsedRow[], idx: number, d: DigestWords) => {
+  for (let i = 0; i < idx; i += 1) {
+    const prev = rows[i]?.replayDigest;
+    if (prev && digestWordsEqual(prev, d)) return true;
+  }
+  return false;
+};
+
 export const stepStagedReduce = (
   staged: StagedChunk,
   rows: readonly StagedParsedRow[],
@@ -176,45 +263,40 @@ export const stepStagedReduce = (
     const r = rows[staged.hashRow];
     if (!r) break;
     if (!staged.reduceRowReady) {
-      const key = r.replayKey;
-      r.replayKey = undefined;
-      if (key !== undefined) {
-        if (staged.inSeen.has(key)) {
+      if (r.replayDigest !== undefined) {
+        if (
+          (r.replayFlags & REPLAY_SEEN) !== 0 ||
+          rowAlreadySeenInBatch(rows, staged.hashRow, r.replayDigest)
+        ) {
           staged.reduceRowSkipped = true;
           staged.reduceRowReady = true;
         } else {
-          if (staged.hashRow + 1 < rows.length) staged.inSeen.add(key);
-          staged.pendingSeenDelta.push(key);
+          r.replayFlags |= REPLAY_DELTA;
           staged.reduceRowSkipped = false;
         }
       } else {
         staged.reduceRowSkipped = false;
       }
       if (!staged.reduceRowSkipped) {
-        const native = resolveStagedRowAnchor(
+        const resolved = resolveStagedAnchorHandles(
           staged,
           r,
           staged.inAliases,
           staged.pendingAliasDelta,
         );
-        if (native === undefined) return { status: "failed", hashed: allow.used };
-        if (r.blocks.length === 0 || native === "") {
+        if (resolved === undefined) return { status: "failed", hashed: allow.used };
+        if (r.blocks.length === 0 || resolved === null) {
           staged.reduceRowSkipped = true;
         } else {
-          const [prefix, body] = splitAnchor(native);
-          const anchorIdx = internStagedStr(staged, body);
-          const ownerStr = r.uuidId >= 0 ? (staged.strPool[r.uuidId] ?? "") : "";
-          const ownerId = r.uuidId >= 0 ? r.uuidId : internStagedStr(staged, ownerStr);
-          if (anchorIdx === undefined || ownerId === undefined) {
-            return { status: "failed", hashed: allow.used };
-          }
-          staged.reduceRowAnchor = [prefix, anchorIdx];
+          const ownerId =
+            r.uuidId >= 0 ? canonicalHandle(staged, r.uuidId) : internStagedStr(staged, "");
+          if (ownerId === undefined) return { status: "failed", hashed: allow.used };
+          staged.reduceRowAnchor = resolved;
           staged.reduceRowOwnerId = ownerId;
         }
         staged.reduceRowReady = true;
       }
       if (staged.hashRow + 1 === rows.length) {
-        staged.inSeen.clear();
         staged.inAliases.clear();
       }
       if (!withinStagedBudget(staged)) return { status: "failed", hashed: allow.used };
@@ -251,9 +333,11 @@ export const stepStagedReduce = (
     const anchor = staged.reduceRowAnchor;
     if (!anchor) return { status: "failed", hashed: allow.used };
     const [anchorPrefix, anchorIdx] = anchor;
-    const anchorBody = staged.strPool[anchorIdx] ?? "";
-    const fullId = `${r.role}:${formatAnchor(anchorPrefix, anchorBody)}:${slot}`;
-    if (utf8ByteLen(fullId) > MAX_KEY_BYTES) return { status: "failed", hashed: allow.used };
+    const bodyLen = handleByteLen(staged, anchorIdx);
+    if (bodyLen === undefined) return { status: "failed", hashed: allow.used };
+    const anchorLen = anchorPrefix === "" ? bodyLen : anchorPrefix.length + 1 + bodyLen;
+    const fullIdLen = r.role.length + 1 + anchorLen + 1 + String(slot).length;
+    if (fullIdLen > MAX_KEY_BYTES) return { status: "failed", hashed: allow.used };
     const groupKey = `${roleCode(r.role)}:${anchorPrefix}:${anchorIdx}`;
     const slotMap = staged.inItems.get(groupKey);
     const was = slotMap?.get(slot);
@@ -268,7 +352,8 @@ export const stepStagedReduce = (
     if (!was || !digestWordsEqual(was.hash, hash)) {
       const order = was ? was.order : staged.reduceNextOrder++;
       if (staged.hashRow + 1 < rows.length) {
-        setInItem(staged, groupKey, slot, { order, hash, ownerId: staged.reduceRowOwnerId });
+        if (!setInItem(staged, groupKey, slot, { order, hash, ownerId: staged.reduceRowOwnerId }))
+          return { status: "failed", hashed: allow.used };
       }
       if (rows.length > 1) {
         const changeKey = `${groupKey}:${slot}`;
@@ -295,6 +380,14 @@ export const stepStagedReduce = (
     }
     staged.hashBlock += 1;
   }
+  const seenDigests: DigestWords[] = [];
+  for (const r of rows) {
+    if (r.replayDigest !== undefined && (r.replayFlags & REPLAY_DELTA) !== 0) {
+      seenDigests.push(r.replayDigest);
+    }
+    r.replayDigest = undefined;
+  }
+  staged.pendingSeenDigests = seenDigests;
   return { status: "done", hashed: allow.used };
 };
 
@@ -302,12 +395,44 @@ export const addStagedSeenAndAliases = (
   staged: StagedChunk,
   seen: readonly string[],
   aliases: Readonly<Record<string, string>>,
+  aliasHandles?: readonly AliasHandleTuple[],
+  localExtLinks?: readonly LocalExtLinkTuple[],
 ): boolean => {
+  const rows = staged.parsed ?? [];
   for (const k of seen) {
     if (utf8ByteLen(k) > MAX_KEY_BYTES) return false;
-    if (!staged.inSeen.has(k)) {
-      if (staged.inSeen.size >= MAX_CHUNK_KEYS) return false;
-      staged.inSeen.add(k);
+    const words = parseDigestHex(k);
+    if (!words) continue;
+    for (const r of rows) {
+      if (r.replayDigest && digestWordsEqual(r.replayDigest, words)) r.replayFlags |= REPLAY_SEEN;
+    }
+  }
+  if (localExtLinks) {
+    staged.useCompactAliases = true;
+    for (const [aliasKeyIdx, extHandle] of localExtLinks) {
+      const ref = staged.keysAlias[aliasKeyIdx];
+      if (!ref || extHandle >= 0) return false;
+      staged.localToExt.set(ref[1], extHandle);
+      const localStr = staged.strPool[ref[1]];
+      if (localStr !== undefined && !staged.extByteLens.has(extHandle)) {
+        staged.extByteLens.set(extHandle, utf8ByteLen(localStr));
+      }
+    }
+  }
+  if (aliasHandles) {
+    staged.useCompactAliases = true;
+    for (const [aliasKeyIdx, valPrefix, extHandle, valBytes] of aliasHandles) {
+      const ref = staged.keysAlias[aliasKeyIdx];
+      if (!ref || extHandle >= 0 || valBytes > MAX_KEY_BYTES) return false;
+      const keyTag = prefixTagCode(ref[0]);
+      const valTag = prefixTagCode(valPrefix);
+      if (keyTag === 0) return false;
+      const keyHandle = canonicalHandle(staged, ref[1]);
+      const k = encodeTaggedHandle(keyTag, keyHandle);
+      const v = encodeTaggedHandle(valTag, extHandle);
+      if (!staged.inAliases.has(k) && staged.inAliases.size >= MAX_CHUNK_KEYS) return false;
+      staged.extByteLens.set(extHandle, valBytes);
+      staged.inAliases.set(k, v);
     }
   }
   for (const [k, v] of Object.entries(aliases)) {
@@ -345,7 +470,15 @@ export const addStagedItems = (
     const anchorId = internStagedStr(staged, body);
     const ownerId = internStagedStr(staged, v.owner);
     if (anchorId === undefined || ownerId === undefined) return false;
-    if (!setInItem(staged, `${rc}:${prefix}:${anchorId}`, slot, { order: v.order, hash, ownerId }))
+    const cAnchor = canonicalHandle(staged, anchorId);
+    const cOwner = canonicalHandle(staged, ownerId);
+    if (
+      !setInItem(staged, `${rc}:${prefix}:${cAnchor}`, slot, {
+        order: v.order,
+        hash,
+        ownerId: cOwner,
+      })
+    )
       return false;
   }
   return withinStagedBudget(staged);
@@ -363,15 +496,169 @@ export const addStagedCompactItems = (
     if (utf8ByteLen(owner) > MAX_KEY_BYTES) return false;
     const id = internStagedStr(staged, owner);
     if (id === undefined) return false;
-    ownerIds.push(id);
+    ownerIds.push(canonicalHandle(staged, id));
   }
   for (const [rc, prefix, anchorIdx, slot, order, hashHex, ownerPoolIdx] of itemMeta) {
-    if (anchorIdx < 0 || anchorIdx >= staged.strPool.length) return false;
-    const ownerId = ownerIds[ownerPoolIdx];
+    const anchorOk =
+      anchorIdx < 0
+        ? staged.extByteLens.has(anchorIdx)
+        : anchorIdx >= 0 && anchorIdx < staged.strPool.length;
+    if (!anchorOk) return false;
+    const ownerId = ownerPoolIdx < 0 ? ownerPoolIdx : ownerIds[ownerPoolIdx];
     const hash = parseDigestHex(hashHex);
     if (ownerId === undefined || !hash) return false;
     if (!setInItem(staged, `${rc}:${prefix}:${anchorIdx}`, slot, { order, hash, ownerId }))
       return false;
   }
   return withinStagedBudget(staged);
+};
+
+export const takeItemKeysPage = (
+  st: StagedChunk,
+  rows: readonly StagedParsedRow[],
+  maxBytes: number | undefined,
+):
+  | {
+      readonly itemKeys: readonly string[];
+      readonly itemPool: readonly string[];
+      readonly itemRefs: readonly CompactItemRefTuple[];
+      readonly admittedLines: number;
+      readonly done: boolean;
+    }
+  | undefined => {
+  const anchors = st.itemAnchors;
+  if (!anchors)
+    return {
+      itemKeys: [],
+      itemPool: [],
+      itemRefs: [],
+      admittedLines: st.admittedLines,
+      done: true,
+    };
+  const cap = maxBytes === undefined ? Number.MAX_SAFE_INTEGER : Math.max(0, maxBytes - 192);
+  const usedRef = { used: 0 };
+  const poolOut = flushNewPoolEntries(st, cap, usedRef);
+  const itemRefs: CompactItemRefTuple[] = [];
+  if (poolOut.done) {
+    while (st.itemRowPos < rows.length) {
+      const r = rows[st.itemRowPos];
+      const anchor = anchors[st.itemRowPos];
+      if (!r || !anchor) {
+        st.itemRowPos += 1;
+        st.itemBlkPos = 0;
+        continue;
+      }
+      const [prefix, anchorId] = anchor;
+      const bodyLen = handleByteLen(st, anchorId);
+      if (bodyLen === undefined || (prefix === "" && bodyLen === 0)) {
+        st.itemRowPos += 1;
+        st.itemBlkPos = 0;
+        continue;
+      }
+      if (st.itemBlkPos >= r.blocks.length) {
+        st.itemRowPos += 1;
+        st.itemBlkPos = 0;
+        continue;
+      }
+      const blk = r.blocks[st.itemBlkPos];
+      if (!blk) {
+        st.itemBlkPos += 1;
+        continue;
+      }
+      const anchorLen = prefix === "" ? bodyLen : prefix.length + 1 + bodyLen;
+      const keyBytes = r.role.length + 1 + anchorLen + 1 + String(blk[0]).length;
+      if (keyBytes > MAX_KEY_BYTES) return undefined;
+      const rc = roleCode(r.role);
+      const compactKey = `${rc}:${prefix}:${anchorId}:${blk[0]}`;
+      if (st.emittedItemKeys.has(compactKey)) {
+        st.itemBlkPos += 1;
+        continue;
+      }
+      if (st.emittedItemKeys.size >= MAX_CHUNK_KEYS) return undefined;
+      const cost = 12 + String(anchorId).length + String(blk[0]).length;
+      if (usedRef.used + cost > cap) break;
+      st.emittedItemKeys.add(compactKey);
+      itemRefs.push([rc, prefix, anchorId, blk[0]]);
+      usedRef.used += cost;
+      st.itemBlkPos += 1;
+    }
+  }
+  const done = poolOut.done && st.itemRowPos >= rows.length;
+  if (done) {
+    st.itemAnchors = undefined;
+    st.emittedItemKeys.clear();
+  }
+  return {
+    itemKeys: [],
+    itemPool: poolOut.entries,
+    itemRefs,
+    admittedLines: st.admittedLines,
+    done,
+  };
+};
+
+export const handlePullPhase = (
+  session: string,
+  cwd: string,
+  input: { readonly stageId: string; readonly line: number; readonly maxBytes: number },
+):
+  | {
+      readonly phase: "pull";
+      readonly done: boolean;
+      readonly chunks: readonly ClaudeChangeChunk[];
+    }
+  | undefined => {
+  const st = STAGED_CHUNKS.get(input.stageId);
+  if (!st || st.session !== session || st.cwd !== cwd || st.line !== input.line || !st.reduced) {
+    STAGED_CHUNKS.delete(input.stageId);
+    return undefined;
+  }
+  const chunks: ClaudeChangeChunk[] = [];
+  let rem = Math.max(0, input.maxBytes - 80);
+  while (st.pullIndex < st.reducedChanges.length) {
+    const ref = st.reducedChanges[st.pullIndex];
+    if (!ref) {
+      st.pullIndex += 1;
+      st.pullPos = 0;
+      continue;
+    }
+    const overhead =
+      120 +
+      String(st.pullIndex).length +
+      ref.anchorPrefix.length +
+      String(ref.anchorIdx).length +
+      String(ref.slot).length +
+      String(ref.order).length +
+      String(ref.revision).length +
+      ref.role.length;
+    if (overhead >= rem) break;
+    const room = rem - overhead;
+    const { end, used } = sliceJsonBounded(ref.text, st.pullPos, room);
+    if (end === st.pullPos && st.pullPos < ref.text.length) break;
+    const complete = end >= ref.text.length;
+    chunks.push({
+      index: st.pullIndex,
+      id: "",
+      anchorPrefix: ref.anchorPrefix,
+      anchorIdx: ref.anchorIdx,
+      slot: ref.slot,
+      order: ref.order,
+      revision: ref.revision,
+      role: ref.role,
+      text: ref.text.slice(st.pullPos, end),
+      complete,
+    });
+    rem -= overhead + used;
+    if (complete) {
+      st.reducedChanges[st.pullIndex] = undefined;
+      st.pullIndex += 1;
+      st.pullPos = 0;
+    } else {
+      st.pullPos = end;
+      break;
+    }
+  }
+  const done = st.pullIndex >= st.reducedChanges.length;
+  if (done) STAGED_CHUNKS.delete(input.stageId);
+  return { phase: "pull" as const, done, chunks };
 };

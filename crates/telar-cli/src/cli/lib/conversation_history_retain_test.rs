@@ -1,7 +1,10 @@
+use super::conversation_history_batch::{DeferredSuffix, PinnedPool, StageInputs};
 use super::conversation_history_compact::{CompactHistoryItem, CompactItemDelta, CompactItemRef};
 use super::conversation_history_index::{HistoryIndex, ItemDelta, LineSpill};
 use super::conversation_history_reduce::ChunkReducerPass;
-use super::conversation_history_stage::{AccumDelta, PullItemBuilder, ReduceDelta, ReducedChunk};
+use super::conversation_history_stage::{
+    AccumDelta, PullItemBuilder, ReduceDelta, ReducedChunk, json_value_utf8_bytes,
+};
 use super::conversation_history_state::{Stream, StreamPhase};
 use super::conversation_page_writer::{EnvelopeBuilder, PageBuilder, SnapshotEnvelope};
 use serde_json::Value;
@@ -59,6 +62,9 @@ impl ArcByteTracker {
         for s in &red.str_pool {
             self.add_str(s);
         }
+        for s in red.pinned.strings() {
+            self.add_str(s);
+        }
         self.add_raw(delta_retained_bytes(
             &red.seen_delta,
             &red.alias_delta,
@@ -87,10 +93,8 @@ pub(super) fn arc_pool_bytes(list: &[Arc<str>]) -> usize {
     t.total()
 }
 
-pub(super) fn kv_slice_bytes(list: &[(String, Value)]) -> usize {
-    list.iter()
-        .map(|(k, v)| k.len().saturating_add(v.as_str().map_or(0, str::len)))
-        .sum()
+fn value_slice_bytes(list: &[Value]) -> usize {
+    list.iter().map(json_value_utf8_bytes).sum()
 }
 
 pub(super) const fn compact_refs_bytes(refs: &[CompactItemRef]) -> usize {
@@ -141,23 +145,35 @@ pub(super) fn pull_items_retained_bytes(
     t.total()
 }
 
-fn spill_and_reduce_bytes(spill: Option<&LineSpill>, reduce: Option<&ChunkReducerPass>) -> usize {
+fn spill_and_reduce_bytes(
+    spill: Option<&LineSpill>,
+    deferred: Option<&DeferredSuffix>,
+    reduce: Option<&ChunkReducerPass>,
+) -> usize {
     spill
         .map_or(0, LineSpill::retained_bytes)
+        .saturating_add(deferred.map_or(0, DeferredSuffix::retained_bytes))
         .saturating_add(reduce.map_or(0, ChunkReducerPass::retained_bytes))
 }
 
 fn phase_retained_bytes(phase: &StreamPhase) -> usize {
     match phase {
-        StreamPhase::Opening(o) => {
-            spill_and_reduce_bytes(o.spill.as_ref(), o.pending_reduce.as_ref()).saturating_add(
-                o.page_builder
-                    .as_ref()
-                    .map_or(0, PageBuilder::retained_bytes),
-            )
-        }
+        StreamPhase::Opening(o) => spill_and_reduce_bytes(
+            o.spill.as_ref(),
+            o.deferred.as_deref(),
+            o.pending_reduce.as_ref(),
+        )
+        .saturating_add(
+            o.page_builder
+                .as_ref()
+                .map_or(0, PageBuilder::retained_bytes),
+        ),
         StreamPhase::Resuming(r) => {
-            let sp = spill_and_reduce_bytes(r.spill.as_ref(), r.pending_reduce.as_ref());
+            let sp = spill_and_reduce_bytes(
+                r.spill.as_ref(),
+                r.deferred.as_deref(),
+                r.pending_reduce.as_ref(),
+            );
             let act = r
                 .active_encode
                 .as_ref()
@@ -171,40 +187,39 @@ fn phase_retained_bytes(phase: &StreamPhase) -> usize {
                 .saturating_add(act)
                 .saturating_add(env)
         }
-        StreamPhase::Rebuilding(rb) => {
-            spill_and_reduce_bytes(rb.spill.as_ref(), rb.pending_reduce.as_ref())
-        }
+        StreamPhase::Rebuilding(rb) => spill_and_reduce_bytes(
+            rb.spill.as_ref(),
+            rb.deferred.as_deref(),
+            rb.pending_reduce.as_ref(),
+        ),
         StreamPhase::Live | StreamPhase::Detached => 0,
     }
 }
 
 pub(super) fn need_items_retained_bytes(
-    seen: &[String],
-    aliases: &[(String, Value)],
+    inputs: &StageInputs,
     str_pool: &[Arc<str>],
     item_refs: &[CompactItemRef],
 ) -> usize {
-    str_slice_bytes(seen)
-        .saturating_add(kv_slice_bytes(aliases))
+    str_slice_bytes(&inputs.seen)
+        .saturating_add(value_slice_bytes(&inputs.alias_handles))
+        .saturating_add(value_slice_bytes(&inputs.local_links))
         .saturating_add(arc_pool_bytes(str_pool))
         .saturating_add(compact_refs_bytes(item_refs))
 }
 
 pub(super) fn reducing_retained_bytes(
-    seen: &[String],
-    aliases: &[(String, Value)],
+    inputs: &StageInputs,
     str_pool: &[Arc<str>],
     item_refs: &[CompactItemRef],
     delta: &AccumDelta,
 ) -> usize {
-    need_items_retained_bytes(seen, aliases, str_pool, item_refs).saturating_add(
-        delta_retained_bytes(
-            &delta.seen_delta,
-            &delta.alias_delta,
-            &delta.item_delta_compact,
-            &delta.item_delta,
-        ),
-    )
+    need_items_retained_bytes(inputs, str_pool, item_refs).saturating_add(delta_retained_bytes(
+        &delta.seen_delta,
+        &delta.alias_delta,
+        &delta.item_delta_compact,
+        &delta.item_delta,
+    ))
 }
 
 pub(super) fn pulling_retained_bytes(
@@ -260,6 +275,10 @@ impl Stream {
         for item in &self.items {
             tracker.add_item(item);
         }
+        for id in &self.item_ids {
+            tracker.add_str(id.anchor_arc());
+            tracker.add_raw(16);
+        }
         for (id, _) in &self.log {
             tracker.add_str(id.anchor_arc());
             tracker.add_raw(16);
@@ -268,15 +287,11 @@ impl Stream {
             tracker.add_item(item);
             tracker.add_raw(16);
         }
-        let spill_b = self
-            .tail_spill
-            .as_ref()
-            .map_or(0, LineSpill::retained_bytes)
-            .saturating_add(
-                self.tail_reduce
-                    .as_ref()
-                    .map_or(0, ChunkReducerPass::retained_bytes),
-            );
+        let spill_b = spill_and_reduce_bytes(
+            self.tail_spill.as_ref(),
+            self.tail_deferred.as_deref(),
+            self.tail_reduce.as_ref(),
+        );
         let page_b = self
             .page_builder
             .as_ref()
@@ -300,7 +315,8 @@ fn live_peak_ledger_transfers_pull_text_to_the_final_item() {
     });
     let wire = raw["text"].as_str().unwrap().as_ptr();
     let mut slots = vec![None];
-    apply_pull_chunk(&mut slots, raw, &[]).unwrap();
+    let pinned = PinnedPool::default();
+    apply_pull_chunk(&mut slots, raw, (&[], &pinned)).unwrap();
     let assembled = slots[0].as_ref().unwrap().text.as_ptr();
     let sealed = finalize_pulled_items(slots).unwrap();
     assert_eq!(sealed[0].text.len(), 220_000);
