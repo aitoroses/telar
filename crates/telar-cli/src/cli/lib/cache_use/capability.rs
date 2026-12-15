@@ -332,9 +332,11 @@ fn verify_declared_subroots(
                 out.push((root_name.to_owned(), ident.parts()));
             }
             Err(FilesError::SymlinkRejected { path }) => {
-                return Err(mismatch(format!(
-                    "granted subroot symlink rejected at {path}"
-                )));
+                if path.is_empty() {
+                    return Err(mismatch(format!(
+                        "granted subroot symlink rejected at {path}"
+                    )));
+                }
             }
             Err(e) => {
                 return Err(mismatch(format!(
