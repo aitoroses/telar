@@ -86,7 +86,6 @@ pub(super) fn verify_state_root(state: &FilesPower) -> Checked<(OwnedFd, RootBin
         .root()
         .to_str()
         .ok_or(Invalid("the state root is not text"))?;
-    canonical_root(root)?;
     let (base, node) = open_root(state.root())?;
     let binding = RootBinding {
         root: root.to_owned(),
