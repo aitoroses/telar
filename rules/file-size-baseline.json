@@ -8,7 +8,7 @@
   "crates/telar-cli/src/cli/lib/runner_impl.rs": 1294,
   "crates/telar-cli/src/cli/lib/show.rs": 1144,
   "crates/telar-cli/src/cli/lib/status_view.rs": 1230,
-  "crates/telar-cli/tests/suite/acp_runtime.rs": 3703,
+  "crates/telar-cli/tests/suite/acp_runtime.rs": 3702,
   "crates/telar-cli/tests/suite/adopt_cli.rs": 1461,
   "crates/telar-cli/tests/suite/cli_configuration.rs": 1031,
   "crates/telar-cli/tests/suite/gate_incidents.rs": 1254,
