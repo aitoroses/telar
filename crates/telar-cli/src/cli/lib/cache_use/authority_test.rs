@@ -1,10 +1,10 @@
 #[cfg(test)]
 mod tests {
-    use super::super::super::home::{InstallationHome, files_for_dir};
+    use super::super::super::home::{InstallationHome, SeatRunnerRoute, files_for_dir};
     use super::super::super::seat_state::write_seat_state;
     use super::super::fixture_test::fixture::{
-        Fixture, decl_shared, expect_admitted, handoff_req, open_rw_engine_at, proof_exited,
-        shared_req, target,
+        Fixture, abs_output, confined_route, decl_ended, decl_shared, expect_admitted, handoff_req,
+        open_rw_engine_at, proof_exited, shared_req, target,
     };
     use super::super::guard::hook::{ArmedHook, HookPoint};
     use super::super::store::open_ready_for_operation;
@@ -17,7 +17,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use telar_core::case::Engine;
-    use telar_core::protocol::{FieldName, InstallationSpec, NonEmptyString, RoleName};
+    use telar_core::protocol::{ExactJson, FieldName, InstallationSpec, NonEmptyString, RoleName};
     use telar_core::seat::SeatKey;
     use telar_core::world::ManualClock;
     use telar_powers::files::{Outcome, Reserve};
@@ -457,5 +457,61 @@ mod tests {
             generations,
             outcome: Outcome::Transferred,
         }
+    }
+
+    fn dir_route(dir: &std::path::Path) -> SeatRunnerRoute {
+        SeatRunnerRoute {
+            runner: String::from("demo/runner/fake/1"),
+            options: BTreeMap::from([(
+                String::from("targetDir"),
+                ExactJson::String(dir.to_str().unwrap().to_owned()),
+            )]),
+        }
+    }
+
+    #[test]
+    fn baseline_excluded_seat_route_change_at_final_handoff_plan_must_defer() {
+        let mut fx = Fixture::new(
+            "cache-use-base-final-h-route",
+            &[decl_ended("telar/cargo-{seat}")],
+        );
+        let (s1, s2) = (fx.add_active_seat(), fx.add_active_seat());
+        fx.end_seat(&s1);
+        fx.pool.hold_recovery(s2.as_str());
+        let (rel_a, rel_b) = (
+            format!("telar/cargo-{}", s1.as_str()),
+            format!("telar/cargo-{}", s2.as_str()),
+        );
+        let (dir_a, dir_b) = (
+            fx.create_tagged_dir("cache", &rel_a),
+            fx.create_tagged_dir("cache", &rel_b),
+        );
+        fx.enroll_clean(&[target(&rel_a), target(&rel_b)]);
+        fx.home
+            .write_seat_runner(s2.as_str(), &dir_route(&dir_b))
+            .unwrap();
+        let mut obs = fx.clean_consumers();
+        obs.seat_routes.insert(
+            s2.as_str().to_owned(),
+            confined_route(
+                fx.checkout_dir.clone(),
+                vec![abs_output("targetDir", dir_b)],
+            ),
+        );
+        let (home_c, s2_c) = (fx.home.clone(), s2.as_str().to_owned());
+        let _hook = ArmedHook::arm(HookPoint::FinalHandoffPlan, move || {
+            home_c.write_seat_runner(&s2_c, &dir_route(&dir_a)).unwrap();
+        });
+        let hreq = handoff_req(vec![target(&rel_a)], "op-base-final-h");
+        let decision = fx
+            .policy()
+            .with_exclusive_handoff(&hreq, &StaticObserver(obs), |_| (HandoffAction::Abort, ()));
+        assert!(
+            matches!(
+                decision,
+                PolicyDecision::Deferred(DeferReason::MembershipChanged(_))
+            ),
+            "expected MembershipChanged on excluded seat route shift at FinalHandoffPlan, got {decision:?}"
+        );
     }
 }
