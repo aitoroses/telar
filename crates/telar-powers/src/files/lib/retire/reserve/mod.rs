@@ -281,7 +281,6 @@ impl Anchor {
         let (root_id, root_mount) = (dec.ident()?, dec.num()?);
         let nonce = dec.bytes(NONCE_LEN)?.to_vec();
         let files = [dec.ident()?, dec.ident()?, dec.ident()?, dec.ident()?];
-        dec.end()?;
         let malformed = |_| Rejected("a reservation record is malformed");
         bounded(&instance, MAX_INSTANCE).map_err(malformed)?;
         canonical_root(&root).map_err(malformed)?;
