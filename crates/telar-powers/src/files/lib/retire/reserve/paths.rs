@@ -303,20 +303,14 @@ pub(super) fn establish(state: &mut State, rows: &[usize], check: Check) -> Chec
 fn check_live_rows(
     state: &State,
     rows: &[usize],
-    _check: Check,
+    check: Check,
     target_leaves: &BTreeSet<Ident>,
 ) -> Checked<LiveLeaves> {
     let (mut all, mut missing) = (BTreeSet::new(), BTreeSet::new());
-    let pending_rows: BTreeSet<usize> = state
-        .pending
-        .iter()
-        .flat_map(|p| &p.paths)
-        .filter_map(|p| state.row(p).ok())
-        .collect();
     for other in live_rows(state, rows) {
         let row = state.paths.get(other).ok_or(Deferred("row vanished"))?;
         if !is_established(row) {
-            if pending_rows.contains(&other) {
+            if check == Check::Exclusive {
                 return Err(Deferred("an active reservation has an unestablished leaf"));
             }
             continue;
