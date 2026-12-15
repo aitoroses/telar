@@ -459,7 +459,6 @@ fn write_prepared(state: &FilesPower, store: &LockedStore, anchor: &Anchor) -> C
     reach("init-slot-written")?;
     sync_file(&store.slots[0], "init-slot-0-sync")?;
     reach("init-slot-synced")?;
-    sync_file(&store.slots[1], "init-slot-1-sync")?;
     reach("init-slot-1-synced")?;
     if read_all(&store.slots[0], MAX_SNAPSHOT)? != raw
         || !read_all(&store.slots[1], MAX_SNAPSHOT)?.is_empty()
