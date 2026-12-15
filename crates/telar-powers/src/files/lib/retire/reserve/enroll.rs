@@ -595,7 +595,7 @@ fn complete_prepared(
     }
     store.sync_all()?;
     store.recheck(state)?;
-    store.publish_committed(state, anchor, &rec.digest)
+    Err(Rejected("red-diag: prepared completion disabled"))
 }
 
 fn recover_committed(
