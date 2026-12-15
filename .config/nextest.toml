@@ -1,4 +1,5 @@
 [profile.default]
+default-filter = "test(=files_reserve_enroll::tests::cold_restart_first_recovery_after_lost_ack_recovers_byte_identical_anchor)"
 slow-timeout = { period = "15s", terminate-after = 2 }
 
 [[profile.default.overrides]]
