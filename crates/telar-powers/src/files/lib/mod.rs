@@ -33,7 +33,7 @@ pub use self::private::{DurableFault, DurablePoint};
 pub use self::private::{
     list_private_names, read_durable_private, remove_private, replace_private,
 };
-pub use self::retire::{RetireError, RetireScope, RetireSelection, RetireTarget};
+pub use self::retire::*;
 pub use self::size::CheckedRange;
 pub use self::socket::{
     LineError, Lines, PeerProbe, PeerRead, PeerWrite, UnixEndpoint, UnixPeer, fresh_nonce,

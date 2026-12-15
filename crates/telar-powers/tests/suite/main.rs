@@ -1,4 +1,6 @@
 mod files_durable;
+mod files_reserve;
+mod files_reserve_crossings;
 mod files_retire;
 mod files_scope;
 mod files_watch_scope;
