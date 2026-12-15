@@ -553,6 +553,19 @@ mod tests {
         panic!("focus lead and snapshot must arrive");
     }
 
+    fn staged_upsert(ep: &ConversationEndpoint) -> (u64, u64) {
+        for (owner, p) in &ep.peers {
+            if let Some(c) = p.stage.client()
+                && c.binding.seat == SEAT1
+                && let Some(id) = c.ready_upsert.as_ref().and_then(|u| u.staged_id())
+            {
+                assert_eq!(*owner, p.wire.owner_id);
+                return (*owner, id);
+            }
+        }
+        panic!("no staged upsert at ACK");
+    }
+
     fn run_one_focus_cycle(
         (ep, clock, creds): (&mut ConversationEndpoint, &ManualClock, &Path),
         ui: &mut ClientSock,
@@ -570,20 +583,18 @@ mod tests {
                 "text": format!("{cycle}-{big_text}")
             }),
         ));
-        let mut staged = false;
-        for step in 0..16_usize {
-            observe::reset();
-            let _ = ep.turn_clock(clock);
-            assert_seats_bounded("r3-f4-upsert", step);
-            if observe::seat_bytes(SEAT1).encode > 200_000 {
-                staged = true;
-                break;
-            }
-        }
-        assert!(staged, "cycle {cycle}: 320k upsert must stage in BUFS");
+        observe::reset();
+        let _ = ep.turn_clock(clock);
+        assert_seats_bounded("r3-f4-upsert", cycle);
+        assert!(observe::seat_bytes(SEAT1).encode > 200_000);
+        let (_, claimed_id) = staged_upsert(ep);
+        assert_eq!(ep.decoder.inspect_prefix(claimed_id), 1);
+        observe::reset();
         let mut op = ClientSock::connect(ep.socket());
         handshake(ep, clock, &mut op, ("operator", SEAT1), creds);
         let (lead, snap) = await_focus_lead_and_snap(ep, clock, ui);
+        let (owner, id) = staged_upsert(ep);
+        assert_eq!(ep.decoder.inspect_prefix(id), 1);
         ui.send(&ui.frame(
             "ack",
             &json!({ "requestId": lead["requestId"], "cursor": snap["cursor"] }),
@@ -591,6 +602,14 @@ mod tests {
         observe::reset();
         let _ = ep.turn_clock(clock);
         assert_seats_bounded("r3-f4-ack", cycle);
+        assert_eq!(ep.decoder.pending_owner(id), Some((owner, SEAT1)));
+        assert_eq!(ep.decoder.inspect_prefix(id), 2);
+        ep.decoder.allow_retry(id);
+        observe::reset();
+        let _ = ep.turn_clock(clock);
+        assert_seats_bounded("r3-f4-retry", cycle);
+        assert_eq!(ep.decoder.pending_owner(id), None);
+        assert_eq!(ep.decoder.inspect_prefix(id), 0);
         assert_eq!(op.drain().1, vec![json!({ "result": "FOCUSED" })]);
     }
 
@@ -640,6 +659,7 @@ mod tests {
         )
         .unwrap();
         let clock = ManualClock::new(TimestampMs::new(1_000));
+        ep.decoder = super::super::conversation_wire::Decoder::with_lost_drop_before_delete();
         let mut sib = connect_and_ack_ep(&mut ep, &clock, &creds, SEAT2, "r-sib");
         let mut cur_ui = connect_and_ack_ep(&mut ep, &clock, &creds, SEAT1, "r-s1-0");
         let big_text = "m".repeat(320_000);

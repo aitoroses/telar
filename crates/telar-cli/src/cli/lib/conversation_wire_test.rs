@@ -84,3 +84,48 @@ fn unknown_final_status_retires_the_existing_prefix_without_recharging() {
         measured.saturating_add(12)
     );
 }
+
+impl Decoder {
+    pub(in super::super) fn with_lost_drop_before_delete() -> Self {
+        let entry = ENTRY.replace(
+            "export const dropBuf = id => {",
+            r#"
+          const missed = new Set();
+          const enabled = new Set();
+          export const allowRetry = id => enabled.add(id) && 0;
+          export const inspect = id => BUFS.has(id) ? (missed.has(id) ? 2 : 1) : 0;
+          export const dropBuf = id => {
+            if (!enabled.delete(id)) { missed.add(id); throw Error("not delivered"); }
+            missed.delete(id);
+        "#,
+        );
+        Self::load_entry(&entry).unwrap()
+    }
+
+    pub(in super::super) fn inspect_prefix(&mut self, id: u64) -> i32 {
+        self.plugin.call_status("inspect", id, &[], |_| {}).unwrap()
+    }
+
+    pub(in super::super) fn allow_retry(&mut self, id: u64) {
+        assert_eq!(
+            self.plugin.call_status("allowRetry", id, &[], |_| {}),
+            Some(0)
+        );
+    }
+
+    pub(in super::super) fn pending_owner(&self, id: u64) -> Option<(u64, &str)> {
+        self.pending_drops
+            .iter()
+            .find(|ob| ob.buf_id == id)
+            .map(|ob| (ob.owner_id, ob.seat.as_str()))
+    }
+}
+
+impl super::ReadyUpsert {
+    pub(in super::super) const fn staged_id(&self) -> Option<u64> {
+        match self {
+            Self::Validating(job) if job.staged => Some(job.id),
+            _ => None,
+        }
+    }
+}
