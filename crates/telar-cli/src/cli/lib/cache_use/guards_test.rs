@@ -517,6 +517,7 @@ mod tests {
             &[decl_shared("telar/shared"), decl_shared("telar/other")],
         );
         let s1 = fx.add_active_seat();
+        let s2 = fx.add_active_seat();
         fx.create_tagged_dir("cache", "telar/shared");
         fx.create_tagged_dir("cache", "telar/other");
         let (res, anchor) = fx.enroll_clean(&[target("telar/shared"), target("telar/other")]);
@@ -528,7 +529,7 @@ mod tests {
             Arc::new(Barrier::new(2)),
         );
         let bg = spawn_thread_b_policy(
-            (&fx, anchor, s1.as_str().to_owned()),
+            (&fx, anchor, s2.as_str().to_owned()),
             (Arc::clone(&b1), Arc::clone(&b2), Arc::clone(&b3)),
         );
 
@@ -541,7 +542,7 @@ mod tests {
         let permit_a = expect_admitted(fx.policy(Some(&res)).try_shared_use(&sreq, &obs));
         let nested_req = shared_req(
             vec![target("telar/other")],
-            s1.as_str(),
+            s2.as_str(),
             "att-ct-n",
             "l-ct-n",
         );
@@ -586,6 +587,7 @@ mod tests {
         let (roster_b, seating_b) = (fx.roster.clone(), fx.seating.clone());
         let (shared_b, decls_b) = (fx.shared_caches.clone(), fx.declarations.clone());
         thread::spawn(move || {
+            b1.wait();
             let engine = reopen_thread_b_engine(&home_b);
             let pool = TurnPool::default();
             let res_b = CachePolicy::reopen(&home_b, &anchor).unwrap();
@@ -602,7 +604,6 @@ mod tests {
                 reservations: Some(&res_b),
             };
             let obs = StaticObserver(clean_consumers());
-            b1.wait();
             let other_req = shared_req(vec![target("telar/other")], &seat, "att-ct-b", "l-ct-b");
             let permit_b = expect_admitted(policy.try_shared_use(&other_req, &obs));
             permit_b.finish(&res_b).unwrap();
