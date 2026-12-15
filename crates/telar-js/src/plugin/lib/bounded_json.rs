@@ -11,7 +11,16 @@ const HELPERS_JS: &str = r#"(() => {
   const isArr = Array.isArray;
   const isFiniteNum = Number.isFinite;
   const strOf = String;
-  const minOf = Math.min;
+  const safeInt = Number.isSafeInteger;
+  const absOf = Math.abs;
+  const numericRoom = (v, room) => {
+    if (room >= 25) return true;
+    if (!safeInt(v)) return false;
+    let digits = v < 0 ? 2 : 1;
+    const magnitude = absOf(v);
+    for (let next = 10; magnitude >= next; next *= 10) digits++;
+    return room >= digits;
+  };
   const maxOf = Math.max;
   const ErrorCtor = Error;
   const callFn = Function.prototype.call;
@@ -47,14 +56,14 @@ const HELPERS_JS: &str = r#"(() => {
     if (maxBytes <= 0) return "";
     try {
       if (v instanceof ErrorCtor) {
-        const name = typeof v.name === "string" ? clipUtf8(v.name, minOf(64, maxBytes)) : "Error";
-        const msg = typeof v.message === "string" ? clipUtf8(v.message, maxBytes) : "";
-        return clipUtf8(msg ? `${name}: ${msg}` : name, maxBytes);
+        const msg = v.message;
+        return clipUtf8(typeof msg === "string" && msg ? msg : "Error", maxBytes);
       }
       if (typeof v === "string") return clipUtf8(v, maxBytes);
-      if (v === null || v === undefined || typeof v === "number" || typeof v === "boolean") {
-        return clipUtf8(strOf(v), maxBytes);
-      }
+      if (v === null) return clipUtf8("null", maxBytes);
+      if (v === undefined) return clipUtf8("undefined", maxBytes);
+      if (typeof v === "boolean") return clipUtf8(v ? "true" : "false", maxBytes);
+      if (typeof v === "number") return numericRoom(v, maxBytes) ? strOf(v) : "";
       return clipUtf8("thrown non-Error value", maxBytes);
     } catch {
       return clipUtf8("thrown exception", maxBytes);
@@ -147,6 +156,7 @@ const HELPERS_JS: &str = r#"(() => {
       if (t === "boolean") return pushRaw(v ? "true" : "false", v ? 4 : 5) ? null : "overflow";
       if (t === "number") {
         if (!isFiniteNum(v)) return "non-finite number in bounded reply";
+        if (!numericRoom(v, rem())) return "overflow";
         const ns = strOf(v === 0 ? 0 : v);
         return pushRaw(ns, ns.length) ? null : "overflow";
       }

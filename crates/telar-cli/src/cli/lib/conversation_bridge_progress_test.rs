@@ -403,6 +403,45 @@ mod tests {
         assert_eq!(got[0].1["text"], json!(body));
     }
 
+    #[test]
+    fn history_rejected_exchange_preserves_remaining_turn_credit() {
+        use super::super::conversation_history_index::HistoryMetrics;
+        use super::super::conversation_history_stage::call_staged_bounded;
+        use super::super::js_transport::JsTransport;
+        use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
+        use telar_js::VerifiedModule;
+        use telar_powers::process::CallDeadline;
+        let src = br#"
+export const declare = { type: "declare", v: 1, name: "probe", capabilities: [], opens: [], fills: ["runtime:history"], wraps: [] };
+export function call() { throw new Error("z".repeat(300000)); }
+"#;
+        let hash = Sha256Hex::new(sha256_bytes_hex(src)).unwrap();
+        let module = VerifiedModule::from_bytes(src, &hash).unwrap();
+        let (_root, _, _, mut world) = open_test_world("bounded-remaining");
+        for cap in [256, TURN_ENCODE_CAP - 1024] {
+            world.transport =
+                Some(JsTransport::open(&module, CallDeadline::default_call()).unwrap());
+            let mut budget = TurnBudget::fresh();
+            let mut metrics = HistoryMetrics::default();
+            let _guard = observe::SeatGuard::enter(Some(SEAT1));
+            observe::reset();
+            let answer = call_staged_bounded(
+                &mut world,
+                ((&json!({}), "s1", "/cwd"), "", &json!({})),
+                (1024, cap),
+                (&mut budget, &mut metrics),
+            );
+            assert!(answer.is_none());
+            let obs = observe::seat_bytes(SEAT1);
+            assert!(obs.bridge_req > 0 && obs.bridge_req <= 1024);
+            assert_eq!(obs.bridge_resp, cap);
+            let remaining = TURN_ENCODE_CAP - 1024 - cap;
+            assert_eq!(budget.encode_rem(), remaining);
+            assert!(budget.reserve_encode(remaining + 1).is_none());
+            assert!(budget.reserve_encode(remaining).is_some());
+        }
+    }
+
     fn open_test_world(
         label: &str,
     ) -> (

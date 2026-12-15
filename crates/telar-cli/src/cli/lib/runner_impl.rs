@@ -929,22 +929,13 @@ impl InstallationWorld {
     }
 
     pub(super) fn exchange(&mut self, point: &str, args: Value) -> Result<Value, String> {
-        self.exchange_with(point, args, None)
-    }
-
-    pub(super) fn exchange_with(
-        &mut self,
-        point: &str,
-        args: Value,
-        bounds: Option<(usize, usize)>,
-    ) -> Result<Value, String> {
-        match self.exchange_frame(point, args, bounds)? {
+        match self.exchange_frame(point, args, None)? {
             ExchangeReply::Answer(value) => Ok(value),
             ExchangeReply::Error { rendered, .. } => Err(rendered),
         }
     }
 
-    fn exchange_frame(
+    pub(super) fn exchange_frame(
         &mut self,
         point: &str,
         args: Value,
@@ -984,17 +975,24 @@ impl InstallationWorld {
         if let Some(reader) = &self.reader {
             reader.clear_call();
         }
+        if bounds.is_some() {
+            return match granted.reply {
+                Ok(StdioFrame::Answer { id: rid, value }) if rid == id => {
+                    Ok(ExchangeReply::Answer(value))
+                }
+                _ => Err(String::new()),
+            };
+        }
         let reply = granted
             .reply
             .as_ref()
-            .map_err(|e| self.call_error(code, point, e, deadline_ms))?;
+            .map_err(|e| self.call_error((code, point), e, deadline_ms))?;
         decode_exchange_reply(point, code, &id, &granted, reply)
     }
 
     fn call_error(
         &self,
-        code: &str,
-        point: &str,
+        (code, point): (&str, &str),
         err: &PluginError,
         deadline_ms: Option<i64>,
     ) -> String {
@@ -1010,7 +1008,7 @@ impl InstallationWorld {
 
 const RUNNER_ALREADY_ENDED: &str = "RUNNER_ALREADY_ENDED";
 
-enum ExchangeReply {
+pub(super) enum ExchangeReply {
     Answer(Value),
     Error { code: String, rendered: String },
 }
