@@ -29,6 +29,8 @@ mod conversation_auth;
 mod conversation_delivery;
 #[cfg(test)]
 mod conversation_delivery_test;
+#[cfg(test)]
+mod conversation_encoding_test;
 mod conversation_endpoint;
 mod conversation_focus;
 mod conversation_history;
@@ -43,7 +45,13 @@ mod conversation_history_state;
 mod conversation_history_test;
 mod conversation_host;
 mod conversation_lifecycle;
+#[cfg(test)]
+mod conversation_native_history_test;
+#[cfg(test)]
+mod conversation_partial_test;
 mod conversation_requests;
+#[cfg(test)]
+mod conversation_turn_budget_test;
 mod conversation_wire;
 #[cfg(test)]
 mod crash_seam_test;
