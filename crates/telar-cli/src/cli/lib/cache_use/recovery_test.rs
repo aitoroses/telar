@@ -286,12 +286,13 @@ mod tests {
         assert_eq!(permit_a.evidence().attempt_id, "att-a");
         assert_eq!(permit_a.evidence().launch_id, "launch-a");
         permit_a.associate().unwrap();
+        let reused_ev = serde_json::to_string(permit_a.evidence()).unwrap();
+        drop(permit_a);
+
         let permit_b = expect_admitted(fx.policy(Some(&res)).try_shared_use(&req_b, &obs));
         assert_eq!(permit_b.evidence().attempt_id, "att-b");
         assert_eq!(permit_b.evidence().launch_id, "launch-b");
         permit_b.associate().unwrap();
-        let reused_ev = serde_json::to_string(permit_a.evidence()).unwrap();
-        drop(permit_a);
         drop(permit_b);
 
         assert_cross_attempt_proof_blocked(&fx, &res, &reused_ev, sid.as_str());
