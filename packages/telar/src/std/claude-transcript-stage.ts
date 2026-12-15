@@ -905,7 +905,7 @@ export const takeReduceDeltaPage = (
         order: ref.order,
         revision: ref.revision,
         role: ref.role,
-        text: ref.text,
+        text: ref.text.slice(1),
       });
     }
     STAGED_CHUNKS.delete(stageId);
