@@ -398,6 +398,66 @@ mod tests {
         (saw_discarded_read, saw_gap)
     }
 
+    fn drain_split_replies(ui: &mut ClientSock, kinds: &mut Vec<String>) {
+        for f in ui.drain().1 {
+            let key = if f["kind"] == "error" { "code" } else { "kind" };
+            kinds.push(f[key].as_str().unwrap().to_owned());
+        }
+    }
+
+    fn split_append_witness(races: usize) -> Vec<String> {
+        let (root, sock_dir) = (
+            scratch("short-append").unwrap(),
+            socket_dir("short-append").unwrap(),
+        );
+        let (routes, creds) = install_acp_routes(&root);
+        let (cwd, file) = write_prefix_rows(&routes, &root.join("tr"), "verify.jsonl", 6);
+        let hist = Arc::new(Mutex::new(NativeHistory::new_with_manual_watch(routes)));
+        let (source, _) = PeerMeteredSource::new(Arc::clone(&hist));
+        let mut ep = ConversationEndpoint::open(
+            &sock_dir,
+            &creds,
+            auth_seats(&[(SEAT1, "gen-1")]),
+            Box::new(source),
+        )
+        .unwrap();
+        let clock = ManualClock::new(TimestampMs::new(1_000));
+        let mut ui = ClientSock::connect(ep.socket());
+        handshake(&mut ep, &clock, &mut ui, ("surface", SEAT1), &creds);
+        drop(register_and_ack(&mut ep, &clock, &mut ui, "r-1", None));
+
+        let first = user_line("sess-1", &cwd, "u-one", "one");
+        let second = user_line("sess-1", &cwd, "u-two", "two");
+        let (a, b) = first.split_at(first.len() / 2);
+        let (c, d) = second.split_at(second.len() / 2);
+        append_raw(&file, a);
+        let mut writes = [b, "\n", c, d, "\n"].into_iter();
+        let mut kinds = Vec::new();
+        for _ in 0..races {
+            let path = file.clone();
+            let piece = writes.next().unwrap().to_owned();
+            observe::set_post_read_hook(Some(Box::new(move || append_raw(&path, &piece))));
+            let _ = ep.turn_clock(&clock);
+            assert!(!observe::fire_post_read_hook());
+            drain_split_replies(&mut ui, &mut kinds);
+        }
+        for piece in writes {
+            append_raw(&file, piece);
+        }
+        for _ in 0..24 {
+            let _ = ep.turn_clock(&clock);
+            drain_split_replies(&mut ui, &mut kinds);
+        }
+        kinds
+    }
+
+    #[test]
+    fn small_split_append_collides_with_prefix_verification() {
+        assert_eq!(split_append_witness(0), ["upsert", "upsert"]);
+        assert_eq!(split_append_witness(1), ["upsert", "upsert"]);
+        assert_eq!(split_append_witness(3), ["CAPABILITY_UNAVAILABLE"]);
+    }
+
     #[test]
     fn proof_discarded_read_charged_and_verify_retries_preserved() {
         let (root, sock_dir) = (

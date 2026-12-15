@@ -389,7 +389,7 @@ mod proof_suite {
         fs::write(path, format!("{}\n", seed_rows.join("\n"))).unwrap();
     }
 
-    fn append_identity_tail(path: &Path, cwd: &str) {
+    fn append_identity_tail(path: &Path, cwd: &str) -> String {
         let tail_rows = [
             bare_assistant(
                 cwd,
@@ -402,11 +402,14 @@ mod proof_suite {
                 cwd,
                 &json!({ "type": "assistant", "apiBlockIndex": 0, "message": { "id": "msg-bare", "role": "assistant", "content": [{ "type": "text", "text": "Hi2" }] } }),
             ),
-            user_row(cwd, "u-stop", "stop"),
         ];
         for row in &tail_rows {
             append_split_line(path, row);
         }
+        let stop = user_row(cwd, "u-stop", "stop");
+        let (prefix, suffix) = stop.split_at(stop.floor_char_boundary(stop.len() / 2));
+        append(path, prefix);
+        format!("{suffix}\n")
     }
 
     #[test]
@@ -425,13 +428,16 @@ mod proof_suite {
                 item("user:u:u-2:0", (2, 4), "user", "same"),
             ])
         );
+        let suffix = append_identity_tail(&path, &cwd);
         ui.send(
             "ack",
             &json!({ "requestId": "r-1", "cursor": snap["cursor"] }),
         );
-        append_identity_tail(&path, &cwd);
         let got: Vec<(Value, Value)> = (0..4)
-            .map(|_| {
+            .map(|index| {
+                if index == 3 {
+                    append(&path, &suffix);
+                }
                 let u = ui.recv();
                 assert_eq!(u["kind"], json!("upsert"), "reply {u}");
                 (u["cursor"]["offset"].clone(), u["item"].clone())
