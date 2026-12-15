@@ -556,7 +556,7 @@ fn finish_existing(
     }
     let expected_nonce = derive_nonce(creation, &store.files());
     if rec.nonce != expected_nonce {
-        return Err(Conflict(
+        return Err(Rejected(
             "the reservation state belongs to another creation",
         ));
     }
