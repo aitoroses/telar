@@ -19,6 +19,10 @@ function record(out: unknown): out is Record<string, unknown> {
 
 describe("staged assistant history", () => {
   it.each([
+    [1, 1_048_573, false],
+    [1, 1_048_574, false],
+    [1, 1_048_575, false],
+    [1, 1_048_576, false],
     [2, 1_043_191, false],
     [2, 1_048_576, false],
     [500, 1_048_576, false],
@@ -26,9 +30,14 @@ describe("staged assistant history", () => {
   ] as const)(
     "delivers %i blocks in %i bytes with a pre-existing alias of %s",
     (count, target, known) => {
-      const uuid = "字".repeat(1_000);
+      const uuid = count === 1 ? "z" : "字".repeat(1_000);
       const alias = "u:" + uuid;
-      const primary = count === 2 && target === 1_048_576 ? "u:" + "界".repeat(1_000) : undefined;
+      const primary =
+        count === 1
+          ? "m"
+          : count === 2 && target === 1_048_576
+            ? "u:" + "界".repeat(1_000)
+            : undefined;
       const aliases = known ? { [alias]: alias } : {};
       const stageId = "alias-" + count + "-" + String(known);
       const content = Array.from({ length: count }, (_, i) => ({
@@ -41,7 +50,11 @@ describe("staged assistant history", () => {
           cwd: CWD,
           type: "assistant",
           uuid,
-          message: { role: "assistant", id: primary, content },
+          message: {
+            role: "assistant",
+            id: primary,
+            content: count === 1 ? content[0]?.text : content,
+          },
         }) + "\n";
       const space = target - Buffer.byteLength(encode());
       for (const [i, block] of content.entries()) {

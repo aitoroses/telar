@@ -176,13 +176,15 @@ export const stepStagedReduce = (
     const r = rows[staged.hashRow];
     if (!r) break;
     if (!staged.reduceRowReady) {
-      if (r.replayKey !== undefined) {
-        if (staged.inSeen.has(r.replayKey)) {
+      const key = r.replayKey;
+      r.replayKey = undefined;
+      if (key !== undefined) {
+        if (staged.inSeen.has(key)) {
           staged.reduceRowSkipped = true;
           staged.reduceRowReady = true;
         } else {
-          staged.inSeen.add(r.replayKey);
-          staged.pendingSeenDelta.push(r.replayKey);
+          if (staged.hashRow + 1 < rows.length) staged.inSeen.add(key);
+          staged.pendingSeenDelta.push(key);
           staged.reduceRowSkipped = false;
         }
       } else {

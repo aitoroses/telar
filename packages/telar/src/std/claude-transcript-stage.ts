@@ -44,7 +44,7 @@ export interface StagedParsedRow {
   readonly primaryId: number;
   readonly indexed: boolean;
   readonly blocks: (readonly [number, string, number] | undefined)[];
-  readonly replayKey: string | undefined;
+  replayKey: string | undefined;
 }
 
 export interface DigestState {
