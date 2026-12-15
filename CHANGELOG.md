@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.50.1](https://github.com/aitoroses/telar/compare/v6.50.0...v6.50.1) (2026-12-15)
+
+
+### Performance Improvements
+
+* **test:** scope Markdown and size baseline changes to their consumers ([#738](https://github.com/aitoroses/telar/issues/738)) ([ea594af](https://github.com/aitoroses/telar/commit/ea594affddc27f5dc3bb4135cac40b3f3d9595ad))
+
 ## [6.50.0](https://github.com/aitoroses/telar/compare/v6.49.2...v6.50.0) (2026-12-15)
 
 
