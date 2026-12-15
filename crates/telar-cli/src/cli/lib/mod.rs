@@ -61,6 +61,8 @@ mod conversation_history_state;
 mod conversation_history_test;
 mod conversation_host;
 mod conversation_json_writer;
+#[cfg(test)]
+mod conversation_lf_boundary_test;
 mod conversation_lifecycle;
 #[cfg(test)]
 mod conversation_native_history_test;
