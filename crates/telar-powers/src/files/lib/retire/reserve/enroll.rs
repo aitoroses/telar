@@ -297,9 +297,6 @@ pub(super) fn verify_reopen_inputs(
     if anchor.instance != expected_instance {
         return Err(Conflict("the anchor belongs to another instance"));
     }
-    if anchor.root != root.root {
-        return Err(Conflict("the state grant is not the anchor's"));
-    }
     if anchor.root_id != root.ident || anchor.root_mount != root.mount {
         return Err(Conflict("the physical state root changed"));
     }
