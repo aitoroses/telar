@@ -602,9 +602,7 @@ impl<'a> CachePolicy<'a> {
         let Some(rec) = self.inst.engine().seats().get(sid) else {
             return false;
         };
-        let Ok(hold_opt) = self.inst.home().read_seat_hold(sid.as_str()) else {
-            return false;
-        };
+        let hold_opt = self.inst.home().read_seat_hold(sid.as_str()).ok().flatten();
         let Ok(state_opt) = super::seat_state::read_seat_state_opt(self.inst.home(), sid.as_str())
         else {
             return false;
