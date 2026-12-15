@@ -265,6 +265,7 @@ pub trait JsReadBridge: Send + Sync {
 }
 
 type SharedReadBridge = Option<Arc<dyn JsReadBridge>>;
+pub type JsDigestObserver = Arc<dyn Fn(usize) + Send + Sync>;
 
 pub struct JsHostPowers {
     pub allowed_capabilities: BTreeSet<String>,
@@ -551,6 +552,17 @@ impl JsPlugin {
         self.runtime.runtime.run_gc();
     }
 
+    pub fn set_digest_observer(&self, observer: Option<JsDigestObserver>) -> Result<(), JsError> {
+        self.context.with(|ctx| {
+            apply_bridge_global(
+                &ctx,
+                observer,
+                install_digest_observer,
+                &["__telar_observe_digest"],
+            )
+        })
+    }
+
     #[must_use]
     pub fn memory_usage_bytes(&self) -> usize {
         usize::try_from(self.runtime.runtime.memory_usage().malloc_size).unwrap_or(0)
@@ -696,6 +708,18 @@ fn install_read_bridge(ctx: &Ctx<'_>, bridge: Arc<dyn JsReadBridge>) -> Result<(
     .map_err(map_caught)?;
     ctx.globals()
         .set("__telar_read", func)
+        .catch(ctx)
+        .map_err(map_caught)
+}
+
+fn install_digest_observer(ctx: &Ctx<'_>, observer: JsDigestObserver) -> Result<(), JsError> {
+    let func = Function::new(ctx.clone(), move |bytes: u64| {
+        observer(usize::try_from(bytes).unwrap_or(usize::MAX));
+    })
+    .catch(ctx)
+    .map_err(map_caught)?;
+    ctx.globals()
+        .set("__telar_observe_digest", func)
         .catch(ctx)
         .map_err(map_caught)
 }

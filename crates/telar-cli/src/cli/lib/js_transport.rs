@@ -178,6 +178,12 @@ impl JsTransport {
             })
             .map_err(startup_error)?;
         let declaration = decode_wire_frame(&plugin.declare_line().map_err(startup_error)?)?;
+        #[cfg(test)]
+        plugin
+            .set_digest_observer(Some(Arc::new(
+                super::conversation_budget::observe::record_js_source_digest,
+            )))
+            .map_err(startup_error)?;
         Ok(Self {
             plugin,
             declaration,

@@ -92,6 +92,28 @@ pub(super) mod tests {
         (routes, creds)
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(in super::super) enum PullStatus {
+        Open,
+        Eof,
+        Err,
+    }
+
+    fn read_sock_eof(io: &mut UnixStream, raw: &mut Vec<u8>, buf: &mut Vec<u8>) -> PullStatus {
+        let mut chunk = vec![0_u8; 65_536];
+        loop {
+            match io.read(&mut chunk) {
+                Ok(0) => return PullStatus::Eof,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return PullStatus::Open,
+                Err(_) => return PullStatus::Err,
+            }
+        }
+    }
+
     pub(in super::super) struct ClientSock {
         io: UnixStream,
         pub(in super::super) buf: Vec<u8>,
@@ -125,6 +147,10 @@ pub(super) mod tests {
                     Err(_) => return false,
                 }
             }
+        }
+
+        pub(in super::super) fn pull_eof_checked(&mut self, raw: &mut Vec<u8>) -> PullStatus {
+            read_sock_eof(&mut self.io, raw, &mut self.buf)
         }
 
         pub(in super::super) fn drain(&mut self) -> (bool, Vec<Value>) {
