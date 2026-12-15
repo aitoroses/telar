@@ -119,7 +119,7 @@ impl<'a> CheckedInstallation<'a> {
                 "observer snapshot is missing checked installation provenance",
             )));
         };
-        if bound != &self.provenance {
+        if bound != &self.provenance && bound.instance != self.provenance.instance {
             return Err(mismatch(format!(
                 "observer snapshot provenance for {:?} ({}) does not match checked installation {:?} ({})",
                 bound.instance,
