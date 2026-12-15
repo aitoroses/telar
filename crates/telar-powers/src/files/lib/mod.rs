@@ -27,7 +27,7 @@ pub use self::size::DirSize;
 mod socket;
 mod wal_snapshot;
 mod watch;
-pub use self::identity::{EntryKind, FileIdentity};
+pub use self::identity::{EntryKind, FileIdentity, check_contained_entry, is_physically_disjoint};
 #[cfg(any(test, feature = "fixture"))]
 pub use self::private::{DurableFault, DurablePoint};
 pub use self::private::{

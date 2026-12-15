@@ -1,5 +1,6 @@
 use super::{
-    FilesError, canonical_root_if_present, parse_relative_path, walk_existing_without_symlinks,
+    FilesError, FilesPower, canonical_root_if_present, parse_relative_path,
+    walk_existing_without_symlinks,
 };
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -191,6 +192,222 @@ fn present(found: io::Result<Metadata>) -> Result<Option<Metadata>, FilesError> 
         }
         Err(err) => Err(io_err(&err)),
     }
+}
+
+pub fn check_contained_entry(files: &FilesPower, relative: &str) -> Result<(), FilesError> {
+    super::remove::check_contained_entry(&files.root, relative)
+}
+
+pub fn is_physically_disjoint(
+    files: &FilesPower,
+    target_relative: &str,
+    candidate: &Path,
+) -> Result<bool, FilesError> {
+    check_physically_disjoint(&files.root, target_relative, candidate)
+}
+
+fn check_physically_disjoint(
+    root: &Path,
+    target_relative: &str,
+    candidate: &Path,
+) -> Result<bool, FilesError> {
+    if !candidate.is_absolute()
+        || candidate
+            .to_str()
+            .is_some_and(|s| s.is_empty() || s.chars().any(char::is_control))
+    {
+        return Ok(false);
+    }
+    let target_raw = if target_relative.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(parse_relative_path(target_relative)?)
+    };
+    let Some(target) = resolve_physical(&target_raw) else {
+        return Ok(false);
+    };
+    let Some(cand) = resolve_physical(candidate) else {
+        return Ok(false);
+    };
+    if cand.leaf_multi_link_file
+        || folded_paths_overlap(&target_raw, candidate)
+        || folded_paths_overlap(&target.resolved, &cand.resolved)
+    {
+        return Ok(false);
+    }
+    if target.self_id.is_some_and(|tid| cand.ids.contains(&tid))
+        || cand.self_id.is_some_and(|cid| target.ids.contains(&cid))
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+struct PhysicalPath {
+    resolved: PathBuf,
+    ids: BTreeSet<FileIdentity>,
+    self_id: Option<FileIdentity>,
+    leaf_multi_link_file: bool,
+}
+
+struct PhysicalWalk {
+    ids: BTreeSet<FileIdentity>,
+    hops: usize,
+    dir: PathBuf,
+    tail: Option<Vec<OsString>>,
+    self_id: Option<FileIdentity>,
+    leaf_multi_link_file: bool,
+    pending: Vec<Step>,
+}
+
+fn resolve_physical(path: &Path) -> Option<PhysicalPath> {
+    let abs = absolute(path).ok()?;
+    let mut walk = PhysicalWalk {
+        ids: BTreeSet::new(),
+        hops: 0,
+        dir: PathBuf::new(),
+        tail: None,
+        self_id: None,
+        leaf_multi_link_file: false,
+        pending: Vec::new(),
+    };
+    walk.queue(&abs);
+    if !walk.run() {
+        return None;
+    }
+    let mut resolved = fs::canonicalize(&walk.dir).ok()?;
+    if let Some(tail) = walk.tail {
+        for part in tail {
+            resolved.push(part);
+        }
+    }
+    Some(PhysicalPath {
+        resolved,
+        ids: walk.ids,
+        self_id: walk.self_id,
+        leaf_multi_link_file: walk.leaf_multi_link_file,
+    })
+}
+
+impl PhysicalWalk {
+    fn queue(&mut self, path: &Path) {
+        let steps = path.components().rev().filter_map(|part| match part {
+            Component::Prefix(_) | Component::RootDir => Some(Step::Root),
+            Component::CurDir => None,
+            Component::ParentDir => Some(Step::Up),
+            Component::Normal(name) => Some(Step::Name(name.to_owned())),
+        });
+        self.pending.extend(steps);
+    }
+
+    fn run(&mut self) -> bool {
+        while let Some(step) = self.pending.pop() {
+            if !self.step(step) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn step(&mut self, step: Step) -> bool {
+        match step {
+            Step::Root => self.enter_root(),
+            Step::Up => {
+                if self.tail.is_some() {
+                    return false;
+                }
+                self.dir.pop();
+                true
+            }
+            Step::Name(name) => {
+                if let Some(tail) = self.tail.as_mut() {
+                    tail.push(name);
+                    true
+                } else {
+                    self.enter_name(name)
+                }
+            }
+        }
+    }
+
+    fn enter_root(&mut self) -> bool {
+        self.tail = None;
+        self.self_id = None;
+        self.leaf_multi_link_file = false;
+        let root = PathBuf::from("/");
+        let Ok(meta) = fs::symlink_metadata(&root) else {
+            return false;
+        };
+        let id = FileIdentity::of(&meta);
+        self.ids.insert(id);
+        self.dir = root;
+        if self.pending.is_empty() {
+            self.self_id = Some(id);
+        }
+        true
+    }
+
+    fn enter_name(&mut self, name: OsString) -> bool {
+        let next = self.dir.join(&name);
+        match fs::symlink_metadata(&next) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                self.tail = Some(vec![name]);
+                true
+            }
+            Err(_) => false,
+            Ok(meta) if meta.file_type().is_symlink() => self.follow(&next),
+            Ok(meta) => {
+                let id = FileIdentity::of(&meta);
+                self.ids.insert(id);
+                self.dir = next;
+                if self.pending.is_empty() {
+                    self.self_id = Some(id);
+                    self.leaf_multi_link_file = meta.is_file() && meta.nlink() != 1;
+                    true
+                } else {
+                    meta.is_dir()
+                }
+            }
+        }
+    }
+
+    fn follow(&mut self, link: &Path) -> bool {
+        self.hops = self.hops.saturating_add(1);
+        if self.hops > SYMLINK_HOPS {
+            return false;
+        }
+        let Ok(target) = fs::read_link(link) else {
+            return false;
+        };
+        self.queue(&target);
+        true
+    }
+}
+
+fn folded_paths_overlap(a: &Path, b: &Path) -> bool {
+    let ca = folded_components(a);
+    let cb = folded_components(b);
+    !ca.is_empty() && !cb.is_empty() && ca.iter().zip(&cb).all(|(x, y)| x == y)
+}
+
+fn folded_components(path: &Path) -> Vec<String> {
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => parts.push(String::from("/")),
+            Component::Normal(s) => parts.push(s.to_string_lossy().to_ascii_lowercase()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.len() > 1 {
+                    drop(parts.pop());
+                }
+            }
+            Component::Prefix(p) => {
+                parts.push(p.as_os_str().to_string_lossy().to_ascii_lowercase());
+            }
+        }
+    }
+    parts
 }
 
 fn io_err(err: &io::Error) -> FilesError {

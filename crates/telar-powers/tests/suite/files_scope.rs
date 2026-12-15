@@ -942,4 +942,36 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn contained_entry_and_physical_disjointness_reject_hard_links_and_aliases() {
+        use telar_powers::files::{check_contained_entry, is_physically_disjoint};
+        let dir = scratch("files-contained-disjoint").unwrap();
+        let out = dir.join("root");
+        let outside = dir.join("outside");
+        let disjoint = dir.join("disjoint");
+        fs::create_dir_all(out.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&disjoint).unwrap();
+        let files = files_power_for(&out);
+
+        let ext_file = outside.join("ext.bin");
+        fs::write(&ext_file, b"ext").unwrap();
+        fs::hard_link(&ext_file, out.join("sub/hard.bin")).unwrap();
+        assert!(matches!(
+            check_contained_entry(&files, "sub/hard.bin"),
+            Err(FilesError::Io { .. })
+        ));
+        fs::write(out.join("sub/single.bin"), b"one").unwrap();
+        check_contained_entry(&files, "sub/single.bin").unwrap();
+        check_contained_entry(&files, "sub/future.bin").unwrap();
+
+        let alias = outside.join("alias-sub");
+        symlink(out.join("sub"), &alias).unwrap();
+        assert!(!is_physically_disjoint(&files, "sub", &alias).unwrap());
+        assert!(!is_physically_disjoint(&files, "sub", &alias.join("child")).unwrap());
+        assert!(!is_physically_disjoint(&files, "sub", &ext_file).unwrap());
+        assert!(is_physically_disjoint(&files, "sub", &disjoint).unwrap());
+        assert!(is_physically_disjoint(&files, "sub", &disjoint.join("future")).unwrap());
+    }
 }
