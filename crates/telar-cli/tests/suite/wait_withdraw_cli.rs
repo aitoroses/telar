@@ -149,13 +149,21 @@ export default installation.config({{
         let initial = format!(
             r#"{TWO_WORKS}
             {{ kind: "open", protocol: "work", data: {{ title: "third" }} }},
-            {{ kind: "open", protocol: "work", data: {{ title: "fourth" }} }},"#
+            {{ kind: "open", protocol: "work", data: {{ title: "fourth" }} }},
+            {{ kind: "open", protocol: "work", data: {{ title: "fifth" }} }},"#
         );
         let w = setup_with("status-summary", &initial);
-        for (case, target) in [("c-000002", "c-000001"), ("c-000003", "c-000002")] {
-            let out = run(&w, Some("s-000001"), &["wait", case, "--on", target]);
+        for args in [
+            &["wait", "c-000002", "--on", "c-000001", "--on", "c-000005"][..],
+            &["wait", "c-000003", "--on", "c-000002"],
+            &["answer", "c-000005", "empty.json"],
+        ] {
+            let out = run(&w, Some("s-000001"), args);
             assert_eq!(out.code, 0, "{}", out.stderr);
         }
+        w.host_once();
+        let close = run(&w, Some("s-000002"), &["answer", "c-000005", "empty.json"]);
+        assert_eq!(close.code, 0, "{} {}", close.stdout, close.stderr);
         let mixed = run(
             &w,
             Some("s-000001"),
@@ -183,6 +191,7 @@ export default installation.config({{
         assert!(!short.stdout.contains("c-000003"));
         assert!(full.stdout.contains("c-000003"), "{}", full.stdout);
         assert!(full.stdout.contains("waiting on c-000002"));
+        assert!(full.stdout.contains("c-000005 (done)"), "{}", full.stdout);
         assert!(!full.stdout.contains("cases depend on"));
         for args in [
             vec!["status", "--json"],

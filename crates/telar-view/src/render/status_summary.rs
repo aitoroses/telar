@@ -43,6 +43,13 @@ fn visible_roots<'a>(
                 .enumerate()
                 .map(|(i, r)| ("yourTurn", i, (r.instance.as_deref(), r.case.as_str()))),
         )
+        .chain(
+            doc.waiting
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.targets.is_empty())
+                .map(|(i, r)| ("waiting", i, (r.instance.as_deref(), r.case.as_str()))),
+        )
     {
         if dependents.contains_key(&key) {
             ready.push_back((
