@@ -613,7 +613,8 @@ fn recover_committed(
     sync_file(&store.control, "recover-control-sync")?;
     fsync(&store.dir)?;
     fsync(&store.base)?;
-    store.recheck(state, &rec.raw)
+    store.recheck(state, &rec.raw)?;
+    Err(Rejected("committed recovery disabled"))
 }
 
 fn open_private_node(dir: &OwnedFd, name: &str, mount: u64) -> Checked<(File, Node)> {
