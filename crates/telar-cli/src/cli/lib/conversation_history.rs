@@ -279,13 +279,7 @@ impl NativeHistory {
         request: &str,
     ) {
         let key = (stream_key(binding), owner, request.to_owned());
-        self.focuses
-            .get(&key)
-            .unwrap()
-            .watch
-            .as_ref()
-            .unwrap()
-            .inject_dirty();
+        self.focuses[&key].watch.as_ref().unwrap().inject_dirty();
     }
 
     fn service_cleanup_inner(&mut self, active_owners: &BTreeSet<u64>) -> usize {
