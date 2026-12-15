@@ -128,32 +128,7 @@ pub(super) fn compare_historical_target_to_prospective_path(
     target: &PhysicalWitness,
     candidate: &Path,
 ) -> PhysicalRelation {
-    if !candidate.is_absolute() {
-        return PhysicalRelation::Unknown;
-    }
-    let Some(cand) = witness_absolute(candidate) else {
-        return PhysicalRelation::Unknown;
-    };
-    if target.leaf.is_some_and(|id| cand.ancestors.contains(&id))
-        || cand.leaf.is_some_and(|id| target.ancestors.contains(&id))
-    {
-        return PhysicalRelation::Overlap;
-    }
-    if target.leaf.is_none()
-        || !target.complete_ancestry
-        || target.is_multi_link()
-        || cand.is_multi_link()
-        || target.resolved.as_os_str().is_empty()
-        || cand.resolved.as_os_str().is_empty()
-    {
-        return PhysicalRelation::Unknown;
-    }
-    if folded_paths_overlap(&target.resolved, candidate)
-        || folded_paths_overlap(&target.resolved, &cand.resolved)
-    {
-        return PhysicalRelation::Overlap;
-    }
-    PhysicalRelation::Disjoint
+    compare_witness_to_prospective_path(target, candidate)
 }
 
 pub(super) fn merge_continuous_witness(
