@@ -116,7 +116,10 @@ impl CachePolicy<'_> {
             prep.snap.revision,
             (targets, worker_outputs),
             prep.seat_guards.seats(),
-        )
+        )?;
+        #[cfg(test)]
+        fire(HookPoint::EnrollPlan);
+        self.inst.recheck()
     }
 
     fn prepare_enroll_guards(
@@ -173,8 +176,6 @@ impl CachePolicy<'_> {
         if let Some(reason) = first_outstanding(&plan) {
             return Err(PolicyOutcome::Deferred(reason));
         }
-        #[cfg(test)]
-        fire(HookPoint::EnrollPlan);
         self.inst.recheck()?;
         Ok(())
     }

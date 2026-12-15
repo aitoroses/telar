@@ -347,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn late_seat_during_final_shared_and_enroll_planning_defers_cleanly() {
+    fn late_seat_during_final_enroll_planning_defers_without_ready_promotion() {
         let fx = Fixture::new("cache-use-late-enroll-plan", &[decl_shared("telar/shared")]);
         fx.create_tagged_dir("cache", "telar/shared");
 
@@ -361,29 +361,27 @@ mod tests {
                 &[],
                 &StaticObserver(fx.clean_consumers())
             ),
-            EnrollOutcome::Deferred(DeferReason::StaleObservation(_))
-                | EnrollOutcome::PendingRevalidation {
-                    reason: DeferReason::StaleObservation(_)
-                }
+            EnrollOutcome::PendingRevalidation {
+                reason: DeferReason::StaleObservation(_)
+            }
         ));
 
         let fresh_e = fx.reopen_engine();
         let inst_e = CheckedInstallation::new(&fx.home, &fx.config, &fresh_e, &fx.pool).unwrap();
         let policy_e = CachePolicy::new(inst_e);
-        assert_ne!(
+        assert_eq!(
             policy_e.inspect_enrollment().unwrap().0,
-            EnrollmentStageKind::Ready
+            EnrollmentStageKind::PendingBaseline
         );
         let retry_e = fresh_obs(&fx, &fresh_e);
         assert!(matches!(
             policy_e.enroll(&[target("telar/shared")], &[], &StaticObserver(retry_e)),
             EnrollOutcome::Enrolled { .. }
         ));
-
-        assert_late_shared_plan_defers_then_retries();
     }
 
-    fn assert_late_shared_plan_defers_then_retries() {
+    #[test]
+    fn late_seat_during_final_shared_planning_defers_and_unwinds() {
         let mut fx = Fixture::new("cache-use-late-shared-plan", &[decl_shared("telar/shared")]);
         let sid = fx.add_active_seat();
         fx.create_tagged_dir("cache", "telar/shared");
