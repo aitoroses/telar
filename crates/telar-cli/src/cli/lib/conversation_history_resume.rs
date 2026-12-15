@@ -34,7 +34,7 @@ pub(super) fn begin_resume(
     let Some(from_off) = s.offset_of(from) else {
         return false;
     };
-    let Some(watch) = s.at.watch() else {
+    let Some(watch) = s.open_watch() else {
         return false;
     };
     let Some(stamp) = s.at.stamp() else {
@@ -402,7 +402,12 @@ fn read_resume_prefix_rebuild(
             SuffixStep::Done | SuffixStep::Overflow | SuffixStep::Failed => None,
         },
         ChunkStep::Lines(cl) => {
-            let pass = ChunkReducerPass::new(cl, &r.staged_index, r.owner.0, s.stages.clone());
+            let pass = ChunkReducerPass::new(
+                cl,
+                &r.staged_index,
+                (r.owner.0, s.seat.clone()),
+                s.stages.clone(),
+            );
             step_resume_prefix_reduce(s, r, world, pass, (budget, metrics))
         }
         ChunkStep::Incomplete { .. } | ChunkStep::Invalid => None,
@@ -657,7 +662,12 @@ fn step_resume_suffix(
             if cl.stamp != r.validated_stamp {
                 return handle_resume_stamp_change(s, r, cl.stamp);
             }
-            let pass = ChunkReducerPass::new(cl, &r.staged_index, r.owner.0, s.stages.clone());
+            let pass = ChunkReducerPass::new(
+                cl,
+                &r.staged_index,
+                (r.owner.0, s.seat.clone()),
+                s.stages.clone(),
+            );
             step_resume_suffix_reduce(s, r, world, pass, (budget, metrics))
         }
         ChunkStep::Invalid => SuffixStep::Failed,
@@ -815,7 +825,12 @@ fn apply_rebuild_chunk(
         }
         ChunkStep::Lines(cl) => {
             let owner_id = s.owner.map_or(0, |id| id.0);
-            let pass = ChunkReducerPass::new(cl, &rb.staged_index, owner_id, s.stages.clone());
+            let pass = ChunkReducerPass::new(
+                cl,
+                &rb.staged_index,
+                (owner_id, s.seat.clone()),
+                s.stages.clone(),
+            );
             step_rebuild_reduce(s, rb, world, pass, (budget, metrics))
         }
         ChunkStep::Incomplete { .. } | ChunkStep::Invalid => None,

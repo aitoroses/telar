@@ -3,17 +3,19 @@ use super::attach_transcript::{Transcript, physical_dir};
 use super::config::HostConfig;
 use super::conversation_auth::{Binding, generation, nonce_hex};
 use super::conversation_budget::TurnBudget;
+#[cfg(test)]
+use super::conversation_budget::observe::SeatGuard;
 use super::conversation_endpoint::{Paged, SnapshotSource, Upserts, WitnessStatus};
-use super::conversation_history_index::HistoryMetrics;
-use super::conversation_history_stage::{StageTracker, flush_abandoned_unbudgeted};
+use super::conversation_history_index::{HistoryMetrics, WatchMode};
+use super::conversation_history_stage::{
+    DropOutcome, StageTracker, drain_owner_closing, drop_one_budgeted,
+};
 use super::conversation_history_state::{OpenStep, ResumeStep, Stream, StreamPhase};
 use super::conversation_lifecycle::StreamOwner;
 use super::draft::OpenedTrail;
 use super::home::InstallationHome;
 use super::runner_impl::{InstallationWorld, RunnerRegistry};
 use core::mem;
-#[cfg(test)]
-use core::sync::atomic::Ordering;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -160,13 +162,13 @@ fn resolve(
 pub(super) struct NativeHistory {
     routes: Routes,
     world: Option<(u64, InstallationWorld)>,
-    drop_route: Option<(Value, String, String)>,
     stages: StageTracker,
     streams: BTreeMap<StreamKey, Stream>,
     focuses: BTreeMap<FocusKey, Stream>,
     displaced: Option<Stream>,
     clock: u64,
     metrics: HistoryMetrics,
+    watch_mode: WatchMode,
 }
 
 impl NativeHistory {
@@ -174,7 +176,6 @@ impl NativeHistory {
         Self {
             routes,
             world: None,
-            drop_route: None,
             stages: StageTracker::new(),
             streams: BTreeMap::new(),
             focuses: BTreeMap::new(),
@@ -191,7 +192,15 @@ impl NativeHistory {
                 page_encode_bytes: 0,
                 worst_pump_bytes: 0,
             },
+            watch_mode: WatchMode::Real,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_with_manual_watch(routes: Routes) -> Self {
+        let mut hist = Self::new(routes);
+        hist.watch_mode = WatchMode::Manual;
+        hist
     }
 
     #[cfg(test)]
@@ -212,30 +221,6 @@ impl NativeHistory {
         (self.metrics, retained)
     }
 
-    fn note_drop_route(&mut self, route: &Route) {
-        self.drop_route = Some((
-            route.profile.clone(),
-            route.session.clone(),
-            route.cwd.clone(),
-        ));
-    }
-
-    fn flush_abandoned(&mut self) {
-        if !self.stages.has_abandoned() {
-            return;
-        }
-        let (Some((_, world)), Some((profile, session, cwd))) =
-            (self.world.as_mut(), self.drop_route.as_ref())
-        else {
-            return;
-        };
-        flush_abandoned_unbudgeted(
-            world,
-            (profile, session.as_str(), cwd.as_str()),
-            &self.stages,
-        );
-    }
-
     #[cfg(test)]
     pub(super) fn retained_js_bytes(&self) -> usize {
         self.stages.retained_js_bytes()
@@ -243,9 +228,68 @@ impl NativeHistory {
 
     #[cfg(test)]
     pub(super) fn inject_dirty_for_test(&self, binding: &Binding) {
-        if let Some(s) = self.streams.get(&stream_key(binding)) {
-            s.injected_dirty.store(true, Ordering::Release);
+        if let Some(w) = self
+            .streams
+            .get(&stream_key(binding))
+            .and_then(|s| s.watch.as_ref())
+        {
+            w.inject_dirty();
         }
+    }
+
+    fn service_cleanup_inner(
+        &mut self,
+        active_seats: &BTreeSet<String>,
+        budget: &mut TurnBudget,
+    ) -> usize {
+        let Some((_, world)) = self.world.as_mut() else {
+            return 0;
+        };
+        let mut metrics = self.metrics;
+        let total = self.stages.closing_len();
+        let mut drained = 0_usize;
+        for _ in 0..total {
+            let Some(rec) = self.stages.pop_closing_any() else {
+                break;
+            };
+            if active_seats.contains(rec.route.seat.as_str()) {
+                self.stages.requeue_closing(rec);
+                continue;
+            }
+            #[cfg(test)]
+            let _obs = SeatGuard::enter(Some(rec.route.seat.as_str()));
+            match drop_one_budgeted(world, rec, &self.stages, (budget, &mut metrics)) {
+                DropOutcome::Confirmed => {
+                    drained = drained.saturating_add(1);
+                }
+                DropOutcome::NoBudget | DropOutcome::Failed => break,
+            }
+        }
+        self.metrics = metrics;
+        drained
+    }
+
+    fn release_owner_streams(&mut self, binding: &Binding, owner: StreamOwner) {
+        self.displaced = None;
+        let (k, touched) = (stream_key(binding), self.tick());
+        self.focuses
+            .retain(|(fk, fowner, _), _| *fk != k || *fowner != owner);
+        let drop_uncommitted = self.streams.get(&k).is_some_and(|s| {
+            s.owner == Some(owner)
+                && s.route.generation == binding.generation
+                && matches!(s.phase, StreamPhase::Opening(_))
+        });
+        if drop_uncommitted {
+            self.streams.remove(&k);
+            return;
+        }
+        if let Some(s) = self.streams.get_mut(&k)
+            && (s.owner == Some(owner) || s.is_resuming_owner(owner))
+            && s.route.generation == binding.generation
+        {
+            s.detach(touched);
+        }
+        self.evict();
     }
 
     #[cfg(test)]
@@ -304,11 +348,9 @@ impl NativeHistory {
         (version, installed): (u64, Installed),
     ) -> Option<&mut InstallationWorld> {
         if self.world.as_ref().is_none_or(|(v, _)| *v != version) {
-            self.stages.clear_all();
-            self.world = Some((
-                version,
-                InstallationWorld::open(&installed.0, &installed.1).ok()?,
-            ));
+            let next = InstallationWorld::open(&installed.0, &installed.1).ok()?;
+            let _ = self.stages.advance_world_gen();
+            self.world = Some((version, next));
         }
         self.world.as_mut().map(|(_, w)| w)
     }
@@ -326,7 +368,6 @@ impl NativeHistory {
         let Some(inst) = self.inst(s.version) else {
             return Paged::Unavailable;
         };
-        self.note_drop_route(&s.route);
         let mut metrics = self.metrics;
         let step = self.ensure_world(inst).map_or(OpenStep::Failed, |w| {
             s.step_open(binding, w, budget, &mut metrics)
@@ -367,7 +408,6 @@ impl NativeHistory {
         let Some(inst) = self.inst(s.version) else {
             return ResumeStep::Fallback;
         };
-        self.note_drop_route(&s.route);
         let mut metrics = self.metrics;
         if !mine && !s.begin_resume((binding, owner, request), from) {
             self.metrics = metrics;
@@ -407,11 +447,11 @@ impl NativeHistory {
         };
         let touched = self.tick();
         let Some(s) = Stream::begin_open(
-            owner,
+            (owner, binding.seat.clone()),
             route,
             (inst.0, touched),
             (epoch, request.to_owned()),
-            self.stages.clone(),
+            (self.stages.clone(), self.watch_mode),
         ) else {
             return Paged::Unavailable;
         };
@@ -431,13 +471,12 @@ impl NativeHistory {
         let (route, inst) = self.route(binding)?;
         let epoch = nonce_hex().map_err(|_err| Paged::Unavailable)?;
         let touched = self.tick();
-        self.note_drop_route(&route);
         let Some(mut s) = Stream::begin_open(
-            owner,
+            (owner, binding.seat.clone()),
             route,
             (inst.0, touched),
             (epoch, request.to_owned()),
-            self.stages.clone(),
+            (self.stages.clone(), self.watch_mode),
         ) else {
             return Err(Paged::Unavailable);
         };
@@ -469,7 +508,6 @@ impl NativeHistory {
                 self.streams.remove(&k);
             }
         }
-        self.flush_abandoned();
     }
 
     fn step_existing_focus(
@@ -485,7 +523,6 @@ impl NativeHistory {
         let Some(inst) = self.inst(s.version) else {
             return Paged::Unavailable;
         };
-        self.note_drop_route(&s.route);
         let mut metrics = self.metrics;
         let step = self.ensure_world(inst).map_or(OpenStep::Failed, |w| {
             s.step_open(binding, w, budget, &mut metrics)
@@ -753,13 +790,11 @@ impl SnapshotSource for NativeHistory {
             self.focuses
                 .remove(&(stream_key(binding), owner, request.to_owned())),
         );
-        self.flush_abandoned();
     }
 
     fn cleanup_displaced(&mut self) {
         self.displaced = None;
         self.evict();
-        self.flush_abandoned();
     }
 
     fn changes(
@@ -784,11 +819,16 @@ impl SnapshotSource for NativeHistory {
             return None;
         }
         let inst = self.inst(s.version)?;
-        self.note_drop_route(&s.route);
+        let stages = self.stages.clone();
         let mut metrics = self.metrics;
-        let out = self
-            .ensure_world(inst)
-            .and_then(|w| s.step_tail(w, budget, &mut metrics));
+        let out = self.ensure_world(inst).and_then(|w| {
+            if stages.has_closing_for_owner(owner.0)
+                && !drain_owner_closing(w, owner.0, &stages, (budget, &mut metrics))
+            {
+                return Some(s.pop_pending());
+            }
+            s.step_tail(w, budget, &mut metrics)
+        });
         self.metrics = metrics;
         self.metrics
             .record_pump(self.metrics.total_work_bytes().saturating_sub(before));
@@ -809,7 +849,7 @@ impl SnapshotSource for NativeHistory {
                 && s.route.generation == binding.generation
                 && s.has_pending_work()
         });
-        stream_busy || focus_busy
+        stream_busy || focus_busy || self.stages.has_closing_for_owner(owner.0)
     }
 
     fn revalidate_before_send(
@@ -831,27 +871,24 @@ impl SnapshotSource for NativeHistory {
     }
 
     fn release(&mut self, binding: &Binding, owner: StreamOwner) {
-        self.displaced = None;
-        let (k, touched) = (stream_key(binding), self.tick());
-        self.focuses
-            .retain(|(fk, fowner, _), _| *fk != k || *fowner != owner);
-        let drop_uncommitted = self.streams.get(&k).is_some_and(|s| {
-            s.owner == Some(owner)
-                && s.route.generation == binding.generation
-                && matches!(s.phase, StreamPhase::Opening(_))
-        });
-        if drop_uncommitted {
-            self.streams.remove(&k);
-            self.flush_abandoned();
-            return;
-        }
-        if let Some(s) = self.streams.get_mut(&k)
-            && (s.owner == Some(owner) || s.is_resuming_owner(owner))
-            && s.route.generation == binding.generation
+        self.release_owner_streams(binding, owner);
+    }
+
+    fn release_budgeted(&mut self, binding: &Binding, owner: StreamOwner, budget: &mut TurnBudget) {
+        self.release_owner_streams(binding, owner);
+        if self.stages.has_closing_for_owner(owner.0)
+            && let Some((_, world)) = self.world.as_mut()
         {
-            s.detach(touched);
+            let _ = drain_owner_closing(world, owner.0, &self.stages, (budget, &mut self.metrics));
         }
-        self.evict();
+    }
+
+    fn service_cleanup(&mut self, active_seats: &BTreeSet<String>) -> usize {
+        if !self.stages.has_closing() {
+            return 0;
+        }
+        let mut budget = TurnBudget::fresh();
+        self.service_cleanup_inner(active_seats, &mut budget)
     }
 
     fn prune_authority(&mut self, surfaces: &BTreeSet<String>, seats: &BTreeMap<String, String>) {
@@ -861,6 +898,5 @@ impl SnapshotSource for NativeHistory {
         };
         self.focuses.retain(|(k, _, _), s| keep(k, s));
         self.streams.retain(|k, s| keep(k, s));
-        self.flush_abandoned();
     }
 }

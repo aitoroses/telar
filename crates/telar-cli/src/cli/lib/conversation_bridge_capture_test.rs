@@ -316,6 +316,33 @@ mod tests {
         panic!("open never reached Ready");
     }
 
+    fn drain_idle_changes(hist: &mut NativeHistory, b: &Binding, max_turns: usize) {
+        for _ in 0..max_turns {
+            drop(
+                hist.changes(b, StreamOwner(1), &mut TurnBudget::fresh())
+                    .unwrap(),
+            );
+            if !hist.has_pending_work(b, StreamOwner(1)) {
+                break;
+            }
+        }
+    }
+
+    fn assert_four_zero_io_turns(hist: &mut NativeHistory, b: &Binding) {
+        for _ in 0..4 {
+            let (b0, _) = hist.metrics_snapshot();
+            assert_eq!(
+                hist.changes(b, StreamOwner(1), &mut TurnBudget::fresh())
+                    .unwrap()
+                    .len(),
+                0
+            );
+            let (b1, _) = hist.metrics_snapshot();
+            assert_eq!(b1.read_bytes, b0.read_bytes);
+            assert_eq!(b1.hash_bytes, b0.hash_bytes);
+        }
+    }
+
     #[test]
     fn history_idle_poll_delayed_dirty_after_900k_tail_and_has_pending_work() {
         let root = scratch("hb-idle-900k").unwrap();
@@ -334,19 +361,14 @@ mod tests {
             "s1",
             (&cwd, &cwd, &file.display().to_string()),
         );
-        let mut hist = NativeHistory::new(routes);
+        let mut hist = NativeHistory::new_with_manual_watch(routes);
         let b = binding_for(SEAT1, "gen-1");
         open_one(&mut hist, &b, StreamOwner(1), "r-open");
 
         append_raw(&file, "\n");
-        for _ in 0..24 {
-            let mut budget = TurnBudget::fresh();
-            drop(hist.changes(&b, StreamOwner(1), &mut budget).unwrap());
-            if !hist.has_pending_work(&b, StreamOwner(1)) {
-                break;
-            }
-        }
+        drain_idle_changes(&mut hist, &b, 24);
         assert!(!hist.has_pending_work(&b, StreamOwner(1)));
+        assert_four_zero_io_turns(&mut hist, &b);
 
         hist.inject_dirty_for_test(&b);
         assert!(
@@ -354,10 +376,171 @@ mod tests {
             "has_pending_work must reflect pending dirty watch latch"
         );
         let (before, _) = hist.metrics_snapshot();
-        let mut budget = TurnBudget::fresh();
-        let ups = hist.changes(&b, StreamOwner(1), &mut budget).unwrap();
+        let ups = hist
+            .changes(&b, StreamOwner(1), &mut TurnBudget::fresh())
+            .unwrap();
         let (after, _) = hist.metrics_snapshot();
         assert_eq!(ups.len(), 0);
-        assert!(after.read_bytes.saturating_sub(before.read_bytes) <= TURN_CAP);
+        assert_eq!(after.read_bytes.saturating_sub(before.read_bytes), TURN_CAP);
+    }
+
+    #[test]
+    fn history_idle_poll_periodic_equal_stamp_rewrite_and_concurrent_dirty() {
+        let root = scratch("hb-idle-eq").unwrap();
+        let (routes, _) = install_acp_routes(&root);
+        let dir = root.join("tr");
+        fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.canonicalize().unwrap().display().to_string();
+        let file = dir.join("eq.jsonl");
+        let base = format!("{}\n", user_line("s1", &cwd, "u-0", &"p".repeat(300_000)));
+        let r1 = user_line("s1", &cwd, "u-1", "same-len-row");
+        let (with_sp, with_lf) = (format!("{base}{r1} "), format!("{base}{r1}\n"));
+        fs::write(&file, &with_sp).unwrap();
+        set_test_route(
+            &routes,
+            SEAT1,
+            "gen-1",
+            "s1",
+            (&cwd, &cwd, &file.display().to_string()),
+        );
+        let mut hist = NativeHistory::new_with_manual_watch(routes);
+        let b = binding_for(SEAT1, "gen-1");
+        open_one(&mut hist, &b, StreamOwner(1), "r-0");
+
+        hist.inject_dirty_for_test(&b);
+        assert!(hist.has_pending_work(&b, StreamOwner(1)));
+        drop(
+            hist.changes(&b, StreamOwner(1), &mut TurnBudget::fresh())
+                .unwrap(),
+        );
+        hist.inject_dirty_for_test(&b);
+        drop(
+            hist.changes(&b, StreamOwner(1), &mut TurnBudget::fresh())
+                .unwrap(),
+        );
+        assert!(
+            hist.has_pending_work(&b, StreamOwner(1)),
+            "dirty arriving during multi-turn verify must not be discarded by adopt_verified_stamp"
+        );
+        drain_idle_changes(&mut hist, &b, 8);
+        fs::write(&file, &with_lf).unwrap();
+        let mut got = Vec::new();
+        for _ in 0..64 {
+            got.extend(
+                hist.changes(&b, StreamOwner(1), &mut TurnBudget::fresh())
+                    .unwrap(),
+            );
+            if !got.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1["text"], json!("same-len-row"));
+    }
+
+    #[test]
+    fn history_idle_poll_real_watcher_bounded_wakeup() {
+        let root = scratch("hb-idle-real").unwrap();
+        let (routes, _) = install_acp_routes(&root);
+        let dir = root.join("tr");
+        fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.canonicalize().unwrap().display().to_string();
+        let file = dir.join("real.jsonl");
+        fs::write(&file, format!("{}\n", user_line("s1", &cwd, "u-0", "seed"))).unwrap();
+        set_test_route(
+            &routes,
+            SEAT1,
+            "gen-1",
+            "s1",
+            (&cwd, &cwd, &file.display().to_string()),
+        );
+        let mut hist = NativeHistory::new(routes);
+        let b = binding_for(SEAT1, "gen-1");
+        open_one(&mut hist, &b, StreamOwner(1), "r-0");
+        append_raw(
+            &file,
+            &format!("{}\n", user_line("s1", &cwd, "u-1", "real-watch-ok")),
+        );
+        let mut got = Vec::new();
+        for _ in 0..24 {
+            let (before, _) = hist.metrics_snapshot();
+            got.extend(
+                hist.changes(&b, StreamOwner(1), &mut TurnBudget::fresh())
+                    .unwrap(),
+            );
+            let (after, _) = hist.metrics_snapshot();
+            assert!(after.read_bytes.saturating_sub(before.read_bytes) <= TURN_CAP);
+            if !got.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1["text"], json!("real-watch-ok"));
+    }
+
+    fn verify_partial_24b_replacement(fx: &mut CaptureFixture) {
+        let mut ui = ClientSock::connect(fx.ep.socket());
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui,
+            ("surface", SEAT1),
+            &fx.creds,
+        );
+        fx.ep.set_client_write_cap(Some(24));
+        ui.send(&ui.frame("register", &json!({ "requestId": "r-cap" })));
+        let mut raw = Vec::new();
+        let mut saw_bytes = false;
+        for _ in 0..64 {
+            let _ = fx.ep.turn_clock(&fx.clock);
+            drop(pull_frames_raw(&mut ui, &mut raw));
+            if raw.len() >= 24 {
+                saw_bytes = true;
+                break;
+            }
+        }
+        assert!(saw_bytes);
+        fs::write(
+            &fx.tmp,
+            format!("{}\n", user_line("s1", &fx.cwd, "u-rep2", "after-24b")),
+        )
+        .unwrap();
+        fs::rename(&fx.tmp, &fx.file).unwrap();
+        fx.ep.set_client_write_cap(None);
+        drain_to_genuine_eof(&mut fx.ep, &fx.clock, &mut ui, &mut raw);
+    }
+
+    #[test]
+    fn history_replacement_capture_partial_prefix_pre_ack_post_ack_and_same_name() {
+        let mut fx = setup_detached_capture_fixture("hb-rep-orders");
+        verify_partial_24b_replacement(&mut fx);
+
+        let mut ui2 = ClientSock::connect(fx.ep.socket());
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui2,
+            ("surface", SEAT1),
+            &fx.creds,
+        );
+        let mut raw2 = Vec::new();
+        ui2.send(&ui2.frame("register", &json!({ "requestId": "r-preack" })));
+        let ep2 = await_fresh_epoch_snapshot(&mut fx.ep, &fx.clock, &mut ui2, &mut raw2);
+        fs::write(
+            &fx.file,
+            format!(
+                "{}\n",
+                user_line("s1", &fx.cwd, "u-same", "same-name-reset")
+            ),
+        )
+        .unwrap();
+        ui2.send(&ui2.frame(
+            "ack",
+            &json!({ "requestId": "r-preack", "cursor": { "epoch": ep2, "offset": 1 } }),
+        ));
+        drain_to_genuine_eof(&mut fx.ep, &fx.clock, &mut ui2, &mut raw2);
+        let text2 = String::from_utf8_lossy(&raw2);
+        assert!(text2.contains("CAPABILITY_UNAVAILABLE"));
+        assert!(!text2.contains("same-name-reset"));
     }
 }

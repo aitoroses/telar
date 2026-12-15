@@ -294,7 +294,7 @@ mod tests {
         content.push(' ');
         fs::write(&file, &content).unwrap();
         route_seat(&routes, (SEAT1, "gen-1", "sess-1"), (&cwd, &file));
-        let mut hist = NativeHistory::new(Arc::clone(&routes));
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
         let b = binding_for(SEAT1, "gen-1");
         let (_, items) = drive_open_all(&mut hist, &b, StreamOwner(1), "r-open", None);
         assert_eq!(items.len(), idx);
@@ -305,6 +305,7 @@ mod tests {
         f.write_all(b"\n").unwrap();
         f.flush().unwrap();
         drop(f);
+        hist.inject_dirty_for_test(&b);
         let got_a = drain_changes_bounded(&mut hist, &b, StreamOwner(1), 12);
         assert_eq!(got_a.len(), 1);
         assert_eq!(got_a[0]["text"], json!("completed-same-size"));
@@ -473,7 +474,7 @@ mod tests {
         .unwrap();
         route_seat(routes, (SEAT1, "gen-1", "sess-1"), (&cwd, &file1));
         route_seat(routes, (SEAT2, "gen-2", "sess-2"), (&cwd, &file2));
-        let mut hist = NativeHistory::new(Arc::clone(routes));
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(routes));
         let (b1, b2) = (binding_for(SEAT1, "gen-1"), binding_for(SEAT2, "gen-2"));
         let (s2_first, p1) = open_interleaved_expect_s2_first(
             &mut hist,

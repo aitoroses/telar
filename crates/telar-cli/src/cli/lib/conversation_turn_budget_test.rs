@@ -169,6 +169,21 @@ pub(super) mod tests {
             self.hist.lock().unwrap().release(binding, owner);
         }
 
+        fn release_budgeted(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            budget: &mut TurnBudget,
+        ) {
+            self.record(&binding.seat, |h| {
+                h.release_budgeted(binding, owner, budget);
+            });
+        }
+
+        fn service_cleanup(&mut self, active_seats: &BTreeSet<String>) -> usize {
+            self.hist.lock().unwrap().service_cleanup(active_seats)
+        }
+
         fn prune_authority(
             &mut self,
             surfaces: &BTreeSet<String>,

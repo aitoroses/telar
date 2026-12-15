@@ -389,12 +389,12 @@ mod tests {
                 );
                 drop(hist.page(&b2, owner, (&req, None), &mut TurnBudget::fresh()));
             }
-            hist.release(&b2, owner);
+            hist.release_budgeted(&b2, owner, &mut TurnBudget::fresh());
             assert_eq!(hist.retained_js_bytes(), s1_js_bytes);
         }
         let got = drain_hist_page(&mut hist, &b1, StreamOwner(1), "r-s1");
         assert_eq!(got, json!(big1));
-        hist.release(&b1, StreamOwner(1));
+        hist.release_budgeted(&b1, StreamOwner(1), &mut TurnBudget::fresh());
         assert_eq!(hist.retained_js_bytes(), 0);
     }
 }

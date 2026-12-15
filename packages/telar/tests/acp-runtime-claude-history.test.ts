@@ -804,6 +804,69 @@ describe("acpRuntime claude-project history", () => {
       context: { cwd: CWD, reducer: { phase: "drop", stageIds: ids, line: 0 } },
       transcript: "",
     });
-    expect(dropped).toEqual({ phase: "drop", dropped: 64 });
+    expect(dropped).toEqual({ phase: "drop", dropped: 64, confirmed: ids });
+  });
+
+  it("rejects lone surrogates, honors hashCap, and interns 500-block valid ids", () => {
+    const loneLine = `{"sessionId":"${SESSION}","cwd":"${CWD}","timestamp":"2026-12-14T10:00:00.000Z","type":"user","uuid":"\\ud800","message":{"role":"user","content":[{"type":"text","text":"a"}]}}\n`;
+    expect(() =>
+      acpRuntime.dispatch("runtime:history", {
+        profile,
+        session: SESSION,
+        context: {
+          cwd: CWD,
+          reducer: {
+            phase: "stage",
+            stageId: "s-lone",
+            line: 0,
+            reset: true,
+            final: true,
+            hashCap: 4096,
+            maxBytes: 4096,
+          },
+        },
+        transcript: loneLine,
+      }),
+    ).toThrow();
+
+    const cappedLine = `${JSON.stringify({
+      sessionId: SESSION,
+      cwd: CWD,
+      timestamp: "2026-12-14T10:00:00.000Z",
+      type: "user",
+      uuid: "u-cap",
+      message: { role: "user", content: [{ type: "text", text: "x".repeat(500) }] },
+    })}\n`;
+    expect(() =>
+      acpRuntime.dispatch("runtime:history", {
+        profile,
+        session: SESSION,
+        context: {
+          cwd: CWD,
+          reducer: {
+            phase: "stage",
+            stageId: "s-hcap",
+            line: 0,
+            reset: true,
+            final: true,
+            hashCap: 16,
+            maxBytes: 4096,
+          },
+        },
+        transcript: cappedLine,
+      }),
+    ).toThrow();
+
+    const dropAlreadyAbsent = acpRuntime.dispatch("runtime:history", {
+      profile,
+      session: SESSION,
+      context: { cwd: CWD, reducer: { phase: "drop", stageIds: ["s-lone", "s-hcap"], line: 0 } },
+      transcript: "",
+    });
+    expect(dropAlreadyAbsent).toEqual({
+      phase: "drop",
+      dropped: 0,
+      confirmed: ["s-lone", "s-hcap"],
+    });
   });
 });

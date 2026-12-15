@@ -16,8 +16,8 @@ use super::conversation_host::{Authority, ConversationDriver};
 use super::conversation_lifecycle::{
     AuthorityUpdate, Client, ClientPhase, EndpointCounters, LivePermissions, PageKind, Permissions,
     Stage, StepAction, StreamOwner, apply_offered_page, apply_overflow_seats,
-    deliver_activity_events, lock_perms, next_step_action, pending_route_info, retire_peer_focus,
-    retire_peer_on_shutdown,
+    deliver_activity_events, detach_dead_same_gen, lock_perms, next_step_action,
+    pending_route_info, read_peer, retire_peer_focus, retire_peer_on_shutdown,
 };
 #[cfg(test)]
 use super::conversation_lifecycle::{DeliverySeamHook, DeliverySeamPoint, SeamKind};
@@ -26,7 +26,7 @@ use super::home::files_for_dir;
 use core::time::Duration;
 use core::{fmt, mem};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use telar_core::world::{Clock, ManualClock, TimestampMs};
@@ -215,7 +215,7 @@ impl ConversationEndpoint {
                 peer.clear_out();
                 peer.dead = true;
                 self.retire_client_on_loss(id, &mut peer);
-                self.release_peer(&mut peer);
+                self.release_peer_deferred(&mut peer);
                 self.peers.insert(id, peer);
             }
             Stage::Hello | Stage::Proving(_) | Stage::Closing => {
@@ -284,13 +284,11 @@ impl ConversationEndpoint {
         self.peers.insert(op_id, op);
     }
 
-    pub(super) fn release_peer(&mut self, peer: &mut Peer) {
+    fn detach_peer_state(&mut self, peer: &mut Peer) -> Option<(Binding, StreamOwner)> {
         let Stage::Client(c) = &mut peer.stage else {
-            return;
+            return None;
         };
-        let Some(owner) = c.owner() else {
-            return;
-        };
+        let owner = c.owner()?;
         let binding = c.binding.clone();
         if let ClientPhase::Ready { focus: Some(f), .. } = &c.phase {
             let req = f.request().to_owned();
@@ -301,7 +299,22 @@ impl ConversationEndpoint {
         c.upsert_encoder = None;
         c.ready_upsert = None;
         peer.discard_non_control_or_cut();
-        self.source.release(&binding, owner);
+        Some((binding, owner))
+    }
+
+    pub(super) fn release_peer_deferred(&mut self, peer: &mut Peer) {
+        if let Some((binding, owner)) = self.detach_peer_state(peer) {
+            self.source.release(&binding, owner);
+        }
+    }
+
+    pub(super) fn release_peer(&mut self, peer: &mut Peer) {
+        if let Some((binding, owner)) = self.detach_peer_state(peer) {
+            #[cfg(test)]
+            let _obs = SeatGuard::enter(Some(binding.seat.as_str()));
+            self.source
+                .release_budgeted(&binding, owner, &mut peer.budget);
+        }
     }
 
     fn accept(&mut self, clock: &dyn Clock) -> usize {
@@ -601,7 +614,7 @@ impl ConversationEndpoint {
         if c.is_registered() || self.has_live_owner(&binding) {
             return self.reply_error(peer, request, "CONFLICT");
         }
-        self.detach_dead_same_gen(&binding);
+        detach_dead_same_gen(self, &binding);
         let owner = self.mint_owner();
         let now = clock.now_utc_ms().as_i64();
         if let Stage::Client(c) = &mut peer.stage {
@@ -613,26 +626,6 @@ impl ConversationEndpoint {
             };
         }
         let _ = self.registering(peer, clock);
-    }
-
-    fn detach_dead_same_gen(&mut self, binding: &Binding) {
-        let ids: Vec<u64> = self
-            .peers
-            .iter()
-            .filter(|(_, p)| {
-                p.dead
-                    && p.stage
-                        .client()
-                        .is_some_and(|c| c.binding == *binding && c.is_registered())
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for id in ids {
-            if let Some(mut peer) = self.peers.remove(&id) {
-                self.release_peer(&mut peer);
-                self.peers.insert(id, peer);
-            }
-        }
     }
 
     fn registering(&mut self, peer: &mut Peer, clock: &dyn Clock) -> usize {
@@ -945,15 +938,26 @@ impl ConversationDriver for ConversationEndpoint {
             peer.budget.reset();
         }
         self.invalidate_stale_peers();
+        let mut active: BTreeSet<String> = self
+            .peers
+            .values()
+            .filter(|p| !p.dead)
+            .filter_map(|p| p.stage.client().map(|c| c.binding.seat.clone()))
+            .collect();
         let mut work = self.accept(clock);
         self.expire(clock);
         let ids: Vec<u64> = self.peers.keys().copied().collect();
         for id in ids {
             work = work.saturating_add(self.service(id, clock));
         }
+        active.extend(
+            self.peers
+                .values()
+                .filter_map(|p| p.stage.client().map(|c| c.binding.seat.clone())),
+        );
         work = work.saturating_add(self.pump(clock));
         self.reap();
-        work
+        work.saturating_add(self.source.service_cleanup(&active))
     }
 }
 
@@ -973,14 +977,5 @@ impl fmt::Debug for ConversationEndpoint {
             .field("peers", &self.peers.len())
             .field("cursors", &Arc::strong_count(&self.held).saturating_sub(1))
             .finish_non_exhaustive()
-    }
-}
-
-fn read_peer(peer: &mut Peer, now: i64) -> usize {
-    let open = !matches!(peer.stage, Stage::Closing);
-    if open && peer.lines.buffered() <= peer.max_line() {
-        peer.read(now)
-    } else {
-        0
     }
 }

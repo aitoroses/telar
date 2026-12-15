@@ -1,0 +1,292 @@
+use super::JsError;
+use rquickjs::{CatchResultExt, CaughtError, Ctx, Filter, Type, Value};
+
+const MAX_DEPTH: usize = 64;
+const MAX_ERR_BYTES: usize = 256;
+
+struct CappedJsonSink {
+    buf: Vec<u8>,
+    cap: usize,
+    reserved: usize,
+}
+
+impl CappedJsonSink {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap.min(4_096)),
+            cap,
+            reserved: 0,
+        }
+    }
+
+    const fn written(&self) -> usize {
+        self.buf.len()
+    }
+
+    const fn rem(&self) -> usize {
+        self.cap
+            .saturating_sub(self.buf.len())
+            .saturating_sub(self.reserved)
+    }
+
+    fn overflow(&self) -> JsError {
+        JsError::InvalidReply {
+            message: format!("reply exceeded bounded byte limit {}", self.cap),
+        }
+    }
+
+    fn write_raw(&mut self, bytes: &[u8]) -> Result<(), JsError> {
+        if bytes.len() > self.rem() {
+            return Err(self.overflow());
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn reserve_close(&mut self, count: usize) -> Result<(), JsError> {
+        if count > self.rem() {
+            return Err(self.overflow());
+        }
+        self.reserved = self.reserved.saturating_add(count);
+        Ok(())
+    }
+
+    fn close_with(&mut self, byte: u8) {
+        self.reserved = self.reserved.saturating_sub(1);
+        self.buf.push(byte);
+    }
+
+    fn write_json_str(&mut self, s: &str) -> Result<(), JsError> {
+        if s.len().saturating_add(2) > self.rem() {
+            return Err(self.overflow());
+        }
+        self.write_raw(b"\"")?;
+        for ch in s.chars() {
+            self.write_escaped_char(ch)?;
+        }
+        self.write_raw(b"\"")
+    }
+
+    fn write_escaped_char(&mut self, ch: char) -> Result<(), JsError> {
+        match ch {
+            '"' => self.write_raw(b"\\\""),
+            '\\' => self.write_raw(b"\\\\"),
+            '\x08' => self.write_raw(b"\\b"),
+            '\x0c' => self.write_raw(b"\\f"),
+            '\n' => self.write_raw(b"\\n"),
+            '\r' => self.write_raw(b"\\r"),
+            '\t' => self.write_raw(b"\\t"),
+            c if u32::from(c) < 0x20 => {
+                let code = u32::from(c);
+                let escaped = format!("\\u{code:04x}");
+                self.write_raw(escaped.as_bytes())
+            }
+            c => {
+                let mut tmp = [0_u8; 4];
+                let encoded = c.encode_utf8(&mut tmp);
+                self.write_raw(encoded.as_bytes())
+            }
+        }
+    }
+
+    fn into_string(self) -> Result<String, JsError> {
+        String::from_utf8(self.buf).map_err(|err| JsError::InvalidReply {
+            message: truncate_utf8(&err.to_string(), MAX_ERR_BYTES),
+        })
+    }
+}
+
+pub(super) fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = 0_usize;
+    for (idx, ch) in text.char_indices() {
+        let next = idx.saturating_add(ch.len_utf8());
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    text.get(..end).unwrap_or_default().to_owned()
+}
+
+pub(super) fn bound_js_error(err: JsError) -> JsError {
+    match err {
+        JsError::Runtime { message } => JsError::Runtime {
+            message: truncate_utf8(&message, MAX_ERR_BYTES),
+        },
+        JsError::InvalidReply { message } => JsError::InvalidReply {
+            message: truncate_utf8(&message, MAX_ERR_BYTES),
+        },
+        JsError::InvalidDeclare { message } => JsError::InvalidDeclare {
+            message: truncate_utf8(&message, MAX_ERR_BYTES),
+        },
+        JsError::InvalidUtf8 { message } => JsError::InvalidUtf8 {
+            message: truncate_utf8(&message, MAX_ERR_BYTES),
+        },
+        other @ (JsError::HashMismatch { .. }
+        | JsError::TimedOut
+        | JsError::MissingExport { .. }) => other,
+    }
+}
+
+fn map_bounded_caught(err: CaughtError<'_>) -> JsError {
+    bound_js_error(super::map_caught(err))
+}
+
+fn encode_array<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    sink: &mut CappedJsonSink,
+    depth: usize,
+) -> Result<(), JsError> {
+    let Some(arr) = value.as_array() else {
+        return Err(JsError::InvalidReply {
+            message: String::from("expected array value"),
+        });
+    };
+    sink.reserve_close(1)?;
+    sink.write_raw(b"[")?;
+    for idx in 0..arr.len() {
+        if idx > 0 {
+            sink.write_raw(b",")?;
+        }
+        let item: Value<'js> = arr.get(idx).catch(ctx).map_err(map_bounded_caught)?;
+        encode_value(ctx, &item, sink, depth.saturating_add(1))?;
+    }
+    sink.close_with(b']');
+    Ok(())
+}
+
+fn encode_object<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    sink: &mut CappedJsonSink,
+    depth: usize,
+) -> Result<(), JsError> {
+    if value.is_function() || value.is_promise() || value.is_constructor() {
+        return Err(JsError::InvalidReply {
+            message: String::from("non-data object cannot be serialized"),
+        });
+    }
+    let Some(obj) = value.as_object() else {
+        return Err(JsError::InvalidReply {
+            message: String::from("expected object value"),
+        });
+    };
+    sink.reserve_close(1)?;
+    sink.write_raw(b"{")?;
+    let mut first = true;
+    let props = obj.own_props::<String, Value<'js>>(Filter::new().string().enum_only());
+    for entry in props {
+        let (key, val) = entry.catch(ctx).map_err(map_bounded_caught)?;
+        if val.is_undefined() {
+            continue;
+        }
+        if !first {
+            sink.write_raw(b",")?;
+        }
+        first = false;
+        sink.write_json_str(&key)?;
+        sink.write_raw(b":")?;
+        encode_value(ctx, &val, sink, depth.saturating_add(1))?;
+    }
+    sink.close_with(b'}');
+    Ok(())
+}
+
+fn encode_number(value: &Value<'_>, sink: &mut CappedJsonSink) -> Result<(), JsError> {
+    if let Some(i) = value.as_int() {
+        let text = i.to_string();
+        return sink.write_raw(text.as_bytes());
+    }
+    let Some(f) = value.as_float() else {
+        return Err(JsError::InvalidReply {
+            message: String::from("invalid numeric reply token"),
+        });
+    };
+    if !f.is_finite() {
+        return Err(JsError::InvalidReply {
+            message: String::from("non-finite float in reply"),
+        });
+    }
+    let text = if f == 0.0 {
+        String::from("0")
+    } else {
+        f.to_string()
+    };
+    sink.write_raw(text.as_bytes())
+}
+
+fn encode_string(value: &Value<'_>, sink: &mut CappedJsonSink) -> Result<(), JsError> {
+    let Some(js_str) = value.as_string() else {
+        return Err(JsError::InvalidReply {
+            message: String::from("expected string reply token"),
+        });
+    };
+    let text = js_str.to_string().map_err(|err| JsError::InvalidReply {
+        message: truncate_utf8(&err.to_string(), MAX_ERR_BYTES),
+    })?;
+    sink.write_json_str(&text)
+}
+
+fn encode_value<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    sink: &mut CappedJsonSink,
+    depth: usize,
+) -> Result<(), JsError> {
+    if depth > MAX_DEPTH {
+        return Err(JsError::InvalidReply {
+            message: format!("reply exceeded max depth {MAX_DEPTH}"),
+        });
+    }
+    match value.type_of() {
+        Type::Null => sink.write_raw(b"null"),
+        Type::Bool => sink.write_raw(if value.as_bool() == Some(true) {
+            b"true"
+        } else {
+            b"false"
+        }),
+        Type::Int | Type::Float => encode_number(value, sink),
+        Type::String => encode_string(value, sink),
+        Type::Array => encode_array(ctx, value, sink, depth),
+        Type::Object => encode_object(ctx, value, sink, depth),
+        Type::Uninitialized
+        | Type::Undefined
+        | Type::BigInt
+        | Type::Symbol
+        | Type::Function
+        | Type::Constructor
+        | Type::Exception
+        | Type::Promise
+        | Type::Proxy
+        | Type::Module
+        | Type::Unknown => Err(JsError::InvalidReply {
+            message: String::from("unsupported JS value type in bounded reply"),
+        }),
+    }
+}
+
+pub(super) fn encode_js_value_bounded<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    max_bytes: usize,
+) -> (usize, Result<String, JsError>) {
+    let mut sink = CappedJsonSink::new(max_bytes);
+    match encode_value(ctx, value, &mut sink, 0) {
+        Ok(()) => {
+            let written = sink.written();
+            (written, sink.into_string())
+        }
+        Err(err) => {
+            let written = sink.written();
+            let err = bound_js_error(err);
+            let accounted = written
+                .max(err.to_string().len().min(max_bytes))
+                .min(max_bytes);
+            (accounted, Err(err))
+        }
+    }
+}

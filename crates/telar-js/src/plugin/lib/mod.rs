@@ -1,3 +1,5 @@
+mod bounded_json;
+
 use crate::config::ModuleSource;
 use core::error::Error as StdError;
 use core::fmt;
@@ -534,6 +536,33 @@ impl JsPlugin {
         })
     }
 
+    pub fn call_line_bounded(
+        &mut self,
+        line: &str,
+        max_reply_bytes: usize,
+        expired: impl FnMut() -> bool + Send + 'static,
+    ) -> (usize, Result<String, JsError>) {
+        let mut written = 0_usize;
+        let result = with_interrupt(&mut self.runtime, expired, |_| {
+            let saved = self.host_context.with(|ctx| load_namespace(&ctx))?;
+            let (bytes, out) = self
+                .context
+                .with(|ctx| invoke_call_bounded(&ctx, &saved, line, max_reply_bytes));
+            written = bytes;
+            out
+        });
+        match result {
+            Ok(reply) => (written, Ok(reply)),
+            Err(err) => {
+                let err = bounded_json::bound_js_error(err);
+                let accounted = written
+                    .max(err.to_string().len().min(max_reply_bytes))
+                    .min(max_reply_bytes);
+                (accounted, Err(err))
+            }
+        }
+    }
+
     pub fn call_raw_str(
         &mut self,
         export: &'static str,
@@ -789,6 +818,38 @@ fn invoke_call(
     let arg = ctx.json_parse(line).catch(ctx).map_err(map_caught)?;
     let reply: Value<'_> = func.call((arg,)).catch(ctx).map_err(map_caught)?;
     stringify_value(ctx, reply)
+}
+
+fn invoke_call_bounded(
+    ctx: &Ctx<'_>,
+    saved: &Persistent<Object<'static>>,
+    line: &str,
+    max_reply_bytes: usize,
+) -> (usize, Result<String, JsError>) {
+    let Ok(ns) = saved.clone().restore(ctx).catch(ctx).map_err(map_caught) else {
+        return (
+            0,
+            Err(JsError::Runtime {
+                message: String::from("failed to restore module namespace"),
+            }),
+        );
+    };
+    let raw: Value<'_> = match ns.get("call").catch(ctx).map_err(map_caught) {
+        Ok(v) => v,
+        Err(err) => return (0, Err(bounded_json::bound_js_error(err))),
+    };
+    let Some(func) = raw.into_function() else {
+        return (0, Err(JsError::MissingExport { name: "call" }));
+    };
+    let arg = match ctx.json_parse(line).catch(ctx).map_err(map_caught) {
+        Ok(v) => v,
+        Err(err) => return (0, Err(bounded_json::bound_js_error(err))),
+    };
+    let reply: Value<'_> = match func.call((arg,)).catch(ctx).map_err(map_caught) {
+        Ok(v) => v,
+        Err(err) => return (0, Err(bounded_json::bound_js_error(err))),
+    };
+    bounded_json::encode_js_value_bounded(ctx, &reply, max_reply_bytes)
 }
 
 fn invoke_call_raw_str(

@@ -301,5 +301,46 @@ export function call(f) {
             obs.bridge_resp > 0,
             "failed/thrown call must record error/reply bytes in observer, got 0"
         );
+
+        let call_big = decode_wire_frame(
+            r#"{"type":"call","id":"c2","point":"probe:fail","args":{"mode":"big"}}"#,
+        )
+        .unwrap();
+        observe::reset();
+        assert!(
+            transport
+                .exchange_bounded(&call_big, (1_024, 4_096), CallDeadline::default_call())
+                .is_err()
+        );
+        let obs_big = observe::seat_bytes(SEAT1);
+        assert!(obs_big.bridge_req > 0 && obs_big.bridge_req <= 1_024);
+        assert!(obs_big.bridge_resp > 0 && obs_big.bridge_resp <= 4_096);
+    }
+
+    #[test]
+    fn history_bridge_digest_understated_reply_caught_by_source_observer() {
+        let src = r#"
+export const declare = { type: "declare", v: 1, name: "dig", capabilities: [], opens: [], fills: ["probe:dig"], wraps: [] };
+export function call(f) {
+  const obs = Reflect.get(globalThis, "__telar_observe_digest");
+  if (typeof obs === "function") Reflect.apply(obs, undefined, [12345]);
+  return { type: "answer", id: f.id, value: { phase: "reduce", done: false, hashedBytes: 0 } };
+}
+"#;
+        let hash = Sha256Hex::new(sha256_bytes_hex(src.as_bytes())).unwrap();
+        let module = VerifiedModule::from_bytes(src.as_bytes(), &hash).unwrap();
+        let mut transport = JsTransport::open(&module, CallDeadline::default_call()).unwrap();
+        let call = decode_wire_frame(r#"{"type":"call","id":"d1","point":"probe:dig","args":{}}"#)
+            .unwrap();
+        observe::reset();
+        let _guard = observe::SeatGuard::enter(Some(SEAT1));
+        assert!(
+            transport
+                .exchange_bounded(&call, (1_024, 1_024), CallDeadline::default_call())
+                .is_ok()
+        );
+        let obs = observe::seat_bytes(SEAT1);
+        assert_eq!(obs.js_source_digest, 12_345);
+        assert_eq!(obs.js_digest, 12_345);
     }
 }

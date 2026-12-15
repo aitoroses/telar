@@ -3,6 +3,17 @@ pub(super) const TURN_HASH_CAP: usize = 262_144;
 pub(super) const TURN_ENCODE_CAP: usize = 262_144;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BudgetReservation {
+    reserved: usize,
+}
+
+impl BudgetReservation {
+    pub(super) const fn amount(self) -> usize {
+        self.reserved
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TurnBudget {
     read: usize,
     hash: usize,
@@ -13,6 +24,12 @@ impl Default for TurnBudget {
     fn default() -> Self {
         Self::fresh()
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettleMode {
+    Exact,
+    Conservative,
 }
 
 impl TurnBudget {
@@ -80,6 +97,56 @@ impl TurnBudget {
 
     pub const fn charge_encode(&mut self, bytes: usize) {
         self.encode = self.encode.saturating_sub(bytes);
+    }
+
+    pub(super) const fn reserve_encode(&mut self, want: usize) -> Option<BudgetReservation> {
+        if self.encode < want {
+            return None;
+        }
+        self.encode = self.encode.saturating_sub(want);
+        Some(BudgetReservation { reserved: want })
+    }
+
+    pub(super) const fn settle_encode(
+        &mut self,
+        res: BudgetReservation,
+        actual: usize,
+        mode: SettleMode,
+    ) {
+        if matches!(mode, SettleMode::Exact) {
+            let refund = res.reserved.saturating_sub(actual);
+            let next = self.encode.saturating_add(refund);
+            self.encode = if next > TURN_ENCODE_CAP {
+                TURN_ENCODE_CAP
+            } else {
+                next
+            };
+        }
+    }
+
+    pub(super) const fn reserve_hash(&mut self, want: usize) -> Option<BudgetReservation> {
+        if self.hash < want {
+            return None;
+        }
+        self.hash = self.hash.saturating_sub(want);
+        Some(BudgetReservation { reserved: want })
+    }
+
+    pub(super) const fn settle_hash(
+        &mut self,
+        res: BudgetReservation,
+        actual: usize,
+        mode: SettleMode,
+    ) {
+        if matches!(mode, SettleMode::Exact) {
+            let refund = res.reserved.saturating_sub(actual);
+            let next = self.hash.saturating_add(refund);
+            self.hash = if next > TURN_HASH_CAP {
+                TURN_HASH_CAP
+            } else {
+                next
+            };
+        }
     }
 
     #[cfg(test)]
@@ -200,15 +267,12 @@ pub(super) mod observe {
         }
     }
 
-    pub(in super::super) fn record_js_digest(bytes: usize) {
-        if bytes > 0 {
-            record(|o| o.js_digest = o.js_digest.saturating_add(bytes));
-        }
-    }
-
     pub(in super::super) fn record_js_source_digest(bytes: usize) {
         if bytes > 0 {
-            record(|o| o.js_source_digest = o.js_source_digest.saturating_add(bytes));
+            record(|o| {
+                o.js_digest = o.js_digest.saturating_add(bytes);
+                o.js_source_digest = o.js_source_digest.saturating_add(bytes);
+            });
         }
     }
 

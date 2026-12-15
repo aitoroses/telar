@@ -1,67 +1,29 @@
-use super::conversation_budget::TurnBudget;
-use super::conversation_history_index::{
-    AliasDelta, ChunkLines, HistoryIndex, HistoryMetrics, ItemDelta, json_u64, read_str_list,
-};
+use super::conversation_budget::{BudgetReservation, SettleMode, TurnBudget};
+use super::conversation_history_index::{ChunkLines, HistoryIndex, HistoryMetrics, read_str_list};
 use super::conversation_history_stage::{
-    AccumDelta, InputEdge, KeysDone, MIN_LARGE_KEY_ROOM, MIN_PAGE_ROOM, PullItemBuilder,
-    RESP_WIRE_OVERHEAD, ReduceBatch, ReducePick, RouteMeta, StageEdge, StagePick, StageSpan,
-    StageTracker, apply_pull_chunk, base_req_bytes, call_staged, charge_js_digest_budget,
-    finalize_pulled_items, flush_abandoned_budgeted, json_str_utf8_bytes, merge_delta_fields,
-    pack_kv_batch, pack_reduce_inputs, pack_str_batch, parse_keys_page, pick_stage_span_from_rest,
-    read_hashed_bytes, stage_fragment_hash_bytes,
+    AccumDelta, DropRoute, InputEdge, ItemsBatch, ItemsPick, KeysDone, MIN_LARGE_KEY_ROOM,
+    MIN_PAGE_ROOM, PullItemBuilder, RESP_WIRE_OVERHEAD, ReduceBatch, ReduceDelta, ReducePick,
+    RouteMeta, STAGE_ACK_RESP, StageEdge, StagePick, StageRecord, StageSpan, StageTracker,
+    apply_pull_chunk, base_req_bytes, call_staged_bounded, clamp_req_max_bytes,
+    drain_owner_closing, exact_req_cap, finalize_pulled_items, json_str_utf8_bytes,
+    merge_delta_fields, pack_items_inputs, pack_reduce_inputs, parse_done_header, parse_keys_page,
+    pick_stage_span_from_rest, read_hashed_bytes, record_js_digest_metrics, split_caps,
 };
+pub(super) use super::conversation_history_stage::{ReduceStep, ReducedChunk};
 use super::runner_impl::InstallationWorld;
 use core::mem;
 use core::sync::atomic::{AtomicU64, Ordering};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 static NEXT_STAGE_ID: AtomicU64 = AtomicU64::new(1);
 
 const PULL_REPLY_CAP: usize = 245_760;
 const MAX_PULL_CHUNKS: usize = 16_384;
 
-pub(super) struct ReducedChunk {
-    pub(super) cl: ChunkLines,
-    pub(super) next_line: u64,
-    pub(super) next_order: u64,
-    pub(super) seen_delta: Vec<String>,
-    pub(super) alias_delta: AliasDelta,
-    pub(super) item_delta: ItemDelta,
-    pub(super) changes: Vec<Value>,
-}
-
-pub(super) type CommittedChunk = (ChunkLines, Vec<Value>);
-
-impl ReducedChunk {
-    pub(super) fn commit_index(self, index: &mut HistoryIndex) -> Option<CommittedChunk> {
-        index.apply_validated(
-            (self.next_line, self.next_order),
-            self.seen_delta,
-            self.alias_delta,
-            self.item_delta,
-        )?;
-        Some((self.cl, self.changes))
-    }
-}
-
-pub(super) enum ReduceStep {
-    Pending,
-    Done(Box<ReducedChunk>),
-    Failed,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StageMode {
     Reset,
     Append,
-}
-
-struct ReduceDelta {
-    next_line: u64,
-    next_order: u64,
-    seen_delta: Vec<String>,
-    alias_delta: AliasDelta,
-    item_delta: ItemDelta,
 }
 
 enum ReducePhase {
@@ -102,21 +64,18 @@ enum ReducePhase {
 pub(super) struct ChunkReducerPass {
     cl: Option<ChunkLines>,
     stage_id: String,
+    owner_id: u64,
+    seat: String,
     base_line: u64,
     base_order: u64,
     tracker: StageTracker,
     js_active: bool,
-    js_bytes: usize,
     phase: ReducePhase,
 }
 
 impl Drop for ChunkReducerPass {
     fn drop(&mut self) {
-        if self.js_active {
-            self.js_active = false;
-            self.tracker
-                .abandon(mem::take(&mut self.stage_id), self.js_bytes);
-        }
+        self.transfer_to_closing();
     }
 }
 
@@ -125,33 +84,6 @@ enum StepTick {
     Pending,
     Done(Box<ReducedChunk>),
     Failed,
-}
-
-struct ItemsBatch {
-    seen: Vec<String>,
-    aliases: Map<String, Value>,
-    next_seen: usize,
-    next_alias: usize,
-    input_edge: InputEdge,
-    max_bytes: usize,
-}
-
-enum ItemsPick {
-    Ready(ItemsBatch),
-    Pending,
-    Failed,
-}
-
-struct StageSend {
-    frag_hash: usize,
-    out: Option<Value>,
-}
-
-struct DoneHeader {
-    next_line: u64,
-    next_order: u64,
-    inline_changes: Vec<Value>,
-    change_count: usize,
 }
 
 impl ChunkReducerPass {
@@ -176,18 +108,19 @@ impl ChunkReducerPass {
     pub(super) fn new(
         cl: ChunkLines,
         index: &HistoryIndex,
-        owner_id: u64,
+        (owner_id, seat): (u64, String),
         tracker: StageTracker,
     ) -> Self {
         let id = NEXT_STAGE_ID.fetch_add(1, Ordering::Relaxed);
         Self {
             cl: Some(cl),
             stage_id: format!("o{owner_id}-p{id}"),
+            owner_id,
+            seat,
             base_line: index.line,
             base_order: index.next_order,
             tracker,
             js_active: false,
-            js_bytes: 0,
             phase: ReducePhase::Staging {
                 pos: 0,
                 mode: StageMode::Reset,
@@ -195,27 +128,47 @@ impl ChunkReducerPass {
         }
     }
 
-    fn mark_js_closed(&mut self) {
+    fn mark_js_confirmed_absent(&mut self) {
         if self.js_active {
             self.js_active = false;
-            self.js_bytes = 0;
-            self.tracker.mark_done(&self.stage_id);
+            self.tracker.mark_confirmed_absent(&self.stage_id);
         }
     }
 
-    fn pending_or_fail(&mut self, room: usize) -> StepTick {
+    fn transfer_to_closing(&mut self) {
+        if self.js_active {
+            self.js_active = false;
+            self.tracker.transfer_to_closing(&self.stage_id);
+        }
+    }
+
+    fn fail_and_close(
+        &mut self,
+        world: &mut InstallationWorld,
+        (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+    ) -> StepTick {
+        self.transfer_to_closing();
+        let _ = drain_owner_closing(world, self.owner_id, &self.tracker, (budget, metrics));
+        StepTick::Failed
+    }
+
+    fn pending_or_fail(
+        &mut self,
+        room: usize,
+        world: &mut InstallationWorld,
+        (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+    ) -> StepTick {
         if room < MIN_LARGE_KEY_ROOM {
             StepTick::Pending
         } else {
-            self.mark_js_closed();
-            StepTick::Failed
+            self.fail_and_close(world, (budget, metrics))
         }
     }
 
     pub(super) fn step(
         &mut self,
         world: &mut InstallationWorld,
-        route_meta: (&Value, &str, &str),
+        route_meta: RouteMeta<'_>,
         index: &HistoryIndex,
         (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     ) -> ReduceStep {
@@ -253,7 +206,7 @@ impl ChunkReducerPass {
     fn pick_stage_span(
         &self,
         pos: usize,
-        route_meta: (&Value, &str, &str),
+        route_meta: RouteMeta<'_>,
         budget: &TurnBudget,
     ) -> StagePick {
         let Some(cl) = self.cl.as_ref() else {
@@ -269,7 +222,7 @@ impl ChunkReducerPass {
             return StagePick::Failed;
         };
         let req_fixed = base_req_bytes(route_meta)
-            .saturating_add(128)
+            .saturating_add(224)
             .saturating_add(json_str_utf8_bytes(&self.stage_id));
         let avail = budget.encode_rem().saturating_sub(req_fixed);
         let max_hash = budget.hash_rem().saturating_sub(1);
@@ -280,87 +233,150 @@ impl ChunkReducerPass {
         )
     }
 
-    fn step_staging(
-        &mut self,
-        world: &mut InstallationWorld,
-        route_meta: (&Value, &str, &str),
-        index: &HistoryIndex,
-        (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
-    ) -> StepTick {
-        let ReducePhase::Staging { pos, mode } = self.phase else {
-            return StepTick::Failed;
-        };
-        if self.tracker.has_abandoned()
-            && !flush_abandoned_budgeted(world, route_meta, &self.tracker, (budget, metrics))
-        {
-            return StepTick::Pending;
-        }
-        let span = match self.pick_stage_span(pos, route_meta, budget) {
-            StagePick::Ready(v) => v,
-            StagePick::Pending => return StepTick::Pending,
-            StagePick::Failed => return StepTick::Failed,
-        };
+    fn build_stage_req(&self, mode: StageMode, span: &StageSpan, hash_cap: usize) -> Value {
         let mut req = json!({
             "phase": "stage",
             "stageId": self.stage_id,
             "line": self.base_line,
             "reset": mode == StageMode::Reset,
             "final": span.edge == StageEdge::Final,
+            "hashCap": hash_cap,
         });
         if let (Some(mb), Some(obj)) = (span.max_bytes, req.as_object_mut()) {
             obj.insert(String::from("maxBytes"), json!(mb));
         }
-        if mode == StageMode::Reset {
-            metrics.proj_input_bytes = metrics.proj_input_bytes.saturating_add(span.raw_len);
-            self.js_active = true;
-            self.js_bytes = span.raw_len;
-            self.tracker.mark_active(&self.stage_id, span.raw_len);
-        }
-        let Some(sent) = self.send_stage_span((world, route_meta), &span, &req, (budget, metrics))
-        else {
-            self.mark_js_closed();
-            return StepTick::Failed;
-        };
-        let Some(out) = sent.out else {
-            self.mark_js_closed();
-            charge_js_digest_budget(budget, metrics, sent.frag_hash);
-            return StepTick::Failed;
-        };
-        self.finish_stage_reply(&out, (span.end, span.edge), index, (budget, metrics))
+        req
     }
 
-    fn send_stage_span(
-        &self,
-        (world, route_meta): (&mut InstallationWorld, RouteMeta<'_>),
-        span: &StageSpan,
-        req: &Value,
+    fn reserve_stage_slot(&mut self, route_meta: RouteMeta<'_>, raw_len: usize) -> bool {
+        #[cfg(not(test))]
+        let _ = raw_len;
+        let rec = StageRecord {
+            world_gen: self.tracker.current_world_gen(),
+            owner: self.owner_id,
+            stage_id: self.stage_id.clone(),
+            route: DropRoute {
+                seat: self.seat.clone(),
+                profile: route_meta.0.clone(),
+                session: route_meta.1.to_owned(),
+                cwd: route_meta.2.to_owned(),
+            },
+            #[cfg(test)]
+            bytes: raw_len,
+        };
+        if !self.tracker.try_reserve(rec) {
+            return false;
+        }
+        self.js_active = true;
+        true
+    }
+
+    fn dispatch_stage_fragment(
+        &mut self,
+        (mode, span, frag): (StageMode, &StageSpan, &str),
+        (route_meta, index): (RouteMeta<'_>, &HistoryIndex),
+        (world, budget, metrics): (&mut InstallationWorld, &mut TurnBudget, &mut HistoryMetrics),
+    ) -> StepTick {
+        let hash_need = frag.len().saturating_add(1).min(budget.hash_rem());
+        let Some(hash_res) = budget.reserve_hash(hash_need) else {
+            return StepTick::Pending;
+        };
+        let mut req = self.build_stage_req(mode, span, hash_need);
+        let want_resp = span
+            .max_bytes
+            .map_or(STAGE_ACK_RESP.saturating_add(RESP_WIRE_OVERHEAD), |mb| {
+                mb.saturating_add(RESP_WIRE_OVERHEAD)
+            });
+        let req_need = exact_req_cap(route_meta, frag, &req);
+        let Some(caps) = split_caps(budget.encode_rem(), req_need, want_resp) else {
+            budget.settle_hash(hash_res, 0, SettleMode::Exact);
+            return StepTick::Pending;
+        };
+        clamp_req_max_bytes(&mut req, caps.1);
+        if mode == StageMode::Reset {
+            if !self.reserve_stage_slot(route_meta, span.raw_len) {
+                budget.settle_hash(hash_res, 0, SettleMode::Exact);
+                return StepTick::Pending;
+            }
+            metrics.proj_input_bytes = metrics.proj_input_bytes.saturating_add(span.raw_len);
+        }
+        let Some(out) =
+            call_staged_bounded(world, (route_meta, frag, &req), caps, (budget, metrics))
+        else {
+            budget.settle_hash(hash_res, hash_need, SettleMode::Conservative);
+            record_js_digest_metrics(metrics, hash_need);
+            return self.fail_and_close(world, (budget, metrics));
+        };
+        self.finish_stage_reply(
+            &out,
+            (span.end, span.edge),
+            (hash_res, hash_need),
+            (index, world, budget, metrics),
+        )
+    }
+
+    fn step_staging(
+        &mut self,
+        world: &mut InstallationWorld,
+        route_meta: RouteMeta<'_>,
+        index: &HistoryIndex,
         (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
-    ) -> Option<StageSend> {
-        let raw = self.cl.as_ref()?.bytes.get(span.start..span.end)?;
-        let frag = str::from_utf8(raw).ok()?;
-        let frag_hash = stage_fragment_hash_bytes(frag);
-        let out = call_staged(world, route_meta, frag, req, (budget, metrics));
-        Some(StageSend { frag_hash, out })
+    ) -> StepTick {
+        let ReducePhase::Staging { pos, mode } = self.phase else {
+            return StepTick::Failed;
+        };
+        if self.tracker.has_closing_for_owner(self.owner_id)
+            && !drain_owner_closing(world, self.owner_id, &self.tracker, (budget, metrics))
+        {
+            return StepTick::Pending;
+        }
+        let span = match self.pick_stage_span(pos, route_meta, budget) {
+            StagePick::Ready(v) => v,
+            StagePick::Pending => return StepTick::Pending,
+            StagePick::Failed => return self.fail_and_close(world, (budget, metrics)),
+        };
+        let Some(frag) = self
+            .cl
+            .as_ref()
+            .and_then(|c| c.bytes.get(span.start..span.end))
+            .and_then(|b| str::from_utf8(b).ok())
+            .map(ToOwned::to_owned)
+        else {
+            return self.fail_and_close(world, (budget, metrics));
+        };
+        self.dispatch_stage_fragment(
+            (mode, &span, &frag),
+            (route_meta, index),
+            (world, budget, metrics),
+        )
     }
 
     fn finish_stage_reply(
         &mut self,
         out: &Value,
         (next_pos, edge): (usize, StageEdge),
-        index: &HistoryIndex,
-        (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+        (hash_res, hash_need): (BudgetReservation, usize),
+        (index, world, budget, metrics): (
+            &HistoryIndex,
+            &mut InstallationWorld,
+            &mut TurnBudget,
+            &mut HistoryMetrics,
+        ),
     ) -> StepTick {
-        if out.get("phase").and_then(Value::as_str) != Some("stage")
-            || out.get("accepted").and_then(Value::as_bool) != Some(true)
-        {
-            self.mark_js_closed();
-            return StepTick::Failed;
-        }
-        let Some(hashed) = read_hashed_bytes(out) else {
-            self.mark_js_closed();
-            return StepTick::Failed;
+        let valid_stage = out.get("phase").and_then(Value::as_str) == Some("stage")
+            && out.get("accepted").and_then(Value::as_bool) == Some(true);
+        let Some(hashed) = valid_stage.then(|| read_hashed_bytes(out)).flatten() else {
+            budget.settle_hash(hash_res, hash_need, SettleMode::Conservative);
+            record_js_digest_metrics(metrics, hash_need);
+            return self.fail_and_close(world, (budget, metrics));
         };
-        charge_js_digest_budget(budget, metrics, hashed);
+        let mode = if hashed <= hash_need {
+            SettleMode::Exact
+        } else {
+            SettleMode::Conservative
+        };
+        budget.settle_hash(hash_res, hashed, mode);
+        record_js_digest_metrics(metrics, hashed);
         if edge == StageEdge::More {
             self.phase = ReducePhase::Staging {
                 pos: next_pos,
@@ -369,15 +385,13 @@ impl ChunkReducerPass {
             return StepTick::Continue;
         }
         let Some(expected_lines) = self.cl.as_ref().map(|c| c.lines) else {
-            self.mark_js_closed();
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         };
         let Some(keys) = out
             .get("keys")
             .and_then(|v| parse_keys_page(v, expected_lines))
         else {
-            self.mark_js_closed();
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         };
         if keys.done == KeysDone::More {
             self.phase = ReducePhase::DrainKeys {
@@ -399,15 +413,15 @@ impl ChunkReducerPass {
     fn step_drain_keys(
         &mut self,
         world: &mut InstallationWorld,
-        route_meta: (&Value, &str, &str),
+        route_meta: RouteMeta<'_>,
         index: &HistoryIndex,
         (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     ) -> StepTick {
         let Some(expected_lines) = self.cl.as_ref().map(|c| c.lines) else {
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         };
         let req_bytes = base_req_bytes(route_meta)
-            .saturating_add(96)
+            .saturating_add(192)
             .saturating_add(json_str_utf8_bytes(&self.stage_id));
         let max_bytes = budget
             .encode_rem()
@@ -416,17 +430,28 @@ impl ChunkReducerPass {
         if max_bytes < MIN_PAGE_ROOM {
             return StepTick::Pending;
         }
-        let req = json!({
+        let mut req = json!({
             "phase": "keys",
             "stageId": self.stage_id,
             "line": self.base_line,
             "maxBytes": max_bytes,
         });
-        let Some(out) = call_staged(world, route_meta, "", &req, (budget, metrics)) else {
-            self.mark_js_closed();
-            return StepTick::Failed;
+        let req_need = exact_req_cap(route_meta, "", &req);
+        let want_resp = max_bytes.saturating_add(RESP_WIRE_OVERHEAD);
+        let Some(caps) = split_caps(budget.encode_rem(), req_need, want_resp) else {
+            return StepTick::Pending;
         };
-        self.apply_drain_keys_reply(&out, (expected_lines, max_bytes), index, metrics)
+        clamp_req_max_bytes(&mut req, caps.1);
+        let Some(out) = call_staged_bounded(world, (route_meta, "", &req), caps, (budget, metrics))
+        else {
+            return self.fail_and_close(world, (budget, metrics));
+        };
+        self.apply_drain_keys_reply(
+            &out,
+            (expected_lines, max_bytes),
+            index,
+            (world, budget, metrics),
+        )
     }
 
     fn apply_drain_keys_reply(
@@ -434,15 +459,13 @@ impl ChunkReducerPass {
         out: &Value,
         (expected_lines, max_bytes): (u64, usize),
         index: &HistoryIndex,
-        metrics: &mut HistoryMetrics,
+        (world, budget, metrics): (&mut InstallationWorld, &mut TurnBudget, &mut HistoryMetrics),
     ) -> StepTick {
         if out.get("phase").and_then(Value::as_str) != Some("keys") {
-            self.mark_js_closed();
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         }
         let Some(page) = parse_keys_page(out, expected_lines) else {
-            self.mark_js_closed();
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         };
         let empty = page.replay_keys.is_empty() && page.alias_keys.is_empty();
         let ReducePhase::DrainKeys {
@@ -452,13 +475,13 @@ impl ChunkReducerPass {
             alias_keys,
         } = &mut self.phase
         else {
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         };
         replay_keys.extend(page.replay_keys);
         alias_keys.extend(page.alias_keys);
         if page.done == KeysDone::More {
             return if empty {
-                self.pending_or_fail(max_bytes)
+                self.pending_or_fail(max_bytes, world, (budget, metrics))
             } else {
                 StepTick::Continue
             };
@@ -470,7 +493,7 @@ impl ChunkReducerPass {
             ..
         } = mem::replace(&mut self.phase, ReducePhase::Finished)
         else {
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         };
         self.advance_after_keys(
             (done_lines, done_vis),
@@ -488,7 +511,7 @@ impl ChunkReducerPass {
         metrics: &mut HistoryMetrics,
     ) -> StepTick {
         if !has_visible && alias_keys.is_empty() {
-            self.mark_js_closed();
+            self.mark_js_confirmed_absent();
             let Some(cl) = self.take_cl() else {
                 return StepTick::Failed;
             };
@@ -529,9 +552,9 @@ impl ChunkReducerPass {
         StepTick::Continue
     }
 
-    fn pick_items_batch(&self, route_meta: (&Value, &str, &str), budget: &TurnBudget) -> ItemsPick {
+    fn pick_items_batch(&self, route_meta: RouteMeta<'_>, budget: &TurnBudget) -> ItemsPick {
         let req_fixed = base_req_bytes(route_meta)
-            .saturating_add(128)
+            .saturating_add(224)
             .saturating_add(json_str_utf8_bytes(&self.stage_id));
         let avail = budget
             .encode_rem()
@@ -550,52 +573,22 @@ impl ChunkReducerPass {
         else {
             return ItemsPick::Failed;
         };
-        let has_inputs = *seen_pos < seen.len() || *alias_pos < aliases.len();
-        let req_room = avail.saturating_sub(MIN_PAGE_ROOM);
-        let (b_seen, next_seen, u_s) = pack_str_batch(seen, *seen_pos, req_room);
-        let ab = pack_kv_batch(aliases, *alias_pos, req_room.saturating_sub(u_s));
-        if has_inputs && next_seen == *seen_pos && ab.next == *alias_pos {
-            return if req_room < MIN_LARGE_KEY_ROOM {
-                ItemsPick::Pending
-            } else {
-                ItemsPick::Failed
-            };
-        }
-        let max_bytes = avail.saturating_sub(u_s.saturating_add(ab.used));
-        if max_bytes < MIN_PAGE_ROOM {
-            return ItemsPick::Pending;
-        }
-        let input_edge = if next_seen < seen.len() || ab.next < aliases.len() {
-            InputEdge::More
-        } else {
-            InputEdge::Done
-        };
-        ItemsPick::Ready(ItemsBatch {
-            seen: b_seen,
-            aliases: ab.map,
-            next_seen,
-            next_alias: ab.next,
-            input_edge,
-            max_bytes,
-        })
+        pack_items_inputs((seen, *seen_pos), (aliases, *alias_pos), avail)
     }
 
     fn step_items(
         &mut self,
         world: &mut InstallationWorld,
-        route_meta: (&Value, &str, &str),
+        route_meta: RouteMeta<'_>,
         index: &HistoryIndex,
         (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     ) -> StepTick {
         let batch = match self.pick_items_batch(route_meta, budget) {
             ItemsPick::Ready(v) => v,
             ItemsPick::Pending => return StepTick::Pending,
-            ItemsPick::Failed => {
-                self.mark_js_closed();
-                return StepTick::Failed;
-            }
+            ItemsPick::Failed => return self.fail_and_close(world, (budget, metrics)),
         };
-        let req = json!({
+        let mut req = json!({
             "phase": "items",
             "stageId": self.stage_id,
             "line": self.base_line,
@@ -604,11 +597,17 @@ impl ChunkReducerPass {
             "moreInputs": batch.input_edge == InputEdge::More,
             "maxBytes": batch.max_bytes,
         });
-        let Some(out) = call_staged(world, route_meta, "", &req, (budget, metrics)) else {
-            self.mark_js_closed();
-            return StepTick::Failed;
+        let req_need = exact_req_cap(route_meta, "", &req);
+        let want_resp = batch.max_bytes.saturating_add(RESP_WIRE_OVERHEAD);
+        let Some(caps) = split_caps(budget.encode_rem(), req_need, want_resp) else {
+            return StepTick::Pending;
         };
-        self.finish_items_reply(&out, &batch, index, metrics)
+        clamp_req_max_bytes(&mut req, caps.1);
+        let Some(out) = call_staged_bounded(world, (route_meta, "", &req), caps, (budget, metrics))
+        else {
+            return self.fail_and_close(world, (budget, metrics));
+        };
+        self.finish_items_reply(&out, &batch, index, (world, budget, metrics))
     }
 
     fn finish_items_reply(
@@ -616,15 +615,13 @@ impl ChunkReducerPass {
         out: &Value,
         batch: &ItemsBatch,
         index: &HistoryIndex,
-        metrics: &mut HistoryMetrics,
+        (world, budget, metrics): (&mut InstallationWorld, &mut TurnBudget, &mut HistoryMetrics),
     ) -> StepTick {
         if out.get("phase").and_then(Value::as_str) != Some("items") {
-            self.mark_js_closed();
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         }
         let Some(keys) = out.get("itemKeys").and_then(read_str_list) else {
-            self.mark_js_closed();
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         };
         let done = out.get("done").and_then(Value::as_bool).unwrap_or(true);
         let empty = keys.is_empty();
@@ -635,7 +632,7 @@ impl ChunkReducerPass {
             ..
         } = &mut self.phase
         else {
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         };
         *seen_pos = batch.next_seen;
         *alias_pos = batch.next_alias;
@@ -645,7 +642,7 @@ impl ChunkReducerPass {
         }
         if !done {
             return if empty {
-                self.pending_or_fail(batch.max_bytes)
+                self.pending_or_fail(batch.max_bytes, world, (budget, metrics))
             } else {
                 StepTick::Continue
             };
@@ -679,13 +676,9 @@ impl ChunkReducerPass {
         StepTick::Continue
     }
 
-    fn pick_reduce_batch(
-        &self,
-        route_meta: (&Value, &str, &str),
-        budget: &TurnBudget,
-    ) -> ReducePick {
+    fn pick_reduce_batch(&self, route_meta: RouteMeta<'_>, budget: &TurnBudget) -> ReducePick {
         let req_fixed = base_req_bytes(route_meta)
-            .saturating_add(176)
+            .saturating_add(288)
             .saturating_add(json_str_utf8_bytes(&self.stage_id));
         let avail = budget
             .encode_rem()
@@ -717,21 +710,26 @@ impl ChunkReducerPass {
     fn step_reduce(
         &mut self,
         world: &mut InstallationWorld,
-        route_meta: (&Value, &str, &str),
+        route_meta: RouteMeta<'_>,
         (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     ) -> StepTick {
         let Some(lines) = self.cl.as_ref().map(|c| c.lines) else {
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         };
         let batch = match self.pick_reduce_batch(route_meta, budget) {
             ReducePick::Ready(v) => v,
             ReducePick::Pending => return StepTick::Pending,
-            ReducePick::Failed => {
-                self.mark_js_closed();
-                return StepTick::Failed;
-            }
+            ReducePick::Failed => return self.fail_and_close(world, (budget, metrics)),
         };
-        let req = json!({
+        let hash_need = if batch.input_edge == InputEdge::Done && !batch.hashing_done {
+            batch.hash_cap
+        } else {
+            0
+        };
+        let Some(hash_res) = budget.reserve_hash(hash_need) else {
+            return StepTick::Pending;
+        };
+        let mut req = json!({
             "phase": "reduce",
             "stageId": self.stage_id,
             "line": self.base_line,
@@ -740,34 +738,50 @@ impl ChunkReducerPass {
             "aliases": batch.aliases,
             "items": batch.items,
             "moreInputs": batch.input_edge == InputEdge::More,
-            "hashCap": batch.hash_cap,
+            "hashCap": hash_need,
             "maxBytes": batch.max_bytes,
         });
-        let Some(out) = call_staged(world, route_meta, "", &req, (budget, metrics)) else {
-            self.mark_js_closed();
-            if batch.input_edge == InputEdge::Done && !batch.hashing_done {
-                charge_js_digest_budget(budget, metrics, batch.hash_cap);
-            }
-            return StepTick::Failed;
+        let req_need = exact_req_cap(route_meta, "", &req);
+        let want_resp = batch.max_bytes.saturating_add(RESP_WIRE_OVERHEAD);
+        let Some(caps) = split_caps(budget.encode_rem(), req_need, want_resp) else {
+            budget.settle_hash(hash_res, 0, SettleMode::Exact);
+            return StepTick::Pending;
         };
-        self.finish_reduce_reply(&out, lines, &batch, (budget, metrics))
+        clamp_req_max_bytes(&mut req, caps.1);
+        let Some(out) = call_staged_bounded(world, (route_meta, "", &req), caps, (budget, metrics))
+        else {
+            budget.settle_hash(hash_res, hash_need, SettleMode::Conservative);
+            record_js_digest_metrics(metrics, hash_need);
+            return self.fail_and_close(world, (budget, metrics));
+        };
+        self.finish_reduce_reply(
+            &out,
+            lines,
+            (&batch, hash_res, hash_need),
+            (world, budget, metrics),
+        )
     }
 
     fn finish_reduce_reply(
         &mut self,
         out: &Value,
         expected_lines: u64,
-        batch: &ReduceBatch,
-        (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+        (batch, hash_res, hash_need): (&ReduceBatch, BudgetReservation, usize),
+        (world, budget, metrics): (&mut InstallationWorld, &mut TurnBudget, &mut HistoryMetrics),
     ) -> StepTick {
         if out.get("phase").and_then(Value::as_str) != Some("reduce") {
-            self.mark_js_closed();
-            return StepTick::Failed;
+            budget.settle_hash(hash_res, hash_need, SettleMode::Conservative);
+            record_js_digest_metrics(metrics, hash_need);
+            return self.fail_and_close(world, (budget, metrics));
         }
         let hashed = read_hashed_bytes(out).unwrap_or(0);
-        if hashed > 0 {
-            charge_js_digest_budget(budget, metrics, hashed);
-        }
+        let mode = if hashed <= hash_need {
+            SettleMode::Exact
+        } else {
+            SettleMode::Conservative
+        };
+        budget.settle_hash(hash_res, hashed, mode);
+        record_js_digest_metrics(metrics, hashed);
         let ReducePhase::Reducing {
             seen_pos,
             alias_pos,
@@ -776,31 +790,32 @@ impl ChunkReducerPass {
             ..
         } = &mut self.phase
         else {
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         };
         *seen_pos = batch.next_seen;
         *alias_pos = batch.next_alias;
         *item_pos = batch.next_item;
         let Some(added) = merge_delta_fields(out, delta) else {
-            self.mark_js_closed();
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         };
         let hashing_done = delta.hashing_done;
         if out.get("done").and_then(Value::as_bool) == Some(false) {
             return self.continue_incomplete_reduce(
+                world,
                 (batch.input_edge, hashing_done),
                 (hashed, added, batch.max_bytes),
-                budget,
+                (budget, metrics),
             );
         }
-        self.complete_reduce_done(out, expected_lines)
+        self.complete_reduce_done(world, out, expected_lines, (budget, metrics))
     }
 
     fn continue_incomplete_reduce(
         &mut self,
+        world: &mut InstallationWorld,
         (input_edge, hashing_done): (InputEdge, bool),
         (hashed, added, max_bytes): (usize, usize, usize),
-        budget: &TurnBudget,
+        (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     ) -> StepTick {
         if input_edge == InputEdge::More {
             return StepTick::Continue;
@@ -813,21 +828,26 @@ impl ChunkReducerPass {
             };
         }
         if added == 0 {
-            return self.pending_or_fail(max_bytes);
+            return self.pending_or_fail(max_bytes, world, (budget, metrics));
         }
         StepTick::Continue
     }
 
-    fn complete_reduce_done(&mut self, out: &Value, expected_lines: u64) -> StepTick {
-        let Some(hdr) = self.parse_done_header(out, expected_lines) else {
-            self.mark_js_closed();
-            return StepTick::Failed;
+    fn complete_reduce_done(
+        &mut self,
+        world: &mut InstallationWorld,
+        out: &Value,
+        expected_lines: u64,
+        (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+    ) -> StepTick {
+        let Some(hdr) = parse_done_header(out, (self.base_line, self.base_order, expected_lines))
+        else {
+            return self.fail_and_close(world, (budget, metrics));
         };
         let ReducePhase::Reducing { delta, .. } =
             mem::replace(&mut self.phase, ReducePhase::Finished)
         else {
-            self.mark_js_closed();
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         };
         let full = ReduceDelta {
             next_line: hdr.next_line,
@@ -837,7 +857,7 @@ impl ChunkReducerPass {
             item_delta: delta.item_delta,
         };
         if hdr.inline_changes.len() == hdr.change_count {
-            self.mark_js_closed();
+            self.mark_js_confirmed_absent();
             let Some(cl) = self.take_cl() else {
                 return StepTick::Failed;
             };
@@ -852,8 +872,7 @@ impl ChunkReducerPass {
             }));
         }
         if !hdr.inline_changes.is_empty() || hdr.change_count > MAX_PULL_CHUNKS {
-            self.mark_js_closed();
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         }
         let items = (0..hdr.change_count).map(|_| None).collect();
         self.phase = ReducePhase::Pulling {
@@ -864,37 +883,14 @@ impl ChunkReducerPass {
         StepTick::Continue
     }
 
-    fn parse_done_header(&self, out: &Value, expected_lines: u64) -> Option<DoneHeader> {
-        let next_line = out.get("line").and_then(json_u64)?;
-        if next_line != self.base_line.saturating_add(expected_lines) {
-            return None;
-        }
-        let next_order = out.get("nextOrder").and_then(json_u64)?;
-        if next_order < self.base_order {
-            return None;
-        }
-        let inline_changes = out.get("changes").and_then(Value::as_array)?.clone();
-        let change_count = out
-            .get("changeCount")
-            .and_then(json_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(inline_changes.len());
-        Some(DoneHeader {
-            next_line,
-            next_order,
-            inline_changes,
-            change_count,
-        })
-    }
-
     fn step_pull(
         &mut self,
         world: &mut InstallationWorld,
-        route_meta: (&Value, &str, &str),
+        route_meta: RouteMeta<'_>,
         (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     ) -> StepTick {
         let req_bytes = base_req_bytes(route_meta)
-            .saturating_add(96)
+            .saturating_add(192)
             .saturating_add(json_str_utf8_bytes(&self.stage_id));
         let max_bytes = budget
             .encode_rem()
@@ -904,48 +900,56 @@ impl ChunkReducerPass {
         if max_bytes < MIN_PAGE_ROOM {
             return StepTick::Pending;
         }
-        let req = json!({
+        let mut req = json!({
             "phase": "pull",
             "stageId": self.stage_id,
             "line": self.base_line,
             "maxBytes": max_bytes,
         });
-        let Some(out) = call_staged(world, route_meta, "", &req, (budget, metrics)) else {
-            self.mark_js_closed();
-            return StepTick::Failed;
+        let req_need = exact_req_cap(route_meta, "", &req);
+        let want_resp = max_bytes.saturating_add(RESP_WIRE_OVERHEAD);
+        let Some(caps) = split_caps(budget.encode_rem(), req_need, want_resp) else {
+            return StepTick::Pending;
         };
-        self.apply_pull_reply(&out, max_bytes)
+        clamp_req_max_bytes(&mut req, caps.1);
+        let Some(out) = call_staged_bounded(world, (route_meta, "", &req), caps, (budget, metrics))
+        else {
+            return self.fail_and_close(world, (budget, metrics));
+        };
+        self.apply_pull_reply(world, &out, max_bytes, (budget, metrics))
     }
 
-    fn apply_pull_reply(&mut self, out: &Value, max_bytes: usize) -> StepTick {
+    fn apply_pull_reply(
+        &mut self,
+        world: &mut InstallationWorld,
+        out: &Value,
+        max_bytes: usize,
+        (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+    ) -> StepTick {
         if out.get("phase").and_then(Value::as_str) != Some("pull") {
-            self.mark_js_closed();
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         }
         let Some(done) = out.get("done").and_then(Value::as_bool) else {
-            self.mark_js_closed();
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         };
         let Some(chunks) = out.get("chunks").and_then(Value::as_array) else {
-            self.mark_js_closed();
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         };
         if !done && chunks.is_empty() {
-            return self.pending_or_fail(max_bytes);
+            return self.pending_or_fail(max_bytes, world, (budget, metrics));
         }
         let ReducePhase::Pulling { items, .. } = &mut self.phase else {
-            return StepTick::Failed;
+            return self.fail_and_close(world, (budget, metrics));
         };
         for raw in chunks {
             if apply_pull_chunk(items, raw).is_none() {
-                self.mark_js_closed();
-                return StepTick::Failed;
+                return self.fail_and_close(world, (budget, metrics));
             }
         }
         if !done {
             return StepTick::Continue;
         }
-        self.mark_js_closed();
+        self.mark_js_confirmed_absent();
         self.finish_pull()
     }
 

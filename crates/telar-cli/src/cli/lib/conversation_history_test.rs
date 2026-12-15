@@ -388,6 +388,26 @@ pub(super) mod tests {
             self.inner.lock().unwrap().release(binding, owner);
         }
 
+        fn release_budgeted(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            budget: &mut TurnBudget,
+        ) {
+            if self.hold_gen.as_deref() == Some(binding.generation.as_str()) {
+                self.held.lock().unwrap().push((binding.clone(), owner));
+                return;
+            }
+            self.inner
+                .lock()
+                .unwrap()
+                .release_budgeted(binding, owner, budget);
+        }
+
+        fn service_cleanup(&mut self, active_seats: &BTreeSet<String>) -> usize {
+            self.inner.lock().unwrap().service_cleanup(active_seats)
+        }
+
         fn prune_authority(&mut self, s: &BTreeSet<String>, seats: &BTreeMap<String, String>) {
             self.inner.lock().unwrap().prune_authority(s, seats);
         }

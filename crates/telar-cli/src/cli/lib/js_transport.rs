@@ -4,6 +4,7 @@ use super::read_bridge::GrantedReadBridge;
 use super::sdk::sdk_js_modules;
 use core::fmt;
 use std::collections::BTreeSet;
+use std::io::{self, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -211,6 +212,10 @@ impl JsTransport {
         self.last_wire_bytes
     }
 
+    pub(super) const fn is_tainted(&self) -> bool {
+        self.tainted
+    }
+
     pub(super) fn rebind_powers(&mut self, bridges: HostBridges) -> Result<(), PluginError> {
         let host = JsHostPowers {
             allowed_capabilities: installation_capabilities(),
@@ -250,6 +255,10 @@ impl JsTransport {
             .call_line(&line, move || deadline.is_expired())
             .map_err(|err| {
                 self.tainted = true;
+                let err_bytes = err.to_string().len().max(1);
+                self.last_wire_bytes.1 = err_bytes;
+                #[cfg(test)]
+                super::conversation_budget::observe::record_bridge_resp(err_bytes);
                 js_error(&err, deadline, |message| PluginError::InvalidAnswer {
                     message,
                 })
@@ -257,75 +266,127 @@ impl JsTransport {
         self.last_wire_bytes.1 = reply.len();
         #[cfg(test)]
         super::conversation_budget::observe::record_bridge_resp(reply.len());
-        let decoded = decode_wire_frame(&reply)?;
+        decode_wire_frame(&reply)
+    }
+
+    pub(super) fn exchange_bounded(
+        &mut self,
+        call: &StdioFrame,
+        (max_req, max_resp): (usize, usize),
+        deadline: CallDeadline,
+    ) -> Result<StdioFrame, PluginError> {
+        self.refused_by = None;
+        self.last_wire_bytes = (0, 0);
+        if taints_transport(call) {
+            self.tainted = true;
+        }
+        let (req_bytes, encoded) = encode_wire_frame_bounded(call, max_req);
+        self.last_wire_bytes.0 = req_bytes;
         #[cfg(test)]
-        observe_js_history_digest(call, &decoded);
-        Ok(decoded)
+        super::conversation_budget::observe::record_bridge_req(req_bytes);
+        let line = encoded?;
+        let (resp_bytes, raw) = self
+            .plugin
+            .call_line_bounded(&line, max_resp, move || deadline.is_expired());
+        self.last_wire_bytes.1 = resp_bytes;
+        #[cfg(test)]
+        super::conversation_budget::observe::record_bridge_resp(resp_bytes);
+        let reply = raw.map_err(|err| {
+            self.tainted = true;
+            js_error(&err, deadline, |message| PluginError::InvalidAnswer {
+                message,
+            })
+        })?;
+        decode_wire_frame(&reply)
     }
 }
 
-#[cfg(test)]
-fn stage_fragment_digest_bytes(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let mut total = 0_usize;
-    let mut idx = 0_usize;
-    while idx < bytes.len() {
-        let Some(&b) = bytes.get(idx) else {
-            break;
-        };
-        if b == b'\n' {
-            idx = idx.saturating_add(1);
-            continue;
-        }
-        if b == b'\r' && bytes.get(idx.saturating_add(1)) == Some(&b'\n') {
-            idx = idx.saturating_add(2);
-            continue;
-        }
-        total = total.saturating_add(1);
-        idx = idx.saturating_add(1);
-    }
-    total
+struct CappedWrite {
+    buf: Vec<u8>,
+    cap: usize,
 }
 
-#[cfg(test)]
-fn observe_js_history_digest(call: &StdioFrame, decoded: &StdioFrame) {
-    let StdioFrame::Call {
-        point,
-        args: Some(args),
-        ..
-    } = call
-    else {
-        return;
+impl Write for CappedWrite {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let rem = self.cap.saturating_sub(self.buf.len());
+        if buf.len() > rem {
+            if let Some(head) = buf.get(..rem) {
+                self.buf.extend_from_slice(head);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "request exceeded bounded byte limit",
+            ));
+        }
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn call_frame_value(frame: &StdioFrame) -> Result<serde_json::Value, PluginError> {
+    match frame {
+        StdioFrame::Call {
+            id,
+            point,
+            args,
+            wrap,
+        } => {
+            let mut map = serde_json::Map::new();
+            map.insert(
+                String::from("type"),
+                serde_json::Value::String(String::from("call")),
+            );
+            map.insert(String::from("id"), serde_json::Value::String(id.clone()));
+            map.insert(
+                String::from("point"),
+                serde_json::Value::String(point.clone()),
+            );
+            if let Some(a) = args {
+                map.insert(String::from("args"), a.clone());
+            }
+            if let Some(w) = wrap {
+                map.insert(String::from("wrap"), serde_json::Value::Bool(*w));
+            }
+            Ok(serde_json::Value::Object(map))
+        }
+        StdioFrame::Declare { .. } | StdioFrame::Answer { .. } | StdioFrame::Error { .. } => {
+            Err(PluginError::InvalidAnswer {
+                message: String::from("bounded encode only accepts call frames"),
+            })
+        }
+    }
+}
+
+fn encode_wire_frame_bounded(
+    frame: &StdioFrame,
+    max_bytes: usize,
+) -> (usize, Result<String, PluginError>) {
+    let val = match call_frame_value(frame) {
+        Ok(v) => v,
+        Err(err) => return (0, Err(err)),
     };
-    if point != "runtime:history" {
-        return;
-    }
-    match decoded {
-        StdioFrame::Answer { value, .. } => {
-            if let Some(hb) = value
-                .get("hashedBytes")
-                .and_then(super::conversation_history_index::json_u64)
-            {
-                super::conversation_budget::observe::record_js_digest(
-                    usize::try_from(hb).unwrap_or(usize::MAX),
-                );
-            }
+    let mut sink = CappedWrite {
+        buf: Vec::with_capacity(max_bytes.min(4_096)),
+        cap: max_bytes,
+    };
+    match serde_json::to_writer(&mut sink, &val) {
+        Ok(()) => {
+            let written = sink.buf.len();
+            let line = String::from_utf8(sink.buf).map_err(|err| PluginError::InvalidAnswer {
+                message: err.to_string(),
+            });
+            (written, line)
         }
-        StdioFrame::Error { .. } => {
-            let phase = args
-                .get("context")
-                .and_then(|c| c.get("reducer"))
-                .and_then(|r| r.get("phase"))
-                .and_then(serde_json::Value::as_str);
-            if phase == Some("stage")
-                && let Some(text) = args.get("transcript").and_then(serde_json::Value::as_str)
-            {
-                super::conversation_budget::observe::record_js_digest(stage_fragment_digest_bytes(
-                    text,
-                ));
-            }
-        }
-        StdioFrame::Declare { .. } | StdioFrame::Call { .. } => {}
+        Err(err) => (
+            sink.buf.len(),
+            Err(PluginError::InvalidAnswer {
+                message: err.to_string(),
+            }),
+        ),
     }
 }
 

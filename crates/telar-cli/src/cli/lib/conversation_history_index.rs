@@ -3,10 +3,12 @@ use super::conversation_auth::hex;
 use super::conversation_budget::TurnBudget;
 #[cfg(test)]
 use super::conversation_budget::observe;
+#[cfg(test)]
+use core::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use telar_powers::files::{FileIdentity, FileStamp};
+use telar_powers::files::{FileDirty, FileIdentity, FileStamp};
 
 pub(super) const PAGE_BYTES: usize = 524_288;
 pub(super) const MAX_BYTES: u64 = 67_108_864;
@@ -759,4 +761,113 @@ pub(super) fn read_item_delta(v: &Value) -> Option<ItemDelta> {
         out.push((k.clone(), ItemMeta::from_json(val)?));
     }
     Some(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WatchMode {
+    Real,
+    #[cfg(test)]
+    Manual,
+}
+
+enum WatchKind {
+    Real(FileDirty),
+    #[cfg(test)]
+    Manual,
+}
+
+pub(super) struct WatchSource {
+    kind: WatchKind,
+    #[cfg(test)]
+    injected: AtomicBool,
+}
+
+impl WatchSource {
+    pub(super) const fn real(watch: FileDirty) -> Self {
+        Self {
+            kind: WatchKind::Real(watch),
+            #[cfg(test)]
+            injected: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn manual() -> Self {
+        Self {
+            kind: WatchKind::Manual,
+            injected: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn is_dirty(&self) -> bool {
+        #[cfg(test)]
+        if self.injected.load(Ordering::Acquire) {
+            return true;
+        }
+        match &self.kind {
+            WatchKind::Real(w) => w.is_dirty(),
+            #[cfg(test)]
+            WatchKind::Manual => false,
+        }
+    }
+
+    pub(super) fn take(&self) -> bool {
+        #[cfg(test)]
+        let inj = self.injected.swap(false, Ordering::AcqRel);
+        #[cfg(not(test))]
+        let inj = false;
+        let real = match &self.kind {
+            WatchKind::Real(w) => w.take(),
+            #[cfg(test)]
+            WatchKind::Manual => false,
+        };
+        inj || real
+    }
+
+    #[cfg(test)]
+    pub(super) fn inject_dirty(&self) {
+        self.injected.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RebuildMode {
+    HashOnly,
+    RebuildIndex,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrefixCheck {
+    Pending,
+    Verified,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PageCursor {
+    pub(super) expected_cursor: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IncompleteRecheck {
+    Idle,
+    Pending,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SeedPhase {
+    Pending,
+    Draining,
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct IncompleteWitness {
+    pub(super) end: u64,
+    pub(super) stamp: FileStamp,
+}
+
+pub(super) enum StampCheck {
+    Clean,
+    Pending,
+    Failed,
 }

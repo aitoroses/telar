@@ -553,7 +553,7 @@ mod tests {
             "s1",
             (&cwd, &cwd, &path.display().to_string()),
         );
-        let mut hist = NativeHistory::new(Arc::clone(&routes));
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
         let b = binding_for(SEAT1, "gen-1");
         let page = drain_open_page(&mut hist, &b, StreamOwner(1), "r-1", None);
         assert_eq!(page.items.len(), 3);
@@ -947,7 +947,7 @@ mod tests {
         assert_eq!(with_space.len(), with_lf.len());
         fs::write(&path, &with_space).unwrap();
         route_seat(&routes, (SEAT1, "gen-1", "s1"), (&cwd, &path));
-        let mut hist = NativeHistory::new(Arc::clone(&routes));
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
         let b = binding_for(SEAT1, "gen-1");
         assert_eq!(
             drain_open_page(&mut hist, &b, StreamOwner(1), "r-1", None)

@@ -42,6 +42,27 @@ export interface DigestState {
   len: number;
 }
 
+export interface HashAllowance {
+  remaining: number;
+  used: number;
+}
+
+export interface ReducedChangeRef {
+  readonly anchorIdx: number;
+  readonly role: ConversationItem["role"];
+  readonly slot: number;
+  readonly order: number;
+  readonly revision: number;
+  readonly hash: string;
+  readonly owner: string;
+  readonly text: string;
+}
+
+export const MAX_STAGED = 64;
+export const MAX_STAGED_BYTES = 1_048_576;
+export const MAX_CHUNK_KEYS = 512;
+export const MAX_KEY_BYTES = 4_096;
+
 export const newDigest = (): DigestState => ({
   h1: 0x811c9dc5,
   h2: 0x9e3779b1,
@@ -52,6 +73,21 @@ export const newDigest = (): DigestState => ({
 
 const hex32 = (n: number) => (n >>> 0).toString(16).padStart(8, "0");
 
+export const hasLoneSurrogate = (s: string): boolean => {
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 >= s.length) return true;
+      const lo = s.charCodeAt(i + 1);
+      if (lo < 0xdc00 || lo > 0xdfff) return true;
+      i += 1;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+};
+
 export const utf8CharBytes = (c: number, hasPair: boolean): number => {
   if (hasPair) return 4;
   if (c <= 0x7f) return 1;
@@ -61,6 +97,7 @@ export const utf8CharBytes = (c: number, hasPair: boolean): number => {
 
 export const jsonCharBytes = (c: number, hasPair: boolean): number => {
   if (hasPair) return 4;
+  if (c >= 0xd800 && c <= 0xdfff) return 6;
   if (
     c === 0x22 ||
     c === 0x5c ||
@@ -109,12 +146,20 @@ export const jsonStrUtf8Bytes = (s: string): number => {
   return bytes;
 };
 
+const notifyDigestObserver = (bytes: number): void => {
+  if (bytes <= 0) return;
+  const obs: unknown = Reflect.get(globalThis, "__telar_observe_digest");
+  if (typeof obs === "function") Reflect.apply(obs, undefined, [bytes]);
+};
+
 export const updateDigest = (
   d: DigestState,
   s: string,
   start = 0,
   end: number = s.length,
 ): number => {
+  const bytes = utf8ByteLen(s, start, end);
+  notifyDigestObserver(bytes);
   let { h1, h2, h3, h4, len } = d;
   for (let idx = start; idx < end; idx += 1) {
     const c = s.charCodeAt(idx);
@@ -130,10 +175,21 @@ export const updateDigest = (
   d.h3 = h3;
   d.h4 = h4;
   d.len = len;
-  const bytes = utf8ByteLen(s, start, end);
-  const obs: unknown = Reflect.get(globalThis, "__telar_observe_digest");
-  if (typeof obs === "function") Reflect.apply(obs, undefined, [bytes]);
   return bytes;
+};
+
+export const updateDigestBounded = (
+  d: DigestState,
+  s: string,
+  start: number,
+  end: number,
+  allow: HashAllowance,
+): number | undefined => {
+  const bytes = utf8ByteLen(s, start, end);
+  if (bytes > allow.remaining) return undefined;
+  allow.remaining -= bytes;
+  allow.used += bytes;
+  return updateDigest(d, s, start, end);
 };
 
 export const finishDigest = (d: DigestState): string =>
@@ -199,6 +255,7 @@ export interface StagedChunk {
   readonly cwd: string;
   readonly line: number;
   totalBytes: number;
+  retainedInputBytes: number;
   curLine: string;
   curDigest: DigestState;
   pendingCr: boolean;
@@ -206,6 +263,7 @@ export interface StagedChunk {
   parsed: ParsedVisibleRow[] | undefined;
   lineCount: number;
   hasVisible: boolean;
+  hasAliases: boolean;
   keysReplay: string[];
   keysAlias: string[];
   keysReplayPos: number;
@@ -213,8 +271,10 @@ export interface StagedChunk {
   inSeen: Set<string>;
   inAliases: Map<string, string>;
   inItems: Map<string, ClaudeItemMeta>;
-  pendingItemKeys: string[] | undefined;
-  itemKeysPos: number;
+  itemAnchors: (string | undefined)[] | undefined;
+  itemRowPos: number;
+  itemBlkPos: number;
+  emittedItemKeys: Set<string>;
   hashRow: number;
   hashBlock: number;
   hashPos: number;
@@ -227,15 +287,13 @@ export interface StagedChunk {
   seenDeltaPos: number;
   pendingAliasDelta: (readonly [string, string])[];
   aliasDeltaPos: number;
-  pendingItemDelta: (readonly [string, ClaudeItemMeta])[];
+  reducedAnchors: string[];
+  reducedChanges: (ReducedChangeRef | undefined)[];
   itemDeltaPos: number;
-  pendingChanges: ConversationItem[] | undefined;
   pullIndex: number;
   pullPos: number;
 }
 
-const MAX_STAGED = 64;
-const MAX_STAGED_BYTES = 1_048_576;
 export const STAGED_CHUNKS: Map<string, StagedChunk> = new Map<string, StagedChunk>();
 
 export const createStagedChunk = (
@@ -251,6 +309,7 @@ export const createStagedChunk = (
     cwd,
     line,
     totalBytes: 0,
+    retainedInputBytes: 0,
     curLine: "",
     curDigest: newDigest(),
     pendingCr: false,
@@ -258,6 +317,7 @@ export const createStagedChunk = (
     parsed: undefined,
     lineCount: 0,
     hasVisible: false,
+    hasAliases: false,
     keysReplay: [],
     keysAlias: [],
     keysReplayPos: 0,
@@ -265,8 +325,10 @@ export const createStagedChunk = (
     inSeen: new Set(),
     inAliases: new Map(),
     inItems: new Map(),
-    pendingItemKeys: undefined,
-    itemKeysPos: 0,
+    itemAnchors: undefined,
+    itemRowPos: 0,
+    itemBlkPos: 0,
+    emittedItemKeys: new Set(),
     hashRow: 0,
     hashBlock: 0,
     hashPos: 0,
@@ -279,9 +341,9 @@ export const createStagedChunk = (
     seenDeltaPos: 0,
     pendingAliasDelta: [],
     aliasDeltaPos: 0,
-    pendingItemDelta: [],
+    reducedAnchors: [],
+    reducedChanges: [],
     itemDeltaPos: 0,
-    pendingChanges: undefined,
     pullIndex: 0,
     pullPos: 0,
   };
@@ -289,27 +351,39 @@ export const createStagedChunk = (
   return st;
 };
 
-export const dropStagedChunks = (stageIds: readonly string[]): number => {
+export const dropStagedChunks = (
+  stageIds: readonly string[],
+): { readonly dropped: number; readonly confirmed: readonly string[] } => {
   let dropped = 0;
+  const confirmed: string[] = [];
   for (const id of stageIds) {
     if (STAGED_CHUNKS.delete(id)) dropped += 1;
+    if (!STAGED_CHUNKS.has(id)) confirmed.push(id);
   }
-  return dropped;
+  return { dropped, confirmed };
 };
 
-export const feedStagedFragment = (st: StagedChunk, fragment: string): number | undefined => {
+export const feedStagedFragment = (
+  st: StagedChunk,
+  fragment: string,
+  hashCap?: number,
+): number | undefined => {
   const fragBytes = utf8ByteLen(fragment);
   if (st.totalBytes + fragBytes > MAX_STAGED_BYTES) return undefined;
   st.totalBytes += fragBytes;
-  let hashed = 0;
+  const allow: HashAllowance = {
+    remaining: hashCap === undefined ? Number.MAX_SAFE_INTEGER : Math.max(0, hashCap),
+    used: 0,
+  };
   let segStart = 0;
   for (let i = 0; i < fragment.length; i += 1) {
     const ch = fragment.charCodeAt(i);
     if (ch === 0x0a) {
       if (i > segStart) {
         const piece = fragment.slice(segStart, i);
+        if (updateDigestBounded(st.curDigest, piece, 0, piece.length, allow) === undefined)
+          return undefined;
         st.curLine += piece;
-        hashed += updateDigest(st.curDigest, piece);
       }
       st.pendingCr = false;
       st.rawLines.push({ text: st.curLine, replayKey: finishDigest(st.curDigest) });
@@ -319,15 +393,16 @@ export const feedStagedFragment = (st: StagedChunk, fragment: string): number | 
       continue;
     }
     if (st.pendingCr) {
+      if (updateDigestBounded(st.curDigest, "\r", 0, 1, allow) === undefined) return undefined;
       st.curLine += "\r";
-      hashed += updateDigest(st.curDigest, "\r");
       st.pendingCr = false;
     }
     if (ch === 0x0d) {
       if (i > segStart) {
         const piece = fragment.slice(segStart, i);
+        if (updateDigestBounded(st.curDigest, piece, 0, piece.length, allow) === undefined)
+          return undefined;
         st.curLine += piece;
-        hashed += updateDigest(st.curDigest, piece);
       }
       st.pendingCr = true;
       segStart = i + 1;
@@ -335,13 +410,19 @@ export const feedStagedFragment = (st: StagedChunk, fragment: string): number | 
   }
   if (fragment.length > segStart) {
     const piece = fragment.slice(segStart);
+    if (updateDigestBounded(st.curDigest, piece, 0, piece.length, allow) === undefined)
+      return undefined;
     st.curLine += piece;
-    hashed += updateDigest(st.curDigest, piece);
   }
-  return hashed;
+  return allow.used;
 };
 
-export const takeKeysPage = (st: StagedChunk, maxBytes: number | undefined): ClaudeKeysResult => {
+export const takeKeysPage = (
+  st: StagedChunk,
+  maxBytes: number | undefined,
+): ClaudeKeysResult | undefined => {
+  if (st.keysReplay.length > MAX_CHUNK_KEYS || st.keysAlias.length > MAX_CHUNK_KEYS)
+    return undefined;
   const cap = maxBytes === undefined ? Number.MAX_SAFE_INTEGER : Math.max(0, maxBytes - 192);
   let used = 0;
   const replayKeys: string[] = [];
@@ -349,6 +430,7 @@ export const takeKeysPage = (st: StagedChunk, maxBytes: number | undefined): Cla
   while (st.keysReplayPos < st.keysReplay.length) {
     const k = st.keysReplay[st.keysReplayPos];
     if (k === undefined) break;
+    if (utf8ByteLen(k) > MAX_KEY_BYTES) return undefined;
     const cost = jsonStrUtf8Bytes(k) + 1;
     if (used + cost > cap) break;
     replayKeys.push(k);
@@ -358,6 +440,7 @@ export const takeKeysPage = (st: StagedChunk, maxBytes: number | undefined): Cla
   while (st.keysReplayPos >= st.keysReplay.length && st.keysAliasPos < st.keysAlias.length) {
     const k = st.keysAlias[st.keysAliasPos];
     if (k === undefined) break;
+    if (utf8ByteLen(k) > MAX_KEY_BYTES) return undefined;
     const cost = jsonStrUtf8Bytes(k) + 1;
     if (used + cost > cap) break;
     aliasKeys.push(k);
@@ -365,6 +448,10 @@ export const takeKeysPage = (st: StagedChunk, maxBytes: number | undefined): Cla
     st.keysAliasPos += 1;
   }
   const done = st.keysReplayPos >= st.keysReplay.length && st.keysAliasPos >= st.keysAlias.length;
+  if (done) {
+    st.keysReplay = [];
+    st.keysAlias = [];
+  }
   return {
     lines: st.lineCount,
     hasVisible: st.hasVisible,
@@ -376,23 +463,51 @@ export const takeKeysPage = (st: StagedChunk, maxBytes: number | undefined): Cla
 
 export const takeItemKeysPage = (
   st: StagedChunk,
+  rows: readonly ParsedVisibleRow[],
   maxBytes: number | undefined,
-): { readonly itemKeys: readonly string[]; readonly done: boolean } => {
-  const list = st.pendingItemKeys ?? [];
+): { readonly itemKeys: readonly string[]; readonly done: boolean } | undefined => {
+  const anchors = st.itemAnchors;
+  if (!anchors) return { itemKeys: [], done: true };
   const cap = maxBytes === undefined ? Number.MAX_SAFE_INTEGER : Math.max(0, maxBytes - 128);
   let used = 0;
   const itemKeys: string[] = [];
-  while (st.itemKeysPos < list.length) {
-    const k = list[st.itemKeysPos];
-    if (k === undefined) break;
-    const cost = jsonStrUtf8Bytes(k) + 1;
+  while (st.itemRowPos < rows.length) {
+    const r = rows[st.itemRowPos];
+    const anchor = anchors[st.itemRowPos];
+    if (!r || anchor === undefined || anchor === "") {
+      st.itemRowPos += 1;
+      st.itemBlkPos = 0;
+      continue;
+    }
+    if (st.itemBlkPos >= r.blocks.length) {
+      st.itemRowPos += 1;
+      st.itemBlkPos = 0;
+      continue;
+    }
+    const blk = r.blocks[st.itemBlkPos];
+    if (!blk) {
+      st.itemBlkPos += 1;
+      continue;
+    }
+    const key = `${r.role}:${anchor}:${blk[0]}`;
+    if (utf8ByteLen(key) > MAX_KEY_BYTES) return undefined;
+    if (st.emittedItemKeys.has(key)) {
+      st.itemBlkPos += 1;
+      continue;
+    }
+    if (st.emittedItemKeys.size >= MAX_CHUNK_KEYS) return undefined;
+    const cost = jsonStrUtf8Bytes(key) + 1;
     if (used + cost > cap) break;
-    itemKeys.push(k);
+    st.emittedItemKeys.add(key);
+    itemKeys.push(key);
     used += cost;
-    st.itemKeysPos += 1;
+    st.itemBlkPos += 1;
   }
-  const done = st.itemKeysPos >= list.length;
-  if (done) st.pendingItemKeys = undefined;
+  const done = st.itemRowPos >= rows.length;
+  if (done) {
+    st.itemAnchors = undefined;
+    st.emittedItemKeys.clear();
+  }
   return { itemKeys, done };
 };
 
@@ -406,8 +521,7 @@ export const stepStagedBodyHashes = (
     const prev = rows[i];
     if (prev?.replayKey !== undefined) seen.add(prev.replayKey);
   }
-  let rem = Math.max(0, hashCap);
-  let hashed = 0;
+  const allow: HashAllowance = { remaining: Math.max(0, hashCap), used: 0 };
   while (st.hashRow < rows.length) {
     const r = rows[st.hashRow];
     if (!r) break;
@@ -431,24 +545,27 @@ export const stepStagedBodyHashes = (
     const body = blk[1];
     const key = `${st.hashRow}:${st.hashBlock}`;
     if (!st.bodyHashes.has(key)) {
-      if (rem === 0) return { done: false, hashed };
-      const end = sliceUtf8Bounded(body, st.hashPos, rem);
-      if (end === st.hashPos && st.hashPos < body.length) return { done: false, hashed };
+      if (allow.remaining === 0) return { done: false, hashed: allow.used };
+      const end = sliceUtf8Bounded(body, st.hashPos, allow.remaining);
+      if (end === st.hashPos && st.hashPos < body.length)
+        return { done: false, hashed: allow.used };
       if (end > st.hashPos) {
-        const doneBytes = updateDigest(st.bodyDigest, body, st.hashPos, end);
+        const doneBytes = updateDigestBounded(st.bodyDigest, body, st.hashPos, end, allow);
+        if (doneBytes === undefined) return { done: false, hashed: allow.used };
         st.hashPos = end;
-        hashed += doneBytes;
-        rem -= doneBytes;
       }
-      if (st.hashPos < body.length) return { done: false, hashed };
+      if (st.hashPos < body.length) return { done: false, hashed: allow.used };
       st.bodyHashes.set(key, finishDigest(st.bodyDigest));
       st.bodyDigest = newDigest();
       st.hashPos = 0;
     }
     st.hashBlock += 1;
   }
-  return { done: true, hashed };
+  return { done: true, hashed: allow.used };
 };
+
+const changeRefId = (anchors: readonly string[], ref: ReducedChangeRef): string =>
+  `${ref.role}:${anchors[ref.anchorIdx] ?? ""}:${ref.slot}`;
 
 const itemMetaJsonBytes = (key: string, m: ClaudeItemMeta): number =>
   jsonStrUtf8Bytes(key) +
@@ -457,13 +574,13 @@ const itemMetaJsonBytes = (key: string, m: ClaudeItemMeta): number =>
   jsonStrUtf8Bytes(m.hash) +
   jsonStrUtf8Bytes(m.owner);
 
-const inlineItemJsonBytes = (item: ConversationItem): number =>
+const inlineChangeJsonBytes = (id: string, ref: ReducedChangeRef): number =>
   56 +
-  jsonStrUtf8Bytes(item.id) +
-  String(item.order).length +
-  String(item.revision).length +
-  item.role.length +
-  jsonStrUtf8Bytes(item.text);
+  jsonStrUtf8Bytes(id) +
+  String(ref.order).length +
+  String(ref.revision).length +
+  ref.role.length +
+  jsonStrUtf8Bytes(ref.text);
 
 export type ClaudeReduceDeltaPage =
   | {
@@ -523,13 +640,18 @@ export const takeReduceDeltaPage = (
   while (
     st.seenDeltaPos >= st.pendingSeenDelta.length &&
     st.aliasDeltaPos >= st.pendingAliasDelta.length &&
-    st.itemDeltaPos < st.pendingItemDelta.length
+    st.itemDeltaPos < st.reducedChanges.length
   ) {
-    const pair = st.pendingItemDelta[st.itemDeltaPos];
-    if (!pair) break;
-    const cost = itemMetaJsonBytes(pair[0], pair[1]);
+    const ref = st.reducedChanges[st.itemDeltaPos];
+    if (!ref) {
+      st.itemDeltaPos += 1;
+      continue;
+    }
+    const id = changeRefId(st.reducedAnchors, ref);
+    const meta: ClaudeItemMeta = { order: ref.order, hash: ref.hash, owner: ref.owner };
+    const cost = itemMetaJsonBytes(id, meta);
     if (used + cost > cap) break;
-    itemDelta[pair[0]] = pair[1];
+    itemDelta[id] = meta;
     used += cost;
     st.itemDeltaPos += 1;
   }
@@ -537,7 +659,7 @@ export const takeReduceDeltaPage = (
   const deltaDone =
     st.seenDeltaPos >= st.pendingSeenDelta.length &&
     st.aliasDeltaPos >= st.pendingAliasDelta.length &&
-    st.itemDeltaPos >= st.pendingItemDelta.length;
+    st.itemDeltaPos >= st.reducedChanges.length;
   if (!deltaDone) {
     return {
       phase: "reduce" as const,
@@ -548,10 +670,34 @@ export const takeReduceDeltaPage = (
       itemDelta,
     };
   }
-  const allChanges = st.pendingChanges ?? [];
+  st.pendingSeenDelta = [];
+  st.pendingAliasDelta = [];
+  const totalChanges = st.reducedChanges.length;
   let changesCost = 0;
-  for (const c of allChanges) changesCost += inlineItemJsonBytes(c);
-  if (allChanges.length === 0 || (maxBytes !== undefined && used + changesCost <= cap)) {
+  let canInline = totalChanges === 0 || maxBytes !== undefined;
+  if (canInline && totalChanges > 0) {
+    for (const ref of st.reducedChanges) {
+      if (!ref) continue;
+      const id = changeRefId(st.reducedAnchors, ref);
+      changesCost += inlineChangeJsonBytes(id, ref);
+      if (used + changesCost > cap) {
+        canInline = false;
+        break;
+      }
+    }
+  }
+  if (totalChanges === 0 || canInline) {
+    const allChanges: ConversationItem[] = [];
+    for (const ref of st.reducedChanges) {
+      if (!ref) continue;
+      allChanges.push({
+        id: changeRefId(st.reducedAnchors, ref),
+        order: ref.order,
+        revision: ref.revision,
+        role: ref.role,
+        text: ref.text,
+      });
+    }
     STAGED_CHUNKS.delete(stageId);
     return {
       phase: "reduce" as const,
@@ -576,7 +722,7 @@ export const takeReduceDeltaPage = (
     aliasDelta,
     itemDelta,
     changes: [] as readonly ConversationItem[],
-    changeCount: allChanges.length,
+    changeCount: totalChanges,
   };
 };
 
@@ -592,44 +738,44 @@ export const handlePullPhase = (
     }
   | undefined => {
   const st = STAGED_CHUNKS.get(input.stageId);
-  if (
-    !st ||
-    st.session !== session ||
-    st.cwd !== cwd ||
-    st.line !== input.line ||
-    !st.pendingChanges
-  ) {
+  if (!st || st.session !== session || st.cwd !== cwd || st.line !== input.line || !st.reduced) {
     STAGED_CHUNKS.delete(input.stageId);
     return undefined;
   }
   const chunks: ClaudeChangeChunk[] = [];
   let rem = Math.max(0, input.maxBytes - 80);
-  while (st.pullIndex < st.pendingChanges.length) {
-    const item = st.pendingChanges[st.pullIndex];
-    if (!item) break;
+  while (st.pullIndex < st.reducedChanges.length) {
+    const ref = st.reducedChanges[st.pullIndex];
+    if (!ref) {
+      st.pullIndex += 1;
+      st.pullPos = 0;
+      continue;
+    }
+    const id = changeRefId(st.reducedAnchors, ref);
     const overhead =
       76 +
       String(st.pullIndex).length +
-      jsonStrUtf8Bytes(item.id) +
-      String(item.order).length +
-      String(item.revision).length +
-      item.role.length;
+      jsonStrUtf8Bytes(id) +
+      String(ref.order).length +
+      String(ref.revision).length +
+      ref.role.length;
     if (overhead >= rem) break;
     const room = rem - overhead;
-    const { end, used } = sliceJsonBounded(item.text, st.pullPos, room);
-    if (end === st.pullPos && st.pullPos < item.text.length) break;
-    const complete = end >= item.text.length;
+    const { end, used } = sliceJsonBounded(ref.text, st.pullPos, room);
+    if (end === st.pullPos && st.pullPos < ref.text.length) break;
+    const complete = end >= ref.text.length;
     chunks.push({
       index: st.pullIndex,
-      id: item.id,
-      order: item.order,
-      revision: item.revision,
-      role: item.role,
-      text: item.text.slice(st.pullPos, end),
+      id,
+      order: ref.order,
+      revision: ref.revision,
+      role: ref.role,
+      text: ref.text.slice(st.pullPos, end),
       complete,
     });
     rem -= overhead + used;
     if (complete) {
+      st.reducedChanges[st.pullIndex] = undefined;
       st.pullIndex += 1;
       st.pullPos = 0;
     } else {
@@ -637,7 +783,7 @@ export const handlePullPhase = (
       break;
     }
   }
-  const done = st.pullIndex >= st.pendingChanges.length;
+  const done = st.pullIndex >= st.reducedChanges.length;
   if (done) STAGED_CHUNKS.delete(input.stageId);
   return { phase: "pull" as const, done, chunks };
 };

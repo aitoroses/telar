@@ -5,7 +5,12 @@ use super::conversation_endpoint::{Page, Paged, Upserts, WitnessStatus};
 use super::conversation_history::Route;
 use super::conversation_history_index::{
     ChunkStep, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, VerifyOutcome, VerifyPass,
-    digest_hex, fold_one_item, fold_snapshot_items, item_id_order, read_chunk_step,
+    WatchMode, WatchSource, digest_hex, fold_one_item, fold_snapshot_items, item_id_order,
+    read_chunk_step,
+};
+pub(super) use super::conversation_history_index::{
+    IncompleteRecheck, IncompleteWitness, PageCursor, PrefixCheck, RebuildMode, SeedPhase,
+    StampCheck,
 };
 use super::conversation_history_reduce::{ChunkReducerPass, ReduceStep, ReducedChunk};
 use super::conversation_history_resume::{start_rebuild_for_tail, step_rebuild_for_tail};
@@ -17,12 +22,10 @@ use super::conversation_page_writer::{
 };
 use super::runner_impl::InstallationWorld;
 use core::mem;
-#[cfg(test)]
-use core::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
-use telar_powers::files::{FileDirty, FileIdentity, FileStamp};
+use telar_powers::files::{FileIdentity, FileStamp};
 
 pub(super) const MAX_LOG: usize = 256;
 pub(super) const POLL: u32 = 50;
@@ -32,42 +35,6 @@ pub(super) const UPSERT_TURN_ITEMS: usize = 16;
 enum TailCheckMode {
     OnStampChange,
     ForceHash,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RebuildMode {
-    HashOnly,
-    RebuildIndex,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PrefixCheck {
-    Pending,
-    Verified,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct PageCursor {
-    pub(super) expected_cursor: Value,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum IncompleteRecheck {
-    Idle,
-    Pending,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SeedPhase {
-    Pending,
-    Draining,
-    Done,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct IncompleteWitness {
-    pub(super) end: u64,
-    pub(super) stamp: FileStamp,
 }
 
 pub(super) struct OpenState {
@@ -139,21 +106,15 @@ pub(super) enum ResumeStep {
     YieldFallback,
 }
 
-pub(super) enum StampCheck {
-    Clean,
-    Pending,
-    Failed,
-}
-
 pub(super) struct Stream {
     pub(super) owner: Option<StreamOwner>,
+    pub(super) seat: String,
     pub(super) route: Route,
     pub(super) version: u64,
     pub(super) epoch: String,
     pub(super) at: Transcript,
-    pub(super) watch: Option<FileDirty>,
-    #[cfg(test)]
-    pub(super) injected_dirty: AtomicBool,
+    pub(super) watch: Option<WatchSource>,
+    pub(super) watch_mode: WatchMode,
     pub(super) file_id: FileIdentity,
     pub(super) validated_stamp: FileStamp,
     pub(super) committed_end: u64,
@@ -178,31 +139,58 @@ pub(super) struct Stream {
     pub(super) phase: StreamPhase,
 }
 
+impl OpenState {
+    const fn new(high_water: u64, request: String) -> Self {
+        Self {
+            high_water,
+            read_offset: 0,
+            request,
+            verify: None,
+            spill: None,
+            pending_reduce: None,
+            page_builder: None,
+        }
+    }
+}
+
 impl Stream {
+    pub(super) fn open_watch(&self) -> Option<WatchSource> {
+        match self.watch_mode {
+            WatchMode::Real => self.at.watch().map(WatchSource::real),
+            #[cfg(test)]
+            WatchMode::Manual => Some(WatchSource::manual()),
+        }
+    }
+
     pub(super) fn begin_open(
-        owner: StreamOwner,
+        (owner, seat): (StreamOwner, String),
         route: Route,
         (version, touched): (u64, u64),
         (epoch, request): (String, String),
-        stages: StageTracker,
+        (stages, watch_mode): (StageTracker, WatchMode),
     ) -> Option<Self> {
         let at = Transcript::locate(&route.root, &route.path)?;
-        let watch = at.watch()?;
+        let watch = match watch_mode {
+            WatchMode::Real => WatchSource::real(at.watch()?),
+            #[cfg(test)]
+            WatchMode::Manual => WatchSource::manual(),
+        };
         let stamp = at.stamp()?;
         if stamp.size() > MAX_BYTES {
             return None;
         }
         let hasher = Sha256::new();
         let empty_digest = digest_hex(&hasher);
+        let open = Box::new(OpenState::new(stamp.size(), request));
         Some(Self {
             owner: Some(owner),
+            seat,
             route,
             version,
             epoch,
             at,
             watch: Some(watch),
-            #[cfg(test)]
-            injected_dirty: AtomicBool::new(false),
+            watch_mode,
             file_id: stamp.id(),
             validated_stamp: stamp,
             committed_end: 0,
@@ -224,15 +212,7 @@ impl Stream {
             stages,
             idle: 0,
             touched,
-            phase: StreamPhase::Opening(Box::new(OpenState {
-                high_water: stamp.size(),
-                read_offset: 0,
-                request,
-                verify: None,
-                spill: None,
-                pending_reduce: None,
-                page_builder: None,
-            })),
+            phase: StreamPhase::Opening(open),
         })
     }
 
@@ -262,6 +242,10 @@ impl Stream {
         self.owner.is_none() && matches!(self.phase, StreamPhase::Detached)
     }
 
+    pub(super) fn watch_is_dirty(&self) -> bool {
+        self.watch.as_ref().is_some_and(WatchSource::is_dirty)
+    }
+
     pub(super) fn has_pending_work(&self) -> bool {
         matches!(
             self.phase,
@@ -271,6 +255,8 @@ impl Stream {
             || self.tail_spill.is_some()
             || self.tail_reduce.is_some()
             || self.recheck_incomplete == IncompleteRecheck::Pending
+            || self.watch_is_dirty()
+            || (self.idle >= POLL && self.pending.is_empty())
             || self.at.stamp().is_some_and(|st| {
                 st.size() > self.known_end() || self.incomplete.is_some_and(|w| st != w.stamp)
             })
@@ -382,9 +368,6 @@ impl Stream {
                 IncompleteRecheck::Idle
             };
         }
-        if let Some(w) = &self.watch {
-            let _was_dirty = w.take();
-        }
         self.validated_stamp = verified;
     }
 
@@ -401,20 +384,12 @@ impl Stream {
         let mut pass = match self.prefix_verify.take() {
             Some(existing) if existing.matches(cur, self.committed_end) => existing,
             Some(mut existing) => {
-                if let Some(w) = &self.watch {
-                    let _was_dirty = w.take();
-                }
                 if !existing.reset_for_stamp(cur, self.committed_end) {
                     return VerifyOutcome::Failed;
                 }
                 existing
             }
-            None => {
-                if let Some(w) = &self.watch {
-                    let _was_dirty = w.take();
-                }
-                VerifyPass::new(cur, self.committed_end)
-            }
+            None => VerifyPass::new(cur, self.committed_end),
         };
         match pass.step(
             &self.at,
@@ -442,13 +417,18 @@ impl Stream {
         if !matches!(self.phase, StreamPhase::Live | StreamPhase::Rebuilding(_)) {
             return WitnessStatus::Invalid;
         }
+        let woke = if self.prefix_verify.is_none() {
+            self.take_dirty()
+        } else {
+            false
+        };
         let Some(cur) = self.at.stamp() else {
             return WitnessStatus::Invalid;
         };
         if cur.id() != self.file_id || cur.size() < self.committed_end || cur.size() > MAX_BYTES {
             return WitnessStatus::Invalid;
         }
-        if cur == self.validated_stamp && self.prefix_verify.is_none() {
+        if cur == self.validated_stamp && !woke && self.prefix_verify.is_none() {
             return WitnessStatus::Valid;
         }
         match self.verify_prefix_cut(cur, budget, metrics) {
@@ -624,7 +604,12 @@ impl Stream {
                     return self.handle_open_stamp_change(o, cl.stamp);
                 }
                 let owner_id = self.owner.map_or(0, |id| id.0);
-                let pass = ChunkReducerPass::new(cl, &self.index, owner_id, self.stages.clone());
+                let pass = ChunkReducerPass::new(
+                    cl,
+                    &self.index,
+                    (owner_id, self.seat.clone()),
+                    self.stages.clone(),
+                );
                 self.step_open_reduce(world, o, pass, (budget, metrics))
             }
             ChunkStep::Invalid => None,
@@ -719,15 +704,13 @@ impl Stream {
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
     ) -> Option<Upserts> {
-        if let Some(w) = &self.watch {
-            let _was_dirty = w.take();
-        }
+        let woke = self.take_dirty();
         let cur = self.at.stamp()?;
         if cur.id() != self.file_id || cur.size() < self.committed_end || cur.size() > MAX_BYTES {
             return None;
         }
         self.idle = 0;
-        if cur != self.validated_stamp {
+        if cur != self.validated_stamp || (woke && self.committed_end > 0) {
             match self.verify_prefix_cut(cur, budget, metrics) {
                 VerifyOutcome::Pending => return Some(self.pop_pending()),
                 VerifyOutcome::Verified(_) => {}
@@ -781,11 +764,7 @@ impl Stream {
     }
 
     pub(super) fn take_dirty(&self) -> bool {
-        #[cfg(test)]
-        if self.injected_dirty.swap(false, Ordering::AcqRel) {
-            return true;
-        }
-        self.watch.as_ref().is_some_and(FileDirty::take)
+        self.watch.as_ref().is_some_and(WatchSource::take)
     }
 
     pub(super) fn step_tail(
@@ -896,9 +875,6 @@ impl Stream {
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
     ) -> Option<()> {
-        if let Some(w) = &self.watch {
-            let _was_dirty = w.take();
-        }
         let cur = self.at.stamp()?;
         if cur.id() != self.file_id || cur.size() < self.committed_end || cur.size() > MAX_BYTES {
             return None;
@@ -991,7 +967,12 @@ impl Stream {
                     return self.handle_tail_stamp_change(cl.stamp);
                 }
                 let owner_id = self.owner.map_or(0, |id| id.0);
-                let pass = ChunkReducerPass::new(cl, &self.index, owner_id, self.stages.clone());
+                let pass = ChunkReducerPass::new(
+                    cl,
+                    &self.index,
+                    (owner_id, self.seat.clone()),
+                    self.stages.clone(),
+                );
                 self.step_tail_reduce(world, pass, (budget, metrics))
             }
             ChunkStep::Invalid => None,

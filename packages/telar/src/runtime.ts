@@ -159,6 +159,7 @@ export interface RuntimePlugin<
           readonly line: number;
           readonly reset: boolean;
           readonly final: boolean;
+          readonly hashCap?: number | undefined;
           readonly maxBytes?: number | undefined;
         }
       | {
@@ -279,6 +280,7 @@ export interface RuntimePlugin<
     | {
         readonly phase: "drop";
         readonly dropped: number;
+        readonly confirmed?: readonly string[] | undefined;
       };
   readonly admitCfg: (raw: unknown) => RunnerOptionValidation<C>;
   readonly dispatch: (point: RtPt, args: unknown, powers?: WorldPowers) => unknown;
@@ -397,12 +399,14 @@ const readReducerInput = (raw: unknown): HistoryReducerReq | undefined => {
     const stageId = raw["stageId"];
     const reset = raw["reset"];
     const fin = raw["final"];
+    const hashCap = readOptCount(raw, "hashCap");
     const maxBytes = readOptCount(raw, "maxBytes");
     if (
       typeof stageId !== "string" ||
       stageId.length === 0 ||
       typeof reset !== "boolean" ||
       typeof fin !== "boolean" ||
+      hashCap === null ||
       maxBytes === null
     )
       return undefined;
@@ -412,6 +416,7 @@ const readReducerInput = (raw: unknown): HistoryReducerReq | undefined => {
       line: raw["line"],
       reset,
       final: fin,
+      ...(hashCap === undefined ? {} : { hashCap }),
       ...(maxBytes === undefined ? {} : { maxBytes }),
     });
   }
@@ -542,7 +547,20 @@ const readReducerOutput = (phase: HistoryReducerReq["phase"], out: unknown): unk
   if (!isRec(out) || out["phase"] !== phase) return undefined;
   if (phase === "drop") {
     const dropped = out["dropped"];
-    return isSafeCount(dropped) ? Object.freeze({ phase: "drop", dropped }) : undefined;
+    const confirmed =
+      Object.hasOwn(out, "confirmed") && out["confirmed"] !== undefined
+        ? readStrList(out["confirmed"])
+        : undefined;
+    if (
+      !isSafeCount(dropped) ||
+      (Object.hasOwn(out, "confirmed") && out["confirmed"] !== undefined && !confirmed)
+    )
+      return undefined;
+    return Object.freeze({
+      phase: "drop",
+      dropped,
+      ...(confirmed === undefined ? {} : { confirmed }),
+    });
   }
   if (phase === "stage") {
     const hashedBytes = out["hashedBytes"];

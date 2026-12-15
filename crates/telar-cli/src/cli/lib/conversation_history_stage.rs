@@ -1,14 +1,14 @@
-use super::conversation_budget::{TURN_ENCODE_CAP, TURN_HASH_CAP, TurnBudget};
+use super::conversation_budget::{SettleMode, TURN_ENCODE_CAP, TURN_HASH_CAP, TurnBudget};
 use super::conversation_history_index::{
-    AliasDelta, HistoryMetrics, ItemDelta, json_u64, read_alias_delta, read_item_delta,
-    read_str_list,
+    AliasDelta, ChunkLines, HistoryIndex, HistoryMetrics, ItemDelta, json_u64, read_alias_delta,
+    read_item_delta, read_str_list,
 };
 #[cfg(test)]
 use super::conversation_history_reduce::ChunkReducerPass;
 use super::js_transport::JsTransport;
 use super::runner_impl::InstallationWorld;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub(super) const REQ_WIRE_OVERHEAD: usize = 192;
@@ -19,7 +19,7 @@ pub(super) const MIN_STAGE_ROOM: usize = 512;
 pub(super) const MIN_PAGE_ROOM: usize = 1_024;
 pub(super) const MIN_LARGE_KEY_ROOM: usize = 65_536;
 pub(super) const STAGE_FRAG_CAP: usize = 262_144;
-const DROP_BATCH_MAX: usize = 64;
+pub(super) const MAX_TRACKED_STAGES: usize = 64;
 
 pub(super) type RouteMeta<'a> = (&'a Value, &'a str, &'a str);
 pub(super) type KvEntry = (String, Value);
@@ -69,6 +69,91 @@ pub(super) enum ReducePick {
     Failed,
 }
 
+pub(super) struct ItemsBatch {
+    pub(super) seen: Vec<String>,
+    pub(super) aliases: Map<String, Value>,
+    pub(super) next_seen: usize,
+    pub(super) next_alias: usize,
+    pub(super) input_edge: InputEdge,
+    pub(super) max_bytes: usize,
+}
+
+pub(super) enum ItemsPick {
+    Ready(ItemsBatch),
+    Pending,
+    Failed,
+}
+
+pub(super) struct DoneHeader {
+    pub(super) next_line: u64,
+    pub(super) next_order: u64,
+    pub(super) inline_changes: Vec<Value>,
+    pub(super) change_count: usize,
+}
+
+pub(super) struct ReducedChunk {
+    pub(super) cl: ChunkLines,
+    pub(super) next_line: u64,
+    pub(super) next_order: u64,
+    pub(super) seen_delta: Vec<String>,
+    pub(super) alias_delta: AliasDelta,
+    pub(super) item_delta: ItemDelta,
+    pub(super) changes: Vec<Value>,
+}
+
+pub(super) type CommittedChunk = (ChunkLines, Vec<Value>);
+
+impl ReducedChunk {
+    pub(super) fn commit_index(self, index: &mut HistoryIndex) -> Option<CommittedChunk> {
+        index.apply_validated(
+            (self.next_line, self.next_order),
+            self.seen_delta,
+            self.alias_delta,
+            self.item_delta,
+        )?;
+        Some((self.cl, self.changes))
+    }
+}
+
+pub(super) enum ReduceStep {
+    Pending,
+    Done(Box<ReducedChunk>),
+    Failed,
+}
+
+pub(super) struct ReduceDelta {
+    pub(super) next_line: u64,
+    pub(super) next_order: u64,
+    pub(super) seen_delta: Vec<String>,
+    pub(super) alias_delta: AliasDelta,
+    pub(super) item_delta: ItemDelta,
+}
+
+#[derive(Clone)]
+pub(super) struct DropRoute {
+    pub(super) seat: String,
+    pub(super) profile: Value,
+    pub(super) session: String,
+    pub(super) cwd: String,
+}
+
+#[derive(Clone)]
+pub(super) struct StageRecord {
+    pub(super) world_gen: u64,
+    pub(super) owner: u64,
+    pub(super) stage_id: String,
+    pub(super) route: DropRoute,
+    #[cfg(test)]
+    pub(super) bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DropOutcome {
+    Confirmed,
+    NoBudget,
+    Failed,
+}
+
 fn fits_single_fresh_stage(rest: &str, req_fixed: usize) -> bool {
     let fresh_hash = TURN_HASH_CAP.saturating_sub(1);
     if rest.len() > fresh_hash {
@@ -82,28 +167,11 @@ fn fits_single_fresh_stage(rest: &str, req_fixed: usize) -> bool {
     slice_stage_fragment(rest, fresh_hash, fresh_json).0 == rest.len()
 }
 
-pub(super) fn pick_stage_span_from_rest(
-    (pos, total_len, raw_len): (usize, usize, usize),
+fn pick_more_stage_span(
+    (pos, raw_len): (usize, usize),
     rest: &str,
     (req_fixed, avail, max_hash): (usize, usize, usize),
 ) -> StagePick {
-    let max_json_final = avail
-        .saturating_sub(FINAL_MIN_RESP)
-        .saturating_sub(RESP_WIRE_OVERHEAD)
-        .min(STAGE_FRAG_CAP);
-    let (f_end, f_json) = slice_stage_fragment(rest, max_hash, max_json_final);
-    if f_end == rest.len() && max_hash >= rest.len() {
-        let max_bytes = avail
-            .saturating_sub(f_json)
-            .saturating_sub(RESP_WIRE_OVERHEAD);
-        return StagePick::Ready(StageSpan {
-            start: pos,
-            end: total_len,
-            edge: StageEdge::Final,
-            raw_len,
-            max_bytes: Some(max_bytes),
-        });
-    }
     let fresh_avail = TURN_ENCODE_CAP.saturating_sub(req_fixed);
     let fresh_hash = TURN_HASH_CAP.saturating_sub(1);
     if pos == 0
@@ -120,17 +188,59 @@ pub(super) fn pick_stage_span_from_rest(
         return StagePick::Pending;
     }
     let (frag_len, _) = slice_stage_fragment(rest, max_hash, max_json_more);
-    let next_pos = pos.saturating_add(frag_len);
-    if frag_len == 0 || next_pos >= total_len {
-        return StagePick::Pending;
+    if frag_len == 0 {
+        return if avail >= fresh_avail && max_hash >= fresh_hash {
+            StagePick::Failed
+        } else {
+            StagePick::Pending
+        };
     }
     StagePick::Ready(StageSpan {
         start: pos,
-        end: next_pos,
+        end: pos.saturating_add(frag_len),
         edge: StageEdge::More,
         raw_len,
         max_bytes: None,
     })
+}
+
+pub(super) fn pick_stage_span_from_rest(
+    (pos, total_len, raw_len): (usize, usize, usize),
+    rest: &str,
+    (req_fixed, avail, max_hash): (usize, usize, usize),
+) -> StagePick {
+    if pos >= total_len {
+        let need = FINAL_MIN_RESP.saturating_add(RESP_WIRE_OVERHEAD);
+        if avail < need {
+            return StagePick::Pending;
+        }
+        return StagePick::Ready(StageSpan {
+            start: total_len,
+            end: total_len,
+            edge: StageEdge::Final,
+            raw_len,
+            max_bytes: Some(avail.saturating_sub(RESP_WIRE_OVERHEAD)),
+        });
+    }
+    let max_json_final = avail
+        .saturating_sub(FINAL_MIN_RESP)
+        .saturating_sub(RESP_WIRE_OVERHEAD)
+        .min(STAGE_FRAG_CAP);
+    let (f_end, f_json) = slice_stage_fragment(rest, max_hash, max_json_final);
+    if f_end == rest.len() && max_hash >= rest.len() {
+        return StagePick::Ready(StageSpan {
+            start: pos,
+            end: total_len,
+            edge: StageEdge::Final,
+            raw_len,
+            max_bytes: Some(
+                avail
+                    .saturating_sub(f_json)
+                    .saturating_sub(RESP_WIRE_OVERHEAD),
+            ),
+        });
+    }
+    pick_more_stage_span((pos, raw_len), rest, (req_fixed, avail, max_hash))
 }
 
 pub(super) fn pack_reduce_inputs(
@@ -181,10 +291,96 @@ pub(super) fn pack_reduce_inputs(
     })
 }
 
+pub(super) fn pack_items_inputs(
+    (seen, seen_pos): (&[String], usize),
+    (aliases, alias_pos): (&[KvEntry], usize),
+    avail: usize,
+) -> ItemsPick {
+    let has_inputs = seen_pos < seen.len() || alias_pos < aliases.len();
+    let req_room = avail.saturating_sub(MIN_PAGE_ROOM);
+    let (b_seen, next_seen, u_s) = pack_str_batch(seen, seen_pos, req_room);
+    let ab = pack_kv_batch(aliases, alias_pos, req_room.saturating_sub(u_s));
+    if has_inputs && next_seen == seen_pos && ab.next == alias_pos {
+        return if req_room < MIN_LARGE_KEY_ROOM {
+            ItemsPick::Pending
+        } else {
+            ItemsPick::Failed
+        };
+    }
+    let max_bytes = avail.saturating_sub(u_s.saturating_add(ab.used));
+    if max_bytes < MIN_PAGE_ROOM {
+        return ItemsPick::Pending;
+    }
+    let input_edge = if next_seen < seen.len() || ab.next < aliases.len() {
+        InputEdge::More
+    } else {
+        InputEdge::Done
+    };
+    ItemsPick::Ready(ItemsBatch {
+        seen: b_seen,
+        aliases: ab.map,
+        next_seen,
+        next_alias: ab.next,
+        input_edge,
+        max_bytes,
+    })
+}
+
+pub(super) fn exact_req_cap(route_meta: RouteMeta<'_>, transcript: &str, req: &Value) -> usize {
+    base_req_bytes(route_meta)
+        .saturating_add(json_str_utf8_bytes(transcript))
+        .saturating_add(json_value_utf8_bytes(req))
+        .saturating_add(64)
+}
+
+pub(super) fn split_caps(rem: usize, req_need: usize, want_resp: usize) -> Option<(usize, usize)> {
+    let req_cap = req_need.min(rem);
+    let resp_cap = want_resp.min(rem.saturating_sub(req_cap));
+    (req_cap >= req_need && resp_cap > 0).then_some((req_cap, resp_cap))
+}
+
+pub(super) fn clamp_req_max_bytes(req: &mut Value, resp_cap: usize) {
+    let limit = resp_cap.saturating_sub(RESP_WIRE_OVERHEAD);
+    if let Some(obj) = req.as_object_mut()
+        && let Some(cur) = obj.get("maxBytes").and_then(json_u64)
+        && let Ok(cur_usize) = usize::try_from(cur)
+        && cur_usize > limit
+    {
+        obj.insert(String::from("maxBytes"), json!(limit));
+    }
+}
+
+pub(super) fn parse_done_header(
+    out: &Value,
+    (base_line, base_order, expected_lines): (u64, u64, u64),
+) -> Option<DoneHeader> {
+    let next_line = out.get("line").and_then(json_u64)?;
+    if next_line != base_line.saturating_add(expected_lines) {
+        return None;
+    }
+    let next_order = out.get("nextOrder").and_then(json_u64)?;
+    if next_order < base_order {
+        return None;
+    }
+    let inline_changes = out.get("changes").and_then(Value::as_array)?.clone();
+    let change_count = out
+        .get("changeCount")
+        .and_then(json_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(inline_changes.len());
+    Some(DoneHeader {
+        next_line,
+        next_order,
+        inline_changes,
+        change_count,
+    })
+}
+
 #[derive(Default)]
 struct StageTrackerState {
-    active_bytes: BTreeMap<String, usize>,
-    abandoned: Vec<(String, usize)>,
+    world_gen: u64,
+    active: BTreeMap<String, StageRecord>,
+    closing: VecDeque<StageRecord>,
 }
 
 #[derive(Clone, Default)]
@@ -199,105 +395,142 @@ impl StageTracker {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn mark_active(&self, id: &str, bytes: usize) {
-        self.lock().active_bytes.insert(id.to_owned(), bytes);
+    pub(super) fn try_reserve(&self, rec: StageRecord) -> bool {
+        let mut st = self.lock();
+        let total = st.active.len().saturating_add(st.closing.len());
+        if total >= MAX_TRACKED_STAGES && !st.active.contains_key(&rec.stage_id) {
+            return false;
+        }
+        st.active.insert(rec.stage_id.clone(), rec);
+        true
     }
 
-    pub(super) fn mark_done(&self, id: &str) {
-        self.lock().active_bytes.remove(id);
+    pub(super) fn mark_confirmed_absent(&self, id: &str) {
+        self.lock().active.remove(id);
     }
 
-    pub(super) fn abandon(&self, id: String, bytes: usize) {
+    pub(super) fn transfer_to_closing(&self, id: &str) {
         if id.is_empty() {
             return;
         }
         let mut st = self.lock();
-        let tracked = st.active_bytes.remove(&id).unwrap_or(bytes);
-        st.abandoned.push((id, tracked));
+        if let Some(rec) = st.active.remove(id) {
+            st.closing.push_back(rec);
+        }
     }
 
-    pub(super) fn clear_all(&self) {
+    pub(super) fn current_world_gen(&self) -> u64 {
+        self.lock().world_gen
+    }
+
+    pub(super) fn advance_world_gen(&self) -> u64 {
         let mut st = self.lock();
-        st.active_bytes.clear();
-        st.abandoned.clear();
+        let old = st.world_gen;
+        let next = old.saturating_add(1);
+        st.world_gen = next;
+        st.active.retain(|_, r| r.world_gen != old);
+        st.closing.retain(|r| r.world_gen != old);
+        next
     }
 
-    pub(super) fn has_abandoned(&self) -> bool {
-        !self.lock().abandoned.is_empty()
+    pub(super) fn has_closing(&self) -> bool {
+        !self.lock().closing.is_empty()
     }
 
-    fn peek_abandoned_batch(&self) -> Vec<String> {
-        let st = self.lock();
-        st.abandoned
-            .iter()
-            .take(DROP_BATCH_MAX)
-            .map(|(id, _)| id.clone())
-            .collect()
+    pub(super) fn has_closing_for_owner(&self, owner: u64) -> bool {
+        self.lock().closing.iter().any(|r| r.owner == owner)
     }
 
-    fn remove_abandoned_batch(&self, count: usize) {
+    pub(super) fn pop_closing_for_owner(&self, owner: u64) -> Option<StageRecord> {
         let mut st = self.lock();
-        let n = count.min(st.abandoned.len());
-        drop(st.abandoned.drain(..n));
+        let pos = st.closing.iter().position(|r| r.owner == owner)?;
+        st.closing.remove(pos)
+    }
+
+    pub(super) fn pop_closing_any(&self) -> Option<StageRecord> {
+        self.lock().closing.pop_front()
+    }
+
+    pub(super) fn requeue_closing(&self, rec: StageRecord) {
+        self.lock().closing.push_back(rec);
+    }
+
+    pub(super) fn closing_len(&self) -> usize {
+        self.lock().closing.len()
     }
 
     #[cfg(test)]
     pub(super) fn retained_js_bytes(&self) -> usize {
         let st = self.lock();
-        let active: usize = st.active_bytes.values().copied().sum();
-        let pend: usize = st.abandoned.iter().map(|(_, b)| *b).sum();
+        let active: usize = st.active.values().map(|r| r.bytes).sum();
+        let closing: usize = st.closing.iter().map(|r| r.bytes).sum();
         drop(st);
-        active.saturating_add(pend)
+        active.saturating_add(closing)
     }
 }
 
-pub(super) fn flush_abandoned_unbudgeted(
+pub(super) fn drop_one_budgeted(
     world: &mut InstallationWorld,
-    route_meta: (&Value, &str, &str),
+    rec: StageRecord,
     tracker: &StageTracker,
-) {
-    loop {
-        let ids = tracker.peek_abandoned_batch();
-        if ids.is_empty() {
-            return;
-        }
-        let count = ids.len();
-        let req = json!({ "phase": "drop", "stageIds": ids, "line": 0 });
-        let args = build_history_args(route_meta, "", &req);
-        drop(world.exchange("runtime:history", args));
-        tracker.remove_abandoned_batch(count);
+    (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+) -> DropOutcome {
+    if rec.world_gen != tracker.current_world_gen() {
+        return DropOutcome::Confirmed;
+    }
+    let route_meta = (
+        &rec.route.profile,
+        rec.route.session.as_str(),
+        rec.route.cwd.as_str(),
+    );
+    let id_len = json_str_utf8_bytes(&rec.stage_id);
+    let req_cap = base_req_bytes(route_meta)
+        .saturating_add(128)
+        .saturating_add(id_len);
+    let resp_cap = RESP_WIRE_OVERHEAD
+        .saturating_add(192)
+        .saturating_add(id_len);
+    if budget.encode_rem() < req_cap.saturating_add(resp_cap) {
+        tracker.requeue_closing(rec);
+        return DropOutcome::NoBudget;
+    }
+    let req = json!({ "phase": "drop", "stageIds": [rec.stage_id], "line": 0 });
+    let out = call_staged_bounded(
+        world,
+        (route_meta, "", &req),
+        (req_cap, resp_cap),
+        (budget, metrics),
+    );
+    let confirmed = out.as_ref().is_some_and(|v| {
+        v.get("phase").and_then(Value::as_str) == Some("drop")
+            && v.get("confirmed")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|item| item.as_str() == Some(rec.stage_id.as_str()))
+                })
+    });
+    if confirmed {
+        DropOutcome::Confirmed
+    } else {
+        tracker.requeue_closing(rec);
+        DropOutcome::Failed
     }
 }
 
-pub(super) fn flush_abandoned_budgeted(
+pub(super) fn drain_owner_closing(
     world: &mut InstallationWorld,
-    route_meta: (&Value, &str, &str),
+    owner: u64,
     tracker: &StageTracker,
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> bool {
-    let base = base_req_bytes(route_meta);
-    loop {
-        let ids = tracker.peek_abandoned_batch();
-        if ids.is_empty() {
-            return true;
+    while let Some(rec) = tracker.pop_closing_for_owner(owner) {
+        match drop_one_budgeted(world, rec, tracker, (budget, metrics)) {
+            DropOutcome::Confirmed => {}
+            DropOutcome::NoBudget | DropOutcome::Failed => return false,
         }
-        let ids_bytes: usize = ids
-            .iter()
-            .map(|id| json_str_utf8_bytes(id).saturating_add(1))
-            .sum();
-        let need = base
-            .saturating_add(64)
-            .saturating_add(ids_bytes)
-            .saturating_add(RESP_WIRE_OVERHEAD)
-            .saturating_add(64);
-        if budget.encode_rem() < need {
-            return false;
-        }
-        let count = ids.len();
-        let req = json!({ "phase": "drop", "stageIds": ids, "line": 0 });
-        drop(call_staged(world, route_meta, "", &req, (budget, metrics)));
-        tracker.remove_abandoned_batch(count);
     }
+    true
 }
 
 #[derive(Default)]
@@ -410,28 +643,6 @@ pub(super) fn slice_stage_fragment(rest: &str, max_hash: usize, max_json: usize)
     (end, json_used)
 }
 
-pub(super) fn stage_fragment_hash_bytes(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let mut total = 0_usize;
-    let mut idx = 0_usize;
-    while idx < bytes.len() {
-        let Some(&b) = bytes.get(idx) else {
-            break;
-        };
-        if b == b'\n' {
-            idx = idx.saturating_add(1);
-            continue;
-        }
-        if b == b'\r' && bytes.get(idx.saturating_add(1)) == Some(&b'\n') {
-            idx = idx.saturating_add(2);
-            continue;
-        }
-        total = total.saturating_add(1);
-        idx = idx.saturating_add(1);
-    }
-    total
-}
-
 fn build_history_args(
     (profile, session, cwd): (&Value, &str, &str),
     transcript: &str,
@@ -446,32 +657,34 @@ fn build_history_args(
     })
 }
 
-pub(super) fn call_staged(
+pub(super) fn call_staged_bounded(
     world: &mut InstallationWorld,
-    route_meta: (&Value, &str, &str),
-    transcript: &str,
-    reducer: &Value,
+    (route_meta, transcript, reducer): (RouteMeta<'_>, &str, &Value),
+    (req_cap, resp_cap): (usize, usize),
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> Option<Value> {
+    let total_reserve = req_cap.saturating_add(resp_cap);
+    let reservation = budget.reserve_encode(total_reserve)?;
     let args = build_history_args(route_meta, transcript, reducer);
-    let res = world.exchange("runtime:history", args);
+    let res = world.exchange_with("runtime:history", args, Some((req_cap, resp_cap)));
     let (req_bytes, resp_bytes) = world
         .transport
         .as_ref()
-        .map_or((0, 0), JsTransport::last_wire_bytes);
+        .map_or((req_cap, resp_cap), JsTransport::last_wire_bytes);
     let wire = req_bytes.saturating_add(resp_bytes);
-    budget.charge_encode(wire);
+    let tainted = world.transport.as_ref().is_none_or(JsTransport::is_tainted);
+    let mode = if !tainted && wire <= reservation.amount() {
+        SettleMode::Exact
+    } else {
+        SettleMode::Conservative
+    };
+    budget.settle_encode(reservation, wire, mode);
     let state_in = req_bytes.saturating_sub(transcript.len());
     metrics.charge_exchange(req_bytes, resp_bytes, state_in.saturating_add(resp_bytes));
     res.ok()
 }
 
-pub(super) const fn charge_js_digest_budget(
-    budget: &mut TurnBudget,
-    metrics: &mut HistoryMetrics,
-    hashed: usize,
-) {
-    budget.charge_hash(hashed);
+pub(super) const fn record_js_digest_metrics(metrics: &mut HistoryMetrics, hashed: usize) {
     metrics.hash_bytes = metrics.hash_bytes.saturating_add(hashed);
 }
 

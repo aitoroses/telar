@@ -346,6 +346,11 @@ impl FileDirty {
     }
 
     #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
+    #[must_use]
     pub fn take(&self) -> bool {
         self.dirty.swap(false, Ordering::AcqRel)
     }

@@ -3,9 +3,10 @@ mod tests {
     use super::super::conversation_auth::Binding;
     use super::super::conversation_budget::{TURN_ENCODE_CAP, TURN_HASH_CAP, TurnBudget, observe};
     use super::super::conversation_endpoint::{ConversationEndpoint, Paged, SnapshotSource};
-    use super::super::conversation_history::{NativeHistory, Routes, set_test_route};
+    use super::super::conversation_history::{NativeHistory, Routes, reinstall, set_test_route};
     use super::super::conversation_history_stage::{
-        StageEdge, StagePick, pick_stage_span_from_rest,
+        DropOutcome, DropRoute, StageEdge, StagePick, StageRecord, StageTracker, drop_one_budgeted,
+        pick_stage_span_from_rest,
     };
     use super::super::conversation_history_test::tests::{
         ClientSock, auth_seats, handshake, install_acp_routes, user_line,
@@ -348,5 +349,156 @@ mod tests {
         hist.release(&b3, StreamOwner(3));
         append_raw(&r.f3, "");
         assert_eq!(hist.retained_js_bytes(), 0);
+    }
+
+    #[test]
+    fn history_bridge_final_more_deep_path_multibyte_crlf_and_exhausted_turn() {
+        let root = scratch("hb-fm-edge").unwrap();
+        let (routes, _) = install_acp_routes(&root);
+        let deep = root
+            .join("a".repeat(32))
+            .join("b".repeat(32))
+            .join("c".repeat(32))
+            .join("d".repeat(32));
+        fs::create_dir_all(&deep).unwrap();
+        let cwd = deep.canonicalize().unwrap().display().to_string();
+        let file = deep.join("edge.jsonl");
+        let body = format!("{}{}", "é".repeat(65_000), "😀".repeat(32_000));
+        let row = user_line("s1", &cwd, "u-edge", &body);
+        fs::write(&file, &row).unwrap();
+        set_test_route(
+            &routes,
+            SEAT1,
+            "gen-1",
+            "s1",
+            (&cwd, &cwd, &file.display().to_string()),
+        );
+        let mut hist = NativeHistory::new_with_manual_watch(routes);
+        let b = binding_for(SEAT1, "gen-1");
+        let first = loop {
+            if let Paged::Ready(p) =
+                hist.page(&b, StreamOwner(1), ("r-0", None), &mut TurnBudget::fresh())
+            {
+                break p;
+            }
+        };
+        assert_eq!(first.items.len(), 0);
+        append_raw(&file, "\r\n");
+        let mut got = Vec::new();
+        for _ in 0..64 {
+            let mut tight = TurnBudget::fresh();
+            tight.charge_encode(TURN_ENCODE_CAP.saturating_sub(2_048));
+            drop(hist.changes(&b, StreamOwner(1), &mut tight).unwrap());
+            got.extend(
+                hist.changes(&b, StreamOwner(1), &mut TurnBudget::fresh())
+                    .unwrap(),
+            );
+            if !got.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1["text"], json!(body));
+    }
+
+    fn open_test_world(
+        label: &str,
+    ) -> (
+        Scratch,
+        super::super::config::HostConfig,
+        super::super::home::InstallationHome,
+        super::super::runner_impl::InstallationWorld,
+    ) {
+        let dummy_root = scratch(label).unwrap();
+        let (_, _) = install_acp_routes(&dummy_root);
+        let env =
+            super::super::host_runner_test::unresolved_launch_crash::test_cli_env(&dummy_root);
+        let home = super::super::home::InstallationHome::resolve("acme", &env).unwrap();
+        let loaded = super::super::host::load_host_state(&dummy_root.join("team")).unwrap();
+        let world =
+            super::super::runner_impl::InstallationWorld::open(&loaded.config, &home).unwrap();
+        (dummy_root, loaded.config, home, world)
+    }
+
+    fn verify_failed_drop_requeues(
+        cwd: &str,
+        world: &mut super::super::runner_impl::InstallationWorld,
+        metrics: &mut super::super::conversation_history_index::HistoryMetrics,
+    ) {
+        let tracker = StageTracker::new();
+        assert!(tracker.try_reserve(StageRecord {
+            world_gen: tracker.current_world_gen(),
+            owner: 9,
+            stage_id: String::from("o9-p1"),
+            route: DropRoute {
+                seat: String::from(SEAT2),
+                profile: json!({}),
+                session: String::from("s2"),
+                cwd: cwd.to_owned(),
+            },
+            bytes: 1_000,
+        }));
+        tracker.transfer_to_closing("o9-p1");
+        let rec = tracker.pop_closing_for_owner(9).unwrap();
+        let mut zero_budget = TurnBudget::fresh();
+        zero_budget.charge_encode(TURN_ENCODE_CAP);
+        assert_eq!(
+            drop_one_budgeted(world, rec, &tracker, (&mut zero_budget, metrics)),
+            DropOutcome::NoBudget
+        );
+        assert_eq!(tracker.closing_len(), 1);
+        let bad_rec = tracker.pop_closing_for_owner(9).unwrap();
+        let mut fresh_b = TurnBudget::fresh();
+        assert_eq!(
+            drop_one_budgeted(world, bad_rec, &tracker, (&mut fresh_b, metrics)),
+            DropOutcome::Failed
+        );
+        assert_eq!(tracker.closing_len(), 1);
+    }
+
+    #[test]
+    fn history_bridge_cleanup_failed_drop_retained_and_world_reload_keeps_obligations() {
+        let r = setup_cleanup_routes("hb-clean-reload");
+        let big1 = "中".repeat(70_000);
+        let mut hist = init_three_cleanup_routes(&r, &big1);
+        let b1 = binding_for(SEAT1, "gen-1");
+        for _ in 0..8 {
+            drop(hist.page(
+                &b1,
+                StreamOwner(1),
+                ("r-live", None),
+                &mut TurnBudget::fresh(),
+            ));
+            if hist.retained_js_bytes() > 0 {
+                break;
+            }
+        }
+        let live_bytes = hist.retained_js_bytes();
+        assert!(live_bytes > 0);
+        let (_dummy, mut cfg, home, mut world) = open_test_world("hb-clean-world");
+        let mut metrics = hist.metrics_snapshot().0;
+        verify_failed_drop_requeues(&r.cwd, &mut world, &mut metrics);
+
+        cfg.js_pool = None;
+        cfg.checkout_dir = r.f2.clone();
+        reinstall(&r.routes, &cfg, &home);
+        set_test_route(
+            &r.routes,
+            SEAT3,
+            "gen-3",
+            "s3",
+            (&r.cwd, &r.cwd, &r.f3.display().to_string()),
+        );
+        let b3 = binding_for(SEAT3, "gen-3");
+        assert_eq!(
+            hist.page(
+                &b3,
+                StreamOwner(3),
+                ("r-bad", None),
+                &mut TurnBudget::fresh()
+            ),
+            Paged::Unavailable
+        );
+        assert_eq!(hist.retained_js_bytes(), live_bytes);
     }
 }

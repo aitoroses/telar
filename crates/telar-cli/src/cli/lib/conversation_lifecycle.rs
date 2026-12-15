@@ -88,6 +88,12 @@ pub trait SnapshotSource: Send {
         WitnessStatus::Valid
     }
     fn release(&mut self, _: &Binding, _: StreamOwner) {}
+    fn release_budgeted(&mut self, binding: &Binding, owner: StreamOwner, _: &mut TurnBudget) {
+        self.release(binding, owner);
+    }
+    fn service_cleanup(&mut self, _: &BTreeSet<String>) -> usize {
+        0
+    }
     fn prune_authority(&mut self, _: &BTreeSet<String>, _: &BTreeMap<String, String>) {}
 }
 
@@ -909,6 +915,35 @@ pub(super) fn apply_overflow_seats(
             ep.retire_client_on_loss(id, &mut peer);
             ep.gap(&mut peer, &req);
             let _ = ep.flush_control(&mut peer);
+            ep.peers.insert(id, peer);
+        }
+    }
+}
+
+pub(super) fn read_peer(peer: &mut Peer, now: i64) -> usize {
+    let open = !matches!(peer.stage, Stage::Closing);
+    if open && peer.lines.buffered() <= peer.max_line() {
+        peer.read(now)
+    } else {
+        0
+    }
+}
+
+pub(super) fn detach_dead_same_gen(ep: &mut ConversationEndpoint, binding: &Binding) {
+    let ids: Vec<u64> = ep
+        .peers
+        .iter()
+        .filter(|(_, p)| {
+            p.dead
+                && p.stage
+                    .client()
+                    .is_some_and(|c| c.binding == *binding && c.is_registered())
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    for id in ids {
+        if let Some(mut peer) = ep.peers.remove(&id) {
+            ep.release_peer(&mut peer);
             ep.peers.insert(id, peer);
         }
     }
