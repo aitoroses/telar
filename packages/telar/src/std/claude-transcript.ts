@@ -422,6 +422,55 @@ const extractKeys = (rows: readonly ParsedVisibleRow[], count: number): ClaudeKe
   };
 };
 
+function finishStagedLine(st: StagedChunk): boolean {
+  const parsed = parseOneLine(
+    st.curLine,
+    finishDigest(st.curDigest),
+    st.session,
+    st.cwd,
+    st.line + st.lineCount,
+  );
+  st.curLine = "";
+  st.lineCount += 1;
+  if (parsed === null) return false;
+  if (!parsed) return true;
+  const uuidId = parsed.uuid === undefined ? -1 : internStagedStr(st, parsed.uuid);
+  const primaryId = parsed.primary === undefined ? -1 : internStagedStr(st, parsed.primary);
+  if (uuidId === undefined || primaryId === undefined) return false;
+  st.pendingRows.push({
+    line: parsed.line,
+    role: parsed.role,
+    uuidId,
+    primaryId,
+    indexed: parsed.indexed,
+    blocks: parsed.blocks.map(([slot, body]) => [slot, body, utf8ByteLen(body)] as const),
+    replayKey: parsed.replayKey,
+  });
+  return true;
+}
+
+function prepareKeys(st: StagedChunk): void {
+  const replay = new Set<string>();
+  const uuids = new Set<number>();
+  const primary = new Set<number>();
+  for (const row of st.pendingRows) {
+    if (row.replayKey !== undefined) replay.add(row.replayKey);
+    if (row.uuidId >= 0 && !uuids.has(row.uuidId)) {
+      uuids.add(row.uuidId);
+      st.keysAlias.push(["u", row.uuidId], ["um", row.uuidId]);
+    }
+    if (row.primaryId >= 0 && !primary.has(row.primaryId)) {
+      primary.add(row.primaryId);
+      st.keysAlias.push(["m", row.primaryId]);
+    }
+  }
+  st.parsed = st.pendingRows;
+  st.pendingRows = [];
+  st.keysReplay = [...replay];
+  st.hasVisible = replay.size > 0;
+  st.hasAliases = st.keysAlias.length > 0;
+}
+
 const handleStagePhase = (
   text: string,
   session: string,
@@ -434,12 +483,19 @@ const handleStagePhase = (
     if (!st) return undefined;
   } else {
     st = STAGED_CHUNKS.get(input.stageId);
-    if (!st || st.session !== session || st.cwd !== cwd || st.line !== input.line || st.parsed) {
+    if (
+      !st ||
+      st.session !== session ||
+      st.cwd !== cwd ||
+      st.line !== input.line ||
+      st.parsed ||
+      st.reduced
+    ) {
       STAGED_CHUNKS.delete(input.stageId);
       return undefined;
     }
   }
-  const hashed = feedStagedFragment(st, text, input.hashCap);
+  const hashed = feedStagedFragment(st, text, finishStagedLine, input.hashCap);
   if (hashed === undefined) {
     STAGED_CHUNKS.delete(input.stageId);
     return undefined;
@@ -461,63 +517,11 @@ const handleStagePhase = (
     totalHashed += crBytes;
     st.pendingCr = false;
   }
-  if (st.curLine.length > 0) {
-    st.rawLines.push({
-      text: st.curLine,
-      bytes: utf8ByteLen(st.curLine),
-      replayKey: finishDigest(st.curDigest),
-    });
-    st.curLine = "";
+  if (st.curLine.length > 0 && !finishStagedLine(st)) {
+    STAGED_CHUNKS.delete(input.stageId);
+    return undefined;
   }
-  const stagedRows: StagedParsedRow[] = [];
-  const rawList = st.rawLines;
-  st.rawLines = [];
-  st.lineCount = rawList.length;
-  const replayKeys = new Set<string>();
-  const aliasKeys = new Set<string>();
-  let hasVisible = false;
-  for (let idx = 0; idx < rawList.length; idx += 1) {
-    const raw = rawList[idx];
-    if (!raw) continue;
-    rawList[idx] = { text: "", bytes: 0, replayKey: "" };
-    const parsed = parseOneLine(raw.text, raw.replayKey, session, cwd, st.line + idx);
-    if (parsed === null) {
-      STAGED_CHUNKS.delete(input.stageId);
-      return undefined;
-    }
-    if (!parsed) continue;
-    if (parsed.blocks.length > 0) {
-      hasVisible = true;
-      if (parsed.replayKey !== undefined) replayKeys.add(parsed.replayKey);
-    }
-    if (parsed.uuid !== undefined) {
-      aliasKeys.add(`u:${parsed.uuid}`);
-      aliasKeys.add(`um:${parsed.uuid}`);
-    }
-    if (parsed.primary !== undefined) aliasKeys.add(`m:${parsed.primary}`);
-    const uuidId = parsed.uuid === undefined ? -1 : internStagedStr(st, parsed.uuid);
-    const primaryId = parsed.primary === undefined ? -1 : internStagedStr(st, parsed.primary);
-    if (uuidId === undefined || primaryId === undefined) {
-      STAGED_CHUNKS.delete(input.stageId);
-      return undefined;
-    }
-    stagedRows.push({
-      line: parsed.line,
-      role: parsed.role,
-      uuidId,
-      primaryId,
-      indexed: parsed.indexed,
-      blocks: parsed.blocks.map(([slot, body]) => [slot, body, utf8ByteLen(body)] as const),
-      replayKey: parsed.replayKey,
-    });
-  }
-  st.parsed = stagedRows;
-  st.hasVisible = hasVisible;
-  st.hasAliases = aliasKeys.size > 0;
-  st.keysReplay = [...replayKeys];
-  st.keysAlias = [...aliasKeys];
-  st.keysReplayPos = 0;
-  st.keysAliasPos = 0;
+  prepareKeys(st);
   if (!withinStagedBudget(st)) {
     STAGED_CHUNKS.delete(input.stageId);
     return undefined;

@@ -232,17 +232,13 @@ const notifyDigestObserver = (bytes: number): void => {
 
 export const measureStagedChunkBytes = (st: StagedChunk): number => {
   let bytes = utf8ByteLen(st.curLine) + st.strPoolBytes;
-  for (const r of st.rawLines) bytes += r.bytes + utf8ByteLen(r.replayKey);
-  if (st.parsed) {
-    for (const r of st.parsed) {
-      if (r.replayKey !== undefined) bytes += utf8ByteLen(r.replayKey);
-      for (const blk of r.blocks) {
-        if (blk !== undefined) bytes += blk[2];
-      }
+  for (const r of st.parsed ?? st.pendingRows) {
+    if (r.replayKey !== undefined) bytes += utf8ByteLen(r.replayKey);
+    for (const blk of r.blocks) {
+      if (blk !== undefined) bytes += blk[2];
     }
   }
   for (const k of st.keysReplay) bytes += utf8ByteLen(k);
-  for (const k of st.keysAlias) bytes += utf8ByteLen(k);
   for (const k of st.inSeen) bytes += utf8ByteLen(k);
   for (const [k, v] of st.inAliases) bytes += utf8ByteLen(k) + utf8ByteLen(v);
   for (const [k, slots] of st.inItems) bytes += utf8ByteLen(k) + slots.size * 16;
@@ -369,12 +365,6 @@ export const sliceUtf8Bounded = (text: string, start: number, maxUtf8Bytes: numb
   return pos;
 };
 
-interface RawStagedLine {
-  readonly text: string;
-  readonly bytes: number;
-  readonly replayKey: string;
-}
-
 export interface StagedChunk {
   readonly session: string;
   readonly cwd: string;
@@ -383,13 +373,13 @@ export interface StagedChunk {
   curLine: string;
   curDigest: DigestState;
   pendingCr: boolean;
-  rawLines: RawStagedLine[];
+  pendingRows: StagedParsedRow[];
   parsed: StagedParsedRow[] | undefined;
   lineCount: number;
   hasVisible: boolean;
   hasAliases: boolean;
   keysReplay: string[];
-  keysAlias: string[];
+  keysAlias: (readonly ["u" | "um" | "m", number])[];
   keysReplayPos: number;
   keysAliasPos: number;
   strPool: string[];
@@ -458,7 +448,7 @@ export const createStagedChunk = (
     curLine: "",
     curDigest: newDigest(),
     pendingCr: false,
-    rawLines: [],
+    pendingRows: [],
     parsed: undefined,
     lineCount: 0,
     hasVisible: false,
@@ -521,6 +511,7 @@ export const dropStagedChunks = (
 export const feedStagedFragment = (
   st: StagedChunk,
   fragment: string,
+  finishLine: (stage: StagedChunk) => boolean,
   hashCap?: number,
 ): number | undefined => {
   const fragBytes = utf8ByteLen(fragment);
@@ -550,12 +541,7 @@ export const feedStagedFragment = (
         st.curLine += piece;
       }
       st.pendingCr = false;
-      st.rawLines.push({
-        text: st.curLine,
-        bytes: utf8ByteLen(st.curLine),
-        replayKey: finishDigest(st.curDigest),
-      });
-      st.curLine = "";
+      if (!finishLine(st)) return undefined;
       st.curDigest = newDigest();
       segStart = next + 1;
       continue;
@@ -610,8 +596,11 @@ export const takeKeysPage = (
     st.keysReplayPos += 1;
   }
   while (st.keysReplayPos >= st.keysReplay.length && st.keysAliasPos < st.keysAlias.length) {
-    const k = st.keysAlias[st.keysAliasPos];
-    if (k === undefined) break;
+    const ref = st.keysAlias[st.keysAliasPos];
+    if (!ref) return undefined;
+    const body = st.strPool[ref[1]];
+    if (body === undefined) return undefined;
+    const k = formatAnchor(ref[0], body);
     if (utf8ByteLen(k) > MAX_KEY_BYTES) return undefined;
     const cost = jsonStrUtf8Bytes(k) + 1;
     if (used + cost > cap) break;
