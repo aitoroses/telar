@@ -607,6 +607,13 @@ fn recover_committed(
     rec: &ControlRecord,
 ) -> Checked<()> {
     let _state = store.validate_committed(anchor, rec)?;
+    if rec.revision > 1 {
+        let raw = State::default().encode(anchor, 1);
+        let digest = sha256_bytes_hex(&raw);
+        store.slots[0].set_len(0)?;
+        store.slots[0].write_all_at(&raw, 0)?;
+        store.publish_committed(state, anchor, &digest)?;
+    }
     if let Some(slot) = store.slots.get(rec.active) {
         sync_file(slot, "recover-slot-sync")?;
     }
