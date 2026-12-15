@@ -9,6 +9,9 @@ import {
   MAX_KEY_BYTES,
   type StagedChunk,
   type StagedParsedRow,
+  aliasRef,
+  aliasValueRef,
+  expandAlias,
   digestWordsEqual,
   finishDigestWords,
   formatAnchor,
@@ -34,7 +37,7 @@ export interface VisibleRow {
 
 export function resolveRowAnchor(
   r: VisibleRow,
-  aliases: Map<string, string>,
+  aliases: { get(key: string): string | undefined; set(key: string, value: string): void },
   aliasDelta?: Record<string, string>,
 ): string | undefined {
   if (r.role !== "assistant") return `u:${r.uuid ?? ""}`;
@@ -68,12 +71,29 @@ export function resolveRowAnchor(
 const resolveStagedRowAnchor = (
   st: StagedChunk,
   r: StagedParsedRow,
-  aliases: Map<string, string>,
-  aliasDelta?: (readonly [string, string])[],
+  aliases: Map<number, number>,
+  aliasDelta?: (readonly [number, number])[],
 ): string | undefined => {
   const uuid = r.uuidId >= 0 ? st.strPool[r.uuidId] : undefined;
   const primary = r.primaryId >= 0 ? st.strPool[r.primaryId] : undefined;
-  const deltaMap: Record<string, string> | undefined = aliasDelta ? {} : undefined;
+  let failed = false;
+  const table = {
+    get(key: string) {
+      const k = aliasRef(st, key, false);
+      const ref = k === undefined ? undefined : aliases.get(k);
+      return ref === undefined ? undefined : expandAlias(st, ref);
+    },
+    set(key: string, value: string) {
+      const k = aliasRef(st, key, true);
+      const v = aliasValueRef(st, value);
+      if (k === undefined || v === undefined) {
+        failed = true;
+        return;
+      }
+      aliases.set(k, v);
+      aliasDelta?.push([k, v]);
+    },
+  };
   const out = resolveRowAnchor(
     {
       line: r.line,
@@ -83,21 +103,16 @@ const resolveStagedRowAnchor = (
       indexed: r.indexed,
       blocks: r.blocks.length > 0 ? [[0, ""]] : [],
     },
-    aliases,
-    deltaMap,
+    table,
   );
-  if (out === undefined) return undefined;
-  if (aliasDelta && deltaMap) {
-    for (const pair of Object.entries(deltaMap)) aliasDelta.push(pair);
-  }
-  return out;
+  return failed ? undefined : out;
 };
 
 export const collectStagedItemAnchors = (
   st: StagedChunk,
   rows: readonly StagedParsedRow[],
   seen: Set<string>,
-  aliases: Map<string, string>,
+  aliases: Map<number, number>,
 ): (CompactAnchor | undefined)[] | undefined => {
   const anchors: (CompactAnchor | undefined)[] = [];
   for (const r of rows) {
@@ -196,6 +211,10 @@ export const stepStagedReduce = (
         }
         staged.reduceRowReady = true;
       }
+      if (staged.hashRow + 1 === rows.length) {
+        staged.inSeen.clear();
+        staged.inAliases.clear();
+      }
       if (!withinStagedBudget(staged)) return { status: "failed", hashed: allow.used };
     }
     if (staged.reduceRowSkipped || staged.hashBlock >= r.blocks.length) {
@@ -293,8 +312,11 @@ export const addStagedSeenAndAliases = (
     const kb = utf8ByteLen(k);
     const vb = utf8ByteLen(v);
     if (kb > MAX_KEY_BYTES || vb > MAX_KEY_BYTES) return false;
-    if (!staged.inAliases.has(k) && staged.inAliases.size >= MAX_CHUNK_KEYS) return false;
-    staged.inAliases.set(k, v);
+    const key = aliasRef(staged, k, true);
+    const value = aliasValueRef(staged, v);
+    if (key === undefined || value === undefined) return false;
+    if (!staged.inAliases.has(key) && staged.inAliases.size >= MAX_CHUNK_KEYS) return false;
+    staged.inAliases.set(key, value);
   }
   return withinStagedBudget(staged);
 };

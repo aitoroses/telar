@@ -20,6 +20,7 @@ function record(out: unknown): out is Record<string, unknown> {
 describe("staged assistant history", () => {
   it.each([
     [2, 1_043_191, false],
+    [2, 1_048_576, false],
     [500, 1_048_576, false],
     [500, 1_048_576, true],
   ] as const)(
@@ -27,6 +28,7 @@ describe("staged assistant history", () => {
     (count, target, known) => {
       const uuid = "字".repeat(1_000);
       const alias = "u:" + uuid;
+      const primary = count === 2 && target === 1_048_576 ? "u:" + "界".repeat(1_000) : undefined;
       const aliases = known ? { [alias]: alias } : {};
       const stageId = "alias-" + count + "-" + String(known);
       const content = Array.from({ length: count }, (_, i) => ({
@@ -39,7 +41,7 @@ describe("staged assistant history", () => {
           cwd: CWD,
           type: "assistant",
           uuid,
-          message: { role: "assistant", content },
+          message: { role: "assistant", id: primary, content },
         }) + "\n";
       const space = target - Buffer.byteLength(encode());
       for (const [i, block] of content.entries()) {
@@ -83,7 +85,12 @@ describe("staged assistant history", () => {
         if (done) expect(result["changeCount"]).toBe(count);
       }
       expect(done).toBe(true);
-      expect(delta).toEqual(known ? {} : { [alias]: alias });
+      if (primary) {
+        const anchor = "m:" + primary;
+        expect(delta).toEqual({ [alias]: anchor, [anchor]: anchor, ["um:" + uuid]: primary });
+      } else {
+        expect(delta).toEqual(known ? {} : { [alias]: alias });
+      }
       const actual = new Map<number, string>();
       for (let i = 0; i < 32; i += 1) {
         const result = run({ phase: "pull" });

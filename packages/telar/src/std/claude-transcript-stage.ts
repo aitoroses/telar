@@ -240,11 +240,11 @@ export const measureStagedChunkBytes = (st: StagedChunk): number => {
   }
   for (const k of st.keysReplay) bytes += utf8ByteLen(k);
   for (const k of st.inSeen) bytes += utf8ByteLen(k);
-  for (const [k, v] of st.inAliases) bytes += utf8ByteLen(k) + utf8ByteLen(v);
+  bytes += st.inAliases.size * 16;
   for (const [k, slots] of st.inItems) bytes += utf8ByteLen(k) + slots.size * 16;
   for (const k of st.emittedItemKeys) bytes += utf8ByteLen(k);
   for (const k of st.pendingSeenDelta) bytes += utf8ByteLen(k);
-  for (const [k, v] of st.pendingAliasDelta) bytes += utf8ByteLen(k) + utf8ByteLen(v);
+  bytes += st.pendingAliasDelta.length * 16;
   for (const ref of st.reducedChanges) {
     if (ref) bytes += (ref.hash === undefined ? 0 : 16) + ref.textBytes;
   }
@@ -387,7 +387,7 @@ export interface StagedChunk {
   strIds: Map<string, number>;
   sentPoolPos: number;
   inSeen: Set<string>;
-  inAliases: Map<string, string>;
+  inAliases: Map<number, number>;
   inItems: Map<string, Map<number, CompactItemMeta>>;
   inItemCount: number;
   itemAnchors: (CompactAnchor | undefined)[] | undefined;
@@ -409,7 +409,7 @@ export interface StagedChunk {
   resultNextOrder: number;
   pendingSeenDelta: string[];
   seenDeltaPos: number;
-  pendingAliasDelta: (readonly [string, string])[];
+  pendingAliasDelta: (readonly [number, number])[];
   aliasDeltaPos: number;
   reducedChanges: (ReducedChangeRef | undefined)[];
   latestChangeIdx: Map<string, number>;
@@ -429,6 +429,27 @@ export const internStagedStr = (st: StagedChunk, s: string): number | undefined 
   st.strIds.set(s, id);
   return id;
 };
+
+const aliasPrefixes = ["", "u:", "um:", "m:"] as const;
+
+export function aliasRef(st: StagedChunk, raw: string, create: boolean): number | undefined {
+  const tag = raw.startsWith("u:") ? 1 : raw.startsWith("um:") ? 2 : raw.startsWith("m:") ? 3 : 0;
+  const body = raw.slice(aliasPrefixes[tag].length);
+  const id = create ? internStagedStr(st, body) : st.strIds.get(body);
+  return id === undefined ? undefined : id * aliasPrefixes.length + tag;
+}
+
+export function aliasValueRef(st: StagedChunk, raw: string): number | undefined {
+  const id = st.strIds.get(raw);
+  return id === undefined ? aliasRef(st, raw, true) : id * aliasPrefixes.length;
+}
+
+export function expandAlias(st: StagedChunk, ref: number): string {
+  const body = st.strPool[Math.floor(ref / aliasPrefixes.length)];
+  const prefix = aliasPrefixes[ref % aliasPrefixes.length];
+  if (body === undefined || prefix === undefined) throw new Error("invalid staged alias");
+  return prefix + body;
+}
 
 export const STAGED_CHUNKS: Map<string, StagedChunk> = new Map<string, StagedChunk>();
 
@@ -787,9 +808,11 @@ export const takeReduceDeltaPage = (
     ) {
       const pair = st.pendingAliasDelta[st.aliasDeltaPos];
       if (!pair) break;
-      const cost = jsonStrUtf8Bytes(pair[0]) + jsonStrUtf8Bytes(pair[1]) + 2;
+      const key = expandAlias(st, pair[0]);
+      const value = expandAlias(st, pair[1]);
+      const cost = jsonStrUtf8Bytes(key) + jsonStrUtf8Bytes(value) + 2;
       if (usedRef.used + cost > cap) break;
-      aliasDelta[pair[0]] = pair[1];
+      aliasDelta[key] = value;
       usedRef.used += cost;
       st.aliasDeltaPos += 1;
     }
