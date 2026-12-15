@@ -554,14 +554,16 @@ mod tests {
         panic!("focus lead and snapshot must arrive");
     }
 
-    fn staged_upsert(ep: &ConversationEndpoint) -> (u64, u64) {
+    fn staged_upsert(ep: &ConversationEndpoint) -> (u64, u64, String) {
         for (owner, p) in &ep.peers {
             if let Some(c) = p.stage.client()
                 && c.binding.seat == SEAT1
-                && let Some(id) = c.ready_upsert.as_ref().and_then(ReadyUpsert::staged_id)
+                && let Some((id, prefix)) =
+                    c.ready_upsert.as_ref().and_then(ReadyUpsert::staged_prefix)
             {
                 assert_eq!(*owner, p.wire.owner_id);
-                return (*owner, id);
+                assert_ne!(prefix, "");
+                return (*owner, id, prefix.to_owned());
             }
         }
         panic!("no staged upsert before focus promotion");
@@ -591,8 +593,13 @@ mod tests {
         let mut op = ClientSock::connect(ep.socket());
         handshake(ep, clock, &mut op, ("operator", SEAT1), creds);
         let (lead, snap) = await_focus_lead_and_snap(ep, clock, ui);
-        let (owner, id) = staged_upsert(ep);
+        let (owner, id, prefix) = staged_upsert(ep);
         assert_eq!(ep.decoder.inspect_prefix(id), 1);
+        assert_eq!(
+            ep.decoder.prefix_len(id),
+            i32::try_from(prefix.len()).unwrap()
+        );
+        assert!(ep.decoder.prefix_matches(id, &prefix));
         ui.send(&ui.frame(
             "ack",
             &json!({ "requestId": lead["requestId"], "cursor": snap["cursor"] }),
@@ -602,6 +609,7 @@ mod tests {
         assert_seats_bounded("r3-f4-ack", cycle);
         assert_eq!(ep.decoder.pending_owner(id), Some((owner, SEAT1)));
         assert_eq!(ep.decoder.inspect_prefix(id), 2);
+        assert!(ep.decoder.prefix_matches(id, &prefix));
         assert_eq!(op.drain().1, vec![json!({ "result": "FOCUSED" })]);
         (owner, id)
     }
@@ -877,5 +885,87 @@ mod tests {
     #[test]
     fn history_bridge_wire_r4_lf_boundary_two_block_rows() {
         verify_boundary_row_cycle("r4-lf-2blk", 2, 1_043_191, 1_043_191);
+    }
+
+    struct LostAckSetup {
+        _root: Scratch,
+        _sock: Scratch,
+        creds: PathBuf,
+        ep: ConversationEndpoint,
+        s1_pending: PendingUpsert,
+        s2_pending: PendingUpsert,
+    }
+
+    fn setup_lost_ack_ep(label: &str, decoder: Decoder) -> LostAckSetup {
+        let (root, sock_dir) = (scratch(label).unwrap(), socket_dir(label).unwrap());
+        let (_, creds) = install_acp_routes(&root);
+        let s1_pending: PendingUpsert = Arc::new(Mutex::new(None));
+        let s2_pending: PendingUpsert = Arc::new(Mutex::new(None));
+        let auth = auth_seats(&[(SEAT1, "gen-1"), (SEAT2, "gen-2")]);
+        let mut ep = ConversationEndpoint::open(
+            &sock_dir,
+            &creds,
+            auth,
+            Box::new(FocusChurnSource {
+                s1_pending: Arc::clone(&s1_pending),
+                s2_pending: Arc::clone(&s2_pending),
+            }),
+        )
+        .unwrap();
+        ep.decoder = decoder;
+        LostAckSetup {
+            _root: root,
+            _sock: sock_dir,
+            creds,
+            ep,
+            s1_pending,
+            s2_pending,
+        }
+    }
+
+    #[test]
+    fn focus_ack_prefix_lost_ack_after_delete_reap_and_sibling_progress() {
+        let mut st = setup_lost_ack_ep("focus-ack-lost", Decoder::with_lost_drop_after_delete());
+        let clock = ManualClock::new(TimestampMs::new(1_000));
+        let mut sib = connect_and_ack_ep(&mut st.ep, &clock, &st.creds, SEAT2, "r-sib");
+        let mut ui = connect_and_ack_ep(&mut st.ep, &clock, &st.creds, SEAT1, "r-s1");
+        *st.s1_pending.lock().unwrap() = Some((
+            json!({ "epoch": "ep-focus", "offset": 2 }),
+            json!({
+                "id": "user:u:utf8:0",
+                "order": 1,
+                "revision": 1,
+                "role": "user",
+                "text": "é".repeat(160_000)
+            }),
+        ));
+        let _ = st.ep.turn_clock(&clock);
+        let mut op = ClientSock::connect(st.ep.socket());
+        handshake(&mut st.ep, &clock, &mut op, ("operator", SEAT1), &st.creds);
+        let (lead, snap) = await_focus_lead_and_snap(&mut st.ep, &clock, &mut ui);
+        let (owner, id, prefix) = staged_upsert(&st.ep);
+        assert!(st.ep.decoder.prefix_matches(id, &prefix) && st.ep.decoder.prefix_len(id) > 0);
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead["requestId"], "cursor": snap["cursor"] }),
+        ));
+        let _ = st.ep.turn_clock(&clock);
+        assert_eq!(st.ep.decoder.inspect_prefix(id), 0);
+        assert_eq!(st.ep.decoder.pending_owner(id), Some((owner, SEAT1)));
+        assert_eq!(op.drain().1, vec![json!({ "result": "FOCUSED" })]);
+        verify_sibling_update(&mut st.ep, &clock, &mut sib, &st.s2_pending, 1);
+        drop(ui);
+        let _ = st.ep.turn_clock(&clock);
+        assert_eq!(st.ep.decoder.pending_owner(id), Some((owner, SEAT1)));
+        st.ep.decoder.allow_retry(id);
+        let _ = st.ep.turn_clock(&clock);
+        assert_eq!(st.ep.decoder.pending_owner(id), None);
+        assert_eq!(st.ep.decoder.buf_count(), 0);
+        let _fresh = connect_and_ack_ep(&mut st.ep, &clock, &st.creds, SEAT1, "r-fresh-after-lost");
+    }
+
+    #[test]
+    fn focus_ack_prefix_66_cycles_lost_drop_before_delete_and_sibling() {
+        history_bridge_cleanup_r3_focus_promotion_65_cycles_and_sibling();
     }
 }

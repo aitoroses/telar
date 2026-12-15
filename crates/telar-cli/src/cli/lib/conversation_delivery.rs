@@ -799,7 +799,7 @@ fn apply_deliver_step(
         } => {
             ep.counters.writes_blocked_by_authority =
                 ep.counters.writes_blocked_by_authority.saturating_add(1);
-            if retire_peer_focus(&mut *ep.source, peer, owner, &request) {
+            if retire_peer_focus(&mut ep.decoder, &mut *ep.source, peer, owner, &request) {
                 ep.counters.focus_aborted = ep.counters.focus_aborted.saturating_add(1);
             }
             if status == OperatorCheck::TimedOut {

@@ -22,9 +22,10 @@ use super::conversation_lifecycle::{
 #[cfg(test)]
 use super::conversation_lifecycle::{DeliverySeamHook, DeliverySeamPoint, SeamKind};
 use super::conversation_wire::{
-    Decoder, InboundStep, PreStepWire, ValidateStep, clear_peer_all_wire, clear_peer_focus_wire,
-    clear_peer_non_control_wire, queue_error_frame, queue_initial_activity, queue_offer_frame,
-    step_closing_peer, step_pending_control, step_pending_inbound, step_wire_before_action,
+    Decoder, InboundStep, PreStepWire, ValidateStep, clear_peer_all_wire,
+    clear_peer_all_wire_and_step_drops, clear_peer_non_control_wire, queue_error_frame,
+    queue_initial_activity, queue_offer_frame, step_closing_peer, step_pending_control,
+    step_pending_inbound, step_wire_before_action,
 };
 use super::home::files_for_dir;
 use core::time::Duration;
@@ -236,8 +237,13 @@ impl ConversationEndpoint {
         let Some(mut peer) = self.peers.remove(&client_id) else {
             return;
         };
-        clear_peer_focus_wire(&mut self.decoder, &mut peer, request);
-        if retire_peer_focus(&mut *self.source, &mut peer, owner, request) {
+        if retire_peer_focus(
+            &mut self.decoder,
+            &mut *self.source,
+            &mut peer,
+            owner,
+            request,
+        ) {
             self.counters.focus_aborted = self.counters.focus_aborted.saturating_add(1);
         }
         if peer.dead {
@@ -260,10 +266,9 @@ impl ConversationEndpoint {
         let Some((owner, op_id, req)) = active.map(|(o, op, r)| (o, op, r.to_owned())) else {
             return;
         };
-        if retire_peer_focus(&mut *self.source, peer, owner, &req) {
+        if retire_peer_focus(&mut self.decoder, &mut *self.source, peer, owner, &req) {
             self.counters.focus_aborted = self.counters.focus_aborted.saturating_add(1);
         }
-        clear_peer_focus_wire(&mut self.decoder, peer, &req);
         self.finish_waiting_operator(op_id, (client_id, owner, &req), override_code);
     }
 
@@ -438,7 +443,7 @@ impl ConversationEndpoint {
     }
 
     fn on_peer_eof(&mut self, id: u64, peer: &mut Peer) {
-        clear_peer_all_wire(&mut self.decoder, peer);
+        clear_peer_all_wire_and_step_drops(&mut self.decoder, peer);
         if let Stage::Operator(o) = &mut peer.stage {
             if let Some(w) = o.waiting.take() {
                 self.abort_client_focus(w.client, w.owner, &w.request);
@@ -591,7 +596,7 @@ impl ConversationEndpoint {
         if f_req != request {
             return;
         }
-        if retire_peer_focus(&mut *self.source, peer, owner, request) {
+        if retire_peer_focus(&mut self.decoder, &mut *self.source, peer, owner, request) {
             self.counters.focus_aborted = self.counters.focus_aborted.saturating_add(1);
         }
         if let Some(mut op) = self.peers.remove(&op_id) {
@@ -966,7 +971,9 @@ impl ConversationDriver for ConversationEndpoint {
         );
         work = work.saturating_add(self.pump(clock));
         self.reap();
+        let pending_drops = usize::from(self.decoder.has_any_pending_drops());
         work.saturating_add(drop_work)
+            .saturating_add(pending_drops)
             .saturating_add(self.source.service_cleanup(&active))
     }
 }

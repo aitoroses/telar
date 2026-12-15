@@ -280,6 +280,14 @@ impl Decoder {
         )
     }
 
+    pub(super) fn has_pending_drops_for(&self, owner_id: u64) -> bool {
+        self.pending_drops.iter().any(|ob| ob.owner_id == owner_id)
+    }
+
+    pub(super) fn has_any_pending_drops(&self) -> bool {
+        !self.pending_drops.is_empty()
+    }
+
     pub(super) fn step_owner_drops(&mut self, owner_id: u64, budget: &mut TurnBudget) -> usize {
         let mut work = 0_usize;
         let count = self.pending_drops.len();
@@ -829,6 +837,9 @@ pub(super) enum InboundStep {
 
 pub(super) fn step_pending_inbound(decoder: &mut Decoder, peer: &mut Peer) -> InboundStep {
     let _ = decoder.step_owner_drops(peer.wire.owner_id, &mut peer.budget);
+    if decoder.has_pending_drops_for(peer.wire.owner_id) {
+        return InboundStep::Pending;
+    }
     let Some(mut pending) = peer.wire.inbound.take() else {
         return InboundStep::None;
     };
@@ -870,6 +881,19 @@ pub(super) fn queue_initial_activity(ep: &mut ConversationEndpoint, peer: &mut P
     queue_activity_frame(ep, peer, &binding, &shown, tag);
 }
 
+pub(super) fn clear_peer_all_wire_and_step_drops(decoder: &mut Decoder, peer: &mut Peer) {
+    clear_peer_all_wire(decoder, peer);
+    #[cfg(test)]
+    let seat = peer
+        .stage
+        .client()
+        .map(|c| c.binding.seat.as_str())
+        .or(peer.wire.closing_seat.as_deref());
+    #[cfg(test)]
+    let _obs = SeatGuard::enter(seat);
+    let _ = decoder.step_owner_drops(peer.wire.owner_id, &mut peer.budget);
+}
+
 pub(super) fn step_closing_peer(ep: &mut ConversationEndpoint, peer: &mut Peer) -> usize {
     let drop_work = ep
         .decoder
@@ -877,7 +901,9 @@ pub(super) fn step_closing_peer(ep: &mut ConversationEndpoint, peer: &mut Peer) 
     let mut work = drop_work.saturating_add(step_pending_control(ep, peer));
     let fl = ep.flush_control(peer);
     work = work.saturating_add(fl.sent);
-    let more = !peer.dead && peer.wire.has_pending_control();
+    let more = !peer.dead
+        && (peer.wire.has_pending_control()
+            || ep.decoder.has_pending_drops_for(peer.wire.owner_id));
     work.saturating_add(usize::from(more))
 }
 
@@ -894,6 +920,9 @@ pub(super) fn step_wire_before_action(
     let drop_work = ep
         .decoder
         .step_owner_drops(peer.wire.owner_id, &mut peer.budget);
+    if ep.decoder.has_pending_drops_for(peer.wire.owner_id) {
+        return PreStepWire::Stop(drop_work);
+    }
     let work = drop_work.saturating_add(step_pending_activities(ep, peer));
     if !peer.wire.activities.is_empty() || peer.dead {
         return PreStepWire::Stop(work);

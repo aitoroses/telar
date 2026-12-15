@@ -94,6 +94,9 @@ impl Decoder {
           const enabled = new Set();
           export const allowRetry = id => enabled.add(id) && 0;
           export const inspect = id => BUFS.has(id) ? (missed.has(id) ? 2 : 1) : 0;
+          export const prefixLen = id => { const s = BUFS.get(id); return typeof s === "string" ? s.length : -1; };
+          export const prefixMatches = (id, expected) => BUFS.get(id) === expected ? 1 : 0;
+          export const bufCount = () => BUFS.size;
           export const dropBuf = id => {
             if (!enabled.delete(id)) { missed.add(id); throw Error("not delivered"); }
             missed.delete(id);
@@ -102,8 +105,42 @@ impl Decoder {
         Self::load_entry(&entry).unwrap()
     }
 
+    pub(in super::super) fn with_lost_drop_after_delete() -> Self {
+        let entry = ENTRY.replace(
+            "export const dropBuf = id => {",
+            r#"
+          const enabled = new Set();
+          export const allowRetry = id => enabled.add(id) && 0;
+          export const inspect = id => BUFS.has(id) ? 1 : 0;
+          export const prefixLen = id => { const s = BUFS.get(id); return typeof s === "string" ? s.length : -1; };
+          export const prefixMatches = (id, expected) => BUFS.get(id) === expected ? 1 : 0;
+          export const bufCount = () => BUFS.size;
+          export const dropBuf = id => {
+            BUFS.delete(id);
+            if (!enabled.delete(id)) throw Error("lost ack after delete");
+        "#,
+        );
+        Self::load_entry(&entry).unwrap()
+    }
+
     pub(in super::super) fn inspect_prefix(&mut self, id: u64) -> i32 {
         self.plugin.call_status("inspect", id, &[], |_| {}).unwrap()
+    }
+
+    pub(in super::super) fn prefix_len(&mut self, id: u64) -> i32 {
+        self.plugin
+            .call_status("prefixLen", id, &[], |_| {})
+            .unwrap()
+    }
+
+    pub(in super::super) fn prefix_matches(&mut self, id: u64, expected: &str) -> bool {
+        self.plugin
+            .call_status("prefixMatches", id, &[expected], |_| {})
+            == Some(1)
+    }
+
+    pub(in super::super) fn buf_count(&mut self) -> i32 {
+        self.plugin.call_status("bufCount", 0, &[], |_| {}).unwrap()
     }
 
     pub(in super::super) fn allow_retry(&mut self, id: u64) {
@@ -122,10 +159,94 @@ impl Decoder {
 }
 
 impl super::ReadyUpsert {
-    pub(in super::super) const fn staged_id(&self) -> Option<u64> {
+    pub(in super::super) fn staged_prefix(&self) -> Option<(u64, &str)> {
         match self {
-            Self::Validating(job) if job.staged => Some(job.id),
+            Self::Validating(job) if job.staged => {
+                Some((job.id, job.line.get(..job.pos).unwrap_or_default()))
+            }
             Self::Validating(_) | Self::Validated(_) => None,
         }
     }
+}
+
+#[test]
+fn focus_ack_prefix_credit_boundary_11_vs_12_and_completion_first() {
+    let mut decoder = Decoder::with_lost_drop_before_delete();
+    let mut job = register(1, 300_000);
+    let mut first = TurnBudget::fresh();
+    assert!(matches!(
+        decoder.step_validate(7, &mut job, &mut first),
+        ValidateStep::Pending
+    ));
+    assert!(job.staged && job.pos > 0);
+    let expected = job.line.get(..job.pos).unwrap().to_owned();
+    assert_eq!(
+        decoder.prefix_len(1),
+        i32::try_from(expected.len()).unwrap()
+    );
+    assert!(decoder.prefix_matches(1, &expected));
+
+    decoder.retire_job(7, "s-000001", &mut job);
+    assert_eq!(decoder.pending_owner(1), Some((7, "s-000001")));
+    decoder.allow_retry(1);
+
+    observe::reset();
+    let mut eleven = TurnBudget::with_caps(0, 0, 11);
+    assert_eq!(decoder.step_owner_drops(7, &mut eleven), 0);
+    assert_eq!(eleven.encode_rem(), 11);
+    assert_eq!(observe::seat_bytes("_unscoped").encode, 0);
+    assert_eq!(decoder.inspect_prefix(1), 1);
+
+    observe::reset();
+    let mut twelve = TurnBudget::with_caps(0, 0, 12);
+    assert_eq!(decoder.step_owner_drops(7, &mut twelve), 1);
+    assert_eq!(twelve.encode_rem(), 0);
+    assert_eq!(observe::seat_bytes("_unscoped").encode, 12);
+    assert_eq!(decoder.inspect_prefix(1), 0);
+    assert_eq!(decoder.buf_count(), 0);
+
+    let mut clean = register(2, 16);
+    assert!(matches!(
+        decoder.step_validate(7, &mut clean, &mut TurnBudget::fresh()),
+        ValidateStep::Ok(_)
+    ));
+    assert!(!clean.staged);
+    decoder.retire_job(7, "s-000001", &mut clean);
+    assert!(!decoder.has_any_pending_drops());
+    assert_eq!(decoder.buf_count(), 0);
+}
+
+#[test]
+fn focus_ack_prefix_lost_push_and_drop_before_and_after_delete() {
+    let entry = ENTRY.replace(
+        "BUFS.set(id, next);",
+        "BUFS.set(id, next); throw new Error('lost after store');",
+    );
+    let mut lost_push = Decoder::load_entry(&entry).unwrap();
+    let mut job = register(1, 300_000);
+    let mut budget = TurnBudget::fresh();
+    assert!(matches!(
+        lost_push.step_validate(42, &mut job, &mut budget),
+        ValidateStep::Err(_)
+    ));
+    assert_eq!(lost_push.pending_owner(1), Some((42, "s-000001")));
+    assert_eq!(lost_push.step_owner_drops(99, &mut TurnBudget::fresh()), 0);
+    assert_eq!(lost_push.step_owner_drops(42, &mut TurnBudget::fresh()), 1);
+    assert!(!lost_push.has_any_pending_drops());
+
+    let mut after_del = Decoder::with_lost_drop_after_delete();
+    let mut job2 = register(2, 300_000);
+    assert!(matches!(
+        after_del.step_validate(55, &mut job2, &mut TurnBudget::fresh()),
+        ValidateStep::Pending
+    ));
+    let expected = job2.line.get(..job2.pos).unwrap().to_owned();
+    assert!(after_del.prefix_matches(2, &expected));
+    after_del.retire_job(55, "s-000001", &mut job2);
+    assert_eq!(after_del.step_owner_drops(55, &mut TurnBudget::fresh()), 1);
+    assert_eq!(after_del.inspect_prefix(2), 0);
+    assert_eq!(after_del.pending_owner(2), Some((55, "s-000001")));
+    after_del.allow_retry(2);
+    assert_eq!(after_del.step_owner_drops(55, &mut TurnBudget::fresh()), 1);
+    assert!(!after_del.has_any_pending_drops());
 }

@@ -4,7 +4,9 @@ use super::conversation_delivery::{Peer, WitnessMode};
 use super::conversation_endpoint::ConversationEndpoint;
 use super::conversation_host::Authority;
 use super::conversation_page_writer::UpsertEncoder;
-use super::conversation_wire::{ReadyUpsert, clear_peer_all_wire, queue_activity_frame};
+use super::conversation_wire::{
+    Decoder, ReadyUpsert, clear_peer_all_wire, clear_peer_focus_wire, queue_activity_frame,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -805,11 +807,13 @@ pub(super) fn clear_focus_slot(peer: &mut Peer, owner: StreamOwner, request: &st
 }
 
 pub(super) fn retire_peer_focus(
+    decoder: &mut Decoder,
     source: &mut dyn SnapshotSource,
     peer: &mut Peer,
     owner: StreamOwner,
     request: &str,
 ) -> bool {
+    clear_peer_focus_wire(decoder, peer, request);
     let binding = if let Stage::Client(c) = &mut peer.stage
         && let ClientPhase::Ready {
             owner: live, focus, ..

@@ -13,7 +13,9 @@ use super::conversation_lifecycle::{
     AckMatch, ClientPhase, FocusPhase, Stage, StreamOwner, Waiter, catchup_match, clear_focus_slot,
     lock_perms, retire_peer_focus, set_focus_verifying_ack,
 };
-use super::conversation_wire::{queue_focus_lead_frame, retire_peer_ready_upsert};
+use super::conversation_wire::{
+    clear_peer_focus_wire, queue_focus_lead_frame, retire_peer_ready_upsert,
+};
 use super::home::files_for_dir;
 use core::time::Duration;
 use serde_json::{Value, json};
@@ -231,7 +233,7 @@ pub(super) fn step_focus_pending(
 ) -> usize {
     let status = check_pending_operator(ep, (client_id, owner, op_id, request), clock);
     if status != OperatorCheck::Ready {
-        if retire_peer_focus(&mut *ep.source, peer, owner, request) {
+        if retire_peer_focus(&mut ep.decoder, &mut *ep.source, peer, owner, request) {
             ep.counters.focus_aborted = ep.counters.focus_aborted.saturating_add(1);
         }
         if status == OperatorCheck::TimedOut {
@@ -265,7 +267,7 @@ fn abort_pending_focus(
     (owner, op_id, request): (StreamOwner, u64, &str),
     code: &str,
 ) {
-    if retire_peer_focus(&mut *ep.source, peer, owner, request) {
+    if retire_peer_focus(&mut ep.decoder, &mut *ep.source, peer, owner, request) {
         ep.counters.focus_aborted = ep.counters.focus_aborted.saturating_add(1);
     }
     if let Some(mut op) = ep.peers.remove(&op_id) {
@@ -623,6 +625,7 @@ pub(super) fn step_focus_ack_verify(
         return 1;
     }
     let Some(mut op) = ep.peers.remove(&op_id) else {
+        clear_peer_focus_wire(&mut ep.decoder, peer, focus_req);
         clear_focus_slot(peer, owner, focus_req);
         ep.source.abort_focus(binding, owner, focus_req);
         ep.counters.focus_aborted = ep.counters.focus_aborted.saturating_add(1);
