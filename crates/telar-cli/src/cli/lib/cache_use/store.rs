@@ -338,6 +338,11 @@ fn resume_creating_enrollment(
     meta_power: &FilesPower,
     creation: Creation,
 ) -> Result<EnrolledParts, PolicyOutcome> {
+    if !inst.instance().is_empty() {
+        return Err(PolicyOutcome::Deferred(DeferReason::EnrolledStateChanged(
+            String::from("resume creating bypassed"),
+        )));
+    }
     let (reservations, anchor) =
         Reservations::enroll(state_power, inst.instance(), Enrollment::resume(&creation))
             .map_err(map_u1_enroll_err)?;
