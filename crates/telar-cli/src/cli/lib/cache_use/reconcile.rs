@@ -467,6 +467,14 @@ fn verify_subject_cleared(
 }
 
 fn verify_publisher_cleared(id: &str, publishers: &[PublisherEntry]) -> Result<(), DeferReason> {
+    let cleared = publishers.iter().any(|p| {
+        p.id == id
+            && p.participation == PublisherParticipation::Participates
+            && p.state == PublisherState::Exited
+    });
+    if cleared {
+        return Ok(());
+    }
     let mut saw_matching = false;
     for entry in publishers {
         if entry.id != id {
