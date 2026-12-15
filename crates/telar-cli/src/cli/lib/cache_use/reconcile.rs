@@ -165,7 +165,7 @@ pub(super) fn reconcile_attempts_under_guards(
 }
 
 pub(super) fn resolve_explicit_pending(
-    inst: &CheckedInstallation<'_>,
+    _inst: &CheckedInstallation<'_>,
     reservations: &Reservations,
     resolutions: &[PendingResolution],
     mut seen: Observed,
@@ -173,7 +173,6 @@ pub(super) fn resolve_explicit_pending(
     let validated = validate_pending_resolutions(seen.pending(), resolutions)
         .map_err(PolicyOutcome::Deferred)?;
     for (operation, outcome) in validated {
-        inst.recheck()?;
         let prev = seen;
         match reservations.resolve(&prev, &operation, outcome) {
             Ok(()) => {
