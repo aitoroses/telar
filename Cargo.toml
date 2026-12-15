@@ -17,6 +17,7 @@ debug = "line-tables-only"
 opt-level = 1
 
 [workspace.dependencies]
+allocation-counter = "0.8.1"
 anstream = "1.0.1"
 anstyle = "1.0.15"
 assert_cmd = "2.2.2"
@@ -117,7 +118,7 @@ normal = [
   "tsrs_core",
   "tsrs_vfs",
 ]
-dev = ["assert_cmd", "hmac", "predicates", "rusqlite", "serde_json", "sha2", "telar-powers", "telar-scenario", "telar-scratch"]
+dev = ["allocation-counter", "assert_cmd", "hmac", "predicates", "rusqlite", "serde_json", "sha2", "telar-powers", "telar-scenario", "telar-scratch"]
 
 [workspace.metadata.dependencies.telar-scratch]
 normal = ["tempfile"]

@@ -334,21 +334,20 @@ impl JsTransport {
                 resp_bytes.max(prod.total_produced()),
             );
         }
-        let reply = raw.map_err(|err| {
-            self.tainted = true;
-            match err {
-                JsError::TimedOut => timeout(deadline),
-                JsError::Runtime { message }
-                | JsError::InvalidReply { message }
-                | JsError::InvalidDeclare { message }
-                | JsError::InvalidUtf8 { message } => PluginError::InvalidAnswer { message },
-                JsError::HashMismatch { .. } | JsError::MissingExport { .. } => {
-                    PluginError::InvalidAnswer {
-                        message: String::new(),
-                    }
-                }
-            }
-        })?;
+        let convert = || {
+            raw.map_err(|err| {
+                self.tainted = true;
+                bounded_failure(err, deadline)
+            })
+        };
+        #[cfg(test)]
+        let reply = super::conversation_reserve_test::measure_conversion(
+            &line,
+            self.plugin.last_bounded_production(),
+            convert,
+        )?;
+        #[cfg(not(test))]
+        let reply = convert()?;
         #[cfg(test)]
         if take_drop_reply_fault(&line) {
             return Err(PluginError::InvalidAnswer {
@@ -395,6 +394,23 @@ struct CallWire<'a> {
     args: Option<&'a serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wrap: Option<bool>,
+}
+
+fn bounded_failure(err: JsError, deadline: CallDeadline) -> PluginError {
+    #[cfg(test)]
+    super::conversation_reserve_test::discard_if_injected(&err);
+    match err {
+        JsError::TimedOut => timeout(deadline),
+        JsError::Runtime { message }
+        | JsError::InvalidReply { message }
+        | JsError::InvalidDeclare { message }
+        | JsError::InvalidUtf8 { message } => PluginError::InvalidAnswer { message },
+        JsError::HashMismatch { .. } | JsError::MissingExport { .. } => {
+            PluginError::InvalidAnswer {
+                message: String::new(),
+            }
+        }
+    }
 }
 
 fn encode_wire_frame_bounded(
