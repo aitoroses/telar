@@ -235,6 +235,8 @@ next: telar case <id>
 
 The text summary counts each waiting case once. In this example, eight cases depend on other cases and one needs a free slot. Follow a listed prerequisite with `telar case <id>`. Use `telar status --all-cases` to see each case, its immediate wait and its age. Add `--all` to inspect every instance.
 
+When a case waits for several others, the summary drops each closed prerequisite from the group label. If the remaining prerequisite is itself waiting for a check or a free slot, its own line stays visible alongside the count of cases that depend on it.
+
 In both one-shot and `--watch` output, two or more cases form a group when their case dependencies lead to the same set of up to four running cases, stuck cases or questions in the same instance. A question number refers to its position under `your turn`. Checks, messages, retry notes, mixed waits, cycles and incomplete chains keep their own lines. Multiple idle cases appear as a count. JSON always includes the full lists.
 
 Each status document carries:

@@ -64,6 +64,17 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_prerequisite_stays_visible_with_its_dependents_counted_once() {
+        let mut inputs = fixture();
+        wait(&mut inputs, "c-000006", &["c-000004"]);
+        wait(&mut inputs, "c-000007", &["c-000004", "c-000006"]);
+        let text = summary(&inputs);
+        assert!(text.contains("2 cases depend on c-000004"), "{text}");
+        assert!(text.contains("waiting for slot build (2/2)"), "{text}");
+        assert!(!text.contains("Work c-"));
+    }
+
+    #[test]
     fn cycles_unknowns_partial_resolution_and_singletons_stay_detailed() {
         let mut inputs = fixture();
         wait(&mut inputs, "c-000006", &["c-000007"]);
