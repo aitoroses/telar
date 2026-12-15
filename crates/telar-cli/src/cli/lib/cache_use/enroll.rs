@@ -154,7 +154,6 @@ impl CachePolicy<'_> {
     ) -> Result<(), PolicyOutcome> {
         self.inst.recheck()?;
         let snap = self.checked_snapshot(observer)?;
-        self.inst.recheck()?;
         if snap.revision != expected_rev {
             return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
                 String::from("observer revision changed during enrollment"),
