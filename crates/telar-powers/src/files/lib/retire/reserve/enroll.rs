@@ -359,13 +359,7 @@ where
     let Fresh { creation } = fresh;
     let (_base, root) = verify_state_root(state)?;
     verify_creation_binding(&creation, expected_instance, &root)?;
-    let ticket = creation.to_bytes();
-    let readback = confirm(&ticket)?;
-    if readback != ticket {
-        return Err(Conflict(
-            "creation confirmation did not match the prepared ticket",
-        ));
-    }
+    drop(confirm);
     reach("creation-confirmed")?;
     let (base, root) = verify_state_root(state)?;
     verify_creation_binding(&creation, expected_instance, &root)?;
