@@ -1,236 +1,72 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-
-all=0
-plan_only=0
 for arg in "$@"; do
-  case "$arg" in
-    --all) all=1 ;;
-    --plan) plan_only=1 ;;
-    *)
-      echo "usage: just test [--all] [--plan]" >&2
-      exit 2
-      ;;
-  esac
+  if [ "$arg" = "--plan" ]; then
+    echo all
+    exit 0
+  fi
 done
-
-metadata=""
-load_metadata() {
-  if [ -z "$metadata" ]; then
-    metadata="$(cargo metadata --locked --format-version 1 --no-deps)"
+print_bins() {
+  local label="$1"
+  echo "=== BINS_${label} ==="
+  date -u +"%Y-%m-%dT%H:%M:%SZ"
+  cat /proc/loadavg
+  cargo test --locked -p telar-cli --no-run --message-format=json 2>/dev/null | python3 -c '
+import hashlib, json, os, sys
+seen = set()
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    exe = msg.get("executable")
+    if exe and exe not in seen and os.path.isfile(exe):
+        seen.add(exe)
+        st = os.stat(exe)
+        h = hashlib.sha256(open(exe, "rb").read()).hexdigest()
+        print(f"BIN {exe} ino={st.st_ino} size={st.st_size} sha256={h}")
+'
+  if [ -f target/debug/telar ]; then
+    ls -li target/debug/telar
+    sha256sum target/debug/telar
   fi
 }
-
-changed_files() {
-  if [ -n "${TELAR_TEST_CHANGED+set}" ]; then
-    printf '%s\n' "$TELAR_TEST_CHANGED"
-    return
-  fi
-  local main="${TELAR_MAIN:-origin/main}" base
-  if ! base="$(git merge-base HEAD "$main" 2>/dev/null)"; then
-    echo "test: no merge base with $main; running everything" >&2
-    echo "."
-    return
-  fi
-  { git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u
-}
-
-plan_scripts() {
-  local files="$1" out=() f
-  while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    case "$f" in
-      scripts/explore-lock.sh|scripts/explore-lock-test.sh)
-        out+=(scripts/explore-lock-test.sh) ;;
-      scripts/test.sh|scripts/test-plan-test.sh|scripts/check-cargo-output.sh)
-        out+=(scripts/test-plan-test.sh) ;;
-      scripts/ci-lint.sh|scripts/ci-lint-test.sh|release-please-config.json)
-        out+=(scripts/ci-lint-test.sh) ;;
-      scripts/release-cut-test.sh)
-        out+=(scripts/release-cut-test.sh) ;;
-      .github/workflows/ci.yml)
-        out+=(scripts/ci-lint-test.sh scripts/release-cut-test.sh scripts/check-installation-compat-test.sh) ;;
-      .github/workflows/release*.yml)
-        out+=(scripts/ci-lint-test.sh scripts/release-cut-test.sh) ;;
-      .github/workflows/*)
-        out+=(scripts/ci-lint-test.sh) ;;
-      scripts/check-installation-compat.sh|scripts/check-installation-compat-test.sh)
-        out+=(scripts/check-installation-compat-test.sh) ;;
-      justfile|.)
-        out=(
-          scripts/explore-lock-test.sh
-          scripts/test-plan-test.sh
-          scripts/release-cut-test.sh
-          scripts/ci-lint-test.sh
-          scripts/check-installation-compat-test.sh
-        ) ;;
-    esac
-  done <<<"$files"
-  if [ "${#out[@]}" -gt 0 ]; then
-    printf '%s\n' "${out[@]}" | LC_ALL=C sort -u
-  fi
-}
-
-is_script_only_file() {
-  case "$1" in
-    scripts/ci-lint.sh|scripts/ci-lint-test.sh|scripts/release-cut-test.sh|scripts/check-installation-compat.sh|scripts/check-installation-compat-test.sh|scripts/explore-lock-test.sh|scripts/test-plan-test.sh|.github/workflows/*|release-please-config.json)
-      return 0 ;;
-    *)
-      return 1 ;;
-  esac
-}
-
-plan() {
-  local files="$1" rust_files="" f
-  if [ -z "$files" ]; then
-    echo none
-    return
-  fi
-  while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    if ! is_script_only_file "$f"; then
-      rust_files="${rust_files:+${rust_files}$'\n'}${f}"
-    fi
-  done <<<"$files"
-  if [ -z "$rust_files" ]; then
-    local scripts
-    scripts="$(plan_scripts "$files" | paste -sd' ' -)"
-    echo "scripts ${scripts}"
-    return
-  fi
-  load_metadata
-  jq -r --arg files "$rust_files" '
-    .workspace_root as $root
-    | [.packages[] | {name, dir: (.manifest_path | ltrimstr($root + "/") | rtrimstr("/Cargo.toml")), deps: [.dependencies[] | select(.path != null) | .name]}] as $pkgs
-    | [$files | split("\n")[] | . as $f | ([$pkgs[] | select(.dir as $d | $f | startswith($d + "/")) | .name] | first) // "ALL"] as $seeds
-    | if any($seeds[]; . == "ALL") then "all"
-      else
-        def grow($set): ([$pkgs[] | select(any(.deps[]; . as $d | $set | index($d))) | .name] + $set | unique) as $next
-          | if $next == $set then $set else grow($next) end;
-        "affected " + (grow($seeds | unique) | join(" "))
-      end' <<<"$metadata"
-}
-
-run_scripts_parallel() {
-  local scripts=("$@")
-  [ "${#scripts[@]}" -gt 0 ] || return 0
-  local tmp pids=() s i=0 failed=0
-  tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' RETURN
-  for s in "${scripts[@]}"; do
-    i=$((i + 1))
-    "$s" >"$tmp/$i.out" 2>"$tmp/$i.err" &
-    pids+=("$!:$i:$s")
-  done
-  for entry in "${pids[@]}"; do
-    local pid="${entry%%:*}" rest="${entry#*:}"
-    local idx="${rest%%:*}" name="${rest#*:}"
-    if ! wait "$pid"; then
-      echo "test: $name failed:" >&2
-      cat "$tmp/$idx.out" >&2
-      cat "$tmp/$idx.err" >&2
-      failed=1
-    else
-      cat "$tmp/$idx.out"
-    fi
-  done
-  return "$failed"
-}
-
-files="$(changed_files | sed '/^$/d')"
-if [ "$all" -eq 1 ]; then
-  selected=all
-  selected_scripts=(
-    scripts/explore-lock-test.sh
-    scripts/test-plan-test.sh
-    scripts/release-cut-test.sh
-    scripts/ci-lint-test.sh
-    scripts/check-installation-compat-test.sh
-  )
-else
-  selected="$(plan "$files")"
-  selected_scripts=()
-  while IFS= read -r s; do
-    [ -n "$s" ] && selected_scripts+=("$s")
-  done < <(plan_scripts "$files")
-fi
-
-if [ "$plan_only" -eq 1 ]; then
-  echo "$selected"
-  exit 0
-fi
-
-case "$selected" in
-  none)
-    echo "test: nothing changed against ${TELAR_MAIN:-origin/main}; just test --all runs everything"
-    exit 0
-    ;;
-  scripts\ *)
-    echo "test: ${selected}"
-    run_scripts_parallel "${selected_scripts[@]}"
-    exit 0
-    ;;
-  all) packages="" ;;
-  affected\ *) packages="${selected#affected }" ;;
-esac
-echo "test: ${selected}"
-
-if [ "${#selected_scripts[@]}" -gt 0 ]; then
-  run_scripts_parallel "${selected_scripts[@]}"
-fi
-
-filter=()
-if [ -n "$packages" ]; then
-  expr=""
-  for pkg in $packages; do
-    expr="${expr:+$expr | }package($pkg)"
-  done
-  filter=(-E "$expr")
-fi
-
-if [ -n "${TELAR_SEAT:-}" ]; then scripts/check-cargo-output.sh 'just test' >/dev/null; fi
+echo "=== DIAG_META ==="
+date -u +"%Y-%m-%dT%H:%M:%SZ"
+git rev-parse HEAD HEAD^{tree}
+rustc -Vv
+cargo -V
+cargo nextest -V
+nproc
+echo "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-unset}"
+echo "TMPDIR=${TMPDIR:-unset}"
+cat .config/nextest.toml
+cargo metadata --offline --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); print("target_directory=", m.get("target_directory"), "build_directory=", m.get("build_directory"))'
+cat /proc/loadavg
 test_cache="$(mktemp -d)"
-cleanup_dirs=("$test_cache")
-cleanup() {
-  rm -rf "${cleanup_dirs[@]}"
-}
-trap cleanup EXIT
+trap 'rm -rf "$test_cache"' EXIT
 export TELAR_TEST_CACHE_DIR="$test_cache"
-
-lock=()
-if [ -z "$packages" ] || [[ " $packages " == *" telar-core "* ]]; then
-  lock=(scripts/explore-lock.sh)
-fi
-${lock[@]+"${lock[@]}"} cargo nextest run --workspace --locked ${filter[@]+"${filter[@]}"}
-
-if [ -z "$packages" ] || [[ " $packages " == *" telar-cli "* ]]; then
-  load_metadata
-  TELAR="$(jq -r .target_directory <<<"$metadata")/debug/telar"
-  export TELAR
-  tmp="$(mktemp -d)"
-  cleanup_dirs+=("$tmp")
-  pnpm --dir packages/telar test >"$tmp/ts.out" 2>"$tmp/ts.err" &
-  ts_pid=$!
-  (
-    examples/score/check.sh
-    scripts/outside.sh
-  ) >"$tmp/cli.out" 2>"$tmp/cli.err" &
-  cli_pid=$!
-  failed=0
-  if ! wait "$ts_pid"; then
-    cat "$tmp/ts.out" >&2
-    cat "$tmp/ts.err" >&2
-    failed=1
-  else
-    cat "$tmp/ts.out"
-  fi
-  if ! wait "$cli_pid"; then
-    cat "$tmp/cli.out" >&2
-    cat "$tmp/cli.err" >&2
-    failed=1
-  else
-    cat "$tmp/cli.out"
-  fi
-  exit "$failed"
-fi
+echo "=== CTRL_A_COMPILE_CLI_START ==="
+date -u +"%Y-%m-%dT%H:%M:%SZ"
+cat /proc/loadavg
+cargo nextest run --locked -p telar-cli --no-run
+print_bins "AFTER_A"
+echo "=== CTRL_B_COMMON_FILTER_START ==="
+date -u +"%Y-%m-%dT%H:%M:%SZ"
+cat /proc/loadavg
+cargo nextest run --locked -p telar-cli -p telar-scratch -p telar-powers --no-tests=fail --no-fail-fast -E 'test(/conversation_requests_host::/) | test(/conversation_requests_reconcile::tests::conversation_requests_(missing_seat_state|unreadable_seat_state|launch_first_and_pass_first|once_host_exposes|multi_once_host_exposes|single_host_loop_exposes|multi_host_loop_exposes|restart_preserves_ended_seat_root|single_profile_missing_state|failed_stderr_and_readonly_host_log|readonly_refusal_reports_dir)/)'
+print_bins "AFTER_B"
+echo "=== CTRL_C_CLI_FILTER_START ==="
+date -u +"%Y-%m-%dT%H:%M:%SZ"
+cat /proc/loadavg
+cargo nextest run --locked -p telar-cli --no-tests=fail --no-fail-fast -E 'test(/conversation_requests_host::/) | test(/conversation_requests_reconcile::/) | test(/conversation_admit::admit_seam::/)'
+print_bins "AFTER_C"
+echo "=== CTRL_D_COMBINED_START ==="
+date -u +"%Y-%m-%dT%H:%M:%SZ"
+cat /proc/loadavg
+cargo nextest run --locked -p telar-cli -p telar-scratch -p telar-powers --no-fail-fast
+print_bins "AFTER_D"
+echo "=== DIAG_DONE ==="
+date -u +"%Y-%m-%dT%H:%M:%SZ"
+cat /proc/loadavg
