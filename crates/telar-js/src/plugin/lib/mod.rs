@@ -533,6 +533,20 @@ impl JsPlugin {
         })
     }
 
+    pub fn call_raw_str(
+        &mut self,
+        export: &'static str,
+        raw: &str,
+        meta_json: &str,
+        expired: impl FnMut() -> bool + Send + 'static,
+    ) -> Result<String, JsError> {
+        with_interrupt(&mut self.runtime, expired, |_| {
+            let saved = self.host_context.with(|ctx| load_namespace(&ctx))?;
+            self.context
+                .with(|ctx| invoke_call_raw_str(&ctx, &saved, export, raw, meta_json))
+        })
+    }
+
     pub fn run_gc(&self) {
         self.runtime.runtime.run_gc();
     }
@@ -750,6 +764,23 @@ fn invoke_call(
     };
     let arg = ctx.json_parse(line).catch(ctx).map_err(map_caught)?;
     let reply: Value<'_> = func.call((arg,)).catch(ctx).map_err(map_caught)?;
+    stringify_value(ctx, reply)
+}
+
+fn invoke_call_raw_str(
+    ctx: &Ctx<'_>,
+    saved: &Persistent<Object<'static>>,
+    export: &'static str,
+    raw_line: &str,
+    meta_json: &str,
+) -> Result<String, JsError> {
+    let ns = saved.clone().restore(ctx).catch(ctx).map_err(map_caught)?;
+    let raw: Value<'_> = ns.get(export).catch(ctx).map_err(map_caught)?;
+    let Some(func) = raw.into_function() else {
+        return Err(JsError::MissingExport { name: export });
+    };
+    let meta = ctx.json_parse(meta_json).catch(ctx).map_err(map_caught)?;
+    let reply: Value<'_> = func.call((raw_line, meta)).catch(ctx).map_err(map_caught)?;
     stringify_value(ctx, reply)
 }
 

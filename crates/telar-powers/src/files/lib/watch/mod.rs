@@ -5,7 +5,8 @@ use super::{
 };
 use core::fmt;
 #[cfg(any(target_os = "linux", test))]
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::AtomicU8;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use notify::event::{AccessKind, AccessMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -311,6 +312,45 @@ impl FileWatcher {
     }
 }
 
+#[derive(Debug)]
+pub struct FileDirty {
+    _watcher: RecommendedWatcher,
+    dirty: Arc<AtomicBool>,
+}
+
+impl FileDirty {
+    pub(super) fn for_file(root: &Path, rel: &str) -> Result<Self, FilesError> {
+        Self::build(root, rel, || {})
+    }
+
+    fn build(
+        root: &Path,
+        rel: &str,
+        on_dirty: impl Fn() + Send + 'static,
+    ) -> Result<Self, FilesError> {
+        let (parent, names) = resolve_watch_target(root, rel)?;
+        let dirty = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&dirty);
+        let cb = move |res: notify::Result<Event>| {
+            if let Ok(event) = res
+                && dispatch_dirty_event(&event, &names, &flag)
+            {
+                on_dirty();
+            }
+        };
+        let cfg = Config::default().with_follow_symlinks(false);
+        let mut w = RecommendedWatcher::new(cb, cfg).map_err(|e| watch_err(&e))?;
+        w.watch(&parent, RecursiveMode::NonRecursive)
+            .map_err(|e| watch_err(&e))?;
+        Ok(Self { _watcher: w, dirty })
+    }
+
+    #[must_use]
+    pub fn take(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
+    }
+}
+
 fn resolve_watch_target(root: &Path, relative_path: &str) -> Result<WatchTarget, FilesError> {
     let rel = parse_relative_path(relative_path)?;
     reject_if_symlink(root)?;
@@ -382,6 +422,15 @@ const fn is_close_write(kind: EventKind) -> bool {
 
 const fn is_ignored_access(kind: EventKind) -> bool {
     matches!(kind, EventKind::Access(_)) && !is_close_write(kind)
+}
+
+fn dispatch_dirty_event(event: &Event, names: &[OsString], dirty: &AtomicBool) -> bool {
+    if matches_file_event(event, names) {
+        dirty.store(true, Ordering::Release);
+        true
+    } else {
+        false
+    }
 }
 
 fn dispatch_file_event(event: &Event, names: &[OsString], tx: &Sender<WatchSignal>) {
@@ -709,6 +758,145 @@ mod tests {
         use notify::{RecommendedWatcher, Watcher, WatcherKind};
 
         assert_ne!(RecommendedWatcher::kind(), WatcherKind::Kqueue);
+    }
+
+    use std::sync::Condvar;
+
+    #[derive(Default, PartialEq, Eq)]
+    enum GatePhase {
+        #[default]
+        Armed,
+        Paused,
+        Released,
+    }
+
+    type GateSync = Arc<(Mutex<GatePhase>, Condvar)>;
+
+    struct CallbackGate {
+        inner: GateSync,
+    }
+
+    impl CallbackGate {
+        fn new() -> Self {
+            Self {
+                inner: Arc::new((Mutex::new(GatePhase::Armed), Condvar::new())),
+            }
+        }
+
+        fn arm_pause(&self) -> bool {
+            let mut phase = self.inner.0.lock().unwrap();
+            let armed = *phase == GatePhase::Armed;
+            if armed {
+                *phase = GatePhase::Paused;
+            }
+            armed
+        }
+
+        fn pause_once(&self) {
+            if !self.arm_pause() {
+                return;
+            }
+            let (lock, cvar) = &*self.inner;
+            cvar.notify_all();
+            let guard = cvar
+                .wait_while(lock.lock().unwrap(), |p| *p != GatePhase::Released)
+                .unwrap();
+            drop(guard);
+        }
+
+        fn wait_entered(&self) {
+            let (lock, cvar) = &*self.inner;
+            let phase = lock.lock().unwrap();
+            let guard = cvar.wait_while(phase, |p| *p == GatePhase::Armed).unwrap();
+            drop(guard);
+        }
+
+        fn release(&self) {
+            let (lock, cvar) = &*self.inner;
+            let mut phase = lock.lock().unwrap();
+            *phase = GatePhase::Released;
+            drop(phase);
+            cvar.notify_all();
+        }
+    }
+
+    impl Drop for CallbackGate {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    #[test]
+    fn dirty_callback_rendezvous_gates_take_true_then_false() {
+        use super::FileDirty;
+        use std::io::Write;
+
+        let dir = scratch("watch-dirty-cb").unwrap();
+        let file = dir.join("history.jsonl");
+        fs::write(&file, "seed\n").unwrap();
+        let gate = CallbackGate::new();
+        let hook = CallbackGate {
+            inner: Arc::clone(&gate.inner),
+        };
+        let dirty = FileDirty::build(&dir, "history.jsonl", move || hook.pause_once()).unwrap();
+        let _initial = dirty.take();
+        let mut handle = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        handle.write_all(b"line-1\n").unwrap();
+        handle.flush().unwrap();
+        drop(handle);
+        gate.wait_entered();
+        assert!(dirty.take());
+        assert!(!dirty.take());
+        gate.release();
+        drop(dirty);
+    }
+
+    #[test]
+    fn dirty_callback_coalesces_bursts_reads_siblings_rescan_and_refuses_escape() {
+        use super::{FileDirty, FilesError, dispatch_dirty_event};
+        use notify::event::Flag;
+
+        let dir = scratch("watch-dirty-burst").unwrap();
+        let file = dir.join("history.jsonl");
+        fs::write(&file, "seed\n").unwrap();
+        let dirty = FileDirty::for_file(&dir, "history.jsonl").unwrap();
+        let _initial = dirty.take();
+        let (names, target) = (
+            vec![OsString::from("history.jsonl")],
+            PathBuf::from("data/history.jsonl"),
+        );
+        for ev in [
+            Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any)))
+                .add_path(target.clone()),
+            Event::new(EventKind::Access(AccessKind::Close(AccessMode::Read)))
+                .add_path(target.clone()),
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                .add_path(PathBuf::from("data/other.jsonl")),
+        ] {
+            assert!(!dispatch_dirty_event(&ev, &names, &dirty.dirty));
+        }
+        assert!(!dirty.take());
+        let matching = [
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                .add_path(target.clone()),
+            Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write))).add_path(target),
+            Event::new(EventKind::Any).set_flag(Flag::Rescan),
+        ];
+        for _ in 0..100 {
+            for i in 0..1_000_usize {
+                assert!(dispatch_dirty_event(
+                    &matching[i % matching.len()],
+                    &names,
+                    &dirty.dirty
+                ));
+            }
+            assert!(dirty.take());
+            assert!(!dirty.take());
+        }
+        assert!(matches!(
+            FileDirty::for_file(&dir, "../escape.jsonl"),
+            Err(FilesError::PathEscape { .. })
+        ));
     }
 }
 

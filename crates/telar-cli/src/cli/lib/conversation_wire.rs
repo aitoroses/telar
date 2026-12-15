@@ -5,13 +5,14 @@ use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
 use telar_js::{JsPlugin, Limits, VerifiedModule};
 
 pub(super) const MAX_LINE: usize = 1_048_576;
-const ENTRY: &str = "import { decodeConversationFrame } from \"telar/conversation.js\";\nexport const call = (a) => decodeConversationFrame(a.line, a);\n";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Direction {
-    HostToClient,
-    ClientToHost,
-}
+const ENTRY: &str = concat!(
+    "import { decodeConversationFrame } from \"telar/conversation.js\";\n",
+    "export const call = (a) => decodeConversationFrame(a.line, a);\n",
+    "export const validate = (line, expected) => {\n",
+    "  const r = decodeConversationFrame(line, expected);\n",
+    "  return r.ok ? { ok: true } : { ok: false, code: r.code };\n",
+    "};\n",
+);
 
 pub(super) struct Decoder(JsPlugin);
 
@@ -28,17 +29,8 @@ impl Decoder {
             .map_err(|e| unavailable(e.to_string()))
     }
 
-    pub(super) fn decode(
-        &mut self,
-        line: &str,
-        binding: &Binding,
-        way: Direction,
-    ) -> Result<Value, String> {
-        let direction = match way {
-            Direction::HostToClient => "host-to-client",
-            Direction::ClientToHost => "client-to-host",
-        };
-        let arg = json!({ "line": line, "binding": binding, "direction": direction });
+    pub(super) fn decode(&mut self, line: &str, binding: &Binding) -> Result<Value, String> {
+        let arg = json!({ "line": line, "binding": binding, "direction": "client-to-host" });
         let reply = self.0.call_line(&arg.to_string(), || false);
         let reply: Value = reply
             .ok()
@@ -51,6 +43,16 @@ impl Decoder {
         }
     }
 
+    pub(super) fn validate_outbound(&mut self, line: &str, binding: &Binding) -> bool {
+        let meta = json!({ "binding": binding, "direction": "host-to-client" }).to_string();
+        let reply = self.0.call_raw_str("validate", line, &meta, || false);
+        let parsed: Value = reply
+            .ok()
+            .and_then(|r| serde_json::from_str(&r).ok())
+            .unwrap_or(Value::Null);
+        parsed.get("ok") == Some(&Value::Bool(true))
+    }
+
     pub(super) fn encode(&mut self, binding: &Binding, kind: &str, body: &Value) -> Option<String> {
         let mut frame = json!({ "format": "telar.conversation/1", "kind": kind });
         let head = serde_json::to_value(binding).ok()?;
@@ -58,8 +60,6 @@ impl Decoder {
         let obj = frame.as_object_mut()?;
         obj.extend(fields.map(|(k, v)| (k.clone(), v.clone())));
         let line = frame.to_string();
-        self.decode(&line, binding, Direction::HostToClient)
-            .ok()
-            .map(|_| line)
+        self.validate_outbound(&line, binding).then_some(line)
     }
 }

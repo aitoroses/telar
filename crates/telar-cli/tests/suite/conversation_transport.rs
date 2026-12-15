@@ -8,7 +8,9 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::path::Path;
     use std::sync::Arc;
-    use telar_powers::files::{LineError, Lines, PeerRead, UnixEndpoint, UnixPeer, read_private};
+    use telar_powers::files::{
+        LineError, Lines, PeerRead, PeerWrite, UnixEndpoint, UnixPeer, read_private,
+    };
     use telar_powers::process::Monotonic;
     use telar_scratch::{scratch, socket_dir};
 
@@ -128,8 +130,11 @@ mod tests {
 
     fn push(peer: &mut UnixPeer, mut bytes: &[u8]) {
         while !bytes.is_empty() {
-            let n = peer.write_some(bytes).unwrap();
-            bytes = &bytes[n..];
+            match peer.write_some(bytes).unwrap() {
+                PeerWrite::Written(n) => bytes = &bytes[n..],
+                PeerWrite::Pending => {}
+                PeerWrite::Closed => panic!("peer closed while pushing"),
+            }
         }
     }
 
@@ -189,11 +194,11 @@ mod tests {
         let (_dir, host, client, mut served) = pair("tr-slow");
         let chunk = vec![b'y'; 65_536];
         let mut sent = 0_usize;
-        while served.write_some(&chunk).unwrap() > 0 {
+        while matches!(served.write_some(&chunk).unwrap(), PeerWrite::Written(_)) {
             sent += 1;
             assert!(sent < 100_000, "the socket never filled");
         }
-        assert_eq!(served.write_some(&chunk).unwrap(), 0);
+        assert_eq!(served.write_some(&chunk).unwrap(), PeerWrite::Pending);
         drop(client);
         host.wait(&[(&served, false)], WAIT).unwrap();
         let mut buf = [0_u8; 8];
@@ -222,7 +227,10 @@ mod tests {
         host.wait(&[], WAIT).unwrap();
         let mut served = host.accept().unwrap().unwrap();
         client.send_line("hello").unwrap();
-        assert_eq!(served.write_some(b"ready\nqueued\n").unwrap(), 13);
+        assert_eq!(
+            served.write_some(b"ready\nqueued\n").unwrap(),
+            PeerWrite::Written(13)
+        );
         assert_eq!(client.recv_line(PREFACE).unwrap(), "ready");
         time.jump(WAIT);
         let read = client.recv_line(PREFACE).unwrap_err();

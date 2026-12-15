@@ -129,6 +129,7 @@ pub(super) struct JsTransport {
     refused_by: Option<&'static str>,
     reuses: u32,
     tainted: bool,
+    last_wire_bytes: (usize, usize),
 }
 
 impl JsTransport {
@@ -184,6 +185,7 @@ impl JsTransport {
             refused_by: None,
             reuses: 0,
             tainted: false,
+            last_wire_bytes: (0, 0),
         })
     }
 
@@ -197,6 +199,10 @@ impl JsTransport {
 
     pub(super) fn memory_usage_bytes(&self) -> usize {
         self.plugin.memory_usage_bytes()
+    }
+
+    pub(super) const fn last_wire_bytes(&self) -> (usize, usize) {
+        self.last_wire_bytes
     }
 
     pub(super) fn rebind_powers(&mut self, bridges: HostBridges) -> Result<(), PluginError> {
@@ -228,7 +234,11 @@ impl JsTransport {
         call: &StdioFrame,
         deadline: CallDeadline,
     ) -> Result<StdioFrame, PluginError> {
+        self.last_wire_bytes = (0, 0);
         let line = encode_wire_frame(call)?;
+        self.last_wire_bytes.0 = line.len();
+        #[cfg(test)]
+        super::conversation_budget::observe::record_bridge_req(line.len());
         let reply = self
             .plugin
             .call_line(&line, move || deadline.is_expired())
@@ -238,7 +248,78 @@ impl JsTransport {
                     message,
                 })
             })?;
-        decode_wire_frame(&reply)
+        self.last_wire_bytes.1 = reply.len();
+        #[cfg(test)]
+        super::conversation_budget::observe::record_bridge_resp(reply.len());
+        let decoded = decode_wire_frame(&reply)?;
+        #[cfg(test)]
+        observe_js_history_digest(call, &decoded);
+        Ok(decoded)
+    }
+}
+
+#[cfg(test)]
+fn stage_fragment_digest_bytes(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut total = 0_usize;
+    let mut idx = 0_usize;
+    while idx < bytes.len() {
+        let Some(&b) = bytes.get(idx) else {
+            break;
+        };
+        if b == b'\n' {
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        if b == b'\r' && bytes.get(idx.saturating_add(1)) == Some(&b'\n') {
+            idx = idx.saturating_add(2);
+            continue;
+        }
+        total = total.saturating_add(1);
+        idx = idx.saturating_add(1);
+    }
+    total
+}
+
+#[cfg(test)]
+fn observe_js_history_digest(call: &StdioFrame, decoded: &StdioFrame) {
+    let StdioFrame::Call {
+        point,
+        args: Some(args),
+        ..
+    } = call
+    else {
+        return;
+    };
+    if point != "runtime:history" {
+        return;
+    }
+    match decoded {
+        StdioFrame::Answer { value, .. } => {
+            if let Some(hb) = value
+                .get("hashedBytes")
+                .and_then(super::conversation_history_index::json_u64)
+            {
+                super::conversation_budget::observe::record_js_digest(
+                    usize::try_from(hb).unwrap_or(usize::MAX),
+                );
+            }
+        }
+        StdioFrame::Error { .. } => {
+            let phase = args
+                .get("context")
+                .and_then(|c| c.get("reducer"))
+                .and_then(|r| r.get("phase"))
+                .and_then(serde_json::Value::as_str);
+            if phase == Some("stage")
+                && let Some(text) = args.get("transcript").and_then(serde_json::Value::as_str)
+            {
+                super::conversation_budget::observe::record_js_digest(stage_fragment_digest_bytes(
+                    text,
+                ));
+            }
+        }
+        StdioFrame::Declare { .. } | StdioFrame::Call { .. } => {}
     }
 }
 

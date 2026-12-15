@@ -1,4 +1,27 @@
+import type { ConversationItem } from "../conversation.js";
 import { parseIsoUtc } from "../iso.js";
+import {
+  type ClaudeChangeChunk,
+  type ClaudeItemMeta,
+  type ClaudeKeysResult,
+  type ParsedVisibleRow,
+  STAGED_CHUNKS,
+  type StagedChunk,
+  createStagedChunk,
+  digestHex,
+  dropStagedChunks,
+  feedStagedFragment,
+  finishDigest,
+  handlePullPhase,
+  stepStagedBodyHashes,
+  takeItemKeysPage,
+  takeKeysPage,
+  takeReduceDeltaPage,
+  updateDigest,
+  utf8ByteLen,
+} from "./claude-transcript-stage.js";
+
+export type { ClaudeChangeChunk, ClaudeItemMeta, ClaudeKeysResult };
 
 export interface ClaudeUsage {
   readonly input: number;
@@ -141,14 +164,14 @@ function assistants(text: string, session: string, iv: ClaudeInterval): Assistan
   return out;
 }
 
-function identities(rows: readonly Assistant[]): string[] | undefined {
+function identities(rows: readonly Pick<Assistant, "primary" | "uuid">[]): string[] | undefined {
   const alias = new Map<string, string>();
   for (const { primary, uuid } of rows) {
     if (primary === undefined || uuid === undefined) continue;
     if ((alias.get(uuid) ?? primary) !== primary) return undefined;
     alias.set(uuid, primary);
   }
-  const resolved = (a: Assistant) => {
+  const resolved = (a: Pick<Assistant, "primary" | "uuid">) => {
     const p = a.primary ?? (a.uuid === undefined ? undefined : alias.get(a.uuid));
     return p === undefined ? `u:${a.uuid ?? ""}` : `m:${p}`;
   };
@@ -186,4 +209,523 @@ export function claudeIntervalMessages(
   }
   const out = [...last].map(([id, usage]) => ({ model: priced.get(id), usage }));
   return out.length > 0 ? out : undefined;
+}
+
+type Role = ConversationItem["role"];
+interface Visible {
+  readonly line: number;
+  readonly role: Role;
+  readonly primary: string | undefined;
+  readonly uuid: string | undefined;
+  readonly indexed: boolean;
+  readonly blocks: readonly (readonly [number, string])[];
+}
+const HIDDEN = ["isSidechain", "isMeta", "isCompactSummary", "isVisibleInTranscriptOnly"];
+
+function textBlocks(content: unknown, first: number): Checked<(readonly [number, string])[]> {
+  if (typeof content === "string") return content ? [[first, content]] : [];
+  if (!Array.isArray(content)) return null;
+  const out: (readonly [number, string])[] = [];
+  for (const [j, b] of content.entries()) {
+    if (!isRec(b) || b["type"] !== "text") continue;
+    if (typeof b["text"] !== "string") return null;
+    if (b["text"]) out.push([first + j, b["text"]]);
+  }
+  return out;
+}
+
+function visible(rec: Rec, line: number): Checked<Visible | undefined> {
+  const [role, msg] = [rec["type"], rec["message"]];
+  if (role !== "user" && role !== "assistant") return undefined;
+  if (!isRec(msg) || msg["role"] !== role) return null;
+  const [primary, uuid] = [
+    role === "assistant" ? idText(msg["id"]) : undefined,
+    idText(rec["uuid"]),
+  ];
+  const index = optional(rec, "apiBlockIndex", isCount);
+  if (primary === null || uuid === null || index === null) return null;
+  if (HIDDEN.some((k) => rec[k] === true) || msg["model"] === SYNTHETIC) return undefined;
+  const blocks = textBlocks(msg["content"], index ?? 0);
+  if (blocks === null || (blocks.length > 0 && uuid === undefined && primary === undefined))
+    return null;
+  return { line, role, primary, uuid, indexed: index !== undefined, blocks };
+}
+
+export type ClaudeReducerInput =
+  | {
+      readonly phase: "stage";
+      readonly stageId: string;
+      readonly line: number;
+      readonly reset: boolean;
+      readonly final: boolean;
+      readonly maxBytes?: number | undefined;
+    }
+  | {
+      readonly phase: "keys";
+      readonly stageId?: string | undefined;
+      readonly line: number;
+      readonly maxBytes?: number | undefined;
+    }
+  | {
+      readonly phase: "items";
+      readonly stageId?: string | undefined;
+      readonly line: number;
+      readonly seen: readonly string[];
+      readonly aliases: Readonly<Record<string, string>>;
+      readonly moreInputs?: boolean | undefined;
+      readonly maxBytes?: number | undefined;
+    }
+  | {
+      readonly phase: "reduce";
+      readonly stageId?: string | undefined;
+      readonly hashCap?: number | undefined;
+      readonly line: number;
+      readonly nextOrder: number;
+      readonly seen: readonly string[];
+      readonly aliases: Readonly<Record<string, string>>;
+      readonly items: Readonly<Record<string, ClaudeItemMeta>>;
+      readonly moreInputs?: boolean | undefined;
+      readonly maxBytes?: number | undefined;
+    }
+  | {
+      readonly phase: "pull";
+      readonly stageId: string;
+      readonly line: number;
+      readonly maxBytes: number;
+    }
+  | {
+      readonly phase: "drop";
+      readonly stageIds: readonly string[];
+      readonly line: number;
+    };
+export type ClaudeReducerOutput =
+  | {
+      readonly phase: "stage";
+      readonly accepted: true;
+      readonly hashedBytes: number;
+      readonly keys?: ClaudeKeysResult | undefined;
+    }
+  | ({ readonly phase: "keys" } & ClaudeKeysResult)
+  | {
+      readonly phase: "items";
+      readonly itemKeys: readonly string[];
+      readonly done?: boolean | undefined;
+    }
+  | {
+      readonly phase: "reduce";
+      readonly done: false;
+      readonly hashedBytes: number;
+      readonly seenDelta?: readonly string[] | undefined;
+      readonly aliasDelta?: Readonly<Record<string, string>> | undefined;
+      readonly itemDelta?: Readonly<Record<string, ClaudeItemMeta>> | undefined;
+    }
+  | {
+      readonly phase: "reduce";
+      readonly done?: true | undefined;
+      readonly hashedBytes?: number | undefined;
+      readonly line: number;
+      readonly nextOrder: number;
+      readonly seenDelta: readonly string[];
+      readonly aliasDelta: Readonly<Record<string, string>>;
+      readonly itemDelta: Readonly<Record<string, ClaudeItemMeta>>;
+      readonly changes: readonly ConversationItem[];
+      readonly changeCount?: number | undefined;
+    }
+  | {
+      readonly phase: "pull";
+      readonly done: boolean;
+      readonly chunks: readonly ClaudeChangeChunk[];
+    }
+  | {
+      readonly phase: "drop";
+      readonly dropped: number;
+    };
+
+const parseOneLine = (
+  line: string,
+  replayKey: string,
+  session: string,
+  cwd: string,
+  lineNo: number,
+): Checked<ParsedVisibleRow | undefined> => {
+  if (line.trim() === "") return null;
+  let rec: unknown;
+  try {
+    rec = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!isRec(rec)) return null;
+  if (Object.hasOwn(rec, "sessionId") && rec["sessionId"] !== session) return null;
+  if (Object.hasOwn(rec, "cwd") && rec["cwd"] !== cwd) return null;
+  const row = visible(rec, lineNo);
+  if (row === null) return null;
+  if (!row) return undefined;
+  return { ...row, replayKey: row.blocks.length > 0 ? replayKey : undefined };
+};
+
+const extractKeys = (rows: readonly ParsedVisibleRow[], count: number): ClaudeKeysResult => {
+  const replayKeys = new Set<string>();
+  const aliasKeys = new Set<string>();
+  let hasVisible = false;
+  for (const r of rows) {
+    if (r.blocks.length > 0) {
+      hasVisible = true;
+      if (r.replayKey !== undefined) replayKeys.add(r.replayKey);
+    }
+    if (r.role !== "assistant") continue;
+    if (r.blocks.length === 0) {
+      if (r.uuid !== undefined && r.primary !== undefined) {
+        aliasKeys.add(`u:${r.uuid}`);
+        aliasKeys.add(`um:${r.uuid}`);
+        aliasKeys.add(`m:${r.primary}`);
+      }
+      continue;
+    }
+    if (r.uuid !== undefined) {
+      aliasKeys.add(`u:${r.uuid}`);
+      aliasKeys.add(`um:${r.uuid}`);
+    }
+    if (r.primary !== undefined) aliasKeys.add(`m:${r.primary}`);
+  }
+  return {
+    lines: count,
+    hasVisible,
+    replayKeys: [...replayKeys],
+    aliasKeys: [...aliasKeys],
+  };
+};
+
+const handleStagePhase = (
+  text: string,
+  session: string,
+  cwd: string,
+  input: Extract<ClaudeReducerInput, { readonly phase: "stage" }>,
+): ClaudeReducerOutput | undefined => {
+  let st: StagedChunk | undefined;
+  if (input.reset) {
+    st = createStagedChunk(input.stageId, session, cwd, input.line);
+    if (!st) return undefined;
+  } else {
+    st = STAGED_CHUNKS.get(input.stageId);
+    if (!st || st.session !== session || st.cwd !== cwd || st.line !== input.line || st.parsed) {
+      STAGED_CHUNKS.delete(input.stageId);
+      return undefined;
+    }
+  }
+  const hashed = feedStagedFragment(st, text);
+  if (hashed === undefined) {
+    STAGED_CHUNKS.delete(input.stageId);
+    return undefined;
+  }
+  let totalHashed = hashed;
+  if (!input.final) return { phase: "stage", accepted: true, hashedBytes: totalHashed };
+  if (st.pendingCr) {
+    st.curLine += "\r";
+    totalHashed += updateDigest(st.curDigest, "\r");
+    st.pendingCr = false;
+  }
+  if (st.curLine.length > 0) {
+    st.rawLines.push({ text: st.curLine, replayKey: finishDigest(st.curDigest) });
+    st.curLine = "";
+  }
+  const rows: ParsedVisibleRow[] = [];
+  for (const [idx, raw] of st.rawLines.entries()) {
+    const parsed = parseOneLine(raw.text, raw.replayKey, session, cwd, st.line + idx);
+    if (parsed === null) {
+      STAGED_CHUNKS.delete(input.stageId);
+      return undefined;
+    }
+    if (parsed) rows.push(parsed);
+  }
+  st.lineCount = st.rawLines.length;
+  st.rawLines = [];
+  st.parsed = rows;
+  const fullKeys = extractKeys(rows, st.lineCount);
+  st.hasVisible = fullKeys.hasVisible;
+  st.keysReplay = [...fullKeys.replayKeys];
+  st.keysAlias = [...fullKeys.aliasKeys];
+  st.keysReplayPos = 0;
+  st.keysAliasPos = 0;
+  const keys = takeKeysPage(st, input.maxBytes);
+  if (!st.hasVisible && st.keysAlias.length === 0 && keys.done === true)
+    STAGED_CHUNKS.delete(input.stageId);
+  return { phase: "stage", accepted: true, hashedBytes: totalHashed, keys };
+};
+
+function parseChunkRows(
+  text: string,
+  session: string,
+  cwd: string,
+  baseLine: number,
+): { readonly rows: ParsedVisibleRow[]; readonly count: number } | undefined {
+  const lines = text.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  const rows: ParsedVisibleRow[] = [];
+  for (const [idx, raw] of lines.entries()) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (line.trim() === "") return undefined;
+    let rec: unknown;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      return undefined;
+    }
+    if (!isRec(rec)) return undefined;
+    if (Object.hasOwn(rec, "sessionId") && rec["sessionId"] !== session) return undefined;
+    if (Object.hasOwn(rec, "cwd") && rec["cwd"] !== cwd) return undefined;
+    const row = visible(rec, baseLine + idx);
+    if (row === null) return undefined;
+    if (!row) continue;
+    const replayKey = row.blocks.length > 0 ? digestHex(line) : undefined;
+    rows.push({ ...row, replayKey });
+  }
+  return { rows, count: lines.length };
+}
+
+function resolveRowAnchor(
+  r: Visible,
+  aliases: Map<string, string>,
+  aliasDelta?: Record<string, string>,
+): string | undefined {
+  if (r.role !== "assistant") return `u:${r.uuid ?? ""}`;
+  const setAlias = (k: string, v: string) => {
+    if (aliases.get(k) !== v) {
+      aliases.set(k, v);
+      if (aliasDelta) aliasDelta[k] = v;
+    }
+  };
+  const ua = r.uuid === undefined ? undefined : aliases.get(`u:${r.uuid}`);
+  const um = r.uuid === undefined ? undefined : aliases.get(`um:${r.uuid}`);
+  const ma = r.primary === undefined ? undefined : aliases.get(`m:${r.primary}`);
+  if (r.primary !== undefined && um !== undefined && um !== r.primary) return undefined;
+  if (ua !== undefined && ma !== undefined && ua !== ma) return undefined;
+  if (r.blocks.length === 0) {
+    if (r.uuid !== undefined && r.primary !== undefined) {
+      const anchor = ua ?? ma ?? `m:${r.primary}`;
+      setAlias(`u:${r.uuid}`, anchor);
+      setAlias(`m:${r.primary}`, anchor);
+      setAlias(`um:${r.uuid}`, r.primary);
+    }
+    return "";
+  }
+  const anchor = ua ?? ma ?? (r.primary !== undefined ? `m:${r.primary}` : `u:${r.uuid ?? ""}`);
+  if (r.uuid !== undefined) setAlias(`u:${r.uuid}`, anchor);
+  if (r.primary !== undefined) setAlias(`m:${r.primary}`, anchor);
+  if (r.uuid !== undefined && r.primary !== undefined) setAlias(`um:${r.uuid}`, r.primary);
+  return anchor;
+}
+
+const collectItemKeys = (
+  rows: readonly ParsedVisibleRow[],
+  seen: Set<string>,
+  aliases: Map<string, string>,
+): string[] | undefined => {
+  const itemKeys = new Set<string>();
+  for (const r of rows) {
+    if (r.replayKey !== undefined) {
+      if (seen.has(r.replayKey)) continue;
+      seen.add(r.replayKey);
+    }
+    const native = resolveRowAnchor(r, aliases);
+    if (native === undefined) return undefined;
+    for (const [slot] of r.blocks) itemKeys.add(`${r.role}:${native}:${slot}`);
+  }
+  return [...itemKeys];
+};
+
+const runReduction = (
+  rows: readonly ParsedVisibleRow[],
+  seen: Set<string>,
+  aliases: Map<string, string>,
+  items: Map<string, ClaudeItemMeta>,
+  startNextOrder: number,
+  bodyHashes?: Map<string, string>,
+):
+  | {
+      readonly nextOrder: number;
+      readonly seenDelta: string[];
+      readonly aliasDelta: Record<string, string>;
+      readonly itemDelta: Record<string, ClaudeItemMeta>;
+      readonly changes: ConversationItem[];
+      readonly extraHashed: number;
+    }
+  | undefined => {
+  const seenDelta: string[] = [];
+  const aliasDelta: Record<string, string> = {};
+  const itemDelta: Record<string, ClaudeItemMeta> = {};
+  const changes: ConversationItem[] = [];
+  let nextOrder = startNextOrder;
+  let extraHashed = 0;
+  for (const [rowIdx, r] of rows.entries()) {
+    if (r.replayKey !== undefined) {
+      if (seen.has(r.replayKey)) continue;
+      seen.add(r.replayKey);
+      seenDelta.push(r.replayKey);
+    }
+    const native = resolveRowAnchor(r, aliases, aliasDelta);
+    if (native === undefined) return undefined;
+    for (const [blkIdx, [slot, body]] of r.blocks.entries()) {
+      const id = `${r.role}:${native}:${slot}`;
+      const was = items.get(id);
+      if (was && was.owner !== (r.uuid ?? "") && !r.indexed) return undefined;
+      const preHash = bodyHashes?.get(`${rowIdx}:${blkIdx}`);
+      const hash = preHash ?? digestHex(body);
+      if (preHash === undefined) extraHashed += utf8ByteLen(body);
+      if (was?.hash === hash) continue;
+      const order = was ? was.order : nextOrder++;
+      const next: ConversationItem = { id, order, revision: r.line, role: r.role, text: body };
+      const nextMeta: ClaudeItemMeta = { order, hash, owner: r.uuid ?? "" };
+      items.set(id, nextMeta);
+      itemDelta[id] = nextMeta;
+      changes.push(next);
+    }
+  }
+  return { nextOrder, seenDelta, aliasDelta, itemDelta, changes, extraHashed };
+};
+
+export function claudeConversationReducer(
+  text: string,
+  session: string,
+  cwd: string,
+  input: ClaudeReducerInput,
+): ClaudeReducerOutput | undefined {
+  if (input.phase === "drop") return { phase: "drop", dropped: dropStagedChunks(input.stageIds) };
+  if (input.phase === "stage") return handleStagePhase(text, session, cwd, input);
+  if (input.phase === "pull") return handlePullPhase(session, cwd, input);
+  const stageId = input.stageId;
+  let staged: StagedChunk | undefined;
+  let rows: ParsedVisibleRow[] = [];
+  let count = 0;
+  if (stageId !== undefined) {
+    staged = STAGED_CHUNKS.get(stageId);
+    const okState =
+      input.phase === "reduce"
+        ? Boolean(staged?.parsed || staged?.reduced)
+        : Boolean(staged?.parsed);
+    if (
+      !staged ||
+      staged.session !== session ||
+      staged.cwd !== cwd ||
+      staged.line !== input.line ||
+      !okState
+    ) {
+      STAGED_CHUNKS.delete(stageId);
+      return undefined;
+    }
+    rows = staged.parsed ?? [];
+    count = staged.lineCount;
+  } else {
+    const parsed = parseChunkRows(text, session, cwd, input.line);
+    if (!parsed) return undefined;
+    rows = parsed.rows;
+    count = parsed.count;
+  }
+  if (input.phase === "keys") {
+    if (staged !== undefined && stageId !== undefined) {
+      const keys = takeKeysPage(staged, input.maxBytes);
+      if (!staged.hasVisible && staged.keysAlias.length === 0 && keys.done === true)
+        STAGED_CHUNKS.delete(stageId);
+      return { phase: "keys", ...keys };
+    }
+    return { phase: "keys", ...extractKeys(rows, count) };
+  }
+  if (input.phase === "items") {
+    if (staged !== undefined && stageId !== undefined) {
+      for (const k of input.seen) staged.inSeen.add(k);
+      for (const [k, v] of Object.entries(input.aliases)) staged.inAliases.set(k, v);
+      if (input.moreInputs === true) return { phase: "items", itemKeys: [], done: false };
+      if (staged.pendingItemKeys === undefined) {
+        const list = collectItemKeys(rows, new Set(staged.inSeen), new Map(staged.inAliases));
+        if (list === undefined) {
+          STAGED_CHUNKS.delete(stageId);
+          return undefined;
+        }
+        staged.pendingItemKeys = list;
+        staged.itemKeysPos = 0;
+      }
+      return { phase: "items", ...takeItemKeysPage(staged, input.maxBytes) };
+    }
+    const list = collectItemKeys(rows, new Set(input.seen), new Map(Object.entries(input.aliases)));
+    return list === undefined ? undefined : { phase: "items", itemKeys: list };
+  }
+  if (staged !== undefined && stageId !== undefined) {
+    if (!staged.reduced) {
+      for (const k of input.seen) staged.inSeen.add(k);
+      for (const [k, v] of Object.entries(input.aliases)) staged.inAliases.set(k, v);
+      for (const [k, v] of Object.entries(input.items)) staged.inItems.set(k, v);
+      if (input.moreInputs === true) return { phase: "reduce", done: false, hashedBytes: 0 };
+      let hashedBytes = 0;
+      if (input.hashCap !== undefined) {
+        const step = stepStagedBodyHashes(staged, rows, input.hashCap);
+        hashedBytes = step.hashed;
+        if (!step.done) return { phase: "reduce", done: false, hashedBytes };
+      }
+      const res = runReduction(
+        rows,
+        new Set(staged.inSeen),
+        new Map(staged.inAliases),
+        new Map(staged.inItems),
+        input.nextOrder,
+        staged.bodyHashes,
+      );
+      if (!res) {
+        STAGED_CHUNKS.delete(stageId);
+        return undefined;
+      }
+      staged.reduced = true;
+      staged.resultLine = input.line + count;
+      staged.resultNextOrder = res.nextOrder;
+      staged.pendingSeenDelta = res.seenDelta;
+      staged.seenDeltaPos = 0;
+      staged.pendingAliasDelta = Object.entries(res.aliasDelta);
+      staged.aliasDeltaPos = 0;
+      staged.pendingItemDelta = Object.entries(res.itemDelta);
+      staged.itemDeltaPos = 0;
+      staged.pendingChanges = res.changes;
+      staged.parsed = undefined;
+      staged.bodyHashes.clear();
+      staged.inSeen.clear();
+      staged.inAliases.clear();
+      staged.inItems.clear();
+      return takeReduceDeltaPage(stageId, staged, hashedBytes + res.extraHashed, input.maxBytes);
+    }
+    return takeReduceDeltaPage(stageId, staged, 0, input.maxBytes);
+  }
+  const res = runReduction(
+    rows,
+    new Set(input.seen),
+    new Map(Object.entries(input.aliases)),
+    new Map(Object.entries(input.items)),
+    input.nextOrder,
+  );
+  if (!res) return undefined;
+  return {
+    phase: "reduce",
+    line: input.line + count,
+    nextOrder: res.nextOrder,
+    seenDelta: res.seenDelta,
+    aliasDelta: res.aliasDelta,
+    itemDelta: res.itemDelta,
+    changes: res.changes,
+  };
+}
+
+export function claudeConversationItems(
+  text: string,
+  session: string,
+  cwd: string,
+): readonly ConversationItem[] | undefined {
+  const out = claudeConversationReducer(text, session, cwd, {
+    phase: "reduce",
+    line: 0,
+    nextOrder: 0,
+    seen: [],
+    aliases: {},
+    items: {},
+  });
+  if (!out || out.phase !== "reduce" || out.done === false) return undefined;
+  const snapshot = new Map<string, ConversationItem>();
+  for (const item of out.changes) snapshot.set(item.id, item);
+  return [...snapshot.values()].toSorted((x, y) => x.order - y.order);
 }
