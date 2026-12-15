@@ -14,7 +14,7 @@ mod reporter {
     use crate::cli::lib::turn_pool::NewTurns;
     use serde_json::{Value, json};
     use std::fs::{self, Permissions};
-    use std::io::{self, Write};
+    use std::io::{self, Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use telar_core::case::CasePhase;
@@ -202,8 +202,9 @@ for raw in sys.stdin:
         if ready and rel:
             with open(ready, "w", encoding="utf-8") as w:
                 w.write("go\n")
-            with open(rel, "r", encoding="utf-8") as r:
-                r.read(1)
+                w.flush()
+                with open(rel, "rb") as r:
+                    if r.read(3) != b"go\n": raise RuntimeError("incomplete release")
         with open(cfg["log"], "a", encoding="utf-8") as out:
             out.write(json.dumps({"session": sid, "method": m}) + "\n")
         res = {"stopReason": turn.get("stopReason", "end_turn"), "usage": turn["usage"]}
@@ -813,10 +814,8 @@ for raw in sys.stdin:
     }
 
     fn arm_barrier(dir: &Path) -> (PathBuf, PathBuf) {
-        let (ready, release) = (
-            dir.join("barrier-ready.fifo"),
-            dir.join("barrier-release.fifo"),
-        );
+        let ready = dir.join("ready.fifo");
+        let release = dir.join("release.fifo");
         mkfifo_via_power(&ready);
         mkfifo_via_power(&release);
         let cfg_path = dir.join("b.json");
@@ -858,7 +857,10 @@ for raw in sys.stdin:
             st.completed_turns,
             launch.accepted_text()
         );
-        assert_eq!(fs::read_to_string(&ready).unwrap(), "go\n");
+        let mut signal = [0; 3];
+        let mut reader = fs::File::open(ready).unwrap();
+        reader.read_exact(&mut signal).unwrap();
+        assert_eq!(&signal, b"go\n");
         let before_b = prepare_refusing_b(&mut rig, active_b);
         let leased_machine = snapshot_trail_bytes(&machine);
         restore_trail_bytes(&machine, &clean_machine);
@@ -874,7 +876,8 @@ for raw in sys.stdin:
         )));
         assert_b_recovered_privately(&rig, active_b, &binding_for(active_b));
         restore_trail_bytes(&machine, &leased_machine);
-        fs::write(&release, "go\n").unwrap();
+        let mut release = fs::OpenOptions::new().write(true).open(release).unwrap();
+        release.write_all(b"go\n").unwrap();
         finish_leased_turn_and_verify(&mut rig, &machine, bad_a, base.saturating_add(324_000));
     }
 
