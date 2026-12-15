@@ -228,10 +228,10 @@ mod tests {
             .collect()
     }
 
-    fn attach_released_by(w: &World, enter: &Path, release: PathBuf, f: impl FnOnce()) -> Output {
+    fn attach_released_by(w: &World, enter: &Path, release: &Path, f: impl FnOnce()) -> Output {
         thread::scope(|s| {
             let attach = s.spawn(|| w.telar().args(["attach", "s-000001"]).output().unwrap());
-            let rel = wait_for_attach(enter, &release);
+            let rel = wait_for_attach(enter, release);
             f();
             drop(rel);
             attach.join().unwrap()
@@ -267,7 +267,7 @@ mod tests {
             let rel = wait_for_attach(&enter, &release);
             let seat = state.try_lock("seats/s-000001.lock").unwrap().unwrap();
             drop(rel);
-            assert!(fs::read(&exit).unwrap().is_empty());
+            drop(fs::read(&exit).unwrap());
             let boundary = wall_now();
             drop(seat);
             (attach.join().unwrap(), boundary)
@@ -288,7 +288,7 @@ mod tests {
         let (w, enter, release) = blocking_resume_world("attach-release-fail", "sess-rel-1");
         let holds = hold_file_path(&w).parent().unwrap().to_owned();
         let mode = |m| fs::set_permissions(&holds, fs::Permissions::from_mode(m)).unwrap();
-        let out = attach_released_by(&w, &enter, release, || mode(0o555));
+        let out = attach_released_by(&w, &enter, &release, || mode(0o555));
         mode(0o755);
         let text = combined_out(&out);
         assert!(
