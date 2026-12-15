@@ -752,7 +752,7 @@ pub(super) fn call_staged_bounded(
     let total_reserve = req_cap.saturating_add(resp_cap);
     let reservation = budget.reserve_encode(total_reserve)?;
     let args = build_history_args(route_meta, transcript, reducer);
-    let res = world.exchange_with("runtime:history", args, Some((req_cap, resp_cap)));
+    let res = world.exchange_frame("runtime:history", args, Some((req_cap, resp_cap)));
     let (req_bytes, resp_bytes) = world
         .transport
         .as_ref()
@@ -767,7 +767,10 @@ pub(super) fn call_staged_bounded(
     budget.settle_encode(reservation, wire, mode);
     let state_in = req_bytes.saturating_sub(transcript.len());
     metrics.charge_exchange(req_bytes, resp_bytes, state_in.saturating_add(resp_bytes));
-    res.ok()
+    match res.ok()? {
+        super::runner_impl::ExchangeReply::Answer(value) => Some(value),
+        super::runner_impl::ExchangeReply::Error { .. } => None,
+    }
 }
 
 pub(super) const fn record_js_digest_metrics(metrics: &mut HistoryMetrics, hashed: usize) {

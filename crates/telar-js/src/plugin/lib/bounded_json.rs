@@ -11,7 +11,16 @@ const HELPERS_JS: &str = r#"(() => {
   const isArr = Array.isArray;
   const isFiniteNum = Number.isFinite;
   const strOf = String;
-  const minOf = Math.min;
+  const safeInt = Number.isSafeInteger;
+  const absOf = Math.abs;
+  const numericRoom = (v, room) => {
+    if (room >= 25) return true;
+    if (!safeInt(v)) return false;
+    let digits = v < 0 ? 2 : 1;
+    const magnitude = absOf(v);
+    for (let next = 10; magnitude >= next; next *= 10) digits++;
+    return room >= digits;
+  };
   const maxOf = Math.max;
   const ErrorCtor = Error;
   const callFn = Function.prototype.call;
@@ -47,14 +56,14 @@ const HELPERS_JS: &str = r#"(() => {
     if (maxBytes <= 0) return "";
     try {
       if (v instanceof ErrorCtor) {
-        const name = typeof v.name === "string" ? clipUtf8(v.name, minOf(64, maxBytes)) : "Error";
-        const msg = typeof v.message === "string" ? clipUtf8(v.message, maxBytes) : "";
-        return clipUtf8(msg ? `${name}: ${msg}` : name, maxBytes);
+        const msg = v.message;
+        return clipUtf8(typeof msg === "string" && msg ? msg : "Error", maxBytes);
       }
       if (typeof v === "string") return clipUtf8(v, maxBytes);
-      if (v === null || v === undefined || typeof v === "number" || typeof v === "boolean") {
-        return clipUtf8(strOf(v), maxBytes);
-      }
+      if (v === null) return clipUtf8("null", maxBytes);
+      if (v === undefined) return clipUtf8("undefined", maxBytes);
+      if (typeof v === "boolean") return clipUtf8(v ? "true" : "false", maxBytes);
+      if (typeof v === "number") return numericRoom(v, maxBytes) ? strOf(v) : "";
       return clipUtf8("thrown non-Error value", maxBytes);
     } catch {
       return clipUtf8("thrown exception", maxBytes);
@@ -147,6 +156,7 @@ const HELPERS_JS: &str = r#"(() => {
       if (t === "boolean") return pushRaw(v ? "true" : "false", v ? 4 : 5) ? null : "overflow";
       if (t === "number") {
         if (!isFiniteNum(v)) return "non-finite number in bounded reply";
+        if (!numericRoom(v, rem())) return "overflow";
         const ns = strOf(v === 0 ? 0 : v);
         return pushRaw(ns, ns.length) ? null : "overflow";
       }
@@ -462,6 +472,59 @@ mod tests {
         };
         assert_eq!(message.len(), 34);
         assert_eq!(message.as_ptr(), address);
+    }
+
+    fn measured_conversion(probe: &str) -> i32 {
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        let probe = format!(
+            r#"
+            let bytes = 0;
+            const native = String;
+            const slice = native.prototype.slice;
+            native.prototype.slice = function (a, b) {{
+                if (this.startsWith("Error: ") && this.length > 35) bytes += this.length;
+                return slice.call(this, a, b);
+            }};
+            globalThis.String = function (x) {{
+                const s = native(x);
+                if (x === Number.MAX_VALUE) bytes += s.length;
+                return s;
+            }};
+            String.prototype = native.prototype;
+            const h = {HELPERS_JS};
+            for (const cap of [256, 262144]) {{
+                {probe}
+            }}
+            bytes;
+        "#
+        );
+        ctx.with(|ctx| ctx.eval::<i32, _>(probe)).unwrap()
+    }
+
+    #[test]
+    fn bounded_numeric_conversion_reserves_before_formatting() {
+        let bytes = measured_conversion(
+            r#"
+            const [status, used, message] = h.serializeBounded(
+                ["x".repeat(cap - 5), Number.MAX_VALUE], cap, () => false);
+            if (status !== 1 || used + message.length > cap) throw Error("bad rejection");
+            "#,
+        );
+        assert_eq!(bytes, 0, "discarded numeric conversion");
+    }
+
+    #[test]
+    fn bounded_diagnostics_never_create_an_oversized_prefix() {
+        let bytes = measured_conversion(
+            r#"
+            const value = {a:"x".repeat(cap - 76), get b() {throw Error("e".repeat(4000))}};
+            const [status, used, message] = h.serializeBounded(
+                {type:"answer",id:"1",value}, cap, () => false);
+            if (status !== 2 || used + message.length > cap) throw Error("bad exception");
+            "#,
+        );
+        assert_eq!(bytes, 0, "discarded formatted diagnostic");
     }
 
     #[test]

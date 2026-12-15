@@ -336,9 +336,18 @@ impl JsTransport {
         }
         let reply = raw.map_err(|err| {
             self.tainted = true;
-            js_error(&err, deadline, |message| PluginError::InvalidAnswer {
-                message,
-            })
+            match err {
+                JsError::TimedOut => timeout(deadline),
+                JsError::Runtime { message }
+                | JsError::InvalidReply { message }
+                | JsError::InvalidDeclare { message }
+                | JsError::InvalidUtf8 { message } => PluginError::InvalidAnswer { message },
+                JsError::HashMismatch { .. } | JsError::MissingExport { .. } => {
+                    PluginError::InvalidAnswer {
+                        message: String::new(),
+                    }
+                }
+            }
         })?;
         #[cfg(test)]
         if take_drop_reply_fault(&line) {

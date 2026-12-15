@@ -19,7 +19,7 @@ mod tests {
     use telar_core::world::{ManualClock, TimestampMs};
     use telar_js::VerifiedModule;
     use telar_powers::process::CallDeadline;
-    use telar_scenario::plugin::{PluginTransport, decode_wire_frame};
+    use telar_scenario::plugin::{PluginError, PluginTransport, decode_wire_frame};
     use telar_scratch::{Scratch, scratch, socket_dir};
 
     const SEAT1: &str = "s-000001";
@@ -330,6 +330,37 @@ mod tests {
         );
         assert!(later_deb >= later_src);
         assert!(turn0_src.saturating_add(later_src) >= 120_000);
+    }
+
+    #[test]
+    fn history_bridge_bounded_transport_keeps_error_inside_credit() {
+        let src = r#"
+export const declare = { type: "declare", v: 1, name: "probe", capabilities: [], opens: [], fills: ["runtime:history"], wraps: [] };
+export function call() { throw new Error("z".repeat(300000)); }
+"#;
+        let hash = Sha256Hex::new(sha256_bytes_hex(src.as_bytes())).unwrap();
+        let module = VerifiedModule::from_bytes(src.as_bytes(), &hash).unwrap();
+        let call =
+            decode_wire_frame(r#"{"type":"call","id":"1","point":"runtime:history","args":{}}"#)
+                .unwrap();
+        let mut lengths = Vec::new();
+        for cap in [256, TURN_CAP - 60] {
+            let mut t = JsTransport::open(&module, CallDeadline::default_call()).unwrap();
+            observe::reset();
+            let _guard = observe::SeatGuard::enter(Some(SEAT1));
+            let Err(PluginError::InvalidAnswer { message }) =
+                t.exchange_bounded(&call, (60, cap), CallDeadline::default_call())
+            else {
+                panic!("expected bounded exception");
+            };
+            let (req, resp) = t.last_wire_bytes();
+            assert_eq!(req, 60);
+            assert!(t.is_tainted());
+            assert!(resp <= cap && req + resp <= TURN_CAP);
+            assert_eq!(observe::seat_bytes(SEAT1).bridge_resp, resp);
+            lengths.push((cap, message.len()));
+        }
+        assert_eq!(lengths, [(256, 256), (262_084, 262_084)]);
     }
 
     #[test]
