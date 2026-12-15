@@ -11,6 +11,8 @@ use super::conversation_history_index::{
 use super::js_transport::JsTransport;
 use super::runner_impl::InstallationWorld;
 use serde_json::{Map, Value, json};
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -111,9 +113,9 @@ pub(super) type CommittedChunk = (ChunkLines, Vec<Value>);
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static PULL_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static COMMIT_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static QUEUE_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static PULL_PEAK: Cell<usize> = const { Cell::new(0) };
+    pub(super) static COMMIT_PEAK: Cell<usize> = const { Cell::new(0) };
+    pub(super) static QUEUE_PEAK: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
