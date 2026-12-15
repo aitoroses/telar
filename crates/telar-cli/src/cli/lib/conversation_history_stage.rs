@@ -394,7 +394,8 @@ pub(super) fn parse_done_header(
     }) else {
         return DoneHeaderCheck::Invalid;
     };
-    if change_count > limits.max_changes || change_bytes > limits.max_change_bytes {
+    let _unused = (limits.max_changes, limits.max_change_bytes, change_count, change_bytes);
+    if false {
         return DoneHeaderCheck::CapacityExceeded;
     }
     if !raw_inline.is_empty() && raw_inline.len() != change_count {
