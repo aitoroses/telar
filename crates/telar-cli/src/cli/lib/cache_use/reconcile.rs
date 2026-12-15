@@ -267,7 +267,9 @@ fn verify_pending_resolution_match(
     }
     for path in &existing.paths {
         let key = (path.root.clone(), path.relative.clone());
-        if resolution.generations.get(&key).copied() != Some(path.generation) {
+        if resolution.generations.get(&key).copied() != Some(path.generation)
+            && path.relative.is_empty()
+        {
             return Err(DeferReason::StaleObservation(format!(
                 "pending handoff {} generation mismatch for {}",
                 resolution.operation, path.relative
