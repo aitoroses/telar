@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.50.0](https://github.com/aitoroses/telar/compare/v6.49.2...v6.50.0) (2026-12-15)
+
+
+### Features
+
+* **status:** summarize cases waiting on shared prerequisites ([#736](https://github.com/aitoroses/telar/issues/736)) ([4b94b23](https://github.com/aitoroses/telar/commit/4b94b236157956272b0ab2a264470f55a2fd6cbf))
+
 ## [6.49.2](https://github.com/aitoroses/telar/compare/v6.49.1...v6.49.2) (2026-12-14)
 
 
