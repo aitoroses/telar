@@ -1,20 +1,33 @@
 #[cfg(test)]
 mod tests {
+    use super::super::attach_transcript::Transcript;
     use super::super::conversation_auth::Binding;
     use super::super::conversation_budget::TurnBudget;
     use super::super::conversation_endpoint::{Page, Paged, SnapshotSource};
-    use super::super::conversation_history::{NativeHistory, Routes, set_test_route};
+    use super::super::conversation_history::{
+        NativeHistory, Routes, StreamStateSnapshot, set_test_route,
+    };
+    use super::super::conversation_history_index::{
+        ChunkLines, HistoryIndex, HistoryMetrics, PAGE_BYTES,
+    };
+    use super::super::conversation_history_reduce::{ChunkReducerPass, ReduceStep};
+    use super::super::conversation_history_stage::{ReduceLimits, StageTracker};
     use super::super::conversation_history_test::tests::install_acp_routes;
     use super::super::conversation_lifecycle::StreamOwner;
+    use super::super::runner_impl::ExchangeReply;
     use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
     use std::fs::{self, OpenOptions};
     use std::io::Write;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use telar_core::protocol::sha256_bytes_hex;
+    use telar_powers::files::FileStamp;
     use telar_scratch::scratch;
 
     type SnapshotResult = Result<(Vec<Value>, Value), &'static str>;
+    type SplitExpect<'a> = (&'a [Value], &'a [Value], &'a StreamStateSnapshot);
+    type GroupedPair = (PathBuf, Binding, Vec<Value>, Value, StreamStateSnapshot);
 
     struct LiveCheck<'a> {
         b_grp: &'a Binding,
@@ -22,6 +35,61 @@ mod tests {
         grp_items: &'a [Value],
         combined: &'a str,
         expected_digest: &'a str,
+    }
+
+    fn test_profile() -> Value {
+        json!({
+            "runtime": "telar.std/runtime/acp/1",
+            "account": "acct-test",
+            "cfg": { "executable": "/bin/echo", "args": [] },
+        })
+    }
+
+    fn direct_project(hist: &mut NativeHistory, cwd: &str, raw: &str) -> Vec<Value> {
+        let world = hist.world_for_test_mut().unwrap();
+        let profile = test_profile();
+        let args = json!({
+            "runtime": profile.get("runtime"),
+            "profile": profile,
+            "session": SESS,
+            "context": { "cwd": cwd },
+            "transcript": raw,
+        });
+        match world.exchange_frame("runtime:history", args, None).unwrap() {
+            ExchangeReply::Answer(v) => v.as_array().unwrap().clone(),
+            ExchangeReply::Error { .. } => panic!("direct runtime:history failed"),
+        }
+    }
+
+    fn collect_snapshot_from(
+        hist: &mut NativeHistory,
+        b: &Binding,
+        owner: StreamOwner,
+        req: &str,
+        from: Option<&Value>,
+    ) -> SnapshotResult {
+        let first = drain_page(hist, b, owner, req, from)?;
+        let mut all = first.items;
+        let mut cur = first.cursor;
+        let mut complete = first.complete;
+        let mut steps = 0_usize;
+        while !complete {
+            steps = steps.saturating_add(1);
+            if steps >= 256 {
+                return Err("TIMED_OUT");
+            }
+            let mut tb = TurnBudget::fresh();
+            match hist.next(b, owner, &cur, &mut tb) {
+                Paged::Ready(p) => {
+                    all.extend(p.items);
+                    cur = p.cursor;
+                    complete = p.complete;
+                }
+                Paged::Pending => {}
+                Paged::Unavailable => return Err("CAPABILITY_UNAVAILABLE"),
+            }
+        }
+        Ok((all, cur))
     }
 
     const CHAT: &str = "acme/surface/chat/1";
@@ -120,28 +188,7 @@ mod tests {
         owner: StreamOwner,
         req: &str,
     ) -> SnapshotResult {
-        let first = drain_page(hist, b, owner, req, None)?;
-        let mut all = first.items;
-        let mut cur = first.cursor;
-        let mut complete = first.complete;
-        let mut steps = 0_usize;
-        while !complete {
-            steps = steps.saturating_add(1);
-            if steps >= 256 {
-                return Err("TIMED_OUT");
-            }
-            let mut tb = TurnBudget::fresh();
-            match hist.next(b, owner, &cur, &mut tb) {
-                Paged::Ready(p) => {
-                    all.extend(p.items);
-                    cur = p.cursor;
-                    complete = p.complete;
-                }
-                Paged::Pending => {}
-                Paged::Unavailable => return Err("CAPABILITY_UNAVAILABLE"),
-            }
-        }
-        Ok((all, cur))
+        collect_snapshot_from(hist, b, owner, req, None)
     }
 
     fn drain_live_upserts(
@@ -178,6 +225,26 @@ mod tests {
         map
     }
 
+    fn open_grouped_pair(
+        hist: &mut NativeHistory,
+        routes: &Routes,
+        (tdir, cwd, tag): (&Path, &str, &str),
+        (combined, n, want_commits): (&str, usize, usize),
+    ) -> GroupedPair {
+        let p_grouped = tdir.join(format!("{tag}-grouped.jsonl"));
+        fs::write(&p_grouped, combined).unwrap();
+        let b_grp = binding(&format!("s-grp-{tag}"), "g1");
+        route(routes, (&b_grp.seat, "g1"), (cwd, &p_grouped));
+        let (grp_items, grp_cur) = collect_snapshot(hist, &b_grp, StreamOwner(1), "r-grp").unwrap();
+        let st_grp = hist.stream_state_for_test(&b_grp).unwrap();
+        assert_eq!(st_grp.committed_end, u64::try_from(combined.len()).unwrap());
+        assert_eq!(
+            (st_grp.line, st_grp.next_order, st_grp.batch_commits),
+            (2, u64::try_from(n.saturating_mul(2)).unwrap(), want_commits)
+        );
+        (p_grouped, b_grp, grp_items, grp_cur, st_grp)
+    }
+
     fn assert_pair_case(
         hist: &mut NativeHistory,
         routes: &Routes,
@@ -200,38 +267,38 @@ mod tests {
         );
         let combined = format!("{r1}{r2}");
         let expected_digest = sha256_bytes_hex(combined.as_bytes());
-        let p_grouped = tdir.join(format!("{tag}-grouped.jsonl"));
-        fs::write(&p_grouped, &combined).unwrap();
-        let b_grp = binding(&format!("s-grp-{tag}"), "g1");
-        route(routes, (&b_grp.seat, "g1"), (cwd, &p_grouped));
-        let (grp_items, grp_cur) = collect_snapshot(hist, &b_grp, StreamOwner(1), "r-grp").unwrap();
-        assert_eq!(grp_items.len(), n.saturating_mul(2));
-        let st_grp = hist.stream_state_for_test(&b_grp).unwrap();
-        assert_eq!(st_grp.committed_end, u64::try_from(combined.len()).unwrap());
-        assert_eq!(
-            (st_grp.line, st_grp.next_order, st_grp.batch_commits),
-            (2, u64::try_from(n.saturating_mul(2)).unwrap(), want_commits)
-        );
+        let (p_grouped, b_grp, grp_items, grp_cur, st_grp) =
+            open_grouped_pair(hist, routes, (tdir, cwd, tag), (&combined, n, want_commits));
+        let direct_r1 = direct_project(hist, cwd, &r1);
+        let direct_pair = direct_project(hist, cwd, &combined);
+        assert_eq!(grp_items, direct_pair);
         assert_eq!(st_grp.prefix_digest, expected_digest);
-
+        let check = LiveCheck {
+            b_grp: &b_grp,
+            grp_cur: &grp_cur,
+            grp_items: &grp_items,
+            combined: &combined,
+            expected_digest: &expected_digest,
+        };
         assert_split_tail_matches(
             hist,
             routes,
             (tdir, cwd),
             (&r1, &r2, tag, n),
-            (&grp_items, &st_grp),
+            (&direct_r1, &direct_pair, &st_grp),
+        );
+        assert_reconnect_across_pair(
+            hist,
+            routes,
+            (tdir, cwd),
+            (&r1, &r2, tag, n),
+            (&direct_r1, &direct_pair),
         );
         assert_live_and_reconnect_case(
             hist,
             routes,
             (&p_grouped, tdir, cwd),
-            &LiveCheck {
-                b_grp: &b_grp,
-                grp_cur: &grp_cur,
-                grp_items: &grp_items,
-                combined: &combined,
-                expected_digest: &expected_digest,
-            },
+            &check,
             (tag, n, want_commits),
         );
     }
@@ -241,20 +308,18 @@ mod tests {
         routes: &Routes,
         (tdir, cwd): (&Path, &str),
         (r1, r2, tag, n): (&str, &str, &str, usize),
-        (grp_items, st_grp): (
-            &[Value],
-            &super::super::conversation_history::StreamStateSnapshot,
-        ),
+        (direct_r1, direct_pair, st_grp): SplitExpect<'_>,
     ) {
         let p_split = tdir.join(format!("{tag}-split.jsonl"));
         fs::write(&p_split, r1).unwrap();
         let b_spl = binding(&format!("s-spl-{tag}"), "g1");
         route(routes, (&b_spl.seat, "g1"), (cwd, &p_split));
         let (spl_first, _) = collect_snapshot(hist, &b_spl, StreamOwner(2), "r-spl").unwrap();
+        assert_eq!(spl_first, direct_r1);
         append_str(&p_split, r2);
         hist.inject_dirty_for_test(&b_spl);
         let spl_tail = drain_live_upserts(hist, &b_spl, StreamOwner(2), n);
-        assert_eq!(grp_items, fold_by_order(&spl_first, &spl_tail));
+        assert_eq!(direct_pair, fold_by_order(&spl_first, &spl_tail));
         let st_spl = hist.stream_state_for_test(&b_spl).unwrap();
         assert_eq!(
             (
@@ -270,6 +335,34 @@ mod tests {
                 st_grp.prefix_digest.clone()
             )
         );
+    }
+
+    fn assert_reconnect_across_pair(
+        hist: &mut NativeHistory,
+        routes: &Routes,
+        (tdir, cwd): (&Path, &str),
+        (r1, r2, tag, n): (&str, &str, &str, usize),
+        (direct_r1, direct_pair): (&[Value], &[Value]),
+    ) {
+        let p_cross = tdir.join(format!("{tag}-cross.jsonl"));
+        fs::write(&p_cross, r1).unwrap();
+        let b_cross = binding(&format!("s-cross-{tag}"), "g1");
+        route(routes, (&b_cross.seat, "g1"), (cwd, &p_cross));
+        let (first, cur1) = collect_snapshot(hist, &b_cross, StreamOwner(5), "r-c1").unwrap();
+        assert_eq!(first, direct_r1);
+        assert_eq!(cur1["offset"], json!(n));
+        hist.release(&b_cross, StreamOwner(5));
+        append_str(&p_cross, r2);
+        let (rec_items, rec_cur) =
+            collect_snapshot_from(hist, &b_cross, StreamOwner(6), "r-c2", Some(&cur1)).unwrap();
+        assert_eq!(rec_cur["offset"], json!(n.saturating_mul(2)));
+        if n <= 256 {
+            assert_eq!(rec_cur["epoch"], cur1["epoch"]);
+            assert_eq!(rec_items, direct_pair[n..]);
+        } else {
+            assert_ne!(rec_cur["epoch"], cur1["epoch"]);
+            assert_eq!(rec_items, direct_pair);
+        }
     }
 
     fn assert_live_and_reconnect_case(
@@ -308,6 +401,7 @@ mod tests {
             "c",
         );
         append_str(p_grouped, &small);
+        let direct_full = direct_project(hist, cwd, &format!("{}{small}", check.combined));
         let resumed = drain_page(
             hist,
             check.b_grp,
@@ -316,11 +410,12 @@ mod tests {
             Some(check.grp_cur),
         )
         .unwrap();
-        assert_eq!(resumed.cursor["epoch"], check.grp_cur["epoch"]);
-        assert_eq!(resumed.items.len(), 2);
-        let base = u64::try_from(n.saturating_mul(2)).unwrap();
-        assert_eq!(resumed.items[0]["order"], json!(base));
-        assert_eq!(resumed.items[1]["order"], json!(base.saturating_add(1)));
+        let want_off = n.saturating_mul(2).saturating_add(2);
+        assert_eq!(
+            resumed.cursor,
+            json!({ "epoch": check.grp_cur["epoch"], "offset": want_off })
+        );
+        assert_eq!(resumed.items, direct_full[n.saturating_mul(2)..]);
     }
 
     #[test]
@@ -458,5 +553,180 @@ mod tests {
         }
         assert!(saw_err);
         assert!(got.len() <= 257);
+    }
+
+    fn single_row_chunk(raw: &str, stamp: FileStamp) -> ChunkLines {
+        let bytes = raw.as_bytes().to_vec();
+        let cut = bytes.len();
+        let mut h = Sha256::new();
+        h.update(&bytes);
+        ChunkLines {
+            bytes,
+            cut,
+            lines: 1,
+            stamp,
+            base_offset: 0,
+            new_end: u64::try_from(cut).unwrap(),
+            new_hasher: h.clone(),
+            line_ends: vec![cut],
+            line_hashers: vec![h],
+            has_more_before_limit: false,
+            trailing_incomplete: None,
+            deferred: None,
+        }
+    }
+
+    #[test]
+    fn history_batch_reference_split_grouped_live_revisions_3x500_match_split_and_direct() {
+        let root = scratch("batch-split-3x500").unwrap();
+        let (routes, _) = install_acp_routes(&root);
+        let tdir = root.join("transcripts");
+        fs::create_dir_all(&tdir).unwrap();
+        let cwd = tdir.display().to_string();
+        let rows: Vec<String> = (0..3_usize)
+            .map(|rev| blocks_row(&cwd, "u-r", Some("m-r"), 500, &format!("tag{rev}")))
+            .collect();
+        let all_three = rows.concat();
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
+
+        let p_grp = tdir.join("rev-grp.jsonl");
+        fs::write(&p_grp, "").unwrap();
+        let b_grp = binding("seat-3x500-grp", "g1");
+        route(&routes, ("seat-3x500-grp", "g1"), (&cwd, &p_grp));
+        assert_eq!(
+            collect_snapshot(&mut hist, &b_grp, StreamOwner(1), "r-1")
+                .unwrap()
+                .0,
+            Vec::<Value>::new()
+        );
+        append_str(&p_grp, &all_three);
+        hist.inject_dirty_for_test(&b_grp);
+        let grp_upserts = drain_live_upserts(&mut hist, &b_grp, StreamOwner(1), 1_500);
+        assert_eq!(grp_upserts.len(), 1_500);
+
+        let p_spl = tdir.join("rev-spl.jsonl");
+        fs::write(&p_spl, "").unwrap();
+        let b_spl = binding("seat-3x500-spl", "g1");
+        route(&routes, ("seat-3x500-spl", "g1"), (&cwd, &p_spl));
+        assert_eq!(
+            collect_snapshot(&mut hist, &b_spl, StreamOwner(2), "r-2")
+                .unwrap()
+                .0,
+            Vec::<Value>::new()
+        );
+        let mut spl_upserts = Vec::new();
+        for row in &rows {
+            append_str(&p_spl, row);
+            hist.inject_dirty_for_test(&b_spl);
+            spl_upserts.extend(drain_live_upserts(&mut hist, &b_spl, StreamOwner(2), 500));
+        }
+        assert_eq!(grp_upserts, spl_upserts);
+
+        let direct = direct_project(&mut hist, &cwd, &all_three);
+        assert_eq!(fold_by_order(&[], &grp_upserts), direct);
+        assert_eq!(direct.len(), 500);
+        assert_eq!(direct[0]["revision"], json!(2));
+        assert_eq!(direct[499]["text"], json!("tag2-499"));
+    }
+
+    fn drive_seed_row(
+        world: &mut super::super::runner_impl::InstallationWorld,
+        (profile, cwd, r0): (&Value, &str, &str),
+        stamp: FileStamp,
+        (idx, tracker): (&mut HistoryIndex, &StageTracker),
+    ) {
+        let mut pass0 = ChunkReducerPass::new(
+            single_row_chunk(r0, stamp),
+            idx,
+            (1, String::from("s")),
+            tracker.clone(),
+        );
+        let mut m0 = HistoryMetrics::default();
+        for _ in 0..512 {
+            let mut tb = TurnBudget::fresh();
+            if let ReduceStep::Done(red) =
+                pass0.step(world, (profile, SESS, cwd), idx, (&mut tb, &mut m0))
+            {
+                drop(red.commit_index(idx).unwrap());
+                return;
+            }
+        }
+        panic!("seed row reduction did not finish");
+    }
+
+    fn assert_pre_materialization_cap_exceeded(
+        hist: &mut NativeHistory,
+        (cwd, path): (&str, &Path),
+        (r0, r1): (&str, &str),
+    ) {
+        let world = hist.world_for_test_mut().unwrap();
+        let profile = test_profile();
+        let stamp = Transcript::locate(cwd, &path.display().to_string())
+            .unwrap()
+            .stamp()
+            .unwrap();
+        let mut idx = HistoryIndex::default();
+        let tracker = StageTracker::new();
+        drive_seed_row(world, (&profile, cwd, r0), stamp, (&mut idx, &tracker));
+        let mut pass1 = ChunkReducerPass::new(
+            single_row_chunk(r1, stamp),
+            &idx,
+            (1, String::from("s")),
+            tracker,
+        )
+        .with_limits(ReduceLimits {
+            item_max_changes: None,
+            max_changes: 256,
+            max_change_bytes: PAGE_BYTES,
+        });
+        let mut m1 = HistoryMetrics::default();
+        let mut saw_cap = false;
+        for _ in 0..512 {
+            let mut tb = TurnBudget::fresh();
+            match pass1.step(world, (&profile, SESS, cwd), &idx, (&mut tb, &mut m1)) {
+                ReduceStep::Pending => {}
+                ReduceStep::CapacityExceeded => {
+                    saw_cap = true;
+                    break;
+                }
+                ReduceStep::Done(_) | ReduceStep::Failed => {
+                    panic!("500-block revision over 256-log cap must exceed capacity before pull")
+                }
+            }
+        }
+        assert!(saw_cap);
+        assert_eq!(
+            m1.pull_calls, 0,
+            "fallback must happen before any pull call"
+        );
+    }
+
+    #[test]
+    fn history_batch_reference_split_reconnect_500_revision_falls_back_before_pull() {
+        let root = scratch("batch-split-reconn-500").unwrap();
+        let (routes, _) = install_acp_routes(&root);
+        let tdir = root.join("transcripts");
+        fs::create_dir_all(&tdir).unwrap();
+        let cwd = tdir.display().to_string();
+        let r0 = blocks_row(&cwd, "u-r", Some("m-r"), 500, "rev0");
+        let r1 = blocks_row(&cwd, "u-r", Some("m-r"), 500, "rev1");
+        let p = tdir.join("reconn-500.jsonl");
+        fs::write(&p, &r0).unwrap();
+        let b = binding("seat-rec-500", "g1");
+        route(&routes, ("seat-rec-500", "g1"), (&cwd, &p));
+
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
+        let (first, cur0) = collect_snapshot(&mut hist, &b, StreamOwner(1), "r-0").unwrap();
+        assert_eq!(first.len(), 500);
+        assert_eq!(cur0["offset"], json!(500));
+        assert_pre_materialization_cap_exceeded(&mut hist, (&cwd, &p), (&r0, &r1));
+        hist.release(&b, StreamOwner(1));
+        append_str(&p, &r1);
+        let (rec, cur1) =
+            collect_snapshot_from(&mut hist, &b, StreamOwner(2), "r-1", Some(&cur0)).unwrap();
+        assert_ne!(cur1["epoch"], cur0["epoch"]);
+        assert_eq!(cur1["offset"], json!(500));
+        let direct = direct_project(&mut hist, &cwd, &format!("{r0}{r1}"));
+        assert_eq!(rec, direct);
     }
 }

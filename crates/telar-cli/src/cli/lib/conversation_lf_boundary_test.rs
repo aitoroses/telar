@@ -313,6 +313,8 @@ mod tests {
         let expected_prefix = format!("assistant:m:{}:", "m".repeat(3_000));
         for (idx, target) in (start..=end).enumerate() {
             let row = three_block_row_of_len(&cwd, "A", target);
+            let parsed_row: Value = serde_json::from_str(&row).unwrap();
+            let want_blocks = parsed_row["message"]["content"].as_array().unwrap();
             let path = tdir.join(format!("s-{target}.jsonl"));
             fs::write(&path, format!("{seed_empty}{row}")).unwrap();
             let seat = format!("s-a-{idx}");
@@ -324,6 +326,8 @@ mod tests {
                 assert_eq!(item["id"], json!(format!("{expected_prefix}{slot}")));
                 assert_eq!(item["order"], json!(slot));
                 assert_eq!(item["revision"], json!(1));
+                assert_eq!(item["role"], json!("assistant"));
+                assert_eq!(item["text"], want_blocks[slot]["text"]);
             }
             hist.release(&b, StreamOwner(1));
         }
@@ -480,30 +484,128 @@ mod tests {
         let mut pos = 0_usize;
         for (i, &end) in cuts.iter().enumerate() {
             let req = json!({
-                "phase": "stage",
-                "stageId": stage_id,
-                "line": 0,
-                "reset": i == 0,
-                "final": false,
-                "hashCap": 262_144,
+                "phase": "stage", "stageId": stage_id, "line": 0,
+                "reset": i == 0, "final": false, "hashCap": 262_144,
             });
-            let slice = split_row.get(pos..end).unwrap();
-            let ans = send_stage_frag(world, profile, cwd, &req, slice);
+            let ans = send_stage_frag(world, profile, cwd, &req, split_row.get(pos..end).unwrap());
             assert_eq!(ans["accepted"], json!(true));
             pos = end;
         }
         let fin_req = json!({
-            "phase": "stage",
-            "stageId": stage_id,
-            "line": 0,
-            "reset": false,
-            "final": true,
-            "hashCap": 262_144,
-            "maxBytes": 65_536,
+            "phase": "stage", "stageId": stage_id, "line": 0,
+            "reset": false, "final": true, "hashCap": 262_144, "maxBytes": 65_536,
         });
         let fin = send_stage_frag(world, profile, cwd, &fin_req, "");
         assert_eq!(fin["accepted"], json!(true));
         assert_eq!(fin["keys"]["hasVisible"], json!(true));
+        let items_req = json!({
+            "phase": "items", "stageId": stage_id, "line": 0,
+            "seen": [], "aliases": {}, "moreInputs": false, "maxBytes": 65_536,
+        });
+        let items_ans = send_stage_frag(world, profile, cwd, &items_req, "");
+        assert_eq!(items_ans["done"], json!(true));
+        let mut pool: Vec<String> = items_ans["itemPool"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        let red_ans = drain_stage_reduce(world, profile, cwd, stage_id, &mut pool);
+        let got = pull_stage_items(world, profile, cwd, (stage_id, &red_ans, &pool));
+        assert_eq!(got, direct_project(world, profile, cwd, split_row));
+    }
+
+    fn drain_stage_reduce(
+        world: &mut InstallationWorld,
+        profile: &Value,
+        cwd: &str,
+        stage_id: &str,
+        pool: &mut Vec<String>,
+    ) -> Value {
+        for _ in 0..32 {
+            let req = json!({
+                "phase": "reduce",
+                "stageId": stage_id,
+                "line": 0,
+                "nextOrder": 0,
+                "seen": [],
+                "aliases": {},
+                "items": {},
+                "moreInputs": false,
+                "hashCap": 262_144,
+                "maxBytes": 65_536,
+            });
+            let ans = send_stage_frag(world, profile, cwd, &req, "");
+            if let Some(arr) = ans.get("deltaPool").and_then(Value::as_array) {
+                pool.extend(arr.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+            }
+            if ans.get("done").and_then(Value::as_bool) != Some(false) {
+                return ans;
+            }
+        }
+        panic!("varied fragment reduce did not finish");
+    }
+
+    fn assemble_pulled_item(meta: &Value, text: &str, pool: &[String]) -> Value {
+        let raw_id = meta["id"].as_str().unwrap_or("");
+        let id = if raw_id.is_empty() {
+            let role = meta["role"].as_str().unwrap();
+            let pref = meta["anchorPrefix"].as_str().unwrap();
+            let aidx_u64: u64 = serde_json::from_value(meta["anchorIdx"].clone()).unwrap();
+            let aidx = usize::try_from(aidx_u64).unwrap();
+            let slot: u64 = serde_json::from_value(meta["slot"].clone()).unwrap();
+            if pref.is_empty() {
+                format!("{role}:{}:{slot}", pool[aidx])
+            } else {
+                format!("{role}:{pref}:{}:{slot}", pool[aidx])
+            }
+        } else {
+            raw_id.to_owned()
+        };
+        json!({
+            "id": id,
+            "order": meta["order"],
+            "revision": meta["revision"],
+            "role": meta["role"],
+            "text": text,
+        })
+    }
+
+    fn pull_stage_items(
+        world: &mut InstallationWorld,
+        profile: &Value,
+        cwd: &str,
+        (stage_id, red_ans, pool): (&str, &Value, &[String]),
+    ) -> Vec<Value> {
+        let inline = red_ans["changes"].as_array().unwrap();
+        let count_u64: u64 = serde_json::from_value(red_ans["changeCount"].clone()).unwrap();
+        let count = usize::try_from(count_u64).unwrap();
+        if inline.len() == count {
+            return inline.clone();
+        }
+        let mut texts: Vec<String> = vec![String::new(); count];
+        let mut meta: Vec<Option<Value>> = vec![None; count];
+        for _ in 0..64 {
+            let req = json!({
+                "phase": "pull",
+                "stageId": stage_id,
+                "line": 0,
+                "maxBytes": 200_000,
+            });
+            let ans = send_stage_frag(world, profile, cwd, &req, "");
+            for ch in ans["chunks"].as_array().unwrap() {
+                let idx_u64: u64 = serde_json::from_value(ch["index"].clone()).unwrap();
+                let idx = usize::try_from(idx_u64).unwrap();
+                texts[idx].push_str(ch["text"].as_str().unwrap());
+                meta[idx] = Some(ch.clone());
+            }
+            if ans["done"] == json!(true) {
+                return (0..count)
+                    .map(|i| assemble_pulled_item(meta[i].as_ref().unwrap(), &texts[i], pool))
+                    .collect();
+            }
+        }
+        panic!("varied fragment pull did not finish");
     }
 
     #[test]
