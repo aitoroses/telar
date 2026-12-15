@@ -213,21 +213,11 @@ impl<'a> CachePolicy<'a> {
     ) -> Result<Observed, PolicyOutcome> {
         self.inst.recheck()?;
         let consumers_1 = self.checked_snapshot(observer)?;
-        if let Some(reason) = &consumers_1.unknown_reach {
-            return Err(PolicyOutcome::Denied(DenyReason::UnknownReach(
-                reason.clone(),
-            )));
-        }
         let seen_1 = observe_store(&ready.reservations)?;
         let seats = self.collect_reconcile_seats(&consumers_1, targets, &seen_1)?;
         let seat_guards = OrderedSeatGuards::try_acquire(&self.inst.home().state_dir, &seats)?;
         self.inst.recheck()?;
         let consumers_2 = self.checked_snapshot(observer)?;
-        if let Some(reason) = &consumers_2.unknown_reach {
-            return Err(PolicyOutcome::Denied(DenyReason::UnknownReach(
-                reason.clone(),
-            )));
-        }
         let seen_2 = observe_store(&ready.reservations)?;
         if consumers_2.revision != consumers_1.revision || seen_2.revision() != seen_1.revision() {
             return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
