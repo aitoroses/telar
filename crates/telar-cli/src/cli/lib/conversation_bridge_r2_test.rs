@@ -525,7 +525,7 @@ export function call(frame) {
         cwd: &str,
         files: (&Path, &Path, &Path),
     ) {
-        let big = "a".repeat(270_000);
+        let big = "\"".repeat(70_000);
         fs::write(files.0, format!("{}\n", user_line("s1", cwd, "u1", &big))).unwrap();
         fs::write(
             files.1,
@@ -620,12 +620,13 @@ export function call(frame) {
         clock: &ManualClock,
         hist: &Arc<Mutex<NativeHistory>>,
     ) {
-        for _ in 0..4 {
+        for _ in 0..8 {
             let _ = ep.turn_clock(clock);
             if !hist.lock().unwrap().active_stage_ids_for_test().is_empty() {
-                break;
+                return;
             }
         }
+        panic!("churn cycle never entered active stage");
     }
 
     fn run_one_churn_cycle(

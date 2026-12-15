@@ -261,7 +261,7 @@ impl JsonWriter {
         if cap == 0 {
             return Emit::Pending;
         }
-        let run = ascii_plain_run(bytes, start, cap);
+        let run = plain_json_run(text, start, cap);
         if run > 0 {
             let end = start.saturating_add(run);
             let Some(slice) = bytes.get(start..end) else {
@@ -564,16 +564,16 @@ impl JsonWriter {
     }
 }
 
-fn ascii_plain_run(bytes: &[u8], start: usize, cap: usize) -> usize {
-    let mut run = 0_usize;
-    while run < cap {
-        let Some(&b) = bytes.get(start.saturating_add(run)) else {
-            break;
-        };
-        if b < 0x20 || b == b'"' || b == b'\\' || b >= 0x80 {
-            break;
-        }
-        run = run.saturating_add(1);
+fn plain_json_run(text: &str, start: usize, cap: usize) -> usize {
+    let bytes = text.as_bytes();
+    let max_end = start.saturating_add(cap).min(bytes.len());
+    let slice = bytes.get(start..max_end).unwrap_or_default();
+    let mut run = slice
+        .iter()
+        .position(|&b| b < 0x20 || b == b'"' || b == b'\\')
+        .unwrap_or(slice.len());
+    while run > 0 && !text.is_char_boundary(start.saturating_add(run)) {
+        run = run.saturating_sub(1);
     }
     run
 }

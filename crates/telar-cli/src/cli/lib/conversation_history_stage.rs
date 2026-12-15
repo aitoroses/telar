@@ -643,16 +643,27 @@ pub(super) fn base_req_bytes((profile, session, cwd): (&Value, &str, &str)) -> u
 }
 
 pub(super) fn slice_stage_fragment(rest: &str, max_hash: usize, max_json: usize) -> (usize, usize) {
-    let mut end = 0_usize;
-    let mut json_used = 0_usize;
-    for (idx, ch) in rest.char_indices() {
-        let raw_next = idx.saturating_add(ch.len_utf8());
-        let json_next = json_used.saturating_add(json_char_escaped_len(ch));
-        if raw_next > max_hash || json_next > max_json {
-            break;
+    let cap = rest.len().min(max_hash).min(max_json);
+    let prefix = rest.as_bytes().get(..cap).unwrap_or_default();
+    let mut end = prefix
+        .iter()
+        .position(|&b| b < 0x20 || b == b'"' || b == b'\\')
+        .unwrap_or(prefix.len());
+    while end > 0 && !rest.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    let mut json_used = end;
+    if end < cap {
+        let base = end;
+        for (rel, ch) in rest.get(base..).unwrap_or_default().char_indices() {
+            let raw_next = base.saturating_add(rel).saturating_add(ch.len_utf8());
+            let json_next = json_used.saturating_add(json_char_escaped_len(ch));
+            if raw_next > max_hash || json_next > max_json {
+                break;
+            }
+            end = raw_next;
+            json_used = json_next;
         }
-        end = raw_next;
-        json_used = json_next;
     }
     if end < rest.len() && end > 1 && rest.as_bytes().get(end.saturating_sub(1)) == Some(&b'\r') {
         end = end.saturating_sub(1);

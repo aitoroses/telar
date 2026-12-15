@@ -229,7 +229,7 @@ mod tests {
         );
         let (routes, creds) = install_acp_routes(&root);
         let (cwd, file) = write_prefix_rows(&routes, &root.join("tr"), "send.jsonl", 32);
-        let hist = Arc::new(Mutex::new(NativeHistory::new(routes)));
+        let hist = Arc::new(Mutex::new(NativeHistory::new_with_manual_watch(routes)));
         let (source, turn_work) = PeerMeteredSource::new(Arc::clone(&hist));
         let mut ep = ConversationEndpoint::open(
             &sock_dir,
@@ -318,7 +318,7 @@ mod tests {
         );
         let (routes, creds) = install_acp_routes(&root);
         let (cwd, file) = write_300k_prefix(&routes, &root.join("tr"), "tail.jsonl");
-        let hist = Arc::new(Mutex::new(NativeHistory::new(routes)));
+        let hist = Arc::new(Mutex::new(NativeHistory::new_with_manual_watch(routes)));
         let (source, turn_work) = PeerMeteredSource::new(Arc::clone(&hist));
         let mut ep = ConversationEndpoint::open(
             &sock_dir,

@@ -72,11 +72,12 @@ mod tests {
         let req_fixed = 530_usize;
         let avail = TURN_ENCODE_CAP.saturating_sub(req_fixed);
         let max_hash = TURN_HASH_CAP.saturating_sub(1);
+        let buf = "a".repeat(261_359);
         for rem in 260_494..=261_359_usize {
-            let rest = "a".repeat(rem);
+            let rest = buf.get(..rem).unwrap();
             let total = 100_usize.saturating_add(rem);
             let pick =
-                pick_stage_span_from_rest((100, total, total), &rest, (req_fixed, avail, max_hash));
+                pick_stage_span_from_rest((100, total, total), rest, (req_fixed, avail, max_hash));
             let StagePick::Ready(span) = pick else {
                 panic!("fresh-page stall at rem={rem} (req_fixed={req_fixed})");
             };
