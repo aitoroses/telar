@@ -331,16 +331,13 @@ mod tests {
         }
         assert!(staged, "300k register must stage non-final chunk");
         drop(ui);
-        let wire_prefix = format!("{SEAT1}:wire-");
         let mut saw_drop = false;
         for step in 0..16_usize {
             observe::reset();
             let _ = fx.ep.turn_clock(&fx.clock);
             assert_seats_bounded("r3-f2-cancel", step);
-            if observe::snapshot()
-                .iter()
-                .any(|(k, v)| k.starts_with(&wire_prefix) && v.encode > 0)
-            {
+            if observe::seat_bytes(SEAT1).encode > 0 {
+                assert!(step > 0, "reaping must not mint a second turn budget");
                 saw_drop = true;
                 break;
             }

@@ -94,8 +94,6 @@ const HELPERS_JS: &str = r#"(() => {
         return 0;
       }
       let bytes = 2;
-      const chunks = ["\""];
-      let runStart = 0;
       for (let i = 0; i < n; i += 1) {
         const c = callFn.call(charCodeAt, s, i);
         if (c >= 0xd800 && c <= 0xdbff) {
@@ -116,7 +114,16 @@ const HELPERS_JS: &str = r#"(() => {
           if (bytes > maxRoom) return -1;
           continue;
         }
-        if (i > runStart) callFn.call(arrPush, chunks, callFn.call(strSlice, s, runStart, i));
+        bytes += (c === 0x22 || c === 0x5c || c === 8 || c === 12 || c === 10 || c === 13 || c === 9) ? 2 : 6;
+        if (bytes > maxRoom) return -1;
+      }
+      used += bytes;
+      callFn.call(arrPush, parts, "\"");
+      let runStart = 0;
+      for (let i = 0; i < n; i += 1) {
+        const c = callFn.call(charCodeAt, s, i);
+        if (c >= 0x20 && c !== 0x22 && c !== 0x5c) continue;
+        if (i > runStart) callFn.call(arrPush, parts, callFn.call(strSlice, s, runStart, i));
         let esc = "";
         if (c === 0x22) esc = "\\\"";
         else if (c === 0x5c) esc = "\\\\";
@@ -126,15 +133,11 @@ const HELPERS_JS: &str = r#"(() => {
         else if (c === 0x0d) esc = "\\r";
         else if (c === 0x09) esc = "\\t";
         else esc = "\\u00" + HEX[(c >> 4) & 0xf] + HEX[c & 0xf];
-        bytes += esc.length;
-        if (bytes > maxRoom) return -1;
-        callFn.call(arrPush, chunks, esc);
+        callFn.call(arrPush, parts, esc);
         runStart = i + 1;
       }
-      if (runStart < n) callFn.call(arrPush, chunks, callFn.call(strSlice, s, runStart, n));
-      callFn.call(arrPush, chunks, "\"");
-      callFn.call(arrPush, parts, callFn.call(arrJoin, chunks, ""));
-      used += bytes;
+      if (runStart < n) callFn.call(arrPush, parts, callFn.call(strSlice, s, runStart, n));
+      callFn.call(arrPush, parts, "\"");
       return 0;
     };
     const emitVal = (v, depth) => {
@@ -301,7 +304,7 @@ impl<'js> Helpers<'js> {
             return truncate_utf8("thrown exception", max_bytes);
         };
         prod.converted_err = prod.converted_err.saturating_add(text.len());
-        truncate_utf8(&text, max_bytes)
+        clip_owned(text, max_bytes)
     }
 
     pub(super) fn map_quick_err(
@@ -316,10 +319,15 @@ impl<'js> Helpers<'js> {
             let message = self.format_caught_bounded(caught, max_bytes, prod);
             return JsError::Runtime { message };
         }
-        let message = truncate_utf8(&err.to_string(), max_bytes);
+        let message = truncate_utf8("JavaScript conversion failed", max_bytes);
         prod.error_message = prod.error_message.saturating_add(message.len());
         JsError::Runtime { message }
     }
+}
+
+fn clip_owned(mut text: String, max_bytes: usize) -> String {
+    text.truncate(text.floor_char_boundary(max_bytes));
+    text
 }
 
 pub(super) fn truncate_utf8(text: &str, max_bytes: usize) -> String {
@@ -336,16 +344,16 @@ pub(super) fn truncate_utf8(text: &str, max_bytes: usize) -> String {
 pub(super) fn bound_js_error_to(err: JsError, max_bytes: usize) -> JsError {
     match err {
         JsError::Runtime { message } => JsError::Runtime {
-            message: truncate_utf8(&message, max_bytes),
+            message: clip_owned(message, max_bytes),
         },
         JsError::InvalidReply { message } => JsError::InvalidReply {
-            message: truncate_utf8(&message, max_bytes),
+            message: clip_owned(message, max_bytes),
         },
         JsError::InvalidDeclare { message } => JsError::InvalidDeclare {
-            message: truncate_utf8(&message, max_bytes),
+            message: clip_owned(message, max_bytes),
         },
         JsError::InvalidUtf8 { message } => JsError::InvalidUtf8 {
-            message: truncate_utf8(&message, max_bytes),
+            message: clip_owned(message, max_bytes),
         },
         other @ (JsError::HashMismatch { .. }
         | JsError::TimedOut
@@ -379,7 +387,7 @@ fn finish_bounded_error(
         && let Ok(text) = raw.to_string()
     {
         prod.converted_err = text.len();
-        truncate_utf8(&text, room)
+        clip_owned(text, room)
     } else {
         let fallback = truncate_utf8("bounded reply rejected", room);
         prod.error_message = fallback.len();

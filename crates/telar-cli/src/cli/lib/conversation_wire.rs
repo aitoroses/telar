@@ -16,36 +16,45 @@ use telar_core::world::Clock;
 use telar_js::{JsPlugin, Limits, VerifiedModule};
 
 pub(super) const MAX_LINE: usize = 1_048_576;
-const RESP_RESERVE: usize = 64;
-const ENTRY: &str = concat!(
-    "import { decodeConversationFrame } from \"telar/conversation.js\";\n",
-    "const BUFS = new Map();\n",
-    "const MAX_BUFS = 64;\n",
-    "export const push = (chunk, meta) => {\n",
-    "  const id = String(meta.id);\n",
-    "  let prev = BUFS.get(id);\n",
-    "  if (prev === undefined) {\n",
-    "    if (BUFS.size >= MAX_BUFS) return { ok: false, code: \"INVALID_FRAME\" };\n",
-    "    prev = \"\";\n",
-    "  }\n",
-    "  const next = prev + chunk;\n",
-    "  if (next.length > meta.max) {\n",
-    "    BUFS.delete(id);\n",
-    "    return { ok: false, code: \"INVALID_FRAME\" };\n",
-    "  }\n",
-    "  if (!meta.final) {\n",
-    "    BUFS.set(id, next);\n",
-    "    return { ok: true, pending: true };\n",
-    "  }\n",
-    "  BUFS.delete(id);\n",
-    "  const r = decodeConversationFrame(next, meta);\n",
-    "  return r.ok ? { ok: true } : { ok: false, code: r.code };\n",
-    "};\n",
-    "export const dropBuf = (_unused, meta) => {\n",
-    "  BUFS.delete(String(meta.id));\n",
-    "  return { ok: true };\n",
-    "};\n",
-);
+const CALL_BYTES: usize = size_of::<u64>() + size_of::<i32>();
+const ENTRY: &str = r#"
+import { decodeConversationFrame } from "telar/conversation.js";
+const BUFS = new Map();
+const MAX_BUFS = 64;
+export const push = (id, chunk, instance, surface, seat, generation, direction, final) => {
+  const prev = BUFS.get(id);
+  if (prev === undefined && BUFS.size >= MAX_BUFS) return 1;
+  const next = (prev ?? "") + chunk;
+  if (next.length > 1048576) {
+    BUFS.delete(id);
+    return 1;
+  }
+  if (final === "0") {
+    BUFS.set(id, next);
+    return 0;
+  }
+  BUFS.delete(id);
+  const binding = { instance, surface, seat, generation };
+  const r = decodeConversationFrame(next, {binding, direction});
+  if (r.ok) return 0;
+  switch (r.code) {
+    case "UNSUPPORTED_VERSION": return 2;
+    case "WRONG_DIRECTION": return 3;
+    case "STALE_BINDING": return 4;
+    default: return 1;
+  }
+};
+export const dropBuf = id => {
+  BUFS.delete(id);
+  return 0;
+};
+"#;
+
+#[cfg(test)]
+use observe::record_encode as observe_transport;
+
+#[cfg(not(test))]
+const fn observe_transport(_: usize) {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WireDirection {
@@ -96,7 +105,7 @@ impl WireValidateJob {
 pub(super) enum ValidateStep {
     Pending,
     Ok(String),
-    Err(String),
+    Err(&'static str),
 }
 
 pub(super) enum FrameEncodeJob {
@@ -194,73 +203,17 @@ pub(super) struct Decoder {
     pending_drops: VecDeque<WireDropObligation>,
 }
 
-const fn decimal_len(mut n: u64) -> usize {
-    let mut digits = 1_usize;
-    while n >= 10 {
-        n /= 10;
-        digits = digits.saturating_add(1);
-    }
-    digits
-}
-
-fn json_quoted_len(s: &str) -> usize {
-    let mut len = 2_usize;
-    for b in s.bytes() {
-        let add = match b {
-            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
-            0x00..=0x1f => 6,
-            _ => 1,
-        };
-        len = len.saturating_add(add);
-    }
-    len
-}
-
-fn meta_json_len_upper(id: u64, max: usize, binding: &Binding, dir: WireDirection) -> usize {
-    let max_u64 = u64::try_from(max).unwrap_or(u64::MAX);
-    98_usize
-        .saturating_add(json_quoted_len(&binding.generation))
-        .saturating_add(json_quoted_len(&binding.instance))
-        .saturating_add(json_quoted_len(&binding.seat))
-        .saturating_add(json_quoted_len(&binding.surface))
-        .saturating_add(json_quoted_len(dir.as_str()))
-        .saturating_add(decimal_len(id))
-        .saturating_add(decimal_len(max_u64))
-}
-
-const fn drop_meta_len(buf_id: u64) -> usize {
-    8_usize.saturating_add(decimal_len(buf_id))
-}
-
-const fn utf8_floor_boundary(s: &str, max_bytes: usize) -> usize {
-    if max_bytes >= s.len() {
-        return s.len();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
-    end
-}
-
-fn parse_validate_reply(reply: Result<String, telar_js::JsError>) -> (usize, Result<(), String>) {
-    let resp_len = reply
-        .as_ref()
-        .map_or_else(|e| e.to_string().len(), String::len);
-    let parsed: Value = reply
-        .ok()
-        .and_then(|r| serde_json::from_str(&r).ok())
-        .unwrap_or(Value::Null);
-    if parsed.get("ok") == Some(&Value::Bool(true)) {
-        (resp_len, Ok(()))
-    } else {
-        let code = parsed
-            .get("code")
-            .and_then(Value::as_str)
-            .unwrap_or("INVALID_FRAME")
-            .to_owned();
-        (resp_len, Err(code))
-    }
+fn status_overhead(b: &Binding, dir: &str) -> usize {
+    [
+        b.instance.len(),
+        b.surface.len(),
+        b.seat.len(),
+        b.generation.len(),
+        dir.len(),
+        1,
+    ]
+    .into_iter()
+    .fold(CALL_BYTES, usize::saturating_add)
 }
 
 impl Decoder {
@@ -316,18 +269,15 @@ impl Decoder {
     }
 
     fn attempt_drop_buf(&mut self, buf_id: u64, budget: &mut TurnBudget) -> Option<bool> {
-        let need = drop_meta_len(buf_id).saturating_add(RESP_RESERVE);
-        if budget.encode_rem() < need {
+        if budget.encode_rem() < CALL_BYTES {
             return None;
         }
-        let meta = json!({ "id": buf_id }).to_string();
-        let reply = self.plugin.call_raw_str("dropBuf", "", &meta, || false);
-        let (resp_bytes, outcome) = parse_validate_reply(reply);
-        let total = meta.len().saturating_add(resp_bytes);
-        budget.charge_encode(total);
-        #[cfg(test)]
-        observe::record_encode(total);
-        Some(outcome.is_ok())
+        budget.charge_encode(CALL_BYTES);
+        Some(
+            self.plugin
+                .call_status("dropBuf", buf_id, &[], observe_transport)
+                == Some(0),
+        )
     }
 
     pub(super) fn step_owner_drops(&mut self, owner_id: u64, budget: &mut TurnBudget) -> usize {
@@ -372,9 +322,7 @@ impl Decoder {
             }
             let budget = budgets.entry(ob.owner_id).or_insert_with(TurnBudget::fresh);
             #[cfg(test)]
-            let seat_key = format!("{}:wire-{}", ob.seat, ob.owner_id);
-            #[cfg(test)]
-            let _guard = SeatGuard::enter(Some(seat_key.as_str()));
+            let _guard = SeatGuard::enter(Some(&ob.seat));
             match self.attempt_drop_buf(ob.buf_id, budget) {
                 Some(true) => work = work.saturating_add(1),
                 Some(false) => {
@@ -393,46 +341,54 @@ impl Decoder {
 
     pub(super) fn step_validate(
         &mut self,
+        owner_id: u64,
         job: &mut WireValidateJob,
         budget: &mut TurnBudget,
     ) -> ValidateStep {
-        let meta_upper = meta_json_len_upper(job.id, MAX_LINE, &job.binding, job.direction);
-        let fixed = meta_upper.saturating_add(RESP_RESERVE);
-        let avail = budget.encode_rem();
-        if avail <= fixed {
-            return ValidateStep::Pending;
-        }
-        let max_chunk = avail.saturating_sub(fixed);
-        let rem_str = job.line.get(job.pos..).unwrap_or_default();
-        let take = utf8_floor_boundary(rem_str, max_chunk);
-        if take == 0 && !rem_str.is_empty() {
+        let b = &job.binding;
+        let dir = job.direction.as_str();
+        let fixed = status_overhead(b, dir);
+        let room = budget.encode_rem().saturating_sub(fixed);
+        let rem = job.line.get(job.pos..).unwrap_or_default();
+        let take = rem.floor_char_boundary(room);
+        if room == 0 || (take == 0 && !rem.is_empty()) {
             return ValidateStep::Pending;
         }
         let end = job.pos.saturating_add(take);
-        let is_final = end >= job.line.len();
-        let chunk = job.line.get(job.pos..end).unwrap_or_default();
-        let meta = json!({
-            "id": job.id,
-            "max": MAX_LINE,
-            "final": is_final,
-            "binding": &job.binding,
-            "direction": job.direction.as_str(),
-        })
-        .to_string();
-        let req_bytes = chunk.len().saturating_add(meta.len());
-        let reply = self.plugin.call_raw_str("push", chunk, &meta, || false);
-        let (resp_bytes, outcome) = parse_validate_reply(reply);
-        budget.charge_encode(req_bytes.saturating_add(resp_bytes));
-        #[cfg(test)]
-        observe::record_encode(req_bytes.saturating_add(resp_bytes));
+        let done = end >= job.line.len();
+        let chunk = rem.get(..take).unwrap_or_default();
+        let fields = [
+            chunk,
+            &b.instance,
+            &b.surface,
+            &b.seat,
+            &b.generation,
+            dir,
+            if done { "1" } else { "0" },
+        ];
+        budget.charge_encode(fixed.saturating_add(take));
+        let reply = self
+            .plugin
+            .call_status("push", job.id, &fields, observe_transport);
         job.pos = end;
-        job.staged = !is_final;
-        match outcome {
-            Ok(()) if is_final => ValidateStep::Ok(mem::take(&mut job.line)),
-            Ok(()) => ValidateStep::Pending,
-            Err(code) => {
+        job.staged = !done;
+        match reply {
+            Some(0) if done => ValidateStep::Ok(mem::take(&mut job.line)),
+            Some(0) => ValidateStep::Pending,
+            Some(code @ 1..=4) => {
                 job.staged = false;
-                ValidateStep::Err(code)
+                ValidateStep::Err(match code {
+                    2 => "UNSUPPORTED_VERSION",
+                    3 => "WRONG_DIRECTION",
+                    4 => "STALE_BINDING",
+                    _ => "INVALID_FRAME",
+                })
+            }
+            _ => {
+                job.staged = true;
+                let seat = job.binding.seat.clone();
+                self.retire_job(owner_id, &seat, job);
+                ValidateStep::Err("INVALID_FRAME")
             }
         }
     }
@@ -453,12 +409,12 @@ impl Decoder {
         let bytes = match writer.step(budget, &mut metrics) {
             WriteStep::Pending => return Some(ValidateStep::Pending),
             WriteStep::Overflow | WriteStep::SoftLimit => {
-                return Some(ValidateStep::Err(String::from("INVALID_FRAME")));
+                return Some(ValidateStep::Err("INVALID_FRAME"));
             }
             WriteStep::Done(bytes) => bytes,
         };
         let Ok(line) = String::from_utf8(bytes) else {
-            return Some(ValidateStep::Err(String::from("INVALID_FRAME")));
+            return Some(ValidateStep::Err("INVALID_FRAME"));
         };
         let val = WireValidateJob::new(*id, line, binding.clone(), WireDirection::HostToClient);
         *job = FrameEncodeJob::Validating(val);
@@ -467,6 +423,7 @@ impl Decoder {
 
     pub(super) fn step_encode(
         &mut self,
+        owner_id: u64,
         job: &mut FrameEncodeJob,
         budget: &mut TurnBudget,
     ) -> ValidateStep {
@@ -474,7 +431,7 @@ impl Decoder {
             return early;
         }
         match job {
-            FrameEncodeJob::Validating(v) => self.step_validate(v, budget),
+            FrameEncodeJob::Validating(v) => self.step_validate(owner_id, v, budget),
             FrameEncodeJob::Encoding { .. } => ValidateStep::Pending,
         }
     }
@@ -485,7 +442,7 @@ impl Decoder {
         let mut job = FrameEncodeJob::from_body(id, binding, kind, body)?;
         for _ in 0..32 {
             let mut budget = TurnBudget::fresh();
-            match self.step_encode(&mut job, &mut budget) {
+            match self.step_encode(0, &mut job, &mut budget) {
                 ValidateStep::Ok(line) => return Some(line),
                 ValidateStep::Err(_) => return None,
                 ValidateStep::Pending => {}
@@ -573,7 +530,10 @@ pub(super) fn step_pending_control(ep: &mut ConversationEndpoint, peer: &mut Pee
             break;
         };
         work = work.saturating_add(1);
-        match ep.decoder.step_encode(&mut job, &mut peer.budget) {
+        match ep
+            .decoder
+            .step_encode(peer.wire.owner_id, &mut job, &mut peer.budget)
+        {
             ValidateStep::Pending => {
                 peer.wire.control.push_front(job);
                 break;
@@ -620,7 +580,10 @@ pub(super) fn step_pending_activities(ep: &mut ConversationEndpoint, peer: &mut 
             break;
         };
         work = work.saturating_add(1);
-        match ep.decoder.step_encode(&mut job, &mut peer.budget) {
+        match ep
+            .decoder
+            .step_encode(peer.wire.owner_id, &mut job, &mut peer.budget)
+        {
             ValidateStep::Pending => {
                 peer.wire.activities.push_front((job, tag));
                 break;
@@ -694,7 +657,10 @@ pub(super) fn step_pending_offer(
         ep.gap(peer, &offer.request);
         return 1;
     }
-    match ep.decoder.step_encode(&mut offer.job, &mut peer.budget) {
+    match ep
+        .decoder
+        .step_encode(peer.wire.owner_id, &mut offer.job, &mut peer.budget)
+    {
         ValidateStep::Pending => {
             peer.wire.offer = Some(offer);
         }
@@ -794,7 +760,10 @@ pub(super) fn step_ready_upsert_wire(
                 ep.gap(peer, request);
                 return (UpsertQueueOutcome::Failed, 0);
             }
-            match ep.decoder.step_validate(&mut job, &mut peer.budget) {
+            match ep
+                .decoder
+                .step_validate(peer.wire.owner_id, &mut job, &mut peer.budget)
+            {
                 ValidateStep::Pending => {
                     if let Stage::Client(c) = &mut peer.stage {
                         c.ready_upsert = Some(ReadyUpsert::Validating(job));
@@ -833,7 +802,7 @@ pub(super) enum InboundStep {
     None,
     Pending,
     Ready { seen: u64, line: String },
-    Failed { seen: u64, code: String },
+    Failed { seen: u64, code: &'static str },
 }
 
 pub(super) fn step_pending_inbound(decoder: &mut Decoder, peer: &mut Peer) -> InboundStep {
@@ -841,7 +810,7 @@ pub(super) fn step_pending_inbound(decoder: &mut Decoder, peer: &mut Peer) -> In
     let Some(mut pending) = peer.wire.inbound.take() else {
         return InboundStep::None;
     };
-    match decoder.step_validate(&mut pending.job, &mut peer.budget) {
+    match decoder.step_validate(peer.wire.owner_id, &mut pending.job, &mut peer.budget) {
         ValidateStep::Pending => {
             peer.wire.inbound = Some(pending);
             InboundStep::Pending
@@ -920,7 +889,10 @@ pub(super) fn step_pending_focus_lead(ep: &mut ConversationEndpoint, peer: &mut 
     let Some(mut lead) = peer.wire.focus_lead.take() else {
         return 0;
     };
-    match ep.decoder.step_encode(&mut lead.job, &mut peer.budget) {
+    match ep
+        .decoder
+        .step_encode(peer.wire.owner_id, &mut lead.job, &mut peer.budget)
+    {
         ValidateStep::Pending => {
             peer.wire.focus_lead = Some(lead);
             1

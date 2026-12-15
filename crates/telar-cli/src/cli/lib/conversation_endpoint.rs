@@ -409,7 +409,7 @@ impl ConversationEndpoint {
                 InboundStep::Pending => return work.saturating_add(1),
                 InboundStep::Failed { seen, code } => {
                     peer.seen = seen;
-                    self.malformed(id, peer, &code);
+                    self.malformed(id, peer, code);
                     work = work.saturating_add(1);
                     continue;
                 }
@@ -556,14 +556,17 @@ impl ConversationEndpoint {
         let vid = self.decoder.next_id();
         let mut job =
             WireValidateJob::new(vid, line.to_owned(), binding, WireDirection::ClientToHost);
-        match self.decoder.step_validate(&mut job, &mut peer.budget) {
+        match self
+            .decoder
+            .step_validate(peer.wire.owner_id, &mut job, &mut peer.budget)
+        {
             ValidateStep::Pending => {
                 peer.wire.inbound = Some(PendingInbound {
                     job,
                     seen: peer.seen,
                 });
             }
-            ValidateStep::Err(code) => self.malformed(id, peer, &code),
+            ValidateStep::Err(code) => self.malformed(id, peer, code),
             ValidateStep::Ok(valid) => self.dispatch_validated_client((id, clock), peer, &valid),
         }
     }
@@ -950,6 +953,8 @@ impl ConversationDriver for ConversationEndpoint {
     }
 
     fn turn_clock(&mut self, clock: &dyn Clock) -> usize {
+        let live_peers = self.peers.keys().copied().collect();
+        let drop_work = self.decoder.service_retired_drops(&live_peers);
         for peer in self.peers.values_mut() {
             peer.budget.reset();
         }
@@ -973,8 +978,6 @@ impl ConversationDriver for ConversationEndpoint {
         );
         work = work.saturating_add(self.pump(clock));
         self.reap();
-        let live_peers: BTreeSet<u64> = self.peers.keys().copied().collect();
-        let drop_work = self.decoder.service_retired_drops(&live_peers);
         work.saturating_add(drop_work)
             .saturating_add(self.source.service_cleanup(&active))
     }

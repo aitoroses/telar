@@ -8,11 +8,12 @@ use core::str;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rquickjs::context::intrinsic;
+use rquickjs::function::Args;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::promise::PromiseState;
 use rquickjs::{
-    CatchResultExt, CaughtError, Context, Ctx, Error, Function, Module, Object, Persistent,
+    BigInt, CatchResultExt, CaughtError, Context, Ctx, Error, Function, Module, Object, Persistent,
     Runtime, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -571,18 +572,30 @@ impl JsPlugin {
         self.last_production
     }
 
-    pub fn call_raw_str(
+    pub fn call_status(
         &mut self,
         export: &'static str,
-        raw: &str,
-        meta_json: &str,
-        expired: impl FnMut() -> bool + Send + 'static,
-    ) -> Result<String, JsError> {
-        with_interrupt(&mut self.runtime, expired, |_| {
-            let saved = self.host_context.with(|ctx| load_namespace(&ctx))?;
-            self.context
-                .with(|ctx| invoke_call_raw_str(&ctx, &saved, export, raw, meta_json))
-        })
+        id: u64,
+        fields: &[&str],
+        mut observe: impl FnMut(usize),
+    ) -> Option<i32> {
+        with_interrupt(
+            &mut self.runtime,
+            || false,
+            |_| {
+                let saved = self.host_context.with(|ctx| {
+                    let ns = ctx.globals().get::<_, Object<'_>>(HOST_NS_GLOBAL);
+                    discard_exception(&ctx, ns).map(|ns| Persistent::save(&ctx, ns))
+                });
+                let Some(ns) = saved else { return Ok(None) };
+                Ok(self.context.with(|ctx| {
+                    let result = invoke_status(&ctx, &ns, (export, id), fields, &mut observe);
+                    discard_exception(&ctx, result).flatten()
+                }))
+            },
+        )
+        .ok()
+        .flatten()
     }
 
     pub fn run_gc(&self) {
@@ -928,21 +941,35 @@ fn invoke_call_bounded(
     bounded_json::encode_js_value_bounded(ctx, &helpers, &reply, max_reply_bytes)
 }
 
-fn invoke_call_raw_str(
+fn discard_exception<T>(ctx: &Ctx<'_>, result: Result<T, Error>) -> Option<T> {
+    if matches!(result, Err(Error::Exception)) {
+        drop(ctx.catch());
+    }
+    result.ok()
+}
+
+fn invoke_status(
     ctx: &Ctx<'_>,
     saved: &Persistent<Object<'static>>,
-    export: &'static str,
-    raw_line: &str,
-    meta_json: &str,
-) -> Result<String, JsError> {
-    let ns = saved.clone().restore(ctx).catch(ctx).map_err(map_caught)?;
-    let raw: Value<'_> = ns.get(export).catch(ctx).map_err(map_caught)?;
-    let Some(func) = raw.into_function() else {
-        return Err(JsError::MissingExport { name: export });
-    };
-    let meta = ctx.json_parse(meta_json).catch(ctx).map_err(map_caught)?;
-    let reply: Value<'_> = func.call((raw_line, meta)).catch(ctx).map_err(map_caught)?;
-    stringify_value(ctx, reply)
+    (export, id): (&'static str, u64),
+    fields: &[&str],
+    observe: &mut impl FnMut(usize),
+) -> Result<Option<i32>, Error> {
+    let ns = saved.clone().restore(ctx)?;
+    let func: Function<'_> = ns.get(export)?;
+    let mut args = Args::new(ctx.clone(), fields.len().saturating_add(1));
+    args.push_arg(BigInt::from_u64(ctx.clone(), id)?)?;
+    observe(size_of_val(&id));
+    for field in fields {
+        args.push_arg(*field)?;
+        observe(field.len());
+    }
+    let reply: Value<'_> = func.call_arg(args)?;
+    let status = reply.as_int();
+    if let Some(code) = status {
+        observe(size_of_val(&code));
+    }
+    Ok(status)
 }
 
 const _: fn() = || {
