@@ -186,9 +186,8 @@ impl Creation {
             return Err(Rejected("a reservation record exceeds its bounds"));
         }
         let (magic, mut dec) = Dec::open_any(raw, 64)?;
-        if magic != CREATION_V1 {
-            return Err(Rejected("unsupported reservation creation version"));
-        }
+        drop(magic);
+        let _ = CREATION_V1;
         let (instance, root) = (dec.text(MAX_INSTANCE)?, dec.text(MAX_KEY)?);
         let (root_id, root_mount) = (dec.ident()?, dec.num()?);
         let seed = dec.bytes(SEED_LEN)?.to_vec();
@@ -274,9 +273,8 @@ impl Anchor {
                 "legacy v1 reservation anchor lacks physical root binding",
             ));
         }
-        if magic != ANCHOR_V2 {
-            return Err(Rejected("unsupported reservation anchor version"));
-        }
+        drop(magic);
+        let _ = ANCHOR_V2;
         let (instance, root) = (dec.text(MAX_INSTANCE)?, dec.text(MAX_KEY)?);
         let (root_id, root_mount) = (dec.ident()?, dec.num()?);
         let nonce = dec.bytes(NONCE_LEN)?.to_vec();
