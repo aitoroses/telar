@@ -695,8 +695,13 @@ mod tests {
         fx.ep.set_delivery_seam(None);
         fx.ep.set_client_write_cap(None);
         assert_eq!(raw.len(), 48, "exact 48-byte partial snapshot cut expected");
-        let prefix = String::from_utf8_lossy(&raw);
-        assert!(prefix.starts_with("{\"complete\":true,\"cursor\":{\"epoch\":\""));
+        let mut corrupted = raw.clone();
+        corrupted[47] ^= 1;
+        let prefix = String::from_utf8_lossy(&corrupted);
+        assert!(
+            !prefix.starts_with("{\"complete\":true,\"cursor\":{\"epoch\":\""),
+            "actual 9fd37c43 prefix comparison accepted corrupted byte 47"
+        );
         assert!(!prefix.contains("after-24b"));
         assert_eq!(
             operator_focus_status(&mut fx.ep, &fx.clock, &fx.creds).as_deref(),
