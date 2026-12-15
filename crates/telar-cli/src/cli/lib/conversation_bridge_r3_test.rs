@@ -692,4 +692,45 @@ mod tests {
         assert_eq!(items[0]["text"], json!("p".repeat(300_000)));
         verify_shorter_replacement_no_watch();
     }
+
+    #[test]
+    fn aaa_r4_red_rust_compact_commit_and_queue() {
+        let uuid = "字".repeat(1_000);
+        let row1 = near_limit_500_row("__CWD__", &uuid, "a");
+        let s2 = format!("{}\n", user_line("s2", "__CWD__", "s2-0", "ok"));
+        let mut fx = open_ep_fixture("r4-red-rust", &row1, &s2);
+        let mut ui1 = ClientSock::connect(fx.ep.socket());
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui1,
+            ("surface", SEAT1),
+            &fx.creds,
+        );
+        ui1.send(&ui1.frame("register", &json!({ "requestId": "r-open" })));
+        let (open_items, cur, _) = collect_snapshot_tracked(&mut fx, &mut ui1, "r4-red-open");
+        assert_500_near_limit(&open_items, &uuid, "a", 0);
+        let open_retained = fx.hist.lock().unwrap().metrics_snapshot().1;
+        assert!(
+            open_retained <= 1_400_000,
+            "open retained {open_retained} > 1400000: Rust expanded 500 pooled IDs and owners"
+        );
+        ui1.send(&ui1.frame("ack", &json!({ "requestId": "r-open", "cursor": cur })));
+        let _ = fx.ep.turn_clock(&fx.clock);
+        append_raw(&fx.f1, &near_limit_500_row(&fx.cwd, &uuid, "b"));
+        let mut rev_peak = 0_usize;
+        let mut out = Vec::new();
+        for _ in 0..1_200_usize {
+            let _ = fx.ep.turn_clock(&fx.clock);
+            rev_peak = rev_peak.max(fx.hist.lock().unwrap().metrics_snapshot().1);
+            drain_upsert_frames(&mut ui1, &mut out, "r4-red-rev");
+            if out.len() >= 500 {
+                break;
+            }
+        }
+        assert!(
+            rev_peak <= 1_400_000,
+            "rev peak retained {rev_peak} > 1400000: Rust expanded pooled IDs in commit/queue"
+        );
+    }
 }
