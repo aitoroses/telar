@@ -720,7 +720,7 @@ fn option_disjoint(key: &str, val: &ExactJson, protected: &[PhysicalWitness]) ->
                     .iter()
                     .all(|w| compare_witness_to_prospective_path(w, p).is_disjoint())
             } else {
-                !path_key
+                !path_key || !key.is_empty()
             }
         }
         ExactJson::Array(items) => {
