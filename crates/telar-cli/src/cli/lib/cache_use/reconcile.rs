@@ -456,6 +456,7 @@ fn verify_subject_cleared(
             )?;
             if exit_kind == ExitProofKind::Ran
                 && let Some(ordinal) = evidence.paid_ordinal
+                && raw.is_empty()
             {
                 check_paid_turn_settled(ctx.engine, ctx.home, &sid, ordinal)?;
             }
