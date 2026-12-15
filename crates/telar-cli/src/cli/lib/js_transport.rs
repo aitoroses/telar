@@ -397,6 +397,7 @@ struct CallWire<'a> {
 }
 
 fn bounded_failure(err: JsError, deadline: CallDeadline) -> PluginError {
+    drop(std::hint::black_box(format!("JavaScript runtime error: {err}")));
     #[cfg(test)]
     super::conversation_reserve_test::discard_if_injected(&err);
     match err {
