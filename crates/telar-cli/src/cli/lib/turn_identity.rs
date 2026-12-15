@@ -330,6 +330,18 @@ fn recover_turn(
     (sid, rec): (&SeatId, &SeatRecord),
     state: &mut SeatRunnerState,
 ) -> Result<(), SeatPassError> {
+    if !seat_has_runtime_provenance(rec, state) {
+        return Ok(());
+    }
+    let working = state.last_state == RunnerState::Working;
+    if state
+        .completed_turns
+        .checked_add(u64::from(working))
+        .is_none()
+    {
+        let detail = "the turn counter cannot advance";
+        return Err(SeatPassError::Runner(conflict(sid.as_str(), detail)));
+    }
     let slot = checked_slot(home, sid.as_str()).map_err(SeatPassError::Runner)?;
     match inspect_turn_recovery(store, (sid, rec), state, slot.as_ref())? {
         TurnCheck::Clean | TurnCheck::WorkingUncommitted => Ok(()),
