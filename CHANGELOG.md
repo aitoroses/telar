@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.52.0](https://github.com/aitoroses/telar/compare/v6.51.0...v6.52.0) (2026-12-15)
+
+
+### Features
+
+* **powers:** checked U1 reservation enrollment and interrupted-creation recovery ([#748](https://github.com/aitoroses/telar/issues/748)) ([ae46c72](https://github.com/aitoroses/telar/commit/ae46c72e263898e9c04d6801bf7713822501fd22))
+
 ## [6.51.0](https://github.com/aitoroses/telar/compare/v6.50.1...v6.51.0) (2026-12-15)
 
 
