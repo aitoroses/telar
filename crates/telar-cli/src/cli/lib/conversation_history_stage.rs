@@ -104,6 +104,7 @@ pub(super) struct ReduceLimits {
     pub(super) item_max_changes: Option<usize>,
     pub(super) max_changes: usize,
     pub(super) max_change_bytes: usize,
+    pub(super) inline_changes: bool,
 }
 
 impl ReduceLimits {
@@ -112,6 +113,7 @@ impl ReduceLimits {
             item_max_changes: None,
             max_changes,
             max_change_bytes: usize::MAX,
+            inline_changes: true,
         }
     }
 }

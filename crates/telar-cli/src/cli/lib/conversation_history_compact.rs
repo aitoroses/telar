@@ -789,6 +789,9 @@ pub(super) fn build_reduce_req(
                 json!(limits.max_change_bytes),
             );
         }
+        if !limits.inline_changes {
+            obj.insert(String::from("inlineChanges"), json!(false));
+        }
         if !batch.alias_handles.is_empty() {
             obj.insert(String::from("aliasHandles"), json!(batch.alias_handles));
         }

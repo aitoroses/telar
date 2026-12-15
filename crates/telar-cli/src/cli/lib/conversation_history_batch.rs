@@ -9,8 +9,8 @@ use super::conversation_history_compact::{
 };
 use super::conversation_history_index::{
     AliasDelta, ChunkLines, ChunkStep, HistoryIndex, HistoryMetrics, IncompleteRecheck, LineSpill,
-    MAX_BYTES, MAX_CHUNK_KEYS, MAX_KEY_BYTES, PageEnd, StampCheck, VerifyOutcome, VerifyPass,
-    json_u64, read_chunk_step,
+    MAX_BYTES, MAX_CHUNK_KEYS, MAX_KEY_BYTES, PAGE_BYTES, PageEnd, StampCheck, VerifyOutcome,
+    VerifyPass, json_u64, read_chunk_step,
 };
 use super::conversation_history_reduce::ChunkReducerPass;
 use super::conversation_history_resume::ResumeState;
@@ -21,7 +21,7 @@ use super::conversation_history_stage::{
     json_value_utf8_bytes, pack_str_batch, pick_stage_span_from_rest, record_js_digest_metrics,
     split_caps,
 };
-use super::conversation_history_state::Stream;
+use super::conversation_history_state::{MAX_LOG, Stream};
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
 use super::conversation_page_writer::{EnvelopeUse, PageBuilder, SnapshotEnvelope};
@@ -31,6 +31,29 @@ use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use telar_powers::files::{FileIdentity, FileStamp};
+
+pub(super) fn resume_suffix_limits(r: &ResumeState) -> ReduceLimits {
+    let used_log = usize::try_from(r.staged_sent.saturating_sub(r.from_off)).unwrap_or(MAX_LOG);
+    let max_changes = MAX_LOG.saturating_sub(used_log);
+    let empty_prev = r.delta_encoded.is_empty();
+    let max_change_bytes = if empty_prev {
+        r.env.as_ref().map_or(PAGE_BYTES, |f| {
+            f.max_body_len(
+                r.staged_sent
+                    .saturating_add(u64::try_from(max_changes).unwrap_or(u64::MAX)),
+                PageEnd::Complete,
+            )
+        })
+    } else {
+        PAGE_BYTES
+    };
+    ReduceLimits {
+        item_max_changes: None,
+        max_changes,
+        max_change_bytes,
+        inline_changes: empty_prev,
+    }
+}
 
 pub(super) fn reply_limits(
     mut limits: ReduceLimits,

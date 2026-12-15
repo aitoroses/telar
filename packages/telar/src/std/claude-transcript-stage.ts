@@ -765,6 +765,7 @@ export const takeReduceDeltaPage = (
   maxBytes: number | undefined,
   maxChanges?: number,
   maxChangeBytes?: number,
+  inlineChanges?: boolean,
 ): ClaudeReduceDeltaPage => {
   const cap = maxBytes === undefined ? Number.MAX_SAFE_INTEGER : Math.max(0, maxBytes - 288);
   const usedRef = { used: 0 };
@@ -877,7 +878,7 @@ export const takeReduceDeltaPage = (
   const overBytes = maxChangeBytes !== undefined && totalChangeBytes > maxChangeBytes;
   let changesCost = 0;
   let canInline =
-    maxChangeBytes === undefined &&
+    inlineChanges !== false &&
     !overChanges &&
     !overBytes &&
     (totalChanges === 0 || maxBytes !== undefined);
@@ -890,7 +891,10 @@ export const takeReduceDeltaPage = (
       }
       const id = changeRefId(st.strPool, ref);
       changesCost += inlineChangeJsonBytes(id, ref);
-      if (usedRef.used + changesCost > cap) {
+      if (
+        usedRef.used + changesCost > cap ||
+        (maxChangeBytes !== undefined && changesCost > maxChangeBytes)
+      ) {
         canInline = false;
         break;
       }

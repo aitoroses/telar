@@ -4,7 +4,7 @@ use super::conversation_budget::TurnBudget;
 use super::conversation_history_batch::{
     DeferredSuffix, OpenRetire, ResumeWindow, all_retired_replaced, assemble_resume_page,
     compute_seed_orders, fold_compact_items_filtered, fold_item_ids, read_or_take_deferred,
-    validate_fold_item_ids,
+    resume_suffix_limits, validate_fold_item_ids,
 };
 use super::conversation_history_compact::{
     CompactHistoryItem, CompactItemId, fold_one_compact_item, validate_fold_compact_items,
@@ -14,7 +14,6 @@ use super::conversation_history_index::{
     PageEnd, VerifyOutcome, VerifyPass, digest_hex, hash_update,
 };
 use super::conversation_history_reduce::{ChunkReducerPass, ReduceStep, ReducedChunk};
-use super::conversation_history_stage::ReduceLimits;
 use super::conversation_history_state::{
     IncompleteRecheck, IncompleteWitness, MAX_LOG, PrefixCheck, RebuildMode, ResumeStep, SeedPhase,
     StampCheck, Stream, StreamPhase,
@@ -784,20 +783,13 @@ fn step_resume_suffix(
             if cl.stamp != r.validated_stamp {
                 return handle_resume_stamp_change(s, r, cl.stamp);
             }
-            let used_log =
-                usize::try_from(r.staged_sent.saturating_sub(r.from_off)).unwrap_or(MAX_LOG);
-            let limits = ReduceLimits {
-                item_max_changes: None,
-                max_changes: MAX_LOG.saturating_sub(used_log),
-                max_change_bytes: PAGE_BYTES,
-            };
             let pass = ChunkReducerPass::new(
                 *cl,
                 &r.staged_index,
                 (r.owner.0, s.seat.clone()),
                 s.stages.clone(),
             )
-            .with_limits(limits);
+            .with_limits(resume_suffix_limits(r));
             step_resume_suffix_reduce(s, r, world, pass, (budget, metrics))
         }
         ChunkStep::Invalid => SuffixStep::Failed,

@@ -315,6 +315,7 @@ export type ClaudeReducerInput =
       readonly maxBytes?: number | undefined;
       readonly maxChanges?: number | undefined;
       readonly maxChangeBytes?: number | undefined;
+      readonly inlineChanges?: boolean | undefined;
     }
   | {
       readonly phase: "pull";
@@ -818,6 +819,7 @@ function runClaudeConversationReducer(
         input.maxBytes,
         input.maxChanges,
         input.maxChangeBytes,
+        input.inlineChanges,
       );
     }
     return takeReduceDeltaPage(
@@ -827,6 +829,7 @@ function runClaudeConversationReducer(
       input.maxBytes,
       input.maxChanges,
       input.maxChangeBytes,
+      input.inlineChanges,
     );
   }
   const res = runReduction(

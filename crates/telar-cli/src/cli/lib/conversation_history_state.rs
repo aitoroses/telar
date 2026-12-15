@@ -984,8 +984,7 @@ impl Stream {
                 )
                 .with_limits(ReduceLimits {
                     item_max_changes: Some(queue_rem),
-                    max_changes: queue_rem,
-                    max_change_bytes: usize::MAX,
+                    ..ReduceLimits::unbounded(queue_rem)
                 });
                 self.step_tail_reduce(world, pass, (budget, metrics))
             }

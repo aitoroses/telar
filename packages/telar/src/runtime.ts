@@ -208,6 +208,7 @@ export interface RuntimePlugin<
           readonly maxBytes?: number | undefined;
           readonly maxChanges?: number | undefined;
           readonly maxChangeBytes?: number | undefined;
+          readonly inlineChanges?: boolean | undefined;
         }
       | {
           readonly phase: "pull";
@@ -569,40 +570,38 @@ const readReducerInput = (raw: unknown): HistoryReducerReq | undefined => {
     const maxBytes = readOptCount(raw, "maxBytes");
     const maxChanges = readOptCount(raw, "maxChanges");
     const maxChangeBytes = readOptCount(raw, "maxChangeBytes");
-    if (
+    const inlineChanges = readOptBool(raw, "inlineChanges");
+    const bad =
       stageId === null ||
       hashCap === null ||
       moreInputs === null ||
       maxBytes === null ||
       maxChanges === null ||
       maxChangeBytes === null ||
+      inlineChanges === null ||
       aliasHandles === null ||
       localExtLinks === null ||
       ownerPool === null ||
-      itemMeta === null ||
-      !isSafeCount(nextOrder) ||
-      !seen ||
-      !aliases ||
-      !items
-    )
-      return undefined;
+      itemMeta === null;
+    if (bad || !isSafeCount(nextOrder) || !seen || !aliases || !items) return undefined;
     return Object.freeze({
       phase: "reduce",
-      ...(stageId === undefined ? {} : { stageId }),
-      ...(hashCap === undefined ? {} : { hashCap }),
       line: raw["line"],
       nextOrder,
       seen,
       aliases,
+      items,
+      ...(stageId === undefined ? {} : { stageId }),
+      ...(hashCap === undefined ? {} : { hashCap }),
       ...(aliasHandles === undefined ? {} : { aliasHandles }),
       ...(localExtLinks === undefined ? {} : { localExtLinks }),
-      items,
       ...(ownerPool === undefined ? {} : { ownerPool }),
       ...(itemMeta === undefined ? {} : { itemMeta }),
       ...(moreInputs === undefined ? {} : { moreInputs }),
       ...(maxBytes === undefined ? {} : { maxBytes }),
       ...(maxChanges === undefined ? {} : { maxChanges }),
       ...(maxChangeBytes === undefined ? {} : { maxChangeBytes }),
+      ...(inlineChanges === undefined ? {} : { inlineChanges }),
     });
   }
   if (phase === "pull") {

@@ -733,6 +733,7 @@ mod tests {
             item_max_changes: None,
             max_changes: 256,
             max_change_bytes: PAGE_BYTES,
+            inline_changes: false,
         });
         let mut m1 = HistoryMetrics::default();
         let mut saw_cap = false;
