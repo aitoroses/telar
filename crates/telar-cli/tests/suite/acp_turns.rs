@@ -141,19 +141,6 @@ mod tests {
         })
     }
 
-    fn wait_for_answer(w: &World) {
-        let dir = w.xdg[1].join("telar/acme").display().to_string();
-        let kind = PowerKind::Files { root: dir };
-        let files =
-            FilesPower::from_grant(GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap())
-                .unwrap();
-        let mut watcher = files.watch("trail.sqlite").unwrap();
-        drop(watcher.add_dir_json(&files, ".", &[]));
-        while w.payloads("answer-recorded").is_empty() {
-            watcher.recv().unwrap();
-        }
-    }
-
     fn assert_priced_work(work: &Value, outcome: &str) {
         assert_eq!(work["outcome"], json!(outcome));
         assert_eq!(work["session"], json!("sess-end"));
@@ -167,15 +154,22 @@ mod tests {
         let w = World::new("acp-seat-ended-done");
         let sockets = socket_dir("hold").unwrap();
         let hold = sockets.join("hold.sock");
-        let extra = json!({ "holdSocket": hold.display().to_string(), "answerCase": "c-000001" });
+        let answered = sockets.join("answered.sock");
+        let extra = json!({
+            "holdSocket": hold,
+            "answerCase": "c-000001",
+            "answeredSocket": answered
+        });
         let cfg = cancel_waiting_turn(&w, &extra, 20_000);
+        let answer_ready = UnixListener::bind(&answered).unwrap();
         install_acp_reviewer(&w, Steps::One, &cfg.to_string());
         let listener = UnixListener::bind(&hold).unwrap();
         let mut session = HostSession::open(world_watch_env(&w)).unwrap();
         let mut clock = ManualClock::new(TimestampMs::new(1_000));
         run_session_pass(&mut session, &mut clock, 1_000);
         drop(listener.accept().unwrap());
-        wait_for_answer(&w);
+        drop(answer_ready.accept().unwrap());
+        assert_eq!(w.payloads("answer-recorded").len(), 1);
 
         run_session_pass(&mut session, &mut clock, 2_000);
         let mut session = session.join_turns();

@@ -33,7 +33,7 @@ changed_files() {
     echo "."
     return
   fi
-  { git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u
+  { git diff --no-renames --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u
 }
 
 plan_scripts() {
@@ -43,7 +43,7 @@ plan_scripts() {
     case "$f" in
       scripts/explore-lock.sh|scripts/explore-lock-test.sh)
         out+=(scripts/explore-lock-test.sh) ;;
-      scripts/test.sh|scripts/test-plan-test.sh|scripts/check-cargo-output.sh)
+      scripts/test.sh|scripts/test-inputs.sh|scripts/test-plan-test.sh|scripts/check-cargo-output.sh)
         out+=(scripts/test-plan-test.sh) ;;
       scripts/ci-lint.sh|scripts/ci-lint-test.sh|release-please-config.json)
         out+=(scripts/ci-lint-test.sh) ;;
@@ -89,6 +89,9 @@ plan() {
   fi
   while IFS= read -r f; do
     [ -n "$f" ] || continue
+    if [ "$f" = rules/file-size-baseline.json ]; then
+      f=crates/telar-source-check/
+    fi
     if ! is_script_only_file "$f"; then
       rust_files="${rust_files:+${rust_files}$'\n'}${f}"
     fi
@@ -149,11 +152,16 @@ if [ "$all" -eq 1 ]; then
     scripts/check-installation-compat-test.sh
   )
 else
-  selected="$(plan "$files")"
+  inputs="$(scripts/test-inputs.sh <<<"$files")"
+  if [ -n "$files" ] && [ -z "$inputs" ]; then
+    selected=docs
+  else
+    selected="$(plan "$inputs")"
+  fi
   selected_scripts=()
   while IFS= read -r s; do
     [ -n "$s" ] && selected_scripts+=("$s")
-  done < <(plan_scripts "$files")
+  done < <(plan_scripts "$inputs")
 fi
 
 if [ "$plan_only" -eq 1 ]; then
@@ -162,6 +170,10 @@ if [ "$plan_only" -eq 1 ]; then
 fi
 
 case "$selected" in
+  docs)
+    echo "test: documentation only; just hygiene checks documentation"
+    exit 0
+    ;;
   none)
     echo "test: nothing changed against ${TELAR_MAIN:-origin/main}; just test --all runs everything"
     exit 0

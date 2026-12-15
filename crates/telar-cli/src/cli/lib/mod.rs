@@ -112,6 +112,7 @@ mod show;
 mod sources;
 mod status_surface;
 mod status_view;
+mod status_waiting;
 mod suite;
 mod turn_completion;
 mod turn_pool;
@@ -477,6 +478,7 @@ fn show_cmd(verb: Verb) -> Command {
 fn status_cmd(verb: Verb) -> Command {
     let Verb::Status {
         all,
+        all_cases,
         since,
         check,
         watch,
@@ -495,6 +497,7 @@ fn status_cmd(verb: Verb) -> Command {
         return Command::StatusSurface(SurfaceCmd { surface, watch });
     }
     Command::Status(StatusCmd {
+        all_cases,
         scope: if all {
             StatusScope::All
         } else {

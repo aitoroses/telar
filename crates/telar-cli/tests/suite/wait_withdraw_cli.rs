@@ -145,6 +145,59 @@ export default installation.config({{
     }
 
     #[test]
+    fn status_summary_follows_case_waits_without_hiding_checks() {
+        let initial = format!(
+            r#"{TWO_WORKS}
+            {{ kind: "open", protocol: "work", data: {{ title: "third" }} }},
+            {{ kind: "open", protocol: "work", data: {{ title: "fourth" }} }},"#
+        );
+        let w = setup_with("status-summary", &initial);
+        for (case, target) in [("c-000002", "c-000001"), ("c-000003", "c-000002")] {
+            let out = run(&w, Some("s-000001"), &["wait", case, "--on", target]);
+            assert_eq!(out.code, 0, "{}", out.stderr);
+        }
+        let mixed = run(
+            &w,
+            Some("s-000001"),
+            &[
+                "wait",
+                "c-000004",
+                "--on",
+                "c-000001",
+                "--check",
+                "ci.green",
+                "--args",
+                r#"{"title":"fourth"}"#,
+            ],
+        );
+        assert_eq!(mixed.code, 0, "{}", mixed.stderr);
+        let short = run(&w, None, &["status"]);
+        let full = run(&w, None, &["status", "--all-cases"]);
+        assert_eq!(short.code, full.code);
+        assert!(
+            short.stdout.contains("2 cases depend on c-000001"),
+            "{}",
+            short.stdout
+        );
+        assert!(short.stdout.contains("check ci.green"));
+        assert!(!short.stdout.contains("c-000003"));
+        assert!(full.stdout.contains("c-000003"), "{}", full.stdout);
+        assert!(full.stdout.contains("waiting on c-000002"));
+        assert!(!full.stdout.contains("cases depend on"));
+        for args in [
+            vec!["status", "--json"],
+            vec!["status", "--all-cases", "--json"],
+        ] {
+            let json = run(&w, None, &args);
+            let doc: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+            assert_eq!(doc["format"], "telar.status/2");
+            let waits = doc["waiting"].as_array().unwrap();
+            assert_eq!(waits.len(), 3);
+            assert!(waits.iter().all(|row| row.get("targets").is_none()));
+        }
+    }
+
+    #[test]
     fn wait_records_refuses_cycles_and_supports_dry_run_and_check_targets() {
         let w = setup("wait-cli");
         let dry = run(

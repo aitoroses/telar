@@ -62,7 +62,7 @@ lint:
     exit "$failed"
 
 # Explore uses TELAR_EXPLORE_WORKERS (default min(4, cores)) and one of TELAR_EXPLORE_SLOTS (default 2) locks ${TMPDIR:-/tmp}/telar-explore.lock.N.
-# Runs the crates changed against origin/main and their dependents; a change outside crates/ runs everything, and so does --all.
+# Runs affected crates, their dependents and documentation consumers. Unknown inputs and --all select the full suite.
 test *args:
     scripts/test.sh {{args}}
 

@@ -8,6 +8,8 @@ Accepted. 2026-12-07, outcome c-000601, from the CLI-experience design v3 (`~/op
 
 The design's §1 measured telar 1.3.0 on the `telar` instance. `telar show` for a seat with no debt is 2.45 MB, almost all of it every visible case's full data (F1). There is no view of one case: `query case-story` returns 151 rows for a case whose story is 19 events, because one event becomes 5–20 facts (F2, F3). Cost per case is untrue: it counts other cases' turns as unattributed, drops a case-keyed seat's own turn, and trusts a session total as one turn (F5–F7). `telar <verb> --help` is refused, a typo gets no suggestion, and every failure exits 1 (F8).
 
+[ADR 0091](0091-status-summarizes-dependent-cases.md) amends the default status text and adds `--all-cases` for the complete list.
+
 ## Decision
 
 Each point cites the design's D-number or section in `cli-experience.md`.

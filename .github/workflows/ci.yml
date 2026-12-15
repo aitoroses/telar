@@ -48,13 +48,8 @@ jobs:
           code=true
           changed="$(git diff --no-renames --name-only HEAD^1 HEAD)"
           if [ "$EVENT" = pull_request ] && [ "$RECIPE" != hygiene ] && [ -n "$changed" ]; then
-            code=false
-            while IFS= read -r file; do
-              case "$file" in
-                *.md) git grep -qF -e "$file" -- crates packages examples scripts && code=true ;;
-                *) code=true ;;
-              esac
-            done <<<"$changed"
+            inputs="$(scripts/test-inputs.sh <<<"$changed")"
+            if [ -z "$inputs" ]; then code=false; fi
           fi
           echo "code=$code" >>"$GITHUB_OUTPUT"
       - name: docs only
@@ -117,13 +112,8 @@ jobs:
           code=true
           changed="$(git diff --no-renames --name-only HEAD^1 HEAD)"
           if [ "$EVENT" = pull_request ] && [ -n "$changed" ]; then
-            code=false
-            while IFS= read -r file; do
-              case "$file" in
-                *.md) git grep -qF -e "$file" -- crates packages examples scripts && code=true ;;
-                *) code=true ;;
-              esac
-            done <<<"$changed"
+            inputs="$(scripts/test-inputs.sh <<<"$changed")"
+            if [ -z "$inputs" ]; then code=false; fi
           fi
           echo "code=$code" >>"$GITHUB_OUTPUT"
       - name: docs only

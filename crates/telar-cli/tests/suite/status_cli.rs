@@ -444,6 +444,17 @@ export const { declare, call } = acme;
         assert_standing_idle_parity(home, status, cases, &cases_text);
     }
 
+    fn assert_idle_text(home: &Home, id: &str) {
+        let summary = run_stdout(&mut home.telar());
+        assert!(summary.contains("idle        2 cases"), "{summary}");
+        let text = run_stdout(home.telar().args(["status", "--all-cases"]));
+        assert!(
+            text.lines()
+                .any(|l| l.contains(id) && l.contains("idle · last step ") && l.ends_with(" ago")),
+            "{text}"
+        );
+    }
+
     fn assert_standing_idle_parity(home: &Home, status: &Value, cases: &Value, cases_text: &str) {
         assert!(group_has(status, "idle", "c-000004"));
         assert!(!group_has(status, "running", "c-000004"));
@@ -474,13 +485,7 @@ export const { declare, call } = acme;
                 "{text}"
             );
         }
-        let home_text = run_stdout(&mut home.telar());
-        assert!(
-            home_text.lines().any(|l| l.contains("c-000004")
-                && l.contains("idle · last step ")
-                && l.ends_with(" ago")),
-            "{home_text}"
-        );
+        assert_idle_text(home, "c-000004");
         let one_text = run_stdout(home.telar().args(["case", "c-000004"]));
         assert!(
             one_text
@@ -558,13 +563,7 @@ export const { declare, call } = acme;
         );
         let one_after = run_json(home.telar().args(["case", "c-000003", "--json"]));
         assert_eq!(one_after["stateSince"], idle_since_iso);
-        let status_text = run_stdout(&mut home.telar());
-        assert!(
-            status_text.lines().any(|l| l.contains("c-000003")
-                && l.contains("idle · last step ")
-                && l.ends_with(" ago")),
-            "{status_text}"
-        );
+        assert_idle_text(home, "c-000003");
         let list_text = run_stdout(home.telar().args(["cases"]));
         assert!(
             list_text.lines().any(|l| l.contains("c-000003")

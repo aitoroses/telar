@@ -26,6 +26,7 @@ pub enum StatusCaseKind {
         roles: Vec<String>,
     },
     Waiting {
+        targets: Vec<String>,
         missing: String,
     },
     Idle,
@@ -34,6 +35,16 @@ pub enum StatusCaseKind {
         reason: String,
         last_reply: Option<String>,
     },
+}
+
+impl StatusCaseKind {
+    #[must_use]
+    pub const fn waiting(missing: String) -> Self {
+        Self::Waiting {
+            missing,
+            targets: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -520,7 +531,8 @@ fn push_case(
                 .running
                 .push(actionable_doc(item, instance, roles, age));
         }
-        StatusCaseKind::Waiting { missing } => buckets.waiting.push(StatusWaitingDoc {
+        StatusCaseKind::Waiting { missing, targets } => buckets.waiting.push(StatusWaitingDoc {
+            targets: targets.clone(),
             case: item.case.clone(),
             instance,
             protocol: item.protocol.clone(),

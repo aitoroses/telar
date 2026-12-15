@@ -1,5 +1,19 @@
 # Changelog
 
+## [6.50.1](https://github.com/aitoroses/telar/compare/v6.50.0...v6.50.1) (2026-12-15)
+
+
+### Performance Improvements
+
+* **test:** scope Markdown and size baseline changes to their consumers ([#738](https://github.com/aitoroses/telar/issues/738)) ([ea594af](https://github.com/aitoroses/telar/commit/ea594affddc27f5dc3bb4135cac40b3f3d9595ad))
+
+## [6.50.0](https://github.com/aitoroses/telar/compare/v6.49.2...v6.50.0) (2026-12-15)
+
+
+### Features
+
+* **status:** summarize cases waiting on shared prerequisites ([#736](https://github.com/aitoroses/telar/issues/736)) ([4b94b23](https://github.com/aitoroses/telar/commit/4b94b236157956272b0ab2a264470f55a2fd6cbf))
+
 ## [6.49.2](https://github.com/aitoroses/telar/compare/v6.49.1...v6.49.2) (2026-12-14)
 
 
