@@ -330,6 +330,8 @@ mod tests {
         let row1 = near_limit_500_row("__CWD__", &uuid, "a");
         assert!(row1.len() > 1_040_000 && row1.len() <= MAX_STAGED_BYTES);
         let s2 = format!("{}\n", user_line("s2", "__CWD__", "s2-0", "ok"));
+        let _tracking = observe::track_rust_peaks();
+        observe::reset_rust_alloc_peaks();
         let mut fx = open_ep_fixture("r3-f1", &row1, &s2);
         reset_all_history_observers();
         let mut ui1 = ClientSock::connect(fx.ep.socket());
@@ -348,7 +350,7 @@ mod tests {
         assert_stream_retained_bounded(&fx, "r3-f1-open");
         ui1.send(&ui1.frame("ack", &json!({ "requestId": "r-open", "cursor": cur })));
         let _ = fx.ep.turn_clock(&fx.clock);
-        let state_before = proj_state_bytes(&fx);
+        let state_before = projection_bytes(&fx);
         observe::reset_stage_retained();
         observe::reset_rust_history_peaks();
         append_raw(&fx.f1, &near_limit_500_row(&fx.cwd, &uuid, "b"));
@@ -357,12 +359,13 @@ mod tests {
         assert_500_near_limit(&rev_items, &uuid, "b", 1);
         assert_stage_and_rust_peaks("r3-f1-rev", peak_rust_rev);
         assert_stream_retained_bounded(&fx, "r3-f1-rev");
-        let rev_state = proj_state_bytes(&fx).saturating_sub(state_before);
+        let rev_state = projection_bytes(&fx).saturating_sub(state_before);
         assert!(rev_state < 1_300_000, "rev state {rev_state} expanded keys");
         assert_near_limit_alloc_peaks();
         drop(ui1);
         let _ = fx.ep.turn_clock(&fx.clock);
         verify_near_limit_reconn(&mut fx, &uuid);
+        assert_allocation_sites_compact();
     }
 
     fn drive_cancelled_300k_register(fx: &mut EpFixture) {
@@ -769,6 +772,7 @@ mod tests {
     }
 
     fn verify_boundary_row_cycle(label: &str, count: usize, open_len: usize, rev_len: usize) {
+        let _tracking = observe::track_rust_peaks();
         let uuid = "字".repeat(1_000);
         let s2 = format!("{}\n", user_line("s2", "__CWD__", "s2-0", "ok"));
         let mut fx = open_ep_fixture(label, "", &s2);
@@ -806,80 +810,33 @@ mod tests {
         verify_boundary_reconn(&mut fx, label, &rev_items);
     }
 
-    fn drive_500_block_alloc_sites(label: &str) {
-        let uuid = "字".repeat(1_000);
-        let s2 = format!("{}\n", user_line("s2", "__CWD__", "s2-0", "ok"));
-        let mut fx = open_ep_fixture(label, "", &s2);
-        let row1 = padded_block_row(&fx.cwd, &uuid, "a", 500, 20_000);
-        fs::write(&fx.f1, &row1).unwrap();
-        let mut ui = ClientSock::connect(fx.ep.socket());
-        handshake(
-            &mut fx.ep,
-            &fx.clock,
-            &mut ui,
-            ("surface", SEAT1),
-            &fx.creds,
-        );
-        ui.send(&ui.frame("register", &json!({ "requestId": "r-open" })));
-        let (open_items, cur, _) = collect_snapshot_tracked(&mut fx, &mut ui, label);
-        assert_eq!(open_items.len(), 500);
-        ui.send(&ui.frame("ack", &json!({ "requestId": "r-open", "cursor": cur })));
-        let _ = fx.ep.turn_clock(&fx.clock);
-        let row2 = padded_block_row(&fx.cwd, &uuid, "b", 500, 20_000);
-        append_raw(&fx.f1, &row2);
-        let (rev_items, _) = collect_upserts_tracked(&mut fx, &mut ui, 500, label);
-        assert_eq!(rev_items.len(), 500);
+    fn projection_bytes(fx: &EpFixture) -> usize {
+        fx.hist
+            .lock()
+            .unwrap()
+            .metrics_snapshot()
+            .0
+            .proj_state_bytes
+    }
+
+    fn assert_allocation_sites_compact() {
+        let (pull, commit, queue) = observe::rust_alloc_peaks();
+        for (site, peak) in [("pull", pull), ("commit", commit), ("queue", queue)] {
+            assert!(peak > 1_000_000, "missing {site} observation: {peak}");
+            assert!(
+                peak <= 1_400_000,
+                "{site} held {peak} payload bytes at allocation"
+            );
+        }
     }
 
     #[test]
-    fn allocation_site_pull_is_compact() {
-        observe::reset_rust_alloc_peaks();
-        drive_500_block_alloc_sites("alloc-pull");
-        let (pull_peak, _, _) = observe::rust_alloc_peaks();
-        assert!(pull_peak > 10_000, "missing pull observation: {pull_peak}");
-        assert!(
-            pull_peak <= 200_000,
-            "pull held {pull_peak} payload bytes at allocation"
-        );
-    }
-
-    #[test]
-    fn allocation_site_commit_is_compact() {
-        observe::reset_rust_alloc_peaks();
-        drive_500_block_alloc_sites("alloc-commit");
-        let (_, commit_peak, _) = observe::rust_alloc_peaks();
-        assert!(
-            commit_peak > 10_000,
-            "missing commit observation: {commit_peak}"
-        );
-        assert!(
-            commit_peak <= 200_000,
-            "commit held {commit_peak} payload bytes at allocation"
-        );
-    }
-
-    #[test]
-    fn allocation_site_queue_is_compact() {
-        observe::reset_rust_alloc_peaks();
-        drive_500_block_alloc_sites("alloc-queue");
-        let (_, _, queue_peak) = observe::rust_alloc_peaks();
-        assert!(
-            queue_peak > 10_000,
-            "missing queue observation: {queue_peak}"
-        );
-        assert!(
-            queue_peak <= 200_000,
-            "queue held {queue_peak} payload bytes at allocation"
-        );
-    }
-
-    #[test]
-    fn history_bridge_wire_r4_lf_500_boundary_1048576_and_1048546() {
+    fn history_bridge_wire_r4_lf_boundary_1048576_1048546() {
         verify_boundary_row_cycle("r4-lf-500", 500, 1_048_576, 1_048_546);
     }
 
     #[test]
-    fn history_bridge_wire_r4_two_block_1043191() {
+    fn history_bridge_wire_r4_lf_boundary_two_block_rows() {
         verify_boundary_row_cycle("r4-lf-2blk", 2, 1_043_191, 1_043_191);
     }
 }

@@ -178,7 +178,8 @@ impl TurnBudget {
 
 #[cfg(test)]
 pub(super) mod observe {
-    use core::cell::RefCell;
+    use core::cell::{Cell, RefCell};
+    use core::marker::PhantomData;
     use std::collections::BTreeMap;
 
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -213,6 +214,7 @@ pub(super) mod observe {
         static BY_SEAT: RefCell<BTreeMap<String, ObservedTurnBytes>> = const { RefCell::new(BTreeMap::new()) };
         static POST_READ_HOOK: RefCell<Option<PostReadHook>> = const { RefCell::new(None) };
         static STAGE_RETAINED: RefCell<(usize, usize)> = const { RefCell::new((0, 0)) };
+        static TRACK_PEAKS: Cell<bool> = const { Cell::new(false) };
         static RUST_HISTORY_PEAKS: RefCell<(usize, usize, usize)> = const { RefCell::new((0, 0, 0)) };
         static RUST_ALLOC_PEAKS: RefCell<(usize, usize, usize)> = const { RefCell::new((0, 0, 0)) };
     }
@@ -318,6 +320,23 @@ pub(super) mod observe {
 
     pub(in super::super) fn stage_retained_snapshot() -> (usize, usize) {
         STAGE_RETAINED.with(|cell| *cell.borrow())
+    }
+
+    pub(in super::super) fn track_rust_peaks() -> impl Drop {
+        struct Tracking(PhantomData<*const ()>);
+
+        impl Drop for Tracking {
+            fn drop(&mut self) {
+                TRACK_PEAKS.set(false);
+            }
+        }
+
+        assert!(!TRACK_PEAKS.replace(true));
+        Tracking(PhantomData)
+    }
+
+    pub(in super::super) fn tracking_rust_peaks() -> bool {
+        TRACK_PEAKS.get()
     }
 
     pub(in super::super) fn reset_rust_history_peaks() {

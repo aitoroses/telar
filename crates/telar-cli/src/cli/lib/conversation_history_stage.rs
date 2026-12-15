@@ -116,7 +116,7 @@ pub(super) type CommittedChunk = (ChunkLines, Vec<Arc<CompactHistoryItem>>);
 impl ReducedChunk {
     pub(super) fn commit_index(self, index: &mut HistoryIndex) -> Option<CommittedChunk> {
         #[cfg(test)]
-        {
+        if observe::tracking_rust_peaks() {
             let mut before = ArcByteTracker::new();
             before.add_reduced_chunk(&self);
             observe::record_rust_commit_peak(index.meta_bytes.saturating_add(before.total()));
@@ -131,6 +131,15 @@ impl ReducedChunk {
                 legacy: self.item_delta,
             },
         )?;
+        #[cfg(test)]
+        if observe::tracking_rust_peaks() {
+            let mut after = ArcByteTracker::new();
+            after.add_index(index);
+            for item in &self.changes {
+                after.add_item(item);
+            }
+            observe::record_rust_commit_peak(after.total());
+        }
         Some((self.cl, self.changes))
     }
 }
@@ -888,7 +897,7 @@ pub(super) fn finalize_pulled_items(
         }));
     }
     #[cfg(test)]
-    {
+    if observe::tracking_rust_peaks() {
         let mut tracker = ArcByteTracker::new();
         for item in &out {
             tracker.add_item(item);
