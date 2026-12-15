@@ -307,10 +307,16 @@ fn check_live_rows(
     target_leaves: &BTreeSet<Ident>,
 ) -> Checked<LiveLeaves> {
     let (mut all, mut missing) = (BTreeSet::new(), BTreeSet::new());
+    let pending_rows: BTreeSet<usize> = state
+        .pending
+        .iter()
+        .flat_map(|p| &p.paths)
+        .filter_map(|p| state.row(p).ok())
+        .collect();
     for other in live_rows(state, rows) {
         let row = state.paths.get(other).ok_or(Deferred("row vanished"))?;
         if !is_established(row) {
-            if check == Check::Exclusive {
+            if check == Check::Exclusive || pending_rows.contains(&other) {
                 return Err(Deferred("an active reservation has an unestablished leaf"));
             }
             continue;
@@ -338,11 +344,7 @@ fn check_live_rows(
 
 fn check_containment(walks: Vec<Walk>, live: &LiveLeaves) -> Checked<()> {
     for seen in walks {
-        let crosses = seen
-            .above
-            .iter()
-            .chain(&seen.chain)
-            .any(|id| live.all.contains(id));
+        let crosses = seen.chain.iter().any(|id| live.all.contains(id));
         if crosses {
             return Err(Deferred("a requested path lies under a reserved directory"));
         }
