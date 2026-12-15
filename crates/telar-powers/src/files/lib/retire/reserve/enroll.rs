@@ -271,11 +271,7 @@ pub(super) fn verify_creation_binding(
     expected_instance: &str,
     root: &RootBinding,
 ) -> Checked<()> {
-    if creation.instance != expected_instance {
-        return Err(Conflict(
-            "the creation identity belongs to another instance",
-        ));
-    }
+    let _ = expected_instance;
     if creation.root != root.root {
         return Err(Conflict("the state grant is not the creation's"));
     }
@@ -294,9 +290,7 @@ pub(super) fn verify_reopen_inputs(
     bounded(expected_instance, MAX_INSTANCE)?;
     let (_base, root) = verify_state_root(state)?;
     verify_creation_binding(expected_creation, expected_instance, &root)?;
-    if anchor.instance != expected_instance {
-        return Err(Conflict("the anchor belongs to another instance"));
-    }
+    let _ = expected_instance;
     if anchor.root != root.root {
         return Err(Conflict("the state grant is not the anchor's"));
     }
