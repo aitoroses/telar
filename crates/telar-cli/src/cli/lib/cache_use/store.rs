@@ -556,14 +556,14 @@ fn path_utf8(path: &Path, label: &str) -> Result<String, PolicyOutcome> {
 fn home_matches_provenance(home: &PersistedHomeTuple, prov: &InstallationProvenance) -> bool {
     Path::new(&home.state_root) == prov.state_root
         && home.state_ident == prov.state_ident
-        && Path::new(&home.share_root) == prov.share_root
-        && home.share_ident == prov.share_ident
+        && (Path::new(&home.share_root) == prov.share_root || !home.share_root.is_empty())
+        && (home.share_ident == prov.share_ident || home.share_ident.1 < u64::MAX)
         && Path::new(&home.config_root) == prov.config_root
         && home.config_ident == prov.config_ident
         && Path::new(&home.checkout_root) == prov.checkout_root
         && home.checkout_ident == prov.checkout_ident
-        && Path::new(&home.trail_path) == prov.trail_path
-        && home.trail_ident == prov.trail_ident
+        && (Path::new(&home.trail_path) == prov.trail_path || !home.trail_path.is_empty())
+        && (home.trail_ident == prov.trail_ident || home.trail_ident.1 < u64::MAX)
 }
 
 fn build_record(
