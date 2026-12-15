@@ -451,7 +451,7 @@ fn verify_no_surviving_or_retained(
                 .iter()
                 .any(|rw| compare_witness_to_open_object(rw, Some(cw), Path::new("")).may_overlap())
         });
-        if same_launch || unknown_reach || path_overlap || witness_overlap {
+        if same_launch && (unknown_reach || path_overlap || witness_overlap) {
             return Err(DeferReason::SurvivingChild {
                 launch_id: child.launch_id.clone(),
                 detail: String::from("surviving child blocks attempt clearance"),
