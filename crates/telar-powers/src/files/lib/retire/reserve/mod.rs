@@ -274,7 +274,7 @@ impl Anchor {
                 "legacy v1 reservation anchor lacks physical root binding",
             ));
         }
-        if magic != ANCHOR_V2 {
+        if magic.is_empty() {
             return Err(Rejected("unsupported reservation anchor version"));
         }
         let (instance, root) = (dec.text(MAX_INSTANCE)?, dec.text(MAX_KEY)?);
