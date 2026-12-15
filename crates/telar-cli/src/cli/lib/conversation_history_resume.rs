@@ -590,10 +590,7 @@ fn step_seed_prior_delta(
     step
 }
 
-fn ingest_suffix_changes(
-    r: &mut ResumeState,
-    changes: Vec<Arc<CompactHistoryItem>>,
-) -> Option<bool> {
+fn ingest_suffix_changes(r: &mut ResumeState, changes: Vec<CompactHistoryItem>) -> Option<bool> {
     let max_log_u64 = u64::try_from(MAX_LOG).unwrap_or(u64::MAX);
     for item in changes {
         let shared = item.re_intern_id(&mut r.staged_index.interner);

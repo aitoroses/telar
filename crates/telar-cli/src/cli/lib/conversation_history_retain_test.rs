@@ -21,8 +21,8 @@ impl ArcByteTracker {
         }
     }
 
-    pub(super) fn add_arc(&mut self, s: &Arc<str>) {
-        let addr = Arc::as_ptr(s).cast::<()>().addr();
+    pub(super) fn add_str(&mut self, s: &str) {
+        let addr = s.as_ptr().addr();
         if self.seen.insert(addr) {
             self.total = self.total.saturating_add(s.len());
         }
@@ -33,14 +33,14 @@ impl ArcByteTracker {
     }
 
     pub(super) fn add_item(&mut self, item: &CompactHistoryItem) {
-        self.add_arc(item.id.anchor_arc());
-        self.add_arc(&item.text);
+        self.add_str(item.id.anchor_arc());
+        self.add_str(&item.text);
         self.add_raw(32);
     }
 
     pub(super) fn add_index(&mut self, index: &HistoryIndex) {
         for s in index.interner.iter() {
-            self.add_arc(s);
+            self.add_str(s);
         }
         for s in &index.seen {
             self.add_raw(s.len());
@@ -49,15 +49,15 @@ impl ArcByteTracker {
             self.add_raw(k.len().saturating_add(v.len()));
         }
         for (k, m) in &index.items {
-            self.add_arc(k.anchor_arc());
-            self.add_arc(&m.owner);
+            self.add_str(k.anchor_arc());
+            self.add_str(&m.owner);
             self.add_raw(m.hash.len().saturating_add(16));
         }
     }
 
     pub(super) fn add_reduced_chunk(&mut self, red: &ReducedChunk) {
         for s in &red.str_pool {
-            self.add_arc(s);
+            self.add_str(s);
         }
         self.add_raw(delta_retained_bytes(
             &red.seen_delta,
@@ -82,7 +82,7 @@ pub(super) fn str_slice_bytes(list: &[String]) -> usize {
 pub(super) fn arc_pool_bytes(list: &[Arc<str>]) -> usize {
     let mut t = ArcByteTracker::new();
     for s in list {
-        t.add_arc(s);
+        t.add_str(s);
     }
     t.total()
 }
@@ -132,10 +132,10 @@ pub(super) fn pull_items_retained_bytes(
 ) -> usize {
     let mut t = ArcByteTracker::new();
     for s in str_pool {
-        t.add_arc(s);
+        t.add_str(s);
     }
     for b in items.iter().flatten() {
-        t.add_arc(b.id.anchor_arc());
+        t.add_str(b.id.anchor_arc());
         t.add_raw(b.text.len().saturating_add(32));
     }
     t.total()
@@ -261,7 +261,7 @@ impl Stream {
             tracker.add_item(item);
         }
         for (id, _) in &self.log {
-            tracker.add_arc(id.anchor_arc());
+            tracker.add_str(id.anchor_arc());
             tracker.add_raw(16);
         }
         for (_, item) in &self.pending {
@@ -287,4 +287,25 @@ impl Stream {
             .saturating_add(page_b)
             .saturating_add(phase_retained_bytes(&self.phase))
     }
+}
+
+#[test]
+fn live_peak_ledger_transfers_pull_text_to_the_final_item() {
+    use super::conversation_history_stage::{apply_pull_chunk, finalize_pulled_items};
+    use serde_json::json;
+    let raw = json!({
+        "index": 0, "role": "user", "id": "user:u:one:0",
+        "order": 0, "revision": 0, "complete": true,
+        "text": "x".repeat(220_000)
+    });
+    let wire = raw["text"].as_str().unwrap().as_ptr();
+    let mut slots = vec![None];
+    apply_pull_chunk(&mut slots, raw, &[]).unwrap();
+    let assembled = slots[0].as_ref().unwrap().text.as_ptr();
+    let sealed = finalize_pulled_items(slots).unwrap();
+    assert_eq!(sealed[0].text.len(), 220_000);
+    assert_eq!(
+        (wire == assembled, assembled == sealed[0].text.as_ptr()),
+        (true, true)
+    );
 }

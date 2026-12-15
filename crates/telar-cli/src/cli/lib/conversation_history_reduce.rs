@@ -925,13 +925,13 @@ impl ChunkReducerPass {
         else {
             return self.fail_and_close(world, (budget, metrics));
         };
-        self.apply_pull_reply(world, &out, max_bytes, (budget, metrics))
+        self.apply_pull_reply(world, out, max_bytes, (budget, metrics))
     }
 
     fn apply_pull_reply(
         &mut self,
         world: &mut InstallationWorld,
-        out: &Value,
+        mut out: Value,
         max_bytes: usize,
         (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     ) -> StepTick {
@@ -941,7 +941,7 @@ impl ChunkReducerPass {
         let Some(done) = out.get("done").and_then(Value::as_bool) else {
             return self.fail_and_close(world, (budget, metrics));
         };
-        let Some(chunks) = out.get("chunks").and_then(Value::as_array) else {
+        let Some(chunks) = out.get_mut("chunks").and_then(Value::as_array_mut) else {
             return self.fail_and_close(world, (budget, metrics));
         };
         if !done && chunks.is_empty() {
@@ -953,7 +953,7 @@ impl ChunkReducerPass {
         else {
             return self.fail_and_close(world, (budget, metrics));
         };
-        for raw in chunks {
+        for raw in chunks.drain(..) {
             if apply_pull_chunk(items, raw, str_pool).is_none() {
                 return self.fail_and_close(world, (budget, metrics));
             }
