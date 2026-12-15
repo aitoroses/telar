@@ -158,6 +158,61 @@ mod tests {
         )
     }
 
+    #[derive(Copy, Clone)]
+    enum FirstRevision {
+        BeforeRelease,
+        AfterRelease,
+    }
+
+    fn verify_replacement_resume(first: FirstRevision) {
+        let pre_disconnect = matches!(first, FirstRevision::BeforeRelease);
+        let root = scratch("real-reconnect-overlap").unwrap();
+        let (routes, _) = install_acp_routes(&root);
+        let tdir = root.join("transcripts");
+        fs::create_dir_all(&tdir).unwrap();
+        let cwd = tdir.display().to_string();
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
+        let path = tdir.join("resume.jsonl");
+        fs::write(&path, "").unwrap();
+        let b = binding("s-replace", "g1");
+        route(&routes, (&b.seat, "g1"), (&cwd, &path));
+        let (_, cursor) = collect_snapshot(&mut hist, &b, StreamOwner(1), "r-open").unwrap();
+        if !pre_disconnect {
+            hist.release(&b, StreamOwner(1));
+        }
+        append_str(
+            &path,
+            &blocks_row(&cwd, "u-r", Some("m-r"), 1, &"a".repeat(280_000)),
+        );
+        if pre_disconnect {
+            hist.inject_dirty_for_test(&b);
+            let got = drain_live_upserts(&mut hist, &b, StreamOwner(1), 1);
+            assert_eq!(got.len(), 1);
+            hist.release(&b, StreamOwner(1));
+        }
+        let text = "b".repeat(280_000);
+        append_str(&path, &blocks_row(&cwd, "u-r", Some("m-r"), 1, &text));
+        let p = drain_page(&mut hist, &b, StreamOwner(2), "r-res", Some(&cursor)).unwrap();
+        assert_eq!(
+            p.cursor["epoch"], cursor["epoch"],
+            "unnecessary fallback pre_disconnect={pre_disconnect}, cursor={cursor} after={}",
+            p.cursor
+        );
+        assert!(p.complete);
+        assert_eq!(p.items.len(), 1);
+        assert_eq!(p.items[0]["revision"], json!(1));
+        assert_eq!(p.items[0]["text"], json!(format!("{text}-0")));
+        assert_eq!(p.cursor["offset"], json!(2));
+    }
+    #[test]
+    fn history_batch_reference_split_resume_overlap_single_suffix() {
+        verify_replacement_resume(FirstRevision::AfterRelease);
+    }
+    #[test]
+    fn history_batch_reference_split_resume_overlap_prior() {
+        verify_replacement_resume(FirstRevision::BeforeRelease);
+    }
+
     fn append_str(path: &Path, data: &str) {
         let mut f = OpenOptions::new().append(true).open(path).unwrap();
         f.write_all(data.as_bytes()).unwrap();

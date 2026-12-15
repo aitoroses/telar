@@ -521,6 +521,7 @@ impl Stream {
             self.route.cwd.as_str(),
         );
         let open_retire = OpenRetire {
+            window: None,
             items: &mut self.items,
             retired: &mut o.retired_orders,
         };

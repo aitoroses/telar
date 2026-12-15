@@ -10,21 +10,21 @@ use super::conversation_history_compact::{
 use super::conversation_history_index::{
     AliasDelta, ChunkLines, ChunkStep, HistoryIndex, HistoryMetrics, IncompleteRecheck, LineSpill,
     MAX_BYTES, MAX_CHUNK_KEYS, MAX_KEY_BYTES, PageEnd, StampCheck, VerifyOutcome, VerifyPass,
-    read_chunk_step,
+    json_u64, read_chunk_step,
 };
 use super::conversation_history_reduce::ChunkReducerPass;
 use super::conversation_history_resume::ResumeState;
 use super::conversation_history_stage::{
-    InputEdge, ItemsBatch, ItemsPick, MIN_LARGE_KEY_ROOM, MIN_PAGE_ROOM, RESP_WIRE_OVERHEAD,
-    ReduceBatch, ReduceDelta, ReducePick, RouteMeta, StagePick, base_req_bytes,
-    call_staged_bounded, clamp_req_max_bytes, exact_req_cap, json_str_utf8_bytes,
+    AccumDelta, InputEdge, ItemsBatch, ItemsPick, MIN_LARGE_KEY_ROOM, MIN_PAGE_ROOM,
+    RESP_WIRE_OVERHEAD, ReduceBatch, ReduceDelta, ReduceLimits, ReducePick, RouteMeta, StagePick,
+    base_req_bytes, call_staged_bounded, clamp_req_max_bytes, exact_req_cap, json_str_utf8_bytes,
     json_value_utf8_bytes, pack_str_batch, pick_stage_span_from_rest, record_js_digest_metrics,
     split_caps,
 };
 use super::conversation_history_state::Stream;
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
-use super::conversation_page_writer::{EnvelopeUse, PageBuilder};
+use super::conversation_page_writer::{EnvelopeUse, PageBuilder, SnapshotEnvelope};
 use super::runner_impl::InstallationWorld;
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -32,7 +32,56 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use telar_powers::files::{FileIdentity, FileStamp};
 
+pub(super) fn reply_limits(
+    mut limits: ReduceLimits,
+    out: &Value,
+    (open, delta, pools): (Option<&OpenRetire<'_>>, &AccumDelta, PoolRef<'_>),
+) -> ReduceLimits {
+    let count = out.get("changeCount").and_then(json_u64).unwrap_or(0);
+    if count <= u64::try_from(limits.max_changes).unwrap_or(0)
+        && let Some(window) = open.and_then(|o| o.window.as_ref())
+    {
+        limits.max_change_bytes = window.remaining(delta, pools, count).unwrap_or(0);
+    }
+    limits
+}
+
+pub(super) struct ResumeWindow<'a> {
+    pub(super) previous: &'a BTreeMap<usize, Vec<u8>>,
+    pub(super) sent: u64,
+    pub(super) frame: &'a SnapshotEnvelope,
+}
+
+impl ResumeWindow<'_> {
+    fn remaining(&self, delta: &AccumDelta, pools: PoolRef<'_>, count: u64) -> Option<usize> {
+        let mut changed = BTreeSet::new();
+        let mut room = self
+            .frame
+            .max_body_len(self.sent.checked_add(count)?, PageEnd::Complete);
+        for d in &delta.item_delta_compact {
+            if changed.insert(usize::try_from(d.order).ok()?) {
+                let id = CompactItemId::from_compact_ref(d.item_ref, pools.0, pools.1)?;
+                let anchor = id.anchor_arc();
+                let escaped = id
+                    .expanded_len()
+                    .saturating_sub(anchor.len())
+                    .saturating_add(json_str_utf8_bytes(anchor));
+                room = room.saturating_sub(escaped);
+            }
+        }
+        let mut items = changed.len();
+        for (ord, body) in self.previous {
+            if !changed.contains(ord) {
+                room = room.saturating_sub(body.len());
+                items = items.saturating_add(1);
+            }
+        }
+        Some(room.saturating_sub(items.saturating_sub(1)))
+    }
+}
+
 pub(super) struct OpenRetire<'a> {
+    pub(super) window: Option<ResumeWindow<'a>>,
     pub(super) items: &'a mut [Arc<CompactHistoryItem>],
     pub(super) retired: &'a mut BTreeSet<usize>,
 }

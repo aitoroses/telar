@@ -789,29 +789,22 @@ const readReducerOutput = (phase: HistoryReducerReq["phase"], out: unknown): unk
   }
   if (out["done"] === false) {
     const hashedBytes = out["hashedBytes"];
-    const seenDelta =
-      Object.hasOwn(out, "seenDelta") && out["seenDelta"] !== undefined
-        ? readStrList(out["seenDelta"])
-        : undefined;
-    const aliasDelta =
-      Object.hasOwn(out, "aliasDelta") && out["aliasDelta"] !== undefined
-        ? readStrMap(out["aliasDelta"])
-        : undefined;
+    const seenDelta = readOptStrList(out, "seenDelta");
+    const hasAlias = Object.hasOwn(out, "aliasDelta") && out["aliasDelta"] !== undefined;
+    const aliasDelta = hasAlias ? readStrMap(out["aliasDelta"]) : undefined;
     const aliasDeltaCompact = readOptAliasDeltaCompact(out, "aliasDeltaCompact");
-    const itemDelta =
-      Object.hasOwn(out, "itemDelta") && out["itemDelta"] !== undefined
-        ? readItemMetaMap(out["itemDelta"])
-        : undefined;
+    const hasItem = Object.hasOwn(out, "itemDelta") && out["itemDelta"] !== undefined;
+    const itemDelta = hasItem ? readItemMetaMap(out["itemDelta"]) : undefined;
     const deltaPool = readOptStrList(out, "deltaPool");
     const itemDeltaCompact = readOptCompactMetaList(out, "itemDeltaCompact");
     if (
       !isSafeCount(hashedBytes) ||
+      seenDelta === null ||
       aliasDeltaCompact === null ||
       deltaPool === null ||
       itemDeltaCompact === null ||
-      (Object.hasOwn(out, "seenDelta") && out["seenDelta"] !== undefined && !seenDelta) ||
-      (Object.hasOwn(out, "aliasDelta") && out["aliasDelta"] !== undefined && !aliasDelta) ||
-      (Object.hasOwn(out, "itemDelta") && out["itemDelta"] !== undefined && !itemDelta)
+      (hasAlias && !aliasDelta) ||
+      (hasItem && !itemDelta)
     )
       return undefined;
     return Object.freeze({
@@ -835,9 +828,9 @@ const readReducerOutput = (phase: HistoryReducerReq["phase"], out: unknown): unk
   const deltaPool = readOptStrList(out, "deltaPool");
   const itemDeltaCompact = readOptCompactMetaList(out, "itemDeltaCompact");
   const changes = readConversationChanges(out["changes"]);
-  const hasHashed = Object.hasOwn(out, "hashedBytes") && out["hashedBytes"] !== undefined;
-  const hasCount = Object.hasOwn(out, "changeCount") && out["changeCount"] !== undefined;
-  const hasChangeBytes = Object.hasOwn(out, "changeBytes") && out["changeBytes"] !== undefined;
+  const hashedBytes = readOptCount(out, "hashedBytes");
+  const changeCount = readOptCount(out, "changeCount");
+  const changeBytes = readOptCount(out, "changeBytes");
   if (
     !isSafeCount(line) ||
     !isSafeCount(nextOrder) ||
@@ -848,15 +841,15 @@ const readReducerOutput = (phase: HistoryReducerReq["phase"], out: unknown): unk
     deltaPool === null ||
     itemDeltaCompact === null ||
     !changes ||
-    (hasHashed && !isSafeCount(out["hashedBytes"])) ||
-    (hasCount && !isSafeCount(out["changeCount"])) ||
-    (hasChangeBytes && !isSafeCount(out["changeBytes"]))
+    hashedBytes === null ||
+    changeCount === null ||
+    changeBytes === null
   )
     return undefined;
   return Object.freeze({
     phase: "reduce",
     ...(out["done"] === true ? { done: true } : {}),
-    ...(typeof out["hashedBytes"] === "number" ? { hashedBytes: out["hashedBytes"] } : {}),
+    ...(hashedBytes === undefined ? {} : { hashedBytes }),
     line,
     nextOrder,
     seenDelta,
@@ -866,8 +859,8 @@ const readReducerOutput = (phase: HistoryReducerReq["phase"], out: unknown): unk
     ...(deltaPool === undefined ? {} : { deltaPool }),
     ...(itemDeltaCompact === undefined ? {} : { itemDeltaCompact }),
     changes,
-    ...(typeof out["changeCount"] === "number" ? { changeCount: out["changeCount"] } : {}),
-    ...(typeof out["changeBytes"] === "number" ? { changeBytes: out["changeBytes"] } : {}),
+    ...(changeCount === undefined ? {} : { changeCount }),
+    ...(changeBytes === undefined ? {} : { changeBytes }),
   });
 };
 const projectHistory = <C>(

@@ -2,8 +2,9 @@ use super::attach_transcript::RangeRead;
 use super::conversation_auth::Binding;
 use super::conversation_budget::TurnBudget;
 use super::conversation_history_batch::{
-    DeferredSuffix, OpenRetire, all_retired_replaced, assemble_resume_page, compute_seed_orders,
-    fold_compact_items_filtered, fold_item_ids, read_or_take_deferred, validate_fold_item_ids,
+    DeferredSuffix, OpenRetire, ResumeWindow, all_retired_replaced, assemble_resume_page,
+    compute_seed_orders, fold_compact_items_filtered, fold_item_ids, read_or_take_deferred,
+    validate_fold_item_ids,
 };
 use super::conversation_history_compact::{
     CompactHistoryItem, CompactItemId, fold_one_compact_item, validate_fold_compact_items,
@@ -419,6 +420,7 @@ fn step_resume_prefix_reduce(
         s.route.cwd.as_str(),
     );
     let open_retire = OpenRetire {
+        window: None,
         items: &mut r.staged_items,
         retired: &mut r.retired_orders,
     };
@@ -708,7 +710,15 @@ fn step_resume_suffix_reduce(
         s.route.session.as_str(),
         s.route.cwd.as_str(),
     );
+    let Some(frame) = r.env.as_ref() else {
+        return SuffixStep::Failed;
+    };
     let open_retire = OpenRetire {
+        window: Some(ResumeWindow {
+            previous: &r.delta_encoded,
+            sent: r.staged_sent,
+            frame,
+        }),
         items: &mut r.staged_items,
         retired: &mut r.retired_orders,
     };
@@ -779,7 +789,7 @@ fn step_resume_suffix(
             let limits = ReduceLimits {
                 item_max_changes: None,
                 max_changes: MAX_LOG.saturating_sub(used_log),
-                max_change_bytes: PAGE_BYTES.saturating_sub(r.delta_total_bytes),
+                max_change_bytes: PAGE_BYTES,
             };
             let pass = ChunkReducerPass::new(
                 *cl,

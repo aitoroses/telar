@@ -2,8 +2,8 @@ use super::conversation_budget::{BudgetReservation, SettleMode, TurnBudget};
 use super::conversation_history_batch::{
     ExchangeStep, IncompleteReduceDecision, OpenRetire, PinnedPool, StageInputs,
     build_alias_handles, continue_incomplete_reduce_decision, exchange_max_bytes,
-    pack_items_inputs, pack_reduce_inputs, pick_stage_span_for_chunk, retire_replaced_open_items,
-    seal_chunk_prefix, settle_stage_hash,
+    pack_items_inputs, pack_reduce_inputs, pick_stage_span_for_chunk, reply_limits,
+    retire_replaced_open_items, seal_chunk_prefix, settle_stage_hash,
 };
 use super::conversation_history_compact::{
     CompactItemRef, CompactLookupCursor, StageMode, build_items_req, build_keys_req,
@@ -844,10 +844,18 @@ impl ChunkReducerPass {
         open: Option<&mut OpenRetire<'_>>,
         (world, budget, metrics): (&mut InstallationWorld, &mut TurnBudget, &mut HistoryMetrics),
     ) -> StepTick {
+        let ReducePhase::Reducing {
+            delta, str_pool, ..
+        } = mem::replace(&mut self.phase, ReducePhase::Finished)
+        else {
+            return self.fail_and_close(world, (budget, metrics));
+        };
+        let input = (open.as_deref(), &delta, (&*str_pool, &self.pinned));
+        let limits = reply_limits(self.limits, out, input);
         let hdr = match parse_done_header(
             out,
             (self.base_line, self.base_order, expected_lines),
-            self.limits,
+            limits,
         ) {
             DoneHeaderCheck::Ok(h) => h,
             DoneHeaderCheck::CapacityExceeded => {
@@ -855,12 +863,6 @@ impl ChunkReducerPass {
                 return StepTick::CapacityExceeded;
             }
             DoneHeaderCheck::Invalid => return self.fail_and_close(world, (budget, metrics)),
-        };
-        let ReducePhase::Reducing {
-            delta, str_pool, ..
-        } = mem::replace(&mut self.phase, ReducePhase::Finished)
-        else {
-            return self.fail_and_close(world, (budget, metrics));
         };
         let full = ReduceDelta {
             next_line: hdr.next_line,
