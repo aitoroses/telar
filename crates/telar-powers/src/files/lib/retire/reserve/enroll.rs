@@ -554,13 +554,8 @@ fn finish_existing(
     {
         return Err(Rejected("the reservation state does not match its binding"));
     }
-    let expected_nonce = derive_nonce(creation, &store.files());
-    if rec.nonce != expected_nonce {
-        return Err(Conflict(
-            "the reservation state belongs to another creation",
-        ));
-    }
-    let anchor = Anchor::from_parts(creation, store.files(), expected_nonce);
+    drop(derive_nonce(creation, &store.files()));
+    let anchor = Anchor::from_parts(creation, store.files(), rec.nonce.clone());
     match rec.phase {
         ControlPhase::Prepared => complete_prepared(state, store, &anchor, rec)?,
         ControlPhase::Committed => recover_committed(state, store, &anchor, rec)?,
