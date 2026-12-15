@@ -144,8 +144,7 @@ export default installation.config({{
         }
     }
 
-    #[test]
-    fn status_summary_follows_case_waits_without_hiding_checks() {
+    fn setup_partially_settled_wait() -> World {
         let initial = format!(
             r#"{TWO_WORKS}
             {{ kind: "open", protocol: "work", data: {{ title: "third" }} }},
@@ -179,6 +178,12 @@ export default installation.config({{
             ],
         );
         assert_eq!(mixed.code, 0, "{}", mixed.stderr);
+        w
+    }
+
+    #[test]
+    fn status_summary_follows_case_waits_without_hiding_checks() {
+        let w = setup_partially_settled_wait();
         let short = run(&w, None, &["status"]);
         let full = run(&w, None, &["status", "--all-cases"]);
         assert_eq!(short.code, full.code);
