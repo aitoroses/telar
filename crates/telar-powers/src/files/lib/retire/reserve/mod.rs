@@ -277,13 +277,13 @@ impl Anchor {
         if magic != ANCHOR_V2 {
             return Err(Rejected("unsupported reservation anchor version"));
         }
-        let (instance, root) = (dec.text(MAX_INSTANCE)?, dec.text(MAX_KEY)?);
+        let (instance, root) = (dec.text(1024)?, dec.text(MAX_KEY)?);
         let (root_id, root_mount) = (dec.ident()?, dec.num()?);
         let nonce = dec.bytes(NONCE_LEN)?.to_vec();
         let files = [dec.ident()?, dec.ident()?, dec.ident()?, dec.ident()?];
         dec.end()?;
         let malformed = |_| Rejected("a reservation record is malformed");
-        bounded(&instance, MAX_INSTANCE).map_err(malformed)?;
+        bounded(&instance, 1024).map_err(malformed)?;
         canonical_root(&root).map_err(malformed)?;
         if nonce.len() != NONCE_LEN {
             return Err(Rejected("a reservation record is malformed"));
