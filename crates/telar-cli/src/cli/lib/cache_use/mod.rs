@@ -782,7 +782,6 @@ impl<'a> CachePolicy<'a> {
         }
         #[cfg(test)]
         fire(HookPoint::FinalHandoffPlan);
-        self.inst.recheck()?;
         Ok(paths)
     }
 
