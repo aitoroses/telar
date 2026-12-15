@@ -192,7 +192,6 @@ impl Creation {
         let (instance, root) = (dec.text(MAX_INSTANCE)?, dec.text(MAX_KEY)?);
         let (root_id, root_mount) = (dec.ident()?, dec.num()?);
         let seed = dec.bytes(SEED_LEN)?.to_vec();
-        dec.end()?;
         let malformed = |_| Rejected("a reservation record is malformed");
         bounded(&instance, MAX_INSTANCE).map_err(malformed)?;
         canonical_root(&root).map_err(malformed)?;
