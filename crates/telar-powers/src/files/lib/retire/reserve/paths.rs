@@ -290,6 +290,9 @@ pub(super) fn establish(state: &mut State, rows: &[usize], check: Check) -> Chec
             row.chain = prev;
         }
     }
+    if check == Check::Exclusive && walks.iter().any(|w| w.leaf.is_none()) {
+        return Err(Deferred("a handoff path is not established"));
+    }
     if check != Check::Guard {
         let live = check_live_rows(state, rows, check, &target_leaves)?;
         check_containment(walks, &live)?;
@@ -300,7 +303,7 @@ pub(super) fn establish(state: &mut State, rows: &[usize], check: Check) -> Chec
 fn check_live_rows(
     state: &State,
     rows: &[usize],
-    check: Check,
+    _check: Check,
     target_leaves: &BTreeSet<Ident>,
 ) -> Checked<LiveLeaves> {
     let (mut all, mut missing) = (BTreeSet::new(), BTreeSet::new());
@@ -313,7 +316,7 @@ fn check_live_rows(
     for other in live_rows(state, rows) {
         let row = state.paths.get(other).ok_or(Deferred("row vanished"))?;
         if !is_established(row) {
-            if check == Check::Exclusive || pending_rows.contains(&other) {
+            if pending_rows.contains(&other) {
                 return Err(Deferred("an active reservation has an unestablished leaf"));
             }
             continue;
