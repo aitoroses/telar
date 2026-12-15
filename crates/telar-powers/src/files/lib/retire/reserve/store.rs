@@ -144,7 +144,6 @@ fn begin_locked(owner: &Reservations, store: LockedStore) -> Checked<Txn> {
         return Err(Rejected("the reservation state is not committed"));
     }
     let state = store.validate_committed(&owner.anchor, &rec)?;
-    store.recheck(&owner.state, &rec.raw)?;
     Ok(Txn {
         dir: store.dir,
         mount: store.root.mount,
