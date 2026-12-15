@@ -245,7 +245,15 @@ pub(super) fn open_ready_for_operation(
         LoadedEnrollment::Unmanaged => Err(PolicyOutcome::Deferred(
             DeferReason::EnrolledStateChanged(String::from("reservations store is not enrolled")),
         )),
-        LoadedEnrollment::Creating { .. } | LoadedEnrollment::PendingBaseline { .. } => {
+        LoadedEnrollment::PendingBaseline {
+            creation,
+            anchor,
+            reservations,
+        } => Ok(ReadyStore {
+            reservations,
+            receipt: EnrollmentReceipt::from_parts(inst.instance(), &creation, &anchor),
+        }),
+        LoadedEnrollment::Creating { .. } => {
             Err(PolicyOutcome::Deferred(DeferReason::EnrollmentUnvalidated(
                 String::from("enrollment baseline revalidation has not completed"),
             )))
