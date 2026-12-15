@@ -2,7 +2,7 @@
 mod tests {
     use crate::acp_runtime::tests::write_fake_acp;
     use crate::attach::tests::{
-        FifoGuard, acp_turns, attach_cfg, combined_out, hold_file_path, mkfifo, read_fifo_signal,
+        acp_turns, attach_cfg, combined_out, hold_file_path, mkfifo, wait_for_attach,
         write_fake_resume,
     };
     use crate::attach_conversation::tests::{CHAT, TERMINAL, methods};
@@ -206,8 +206,7 @@ mod tests {
                     .unwrap();
                 assert!(out.status.success(), "{}", combined_out(&out));
             });
-            let guard = FifoGuard(rig.release.clone());
-            read_fifo_signal(&rig.enter);
+            let guard = wait_for_attach(&rig.enter, &rig.release);
             let held = ui.next_activity("held");
             assert!(held.get("attemptId").is_none(), "{held}");
             append(
