@@ -127,12 +127,19 @@ mod tests {
         assert!(Reservations::reopen(&p, "inst-a", &creation, &anchor).is_ok());
     }
 
-    #[test]
-    fn bind_renamed_same_physical_root_rejects_grant_spelling_mismatch_on_resume_and_reopen() {
-        let holder = scratch("enroll-bind-rename-root").unwrap();
+    struct RenamedRootFixture {
+        _holder: Scratch,
+        root_a: PathBuf,
+        root_b: PathBuf,
+        creation_a: Creation,
+        anchor_a: Anchor,
+        before: Option<Listing>,
+    }
+
+    fn setup_renamed_root(tag: &str) -> RenamedRootFixture {
+        let holder = scratch(tag).unwrap();
         let root_a = holder.join("root-a");
         let root_b = holder.join("root-b");
-        let aside = holder.join("reserve-aside");
         fs::create_dir(&root_a).unwrap();
         let orig_ino = fs::metadata(&root_a).unwrap().ino();
         let fresh_a = Reservations::prepare(&power(&root_a), "inst-a").unwrap();
@@ -146,45 +153,131 @@ mod tests {
         let before = listing(&root_a);
         fs::rename(&root_a, &root_b).unwrap();
         assert_eq!(fs::metadata(&root_b).unwrap().ino(), orig_ino);
-        assert!(matches!(
-            Reservations::enroll(&power(&root_b), "inst-a", Enrollment::resume(&creation_a)),
-            Err(RetireError::Conflict(msg)) if msg.contains("state grant is not the creation's")
-        ));
-        assert!(matches!(
-            Reservations::reopen(&power(&root_b), "inst-a", &creation_a, &anchor_a),
-            Err(RetireError::Conflict(msg)) if msg.contains("state grant is not the creation's")
-        ));
-        fs::rename(root_b.join("reserve"), &aside).unwrap();
-        let creation_b = Reservations::prepare(&power(&root_b), "inst-a")
+        RenamedRootFixture {
+            _holder: holder,
+            root_a,
+            root_b,
+            creation_a,
+            anchor_a,
+            before,
+        }
+    }
+
+    fn read_le_usize(bytes: &[u8], offset: usize) -> usize {
+        let end = offset.checked_add(8).unwrap();
+        usize::try_from(u64::from_le_bytes(bytes[offset..end].try_into().unwrap())).unwrap()
+    }
+
+    fn rewrite_creation_root(creation: &Creation, new_root: &str) -> Creation {
+        let raw = creation.to_bytes();
+        let body = &raw[..raw.len().checked_sub(64).unwrap()];
+        let magic_len = read_le_usize(body, 0);
+        let inst_off = 8_usize.checked_add(magic_len).unwrap();
+        let inst_len = read_le_usize(body, inst_off);
+        let root_off = inst_off
+            .checked_add(8)
             .unwrap()
-            .creation()
-            .clone();
-        fs::rename(&aside, root_b.join("reserve")).unwrap();
-        assert!(matches!(
-            Reservations::reopen(&power(&root_b), "inst-a", &creation_b, &anchor_a),
-            Err(RetireError::Conflict(msg)) if msg.contains("state grant is not the anchor's")
-        ));
-        assert_eq!(listing(&root_b), before);
-        fs::rename(&root_b, &root_a).unwrap();
-        assert!(Reservations::reopen(&power(&root_a), "inst-a", &creation_a, &anchor_a).is_ok());
+            .checked_add(inst_len)
+            .unwrap();
+        let old_root_len = read_le_usize(body, root_off);
+        let tail_off = root_off
+            .checked_add(8)
+            .unwrap()
+            .checked_add(old_root_len)
+            .unwrap();
+        let mut out = body[..root_off].to_vec();
+        push_text(&mut out, new_root);
+        out.extend_from_slice(&body[tail_off..]);
+        Creation::from_bytes(&seal_record(&out)).unwrap()
     }
 
     #[test]
-    fn bind_non_canonical_trailing_slash_grant_is_invalid() {
-        let (state, _, _, creation, anchor) = enroll_sample("enroll-bind-slash", "inst-a");
+    fn bind_renamed_same_physical_root_rejects_creation_spelling_on_resume() {
+        let fx = setup_renamed_root("enroll-bind-rename-resume");
+        assert!(matches!(
+            Reservations::enroll(&power(&fx.root_b), "inst-a", Enrollment::resume(&fx.creation_a)),
+            Err(RetireError::Conflict(msg)) if msg.contains("state grant is not the creation's")
+        ));
+        assert_eq!(listing(&fx.root_b), fx.before);
+        fs::rename(&fx.root_b, &fx.root_a).unwrap();
+        let (_, recovered) = Reservations::enroll(
+            &power(&fx.root_a),
+            "inst-a",
+            Enrollment::resume(&fx.creation_a),
+        )
+        .unwrap();
+        assert_eq!(recovered.to_bytes(), fx.anchor_a.to_bytes());
+    }
+
+    #[test]
+    fn bind_renamed_same_physical_root_rejects_creation_spelling_on_reopen() {
+        let fx = setup_renamed_root("enroll-bind-rename-reopen-c");
+        assert!(matches!(
+            Reservations::reopen(&power(&fx.root_b), "inst-a", &fx.creation_a, &fx.anchor_a),
+            Err(RetireError::Conflict(msg)) if msg.contains("state grant is not the creation's")
+        ));
+        assert_eq!(listing(&fx.root_b), fx.before);
+        fs::rename(&fx.root_b, &fx.root_a).unwrap();
+        assert!(
+            Reservations::reopen(&power(&fx.root_a), "inst-a", &fx.creation_a, &fx.anchor_a)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn bind_renamed_same_physical_root_rejects_anchor_spelling_on_reopen() {
+        let fx = setup_renamed_root("enroll-bind-rename-reopen-a");
+        let creation_b = rewrite_creation_root(&fx.creation_a, fx.root_b.to_str().unwrap());
+        assert!(matches!(
+            Reservations::reopen(&power(&fx.root_b), "inst-a", &creation_b, &fx.anchor_a),
+            Err(RetireError::Conflict(msg)) if msg.contains("state grant is not the anchor's")
+        ));
+        assert_eq!(listing(&fx.root_b), fx.before);
+        fs::rename(&fx.root_b, &fx.root_a).unwrap();
+        assert!(
+            Reservations::reopen(&power(&fx.root_a), "inst-a", &fx.creation_a, &fx.anchor_a)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn bind_non_canonical_trailing_slash_grant_is_invalid_on_prepare() {
+        let state = scratch("enroll-bind-slash-prep").unwrap();
+        let trailing = format!("{}/", state.to_str().unwrap());
+        assert!(matches!(
+            Reservations::prepare(&power(Path::new(&trailing)), "inst-a"),
+            Err(RetireError::Invalid(_))
+        ));
+        assert!(listing(&state).is_none());
+        assert!(Reservations::prepare(&power(&state), "inst-a").is_ok());
+    }
+
+    #[test]
+    fn bind_non_canonical_trailing_slash_grant_is_invalid_on_resume() {
+        let (state, _, _, creation, anchor) = enroll_sample("enroll-bind-slash-res", "inst-a");
         let before = listing(&state);
         let trailing = format!("{}/", state.to_str().unwrap());
-        let trailing_power = power(Path::new(&trailing));
         assert!(matches!(
-            Reservations::prepare(&trailing_power, "inst-a"),
+            Reservations::enroll(
+                &power(Path::new(&trailing)),
+                "inst-a",
+                Enrollment::resume(&creation)
+            ),
             Err(RetireError::Invalid(_))
         ));
+        assert_eq!(listing(&state), before);
+        let (_, recovered) =
+            Reservations::enroll(&power(&state), "inst-a", Enrollment::resume(&creation)).unwrap();
+        assert_eq!(recovered.to_bytes(), anchor.to_bytes());
+    }
+
+    #[test]
+    fn bind_non_canonical_trailing_slash_grant_is_invalid_on_reopen() {
+        let (state, _, _, creation, anchor) = enroll_sample("enroll-bind-slash-reopen", "inst-a");
+        let before = listing(&state);
+        let trailing = format!("{}/", state.to_str().unwrap());
         assert!(matches!(
-            Reservations::enroll(&trailing_power, "inst-a", Enrollment::resume(&creation)),
-            Err(RetireError::Invalid(_))
-        ));
-        assert!(matches!(
-            Reservations::reopen(&trailing_power, "inst-a", &creation, &anchor),
+            Reservations::reopen(&power(Path::new(&trailing)), "inst-a", &creation, &anchor),
             Err(RetireError::Invalid(_))
         ));
         assert_eq!(listing(&state), before);
@@ -192,10 +285,77 @@ mod tests {
     }
 
     #[test]
-    fn bind_missing_granted_root_is_deferred_and_symlink_is_rejected() {
-        let (state, _, _, creation, anchor) = enroll_sample("enroll-bind-missing", "inst-a");
-        let alias_dir = scratch("enroll-bind-missing-alias").unwrap();
-        let other = scratch("enroll-bind-missing-other").unwrap();
+    fn bind_missing_granted_root_is_deferred_on_prepare() {
+        let holder = scratch("enroll-bind-miss-prep").unwrap();
+        let missing = holder.join("absent-root");
+        assert!(matches!(
+            Reservations::prepare(&power(&missing), "inst-a"),
+            Err(RetireError::Deferred(_))
+        ));
+        assert!(!missing.exists());
+        fs::create_dir(&missing).unwrap();
+        assert!(Reservations::prepare(&power(&missing), "inst-a").is_ok());
+    }
+
+    #[test]
+    fn bind_missing_granted_root_is_deferred_on_resume() {
+        let holder = scratch("enroll-bind-miss-res").unwrap();
+        let state = holder.join("state");
+        let moved = holder.join("state-moved");
+        fs::create_dir(&state).unwrap();
+        let fresh = Reservations::prepare(&power(&state), "inst-a").unwrap();
+        let creation = fresh.creation().clone();
+        let (_, anchor) = Reservations::enroll(
+            &power(&state),
+            "inst-a",
+            Enrollment::start(fresh, |b| Ok(b.to_vec())),
+        )
+        .unwrap();
+        let before = listing(&state);
+        fs::rename(&state, &moved).unwrap();
+        assert!(matches!(
+            Reservations::enroll(&power(&state), "inst-a", Enrollment::resume(&creation)),
+            Err(RetireError::Deferred(_))
+        ));
+        assert!(!state.exists());
+        assert_eq!(listing(&moved), before);
+        fs::rename(&moved, &state).unwrap();
+        let (_, recovered) =
+            Reservations::enroll(&power(&state), "inst-a", Enrollment::resume(&creation)).unwrap();
+        assert_eq!(recovered.to_bytes(), anchor.to_bytes());
+    }
+
+    #[test]
+    fn bind_missing_granted_root_is_deferred_on_reopen() {
+        let holder = scratch("enroll-bind-miss-reopen").unwrap();
+        let state = holder.join("state");
+        let moved = holder.join("state-moved");
+        fs::create_dir(&state).unwrap();
+        let fresh = Reservations::prepare(&power(&state), "inst-a").unwrap();
+        let creation = fresh.creation().clone();
+        let (_, anchor) = Reservations::enroll(
+            &power(&state),
+            "inst-a",
+            Enrollment::start(fresh, |b| Ok(b.to_vec())),
+        )
+        .unwrap();
+        let before = listing(&state);
+        fs::rename(&state, &moved).unwrap();
+        assert!(matches!(
+            Reservations::reopen(&power(&state), "inst-a", &creation, &anchor),
+            Err(RetireError::Deferred(_))
+        ));
+        assert!(!state.exists());
+        assert_eq!(listing(&moved), before);
+        fs::rename(&moved, &state).unwrap();
+        assert!(Reservations::reopen(&power(&state), "inst-a", &creation, &anchor).is_ok());
+    }
+
+    #[test]
+    fn bind_other_directory_conflicts_and_symlink_root_is_rejected() {
+        let (state, _, _, creation, anchor) = enroll_sample("enroll-bind-other-sym", "inst-a");
+        let alias_dir = scratch("enroll-bind-other-sym-alias").unwrap();
+        let other = scratch("enroll-bind-other-sym-other").unwrap();
         let before = listing(&state);
         assert!(matches!(
             Reservations::enroll(&power(&other), "inst-a", Enrollment::resume(&creation)),
@@ -204,15 +364,6 @@ mod tests {
         assert!(matches!(
             Reservations::reopen(&power(&other), "inst-a", &creation, &anchor),
             Err(RetireError::Conflict(_))
-        ));
-        let missing = alias_dir.join("absent-root");
-        assert!(matches!(
-            Reservations::prepare(&power(&missing), "inst-a"),
-            Err(RetireError::Deferred(_))
-        ));
-        assert!(matches!(
-            Reservations::reopen(&power(&missing), "inst-a", &creation, &anchor),
-            Err(RetireError::Deferred(_))
         ));
         let link = alias_dir.join("link");
         symlink(&state, &link).unwrap();

@@ -330,8 +330,12 @@ mod tests {
     }
 
     #[test]
-    fn lost_ack_and_lost_caller_metadata_recover_byte_identical_anchor_after_cold_restart() {
+    fn cold_restart_first_recovery_after_lost_ack_recovers_byte_identical_anchor() {
         verify_cold_first_recovery("enroll-lost-ack", ColdLossMode::LostAck);
+    }
+
+    #[test]
+    fn cold_restart_first_recovery_after_failed_anchor_save_recovers_byte_identical_anchor() {
         verify_cold_first_recovery("enroll-failed-anchor-save", ColdLossMode::FailedAnchorSave);
     }
 
