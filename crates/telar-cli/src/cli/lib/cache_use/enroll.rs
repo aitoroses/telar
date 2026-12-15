@@ -119,7 +119,7 @@ impl CachePolicy<'_> {
         )?;
         #[cfg(test)]
         fire(HookPoint::EnrollPlan);
-        self.inst.recheck()
+        Ok(())
     }
 
     fn prepare_enroll_guards(
