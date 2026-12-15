@@ -276,9 +276,6 @@ pub(super) fn verify_creation_binding(
             "the creation identity belongs to another instance",
         ));
     }
-    if creation.root != root.root {
-        return Err(Conflict("the state grant is not the creation's"));
-    }
     if creation.root_id != root.ident || creation.root_mount != root.mount {
         return Err(Conflict("the physical state root changed"));
     }
@@ -296,9 +293,6 @@ pub(super) fn verify_reopen_inputs(
     verify_creation_binding(expected_creation, expected_instance, &root)?;
     if anchor.instance != expected_instance {
         return Err(Conflict("the anchor belongs to another instance"));
-    }
-    if anchor.root != root.root {
-        return Err(Conflict("the state grant is not the anchor's"));
     }
     if anchor.root_id != root.ident || anchor.root_mount != root.mount {
         return Err(Conflict("the physical state root changed"));
