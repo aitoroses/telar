@@ -60,7 +60,7 @@ use telar_std::observe::{ObserverAnswer, parse_observer_answer};
 use telar_store::sqlite::SqliteTrailStore;
 
 #[path = "turn_identity.rs"]
-mod turn_identity;
+pub(super) mod turn_identity;
 #[path = "turn_pass.rs"]
 mod turn_pass;
 
@@ -825,13 +825,6 @@ fn ending_ref(
         return Ok(Some((String::new(), RefCleanup::Keep)));
     }
     Ok(None)
-}
-
-fn is_seat_ended_in_trail(engine: &Engine<SqliteTrailStore, ManualClock>, seat: &str) -> bool {
-    SeatId::new(seat)
-        .ok()
-        .and_then(|sid| engine.seats().get(&sid))
-        .is_some_and(|rec| rec.as_active().is_none())
 }
 
 struct CleanupCtx<'a> {
