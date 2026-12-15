@@ -196,7 +196,7 @@ impl EnvelopeBuilder {
         });
         match writer.step(budget, metrics) {
             WriteStep::Pending => Some(false),
-            WriteStep::Overflow => None,
+            WriteStep::Overflow | WriteStep::SoftLimit => None,
             WriteStep::Done(bytes) => {
                 self.total_len = self.total_len.saturating_add(bytes.len());
                 self.encoded.push(bytes);
@@ -315,6 +315,7 @@ pub(super) struct PageBuilder {
     pending_accept: Option<PendingAccept>,
     pending_finish: Option<PendingFinish>,
     carry: Option<CarryItem>,
+    carry_writer: Option<(usize, ActivePageItem)>,
 }
 
 impl PageBuilder {
@@ -330,6 +331,7 @@ impl PageBuilder {
             pending_accept: None,
             pending_finish: None,
             carry: None,
+            carry_writer: None,
         }
     }
 
@@ -359,7 +361,15 @@ impl PageBuilder {
             .as_ref()
             .map_or(0, |a| a.writer.retained_bytes());
         let pend_b = self.pending_accept.as_ref().map_or(0, |(_, b)| b.len());
-        let carry_b = self.carry.as_ref().map_or(0, |(_, _, b)| b.len());
+        let carry_b = self
+            .carry
+            .as_ref()
+            .map_or(0, |(_, _, b)| b.len())
+            .saturating_add(
+                self.carry_writer
+                    .as_ref()
+                    .map_or(0, |(_, a)| a.writer.retained_bytes()),
+            );
         env_b
             .saturating_add(self.body.len())
             .saturating_add(act_b)
@@ -548,6 +558,13 @@ impl PageBuilder {
         if self.active.is_some() {
             return AcceptItem::Added;
         }
+        if let Some((ord, mut act)) = self.carry_writer.take()
+            && ord == self.cur_index
+        {
+            act.writer.set_soft_limit(None);
+            self.active = Some(act);
+            return AcceptItem::Added;
+        }
         if self.cur_index >= items.len() {
             return AcceptItem::PageReady(self.begin_finish_page(items.len(), budget, metrics));
         }
@@ -567,10 +584,13 @@ impl PageBuilder {
             return AcceptItem::Impossible;
         };
         let max_item = env.max_body_len(next_u64, end);
-        self.active = Some(ActivePageItem {
-            writer: JsonWriter::new_value(item.clone(), max_item),
-            item,
-        });
+        let mut writer = JsonWriter::new_value(item.clone(), max_item);
+        if !self.page_items.is_empty() {
+            let sep = usize::from(!self.body.is_empty());
+            let used = env.frame_len(next_u64, end, self.body.len().saturating_add(sep));
+            writer.set_soft_limit(Some(PAGE_BYTES.saturating_sub(used)));
+        }
+        self.active = Some(ActivePageItem { item, writer });
         AcceptItem::Added
     }
 
@@ -587,6 +607,10 @@ impl PageBuilder {
             WriteStep::Pending => {
                 self.active = Some(active);
                 AcceptItem::PageReady(PageBuildStep::Pending)
+            }
+            WriteStep::SoftLimit => {
+                self.carry_writer = Some((self.cur_index, active));
+                AcceptItem::PageReady(self.begin_finish_page(total_items, budget, metrics))
             }
             WriteStep::Overflow => AcceptItem::Impossible,
             WriteStep::Done(encoded) => {
@@ -671,7 +695,7 @@ impl UpsertEncoder {
     ) -> UpsertEncodeStep {
         match self.writer.step(budget, metrics) {
             WriteStep::Pending => UpsertEncodeStep::Pending,
-            WriteStep::Overflow => UpsertEncodeStep::Overflow,
+            WriteStep::Overflow | WriteStep::SoftLimit => UpsertEncodeStep::Overflow,
             WriteStep::Done(bytes) => {
                 String::from_utf8(bytes).map_or(UpsertEncodeStep::Overflow, UpsertEncodeStep::Ready)
             }

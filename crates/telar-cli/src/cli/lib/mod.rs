@@ -42,6 +42,7 @@ mod conversation_history_index;
 mod conversation_history_proof_test;
 mod conversation_history_reduce;
 mod conversation_history_resume;
+mod conversation_history_stage;
 mod conversation_history_state;
 #[cfg(test)]
 mod conversation_history_test;
@@ -54,6 +55,8 @@ mod conversation_page_writer;
 #[cfg(test)]
 mod conversation_partial_test;
 mod conversation_requests;
+#[cfg(test)]
+mod conversation_stage_proof_test;
 #[cfg(test)]
 mod conversation_turn_budget_test;
 mod conversation_wire;

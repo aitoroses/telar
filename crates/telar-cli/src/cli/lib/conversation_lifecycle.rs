@@ -107,6 +107,7 @@ pub struct EndpointCounters {
 pub(super) enum SeamKind {
     Stream,
     Focus,
+    RegisterAck,
 }
 
 #[cfg(test)]

@@ -462,6 +462,45 @@ pub(super) fn run_ack(
     }
 }
 
+fn promote_register_ack_locked(
+    ep: &mut ConversationEndpoint,
+    client_id: u64,
+    peer: &mut Peer,
+    (owner, reg_req): (StreamOwner, &str),
+) {
+    #[cfg(test)]
+    ep.fire_seam(
+        super::conversation_lifecycle::DeliverySeamPoint::AfterPreflight,
+        super::conversation_lifecycle::SeamKind::RegisterAck,
+        0,
+    );
+    let client_key = peer_key_valid(ep, peer);
+    let live = ep.live.clone();
+    let live_guard = live.as_ref().map(|l| lock_perms(l));
+    let perms = live_guard.as_deref();
+    let still_ok = !peer.dead
+        && peer_perms_valid(ep, perms, peer, client_key)
+        && !peer.io.has_hangup().unwrap_or(true);
+    if still_ok && let Stage::Client(c) = &mut peer.stage {
+        c.phase = ClientPhase::Ready {
+            owner,
+            request: reg_req.to_owned(),
+            focus: None,
+        };
+        ep.counters.ack_accepted = ep.counters.ack_accepted.saturating_add(1);
+    }
+    drop(live_guard);
+    #[cfg(test)]
+    ep.fire_seam(
+        super::conversation_lifecycle::DeliverySeamPoint::AfterLockedValidation,
+        super::conversation_lifecycle::SeamKind::RegisterAck,
+        0,
+    );
+    if !still_ok {
+        ep.invalidate_removed(client_id, peer);
+    }
+}
+
 pub(super) fn step_register_ack_verify(
     ep: &mut ConversationEndpoint,
     client_id: u64,
@@ -485,26 +524,7 @@ pub(super) fn step_register_ack_verify(
             1
         }
         WitnessStatus::Valid => {
-            let client_key = peer_key_valid(ep, peer);
-            let live = ep.live.clone();
-            let live_guard = live.as_ref().map(|l| lock_perms(l));
-            let perms = live_guard.as_deref();
-            let still_ok = !peer.dead
-                && peer_perms_valid(ep, perms, peer, client_key)
-                && !peer.io.has_hangup().unwrap_or(true);
-            drop(live_guard);
-            if !still_ok {
-                ep.invalidate_removed(client_id, peer);
-                return 1;
-            }
-            if let Stage::Client(c) = &mut peer.stage {
-                c.phase = ClientPhase::Ready {
-                    owner,
-                    request: reg_req.to_owned(),
-                    focus: None,
-                };
-                ep.counters.ack_accepted = ep.counters.ack_accepted.saturating_add(1);
-            }
+            promote_register_ack_locked(ep, client_id, peer, (owner, reg_req));
             1
         }
     }

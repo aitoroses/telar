@@ -402,7 +402,7 @@ fn read_resume_prefix_rebuild(
             SuffixStep::Done | SuffixStep::Overflow | SuffixStep::Failed => None,
         },
         ChunkStep::Lines(cl) => {
-            let pass = ChunkReducerPass::new(cl, &r.staged_index);
+            let pass = ChunkReducerPass::new(cl, &r.staged_index, r.owner.0, s.stages.clone());
             step_resume_prefix_reduce(s, r, world, pass, (budget, metrics))
         }
         ChunkStep::Incomplete { .. } | ChunkStep::Invalid => None,
@@ -517,7 +517,7 @@ fn step_encode_queue(
                 r.active_encode = Some((ord, writer));
                 return SeedStep::More;
             }
-            WriteStep::Overflow => return SeedStep::Overflow,
+            WriteStep::Overflow | WriteStep::SoftLimit => return SeedStep::Overflow,
             WriteStep::Done(encoded) => {
                 if !record_delta_bytes(r, ord, encoded) {
                     return SeedStep::Overflow;
@@ -657,7 +657,7 @@ fn step_resume_suffix(
             if cl.stamp != r.validated_stamp {
                 return handle_resume_stamp_change(s, r, cl.stamp);
             }
-            let pass = ChunkReducerPass::new(cl, &r.staged_index);
+            let pass = ChunkReducerPass::new(cl, &r.staged_index, r.owner.0, s.stages.clone());
             step_resume_suffix_reduce(s, r, world, pass, (budget, metrics))
         }
         ChunkStep::Invalid => SuffixStep::Failed,
@@ -814,7 +814,8 @@ fn apply_rebuild_chunk(
             Some(())
         }
         ChunkStep::Lines(cl) => {
-            let pass = ChunkReducerPass::new(cl, &rb.staged_index);
+            let owner_id = s.owner.map_or(0, |id| id.0);
+            let pass = ChunkReducerPass::new(cl, &rb.staged_index, owner_id, s.stages.clone());
             step_rebuild_reduce(s, rb, world, pass, (budget, metrics))
         }
         ChunkStep::Incomplete { .. } | ChunkStep::Invalid => None,

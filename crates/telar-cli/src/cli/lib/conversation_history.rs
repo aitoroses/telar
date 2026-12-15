@@ -5,6 +5,7 @@ use super::conversation_auth::{Binding, generation, nonce_hex};
 use super::conversation_budget::TurnBudget;
 use super::conversation_endpoint::{Paged, SnapshotSource, Upserts, WitnessStatus};
 use super::conversation_history_index::HistoryMetrics;
+use super::conversation_history_stage::{StageTracker, flush_abandoned_unbudgeted};
 use super::conversation_history_state::{OpenStep, ResumeStep, Stream, StreamPhase};
 use super::conversation_lifecycle::StreamOwner;
 use super::draft::OpenedTrail;
@@ -157,6 +158,8 @@ fn resolve(
 pub(super) struct NativeHistory {
     routes: Routes,
     world: Option<(u64, InstallationWorld)>,
+    drop_route: Option<(Value, String, String)>,
+    stages: StageTracker,
     streams: BTreeMap<StreamKey, Stream>,
     focuses: BTreeMap<FocusKey, Stream>,
     displaced: Option<Stream>,
@@ -165,10 +168,12 @@ pub(super) struct NativeHistory {
 }
 
 impl NativeHistory {
-    pub(super) const fn new(routes: Routes) -> Self {
+    pub(super) fn new(routes: Routes) -> Self {
         Self {
             routes,
             world: None,
+            drop_route: None,
+            stages: StageTracker::new(),
             streams: BTreeMap::new(),
             focuses: BTreeMap::new(),
             displaced: None,
@@ -194,14 +199,44 @@ impl NativeHistory {
 
     #[cfg(test)]
     pub(super) fn metrics_snapshot(&self) -> (HistoryMetrics, usize) {
-        let retained: usize = self
+        let stream_retained: usize = self
             .streams
             .values()
             .chain(self.focuses.values())
             .chain(self.displaced.iter())
             .map(Stream::retained_bytes)
             .sum();
+        let retained = stream_retained.saturating_add(self.stages.retained_js_bytes());
         (self.metrics, retained)
+    }
+
+    fn note_drop_route(&mut self, route: &Route) {
+        self.drop_route = Some((
+            route.profile.clone(),
+            route.session.clone(),
+            route.cwd.clone(),
+        ));
+    }
+
+    fn flush_abandoned(&mut self) {
+        if !self.stages.has_abandoned() {
+            return;
+        }
+        let (Some((_, world)), Some((profile, session, cwd))) =
+            (self.world.as_mut(), self.drop_route.as_ref())
+        else {
+            return;
+        };
+        flush_abandoned_unbudgeted(
+            world,
+            (profile, session.as_str(), cwd.as_str()),
+            &self.stages,
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn retained_js_bytes(&self) -> usize {
+        self.stages.retained_js_bytes()
     }
 
     #[cfg(test)]
@@ -260,6 +295,7 @@ impl NativeHistory {
         (version, installed): (u64, Installed),
     ) -> Option<&mut InstallationWorld> {
         if self.world.as_ref().is_none_or(|(v, _)| *v != version) {
+            self.stages.clear_all();
             self.world = Some((
                 version,
                 InstallationWorld::open(&installed.0, &installed.1).ok()?,
@@ -281,6 +317,7 @@ impl NativeHistory {
         let Some(inst) = self.inst(s.version) else {
             return Paged::Unavailable;
         };
+        self.note_drop_route(&s.route);
         let mut metrics = self.metrics;
         let step = self.ensure_world(inst).map_or(OpenStep::Failed, |w| {
             s.step_open(binding, w, budget, &mut metrics)
@@ -321,6 +358,7 @@ impl NativeHistory {
         let Some(inst) = self.inst(s.version) else {
             return ResumeStep::Fallback;
         };
+        self.note_drop_route(&s.route);
         let mut metrics = self.metrics;
         if !mine && !s.begin_resume((binding, owner, request), from) {
             self.metrics = metrics;
@@ -359,9 +397,13 @@ impl NativeHistory {
             return Paged::Unavailable;
         };
         let touched = self.tick();
-        let Some(s) =
-            Stream::begin_open(owner, route, (inst.0, touched), (epoch, request.to_owned()))
-        else {
+        let Some(s) = Stream::begin_open(
+            owner,
+            route,
+            (inst.0, touched),
+            (epoch, request.to_owned()),
+            self.stages.clone(),
+        ) else {
             return Paged::Unavailable;
         };
         self.focuses
@@ -380,9 +422,14 @@ impl NativeHistory {
         let (route, inst) = self.route(binding)?;
         let epoch = nonce_hex().map_err(|_err| Paged::Unavailable)?;
         let touched = self.tick();
-        let Some(mut s) =
-            Stream::begin_open(owner, route, (inst.0, touched), (epoch, request.to_owned()))
-        else {
+        self.note_drop_route(&route);
+        let Some(mut s) = Stream::begin_open(
+            owner,
+            route,
+            (inst.0, touched),
+            (epoch, request.to_owned()),
+            self.stages.clone(),
+        ) else {
             return Err(Paged::Unavailable);
         };
         let mut metrics = self.metrics;
@@ -413,6 +460,7 @@ impl NativeHistory {
                 self.streams.remove(&k);
             }
         }
+        self.flush_abandoned();
     }
 
     fn step_existing_focus(
@@ -428,6 +476,7 @@ impl NativeHistory {
         let Some(inst) = self.inst(s.version) else {
             return Paged::Unavailable;
         };
+        self.note_drop_route(&s.route);
         let mut metrics = self.metrics;
         let step = self.ensure_world(inst).map_or(OpenStep::Failed, |w| {
             s.step_open(binding, w, budget, &mut metrics)
@@ -695,11 +744,13 @@ impl SnapshotSource for NativeHistory {
             self.focuses
                 .remove(&(stream_key(binding), owner, request.to_owned())),
         );
+        self.flush_abandoned();
     }
 
     fn cleanup_displaced(&mut self) {
         self.displaced = None;
         self.evict();
+        self.flush_abandoned();
     }
 
     fn changes(
@@ -724,6 +775,7 @@ impl SnapshotSource for NativeHistory {
             return None;
         }
         let inst = self.inst(s.version)?;
+        self.note_drop_route(&s.route);
         let mut metrics = self.metrics;
         let out = self
             .ensure_world(inst)
@@ -781,6 +833,7 @@ impl SnapshotSource for NativeHistory {
         });
         if drop_uncommitted {
             self.streams.remove(&k);
+            self.flush_abandoned();
             return;
         }
         if let Some(s) = self.streams.get_mut(&k)
@@ -799,5 +852,6 @@ impl SnapshotSource for NativeHistory {
         };
         self.focuses.retain(|(k, _, _), s| keep(k, s));
         self.streams.retain(|k, s| keep(k, s));
+        self.flush_abandoned();
     }
 }

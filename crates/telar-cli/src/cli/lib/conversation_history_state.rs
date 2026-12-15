@@ -9,6 +9,7 @@ use super::conversation_history_index::{
 };
 use super::conversation_history_reduce::{ChunkReducerPass, ReduceStep, ReducedChunk};
 use super::conversation_history_resume::{start_rebuild_for_tail, step_rebuild_for_tail};
+use super::conversation_history_stage::StageTracker;
 use super::conversation_json_writer::JsonWriter;
 use super::conversation_lifecycle::StreamOwner;
 use super::conversation_page_writer::{
@@ -167,6 +168,7 @@ pub(super) struct Stream {
     pub(super) prefix_verify: Option<VerifyPass>,
     pub(super) tail_spill: Option<LineSpill>,
     pub(super) tail_reduce: Option<ChunkReducerPass>,
+    pub(super) stages: StageTracker,
     pub(super) idle: u32,
     pub(super) touched: u64,
     pub(super) phase: StreamPhase,
@@ -178,6 +180,7 @@ impl Stream {
         route: Route,
         (version, touched): (u64, u64),
         (epoch, request): (String, String),
+        stages: StageTracker,
     ) -> Option<Self> {
         let at = Transcript::locate(&route.root, &route.path)?;
         let watch = at.watch()?;
@@ -212,6 +215,7 @@ impl Stream {
             prefix_verify: None,
             tail_spill: None,
             tail_reduce: None,
+            stages,
             idle: 0,
             touched,
             phase: StreamPhase::Opening(Box::new(OpenState {
@@ -613,7 +617,8 @@ impl Stream {
                 if cl.stamp != self.validated_stamp {
                     return self.handle_open_stamp_change(o, cl.stamp);
                 }
-                let pass = ChunkReducerPass::new(cl, &self.index);
+                let owner_id = self.owner.map_or(0, |id| id.0);
+                let pass = ChunkReducerPass::new(cl, &self.index, owner_id, self.stages.clone());
                 self.step_open_reduce(world, o, pass, (budget, metrics))
             }
             ChunkStep::Invalid => None,
@@ -971,7 +976,8 @@ impl Stream {
                 if cl.stamp != self.validated_stamp {
                     return self.handle_tail_stamp_change(cl.stamp);
                 }
-                let pass = ChunkReducerPass::new(cl, &self.index);
+                let owner_id = self.owner.map_or(0, |id| id.0);
+                let pass = ChunkReducerPass::new(cl, &self.index, owner_id, self.stages.clone());
                 self.step_tail_reduce(world, pass, (budget, metrics))
             }
             ChunkStep::Invalid => None,

@@ -159,14 +159,22 @@ export interface RuntimePlugin<
           readonly line: number;
           readonly reset: boolean;
           readonly final: boolean;
+          readonly maxBytes?: number | undefined;
         }
-      | { readonly phase: "keys"; readonly line: number }
+      | {
+          readonly phase: "keys";
+          readonly stageId?: string | undefined;
+          readonly line: number;
+          readonly maxBytes?: number | undefined;
+        }
       | {
           readonly phase: "items";
           readonly stageId?: string | undefined;
           readonly line: number;
           readonly seen: readonly string[];
           readonly aliases: Readonly<Record<string, string>>;
+          readonly moreInputs?: boolean | undefined;
+          readonly maxBytes?: number | undefined;
         }
       | {
           readonly phase: "reduce";
@@ -182,12 +190,19 @@ export interface RuntimePlugin<
               { readonly order: number; readonly hash: string; readonly owner: string }
             >
           >;
+          readonly moreInputs?: boolean | undefined;
+          readonly maxBytes?: number | undefined;
         }
       | {
           readonly phase: "pull";
           readonly stageId: string;
           readonly line: number;
           readonly maxBytes: number;
+        }
+      | {
+          readonly phase: "drop";
+          readonly stageIds: readonly string[];
+          readonly line: number;
         }
       | undefined;
   }) =>
@@ -202,6 +217,7 @@ export interface RuntimePlugin<
               readonly hasVisible: boolean;
               readonly replayKeys: readonly string[];
               readonly aliasKeys: readonly string[];
+              readonly done?: boolean | undefined;
             }
           | undefined;
       }
@@ -211,15 +227,27 @@ export interface RuntimePlugin<
         readonly hasVisible: boolean;
         readonly replayKeys: readonly string[];
         readonly aliasKeys: readonly string[];
+        readonly done?: boolean | undefined;
       }
     | {
         readonly phase: "items";
         readonly itemKeys: readonly string[];
+        readonly done?: boolean | undefined;
       }
     | {
         readonly phase: "reduce";
         readonly done: false;
         readonly hashedBytes: number;
+        readonly seenDelta?: readonly string[] | undefined;
+        readonly aliasDelta?: Readonly<Record<string, string>> | undefined;
+        readonly itemDelta?:
+          | Readonly<
+              Record<
+                string,
+                { readonly order: number; readonly hash: string; readonly owner: string }
+              >
+            >
+          | undefined;
       }
     | {
         readonly phase: "reduce";
@@ -247,6 +275,10 @@ export interface RuntimePlugin<
           readonly text: string;
           readonly complete: boolean;
         }[];
+      }
+    | {
+        readonly phase: "drop";
+        readonly dropped: number;
       };
   readonly admitCfg: (raw: unknown) => RunnerOptionValidation<C>;
   readonly dispatch: (point: RtPt, args: unknown, powers?: WorldPowers) => unknown;
@@ -339,34 +371,77 @@ const readOptStageId = (raw: Readonly<Record<string, unknown>>): string | null |
   if (!Object.hasOwn(raw, "stageId") || raw["stageId"] === undefined) return undefined;
   return typeof raw["stageId"] === "string" && raw["stageId"].length > 0 ? raw["stageId"] : null;
 };
+const readOptCount = (
+  raw: Readonly<Record<string, unknown>>,
+  k: string,
+): number | null | undefined => {
+  if (!Object.hasOwn(raw, k) || raw[k] === undefined) return undefined;
+  return isSafeCount(raw[k]) ? raw[k] : null;
+};
+const readOptBool = (
+  raw: Readonly<Record<string, unknown>>,
+  k: string,
+): boolean | null | undefined => {
+  if (!Object.hasOwn(raw, k) || raw[k] === undefined) return undefined;
+  return typeof raw[k] === "boolean" ? raw[k] : null;
+};
 const readReducerInput = (raw: unknown): HistoryReducerReq | undefined => {
   if (!isRec(raw) || !isSafeCount(raw["line"])) return undefined;
   const phase = raw["phase"];
+  if (phase === "drop") {
+    const stageIds = readStrList(raw["stageIds"]);
+    if (!stageIds) return undefined;
+    return Object.freeze({ phase: "drop", stageIds, line: raw["line"] });
+  }
   if (phase === "stage") {
     const stageId = raw["stageId"];
     const reset = raw["reset"];
     const fin = raw["final"];
+    const maxBytes = readOptCount(raw, "maxBytes");
     if (
       typeof stageId !== "string" ||
       stageId.length === 0 ||
       typeof reset !== "boolean" ||
-      typeof fin !== "boolean"
+      typeof fin !== "boolean" ||
+      maxBytes === null
     )
       return undefined;
-    return Object.freeze({ phase: "stage", stageId, line: raw["line"], reset, final: fin });
+    return Object.freeze({
+      phase: "stage",
+      stageId,
+      line: raw["line"],
+      reset,
+      final: fin,
+      ...(maxBytes === undefined ? {} : { maxBytes }),
+    });
   }
-  if (phase === "keys") return Object.freeze({ phase: "keys", line: raw["line"] });
+  if (phase === "keys") {
+    const stageId = readOptStageId(raw);
+    const maxBytes = readOptCount(raw, "maxBytes");
+    if (stageId === null || maxBytes === null) return undefined;
+    return Object.freeze({
+      phase: "keys",
+      ...(stageId === undefined ? {} : { stageId }),
+      line: raw["line"],
+      ...(maxBytes === undefined ? {} : { maxBytes }),
+    });
+  }
   if (phase === "items") {
     const stageId = readOptStageId(raw);
     const seen = readStrList(raw["seen"]);
     const aliases = readStrMap(raw["aliases"]);
-    if (stageId === null || !seen || !aliases) return undefined;
+    const moreInputs = readOptBool(raw, "moreInputs");
+    const maxBytes = readOptCount(raw, "maxBytes");
+    if (stageId === null || !seen || !aliases || moreInputs === null || maxBytes === null)
+      return undefined;
     return Object.freeze({
       phase: "items",
       ...(stageId === undefined ? {} : { stageId }),
       line: raw["line"],
       seen,
       aliases,
+      ...(moreInputs === undefined ? {} : { moreInputs }),
+      ...(maxBytes === undefined ? {} : { maxBytes }),
     });
   }
   if (phase === "reduce") {
@@ -375,11 +450,14 @@ const readReducerInput = (raw: unknown): HistoryReducerReq | undefined => {
     const seen = readStrList(raw["seen"]);
     const aliases = readStrMap(raw["aliases"]);
     const items = readItemMetaMap(raw["items"]);
-    const hasHashCap = Object.hasOwn(raw, "hashCap") && raw["hashCap"] !== undefined;
-    const hashCap = hasHashCap ? raw["hashCap"] : undefined;
+    const hashCap = readOptCount(raw, "hashCap");
+    const moreInputs = readOptBool(raw, "moreInputs");
+    const maxBytes = readOptCount(raw, "maxBytes");
     if (
       stageId === null ||
-      (hasHashCap && !isSafeCount(hashCap)) ||
+      hashCap === null ||
+      moreInputs === null ||
+      maxBytes === null ||
       !isSafeCount(nextOrder) ||
       !seen ||
       !aliases ||
@@ -389,12 +467,14 @@ const readReducerInput = (raw: unknown): HistoryReducerReq | undefined => {
     return Object.freeze({
       phase: "reduce",
       ...(stageId === undefined ? {} : { stageId }),
-      ...(typeof hashCap === "number" ? { hashCap } : {}),
+      ...(hashCap === undefined ? {} : { hashCap }),
       line: raw["line"],
       nextOrder,
       seen,
       aliases,
       items,
+      ...(moreInputs === undefined ? {} : { moreInputs }),
+      ...(maxBytes === undefined ? {} : { maxBytes }),
     });
   }
   if (phase === "pull") {
@@ -412,9 +492,22 @@ const readKeysBody = (raw: unknown) => {
   const hasVisible = raw["hasVisible"];
   const replayKeys = readStrList(raw["replayKeys"]);
   const aliasKeys = readStrList(raw["aliasKeys"]);
-  if (!isSafeCount(lines) || typeof hasVisible !== "boolean" || !replayKeys || !aliasKeys)
+  const done = readOptBool(raw, "done");
+  if (
+    !isSafeCount(lines) ||
+    typeof hasVisible !== "boolean" ||
+    !replayKeys ||
+    !aliasKeys ||
+    done === null
+  )
     return undefined;
-  return Object.freeze({ lines, hasVisible, replayKeys, aliasKeys });
+  return Object.freeze({
+    lines,
+    hasVisible,
+    replayKeys,
+    aliasKeys,
+    ...(done === undefined ? {} : { done }),
+  });
 };
 const readPullChunks = (raw: unknown) => {
   if (!Array.isArray(raw)) return undefined;
@@ -447,6 +540,10 @@ const readPullChunks = (raw: unknown) => {
 };
 const readReducerOutput = (phase: HistoryReducerReq["phase"], out: unknown): unknown => {
   if (!isRec(out) || out["phase"] !== phase) return undefined;
+  if (phase === "drop") {
+    const dropped = out["dropped"];
+    return isSafeCount(dropped) ? Object.freeze({ phase: "drop", dropped }) : undefined;
+  }
   if (phase === "stage") {
     const hashedBytes = out["hashedBytes"];
     if (out["accepted"] !== true || !isSafeCount(hashedBytes)) return undefined;
@@ -462,8 +559,13 @@ const readReducerOutput = (phase: HistoryReducerReq["phase"], out: unknown): unk
   }
   if (phase === "items") {
     const itemKeys = readStrList(out["itemKeys"]);
-    if (!itemKeys) return undefined;
-    return Object.freeze({ phase: "items", itemKeys });
+    const done = readOptBool(out, "done");
+    if (!itemKeys || done === null) return undefined;
+    return Object.freeze({
+      phase: "items",
+      itemKeys,
+      ...(done === undefined ? {} : { done }),
+    });
   }
   if (phase === "pull") {
     const done = out["done"];
@@ -473,8 +575,33 @@ const readReducerOutput = (phase: HistoryReducerReq["phase"], out: unknown): unk
   }
   if (out["done"] === false) {
     const hashedBytes = out["hashedBytes"];
-    if (!isSafeCount(hashedBytes)) return undefined;
-    return Object.freeze({ phase: "reduce", done: false, hashedBytes });
+    const seenDelta =
+      Object.hasOwn(out, "seenDelta") && out["seenDelta"] !== undefined
+        ? readStrList(out["seenDelta"])
+        : undefined;
+    const aliasDelta =
+      Object.hasOwn(out, "aliasDelta") && out["aliasDelta"] !== undefined
+        ? readStrMap(out["aliasDelta"])
+        : undefined;
+    const itemDelta =
+      Object.hasOwn(out, "itemDelta") && out["itemDelta"] !== undefined
+        ? readItemMetaMap(out["itemDelta"])
+        : undefined;
+    if (
+      !isSafeCount(hashedBytes) ||
+      (Object.hasOwn(out, "seenDelta") && out["seenDelta"] !== undefined && !seenDelta) ||
+      (Object.hasOwn(out, "aliasDelta") && out["aliasDelta"] !== undefined && !aliasDelta) ||
+      (Object.hasOwn(out, "itemDelta") && out["itemDelta"] !== undefined && !itemDelta)
+    )
+      return undefined;
+    return Object.freeze({
+      phase: "reduce",
+      done: false,
+      hashedBytes,
+      ...(seenDelta === undefined ? {} : { seenDelta }),
+      ...(aliasDelta === undefined ? {} : { aliasDelta }),
+      ...(itemDelta === undefined ? {} : { itemDelta }),
+    });
   }
   const line = out["line"];
   const nextOrder = out["nextOrder"];

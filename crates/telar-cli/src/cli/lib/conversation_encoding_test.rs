@@ -462,25 +462,49 @@ mod tests {
         assert!(s2_c > 0);
     }
 
-    fn build_exact_262k_items(binding: &Binding) -> Vec<Value> {
-        let mut eb = EnvelopeBuilder::new(binding, "r-exact", "e-1");
+    fn build_exact_262k_pair(
+        binding: &Binding,
+        req: &str,
+        epoch: &str,
+        start_idx: usize,
+    ) -> Vec<Value> {
+        let mut eb = EnvelopeBuilder::new(binding, req, epoch);
         let (mut b, mut m) = (TurnBudget::fresh(), HistoryMetrics::default());
         let EnvelopeStep::Ready(env) = eb.step(&mut b, &mut m) else {
             panic!("envelope did not complete in fresh budget");
         };
+        let mut out = Vec::with_capacity(start_idx.saturating_add(2));
+        for i in 0..start_idx {
+            out.push(json!({
+                "id": format!("pre-{i}"), "order": i, "revision": i, "role": "user", "text": "p"
+            }));
+        }
         let item0 = json!({
-            "id": "i-0", "order": 0, "revision": 0, "role": "user", "text": "x".repeat(130_000)
+            "id": format!("i-{start_idx}"),
+            "order": start_idx,
+            "revision": start_idx,
+            "role": "user",
+            "text": "x".repeat(130_000)
         });
         let item0_len = serde_json::to_string(&item0).unwrap().len();
+        let next_idx = start_idx.saturating_add(1);
         let item1_base = json!({
-            "id": "i-1", "order": 1, "revision": 1, "role": "user", "text": ""
+            "id": format!("i-{next_idx}"),
+            "order": next_idx,
+            "revision": next_idx,
+            "role": "user",
+            "text": ""
         });
         let pad = TURN_CAP
             .saturating_sub(env.static_len())
             .saturating_sub(item0_len)
             .saturating_sub(serde_json::to_string(&item1_base).unwrap().len());
         let item1 = json!({
-            "id": "i-1", "order": 1, "revision": 1, "role": "user", "text": "y".repeat(pad)
+            "id": format!("i-{next_idx}"),
+            "order": next_idx,
+            "revision": next_idx,
+            "role": "user",
+            "text": "y".repeat(pad)
         });
         assert_eq!(
             env.static_len()
@@ -488,7 +512,147 @@ mod tests {
                 .saturating_add(serde_json::to_string(&item1).unwrap().len()),
             TURN_CAP
         );
-        vec![item0, item1]
+        out.push(item0);
+        out.push(item1);
+        out
+    }
+
+    fn verify_open_exact_262k_at_offset(binding: &Binding, target_offset: usize) {
+        let start_idx = target_offset.saturating_sub(2);
+        let items = build_exact_262k_pair(binding, "r-exact", "e-1", start_idx);
+        let mut pb = PageBuilder::new(binding, "r-exact", "e-1", start_idx);
+        let (mut turns, mut page) = (0_usize, None);
+        for _ in 0..8 {
+            turns = turns.saturating_add(1);
+            observe::reset();
+            let (mut turn_b, mut turn_m) = (TurnBudget::fresh(), HistoryMetrics::default());
+            let step = pb.step(&items, &mut turn_b, &mut turn_m);
+            let obs = observe::seat_bytes("_unscoped");
+            assert!(
+                obs.encode <= TURN_CAP,
+                "open offset {target_offset} turn {turns}: overflowed cap {} > {TURN_CAP}",
+                obs.encode
+            );
+            if let PageBuildStep::Ready { page: p, .. } = step {
+                page = Some(p);
+                break;
+            }
+        }
+        assert!(
+            turns >= 2,
+            "open offset {target_offset} must yield on comma + var_len"
+        );
+        let p = page.unwrap();
+        assert!(p.complete);
+        assert_eq!(p.cursor["offset"], json!(target_offset));
+        assert_eq!(p.items.len(), 2);
+    }
+
+    fn append_exact_262k_resume_pair(
+        h: &EncHarness,
+        req_id: &str,
+        epoch_str: &str,
+        (base_off, target_offset): (usize, usize),
+    ) {
+        let binding = Binding {
+            instance: String::from("acme"),
+            surface: String::from("acme/surface/chat/1"),
+            seat: String::from(SEAT1),
+            generation: String::from("gen-1"),
+        };
+        let mut eb = EnvelopeBuilder::new(&binding, req_id, epoch_str);
+        let (mut b, mut m) = (TurnBudget::fresh(), HistoryMetrics::default());
+        let EnvelopeStep::Ready(env) = eb.step(&mut b, &mut m) else {
+            panic!("resume envelope did not complete");
+        };
+        let item0 = json!({
+            "id": format!("user:u:u-ex0-{target_offset}:0"),
+            "order": base_off,
+            "revision": base_off,
+            "role": "user",
+            "text": "x".repeat(130_000)
+        });
+        let item0_len = serde_json::to_string(&item0).unwrap().len();
+        let ord1 = base_off.saturating_add(1);
+        let item1_base = json!({
+            "id": format!("user:u:u-ex1-{target_offset}:0"),
+            "order": ord1,
+            "revision": ord1,
+            "role": "user",
+            "text": ""
+        });
+        let pad = TURN_CAP
+            .saturating_sub(env.static_len())
+            .saturating_sub(item0_len)
+            .saturating_sub(serde_json::to_string(&item1_base).unwrap().len());
+        append_line(
+            &h.f1,
+            &user_line(
+                "s1",
+                &h.cwd,
+                &format!("u-ex0-{target_offset}"),
+                &"x".repeat(130_000),
+            ),
+        );
+        append_line(
+            &h.f1,
+            &user_line(
+                "s1",
+                &h.cwd,
+                &format!("u-ex1-{target_offset}"),
+                &"y".repeat(pad),
+            ),
+        );
+    }
+
+    fn verify_resume_exact_262k_at_offset(target_offset: usize) {
+        let mut h = open_enc_harness(&format!("prf-r3-res-off-{target_offset}"), "roff");
+        let pre_extra = target_offset.saturating_sub(3);
+        for i in 1..=pre_extra {
+            append_line(
+                &h.f1,
+                &user_line("s1", &h.cwd, &format!("u-pre-{i}"), &format!("p-{i}")),
+            );
+        }
+        if pre_extra > 0 {
+            wait_live_upserts(&mut h.ep, &h.clock, h.ui1_a.as_mut().unwrap(), pre_extra);
+        }
+        let base_off = target_offset.saturating_sub(2);
+        let base_cursor = json!({ "epoch": h.base_snap["cursor"]["epoch"], "offset": base_off });
+        drop(h.ui1_a.take());
+        let _ = h.ep.turn_clock(&h.clock);
+
+        let req_id = format!("r-res-{target_offset}");
+        let epoch_str = base_cursor["epoch"].as_str().unwrap();
+        append_exact_262k_resume_pair(&h, &req_id, epoch_str, (base_off, target_offset));
+        let mut ui = ClientSock::connect(h.ep.socket());
+        handshake(&mut h.ep, &h.clock, &mut ui, ("surface", SEAT1), &h.creds);
+        ui.send(&ui.frame(
+            "register",
+            &json!({ "requestId": req_id, "cursor": base_cursor }),
+        ));
+        let (mut encode_turns, mut done) = (0_usize, None);
+        for step in 0..128_usize {
+            observe::reset();
+            let _ = h.ep.turn_clock(&h.clock);
+            if assert_obs_all_seats(&format!("res-off-{target_offset}"), step).encode > 0 {
+                encode_turns = encode_turns.saturating_add(1);
+            }
+            if let Some(f) = ui
+                .drain()
+                .1
+                .into_iter()
+                .find(|f| f["kind"] == json!("snapshot") && f["complete"] == json!(true))
+            {
+                done = Some(f);
+                break;
+            }
+        }
+        let snap = done.expect("resume exact boundary did not complete");
+        assert_eq!(snap["cursor"]["epoch"], base_cursor["epoch"]);
+        assert_eq!(snap["cursor"]["offset"], json!(target_offset));
+        assert_eq!(snap["items"].as_array().unwrap().len(), 2);
+        assert!(encode_turns >= 2);
     }
 
     #[test]
@@ -499,27 +663,10 @@ mod tests {
             seat: String::from(SEAT1),
             generation: String::from("gen-1"),
         };
-        let items = build_exact_262k_items(&binding);
-        let mut pb = PageBuilder::new(&binding, "r-exact", "e-1", 0);
-        let (mut turns, mut page) = (0_usize, None);
-        for _ in 0..8 {
-            turns = turns.saturating_add(1);
-            observe::reset();
-            let (mut turn_b, mut turn_m) = (TurnBudget::fresh(), HistoryMetrics::default());
-            let step = pb.step(&items, &mut turn_b, &mut turn_m);
-            let obs = observe::seat_bytes("_unscoped");
-            assert!(
-                obs.encode <= TURN_CAP,
-                "turn {turns}: comma/framing overflowed cap: {} > {TURN_CAP}",
-                obs.encode
-            );
-            if let PageBuildStep::Ready { page: p, .. } = step {
-                page = Some(p);
-                break;
-            }
-        }
-        assert!(turns >= 2, "262,144 body + comma + var framing must yield");
-        assert!(page.unwrap().complete);
+        verify_open_exact_262k_at_offset(&binding, 9);
+        verify_open_exact_262k_at_offset(&binding, 10);
+        verify_resume_exact_262k_at_offset(9);
+        verify_resume_exact_262k_at_offset(10);
         verify_multi_page_offsets_9_and_10_and_resume();
     }
 
@@ -584,25 +731,6 @@ mod tests {
         assert_eq!(res_done["items"].as_array().unwrap().len(), 3);
     }
 
-    fn drain_remaining_live_texts(h: &mut EncHarness, all_texts: &mut Vec<String>) {
-        let ui1 = h.ui1_a.as_mut().unwrap();
-        for step in 0..32_usize {
-            observe::reset();
-            let _ = h.ep.turn_clock(&h.clock);
-            let _ = assert_obs_all_seats("live-drain-rest", step);
-            let items = ui1
-                .drain()
-                .1
-                .into_iter()
-                .filter(|f| f["kind"] == json!("upsert"))
-                .filter_map(|f| f["item"]["text"].as_str().map(ToOwned::to_owned));
-            all_texts.extend(items);
-            if all_texts.len() >= 17 {
-                break;
-            }
-        }
-    }
-
     fn verify_530k_live_gap_with_sibling(h: &mut EncHarness) {
         append_line(
             &h.f1,
@@ -643,54 +771,96 @@ mod tests {
         );
     }
 
-    #[test]
-    fn proof_live_upsert_turn_item_and_byte_caps_and_530k_gap() {
-        let mut h = open_enc_harness("prf-r2-live-caps", "live");
-        let big = "k".repeat(300_000);
-        append_line(&h.f1, &user_line("s1", &h.cwd, "u-live-big", &big));
-        let mut started_big = false;
-        for step in 0..32_usize {
+    fn multi_block_user_row(session: &str, cwd: &str, uuid: &str, texts: &[String]) -> String {
+        let blocks: Vec<Value> = texts
+            .iter()
+            .map(|t| json!({ "type": "text", "text": t }))
+            .collect();
+        json!({
+            "type": "user",
+            "sessionId": session,
+            "cwd": cwd,
+            "uuid": uuid,
+            "message": { "role": "user", "content": blocks }
+        })
+        .to_string()
+    }
+
+    fn drain_upsert_texts(sock: &mut ClientSock) -> Vec<String> {
+        sock.drain()
+            .1
+            .into_iter()
+            .filter(|f| f["kind"] == json!("upsert"))
+            .filter_map(|f| f["item"]["text"].as_str().map(ToOwned::to_owned))
+            .collect()
+    }
+
+    fn drive_live_cap_collisions(
+        h: &mut EncHarness,
+        want_len: usize,
+    ) -> (Vec<String>, bool, bool, usize) {
+        let mut all_texts = Vec::new();
+        let (mut hit_item_cap, mut hit_byte_defer, mut s2_hits) = (false, false, 0_usize);
+        let mut prev_380_and_160 = false;
+        for step in 0..128_usize {
+            append_line(
+                &h.f2,
+                &user_line(
+                    "s2",
+                    &h.cwd,
+                    &format!("s2-lc-{step}"),
+                    &format!("lc-{step}"),
+                ),
+            );
             observe::reset();
             let _ = h.ep.turn_clock(&h.clock);
-            if assert_obs_all_seats("live-big-start", step).encode > 0 {
-                assert_eq!(h.ui1_a.as_mut().unwrap().drain().1.len(), 0);
-                started_big = true;
+            let obs = assert_obs_all_seats("live-caps", step);
+            assert!(obs.upserts_queued <= 16 && obs.upsert_bytes_queued <= 524_288);
+            hit_item_cap |= obs.upserts_queued == 16;
+            if prev_380_and_160
+                && obs.upserts_queued == 1
+                && obs.encode == 0
+                && obs.upsert_bytes_queued > 150_000
+            {
+                hit_byte_defer = true;
+            }
+            prev_380_and_160 = obs.upserts_queued == 1
+                && obs.upsert_bytes_queued > 370_000
+                && obs.encode > 200_000;
+            s2_hits = s2_hits.saturating_add(drain_upsert_texts(&mut h.ui2).len());
+            all_texts.extend(drain_upsert_texts(h.ui1_a.as_mut().unwrap()));
+            if all_texts.len() >= want_len {
                 break;
             }
         }
-        assert!(
-            started_big,
-            "300k live upsert must start encoding on Turn 1"
+        (all_texts, hit_item_cap, hit_byte_defer, s2_hits)
+    }
+
+    #[test]
+    fn proof_live_upsert_turn_item_and_byte_caps_and_530k_gap() {
+        let mut h = open_enc_harness("prf-r3-live-caps", "live");
+        let mut want_texts: Vec<String> = (0..16_usize).map(|i| format!("s-{i}")).collect();
+        want_texts.extend([
+            "a".repeat(200_000),
+            "b".repeat(380_000),
+            "c".repeat(160_000),
+        ]);
+        append_line(
+            &h.f1,
+            &multi_block_user_row("s1", &h.cwd, "u-live-19", &want_texts),
         );
-        for i in 0..16_usize {
-            append_line(
-                &h.f1,
-                &user_line("s1", &h.cwd, &format!("u-live-s-{i}"), &format!("s-{i}")),
-            );
-        }
-        observe::reset();
-        let _ = h.ep.turn_clock(&h.clock);
-        assert!(assert_obs_all_seats("live-drain-turn2", 0).encode > 0);
-        let turn2_upserts: Vec<(usize, Value)> = drain_raw_lines(h.ui1_a.as_mut().unwrap())
-            .into_iter()
-            .filter_map(|l| {
-                let len = l.len();
-                let v: Value = serde_json::from_str(&l).ok()?;
-                (v["kind"] == json!("upsert")).then_some((len, v))
-            })
-            .collect();
-        let turn2_bytes: usize = turn2_upserts.iter().map(|(l, _)| *l).sum();
-        assert!(turn2_upserts.len() <= 16 && turn2_bytes <= 524_288);
-        let mut all_texts: Vec<String> = turn2_upserts
-            .into_iter()
-            .filter_map(|(_, v)| v["item"]["text"].as_str().map(ToOwned::to_owned))
-            .collect();
-        drain_remaining_live_texts(&mut h, &mut all_texts);
-        assert_eq!(all_texts.len(), 17);
-        assert_eq!(all_texts[0], big);
-        for i in 0..16_usize {
-            assert_eq!(all_texts[i + 1], format!("s-{i}"));
-        }
+        let (all_texts, hit_item_cap, hit_byte_defer, s2_hits) =
+            drive_live_cap_collisions(&mut h, want_texts.len());
+        assert!(
+            hit_item_cap,
+            "must hit exact 16-item live queue cap collision"
+        );
+        assert!(
+            hit_byte_defer,
+            "must hit exact 512 KiB live byte-cap deferral"
+        );
+        assert!(s2_hits > 0, "sibling SEAT2 must advance during live caps");
+        assert_eq!(all_texts, want_texts);
         verify_530k_live_gap_with_sibling(&mut h);
     }
 }

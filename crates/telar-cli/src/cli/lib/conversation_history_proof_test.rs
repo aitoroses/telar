@@ -448,7 +448,7 @@ mod tests {
         assert!(!page1.complete);
         let (after_p1, _) = hist.metrics_snapshot();
         assert!(
-            after_p1.page_encode_bytes <= 540_000,
+            after_p1.page_encode_bytes <= 524_288,
             "page 1 must build lazily without encoding all pages: {}",
             after_p1.page_encode_bytes
         );

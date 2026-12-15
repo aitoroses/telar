@@ -102,6 +102,8 @@ pub(super) mod observe {
         pub(in super::super) bridge_req: usize,
         pub(in super::super) bridge_resp: usize,
         pub(in super::super) js_digest: usize,
+        pub(in super::super) upserts_queued: usize,
+        pub(in super::super) upsert_bytes_queued: usize,
     }
 
     impl ObservedTurnBytes {
@@ -185,12 +187,15 @@ pub(super) mod observe {
         }
     }
 
-    pub(in super::super) fn record_bridge(req: usize, resp: usize) {
-        if req > 0 || resp > 0 {
-            record(|o| {
-                o.bridge_req = o.bridge_req.saturating_add(req);
-                o.bridge_resp = o.bridge_resp.saturating_add(resp);
-            });
+    pub(in super::super) fn record_bridge_req(req: usize) {
+        if req > 0 {
+            record(|o| o.bridge_req = o.bridge_req.saturating_add(req));
+        }
+    }
+
+    pub(in super::super) fn record_bridge_resp(resp: usize) {
+        if resp > 0 {
+            record(|o| o.bridge_resp = o.bridge_resp.saturating_add(resp));
         }
     }
 
@@ -198,6 +203,13 @@ pub(super) mod observe {
         if bytes > 0 {
             record(|o| o.js_digest = o.js_digest.saturating_add(bytes));
         }
+    }
+
+    pub(in super::super) fn record_live_upsert_queued(bytes: usize) {
+        record(|o| {
+            o.upserts_queued = o.upserts_queued.saturating_add(1);
+            o.upsert_bytes_queued = o.upsert_bytes_queued.saturating_add(bytes);
+        });
     }
 
     pub(in super::super) fn set_post_read_hook(hook: Option<PostReadHook>) {

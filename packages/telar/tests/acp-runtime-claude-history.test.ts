@@ -512,4 +512,298 @@ describe("acpRuntime claude-project history", () => {
     }
     expect(view([...snapshot.values()])).toEqual(view(history(rows)));
   });
+
+  it("paginates 500-block row across items, reduce, and pull within exact UTF-8 maxBytes", () => {
+    const blocks = Array.from({ length: 500 }, (_, i) => ({ type: "text", text: `blk-${i}` }));
+    const row = `${JSON.stringify({
+      type: "user",
+      sessionId: SESSION,
+      cwd: CWD,
+      uuid: "u-500-blocks-row",
+      message: { role: "user", content: blocks },
+    })}\n`;
+    const stageId = "s-500-blocks";
+    const maxBytes = 4096;
+    const stOut = acpRuntime.dispatch("runtime:history", {
+      profile,
+      session: SESSION,
+      context: {
+        cwd: CWD,
+        reducer: { phase: "stage", stageId, line: 0, reset: true, final: true, maxBytes },
+      },
+      transcript: row,
+    });
+    expect(Buffer.byteLength(JSON.stringify(stOut), "utf8")).toBeLessThanOrEqual(maxBytes);
+
+    const itemKeys: string[] = [];
+    let itemPages = 0;
+    while (true) {
+      itemPages += 1;
+      const out = acpRuntime.dispatch("runtime:history", {
+        profile,
+        session: SESSION,
+        context: {
+          cwd: CWD,
+          reducer: { phase: "items", stageId, line: 0, seen: [], aliases: {}, maxBytes },
+        },
+        transcript: "",
+      });
+      expect(Buffer.byteLength(JSON.stringify(out), "utf8")).toBeLessThanOrEqual(maxBytes);
+      if (!isObj(out) || !Array.isArray(out["itemKeys"])) throw new Error("bad items page");
+      for (const k of out["itemKeys"]) itemKeys.push(String(k));
+      if (out["done"] === true) break;
+    }
+    expect(itemPages).toBeGreaterThan(2);
+    expect(itemKeys.length).toBe(500);
+
+    const itemDeltaKeys: string[] = [];
+    let reducePages = 0;
+    while (true) {
+      reducePages += 1;
+      const out = acpRuntime.dispatch("runtime:history", {
+        profile,
+        session: SESSION,
+        context: {
+          cwd: CWD,
+          reducer: {
+            phase: "reduce",
+            stageId,
+            line: 0,
+            nextOrder: 0,
+            seen: [],
+            aliases: {},
+            items: {},
+            hashCap: 100_000,
+            maxBytes,
+          },
+        },
+        transcript: "",
+      });
+      expect(Buffer.byteLength(JSON.stringify(out), "utf8")).toBeLessThanOrEqual(maxBytes);
+      if (!isObj(out)) throw new Error("bad reduce page");
+      if (isObj(out["itemDelta"])) itemDeltaKeys.push(...Object.keys(out["itemDelta"]));
+      if (out["done"] === true) break;
+    }
+    expect(reducePages).toBeGreaterThan(5);
+    expect(itemDeltaKeys.length).toBe(500);
+
+    let pulled = 0;
+    let pullPages = 0;
+    while (true) {
+      pullPages += 1;
+      const out = acpRuntime.dispatch("runtime:history", {
+        profile,
+        session: SESSION,
+        context: { cwd: CWD, reducer: { phase: "pull", stageId, line: 0, maxBytes } },
+        transcript: "",
+      });
+      expect(Buffer.byteLength(JSON.stringify(out), "utf8")).toBeLessThanOrEqual(maxBytes);
+      if (!isObj(out) || !Array.isArray(out["chunks"])) throw new Error("bad pull page");
+      pulled += out["chunks"].length;
+      if (out["done"] === true) break;
+    }
+    expect(pullPages).toBeGreaterThan(5);
+    expect(pulled).toBe(500);
+  });
+
+  it("pull respects exact UTF-8 byte length on multibyte ids and never exceeds maxBytes", () => {
+    const longId = "é".repeat(500) + "中".repeat(500);
+    const row = `${JSON.stringify({
+      type: "user",
+      sessionId: SESSION,
+      cwd: CWD,
+      uuid: longId,
+      message: { role: "user", content: "hello multibyte id" },
+    })}\n`;
+    const stageId = "s-mb-id";
+    acpRuntime.dispatch("runtime:history", {
+      profile,
+      session: SESSION,
+      context: {
+        cwd: CWD,
+        reducer: { phase: "stage", stageId, line: 0, reset: true, final: true, maxBytes: 8192 },
+      },
+      transcript: row,
+    });
+    const red = acpRuntime.dispatch("runtime:history", {
+      profile,
+      session: SESSION,
+      context: {
+        cwd: CWD,
+        reducer: {
+          phase: "reduce",
+          stageId,
+          line: 0,
+          nextOrder: 0,
+          seen: [],
+          aliases: {},
+          items: {},
+          hashCap: 65_536,
+          maxBytes: 8192,
+        },
+      },
+      transcript: "",
+    });
+    expect(Buffer.byteLength(JSON.stringify(red), "utf8")).toBeLessThanOrEqual(8192);
+    if (!isObj(red) || !Array.isArray(red["changes"])) throw new Error("expected reduce");
+    expect(red["changes"].length).toBe(1);
+
+    const stageId2 = "s-mb-id-pull";
+    acpRuntime.dispatch("runtime:history", {
+      profile,
+      session: SESSION,
+      context: {
+        cwd: CWD,
+        reducer: { phase: "stage", stageId: stageId2, line: 0, reset: true, final: true },
+      },
+      transcript: row,
+    });
+    acpRuntime.dispatch("runtime:history", {
+      profile,
+      session: SESSION,
+      context: {
+        cwd: CWD,
+        reducer: {
+          phase: "reduce",
+          stageId: stageId2,
+          line: 0,
+          nextOrder: 0,
+          seen: [],
+          aliases: {},
+          items: {},
+          hashCap: 65_536,
+        },
+      },
+      transcript: "",
+    });
+    for (const tiny of [1024, 2048]) {
+      const p = acpRuntime.dispatch("runtime:history", {
+        profile,
+        session: SESSION,
+        context: {
+          cwd: CWD,
+          reducer: { phase: "pull", stageId: stageId2, line: 0, maxBytes: tiny },
+        },
+        transcript: "",
+      });
+      expect(Buffer.byteLength(JSON.stringify(p), "utf8")).toBeLessThanOrEqual(tiny);
+      if (!isObj(p)) throw new Error("expected pull");
+      expect(p["done"]).toBe(false);
+      expect(p["chunks"]).toEqual([]);
+    }
+    const okPull = acpRuntime.dispatch("runtime:history", {
+      profile,
+      session: SESSION,
+      context: { cwd: CWD, reducer: { phase: "pull", stageId: stageId2, line: 0, maxBytes: 4096 } },
+      transcript: "",
+    });
+    expect(Buffer.byteLength(JSON.stringify(okPull), "utf8")).toBeLessThanOrEqual(4096);
+    if (!isObj(okPull) || !Array.isArray(okPull["chunks"])) throw new Error("expected pull");
+    expect(okPull["done"]).toBe(true);
+    expect(okPull["chunks"].length).toBe(1);
+  });
+
+  it("hashes multibyte content by UTF-8 byte count and never evicts active stages", () => {
+    const mbBody = "中".repeat(10_000);
+    const row = `${JSON.stringify({
+      type: "user",
+      sessionId: SESSION,
+      cwd: CWD,
+      uuid: "u-mb-hash",
+      message: { role: "user", content: mbBody },
+    })}\n`;
+    const stageId = "s-mb-hash";
+    const stOut = acpRuntime.dispatch("runtime:history", {
+      profile,
+      session: SESSION,
+      context: {
+        cwd: CWD,
+        reducer: { phase: "stage", stageId, line: 0, reset: true, final: true, maxBytes: 65_536 },
+      },
+      transcript: row,
+    });
+    if (!isObj(stOut)) throw new Error("expected stage");
+    expect(stOut["hashedBytes"]).toBe(Buffer.byteLength(row.slice(0, -1), "utf8"));
+
+    let totalBodyHashed = 0;
+    let steps = 0;
+    while (true) {
+      steps += 1;
+      const out = acpRuntime.dispatch("runtime:history", {
+        profile,
+        session: SESSION,
+        context: {
+          cwd: CWD,
+          reducer: {
+            phase: "reduce",
+            stageId,
+            line: 0,
+            nextOrder: 0,
+            seen: [],
+            aliases: {},
+            items: {},
+            hashCap: 12_000,
+            maxBytes: 65_536,
+          },
+        },
+        transcript: "",
+      });
+      if (!isObj(out)) throw new Error("expected reduce");
+      const hb = Number(out["hashedBytes"] ?? 0);
+      expect(hb).toBeLessThanOrEqual(12_000);
+      totalBodyHashed += hb;
+      if (out["done"] === true) break;
+    }
+    expect(steps).toBeGreaterThanOrEqual(3);
+    expect(totalBodyHashed).toBe(30_000);
+
+    const ids: string[] = [];
+    for (let i = 0; i < 64; i += 1) {
+      const id = `s-cap-${i}`;
+      ids.push(id);
+      acpRuntime.dispatch("runtime:history", {
+        profile,
+        session: SESSION,
+        context: {
+          cwd: CWD,
+          reducer: { phase: "stage", stageId: id, line: 0, reset: true, final: false },
+        },
+        transcript: "{",
+      });
+    }
+    expect(() =>
+      acpRuntime.dispatch("runtime:history", {
+        profile,
+        session: SESSION,
+        context: {
+          cwd: CWD,
+          reducer: {
+            phase: "stage",
+            stageId: "s-cap-overflow",
+            line: 0,
+            reset: true,
+            final: false,
+          },
+        },
+        transcript: "{",
+      }),
+    ).toThrow();
+    const keep = acpRuntime.dispatch("runtime:history", {
+      profile,
+      session: SESSION,
+      context: {
+        cwd: CWD,
+        reducer: { phase: "stage", stageId: "s-cap-0", line: 0, reset: false, final: false },
+      },
+      transcript: "}",
+    });
+    expect(isObj(keep) && keep["accepted"] === true).toBe(true);
+    const dropped = acpRuntime.dispatch("runtime:history", {
+      profile,
+      session: SESSION,
+      context: { cwd: CWD, reducer: { phase: "drop", stageIds: ids, line: 0 } },
+      transcript: "",
+    });
+    expect(dropped).toEqual({ phase: "drop", dropped: 64 });
+  });
 });

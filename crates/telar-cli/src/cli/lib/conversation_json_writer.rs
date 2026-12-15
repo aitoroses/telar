@@ -8,7 +8,16 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum WriteStep {
     Pending,
+    SoftLimit,
     Done(Vec<u8>),
+    Overflow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Emit {
+    Done,
+    Pending,
+    SoftLimit,
     Overflow,
 }
 
@@ -54,6 +63,7 @@ pub(super) struct JsonWriter {
     pending_len: usize,
     out: Vec<u8>,
     max_len: usize,
+    soft_limit: Option<usize>,
     overflowed: bool,
 }
 
@@ -66,6 +76,7 @@ impl JsonWriter {
             pending_len: 0,
             out: Vec::new(),
             max_len,
+            soft_limit: None,
             overflowed: false,
         }
     }
@@ -82,8 +93,18 @@ impl JsonWriter {
             pending_len: 0,
             out: Vec::new(),
             max_len,
+            soft_limit: None,
             overflowed: false,
         }
+    }
+
+    pub(super) const fn set_soft_limit(&mut self, limit: Option<usize>) {
+        self.soft_limit = limit;
+    }
+
+    fn soft_room(&self) -> Option<usize> {
+        self.soft_limit
+            .map(|limit| limit.saturating_sub(self.out.len()))
     }
 
     #[cfg(test)]
@@ -91,21 +112,32 @@ impl JsonWriter {
         self.out.len()
     }
 
-    fn flush_pending(
-        &mut self,
-        budget: &mut TurnBudget,
-        metrics: &mut HistoryMetrics,
-    ) -> Option<bool> {
+    fn flush_pending(&mut self, budget: &mut TurnBudget, metrics: &mut HistoryMetrics) -> Emit {
         if self.pending_pos >= self.pending_len {
-            return Some(true);
+            return Emit::Done;
+        }
+        if self.soft_room() == Some(0) {
+            return Emit::SoftLimit;
         }
         let rem = self.pending_len.saturating_sub(self.pending_pos);
-        let take = budget.max_encode(rem);
+        let want = self.soft_room().map_or(rem, |room| rem.min(room));
+        let take = budget.max_encode(want);
         if take == 0 {
-            return Some(false);
+            return Emit::Pending;
         }
+        self.write_pending_chunk(take, budget, metrics)
+    }
+
+    fn write_pending_chunk(
+        &mut self,
+        take: usize,
+        budget: &mut TurnBudget,
+        metrics: &mut HistoryMetrics,
+    ) -> Emit {
         let end = self.pending_pos.saturating_add(take);
-        let slice = self.pending.get(self.pending_pos..end)?;
+        let Some(slice) = self.pending.get(self.pending_pos..end) else {
+            return Emit::Overflow;
+        };
         self.out.extend_from_slice(slice);
         #[cfg(test)]
         observe::record_encode(slice.len());
@@ -114,9 +146,15 @@ impl JsonWriter {
         self.pending_pos = end;
         if self.out.len() > self.max_len {
             self.overflowed = true;
-            return None;
+            return Emit::Overflow;
         }
-        Some(self.pending_pos >= self.pending_len)
+        if self.pending_pos >= self.pending_len {
+            Emit::Done
+        } else if self.soft_room() == Some(0) {
+            Emit::SoftLimit
+        } else {
+            Emit::Pending
+        }
     }
 
     fn emit_short(
@@ -124,12 +162,17 @@ impl JsonWriter {
         bytes: &[u8],
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
-    ) -> Option<bool> {
+    ) -> Emit {
+        if self.soft_room().is_some_and(|room| room < bytes.len()) {
+            return Emit::SoftLimit;
+        }
         let take = budget.max_encode(bytes.len());
         if take == 0 {
-            return Some(false);
+            return Emit::Pending;
         }
-        let head = bytes.get(..take)?;
+        let Some(head) = bytes.get(..take) else {
+            return Emit::Overflow;
+        };
         self.out.extend_from_slice(head);
         #[cfg(test)]
         observe::record_encode(head.len());
@@ -137,17 +180,21 @@ impl JsonWriter {
         metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(take);
         if self.out.len() > self.max_len {
             self.overflowed = true;
-            return None;
+            return Emit::Overflow;
         }
         if take < bytes.len() {
-            let tail = bytes.get(take..)?;
-            let dst = self.pending.get_mut(..tail.len())?;
+            let Some(tail) = bytes.get(take..) else {
+                return Emit::Overflow;
+            };
+            let Some(dst) = self.pending.get_mut(..tail.len()) else {
+                return Emit::Overflow;
+            };
             dst.copy_from_slice(tail);
             self.pending_pos = 0;
             self.pending_len = tail.len();
-            return Some(false);
+            return Emit::Pending;
         }
-        Some(true)
+        Emit::Done
     }
 
     fn step_literal(
@@ -156,18 +203,24 @@ impl JsonWriter {
         pos: &mut usize,
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
-    ) -> Option<bool> {
+    ) -> Emit {
         let rem = bytes.len().saturating_sub(*pos);
+        if self.soft_room() == Some(0) {
+            return Emit::SoftLimit;
+        }
         let allowed = self
             .max_len
             .saturating_add(1)
-            .saturating_sub(self.out.len());
+            .saturating_sub(self.out.len())
+            .min(self.soft_room().unwrap_or(usize::MAX));
         let take = budget.max_encode(rem.min(allowed));
         if take == 0 {
-            return Some(false);
+            return Emit::Pending;
         }
         let end = pos.saturating_add(take);
-        let slice = bytes.get(*pos..end)?;
+        let Some(slice) = bytes.get(*pos..end) else {
+            return Emit::Overflow;
+        };
         self.out.extend_from_slice(slice);
         #[cfg(test)]
         observe::record_encode(slice.len());
@@ -176,9 +229,15 @@ impl JsonWriter {
         *pos = end;
         if self.out.len() > self.max_len {
             self.overflowed = true;
-            return None;
+            return Emit::Overflow;
         }
-        Some(*pos >= bytes.len())
+        if *pos >= bytes.len() {
+            Emit::Done
+        } else if self.soft_room() == Some(0) {
+            Emit::SoftLimit
+        } else {
+            Emit::Pending
+        }
     }
 
     fn step_str_run(
@@ -187,21 +246,27 @@ impl JsonWriter {
         pos: &mut usize,
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
-    ) -> Option<bool> {
+    ) -> Emit {
+        if self.soft_room() == Some(0) {
+            return Emit::SoftLimit;
+        }
         let bytes = text.as_bytes();
         let start = *pos;
         let allowed = self
             .max_len
             .saturating_add(1)
-            .saturating_sub(self.out.len());
+            .saturating_sub(self.out.len())
+            .min(self.soft_room().unwrap_or(usize::MAX));
         let cap = budget.max_encode(bytes.len().saturating_sub(start).min(allowed));
         if cap == 0 {
-            return Some(false);
+            return Emit::Pending;
         }
         let run = ascii_plain_run(bytes, start, cap);
         if run > 0 {
             let end = start.saturating_add(run);
-            let slice = bytes.get(start..end)?;
+            let Some(slice) = bytes.get(start..end) else {
+                return Emit::Overflow;
+            };
             self.out.extend_from_slice(slice);
             #[cfg(test)]
             observe::record_encode(slice.len());
@@ -210,13 +275,18 @@ impl JsonWriter {
             *pos = end;
             if self.out.len() > self.max_len {
                 self.overflowed = true;
-                return None;
+                return Emit::Overflow;
             }
-            return Some(true);
+            return Emit::Done;
         }
-        let ch = text.get(start..)?.chars().next()?;
+        let Some(ch) = text.get(start..).and_then(|s| s.chars().next()) else {
+            return Emit::Overflow;
+        };
         let mut buf = [0_u8; 6];
         let encoded = encode_json_char(ch, &mut buf);
+        if self.soft_room().is_some_and(|room| room < encoded.len()) {
+            return Emit::SoftLimit;
+        }
         *pos = start.saturating_add(ch.len_utf8());
         self.emit_short(encoded, budget, metrics)
     }
@@ -227,18 +297,18 @@ impl JsonWriter {
         (pos, phase): (&mut usize, &mut StrPhase),
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
-    ) -> Option<bool> {
+    ) -> Emit {
         if *phase == StrPhase::Open {
-            if !self.emit_short(b"\"", budget, metrics)? {
-                return Some(false);
+            match self.emit_short(b"\"", budget, metrics) {
+                Emit::Done => *phase = StrPhase::Body,
+                other @ (Emit::Pending | Emit::SoftLimit | Emit::Overflow) => return other,
             }
-            *phase = StrPhase::Body;
         }
         if *phase == StrPhase::Body {
-            if !self.drain_str_body(text, pos, budget, metrics)? {
-                return Some(false);
+            match self.drain_str_body(text, pos, budget, metrics) {
+                Emit::Done => *phase = StrPhase::Close,
+                other @ (Emit::Pending | Emit::SoftLimit | Emit::Overflow) => return other,
             }
-            *phase = StrPhase::Close;
         }
         self.emit_short(b"\"", budget, metrics)
     }
@@ -249,13 +319,14 @@ impl JsonWriter {
         pos: &mut usize,
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
-    ) -> Option<bool> {
+    ) -> Emit {
         while *pos < text.len() {
-            if !self.step_str_run(text, pos, budget, metrics)? {
-                return Some(false);
+            match self.step_str_run(text, pos, budget, metrics) {
+                Emit::Done => {}
+                other @ (Emit::Pending | Emit::SoftLimit | Emit::Overflow) => return other,
             }
         }
-        Some(true)
+        Emit::Done
     }
 
     fn push_value_frame(&mut self, value: Value) {
@@ -301,38 +372,45 @@ impl JsonWriter {
         (mut items, mut idx, mut started): (Vec<Value>, usize, bool),
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
-    ) -> Option<bool> {
+    ) -> Emit {
         if !started {
-            if !self.emit_short(b"[", budget, metrics)? {
+            let res = self.emit_short(b"[", budget, metrics);
+            if res != Emit::Done {
                 self.stack.push(Frame::Array {
                     items,
                     idx,
                     started,
                 });
-                return Some(false);
+                return res;
             }
             started = true;
         }
         if idx >= items.len() {
-            if !self.emit_short(b"]", budget, metrics)? {
+            let res = self.emit_short(b"]", budget, metrics);
+            if matches!(res, Emit::Pending | Emit::SoftLimit) {
                 self.stack.push(Frame::Array {
                     items,
                     idx,
                     started,
                 });
-                return Some(false);
             }
-            return Some(true);
+            return res;
         }
-        if idx > 0 && !self.emit_short(b",", budget, metrics)? {
-            self.stack.push(Frame::Array {
-                items,
-                idx,
-                started,
-            });
-            return Some(false);
+        if idx > 0 {
+            let res = self.emit_short(b",", budget, metrics);
+            if res != Emit::Done {
+                self.stack.push(Frame::Array {
+                    items,
+                    idx,
+                    started,
+                });
+                return res;
+            }
         }
-        let next = mem::replace(items.get_mut(idx)?, Value::Null);
+        let Some(slot) = items.get_mut(idx) else {
+            return Emit::Overflow;
+        };
+        let next = mem::replace(slot, Value::Null);
         idx = idx.saturating_add(1);
         self.stack.push(Frame::Array {
             items,
@@ -340,7 +418,16 @@ impl JsonWriter {
             started,
         });
         self.push_value_frame(next);
-        Some(true)
+        Emit::Done
+    }
+
+    fn push_obj(&mut self, (entries, idx, started): ObjectFields, pending_val: Option<Value>) {
+        self.stack.push(Frame::Object {
+            entries,
+            idx,
+            started,
+            pending_val,
+        });
     }
 
     fn step_object_frame(
@@ -349,57 +436,44 @@ impl JsonWriter {
         pending_val: Option<Value>,
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
-    ) -> Option<bool> {
+    ) -> Emit {
         if let Some(val) = pending_val {
             return self.step_object_colon((entries, idx, started), val, budget, metrics);
         }
         if !started {
-            if !self.emit_short(b"{", budget, metrics)? {
-                self.stack.push(Frame::Object {
-                    entries,
-                    idx,
-                    started,
-                    pending_val: None,
-                });
-                return Some(false);
+            let res = self.emit_short(b"{", budget, metrics);
+            if res != Emit::Done {
+                self.push_obj((entries, idx, started), None);
+                return res;
             }
             started = true;
         }
         if idx >= entries.len() {
-            if !self.emit_short(b"}", budget, metrics)? {
-                self.stack.push(Frame::Object {
-                    entries,
-                    idx,
-                    started,
-                    pending_val: None,
-                });
-                return Some(false);
+            let res = self.emit_short(b"}", budget, metrics);
+            if matches!(res, Emit::Pending | Emit::SoftLimit) {
+                self.push_obj((entries, idx, started), None);
             }
-            return Some(true);
+            return res;
         }
-        if idx > 0 && !self.emit_short(b",", budget, metrics)? {
-            self.stack.push(Frame::Object {
-                entries,
-                idx,
-                started,
-                pending_val: None,
-            });
-            return Some(false);
+        if idx > 0 {
+            let res = self.emit_short(b",", budget, metrics);
+            if res != Emit::Done {
+                self.push_obj((entries, idx, started), None);
+                return res;
+            }
         }
-        let (k, v) = mem::replace(entries.get_mut(idx)?, (String::new(), Value::Null));
+        let Some(slot) = entries.get_mut(idx) else {
+            return Emit::Overflow;
+        };
+        let (k, v) = mem::replace(slot, (String::new(), Value::Null));
         idx = idx.saturating_add(1);
-        self.stack.push(Frame::Object {
-            entries,
-            idx,
-            started,
-            pending_val: Some(v),
-        });
+        self.push_obj((entries, idx, started), Some(v));
         self.stack.push(Frame::Str {
             text: k,
             pos: 0,
             phase: StrPhase::Open,
         });
-        Some(true)
+        Emit::Done
     }
 
     fn step_object_colon(
@@ -408,24 +482,15 @@ impl JsonWriter {
         val: Value,
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
-    ) -> Option<bool> {
-        if !self.emit_short(b":", budget, metrics)? {
-            self.stack.push(Frame::Object {
-                entries,
-                idx,
-                started,
-                pending_val: Some(val),
-            });
-            return Some(false);
+    ) -> Emit {
+        let res = self.emit_short(b":", budget, metrics);
+        if res != Emit::Done {
+            self.push_obj((entries, idx, started), Some(val));
+            return res;
         }
-        self.stack.push(Frame::Object {
-            entries,
-            idx,
-            started,
-            pending_val: None,
-        });
+        self.push_obj((entries, idx, started), None);
         self.push_value_frame(val);
-        Some(true)
+        Emit::Done
     }
 
     fn step_top_frame(
@@ -433,15 +498,15 @@ impl JsonWriter {
         frame: Frame,
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
-    ) -> Option<bool> {
+    ) -> Emit {
         match frame {
             Frame::Value(v) => {
                 self.push_value_frame(v);
-                Some(true)
+                Emit::Done
             }
             Frame::Literal { bytes, mut pos } => {
                 let res = self.step_literal(&bytes, &mut pos, budget, metrics);
-                if res == Some(false) {
+                if matches!(res, Emit::Pending | Emit::SoftLimit) {
                     self.stack.push(Frame::Literal { bytes, pos });
                 }
                 res
@@ -452,7 +517,7 @@ impl JsonWriter {
                 mut phase,
             } => {
                 let res = self.step_str_frame(&text, (&mut pos, &mut phase), budget, metrics);
-                if res == Some(false) {
+                if matches!(res, Emit::Pending | Emit::SoftLimit) {
                     self.stack.push(Frame::Str { text, pos, phase });
                 }
                 res
@@ -481,17 +546,19 @@ impl JsonWriter {
         }
         loop {
             match self.flush_pending(budget, metrics) {
-                None => return WriteStep::Overflow,
-                Some(false) => return WriteStep::Pending,
-                Some(true) => {}
+                Emit::Overflow => return WriteStep::Overflow,
+                Emit::Pending => return WriteStep::Pending,
+                Emit::SoftLimit => return WriteStep::SoftLimit,
+                Emit::Done => {}
             }
             let Some(frame) = self.stack.pop() else {
                 return WriteStep::Done(mem::take(&mut self.out));
             };
             match self.step_top_frame(frame, budget, metrics) {
-                None => return WriteStep::Overflow,
-                Some(false) => return WriteStep::Pending,
-                Some(true) => {}
+                Emit::Overflow => return WriteStep::Overflow,
+                Emit::Pending => return WriteStep::Pending,
+                Emit::SoftLimit => return WriteStep::SoftLimit,
+                Emit::Done => {}
             }
         }
     }
@@ -554,7 +621,9 @@ mod tests {
                     assert!(spent <= cap);
                     return (String::from_utf8(bytes).unwrap(), metrics.page_encode_bytes);
                 }
-                WriteStep::Overflow => panic!("unexpected overflow at cap {cap}"),
+                WriteStep::Overflow | WriteStep::SoftLimit => {
+                    panic!("unexpected overflow at cap {cap}")
+                }
             }
         }
         panic!("writer did not finish at cap {cap}");
@@ -597,7 +666,7 @@ mod tests {
                     overflowed = true;
                     break;
                 }
-                WriteStep::Done(_) => panic!("expected overflow"),
+                WriteStep::Done(_) | WriteStep::SoftLimit => panic!("expected overflow"),
             }
         }
         assert!(overflowed);

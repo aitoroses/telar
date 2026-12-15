@@ -890,6 +890,8 @@ fn queue_ready_upsert(
     };
     let len = line.len();
     let _ = peer.queue_owned(&line, tag);
+    #[cfg(test)]
+    super::conversation_budget::observe::record_live_upsert_queued(len);
     cap.items_rem = cap.items_rem.saturating_sub(1);
     cap.bytes_rem = cap.bytes_rem.saturating_sub(len);
     QueueReady::Queued
@@ -968,9 +970,6 @@ pub(super) fn stream_peer(
     }
     if cap.items_rem == 0 || cap.bytes_rem == 0 || client_has_buffered(peer) {
         return work.max(usize::from(peer.out_len() < OUT_BYTES / 2));
-    }
-    if peer.out_len() >= OUT_BYTES / 2 {
-        return work;
     }
     let Some(upserts) = ep.source.changes(binding, owner, &mut peer.budget) else {
         ep.gap(peer, request);

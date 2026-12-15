@@ -1,5 +1,27 @@
 import type { ConversationItem } from "../conversation.js";
 import { parseIsoUtc } from "../iso.js";
+import {
+  type ClaudeChangeChunk,
+  type ClaudeItemMeta,
+  type ClaudeKeysResult,
+  type ParsedVisibleRow,
+  STAGED_CHUNKS,
+  type StagedChunk,
+  createStagedChunk,
+  digestHex,
+  dropStagedChunks,
+  feedStagedFragment,
+  finishDigest,
+  handlePullPhase,
+  stepStagedBodyHashes,
+  takeItemKeysPage,
+  takeKeysPage,
+  takeReduceDeltaPage,
+  updateDigest,
+  utf8ByteLen,
+} from "./claude-transcript-stage.js";
+
+export type { ClaudeChangeChunk, ClaudeItemMeta, ClaudeKeysResult };
 
 export interface ClaudeUsage {
   readonly input: number;
@@ -229,20 +251,6 @@ function visible(rec: Rec, line: number): Checked<Visible | undefined> {
   return { line, role, primary, uuid, indexed: index !== undefined, blocks };
 }
 
-export interface ClaudeItemMeta {
-  readonly order: number;
-  readonly hash: string;
-  readonly owner: string;
-}
-export interface ClaudeChangeChunk {
-  readonly index: number;
-  readonly id: string;
-  readonly order: number;
-  readonly revision: number;
-  readonly role: ConversationItem["role"];
-  readonly text: string;
-  readonly complete: boolean;
-}
 export type ClaudeReducerInput =
   | {
       readonly phase: "stage";
@@ -250,14 +258,22 @@ export type ClaudeReducerInput =
       readonly line: number;
       readonly reset: boolean;
       readonly final: boolean;
+      readonly maxBytes?: number | undefined;
     }
-  | { readonly phase: "keys"; readonly line: number }
+  | {
+      readonly phase: "keys";
+      readonly stageId?: string | undefined;
+      readonly line: number;
+      readonly maxBytes?: number | undefined;
+    }
   | {
       readonly phase: "items";
       readonly stageId?: string | undefined;
       readonly line: number;
       readonly seen: readonly string[];
       readonly aliases: Readonly<Record<string, string>>;
+      readonly moreInputs?: boolean | undefined;
+      readonly maxBytes?: number | undefined;
     }
   | {
       readonly phase: "reduce";
@@ -268,19 +284,20 @@ export type ClaudeReducerInput =
       readonly seen: readonly string[];
       readonly aliases: Readonly<Record<string, string>>;
       readonly items: Readonly<Record<string, ClaudeItemMeta>>;
+      readonly moreInputs?: boolean | undefined;
+      readonly maxBytes?: number | undefined;
     }
   | {
       readonly phase: "pull";
       readonly stageId: string;
       readonly line: number;
       readonly maxBytes: number;
+    }
+  | {
+      readonly phase: "drop";
+      readonly stageIds: readonly string[];
+      readonly line: number;
     };
-export interface ClaudeKeysResult {
-  readonly lines: number;
-  readonly hasVisible: boolean;
-  readonly replayKeys: readonly string[];
-  readonly aliasKeys: readonly string[];
-}
 export type ClaudeReducerOutput =
   | {
       readonly phase: "stage";
@@ -292,11 +309,15 @@ export type ClaudeReducerOutput =
   | {
       readonly phase: "items";
       readonly itemKeys: readonly string[];
+      readonly done?: boolean | undefined;
     }
   | {
       readonly phase: "reduce";
       readonly done: false;
       readonly hashedBytes: number;
+      readonly seenDelta?: readonly string[] | undefined;
+      readonly aliasDelta?: Readonly<Record<string, string>> | undefined;
+      readonly itemDelta?: Readonly<Record<string, ClaudeItemMeta>> | undefined;
     }
   | {
       readonly phase: "reduce";
@@ -314,172 +335,11 @@ export type ClaudeReducerOutput =
       readonly phase: "pull";
       readonly done: boolean;
       readonly chunks: readonly ClaudeChangeChunk[];
+    }
+  | {
+      readonly phase: "drop";
+      readonly dropped: number;
     };
-
-const hex32 = (n: number) => (n >>> 0).toString(16).padStart(8, "0");
-
-interface DigestState {
-  h1: number;
-  h2: number;
-  h3: number;
-  h4: number;
-  len: number;
-}
-
-const newDigest = (): DigestState => ({
-  h1: 0x811c9dc5,
-  h2: 0x9e3779b1,
-  h3: 0x85ebca77,
-  h4: 0xc2b2ae3d,
-  len: 0,
-});
-
-const updateDigest = (d: DigestState, s: string, start = 0, end = s.length): number => {
-  let { h1, h2, h3, h4, len } = d;
-  for (let idx = start; idx < end; idx += 1) {
-    const c = s.charCodeAt(idx);
-    const i = len;
-    h1 = Math.imul(h1 ^ c, 0x01000193);
-    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
-    h3 = Math.imul(h3 ^ (c ^ (i << 5)), 0xc2b2ae35);
-    h4 = Math.imul((h4 + c) ^ (h1 >>> 13), 0x27d4eb2d);
-    len += 1;
-  }
-  d.h1 = h1;
-  d.h2 = h2;
-  d.h3 = h3;
-  d.h4 = h4;
-  d.len = len;
-  return end - start;
-};
-
-const finishDigest = (d: DigestState): string =>
-  `${d.len.toString(16)}:${hex32(d.h1)}${hex32(d.h2)}${hex32(d.h3)}${hex32(d.h4)}`;
-
-const digestHex = (s: string): string => {
-  const d = newDigest();
-  updateDigest(d, s);
-  return finishDigest(d);
-};
-
-interface ParsedRow extends Visible {
-  readonly replayKey: string | undefined;
-}
-
-interface RawStagedLine {
-  readonly text: string;
-  readonly replayKey: string;
-}
-
-interface StagedChunk {
-  readonly session: string;
-  readonly cwd: string;
-  readonly line: number;
-  totalChars: number;
-  curLine: string;
-  curDigest: DigestState;
-  pendingCr: boolean;
-  rawLines: RawStagedLine[];
-  parsed: ParsedRow[] | undefined;
-  lineCount: number;
-  hashRow: number;
-  hashBlock: number;
-  hashPos: number;
-  bodyDigest: DigestState;
-  bodyHashes: Map<string, string>;
-  pendingChanges: ConversationItem[] | undefined;
-  pullIndex: number;
-  pullPos: number;
-}
-
-const MAX_STAGED = 32;
-const MAX_STAGED_CHARS = 1_048_576;
-const STAGED_CHUNKS = new Map<string, StagedChunk>();
-
-const jsonCharBytes = (c: number, hasPair: boolean): number => {
-  if (hasPair) return 4;
-  if (
-    c === 0x22 ||
-    c === 0x5c ||
-    c === 0x08 ||
-    c === 0x0c ||
-    c === 0x0a ||
-    c === 0x0d ||
-    c === 0x09
-  )
-    return 2;
-  if (c < 0x20) return 6;
-  if (c <= 0x7f) return 1;
-  if (c <= 0x7ff) return 2;
-  return 3;
-};
-
-const sliceJsonBounded = (
-  text: string,
-  start: number,
-  budget: number,
-): { end: number; used: number } => {
-  let pos = start;
-  let used = 0;
-  while (pos < text.length) {
-    const c = text.charCodeAt(pos);
-    const hasPair =
-      c >= 0xd800 &&
-      c <= 0xdbff &&
-      pos + 1 < text.length &&
-      text.charCodeAt(pos + 1) >= 0xdc00 &&
-      text.charCodeAt(pos + 1) <= 0xdfff;
-    const step = hasPair ? 2 : 1;
-    const cost = jsonCharBytes(c, hasPair);
-    if (used + cost > budget) break;
-    used += cost;
-    pos += step;
-  }
-  return { end: pos, used };
-};
-
-const feedStagedFragment = (st: StagedChunk, fragment: string): number | undefined => {
-  if (st.totalChars + fragment.length > MAX_STAGED_CHARS) return undefined;
-  st.totalChars += fragment.length;
-  let hashed = 0;
-  let segStart = 0;
-  for (let i = 0; i < fragment.length; i += 1) {
-    const ch = fragment.charCodeAt(i);
-    if (ch === 0x0a) {
-      if (i > segStart) {
-        const piece = fragment.slice(segStart, i);
-        st.curLine += piece;
-        hashed += updateDigest(st.curDigest, piece);
-      }
-      st.pendingCr = false;
-      st.rawLines.push({ text: st.curLine, replayKey: finishDigest(st.curDigest) });
-      st.curLine = "";
-      st.curDigest = newDigest();
-      segStart = i + 1;
-      continue;
-    }
-    if (st.pendingCr) {
-      st.curLine += "\r";
-      hashed += updateDigest(st.curDigest, "\r");
-      st.pendingCr = false;
-    }
-    if (ch === 0x0d) {
-      if (i > segStart) {
-        const piece = fragment.slice(segStart, i);
-        st.curLine += piece;
-        hashed += updateDigest(st.curDigest, piece);
-      }
-      st.pendingCr = true;
-      segStart = i + 1;
-    }
-  }
-  if (fragment.length > segStart) {
-    const piece = fragment.slice(segStart);
-    st.curLine += piece;
-    hashed += updateDigest(st.curDigest, piece);
-  }
-  return hashed;
-};
 
 const parseOneLine = (
   line: string,
@@ -487,7 +347,7 @@ const parseOneLine = (
   session: string,
   cwd: string,
   lineNo: number,
-): Checked<ParsedRow | undefined> => {
+): Checked<ParsedVisibleRow | undefined> => {
   if (line.trim() === "") return null;
   let rec: unknown;
   try {
@@ -504,7 +364,7 @@ const parseOneLine = (
   return { ...row, replayKey: row.blocks.length > 0 ? replayKey : undefined };
 };
 
-const extractKeys = (rows: readonly ParsedRow[], count: number): ClaudeKeysResult => {
+const extractKeys = (rows: readonly ParsedVisibleRow[], count: number): ClaudeKeysResult => {
   const replayKeys = new Set<string>();
   const aliasKeys = new Set<string>();
   let hasVisible = false;
@@ -544,33 +404,8 @@ const handleStagePhase = (
 ): ClaudeReducerOutput | undefined => {
   let st: StagedChunk | undefined;
   if (input.reset) {
-    STAGED_CHUNKS.delete(input.stageId);
-    while (STAGED_CHUNKS.size >= MAX_STAGED) {
-      const oldest = STAGED_CHUNKS.keys().next().value;
-      if (oldest === undefined) break;
-      STAGED_CHUNKS.delete(oldest);
-    }
-    st = {
-      session,
-      cwd,
-      line: input.line,
-      totalChars: 0,
-      curLine: "",
-      curDigest: newDigest(),
-      pendingCr: false,
-      rawLines: [],
-      parsed: undefined,
-      lineCount: 0,
-      hashRow: 0,
-      hashBlock: 0,
-      hashPos: 0,
-      bodyDigest: newDigest(),
-      bodyHashes: new Map(),
-      pendingChanges: undefined,
-      pullIndex: 0,
-      pullPos: 0,
-    };
-    STAGED_CHUNKS.set(input.stageId, st);
+    st = createStagedChunk(input.stageId, session, cwd, input.line);
+    if (!st) return undefined;
   } else {
     st = STAGED_CHUNKS.get(input.stageId);
     if (!st || st.session !== session || st.cwd !== cwd || st.line !== input.line || st.parsed) {
@@ -594,7 +429,7 @@ const handleStagePhase = (
     st.rawLines.push({ text: st.curLine, replayKey: finishDigest(st.curDigest) });
     st.curLine = "";
   }
-  const rows: ParsedRow[] = [];
+  const rows: ParsedVisibleRow[] = [];
   for (const [idx, raw] of st.rawLines.entries()) {
     const parsed = parseOneLine(raw.text, raw.replayKey, session, cwd, st.line + idx);
     if (parsed === null) {
@@ -606,113 +441,16 @@ const handleStagePhase = (
   st.lineCount = st.rawLines.length;
   st.rawLines = [];
   st.parsed = rows;
-  const keys = extractKeys(rows, st.lineCount);
-  if (!keys.hasVisible && keys.aliasKeys.length === 0) STAGED_CHUNKS.delete(input.stageId);
-  return { phase: "stage", accepted: true, hashedBytes: totalHashed, keys };
-};
-
-const stepStagedBodyHashes = (
-  st: StagedChunk,
-  rows: readonly ParsedRow[],
-  seenInput: readonly string[],
-  hashCap: number,
-): { done: boolean; hashed: number } => {
-  const seen = new Set(seenInput);
-  for (let i = 0; i < st.hashRow && i < rows.length; i += 1) {
-    const prev = rows[i];
-    if (prev?.replayKey !== undefined) seen.add(prev.replayKey);
-  }
-  let rem = Math.max(0, hashCap);
-  let hashed = 0;
-  while (st.hashRow < rows.length) {
-    const r = rows[st.hashRow];
-    if (!r) break;
-    if (r.replayKey !== undefined && seen.has(r.replayKey)) {
-      st.hashRow += 1;
-      st.hashBlock = 0;
-      st.hashPos = 0;
-      st.bodyDigest = newDigest();
-      continue;
-    }
-    if (st.hashBlock >= r.blocks.length) {
-      if (r.replayKey !== undefined) seen.add(r.replayKey);
-      st.hashRow += 1;
-      st.hashBlock = 0;
-      st.hashPos = 0;
-      st.bodyDigest = newDigest();
-      continue;
-    }
-    const blk = r.blocks[st.hashBlock];
-    if (!blk) break;
-    const body = blk[1];
-    const key = `${st.hashRow}:${st.hashBlock}`;
-    if (!st.bodyHashes.has(key)) {
-      if (rem === 0) return { done: false, hashed };
-      const take = Math.min(rem, body.length - st.hashPos);
-      if (take > 0) {
-        const done = updateDigest(st.bodyDigest, body, st.hashPos, st.hashPos + take);
-        st.hashPos += done;
-        hashed += done;
-        rem -= done;
-      }
-      if (st.hashPos < body.length) return { done: false, hashed };
-      st.bodyHashes.set(key, finishDigest(st.bodyDigest));
-      st.bodyDigest = newDigest();
-      st.hashPos = 0;
-    }
-    st.hashBlock += 1;
-  }
-  return { done: true, hashed };
-};
-
-const handlePullPhase = (
-  session: string,
-  cwd: string,
-  input: Extract<ClaudeReducerInput, { readonly phase: "pull" }>,
-): ClaudeReducerOutput | undefined => {
-  const st = STAGED_CHUNKS.get(input.stageId);
-  if (
-    !st ||
-    st.session !== session ||
-    st.cwd !== cwd ||
-    st.line !== input.line ||
-    !st.pendingChanges
-  ) {
+  const fullKeys = extractKeys(rows, st.lineCount);
+  st.hasVisible = fullKeys.hasVisible;
+  st.keysReplay = [...fullKeys.replayKeys];
+  st.keysAlias = [...fullKeys.aliasKeys];
+  st.keysReplayPos = 0;
+  st.keysAliasPos = 0;
+  const keys = takeKeysPage(st, input.maxBytes);
+  if (!st.hasVisible && st.keysAlias.length === 0 && keys.done === true)
     STAGED_CHUNKS.delete(input.stageId);
-    return undefined;
-  }
-  const chunks: ClaudeChangeChunk[] = [];
-  let rem = Math.max(256, input.maxBytes) - 64;
-  while (st.pullIndex < st.pendingChanges.length && rem > 160) {
-    const item = st.pendingChanges[st.pullIndex];
-    if (!item) break;
-    const overhead = 112 + JSON.stringify(item.id).length + item.role.length;
-    if (overhead >= rem) break;
-    const room = rem - overhead;
-    const { end, used } = sliceJsonBounded(item.text, st.pullPos, room);
-    if (end === st.pullPos && st.pullPos < item.text.length) break;
-    const complete = end >= item.text.length;
-    chunks.push({
-      index: st.pullIndex,
-      id: item.id,
-      order: item.order,
-      revision: item.revision,
-      role: item.role,
-      text: item.text.slice(st.pullPos, end),
-      complete,
-    });
-    rem -= overhead + used;
-    if (complete) {
-      st.pullIndex += 1;
-      st.pullPos = 0;
-    } else {
-      st.pullPos = end;
-      break;
-    }
-  }
-  const done = st.pullIndex >= st.pendingChanges.length;
-  if (done) STAGED_CHUNKS.delete(input.stageId);
-  return { phase: "pull", done, chunks };
+  return { phase: "stage", accepted: true, hashedBytes: totalHashed, keys };
 };
 
 function parseChunkRows(
@@ -720,10 +458,10 @@ function parseChunkRows(
   session: string,
   cwd: string,
   baseLine: number,
-): { readonly rows: ParsedRow[]; readonly count: number } | undefined {
+): { readonly rows: ParsedVisibleRow[]; readonly count: number } | undefined {
   const lines = text.split("\n");
   if (lines.at(-1) === "") lines.pop();
-  const rows: ParsedRow[] = [];
+  const rows: ParsedVisibleRow[] = [];
   for (const [idx, raw] of lines.entries()) {
     const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
     if (line.trim() === "") return undefined;
@@ -778,71 +516,47 @@ function resolveRowAnchor(
   return anchor;
 }
 
-export function claudeConversationReducer(
-  text: string,
-  session: string,
-  cwd: string,
-  input: ClaudeReducerInput,
-): ClaudeReducerOutput | undefined {
-  if (input.phase === "stage") return handleStagePhase(text, session, cwd, input);
-  if (input.phase === "pull") return handlePullPhase(session, cwd, input);
-  const stageId = input.phase === "keys" ? undefined : input.stageId;
-  let staged: StagedChunk | undefined;
-  let rows: ParsedRow[];
-  let count: number;
-  if (stageId !== undefined) {
-    staged = STAGED_CHUNKS.get(stageId);
-    if (
-      !staged ||
-      staged.session !== session ||
-      staged.cwd !== cwd ||
-      staged.line !== input.line ||
-      !staged.parsed
-    ) {
-      STAGED_CHUNKS.delete(stageId);
-      return undefined;
+const collectItemKeys = (
+  rows: readonly ParsedVisibleRow[],
+  seen: Set<string>,
+  aliases: Map<string, string>,
+): string[] | undefined => {
+  const itemKeys = new Set<string>();
+  for (const r of rows) {
+    if (r.replayKey !== undefined) {
+      if (seen.has(r.replayKey)) continue;
+      seen.add(r.replayKey);
     }
-    rows = staged.parsed;
-    count = staged.lineCount;
-  } else {
-    const parsed = parseChunkRows(text, session, cwd, input.line);
-    if (!parsed) return undefined;
-    rows = parsed.rows;
-    count = parsed.count;
+    const native = resolveRowAnchor(r, aliases);
+    if (native === undefined) return undefined;
+    for (const [slot] of r.blocks) itemKeys.add(`${r.role}:${native}:${slot}`);
   }
-  if (input.phase === "keys") {
-    return { phase: "keys", ...extractKeys(rows, count) };
-  }
-  const seen = new Set(input.seen);
-  const aliases = new Map(Object.entries(input.aliases));
-  if (input.phase === "items") {
-    const itemKeys = new Set<string>();
-    for (const r of rows) {
-      if (r.replayKey !== undefined) {
-        if (seen.has(r.replayKey)) continue;
-        seen.add(r.replayKey);
-      }
-      const native = resolveRowAnchor(r, aliases);
-      if (native === undefined) {
-        if (stageId !== undefined) STAGED_CHUNKS.delete(stageId);
-        return undefined;
-      }
-      for (const [slot] of r.blocks) itemKeys.add(`${r.role}:${native}:${slot}`);
+  return [...itemKeys];
+};
+
+const runReduction = (
+  rows: readonly ParsedVisibleRow[],
+  seen: Set<string>,
+  aliases: Map<string, string>,
+  items: Map<string, ClaudeItemMeta>,
+  startNextOrder: number,
+  bodyHashes?: Map<string, string>,
+):
+  | {
+      readonly nextOrder: number;
+      readonly seenDelta: string[];
+      readonly aliasDelta: Record<string, string>;
+      readonly itemDelta: Record<string, ClaudeItemMeta>;
+      readonly changes: ConversationItem[];
+      readonly extraHashed: number;
     }
-    return { phase: "items", itemKeys: [...itemKeys] };
-  }
-  let hashedBytes = 0;
-  if (staged !== undefined && input.hashCap !== undefined) {
-    const step = stepStagedBodyHashes(staged, rows, input.seen, input.hashCap);
-    hashedBytes = step.hashed;
-    if (!step.done) return { phase: "reduce", done: false, hashedBytes };
-  }
-  const items = new Map<string, ClaudeItemMeta>(Object.entries(input.items));
+  | undefined => {
   const seenDelta: string[] = [];
   const aliasDelta: Record<string, string> = {};
   const itemDelta: Record<string, ClaudeItemMeta> = {};
   const changes: ConversationItem[] = [];
-  let nextOrder = input.nextOrder;
+  let nextOrder = startNextOrder;
+  let extraHashed = 0;
   for (const [rowIdx, r] of rows.entries()) {
     if (r.replayKey !== undefined) {
       if (seen.has(r.replayKey)) continue;
@@ -850,20 +564,14 @@ export function claudeConversationReducer(
       seenDelta.push(r.replayKey);
     }
     const native = resolveRowAnchor(r, aliases, aliasDelta);
-    if (native === undefined) {
-      if (stageId !== undefined) STAGED_CHUNKS.delete(stageId);
-      return undefined;
-    }
+    if (native === undefined) return undefined;
     for (const [blkIdx, [slot, body]] of r.blocks.entries()) {
       const id = `${r.role}:${native}:${slot}`;
       const was = items.get(id);
-      if (was && was.owner !== (r.uuid ?? "") && !r.indexed) {
-        if (stageId !== undefined) STAGED_CHUNKS.delete(stageId);
-        return undefined;
-      }
-      const preHash = staged?.bodyHashes.get(`${rowIdx}:${blkIdx}`);
+      if (was && was.owner !== (r.uuid ?? "") && !r.indexed) return undefined;
+      const preHash = bodyHashes?.get(`${rowIdx}:${blkIdx}`);
       const hash = preHash ?? digestHex(body);
-      if (preHash === undefined) hashedBytes += body.length;
+      if (preHash === undefined) extraHashed += utf8ByteLen(body);
       if (was?.hash === hash) continue;
       const order = was ? was.order : nextOrder++;
       const next: ConversationItem = { id, order, revision: r.line, role: r.role, text: body };
@@ -873,35 +581,133 @@ export function claudeConversationReducer(
       changes.push(next);
     }
   }
-  if (staged !== undefined && stageId !== undefined) {
-    staged.parsed = undefined;
-    staged.bodyHashes.clear();
-    if (changes.length === 0) {
+  return { nextOrder, seenDelta, aliasDelta, itemDelta, changes, extraHashed };
+};
+
+export function claudeConversationReducer(
+  text: string,
+  session: string,
+  cwd: string,
+  input: ClaudeReducerInput,
+): ClaudeReducerOutput | undefined {
+  if (input.phase === "drop") return { phase: "drop", dropped: dropStagedChunks(input.stageIds) };
+  if (input.phase === "stage") return handleStagePhase(text, session, cwd, input);
+  if (input.phase === "pull") return handlePullPhase(session, cwd, input);
+  const stageId = input.stageId;
+  let staged: StagedChunk | undefined;
+  let rows: ParsedVisibleRow[] = [];
+  let count = 0;
+  if (stageId !== undefined) {
+    staged = STAGED_CHUNKS.get(stageId);
+    const okState =
+      input.phase === "reduce"
+        ? Boolean(staged?.parsed || staged?.reduced)
+        : Boolean(staged?.parsed);
+    if (
+      !staged ||
+      staged.session !== session ||
+      staged.cwd !== cwd ||
+      staged.line !== input.line ||
+      !okState
+    ) {
       STAGED_CHUNKS.delete(stageId);
-    } else {
-      staged.pendingChanges = changes;
+      return undefined;
     }
-    return {
-      phase: "reduce",
-      done: true,
-      hashedBytes,
-      line: input.line + count,
-      nextOrder,
-      seenDelta,
-      aliasDelta,
-      itemDelta,
-      changes: [],
-      changeCount: changes.length,
-    };
+    rows = staged.parsed ?? [];
+    count = staged.lineCount;
+  } else {
+    const parsed = parseChunkRows(text, session, cwd, input.line);
+    if (!parsed) return undefined;
+    rows = parsed.rows;
+    count = parsed.count;
   }
+  if (input.phase === "keys") {
+    if (staged !== undefined && stageId !== undefined) {
+      const keys = takeKeysPage(staged, input.maxBytes);
+      if (!staged.hasVisible && staged.keysAlias.length === 0 && keys.done === true)
+        STAGED_CHUNKS.delete(stageId);
+      return { phase: "keys", ...keys };
+    }
+    return { phase: "keys", ...extractKeys(rows, count) };
+  }
+  if (input.phase === "items") {
+    if (staged !== undefined && stageId !== undefined) {
+      for (const k of input.seen) staged.inSeen.add(k);
+      for (const [k, v] of Object.entries(input.aliases)) staged.inAliases.set(k, v);
+      if (input.moreInputs === true) return { phase: "items", itemKeys: [], done: false };
+      if (staged.pendingItemKeys === undefined) {
+        const list = collectItemKeys(rows, new Set(staged.inSeen), new Map(staged.inAliases));
+        if (list === undefined) {
+          STAGED_CHUNKS.delete(stageId);
+          return undefined;
+        }
+        staged.pendingItemKeys = list;
+        staged.itemKeysPos = 0;
+      }
+      return { phase: "items", ...takeItemKeysPage(staged, input.maxBytes) };
+    }
+    const list = collectItemKeys(rows, new Set(input.seen), new Map(Object.entries(input.aliases)));
+    return list === undefined ? undefined : { phase: "items", itemKeys: list };
+  }
+  if (staged !== undefined && stageId !== undefined) {
+    if (!staged.reduced) {
+      for (const k of input.seen) staged.inSeen.add(k);
+      for (const [k, v] of Object.entries(input.aliases)) staged.inAliases.set(k, v);
+      for (const [k, v] of Object.entries(input.items)) staged.inItems.set(k, v);
+      if (input.moreInputs === true) return { phase: "reduce", done: false, hashedBytes: 0 };
+      let hashedBytes = 0;
+      if (input.hashCap !== undefined) {
+        const step = stepStagedBodyHashes(staged, rows, input.hashCap);
+        hashedBytes = step.hashed;
+        if (!step.done) return { phase: "reduce", done: false, hashedBytes };
+      }
+      const res = runReduction(
+        rows,
+        new Set(staged.inSeen),
+        new Map(staged.inAliases),
+        new Map(staged.inItems),
+        input.nextOrder,
+        staged.bodyHashes,
+      );
+      if (!res) {
+        STAGED_CHUNKS.delete(stageId);
+        return undefined;
+      }
+      staged.reduced = true;
+      staged.resultLine = input.line + count;
+      staged.resultNextOrder = res.nextOrder;
+      staged.pendingSeenDelta = res.seenDelta;
+      staged.seenDeltaPos = 0;
+      staged.pendingAliasDelta = Object.entries(res.aliasDelta);
+      staged.aliasDeltaPos = 0;
+      staged.pendingItemDelta = Object.entries(res.itemDelta);
+      staged.itemDeltaPos = 0;
+      staged.pendingChanges = res.changes;
+      staged.parsed = undefined;
+      staged.bodyHashes.clear();
+      staged.inSeen.clear();
+      staged.inAliases.clear();
+      staged.inItems.clear();
+      return takeReduceDeltaPage(stageId, staged, hashedBytes + res.extraHashed, input.maxBytes);
+    }
+    return takeReduceDeltaPage(stageId, staged, 0, input.maxBytes);
+  }
+  const res = runReduction(
+    rows,
+    new Set(input.seen),
+    new Map(Object.entries(input.aliases)),
+    new Map(Object.entries(input.items)),
+    input.nextOrder,
+  );
+  if (!res) return undefined;
   return {
     phase: "reduce",
     line: input.line + count,
-    nextOrder,
-    seenDelta,
-    aliasDelta,
-    itemDelta,
-    changes,
+    nextOrder: res.nextOrder,
+    seenDelta: res.seenDelta,
+    aliasDelta: res.aliasDelta,
+    itemDelta: res.itemDelta,
+    changes: res.changes,
   };
 }
 
