@@ -90,7 +90,9 @@ mod tests {
 
         let engine_re = fx.reopen_engine();
         let pool_re = fx.reopen_pool();
-        let inst_re = CheckedInstallation::new(&fx.home, &fx.config, &engine_re, &pool_re).unwrap();
+        let inst_re =
+            CheckedInstallation::new(&fx.home, &fx.config, &engine_re, &pool_re, &fx.writers)
+                .unwrap();
         let policy_re = CachePolicy::new(inst_re);
         let EnrollOutcome::Enrolled { receipt } =
             policy_re.enroll(&[target("telar/a"), target("telar/b")], &[], &obs)
@@ -124,7 +126,9 @@ mod tests {
 
         let engine_re = fx.reopen_engine();
         let pool_re = fx.reopen_pool();
-        let inst_re = CheckedInstallation::new(&fx.home, &fx.config, &engine_re, &pool_re).unwrap();
+        let inst_re =
+            CheckedInstallation::new(&fx.home, &fx.config, &engine_re, &pool_re, &fx.writers)
+                .unwrap();
         let policy_re = CachePolicy::new(inst_re);
         let EnrollOutcome::Enrolled { receipt } = policy_re.enroll(&[target("telar/a")], &[], &obs)
         else {
@@ -142,7 +146,7 @@ mod tests {
         let flip_obs = FlipRevObserver {
             base: fx.clean_consumers(),
             calls: AtomicUsize::new(0),
-            flip_at: 2,
+            flip_at: 4,
         };
         assert!(matches!(
             fx.policy().enroll(&[target("telar/a")], &[], &flip_obs),
@@ -169,7 +173,9 @@ mod tests {
 
         let engine_re = fx.reopen_engine();
         let pool_re = fx.reopen_pool();
-        let inst_re = CheckedInstallation::new(&fx.home, &fx.config, &engine_re, &pool_re).unwrap();
+        let inst_re =
+            CheckedInstallation::new(&fx.home, &fx.config, &engine_re, &pool_re, &fx.writers)
+                .unwrap();
         let policy_re = CachePolicy::new(inst_re);
         let EnrollOutcome::Enrolled { receipt } = policy_re.enroll(&[target("telar/a")], &[], &obs)
         else {
@@ -197,7 +203,9 @@ mod tests {
 
         let engine_re = fx.reopen_engine();
         let pool_re = fx.reopen_pool();
-        let inst_re = CheckedInstallation::new(&fx.home, &fx.config, &engine_re, &pool_re).unwrap();
+        let inst_re =
+            CheckedInstallation::new(&fx.home, &fx.config, &engine_re, &pool_re, &fx.writers)
+                .unwrap();
         let policy_re = CachePolicy::new(inst_re);
         let EnrollOutcome::Enrolled { receipt } = policy_re.enroll(&[target("telar/a")], &[], &obs)
         else {
@@ -224,7 +232,9 @@ mod tests {
 
         let engine_1 = fx.reopen_engine();
         let pool_1 = fx.reopen_pool();
-        let inst_1 = CheckedInstallation::new(&fx.home, &fx.config, &engine_1, &pool_1).unwrap();
+        let inst_1 =
+            CheckedInstallation::new(&fx.home, &fx.config, &engine_1, &pool_1, &fx.writers)
+                .unwrap();
         let policy_1 = CachePolicy::new(inst_1);
         let mut obs_1 = fx.clean_consumers();
         obs_1.provenance = Some(policy_1.provenance().clone());
@@ -234,7 +244,8 @@ mod tests {
             "att-two-cold",
             "launch-two-cold",
         );
-        let permit = expect_admitted(policy_1.try_shared_use(&sreq, &StaticObserver(obs_1)));
+        let obs_1_owner = StaticObserver(obs_1);
+        let permit = expect_admitted(policy_1.try_shared_use(&sreq, &obs_1_owner));
         let grant = permit.grant().to_owned();
         let assoc = permit.associate().unwrap();
         drop(assoc);
@@ -253,7 +264,9 @@ mod tests {
     ) {
         let engine_2 = fx.reopen_engine();
         let pool_2 = fx.reopen_pool();
-        let inst_2 = CheckedInstallation::new(&fx.home, &fx.config, &engine_2, &pool_2).unwrap();
+        let inst_2 =
+            CheckedInstallation::new(&fx.home, &fx.config, &engine_2, &pool_2, &fx.writers)
+                .unwrap();
         let policy_2 = CachePolicy::new(inst_2);
         assert_eq!(
             policy_2.inspect_enrollment().unwrap(),
@@ -301,10 +314,8 @@ mod tests {
             "att-unk-empty",
             "launch-unk-empty",
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
+        let obs = StaticObserver(fx.clean_consumers());
+        let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &obs));
         let grant = permit.grant().to_owned();
         drop(permit.associate().unwrap());
         fx.set_declarations(&[]);

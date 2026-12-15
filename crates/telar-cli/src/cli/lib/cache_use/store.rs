@@ -201,6 +201,7 @@ enum PersistedStage {
 pub(super) fn probe_proven_unmanaged(
     inst: &CheckedInstallation<'_>,
 ) -> Result<bool, PolicyOutcome> {
+    let _pin = inst.try_pin_writers()?;
     inst.recheck()?;
     let state_power = open_verified_state_power(inst)?;
     if probe_flag(&state_power, ENROLLMENT_DIR)?
@@ -216,6 +217,90 @@ pub(super) fn probe_proven_unmanaged(
     verify_state_power_identity(inst, &state_power)?;
     inst.recheck()?;
     Ok(unmanaged)
+}
+
+pub(super) fn verify_ready_receipt_readonly(
+    inst: &CheckedInstallation<'_>,
+    expected: &EnrollmentReceipt,
+) -> Result<(), PolicyOutcome> {
+    let record = read_persisted_record_readonly(inst)?;
+    let PersistedStage::Ready {
+        creation_hex,
+        anchor_hex,
+    } = record.stage
+    else {
+        return Err(PolicyOutcome::Deferred(DeferReason::EnrollmentUnvalidated(
+            String::from("enrollment stage is no longer Ready"),
+        )));
+    };
+    let creation = decode_creation(&creation_hex)?;
+    let anchor = decode_anchor(&anchor_hex)?;
+    let actual = EnrollmentReceipt::from_parts(inst.instance(), &creation, &anchor);
+    if actual != *expected {
+        return Err(PolicyOutcome::Deferred(DeferReason::EnrolledStateChanged(
+            String::from("enrollment receipt changed under policy protection"),
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn verify_pending_stage_readonly(
+    inst: &CheckedInstallation<'_>,
+    creation: &Creation,
+    anchor: &Anchor,
+) -> Result<(), PolicyOutcome> {
+    let record = read_persisted_record_readonly(inst)?;
+    let PersistedStage::PendingBaseline {
+        creation_hex,
+        anchor_hex,
+    } = record.stage
+    else {
+        return Err(PolicyOutcome::Deferred(DeferReason::EnrolledStateChanged(
+            String::from("enrollment stage is no longer PendingBaseline"),
+        )));
+    };
+    if creation_hex != encode_hex(&creation.to_bytes())
+        || anchor_hex != encode_hex(&anchor.to_bytes())
+    {
+        return Err(PolicyOutcome::Deferred(DeferReason::EnrolledStateChanged(
+            String::from("enrollment PendingBaseline ticket or anchor changed"),
+        )));
+    }
+    Ok(())
+}
+
+fn read_persisted_record_readonly(
+    inst: &CheckedInstallation<'_>,
+) -> Result<PersistedEnrollment, PolicyOutcome> {
+    let state_power = open_verified_state_power(inst)?;
+    if probe_flag(&state_power, LEGACY_ENROLLMENT_FILE)?
+        || !probe_flag(&state_power, ENROLLMENT_DIR)?
+    {
+        return Err(PolicyOutcome::Deferred(DeferReason::EnrolledStateChanged(
+            String::from("enrollment metadata missing or legacy under policy protection"),
+        )));
+    }
+    let meta_power = open_meta_power(inst)?;
+    let raw =
+        read_durable_private(&meta_power, ENROLLMENT_FILE, MAX_ENROLLMENT_BYTES).map_err(|e| {
+            PolicyOutcome::Deferred(DeferReason::EnrolledStateChanged(format!(
+                "unreadable enrollment metadata: {e}"
+            )))
+        })?;
+    let record: PersistedEnrollment = serde_json::from_slice(&raw).map_err(|e| {
+        PolicyOutcome::Deferred(DeferReason::EnrolledStateChanged(format!(
+            "invalid enrollment metadata: {e}"
+        )))
+    })?;
+    if record.format != ENROLLMENT_FORMAT
+        || record.instance != inst.instance()
+        || !home_matches_provenance(&record.home, inst.provenance())
+    {
+        return Err(store_mismatch(String::from(
+            "persisted enrollment record no longer matches checked installation",
+        )));
+    }
+    Ok(record)
 }
 
 pub(super) fn load_under_exclusion(

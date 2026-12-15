@@ -498,12 +498,7 @@ mod tests {
             route: String::from("publisher/pub-1"),
             worker_outputs: Vec::new(),
         };
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&pub_req, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&pub_req);
         assert_publisher_active_blocks_then_exited_clears(&fx, &dir, &grant);
     }
 

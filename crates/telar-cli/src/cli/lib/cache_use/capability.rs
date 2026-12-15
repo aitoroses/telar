@@ -5,6 +5,7 @@ use super::super::disposable_caches::DisposableCache;
 use super::super::files_bridge::world_roots_for;
 use super::super::home::{InstallationHome, files_for_dir};
 use super::super::turn_pool::TurnPool;
+use super::writer::{WriterDomain, WriterPin};
 use super::{DeferReason, DenyReason, ObservedConsumers, PolicyOutcome};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,6 +43,7 @@ pub(in super::super) struct CheckedInstallation<'a> {
     config: &'a HostConfig,
     engine: &'a Engine<SqliteTrailStore, ManualClock>,
     pool: &'a TurnPool,
+    writers: &'a dyn WriterDomain,
     roots: WorldRoots,
     provenance: InstallationProvenance,
 }
@@ -52,6 +54,7 @@ impl<'a> CheckedInstallation<'a> {
         config: &'a HostConfig,
         engine: &'a Engine<SqliteTrailStore, ManualClock>,
         pool: &'a TurnPool,
+        writers: &'a dyn WriterDomain,
     ) -> Result<Self, PolicyOutcome> {
         let (roots, provenance) = validate_provenance(home, config, engine, pool)?;
         Ok(Self {
@@ -59,6 +62,7 @@ impl<'a> CheckedInstallation<'a> {
             config,
             engine,
             pool,
+            writers,
             roots,
             provenance,
         })
@@ -104,7 +108,15 @@ impl<'a> CheckedInstallation<'a> {
         &self.provenance
     }
 
-    pub(super) fn recheck(&self) -> Result<(), PolicyOutcome> {
+    pub(super) fn try_pin_writers(&self) -> Result<Box<dyn WriterPin + 'a>, PolicyOutcome> {
+        self.writers.try_pin().map_err(PolicyOutcome::Deferred)
+    }
+
+    pub(super) fn identity_epoch(&self) -> u64 {
+        self.writers.identity_epoch()
+    }
+
+    pub(super) fn recheck_provenance(&self) -> Result<InstallationProvenance, PolicyOutcome> {
         let (_, current) = validate_provenance(self.home, self.config, self.engine, self.pool)?;
         if current.trail_seq != self.provenance.trail_seq {
             return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
@@ -119,7 +131,11 @@ impl<'a> CheckedInstallation<'a> {
                 "installation provenance changed under policy protection",
             )));
         }
-        Ok(())
+        Ok(current)
+    }
+
+    pub(super) fn recheck(&self) -> Result<(), PolicyOutcome> {
+        self.recheck_provenance().map(drop)
     }
 
     pub(super) fn verify_observer(

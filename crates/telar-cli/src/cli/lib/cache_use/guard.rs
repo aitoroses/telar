@@ -1,10 +1,11 @@
 use super::super::seat_state::{SeatGuard, guard_seat_in, held_seats_in, is_seat_busy};
+use super::capability::CheckedInstallation;
 use super::coverage::{CoveragePlan, ResolvedTarget, UserStatus};
-use super::physical::{PhysicalWitness, merge_continuous_witness};
-use super::reconcile::{check_route_union, generation_key, map_retire_defer};
+use super::physical::PhysicalWitness;
+use super::reconcile::{check_route_union, map_retire_defer};
 use super::{
-    AttemptEvidence, BaselineStatus, DeferReason, DenyReason, HandoffAction, ObservedConsumers,
-    PolicyOutcome, SharedUseRequest, Subject,
+    AttemptEvidence, BaselineStatus, DeferReason, DenyReason, ObservedConsumers, PolicyOutcome,
+    SharedUseRequest,
 };
 use core::cell::Cell;
 use core::marker::PhantomData;
@@ -13,8 +14,8 @@ use std::path::Path;
 use std::rc::Rc;
 use telar_core::seat::SeatId;
 use telar_powers::files::{
-    Binding, CacheUse, FilesPower, Handoff, Observed, Outcome, Pending, Reservations, Reserve,
-    ReservedPath, RetireError,
+    Binding, CacheUse, Handoff, Observed, Outcome, Pending, Reservations, Reserve, ReservedPath,
+    RetireError,
 };
 
 thread_local!(static HELD_PATH_GUARDS: Cell<usize> = const { Cell::new(0) });
@@ -224,49 +225,84 @@ pub(super) fn verify_handoff_delta(
     Ok(mine.paths.clone())
 }
 
-pub(super) struct BoundTarget {
-    pub gkey: String,
-    pub out_power: FilesPower,
-    pub relative: String,
-}
-
 pub(super) type PathKeysAndWitnesses =
     (BTreeMap<String, String>, BTreeMap<String, PhysicalWitness>);
 
-pub(super) fn collect_continuous_keys_and_witnesses(
-    initial_targets: &[ResolvedTarget],
-    acquired_targets: &[ResolvedTarget],
-) -> (PathKeysAndWitnesses, Vec<BoundTarget>) {
-    let mut initial_by_key = BTreeMap::new();
-    for target in initial_targets {
-        if let Some(root_str) = target.out_power.root().to_str() {
-            initial_by_key.insert(generation_key(root_str, &target.relative), &target.witness);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExtendKind {
+    Empty,
+    NonEmpty,
+}
+
+impl ExtendKind {
+    pub(super) const fn from_len(len: usize) -> Self {
+        if len == 0 {
+            Self::Empty
+        } else {
+            Self::NonEmpty
         }
     }
-    let mut keys = BTreeMap::new();
-    let mut witnesses = BTreeMap::new();
-    let mut bound = Vec::with_capacity(acquired_targets.len());
-    for target in acquired_targets {
-        if let Some(root_str) = target.out_power.root().to_str() {
-            let gkey = generation_key(root_str, &target.relative);
-            let merged = initial_by_key.get(&gkey).map_or_else(
-                || PhysicalWitness {
-                    leaf: None,
-                    complete_ancestry: false,
-                    ..target.witness.clone()
-                },
-                |initial| merge_continuous_witness(initial, &target.witness),
-            );
-            keys.insert(gkey.clone(), target.key.clone());
-            witnesses.insert(gkey.clone(), merged);
-            bound.push(BoundTarget {
-                gkey,
-                out_power: target.out_power.clone(),
-                relative: target.relative.clone(),
-            });
-        }
+}
+
+pub(super) fn verify_extend_delta(
+    before: &Observed,
+    after: &Observed,
+    kind: ExtendKind,
+) -> Result<(), DeferReason> {
+    let expected = match kind {
+        ExtendKind::NonEmpty => before.revision().checked_add(1).ok_or_else(|| {
+            DeferReason::StaleObservation(String::from("reservation revision overflow"))
+        })?,
+        ExtendKind::Empty => before.revision(),
+    };
+    if after.revision() != expected {
+        return Err(DeferReason::StaleObservation(format!(
+            "reservation revision {} does not match expected {expected} after extend",
+            after.revision()
+        )));
     }
-    ((keys, witnesses), bound)
+    if after.uses() != before.uses() || after.pending() != before.pending() {
+        return Err(DeferReason::StaleObservation(String::from(
+            "bindings or pending handoffs changed during extend",
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn verify_associate_delta(
+    before: &Observed,
+    after: &Observed,
+    attempt_id: &str,
+    grant: &str,
+    encoded: &str,
+) -> Result<(), DeferReason> {
+    if Some(after.revision()) != before.revision().checked_add(1) {
+        return Err(DeferReason::StaleObservation(String::from(
+            "intervening reservation commit during association",
+        )));
+    }
+    if after.pending() != before.pending() {
+        return Err(DeferReason::StaleObservation(String::from(
+            "pending handoffs changed during association",
+        )));
+    }
+    let expected: Vec<Binding> = before
+        .uses()
+        .iter()
+        .map(|b| {
+            let mut copy = b.clone();
+            if copy.attempt == attempt_id && copy.grant == grant {
+                encoded.clone_into(&mut copy.evidence);
+            }
+            copy
+        })
+        .collect();
+    if after.uses() != expected.as_slice() {
+        return Err(DeferReason::StaleObservation(String::from(
+            "association modified unexpected binding rows",
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn require_clean_baseline(consumers: &ObservedConsumers) -> Result<(), DenyReason> {
@@ -311,24 +347,6 @@ pub(super) fn check_acquired_generations(
     Ok(())
 }
 
-pub(super) fn add_subject_seat(
-    subject: &Subject,
-    seats: &mut BTreeSet<SeatId>,
-) -> Result<(), PolicyOutcome> {
-    match subject {
-        Subject::Seat(raw) => {
-            let sid = super::super::disk::canonical_seat_id(raw).ok_or_else(|| {
-                PolicyOutcome::Denied(DenyReason::InvalidSeatSpelling(format!(
-                    "noncanonical subject seat {raw:?}"
-                )))
-            })?;
-            seats.insert(sid);
-            Ok(())
-        }
-        Subject::Publisher(_) => Ok(()),
-    }
-}
-
 pub(super) fn first_outstanding(plan: &CoveragePlan) -> Option<DeferReason> {
     plan.consumers.iter().find_map(|c| match &c.status {
         UserStatus::PotentialGated => None,
@@ -336,50 +354,78 @@ pub(super) fn first_outstanding(plan: &CoveragePlan) -> Option<DeferReason> {
     })
 }
 
-pub(super) fn unwind_shared(reservations: &Reservations, guard: CacheUse, token: ActivePathToken) {
-    if let Ok(seen) = reservations.observe() {
+pub(super) type SharedUnwindTarget<'a> = (&'a str, Option<&'a str>, Option<&'a [ReservedPath]>);
+
+pub(super) fn unwind_shared_checked(
+    inst: &CheckedInstallation<'_>,
+    reservations: &Reservations,
+    guard: CacheUse,
+    token: ActivePathToken,
+    (attempt_id, grant, paths): SharedUnwindTarget<'_>,
+) {
+    if let Ok(_pin) = inst.try_pin_writers()
+        && let Ok(seen) = reservations.observe()
+        && matching_unused_rows(&seen, attempt_id, grant, paths)
+    {
         drop(guard.finish(&seen));
     }
     drop(token);
 }
 
-pub(super) fn unwind_handoff(
+pub(super) fn matching_unused_rows(
+    seen: &Observed,
+    attempt_id: &str,
+    grant: Option<&str>,
+    paths: Option<&[ReservedPath]>,
+) -> bool {
+    let mine: Vec<&Binding> = seen
+        .uses()
+        .iter()
+        .filter(|b| b.attempt == attempt_id)
+        .collect();
+    if mine.is_empty() || mine.iter().any(|b| !b.evidence.is_empty()) {
+        return false;
+    }
+    if let Some(expected_grant) = grant
+        && mine.iter().any(|b| b.grant != expected_grant)
+    {
+        return false;
+    }
+    if let Some(expected_paths) = paths {
+        if mine.len() != expected_paths.len() {
+            return false;
+        }
+        for path in expected_paths {
+            if !mine.iter().any(|b| b.path == *path) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn unwind_handoff_checked(
+    inst: &CheckedInstallation<'_>,
     reservations: &Reservations,
     handoff: Handoff,
     token: ActivePathToken,
+    operation: &str,
 ) {
-    if let Ok(seen) = reservations.observe() {
+    if let Ok(_pin) = inst.try_pin_writers()
+        && let Ok(seen) = reservations.observe()
+        && seen.pending().iter().any(|p| p.operation == operation)
+    {
         drop(handoff.resolve(&seen, Outcome::Aborted));
     }
     drop(token);
 }
 
-pub(super) fn finish_handoff(
-    reservations: &Reservations,
-    handoff: Handoff,
-    token: ActivePathToken,
-    action: HandoffAction,
-) -> Result<(), DeferReason> {
-    let res = match action {
-        HandoffAction::Abort => {
-            let seen = reservations.observe().map_err(map_retire_defer)?;
-            handoff
-                .resolve(&seen, Outcome::Aborted)
-                .map_err(map_retire_defer)
-        }
-        HandoffAction::Transfer => {
-            let seen = reservations.observe().map_err(map_retire_defer)?;
-            handoff
-                .resolve(&seen, Outcome::Transferred)
-                .map_err(map_retire_defer)
-        }
-        HandoffAction::LeavePending => {
-            drop(handoff);
-            Ok(())
-        }
-    };
-    drop(token);
-    res
+pub(super) fn next_revision(base: u64) -> Result<u64, PolicyOutcome> {
+    base.checked_add(1).ok_or_else(|| {
+        PolicyOutcome::Deferred(DeferReason::StaleObservation(String::from(
+            "reservation revision overflow",
+        )))
+    })
 }
 
 pub(super) fn map_acquire_error(err: RetireError) -> PolicyOutcome {
@@ -391,14 +437,6 @@ pub(super) fn map_acquire_error(err: RetireError) -> PolicyOutcome {
             PolicyOutcome::Deferred(map_retire_defer(other))
         }
     }
-}
-
-pub(super) fn next_two_revisions(base: u64) -> Result<u64, PolicyOutcome> {
-    base.checked_add(2).ok_or_else(|| {
-        PolicyOutcome::Deferred(DeferReason::StaleObservation(String::from(
-            "reservation revision overflow",
-        )))
-    })
 }
 
 pub(super) fn extract_attempt_grant(
@@ -470,9 +508,12 @@ pub(super) mod hook {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(in super::super) enum HookPoint {
         ClearCommit,
+        ResolveCommit,
         FinalHandoffPlan,
         FinalSharedPlan,
+        AfterHandoffCallback,
         EnrollPlan,
+        InsidePin,
     }
 
     type HookEntry = (HookPoint, Box<dyn FnOnce()>);

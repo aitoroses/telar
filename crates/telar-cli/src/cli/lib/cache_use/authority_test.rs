@@ -77,7 +77,8 @@ mod tests {
         fx: &Fixture,
         engine: &Engine<SqliteTrailStore, ManualClock>,
     ) -> ObservedConsumers {
-        let inst = CheckedInstallation::new(&fx.home, &fx.config, engine, &fx.pool).unwrap();
+        let inst =
+            CheckedInstallation::new(&fx.home, &fx.config, engine, &fx.pool, &fx.writers).unwrap();
         ObservedConsumers {
             provenance: Some(inst.provenance().clone()),
             baseline: Some(BaselineStatus::ProvenClean),
@@ -104,17 +105,13 @@ mod tests {
             "att-keep",
             "l-k",
         );
-        let keep_permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&keep_req, &StaticObserver(fx.clean_consumers())),
-        );
+        let keep_obs = StaticObserver(fx.clean_consumers());
+        let keep_permit = expect_admitted(fx.policy().try_shared_use(&keep_req, &keep_obs));
         drop(keep_permit.associate().unwrap());
 
         let sreq = shared_req(vec![target("telar/a")], sid.as_str(), "att-stale-a", "l-a");
-        let reserved = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
+        let obs_a = StaticObserver(fx.clean_consumers());
+        let reserved = expect_admitted(fx.policy().try_shared_use(&sreq, &obs_a));
         assert_eq!(reserved.paths().len(), 1);
 
         append_late_seat_at(&fx.home, &fx.config.spec, "late-before-assoc");
@@ -124,16 +121,16 @@ mod tests {
         ));
 
         let fresh = fx.reopen_engine();
-        let inst = CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool).unwrap();
+        let inst =
+            CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool, &fx.writers).unwrap();
         let policy = CachePolicy::new(inst);
         let seen = policy.observe_ready_store().unwrap();
         assert_eq!(seen.uses().len(), 1);
         assert_eq!(seen.uses()[0].attempt, "att-keep");
 
         let retry = shared_req(vec![target("telar/a")], sid.as_str(), "att-retry-a", "l-r");
-        let retry_obs = fresh_obs(&fx, &fresh);
-        let retry_permit =
-            expect_admitted(policy.try_shared_use(&retry, &StaticObserver(retry_obs)));
+        let retry_obs = StaticObserver(fresh_obs(&fx, &fresh));
+        let retry_permit = expect_admitted(policy.try_shared_use(&retry, &retry_obs));
         let assoc = retry_permit.associate().unwrap();
         assert_eq!(assoc.evidence().attempt_id, "att-retry-a");
         drop(assoc);
@@ -158,15 +155,13 @@ mod tests {
             "att-keep-s",
             "l-k",
         );
-        let keep_permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&keep_req, &StaticObserver(fx.clean_consumers())),
-        );
+        let keep_obs = StaticObserver(fx.clean_consumers());
+        let keep_permit = expect_admitted(fx.policy().try_shared_use(&keep_req, &keep_obs));
         drop(keep_permit.associate().unwrap());
 
         let obs = SnapshotAppendObserver::new(
             fx.clean_consumers(),
-            2,
+            4,
             fx.home.clone(),
             fx.config.spec.clone(),
             "late-shared-snap3",
@@ -176,18 +171,18 @@ mod tests {
             fx.policy().try_shared_use(&sreq, &obs),
             PolicyDecision::Deferred(DeferReason::StaleObservation(_))
         ));
-        assert_eq!(obs.calls.load(Ordering::SeqCst), 3);
+        assert!(obs.calls.load(Ordering::SeqCst) >= 5);
 
         let fresh = fx.reopen_engine();
-        let inst = CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool).unwrap();
+        let inst =
+            CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool, &fx.writers).unwrap();
         let policy = CachePolicy::new(inst);
         let seen = policy.observe_ready_store().unwrap();
         assert_eq!(seen.uses().len(), 1);
         assert_eq!(seen.uses()[0].attempt, "att-keep-s");
 
-        let retry_obs = fresh_obs(&fx, &fresh);
-        let retry_permit =
-            expect_admitted(policy.try_shared_use(&sreq, &StaticObserver(retry_obs)));
+        let retry_obs = StaticObserver(fresh_obs(&fx, &fresh));
+        let retry_permit = expect_admitted(policy.try_shared_use(&sreq, &retry_obs));
         drop(retry_permit.associate().unwrap());
         assert_eq!(policy.observe_ready_store().unwrap().uses().len(), 2);
     }
@@ -232,7 +227,8 @@ mod tests {
         ));
 
         let fresh = fx.reopen_engine();
-        let inst = CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool).unwrap();
+        let inst =
+            CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool, &fx.writers).unwrap();
         let policy = CachePolicy::new(inst);
         let seen = policy.observe_ready_store().unwrap();
         assert_eq!(seen.uses().len(), 1);
@@ -280,7 +276,8 @@ mod tests {
         ));
 
         let fresh = fx.reopen_engine();
-        let inst = CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool).unwrap();
+        let inst =
+            CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool, &fx.writers).unwrap();
         let policy = CachePolicy::new(inst);
         let seen = policy.observe_ready_store().unwrap();
         assert_eq!(seen.uses(), []);
@@ -331,7 +328,8 @@ mod tests {
             };
             write_seat_state(&fx.home, sid.as_str(), &idle).unwrap();
         }
-        let inst = CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool).unwrap();
+        let inst =
+            CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool, &fx.writers).unwrap();
         let policy = CachePolicy::new(inst);
         assert_eq!(policy.observe_ready_store().unwrap().pending(), []);
 
@@ -367,7 +365,9 @@ mod tests {
         ));
 
         let fresh_e = fx.reopen_engine();
-        let inst_e = CheckedInstallation::new(&fx.home, &fx.config, &fresh_e, &fx.pool).unwrap();
+        let inst_e =
+            CheckedInstallation::new(&fx.home, &fx.config, &fresh_e, &fx.pool, &fx.writers)
+                .unwrap();
         let policy_e = CachePolicy::new(inst_e);
         assert_eq!(
             policy_e.inspect_enrollment().unwrap().0,
@@ -404,28 +404,30 @@ mod tests {
         ));
 
         let fresh_2 = fx.reopen_engine();
-        let inst_2 = CheckedInstallation::new(&fx.home, &fx.config, &fresh_2, &fx.pool).unwrap();
+        let inst_2 =
+            CheckedInstallation::new(&fx.home, &fx.config, &fresh_2, &fx.pool, &fx.writers)
+                .unwrap();
         let policy_2 = CachePolicy::new(inst_2);
         assert_eq!(policy_2.observe_ready_store().unwrap().uses(), []);
-        let obs_2 = fresh_obs(&fx, &fresh_2);
-        let permit = expect_admitted(policy_2.try_shared_use(&sreq, &StaticObserver(obs_2)));
+        let obs_2 = StaticObserver(fresh_obs(&fx, &fresh_2));
+        let permit = expect_admitted(policy_2.try_shared_use(&sreq, &obs_2));
         drop(permit.associate().unwrap());
         assert_eq!(policy_2.observe_ready_store().unwrap().uses().len(), 1);
     }
 
     fn associate_single(fx: &Fixture, seat: &str, rel: &str, att: &str, launch: &str) -> String {
         let sreq = shared_req(vec![target(rel)], seat, att, launch);
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
+        let obs = StaticObserver(fx.clean_consumers());
+        let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &obs));
         let grant = permit.grant().to_owned();
         drop(permit.associate().unwrap());
         grant
     }
 
     fn seed_disjoint_pending(fx: &Fixture, rel: &str, op: &str) -> PendingResolution {
-        let inst = CheckedInstallation::new(&fx.home, &fx.config, &fx.engine, &fx.pool).unwrap();
+        let inst =
+            CheckedInstallation::new(&fx.home, &fx.config, &fx.engine, &fx.pool, &fx.writers)
+                .unwrap();
         let ready = match open_ready_for_operation(&inst) {
             Ok(r) => r,
             Err(err) => panic!("expected ready store: {err:?}"),

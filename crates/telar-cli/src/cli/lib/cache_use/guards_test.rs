@@ -28,7 +28,8 @@ mod tests {
 
     fn reopen_raw_reservations(fx: &Fixture) -> Reservations {
         let excl = super::super::store::load_under_exclusion(
-            &CheckedInstallation::new(&fx.home, &fx.config, &fx.engine, &fx.pool).unwrap(),
+            &CheckedInstallation::new(&fx.home, &fx.config, &fx.engine, &fx.pool, &fx.writers)
+                .unwrap(),
         )
         .unwrap();
         let (_, super::super::store::LoadedEnrollment::Ready(ready)) = excl.into_parts() else {
@@ -70,10 +71,15 @@ mod tests {
             &StaticObserver(obs),
             |_scope| {
                 let nreq = shared_req(vec![target("telar/other")], s1.as_str(), "att-n", "l-n");
-                let inner = fx
-                    .policy()
-                    .try_shared_use(&nreq, &StaticObserver(fx.clean_consumers()));
-                (HandoffAction::Abort, inner)
+                let inner_obs = StaticObserver(fx.clean_consumers());
+                let inner = fx.policy().try_shared_use(&nreq, &inner_obs);
+                let res = match inner {
+                    PolicyDecision::Denied(r) => PolicyDecision::Denied(r),
+                    PolicyDecision::Deferred(r) => PolicyDecision::Deferred(r),
+                    PolicyDecision::EmptyPass => PolicyDecision::EmptyPass,
+                    PolicyDecision::Admitted(_) => PolicyDecision::Admitted(()),
+                };
+                (HandoffAction::Abort, res)
             },
         ));
         assert!(matches!(
@@ -472,7 +478,7 @@ mod tests {
             fx.clean_consumers(),
             raw_res,
             (fx.granted_dir().join("cache"), other_key),
-            2,
+            4,
             "att-intervene-s",
         );
         let sreq = shared_req(
@@ -505,7 +511,7 @@ mod tests {
             fx.clean_consumers(),
             raw_res,
             (fx.granted_dir().join("cache"), other_key),
-            2,
+            4,
             "att-intervene-h",
         );
         let hreq = handoff_req(vec![target("telar/shared")], "op-raced-h");
@@ -692,12 +698,14 @@ mod tests {
     ) -> thread::JoinHandle<()> {
         let home_b = fx.home.clone();
         let config_b = fx.config.clone();
+        let writers_b = fx.writers.clone();
         let base_obs = fx.clean_consumers();
         thread::spawn(move || {
             b1.wait();
             let engine = reopen_thread_b_engine(&home_b);
             let pool = TurnPool::for_home(&home_b).unwrap();
-            let inst = CheckedInstallation::new(&home_b, &config_b, &engine, &pool).unwrap();
+            let inst =
+                CheckedInstallation::new(&home_b, &config_b, &engine, &pool, &writers_b).unwrap();
             let policy = CachePolicy::new(inst);
             let obs = StaticObserver(base_obs);
             let other_req = shared_req(vec![target("telar/other")], &seat, "att-ct-b", "l-ct-b");

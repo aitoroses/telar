@@ -60,6 +60,8 @@ pub(in super::super) enum DeferReason {
     EnrollmentUnvalidated(String),
     MembershipChanged(String),
     StaleObservation(String),
+    WriterUnavailable(String),
+    WriterContended(String),
     RetireDeferred(String),
     Io(String),
 }
@@ -268,7 +270,7 @@ pub(in super::super) struct SurvivingChild {
     pub retained_objects: ChildRetainedObjects,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in super::super) struct ObservedConsumers {
     pub provenance: Option<InstallationProvenance>,
     pub revision: u64,

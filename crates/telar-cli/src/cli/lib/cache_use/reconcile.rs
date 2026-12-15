@@ -2,6 +2,7 @@ use super::super::disk::canonical_seat_id;
 use super::capability::CheckedInstallation;
 use super::clearance::{ClearanceMode, check_paid_turn_settled, check_seat_cleared_readonly};
 use super::coverage::{ResolvedTarget, binding_witnesses, reserved_full_path, subject_label};
+use super::decision::{Decision, RowKey};
 use super::guard::PathKeysAndWitnesses;
 #[cfg(test)]
 use super::guard::hook::{HookPoint, fire};
@@ -123,75 +124,234 @@ pub(super) struct ReconcileCtx<'a> {
     pub consumers: &'a ObservedConsumers,
     pub guarded_seats: &'a BTreeSet<SeatId>,
     pub enrollment_digest: &'a str,
+    pub row_history: &'a BTreeMap<RowKey, PhysicalWitness>,
 }
 
 pub(super) fn reconcile_attempts_under_guards(
+    decision: &mut Decision<'_>,
     reservations: &Reservations,
-    ctx: &ReconcileCtx<'_>,
-    mut seen: Observed,
-) -> Result<Observed, PolicyOutcome> {
-    let attempt_ids = unique_attempt_ids(seen.uses());
+    guarded_seats: &BTreeSet<SeatId>,
+) -> Result<(), PolicyOutcome> {
+    let Some(initial_seen) = decision.expected_observed() else {
+        return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+            String::from("missing expected observation before reconciliation"),
+        )));
+    };
+    let attempt_ids = unique_attempt_ids(initial_seen.uses());
     for attempt in attempt_ids {
-        let rows: Vec<Binding> = seen
+        let Some(cur_seen) = decision.expected_observed() else {
+            return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+                String::from("missing expected observation during reconciliation"),
+            )));
+        };
+        let rows: Vec<Binding> = cur_seen
             .uses()
             .iter()
             .filter(|b| b.attempt == attempt)
             .cloned()
             .collect();
-        if rows.is_empty() || verify_attempt_clearable(&rows, seen.uses(), ctx).is_err() {
+        let digest = decision.receipt().map_or("", |r| r.digest());
+        let pre_ctx = ReconcileCtx {
+            inst: decision.inst(),
+            consumers: &decision.baseline().observer,
+            guarded_seats,
+            enrollment_digest: digest,
+            row_history: decision.row_history(),
+        };
+        if rows.is_empty() || verify_attempt_clearable(&rows, cur_seen.uses(), &pre_ctx).is_err() {
             continue;
         }
-        ctx.inst.recheck()?;
-        let prev = seen;
-        match reservations.clear(&prev, &attempt) {
-            Ok(()) => {
-                let next = reservations
-                    .observe()
-                    .map_err(|e| PolicyOutcome::Deferred(map_retire_defer(e)))?;
-                verify_clear_delta(&prev, &next, &attempt).map_err(PolicyOutcome::Deferred)?;
-                #[cfg(test)]
-                fire(HookPoint::ClearCommit);
-                seen = next;
-            }
-            Err(RetireError::Conflict(msg)) => {
-                return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
-                    msg.to_owned(),
-                )));
-            }
-            Err(other) => return Err(PolicyOutcome::Deferred(map_retire_defer(other))),
-        }
+        let planned_leaves = capture_row_leaves(&rows);
+        let next = clear_one_attempt_pinned(
+            decision,
+            reservations,
+            guarded_seats,
+            &attempt,
+            &planned_leaves,
+        )?;
+        decision.fold_live_rows(next.uses());
+        decision.set_expected_observed(next);
+        #[cfg(test)]
+        fire(HookPoint::ClearCommit);
     }
-    Ok(seen)
+    Ok(())
+}
+
+type RowLeafMap = BTreeMap<RowKey, Option<(u64, u64)>>;
+
+fn clear_one_attempt_pinned(
+    decision: &Decision<'_>,
+    reservations: &Reservations,
+    guarded_seats: &BTreeSet<SeatId>,
+    attempt: &str,
+    planned_leaves: &RowLeafMap,
+) -> Result<Observed, PolicyOutcome> {
+    let digest = decision.receipt().map_or("", |r| r.digest());
+    decision.with_current(
+        Some(reservations),
+        |ctx| {
+            let Some(seen_live) = ctx.observed else {
+                return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+                    String::from("missing live reservation observation before clear"),
+                )));
+            };
+            let rows: Vec<Binding> = seen_live
+                .uses()
+                .iter()
+                .filter(|b| b.attempt == attempt)
+                .cloned()
+                .collect();
+            verify_row_leaves_unchanged(&rows, planned_leaves)?;
+            let rctx = ReconcileCtx {
+                inst: decision.inst(),
+                consumers: &ctx.membership.observer,
+                guarded_seats,
+                enrollment_digest: digest,
+                row_history: decision.row_history(),
+            };
+            verify_attempt_clearable(&rows, seen_live.uses(), &rctx)
+                .map_err(PolicyOutcome::Deferred)
+        },
+        |ctx| {
+            let Some(seen_live) = ctx.observed else {
+                return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+                    String::from("missing live reservation observation at clear"),
+                )));
+            };
+            match reservations.clear(seen_live, attempt) {
+                Ok(()) => {
+                    let next = reservations
+                        .observe()
+                        .map_err(|e| PolicyOutcome::Deferred(map_retire_defer(e)))?;
+                    verify_clear_delta(seen_live, &next, attempt)
+                        .map_err(PolicyOutcome::Deferred)?;
+                    Ok(next)
+                }
+                Err(RetireError::Conflict(msg)) => Err(PolicyOutcome::Deferred(
+                    DeferReason::StaleObservation(msg.to_owned()),
+                )),
+                Err(other) => Err(PolicyOutcome::Deferred(map_retire_defer(other))),
+            }
+        },
+    )
 }
 
 pub(super) fn resolve_explicit_pending(
-    inst: &CheckedInstallation<'_>,
+    decision: &mut Decision<'_>,
     reservations: &Reservations,
-    resolutions: &[PendingResolution],
-    mut seen: Observed,
-) -> Result<Observed, PolicyOutcome> {
-    let validated = validate_pending_resolutions(seen.pending(), resolutions)
-        .map_err(PolicyOutcome::Deferred)?;
+) -> Result<(), PolicyOutcome> {
+    let Some(cur_seen) = decision.expected_observed() else {
+        return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+            String::from("missing expected observation before pending resolution"),
+        )));
+    };
+    let validated = validate_pending_resolutions(
+        cur_seen.pending(),
+        &decision.baseline().observer.pending_resolutions,
+    )
+    .map_err(PolicyOutcome::Deferred)?;
     for (operation, outcome) in validated {
-        inst.recheck()?;
-        let prev = seen;
-        match reservations.resolve(&prev, &operation, outcome) {
-            Ok(()) => {
-                let next = reservations
-                    .observe()
-                    .map_err(|e| PolicyOutcome::Deferred(map_retire_defer(e)))?;
-                verify_resolve_delta(&prev, &next, &operation).map_err(PolicyOutcome::Deferred)?;
-                seen = next;
-            }
-            Err(RetireError::Conflict(msg)) => {
+        let next = resolve_one_pending_pinned(decision, reservations, &operation, outcome)?;
+        decision.set_expected_observed(next);
+        #[cfg(test)]
+        fire(HookPoint::ResolveCommit);
+    }
+    Ok(())
+}
+
+fn resolve_one_pending_pinned(
+    decision: &Decision<'_>,
+    reservations: &Reservations,
+    operation: &str,
+    outcome: Outcome,
+) -> Result<Observed, PolicyOutcome> {
+    decision.with_current(
+        Some(reservations),
+        |ctx| {
+            let Some(seen_live) = ctx.observed else {
                 return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
-                    msg.to_owned(),
+                    String::from("missing live observation before pending resolution"),
+                )));
+            };
+            let checked = validate_pending_resolutions(
+                seen_live.pending(),
+                &ctx.membership.observer.pending_resolutions,
+            )
+            .map_err(PolicyOutcome::Deferred)?;
+            if !checked
+                .iter()
+                .any(|(op, out)| op == operation && *out == outcome)
+            {
+                return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+                    format!("pending resolution for {operation} is no longer valid"),
                 )));
             }
-            Err(other) => return Err(PolicyOutcome::Deferred(map_retire_defer(other))),
+            Ok(())
+        },
+        |ctx| {
+            let Some(seen_live) = ctx.observed else {
+                return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+                    String::from("missing live observation at pending resolution"),
+                )));
+            };
+            match reservations.resolve(seen_live, operation, outcome) {
+                Ok(()) => {
+                    let next = reservations
+                        .observe()
+                        .map_err(|e| PolicyOutcome::Deferred(map_retire_defer(e)))?;
+                    verify_resolve_delta(seen_live, &next, operation)
+                        .map_err(PolicyOutcome::Deferred)?;
+                    Ok(next)
+                }
+                Err(RetireError::Conflict(msg)) => Err(PolicyOutcome::Deferred(
+                    DeferReason::StaleObservation(msg.to_owned()),
+                )),
+                Err(other) => Err(PolicyOutcome::Deferred(map_retire_defer(other))),
+            }
+        },
+    )
+}
+
+fn capture_row_leaves(rows: &[Binding]) -> RowLeafMap {
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let rk = (
+            row.attempt.clone(),
+            row.path.root.clone(),
+            row.path.relative.clone(),
+        );
+        let leaf = witness_absolute(&reserved_full_path(&row.path)).and_then(|w| w.leaf);
+        out.insert(rk, leaf);
+    }
+    out
+}
+
+fn verify_row_leaves_unchanged(
+    rows: &[Binding],
+    planned: &RowLeafMap,
+) -> Result<(), PolicyOutcome> {
+    if rows.len() != planned.len() {
+        return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+            String::from("attempt binding row count changed before clear"),
+        )));
+    }
+    for row in rows {
+        let rk = (
+            row.attempt.clone(),
+            row.path.root.clone(),
+            row.path.relative.clone(),
+        );
+        let live_leaf = witness_absolute(&reserved_full_path(&row.path)).and_then(|w| w.leaf);
+        if planned.get(&rk).copied() != Some(live_leaf) {
+            return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+                format!(
+                    "target physical identity changed before clearing {}",
+                    row.attempt
+                ),
+            )));
         }
     }
-    Ok(seen)
+    Ok(())
 }
 
 type ValidatedPending = Vec<(String, Outcome)>;
@@ -259,7 +419,7 @@ fn verify_clear_delta(
     Ok(())
 }
 
-fn verify_resolve_delta(
+pub(super) fn verify_resolve_delta(
     before: &Observed,
     after: &Observed,
     resolved_op: &str,
@@ -336,7 +496,7 @@ fn verify_attempt_clearable(
     verify_unique_launch_binding(&evidence, first, all_uses)?;
     let exit_kind = verify_positive_exit_proof(&evidence, rows, ctx.consumers)?;
     verify_subject_cleared(&evidence, exit_kind, ctx)?;
-    verify_no_surviving_or_retained(&evidence, rows, ctx.consumers)
+    verify_no_surviving_or_retained(&evidence, rows, ctx.consumers, ctx.row_history)
 }
 
 fn verify_unique_launch_binding(
@@ -497,8 +657,9 @@ fn verify_no_surviving_or_retained(
     evidence: &AttemptEvidence,
     rows: &[Binding],
     consumers: &ObservedConsumers,
+    row_history: &BTreeMap<RowKey, PhysicalWitness>,
 ) -> Result<(), DeferReason> {
-    let row_witnesses = collect_row_witnesses(evidence, rows)?;
+    let row_witnesses = collect_row_witnesses(evidence, rows, row_history)?;
     for child in &consumers.surviving_children {
         let same_launch = child.launch_id == evidence.launch_id;
         let prospective_overlap = child.prospective_outputs.iter().any(|p| {
@@ -539,8 +700,9 @@ fn verify_no_surviving_or_retained(
 fn collect_row_witnesses(
     evidence: &AttemptEvidence,
     rows: &[Binding],
+    row_history: &BTreeMap<RowKey, PhysicalWitness>,
 ) -> Result<Vec<PhysicalWitness>, DeferReason> {
-    let mut out = Vec::with_capacity(rows.len().saturating_mul(2));
+    let mut out = Vec::with_capacity(rows.len().saturating_mul(3));
     for row in rows {
         let gkey = generation_key(&row.path.root, &row.path.relative);
         let Some(bound) = evidence.witnesses.get(&gkey) else {
@@ -550,11 +712,17 @@ fn collect_row_witnesses(
             )));
         };
         out.push(bound.clone());
+        let rk = (
+            row.attempt.clone(),
+            row.path.root.clone(),
+            row.path.relative.clone(),
+        );
+        if let Some(hist) = row_history.get(&rk) {
+            out.push(hist.clone());
+        }
         match witness_absolute(&reserved_full_path(&row.path)) {
             Some(live) => {
-                if bound.leaf != live.leaf {
-                    out.push(merge_continuous_witness(bound, &live));
-                }
+                out.push(merge_continuous_witness(bound, &live));
                 out.push(live);
             }
             None => {

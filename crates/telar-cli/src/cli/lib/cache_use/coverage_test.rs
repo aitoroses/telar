@@ -266,10 +266,8 @@ mod tests {
             "att-f",
             "l-f",
         );
-        let future_permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&future_req, &StaticObserver(fx.clean_consumers())),
-        );
+        let obs = StaticObserver(fx.clean_consumers());
+        let future_permit = expect_admitted(fx.policy().try_shared_use(&future_req, &obs));
         assert!(!fx.granted_dir().join("cache/telar/future-out").exists());
         future_permit.cancel_before_exposure().unwrap();
 

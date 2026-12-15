@@ -212,10 +212,8 @@ mod tests {
             "att-subst-state",
             "launch-subst-state",
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
+        let obs = StaticObserver(fx.clean_consumers());
+        let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &obs));
         drop(permit.associate().unwrap());
         let rev_before = fx.observe_ready().revision();
 

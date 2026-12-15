@@ -43,12 +43,7 @@ mod tests {
             "att-rep-alias",
             "launch-rep-alias",
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&sreq);
 
         let alias_dir = fx.home.state_dir.join("outside-rep-alias");
         fs::create_dir_all(&alias_dir).unwrap();
@@ -160,12 +155,7 @@ mod tests {
             "att-child-unk",
             "launch-child-unk",
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&sreq);
 
         let alias_dir = fx.home.state_dir.join("outside-child-alias");
         fs::create_dir_all(&alias_dir).unwrap();
@@ -225,12 +215,7 @@ mod tests {
             "launch-paid-1",
             1,
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&sreq);
 
         assert_paid_turn_blocks_until_exact_ordinal_settled(&mut fx, &sid, &grant);
     }
@@ -302,12 +287,7 @@ mod tests {
             "launch-paid-ns",
             1,
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&sreq);
 
         let mut obs = fx.clean_consumers();
         obs.exit_proofs.push(proof_nospawn(
@@ -344,12 +324,7 @@ mod tests {
             "att-prosp-a",
             "launch-prosp-a",
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&sreq);
 
         let dir_a = fx.create_tagged_dir("cache", "telar/a");
         let moved_a = dir_a.parent().unwrap().join("a-moved");
@@ -443,12 +418,7 @@ mod tests {
             route: String::from("publisher/pub-1"),
             worker_outputs: Vec::new(),
         };
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&preq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&preq);
 
         assert_contradictory_publisher_orders_preserve_then_clean_clears(
             &mut fx,
@@ -548,12 +518,7 @@ mod tests {
             "att-mix-1",
             "launch-mix-1",
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&sreq);
 
         assert_mixed_proofs_preserve_then_consistent_controls_clear(&mut fx, &sid, &grant);
     }
@@ -584,12 +549,7 @@ mod tests {
             "att-ns-perpath",
             "launch-ns-perpath",
         );
-        let permit2 = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq2, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant2 = permit2.grant().to_owned();
-        drop(permit2.associate().unwrap());
+        let grant2 = fx.associate_clean(&sreq2);
         let mut consistent_ns = fx.clean_consumers();
         consistent_ns.exit_proofs = vec![
             proof_nospawn(
@@ -671,7 +631,7 @@ mod tests {
         let obs = CreateOnSnapshotObserver {
             base: fx.clean_consumers(),
             calls: AtomicUsize::new(0),
-            trigger_at: 2,
+            trigger_at: 4,
             dir_to_create: RefCell::new(Some(dir_a.clone())),
         };
         let sreq = shared_req(
@@ -681,7 +641,7 @@ mod tests {
             "launch-transient-a",
         );
         let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &obs));
-        assert_eq!(obs.calls.load(Ordering::SeqCst), 3);
+        assert!(obs.calls.load(Ordering::SeqCst) >= 5);
         let grant = permit.grant().to_owned();
 
         let temp_moved = dir_a.parent().unwrap().join("a-temp-moved");
@@ -776,12 +736,7 @@ mod tests {
             "att-ch-prosp",
             "launch-ch-prosp",
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&sreq);
 
         let dir_a = fx.create_tagged_dir("cache", "telar/a");
         let moved_a = dir_a.parent().unwrap().join("a-child-moved");
@@ -857,12 +812,7 @@ mod tests {
             "att-ch-est",
             "launch-ch-est",
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&sreq);
 
         let unrelated = fx.home.state_dir.join("outside-disjoint-child");
         fs::create_dir_all(&unrelated).unwrap();

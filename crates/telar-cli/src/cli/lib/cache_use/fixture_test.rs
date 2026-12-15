@@ -12,13 +12,15 @@ pub(super) mod fixture {
         BaselineStatus, CachePolicy, CheckedInstallation, Confinement, DeferReason, EnrollOutcome,
         EnrollmentReceipt, ExitProof, HandoffRequest, ObservedConsumers, PolicyDecision,
         PolicyObserver, PolicyOutcome, RouteOutputSet, SharedUseRequest, StaticObserver, Subject,
-        TargetSpec, WorkerOutput,
+        TargetSpec, WorkerOutput, WriterDomain, WriterPin,
     };
     use core::fmt::Debug;
     use serde_json::{Map, Value, json};
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard};
     use telar_core::case::Engine;
     use telar_core::protocol::{
         FieldName, FilesGrantMode, InstallationSpec, NonEmptyString, RoleName,
@@ -35,6 +37,61 @@ pub(super) mod fixture {
     pub(in super::super) const CACHEDIR_TAG_CONTENT: &str =
         "Signature: 8a477f597d28d172789f06886806bc55\n# synthetic test cache\n";
 
+    #[derive(Clone, Default)]
+    pub(in super::super) struct FixtureWriters {
+        gate: Arc<Mutex<()>>,
+        identity_epoch: Arc<AtomicU64>,
+    }
+
+    struct FixturePin<'a> {
+        _guard: MutexGuard<'a, ()>,
+    }
+
+    impl WriterPin for FixturePin<'_> {}
+
+    impl WriterDomain for FixtureWriters {
+        fn try_pin(&self) -> Result<Box<dyn WriterPin + '_>, DeferReason> {
+            let guard = self.gate.try_lock().map_err(|_err| {
+                DeferReason::WriterContended(String::from("installation writer domain is busy"))
+            })?;
+            Ok(Box::new(FixturePin { _guard: guard }))
+        }
+
+        fn identity_epoch(&self) -> u64 {
+            self.identity_epoch.load(Ordering::SeqCst)
+        }
+    }
+
+    impl FixtureWriters {
+        pub(in super::super) fn try_write<R>(
+            &self,
+            f: impl FnOnce() -> R,
+        ) -> Result<R, &'static str> {
+            let _guard = self
+                .gate
+                .try_lock()
+                .map_err(|_err| "writer domain is pinned")?;
+            Ok(f())
+        }
+
+        pub(in super::super) fn try_write_identity<R>(
+            &self,
+            f: impl FnOnce() -> R,
+        ) -> Result<R, &'static str> {
+            let _guard = self
+                .gate
+                .try_lock()
+                .map_err(|_err| "writer domain is pinned")?;
+            let out = f();
+            self.identity_epoch.fetch_add(1, Ordering::SeqCst);
+            Ok(out)
+        }
+
+        pub(in super::super) fn hold_write_lock(&self) -> MutexGuard<'_, ()> {
+            self.gate.try_lock().unwrap()
+        }
+    }
+
     pub(in super::super) struct Fixture {
         pub _dir: Scratch,
         pub home: InstallationHome,
@@ -44,6 +101,7 @@ pub(super) mod fixture {
         pub decl_entries: Vec<Value>,
         pub engine: Engine<SqliteTrailStore, ManualClock>,
         pub pool: TurnPool,
+        pub writers: FixtureWriters,
         pub seat_seq: u64,
     }
 
@@ -90,13 +148,20 @@ pub(super) mod fixture {
                 decl_entries: decl_entries.to_vec(),
                 engine,
                 pool,
+                writers: FixtureWriters::default(),
                 seat_seq: 0,
             }
         }
 
         pub(in super::super) fn try_policy(&self) -> Result<CachePolicy<'_>, PolicyOutcome> {
-            CheckedInstallation::new(&self.home, &self.config, &self.engine, &self.pool)
-                .map(CachePolicy::new)
+            CheckedInstallation::new(
+                &self.home,
+                &self.config,
+                &self.engine,
+                &self.pool,
+                &self.writers,
+            )
+            .map(CachePolicy::new)
         }
 
         pub(in super::super) fn policy(&self) -> CachePolicy<'_> {
@@ -185,6 +250,14 @@ pub(super) mod fixture {
                 panic!("expected Enrolled");
             };
             receipt
+        }
+
+        pub(in super::super) fn associate_clean(&self, req: &SharedUseRequest) -> String {
+            let observer = StaticObserver(self.clean_consumers());
+            let permit = expect_admitted(self.policy().try_shared_use(req, &observer));
+            let grant = permit.grant().to_owned();
+            drop(permit.associate().unwrap());
+            grant
         }
 
         pub(in super::super) fn reopen_engine(&self) -> Engine<SqliteTrailStore, ManualClock> {

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use telar_powers::files::{
-    FilesPower, LeafLinkState, PathWitness, WitnessOrigin, inspect_absolute_witness,
+    FilesError, FilesPower, LeafLinkState, PathWitness, WitnessOrigin, inspect_absolute_witness,
     inspect_path_witness,
 };
 
@@ -164,6 +164,7 @@ pub(super) fn merge_continuous_witness(
         && earlier.leaf == later.leaf
         && earlier.complete_ancestry
         && later.complete_ancestry
+        && earlier.resolved == later.resolved
         && !earlier.is_multi_link()
         && !later.is_multi_link();
     let mut ancestors = earlier.ancestors.clone();
@@ -184,6 +185,98 @@ pub(super) fn merge_continuous_witness(
         link_kind,
         source: later.source,
         complete_ancestry: continuous,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EpochContinuity {
+    Same,
+    Changed,
+}
+
+pub(super) fn fold_witness_across_epoch(
+    earlier: &PhysicalWitness,
+    later: &PhysicalWitness,
+    continuity: EpochContinuity,
+) -> PhysicalWitness {
+    let mut merged = merge_continuous_witness(earlier, later);
+    if continuity == EpochContinuity::Changed {
+        merged.leaf = None;
+        merged.complete_ancestry = false;
+    }
+    merged
+}
+
+pub(super) type RootIdent = Option<(u64, u64)>;
+
+#[derive(Debug, Clone)]
+pub(super) struct TargetHistory {
+    pub key: String,
+    pub root_ident: RootIdent,
+    pub relative: String,
+    pub out_power: FilesPower,
+    pub witness: PhysicalWitness,
+    pub last_identity_epoch: u64,
+    pub generation: Option<u64>,
+    pub grant: Option<String>,
+}
+
+impl TargetHistory {
+    pub(super) fn new(
+        key: String,
+        relative: String,
+        out_power: FilesPower,
+        witness: PhysicalWitness,
+        epoch: u64,
+    ) -> Result<Self, PolicyOutcome> {
+        let root_ident = read_root_ident(&out_power)?;
+        Ok(Self {
+            key,
+            root_ident,
+            relative,
+            out_power,
+            witness,
+            last_identity_epoch: epoch,
+            generation: None,
+            grant: None,
+        })
+    }
+
+    pub(super) fn fold_observation(
+        &mut self,
+        live: &PhysicalWitness,
+        root_ident: RootIdent,
+        epoch: u64,
+    ) -> Result<(), PolicyOutcome> {
+        if root_ident != self.root_ident {
+            return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+                format!("root identity changed for target {}", self.relative),
+            )));
+        }
+        let continuity = if epoch == self.last_identity_epoch {
+            EpochContinuity::Same
+        } else {
+            EpochContinuity::Changed
+        };
+        self.witness = fold_witness_across_epoch(&self.witness, live, continuity);
+        self.last_identity_epoch = epoch;
+        Ok(())
+    }
+
+    pub(super) fn observe_and_fold(&mut self, epoch: u64) -> Result<(), PolicyOutcome> {
+        let root_ident = read_root_ident(&self.out_power)?;
+        let live = witness_target(&self.out_power, &self.relative)?;
+        self.fold_observation(&live, root_ident, epoch)
+    }
+}
+
+pub(super) fn read_root_ident(out_power: &FilesPower) -> Result<RootIdent, PolicyOutcome> {
+    match out_power.file_identity("") {
+        Ok(id) => Ok(Some(id.parts())),
+        Err(FilesError::NotFound { .. }) => Ok(None),
+        Err(e) => Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+            e.to_string(),
+        ))),
     }
 }
 

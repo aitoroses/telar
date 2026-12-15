@@ -1,69 +1,25 @@
-use super::super::home::SeatRunnerEntry;
-use super::capability::CheckedInstallation;
-use super::coverage::require_canonical_route_seat;
-use super::guard::{ActivePathToken, BoundTarget, observe_store, unwind_shared};
-use super::physical::{merge_continuous_witness, witness_target};
+use super::coverage::build_coverage;
+use super::decision::{CurrentContext, Decision};
+use super::guard::{
+    ActivePathToken, check_acquired_generations, check_shared_preconditions, matching_unused_rows,
+    observe_store, unwind_shared_checked, verify_associate_delta,
+};
 use super::reconcile::map_retire_defer;
-use super::{AttemptEvidence, DeferReason, PolicyOutcome};
+use super::{AttemptEvidence, DeferReason, PolicyOutcome, SharedUseRequest};
 use core::fmt;
-use std::collections::{BTreeMap, BTreeSet};
-use telar_core::seat::SeatId;
-use telar_powers::files::{CacheUse, Reservations, ReservedPath, RetireSelection};
-
-type RunnerSnapshot = (Option<SeatRunnerEntry>, bool);
-
-pub(super) struct AssocMembership {
-    pub guarded_seats: BTreeSet<SeatId>,
-    pub disjoint_runners: BTreeMap<SeatId, RunnerSnapshot>,
-    pub targets: Vec<BoundTarget>,
-}
-
-pub(super) fn build_assoc_membership(
-    inst: &CheckedInstallation<'_>,
-    guarded_seats: &BTreeSet<SeatId>,
-    targets: Vec<BoundTarget>,
-) -> Result<AssocMembership, PolicyOutcome> {
-    let runners = inst
-        .home()
-        .read_seat_runners()
-        .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e)))?;
-    let mut candidates = BTreeSet::new();
-    for seat in runners.keys() {
-        candidates.insert(require_canonical_route_seat(seat, "seat runner")?);
-    }
-    for seat in inst.pool().tracked_seats() {
-        candidates.insert(require_canonical_route_seat(&seat, "turn pool")?);
-    }
-    for sid in inst.engine().seats().keys() {
-        candidates.insert(sid.clone());
-    }
-    let mut disjoint_runners = BTreeMap::new();
-    for sid in candidates {
-        if !guarded_seats.contains(&sid) {
-            disjoint_runners.insert(
-                sid.clone(),
-                (
-                    runners.get(sid.as_str()).cloned(),
-                    inst.pool().has_live_or_pending(sid.as_str()),
-                ),
-            );
-        }
-    }
-    Ok(AssocMembership {
-        guarded_seats: guarded_seats.clone(),
-        disjoint_runners,
-        targets,
-    })
-}
+use std::collections::BTreeMap;
+use telar_powers::files::{
+    Binding, CacheUse, Observed, Reservations, ReservedPath, RetireSelection,
+};
 
 pub(in super::super) struct ReservedUsePermit<'a> {
-    inst: CheckedInstallation<'a>,
+    decision: Decision<'a>,
+    req: SharedUseRequest,
     reservations: Reservations,
     guard: CacheUse,
     path_token: ActivePathToken,
     paths: Vec<ReservedPath>,
     evidence: AttemptEvidence,
-    membership: AssocMembership,
 }
 
 impl fmt::Debug for ReservedUsePermit<'_> {
@@ -77,69 +33,98 @@ impl fmt::Debug for ReservedUsePermit<'_> {
 
 impl<'a> ReservedUsePermit<'a> {
     pub(super) fn new(
-        inst: CheckedInstallation<'a>,
+        decision: Decision<'a>,
+        req: SharedUseRequest,
         (reservations, guard, path_token): (Reservations, CacheUse, ActivePathToken),
         (paths, evidence): (Vec<ReservedPath>, AttemptEvidence),
-        membership: AssocMembership,
     ) -> Self {
         Self {
-            inst,
+            decision,
+            req,
             reservations,
             guard,
             path_token,
             paths,
             evidence,
-            membership,
         }
     }
 
     pub(in super::super) fn associate(self) -> Result<AssociatedUsePermit, PolicyOutcome> {
         let Self {
-            inst,
+            decision,
+            req,
             reservations,
             guard,
             path_token,
             paths,
             mut evidence,
-            membership,
         } = self;
-        let check =
-            verify_before_associate(&inst, &reservations, &paths, &mut evidence, &membership);
-        if let Err(outcome) = check {
-            unwind_shared(&reservations, guard, path_token);
-            return Err(outcome);
-        }
-        let encoded = match evidence.encode() {
-            Ok(text) => text,
-            Err(reason) => {
-                unwind_shared(&reservations, guard, path_token);
-                return Err(PolicyOutcome::Deferred(reason));
+        let commit_res = associate_under_pin(
+            &decision,
+            &req,
+            (&reservations, &guard),
+            (&paths, &mut evidence),
+        );
+        match commit_res {
+            Ok(()) => Ok(AssociatedUsePermit {
+                _guard: guard,
+                _path_token: path_token,
+                paths,
+                evidence,
+            }),
+            Err((true, outcome)) => {
+                unwind_shared_checked(
+                    decision.inst(),
+                    &reservations,
+                    guard,
+                    path_token,
+                    (
+                        &evidence.attempt_id,
+                        Some(&evidence.grant),
+                        Some(paths.as_slice()),
+                    ),
+                );
+                Err(outcome)
             }
-        };
-        if let Err(outcome) = inst.recheck() {
-            unwind_shared(&reservations, guard, path_token);
-            return Err(outcome);
+            Err((false, outcome)) => {
+                drop(guard);
+                drop(path_token);
+                Err(outcome)
+            }
         }
-        guard
-            .associate(&encoded)
-            .map_err(|e| PolicyOutcome::Deferred(map_retire_defer(e)))?;
-        Ok(AssociatedUsePermit {
-            _guard: guard,
-            _path_token: path_token,
-            paths,
-            evidence,
-        })
     }
 
     pub(in super::super) fn cancel_before_exposure(self) -> Result<(), DeferReason> {
         let Self {
+            decision,
             reservations,
             guard,
-            path_token: _token,
+            path_token,
+            paths,
+            evidence,
             ..
         } = self;
+        let pin = decision.inst().try_pin_writers().map_err(|o| match o {
+            PolicyOutcome::Deferred(r) => r,
+            PolicyOutcome::Denied(r) => DeferReason::StaleObservation(format!("{r:?}")),
+        })?;
         let seen = reservations.observe().map_err(map_retire_defer)?;
-        guard.finish(&seen).map_err(map_retire_defer)
+        if !matching_unused_rows(
+            &seen,
+            &evidence.attempt_id,
+            Some(&evidence.grant),
+            Some(&paths),
+        ) {
+            drop(pin);
+            drop(path_token);
+            return Err(DeferReason::StaleObservation(String::from(
+                "unexposed reservation rows no longer match permit before cancel",
+            )));
+        }
+        let res = guard.finish(&seen).map_err(map_retire_defer);
+        drop(pin);
+        drop(path_token);
+        res
     }
 
     pub(in super::super) const fn evidence(&self) -> &AttemptEvidence {
@@ -155,94 +140,108 @@ impl<'a> ReservedUsePermit<'a> {
     }
 }
 
-fn verify_before_associate(
-    inst: &CheckedInstallation<'_>,
-    reservations: &Reservations,
-    paths: &[ReservedPath],
-    evidence: &mut AttemptEvidence,
-    membership: &AssocMembership,
-) -> Result<(), PolicyOutcome> {
-    inst.recheck()?;
-    verify_live_membership(inst, membership)?;
-    verify_unexposed_rows(reservations, paths, evidence)?;
-    merge_association_witnesses(&membership.targets, evidence)?;
-    inst.recheck()
+fn associate_under_pin(
+    decision: &Decision<'_>,
+    req: &SharedUseRequest,
+    (reservations, guard): (&Reservations, &CacheUse),
+    (paths, evidence): (&[ReservedPath], &mut AttemptEvidence),
+) -> Result<(), (bool, PolicyOutcome)> {
+    let base_evidence = evidence.clone();
+    let mut updated_witnesses = BTreeMap::new();
+    let mut committed = false;
+    let res = decision.with_current(
+        Some(reservations),
+        |ctx| {
+            let Some(seen_live) = ctx.observed else {
+                return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+                    String::from("missing live reservation observation at associate"),
+                )));
+            };
+            verify_associate_state(decision, (req, paths, &base_evidence), (seen_live, ctx))
+        },
+        |ctx| {
+            let Some(seen_live) = ctx.observed else {
+                return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+                    String::from("missing live reservation observation at associate"),
+                )));
+            };
+            let folded = decision.fold_witnesses_preview(ctx.identity_epoch)?;
+            let mut next_ev = base_evidence.clone();
+            next_ev.witnesses.clone_from(&folded);
+            updated_witnesses = folded;
+            let encoded = next_ev.encode().map_err(PolicyOutcome::Deferred)?;
+            guard
+                .associate(&encoded)
+                .map_err(|e| PolicyOutcome::Deferred(map_retire_defer(e)))?;
+            committed = true;
+            let seen_post = observe_store(reservations)?;
+            verify_associate_delta(
+                seen_live,
+                &seen_post,
+                &next_ev.attempt_id,
+                &next_ev.grant,
+                &encoded,
+            )
+            .map_err(PolicyOutcome::Deferred)
+        },
+    );
+    match res {
+        Ok(()) => {
+            evidence.witnesses = updated_witnesses;
+            Ok(())
+        }
+        Err(outcome) => Err((!committed, outcome)),
+    }
 }
 
-fn verify_live_membership(
-    inst: &CheckedInstallation<'_>,
-    membership: &AssocMembership,
-) -> Result<(), PolicyOutcome> {
-    let runners = inst
-        .home()
-        .read_seat_runners()
-        .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e)))?;
-    let mut candidates = BTreeSet::new();
-    for seat in runners.keys() {
-        candidates.insert(require_canonical_route_seat(seat, "seat runner")?);
-    }
-    for seat in inst.pool().tracked_seats() {
-        candidates.insert(require_canonical_route_seat(&seat, "turn pool")?);
-    }
-    for sid in inst.engine().seats().keys() {
-        candidates.insert(sid.clone());
-    }
-    for sid in candidates {
-        if membership.guarded_seats.contains(&sid) {
-            continue;
-        }
-        let current = (
-            runners.get(sid.as_str()).cloned(),
-            inst.pool().has_live_or_pending(sid.as_str()),
-        );
-        if membership.disjoint_runners.get(&sid) != Some(&current) {
-            return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
-                format!("seat {sid} membership changed before association"),
-            )));
-        }
-    }
-    Ok(())
-}
+type AssocTarget<'a> = (
+    &'a SharedUseRequest,
+    &'a [ReservedPath],
+    &'a AttemptEvidence,
+);
 
-fn verify_unexposed_rows(
-    reservations: &Reservations,
-    paths: &[ReservedPath],
-    evidence: &AttemptEvidence,
+fn verify_associate_state(
+    decision: &Decision<'_>,
+    (req, paths, evidence): AssocTarget<'_>,
+    (seen_live, ctx): (&Observed, &CurrentContext<'_>),
 ) -> Result<(), PolicyOutcome> {
-    let seen = observe_store(reservations)?;
-    let (att, grant) = (evidence.attempt_id.as_str(), evidence.grant.as_str());
-    let mine: Vec<_> = seen
-        .uses()
-        .iter()
-        .filter(|b| b.attempt == att && b.grant == grant)
-        .collect();
-    if mine.len() != paths.len() || mine.iter().any(|b| !b.evidence.is_empty()) {
+    if !matching_unused_rows(
+        seen_live,
+        &evidence.attempt_id,
+        Some(&evidence.grant),
+        Some(paths),
+    ) {
         return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
             String::from("unexposed reservation rows changed before association"),
         )));
     }
-    for path in paths {
-        if !mine.iter().any(|b| b.path == *path) {
-            return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
-                String::from("unexposed reservation path set changed before association"),
-            )));
-        }
+    decision.verify_bound_targets(paths, &evidence.grant)?;
+    let mut plan_assoc = build_coverage(
+        decision.inst(),
+        &ctx.membership.observer,
+        &req.targets,
+        &req.worker_outputs,
+        (seen_live.uses(), seen_live.pending()),
+    )?;
+    let mut resolved = ctx.membership.clone();
+    resolved.resolve_dispositions(decision.inst(), &mut plan_assoc);
+    if !plan_assoc
+        .seat_ids
+        .is_subset(&decision.baseline().guarded_seats)
+    {
+        return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
+            String::from("seat coverage widened before association"),
+        )));
     }
-    Ok(())
-}
-
-fn merge_association_witnesses(
-    targets: &[BoundTarget],
-    evidence: &mut AttemptEvidence,
-) -> Result<(), PolicyOutcome> {
-    for target in targets {
-        let live = witness_target(&target.out_power, &target.relative)?;
-        if let Some(prev) = evidence.witnesses.get(&target.gkey) {
-            let merged = merge_continuous_witness(prev, &live);
-            evidence.witnesses.insert(target.gkey.clone(), merged);
-        }
-    }
-    Ok(())
+    decision.baseline().verify_dispositions_subset(&resolved)?;
+    let other_uses: Vec<Binding> = seen_live
+        .uses()
+        .iter()
+        .filter(|b| b.attempt != req.attempt_id)
+        .cloned()
+        .collect();
+    check_shared_preconditions(&plan_assoc, req, &other_uses)?;
+    check_acquired_generations(&plan_assoc.targets, paths)
 }
 
 #[derive(Debug)]

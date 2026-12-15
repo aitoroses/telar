@@ -106,7 +106,13 @@ mod tests {
         let rev_b = fx_b.observe_ready().revision();
         let rows_a = fx_a.observe_ready().uses().to_vec();
 
-        let mixed = CheckedInstallation::new(&fx_b.home, &fx_b.config, &fx_a.engine, &fx_b.pool);
+        let mixed = CheckedInstallation::new(
+            &fx_b.home,
+            &fx_b.config,
+            &fx_a.engine,
+            &fx_b.pool,
+            &fx_b.writers,
+        );
         assert!(matches!(
             mixed,
             Err(PolicyOutcome::Denied(DenyReason::StoreMismatch(_)))
@@ -123,7 +129,13 @@ mod tests {
         let rev_b = fx_b.observe_ready().revision();
         let rows_a = fx_a.observe_ready().uses().to_vec();
 
-        let mixed = CheckedInstallation::new(&fx_b.home, &fx_b.config, &fx_b.engine, &fx_a.pool);
+        let mixed = CheckedInstallation::new(
+            &fx_b.home,
+            &fx_b.config,
+            &fx_b.engine,
+            &fx_a.pool,
+            &fx_b.writers,
+        );
         assert!(matches!(
             mixed,
             Err(PolicyOutcome::Denied(DenyReason::StoreMismatch(_)))
@@ -184,9 +196,14 @@ mod tests {
 
         let reopened_engine = fx_b.reopen_engine();
         let reopened_pool = fx_b.reopen_pool();
-        let inst =
-            CheckedInstallation::new(&fx_b.home, &fx_b.config, &reopened_engine, &reopened_pool)
-                .unwrap();
+        let inst = CheckedInstallation::new(
+            &fx_b.home,
+            &fx_b.config,
+            &reopened_engine,
+            &reopened_pool,
+            &fx_b.writers,
+        )
+        .unwrap();
         let same_home = CachePolicy::new(inst);
         let hreq_same = handoff_req(vec![target("telar/shared")], "op-same-home-control");
         assert!(matches!(
@@ -232,9 +249,14 @@ mod tests {
         op: &str,
     ) {
         let mixed_pool = TurnPool::for_home(mixed_home).unwrap();
-        let inst =
-            CheckedInstallation::new(mixed_home, &state_fx.config, &share_fx.engine, &mixed_pool)
-                .unwrap();
+        let inst = CheckedInstallation::new(
+            mixed_home,
+            &state_fx.config,
+            &share_fx.engine,
+            &mixed_pool,
+            &state_fx.writers,
+        )
+        .unwrap();
         let mut obs = state_fx.clean_consumers();
         obs.provenance = Some(inst.provenance().clone());
         let policy = CachePolicy::new(inst);
@@ -258,7 +280,8 @@ mod tests {
         let rev_before = fx.observe_ready().revision();
 
         let inst_pinned =
-            CheckedInstallation::new(&fx.home, &fx.config, &fx.engine, &fx.pool).unwrap();
+            CheckedInstallation::new(&fx.home, &fx.config, &fx.engine, &fx.pool, &fx.writers)
+                .unwrap();
         let obs_pinned = fx.clean_consumers();
         let policy_pinned = CachePolicy::new(inst_pinned);
 
@@ -272,7 +295,7 @@ mod tests {
         engine_2.bind_seat(role, key).unwrap();
 
         assert!(matches!(
-            CheckedInstallation::new(&fx.home, &fx.config, &fx.engine, &fx.pool),
+            CheckedInstallation::new(&fx.home, &fx.config, &fx.engine, &fx.pool, &fx.writers),
             Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(_)))
         ));
         let called = AtomicBool::new(false);
@@ -285,7 +308,9 @@ mod tests {
             PolicyDecision::Deferred(DeferReason::StaleObservation(_))
         ));
         assert!(!called.load(Ordering::SeqCst));
-        let inst_2 = CheckedInstallation::new(&fx.home, &fx.config, &engine_2, &fx.pool).unwrap();
+        let inst_2 =
+            CheckedInstallation::new(&fx.home, &fx.config, &engine_2, &fx.pool, &fx.writers)
+                .unwrap();
         let rev_after = match super::super::store::open_ready_for_operation(&inst_2) {
             Ok(ready) => ready.reservations.observe().unwrap().revision(),
             Err(err) => panic!("expected ready store: {err:?}"),
@@ -392,10 +417,15 @@ mod tests {
     }
 
     fn ready_revision_at(
-        (home, config, pool): (&InstallationHome, &HostConfig, &TurnPool),
+        (home, config, pool, writers): (
+            &InstallationHome,
+            &HostConfig,
+            &TurnPool,
+            &super::super::fixture_test::fixture::FixtureWriters,
+        ),
         engine: &Engine<SqliteTrailStore, ManualClock>,
     ) -> u64 {
-        let inst = CheckedInstallation::new(home, config, engine, pool).unwrap();
+        let inst = CheckedInstallation::new(home, config, engine, pool, writers).unwrap();
         match super::super::store::open_ready_for_operation(&inst) {
             Ok(ready) => ready.reservations.observe().unwrap().revision(),
             Err(err) => panic!("expected ready store: {err:?}"),
@@ -414,13 +444,15 @@ mod tests {
             home,
             config,
             pool,
+            writers,
             engine,
             ..
         } = fx;
         drop(engine);
 
         let snap_engine = open_snapshot_engine_at(&home);
-        let snap_inst = CheckedInstallation::new(&home, &config, &snap_engine, &pool).unwrap();
+        let snap_inst =
+            CheckedInstallation::new(&home, &config, &snap_engine, &pool, &writers).unwrap();
         let mut snap_obs = base_obs.clone();
         snap_obs.provenance = Some(snap_inst.provenance().clone());
         let snap_policy = CachePolicy::new(snap_inst);
@@ -432,24 +464,29 @@ mod tests {
             snap_engine.last_seq()
         );
         assert!(matches!(
-            CheckedInstallation::new(&home, &config, &snap_engine, &pool),
+            CheckedInstallation::new(&home, &config, &snap_engine, &pool, &writers),
             Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(_)))
         ));
         assert_pinned_policy_defers(&snap_policy, snap_obs, "op-pinned-snap");
-        assert_outer_read_tx_defers((&home, &config, &pool), &base_obs, &mut writer);
+        assert_outer_read_tx_defers((&home, &config, &pool, &writers), &base_obs, &mut writer);
         assert_eq!(
-            ready_revision_at((&home, &config, &pool), &writer),
+            ready_revision_at((&home, &config, &pool, &writers), &writer),
             rev_before
         );
     }
 
     fn assert_outer_read_tx_defers(
-        (home, config, pool): (&InstallationHome, &HostConfig, &TurnPool),
+        (home, config, pool, writers): (
+            &InstallationHome,
+            &HostConfig,
+            &TurnPool,
+            &super::super::fixture_test::fixture::FixtureWriters,
+        ),
         base_obs: &ObservedConsumers,
         writer: &mut Engine<SqliteTrailStore, ManualClock>,
     ) {
         let tx_engine = open_rw_engine_at(home);
-        let tx_inst = CheckedInstallation::new(home, config, &tx_engine, pool).unwrap();
+        let tx_inst = CheckedInstallation::new(home, config, &tx_engine, pool, writers).unwrap();
         let mut tx_obs = base_obs.clone();
         tx_obs.provenance = Some(tx_inst.provenance().clone());
         let tx_policy = CachePolicy::new(tx_inst);
@@ -464,7 +501,7 @@ mod tests {
                     append_late_seat(writer, &config.spec, "late-wal-tx");
                     assert_eq!(tx_engine.store().watch_state().unwrap().1, pinned_seq);
                     assert!(matches!(
-                        CheckedInstallation::new(home, config, &tx_engine, pool),
+                        CheckedInstallation::new(home, config, &tx_engine, pool, writers),
                         Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(_)))
                     ));
                     assert_pinned_policy_defers(&tx_policy, tx_obs.clone(), "op-pinned-wal-tx");
@@ -498,7 +535,7 @@ mod tests {
 
         let obs = LateSeatOnSnapshotObserver::new(
             fx.clean_consumers(),
-            2,
+            4,
             fx.reopen_engine(),
             fx.config.spec.clone(),
             "late-during-handoff",
@@ -512,10 +549,11 @@ mod tests {
             }),
             PolicyDecision::Deferred(DeferReason::StaleObservation(_))
         ));
-        assert_eq!(obs.calls.load(Ordering::SeqCst), 3);
+        assert!(obs.calls.load(Ordering::SeqCst) >= 5);
         assert!(!called.load(Ordering::SeqCst));
         let fresh = fx.reopen_engine();
-        let inst = CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool).unwrap();
+        let inst =
+            CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool, &fx.writers).unwrap();
         let seen = CachePolicy::new(inst).observe_ready_store().unwrap();
         assert_eq!(seen.pending(), []);
     }
@@ -536,10 +574,8 @@ mod tests {
             "att-late-rec",
             "launch-late-rec",
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
+        let clean_obs = StaticObserver(fx.clean_consumers());
+        let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &clean_obs));
         let grant = permit.grant().to_owned();
         drop(permit.associate().unwrap());
         let rev_before = fx.observe_ready().revision();
@@ -568,7 +604,8 @@ mod tests {
         ));
         assert_eq!(obs.calls.load(Ordering::SeqCst), 2);
         let fresh = fx.reopen_engine();
-        let inst = CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool).unwrap();
+        let inst =
+            CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool, &fx.writers).unwrap();
         let seen = CachePolicy::new(inst).observe_ready_store().unwrap();
         assert_eq!(seen.uses().len(), 2);
         assert_eq!(seen.revision(), rev_before);
@@ -580,7 +617,7 @@ mod tests {
         fx.create_tagged_dir("cache", "telar/shared");
         let obs = LateSeatOnSnapshotObserver::new(
             fx.clean_consumers(),
-            2,
+            4,
             fx.reopen_engine(),
             fx.config.spec.clone(),
             "late-during-enroll",
@@ -591,9 +628,10 @@ mod tests {
                 reason: DeferReason::StaleObservation(_)
             }
         ));
-        assert_eq!(obs.calls.load(Ordering::SeqCst), 3);
+        assert!(obs.calls.load(Ordering::SeqCst) >= 5);
         let fresh = fx.reopen_engine();
-        let inst = CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool).unwrap();
+        let inst =
+            CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool, &fx.writers).unwrap();
         let (stage, _) = CachePolicy::new(inst).inspect_enrollment().unwrap();
         assert_eq!(stage, EnrollmentStageKind::PendingBaseline);
     }

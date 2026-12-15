@@ -74,6 +74,22 @@ pub(super) struct WorkerDone {
     pub refused: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
+    )
+)]
+pub(super) struct PoolSnapshot {
+    pub turns: BTreeSet<String>,
+    pub idle: BTreeSet<String>,
+    pub detached: BTreeSet<String>,
+    pub recovery_pending: BTreeSet<String>,
+    pub holding: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CancelReason {
     Ask,
@@ -463,14 +479,14 @@ impl TurnPool {
             reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
         )
     )]
-    pub(super) fn tracked_seats(&self) -> BTreeSet<String> {
-        self.turns
-            .keys()
-            .chain(self.idle.keys())
-            .chain(self.detached.iter())
-            .chain(self.recovery_pending.iter())
-            .cloned()
-            .collect()
+    pub(super) fn snapshot(&self) -> PoolSnapshot {
+        PoolSnapshot {
+            turns: self.turns.keys().cloned().collect(),
+            idle: self.idle.keys().cloned().collect(),
+            detached: self.detached.clone(),
+            recovery_pending: self.recovery_pending.clone(),
+            holding: self.is_holding(),
+        }
     }
 
     pub(super) fn admits(&self, seat: &str) -> bool {

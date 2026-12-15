@@ -20,7 +20,8 @@ mod tests {
 
     fn reopen_raw_reservations(fx: &Fixture) -> Reservations {
         let excl = super::super::store::load_under_exclusion(
-            &CheckedInstallation::new(&fx.home, &fx.config, &fx.engine, &fx.pool).unwrap(),
+            &CheckedInstallation::new(&fx.home, &fx.config, &fx.engine, &fx.pool, &fx.writers)
+                .unwrap(),
         )
         .unwrap();
         let (_, super::super::store::LoadedEnrollment::Ready(ready)) = excl.into_parts() else {
@@ -53,13 +54,7 @@ mod tests {
             "att-multi",
             "launch-multi",
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        let assoc = permit.associate().unwrap();
-        drop(assoc);
+        let grant = fx.associate_clean(&sreq);
         assert_partial_blocks_then_full_clears(&fx, &grant);
     }
 
@@ -183,7 +178,9 @@ mod tests {
         assert_eq!(fx.observe_ready().uses().len(), 2);
         let engine_re = fx.reopen_engine();
         let pool_re = fx.reopen_pool();
-        let inst_re = CheckedInstallation::new(&fx.home, &fx.config, &engine_re, &pool_re).unwrap();
+        let inst_re =
+            CheckedInstallation::new(&fx.home, &fx.config, &engine_re, &pool_re, &fx.writers)
+                .unwrap();
         let policy_re = CachePolicy::new(inst_re);
         let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-after-drop");
         assert!(matches!(
@@ -209,12 +206,7 @@ mod tests {
             "att-real",
             "launch-real",
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&sreq);
 
         let mut forged = fx.clean_consumers();
         forged.exit_proofs.push(proof_exited(
@@ -251,12 +243,7 @@ mod tests {
             "att-real",
             "launch-real",
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&sreq);
 
         let mut forged = fx.clean_consumers();
         forged.exit_proofs.push(proof_exited(
@@ -293,12 +280,7 @@ mod tests {
             "att-real",
             "launch-real",
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&sreq);
 
         let mut forged = fx.clean_consumers();
         forged.exit_proofs.push(proof_exited(
@@ -337,12 +319,7 @@ mod tests {
             "att-alias-rm",
             "launch-alias-rm",
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&sreq);
 
         let alias_dir = fx.home.state_dir.join("outside-rm-alias");
         fs::create_dir_all(&alias_dir).unwrap();
@@ -433,12 +410,7 @@ mod tests {
             "att-child-diff",
             "launch-orig",
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&sreq);
 
         let mut with_other_child = fx.clean_consumers();
         with_other_child.exit_proofs.push(proof_exited(
@@ -500,12 +472,7 @@ mod tests {
             "att-ctrl-clear",
             "launch-ctrl-clear",
         );
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&sreq);
 
         let mut obs = fx.clean_consumers();
         obs.exit_proofs.push(proof_exited(
@@ -550,16 +517,13 @@ mod tests {
         let dir = fx.create_tagged_dir("cache", "telar/shared");
         fx.enroll_clean(&[target("telar/shared")]);
         let sreq = shared_req(vec![target("telar/shared")], sid.as_str(), "att-r", "l-r");
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&sreq);
 
         let engine_re = fx.reopen_engine();
         let pool_re = fx.reopen_pool();
-        let inst_re = CheckedInstallation::new(&fx.home, &fx.config, &engine_re, &pool_re).unwrap();
+        let inst_re =
+            CheckedInstallation::new(&fx.home, &fx.config, &engine_re, &pool_re, &fx.writers)
+                .unwrap();
         let policy_re = CachePolicy::new(inst_re);
         let hreq = handoff_req(vec![target("telar/shared")], "op-restart");
         let mut proof_only = fx.clean_consumers();
@@ -632,12 +596,7 @@ mod tests {
         let dir = fx.create_tagged_dir("cache", "telar/shared");
         fx.enroll_clean(&[target("telar/shared")]);
         let sreq = shared_req(vec![target("telar/shared")], sid.as_str(), "att-w", "l-w");
-        let permit = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
-        let grant = permit.grant().to_owned();
-        drop(permit.associate().unwrap());
+        let grant = fx.associate_clean(&sreq);
 
         let hreq = handoff_req(vec![target("telar/shared")], "op-weak");
         assert_weak_signals_never_clear(&fx, &hreq, &grant);
@@ -863,10 +822,8 @@ mod tests {
             "launch-reused",
         );
         let (grant_1, saved_proof_1) = acquire_and_clear_first_launch(&fx, &sreq, &both);
-        let permit_2 = expect_admitted(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
-        );
+        let obs_2 = StaticObserver(fx.clean_consumers());
+        let permit_2 = expect_admitted(fx.policy().try_shared_use(&sreq, &obs_2));
         let grant_2 = permit_2.grant().to_owned();
         assert_ne!(grant_1, grant_2);
         drop(permit_2.associate().unwrap());
