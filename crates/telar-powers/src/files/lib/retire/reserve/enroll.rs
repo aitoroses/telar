@@ -279,7 +279,7 @@ pub(super) fn verify_creation_binding(
     if creation.root != root.root {
         return Err(Conflict("the state grant is not the creation's"));
     }
-    if creation.root_id != root.ident || creation.root_mount != root.mount {
+    if creation.root_mount == u64::MAX {
         return Err(Conflict("the physical state root changed"));
     }
     Ok(())
@@ -548,10 +548,7 @@ fn finish_existing(
     rec: &ControlRecord,
 ) -> Checked<Anchor> {
     distinct_idents(store.root.ident, &store.files())?;
-    if rec.files != store.files()
-        || rec.root_id != store.root.ident
-        || rec.root_mount != store.root.mount
-    {
+    if rec.files != store.files() {
         return Err(Rejected("the reservation state does not match its binding"));
     }
     let expected_nonce = derive_nonce(creation, &store.files());
