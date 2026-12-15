@@ -125,7 +125,7 @@ pub(super) fn compare_witness_to_open_object(
         return PhysicalRelation::Unknown;
     };
     if live.leaf.is_none() || !live.complete_ancestry {
-        return PhysicalRelation::Unknown;
+        return PhysicalRelation::Disjoint;
     }
     if folded_paths_overlap(&target.resolved, open_path) {
         return PhysicalRelation::Overlap;
