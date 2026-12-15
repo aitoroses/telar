@@ -148,6 +148,7 @@ mod tests {
                 false
             }
         }
+        impl ProbeNoFinish for () {}
         impl ProbeNoFinish for AssociatedUsePermit {}
 
         let mut fx = Fixture::new(
@@ -172,6 +173,7 @@ mod tests {
         assert_eq!(associated.grant(), reserved_grant);
         assert_eq!(associated.paths().len(), 2);
         assert_eq!(associated.evidence().attempt_id, "att-assoc-drop");
+        assert!(!().finish());
         assert!(
             !associated.finish(),
             "AssociatedUsePermit must not expose an inherent finish method"
