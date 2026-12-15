@@ -290,6 +290,11 @@ impl Drop for UnixEndpoint {
 
 impl UnixPeer {
     #[cfg(feature = "fixture")]
+    pub fn set_fixture_send_capacity(&self, bytes: usize) -> io::Result<()> {
+        rustix::net::sockopt::set_socket_send_buffer_size(&self.stream, bytes).map_err(Into::into)
+    }
+
+    #[cfg(feature = "fixture")]
     pub fn reserve_fixture_send(stream: &UnixStream, bytes: usize) -> io::Result<()> {
         use rustix::net::sockopt::{set_socket_send_buffer_size, socket_send_buffer_size};
         if socket_send_buffer_size(stream)? < bytes {

@@ -368,7 +368,7 @@ pub(super) mod tests {
         let mut off = 0_usize;
         for step in 0..ClientSock::drain_turns(128, bytes.len().saturating_mul(2)) {
             if off < bytes.len() {
-                let end = off.saturating_add(32_768).min(bytes.len());
+                let end = off.saturating_add(4096).min(bytes.len());
                 ui.send_raw_nonblocking(&bytes[off..end], &mut off);
             }
             observe::reset();
