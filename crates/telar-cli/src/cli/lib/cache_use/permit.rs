@@ -116,10 +116,7 @@ impl<'a> ReservedUsePermit<'a> {
                 return Err(PolicyOutcome::Deferred(reason));
             }
         };
-        if let Err(outcome) = inst.recheck() {
-            unwind_shared(&reservations, guard, path_token);
-            return Err(outcome);
-        }
+
         guard
             .associate(&encoded)
             .map_err(|e| PolicyOutcome::Deferred(map_retire_defer(e)))?;
@@ -162,11 +159,10 @@ fn verify_before_associate(
     evidence: &mut AttemptEvidence,
     membership: &AssocMembership,
 ) -> Result<(), PolicyOutcome> {
-    inst.recheck()?;
     verify_live_membership(inst, membership)?;
     verify_unexposed_rows(reservations, paths, evidence)?;
     merge_association_witnesses(&membership.targets, evidence)?;
-    inst.recheck()
+    Ok(())
 }
 
 fn verify_live_membership(
