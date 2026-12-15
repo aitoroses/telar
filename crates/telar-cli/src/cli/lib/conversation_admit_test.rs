@@ -69,11 +69,9 @@ mod tests {
     const T0: i64 = 1_797_069_600_000;
 
     const FAKE_ACP_PY: &str = r#"#!/usr/bin/env python3
-import json, os, sys
+import json, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
-cnt_path = cfg["counter"]
-idx = int(open(cnt_path).read().strip()) if os.path.exists(cnt_path) else 0
-turn = cfg["turns"][min(idx, len(cfg["turns"]) - 1)]
+turn = cfg["turn"]
 sid = cfg["session"]
 models = {"currentModelId": "model-a"}
 for raw in sys.stdin:
@@ -90,7 +88,6 @@ for raw in sys.stdin:
         sid = msg["params"]["sessionId"]
         res = {"sessionId": sid, "models": models}
     elif m == "session/prompt":
-        open(cnt_path, "w").write(str(idx + 1))
         with open(cfg["log"], "a", encoding="utf-8") as out:
             out.write(json.dumps({"session": sid, "method": m}) + "\n")
         res = {"stopReason": turn.get("stopReason", "end_turn"), "usage": turn["usage"]}
@@ -136,13 +133,12 @@ for raw in sys.stdin:
         creds
     }
 
-    fn profile_entry(dir: &Path, name: &str, turns: &[Value]) -> String {
+    fn profile_entry(dir: &Path, name: &str, turn: &Value) -> String {
         let cfg = dir.join(format!("{name}.json"));
         let doc = json!({
-            "counter": dir.join(format!("cnt-{name}.txt")),
             "log": dir.join(format!("acp-{name}.jsonl")),
             "session": format!("sess-{name}"),
-            "turns": turns,
+            "turn": turn,
         });
         fs::write(&cfg, doc.to_string()).unwrap();
         let exe = dir.join("fake-acp");
@@ -152,6 +148,14 @@ for raw in sys.stdin:
             exe.display().to_string(),
             cfg.display().to_string(),
             resume.display().to_string(),
+        )
+    }
+
+    fn profile_b(dir: &Path) -> String {
+        profile_entry(
+            dir,
+            "b",
+            &json!({ "stopReason": "end_turn", "usage": { "inputTokens": 3, "outputTokens": 1 } }),
         )
     }
 
@@ -167,16 +171,12 @@ for raw in sys.stdin:
             fs::set_permissions(&p, Permissions::from_mode(0o755)).unwrap();
         }
         fs::write(dir.join("installation.ts"), INSTALLATION).unwrap();
-        let a = [
-            json!({ "stopReason": "rate_limited", "retryAfter": format_utc_iso(T0 + 300_000), "usage": { "inputTokens": 3, "outputTokens": 1 } }),
-        ];
-        let b =
-            [json!({ "stopReason": "end_turn", "usage": { "inputTokens": 3, "outputTokens": 1 } })];
-        let profiles = format!(
-            "{}, {}",
-            profile_entry(&dir, "a", &a),
-            profile_entry(&dir, "b", &b)
-        );
+        let a = json!({
+            "stopReason": "rate_limited",
+            "retryAfter": format_utc_iso(T0 + 300_000),
+            "usage": { "inputTokens": 3, "outputTokens": 1 }
+        });
+        let profiles = format!("{}, {}", profile_entry(&dir, "a", &a), profile_b(&dir));
         let cfg = format!(
             "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", pollIntervalMs: 5000, initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Restore\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", surface: \"{CHAT}\", profiles: [{profiles}] }} }} }} }} as never);\n"
         );
@@ -397,9 +397,7 @@ for raw in sys.stdin:
     fn setup_two_seat_profile_b(tag: &str) -> MultiRig {
         let root = scratch(tag).unwrap();
         let (dir, env) = write_team_files(&root);
-        let b =
-            [json!({ "stopReason": "end_turn", "usage": { "inputTokens": 3, "outputTokens": 1 } })];
-        let profile = profile_entry(&dir, "b", &b);
+        let profile = profile_b(&dir);
         let cfg = format!(
             "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", pollIntervalMs: 5000, initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"One\" }} }}, {{ kind: \"open\", protocol: \"review\", data: {{ title: \"Two\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", surface: \"{CHAT}\", profiles: [{profile}] }} }} }} }} as never);\n"
         );
