@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::conversation_auth::Binding;
     use super::super::conversation_budget::{TURN_ENCODE_CAP, TURN_HASH_CAP, TurnBudget, observe};
     use super::super::conversation_endpoint::{ConversationEndpoint, Paged, SnapshotSource};
@@ -442,7 +442,7 @@ export function call() { throw new Error("z".repeat(300000)); }
         }
     }
 
-    fn open_test_world(
+    pub(in super::super) fn open_test_world(
         label: &str,
     ) -> (
         Scratch,

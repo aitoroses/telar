@@ -1,18 +1,77 @@
+use core::cell::Cell;
+use std::hint::black_box;
+use telar_js::{BoundedProduction, JsError};
+use telar_scenario::plugin::PluginError;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Sample {
+    request: usize,
+    production: BoundedProduction,
+    handed_off: usize,
+    allocated: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Off,
+    Measure,
+    Discard,
+}
+
+thread_local! {
+    static PROBE: Cell<Probe> = const { Cell::new(Probe::Off) };
+    static SAMPLE: Cell<Sample> = Cell::default();
+}
+
+pub(super) fn discard_if_injected(err: &JsError) {
+    if PROBE.get() == Probe::Discard {
+        drop(black_box(format!("{err}")));
+    }
+}
+
+pub(super) fn measure_conversion(
+    line: &str,
+    production: BoundedProduction,
+    convert: impl FnOnce() -> Result<String, PluginError>,
+) -> Result<String, PluginError> {
+    if PROBE.get() == Probe::Off {
+        return convert();
+    }
+    let mut output = None;
+    let allocations = allocation_counter::measure(|| output = Some(convert()));
+    let result = output.unwrap();
+    let handed_off = if let Err(PluginError::InvalidAnswer { message }) = &result {
+        message.len()
+    } else {
+        0
+    };
+    SAMPLE.set(Sample {
+        request: line.len(),
+        production,
+        handed_off,
+        allocated: allocations.bytes_total,
+    });
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::conversation_auth::Binding;
-    use super::super::conversation_budget::{SettleMode, TURN_ENCODE_CAP, TurnBudget, observe};
+    use super::super::conversation_bridge_progress_test::tests::open_test_world;
+    use super::super::conversation_budget::{TURN_ENCODE_CAP, TurnBudget, observe};
     use super::super::conversation_endpoint::{Paged, SnapshotSource};
     use super::super::conversation_history::{NativeHistory, set_test_route};
+    use super::super::conversation_history_index::HistoryMetrics;
+    use super::super::conversation_history_stage::{call_staged_bounded, exchange_with_credit};
     use super::super::conversation_history_test::tests::{install_acp_routes, user_line};
     use super::super::conversation_lifecycle::StreamOwner;
     use super::super::js_transport::JsTransport;
+    use super::{PROBE, Probe, SAMPLE, Sample};
     use serde_json::json;
     use std::fs;
     use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
     use telar_js::{JsPlugin, Limits, VerifiedModule};
     use telar_powers::process::CallDeadline;
-    use telar_scenario::plugin::{PluginError, StdioFrame};
     use telar_scratch::scratch;
 
     fn load_throwing_transport() -> JsTransport {
@@ -20,17 +79,8 @@ mod tests {
 export const declare = { type: "declare", v: 1, name: "throw-test", capabilities: [], opens: [], fills: [], wraps: [] };
 export function call(frame) {
   const m = frame.args && frame.args.mode;
-  if (m === "throw") throw new Error("e".repeat(4000));
-  if (m === "partial_throw") {
-    return {
-      type: "answer",
-      id: frame.id,
-      value: { a: "x".repeat(120), get z() { throw new Error("p".repeat(500)); } }
-    };
-  }
-  if (m === "escaped") {
-    return { type: "answer", id: frame.id, value: { s: "\u0001".repeat(200) } };
-  }
+  if (m === "err") throw new Error("e".repeat(300000));
+  if (m === "min") throw new Error("short");
   return { type: "answer", id: frame.id, value: { ok: true } };
 }
 "#;
@@ -39,46 +89,99 @@ export function call(frame) {
         JsTransport::open(&module, CallDeadline::default_call()).unwrap()
     }
 
-    fn sixty_byte_throw_frame() -> StdioFrame {
-        StdioFrame::Call {
-            id: String::from("1"),
-            point: String::from("p"),
-            args: Some(json!({ "mode": "throw" })),
-            wrap: None,
+    fn run_throw(max_resp: usize, probe: Probe, mode: &str) -> Sample {
+        let (_root, _, _, mut world) = open_test_world("throwing-credit");
+        world.transport = Some(load_throwing_transport());
+        let mut budget = TurnBudget::fresh();
+        let mut metrics = HistoryMetrics::default();
+        observe::reset();
+        let _guard = observe::SeatGuard::enter(Some("s-throw"));
+        PROBE.set(probe);
+        let result = exchange_with_credit(
+            &mut world,
+            ("p", 0, || json!({"mode":mode})),
+            (60, max_resp),
+            (&mut budget, &mut metrics),
+        );
+        PROBE.set(Probe::Off);
+        assert!(result.is_none());
+        let sample = SAMPLE.take();
+        assert_eq!(sample.request, 60);
+        let production = sample.production;
+        assert_eq!(production.sink, 0);
+        assert_eq!(sample.handed_off, production.total_produced());
+        assert!(sample.handed_off > 0 && sample.handed_off <= max_resp);
+        let observed = observe::seat_bytes("s-throw");
+        assert_eq!(observed.bridge_req, 60);
+        assert_eq!(observed.bridge_resp, sample.handed_off);
+        assert_eq!(
+            observed.total_encode(),
+            60_usize.saturating_add(sample.handed_off)
+        );
+        assert_eq!(
+            metrics.proj_wire_bytes,
+            60_usize.saturating_add(sample.handed_off)
+        );
+        let remaining = TURN_ENCODE_CAP
+            .checked_sub(60)
+            .unwrap()
+            .checked_sub(max_resp)
+            .unwrap();
+        assert_eq!(budget.encode_rem(), remaining);
+        spend_remaining(&mut world, &mut budget, &mut metrics, remaining);
+        sample
+    }
+
+    fn spend_remaining(
+        world: &mut super::super::runner_impl::InstallationWorld,
+        budget: &mut TurnBudget,
+        metrics: &mut HistoryMetrics,
+        remaining: usize,
+    ) {
+        assert!(
+            exchange_with_credit(
+                world,
+                ("p", 0, || panic!("overdraw made a request")),
+                (1, remaining),
+                (budget, metrics)
+            )
+            .is_none()
+        );
+        if remaining > 0 {
+            world.transport = Some(load_throwing_transport());
+            assert!(
+                call_staged_bounded(
+                    world,
+                    ((&json!({}), "s1", "/cwd"), "", &json!({})),
+                    (1024, remaining.checked_sub(1024).unwrap()),
+                    (budget, metrics)
+                )
+                .is_some()
+            );
         }
+        let total = observe::seat_bytes("s-throw").total_encode();
+        assert!(total <= TURN_ENCODE_CAP);
+        assert_eq!(total, metrics.proj_wire_bytes);
     }
 
     #[test]
     fn reserve_before_produce_throwing_transport_256_and_262084_and_credit() {
-        let frame = sixty_byte_throw_frame();
-        for max_resp in [256_usize, 262_084] {
-            let mut transport = load_throwing_transport();
-            let mut budget = TurnBudget::fresh();
-            let req_cap = 60_usize;
-            let res = budget
-                .reserve_encode(req_cap.saturating_add(max_resp))
-                .unwrap();
-            let err = transport
-                .exchange_bounded(&frame, (req_cap, max_resp), CallDeadline::default_call())
-                .unwrap_err();
-            let (req_b, resp_b) = transport.last_wire_bytes();
-            assert_eq!(req_b, 60);
-            assert!(resp_b <= max_resp, "resp_b {resp_b} > {max_resp}");
-            let PluginError::InvalidAnswer { message } = err else {
-                panic!("expected InvalidAnswer");
-            };
-            let msg_len = message.len();
-            assert!(msg_len <= max_resp, "msg_len {msg_len} > {max_resp}");
-            let wire = req_b.saturating_add(resp_b);
-            assert!(wire <= TURN_ENCODE_CAP);
-            let mode = if transport.is_tainted() {
-                SettleMode::Conservative
-            } else {
-                SettleMode::Exact
-            };
-            budget.settle_encode(res, wire, mode);
-            let expected_rem = TURN_ENCODE_CAP.saturating_sub(req_cap.saturating_add(max_resp));
-            assert_eq!(budget.encode_rem(), expected_rem);
+        for cap in [256, 262_084] {
+            let got = run_throw(cap, Probe::Measure, "err");
+            assert_eq!(got.handed_off, cap);
+            let short = run_throw(cap, Probe::Measure, "min");
+            assert!(short.handed_off < cap);
+            assert_eq!(short.allocated, 0);
+            assert_eq!(got.allocated, 0, "unexpected allocation in error handoff");
+        }
+    }
+
+    #[test]
+    fn reserve_before_produce_discarded_encode_mutation_control() {
+        for cap in [256, 262_084] {
+            let got = run_throw(cap, Probe::Discard, "err");
+            assert_eq!(got.handed_off, cap);
+            assert!(got.allocated > u64::try_from(cap).unwrap());
         }
     }
 
@@ -153,24 +256,5 @@ export function call(frame) {
             }
         }
         assert!(unavailable);
-    }
-
-    #[test]
-    fn reserve_before_produce_discarded_encode_mutation_control() {
-        let mut transport = load_throwing_transport();
-        let frame = sixty_byte_throw_frame();
-        let cap = 256_usize;
-        let err = transport
-            .exchange_bounded(&frame, (60, cap), CallDeadline::default_call())
-            .unwrap_err();
-        let PluginError::InvalidAnswer { message } = err else {
-            panic!("expected InvalidAnswer");
-        };
-        assert!(message.len() <= cap);
-        let mutated_with_prefix = format!("JavaScript runtime error: {message}");
-        assert!(
-            mutated_with_prefix.len() > cap,
-            "simulated post-cap prefix mutation must exceed cap and fail invariant"
-        );
     }
 }

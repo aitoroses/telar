@@ -694,10 +694,25 @@ pub(super) fn call_staged_bounded(
     (req_cap, resp_cap): (usize, usize),
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> Option<Value> {
-    let total_reserve = req_cap.saturating_add(resp_cap);
+    exchange_with_credit(
+        world,
+        ("runtime:history", transcript.len(), || {
+            build_history_args(route_meta, transcript, reducer)
+        }),
+        (req_cap, resp_cap),
+        (budget, metrics),
+    )
+}
+
+pub(super) fn exchange_with_credit(
+    world: &mut InstallationWorld,
+    (point, transcript_len, args): (&str, usize, impl FnOnce() -> Value),
+    (req_cap, resp_cap): (usize, usize),
+    (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+) -> Option<Value> {
+    let total_reserve = req_cap.checked_add(resp_cap)?;
     let reservation = budget.reserve_encode(total_reserve)?;
-    let args = build_history_args(route_meta, transcript, reducer);
-    let res = world.exchange_frame("runtime:history", args, Some((req_cap, resp_cap)));
+    let res = world.exchange_frame(point, args(), Some((req_cap, resp_cap)));
     let (req_bytes, resp_bytes) = world
         .transport
         .as_ref()
@@ -710,7 +725,7 @@ pub(super) fn call_staged_bounded(
         SettleMode::Conservative
     };
     budget.settle_encode(reservation, wire, mode);
-    let state_in = req_bytes.saturating_sub(transcript.len());
+    let state_in = req_bytes.saturating_sub(transcript_len);
     metrics.charge_exchange(req_bytes, resp_bytes, state_in.saturating_add(resp_bytes));
     match res.ok()? {
         super::runner_impl::ExchangeReply::Answer(value) => Some(value),
