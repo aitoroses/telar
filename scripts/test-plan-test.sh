@@ -23,9 +23,23 @@ expect ".github/workflows/release.yml" "scripts scripts/ci-lint-test.sh scripts/
 expect "scripts/check-installation-compat.sh" "scripts scripts/check-installation-compat-test.sh"
 expect "packages/telar/src/index.ts" "all"
 expect "README.md" "all"
+expect "docs/adr/example-decision.md" "docs"
+expect "crates/telar-cli/tests/suite/fixture.md" "affected telar-cli"
+expect "packages/telar/README.md" "all"
+expect "docs/reference/trail.md" "affected telar-cli"
+expect "skills/telar/SKILL.md" "affected telar-cli"
+expect "rules/file-size-baseline.json" "affected telar-source-check"
+expect $'docs/adr/example-decision.md\ncrates/telar-store/src/lib.rs' "affected telar-cli telar-scenario telar-store telar-view"
+expect $'docs/adr/example-decision.md\nscripts/ci-lint.sh' "scripts scripts/ci-lint-test.sh"
+expect $'docs/adr/example-decision.md\nCargo.toml' "all"
+expect $'crates/telar-view/src/render/status.rs\ndocs/reference/cli.md\nrules/file-size-baseline.json\nskills/telar/SKILL.md' "affected telar-cli telar-source-check telar-view"
 expect "Cargo.lock" "all"
 expect $'crates/telar-cli/src/main.rs\njustfile' "all"
 expect "" "none"
+if [ "$(TELAR_TEST_CHANGED=docs/adr/example-decision.md scripts/test.sh --plan --all)" != all ]; then
+  echo "test plan failed: --all must include every suite even for unread Markdown" >&2
+  failed=1
+fi
 
 (
   export XDG_STATE_HOME
@@ -73,5 +87,5 @@ if grep -qE '(^|[[:space:]])cargo[[:space:]]+test[[:space:]]+--doc([[:space:]]|$
   failed=1
 fi
 
-[ "$failed" -eq 0 ] && echo "test plan: a change under crates/<x>/ runs x and its dependents; script/workflow edits run only their self-tests; any other change runs everything; just test delegates solely to scripts/test.sh"
+[ "$failed" -eq 0 ] && echo "test plan: changed crates and dependents, documentation consumers, script self-tests and full-suite fallback verified"
 exit "$failed"

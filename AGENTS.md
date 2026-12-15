@@ -63,6 +63,7 @@ A spec issue, written with `to-spec` and approved by the User, is the input. Its
 ## Speed
 
 - `just check` runs only what the change affects and is fast when warm. `just test --all` runs everything, and CI runs it on main.
+- `just test --plan` traces Markdown in the repository root, `docs/` and `skills/` to code that names the path. Keep file references explicit and cover new consumers in `scripts/test-plan-test.sh`. A `docs` plan leaves the documentation checks to `just hygiene`.
 - If a recipe warns that it is slow, follow its diagnosis before anything else.
 - One integration-test binary per crate.
 - Tests do not sleep, use the network or share state.
