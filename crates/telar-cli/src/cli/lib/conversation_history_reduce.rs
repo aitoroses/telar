@@ -1,5 +1,14 @@
 use super::conversation_budget::{BudgetReservation, SettleMode, TurnBudget};
-use super::conversation_history_index::{ChunkLines, HistoryIndex, HistoryMetrics, read_str_list};
+use super::conversation_history_compact::{
+    CompactItemRef, CompactLookupCursor, StageMode, build_items_req, build_keys_req,
+    build_pull_req, build_reduce_req, build_stage_req, clear_if_consumed, empty_reduced_chunk,
+    into_reduced_chunk, parse_items_compact_reply,
+};
+#[cfg(test)]
+use super::conversation_history_compact::{
+    need_items_retained_bytes, pulling_retained_bytes, reducing_retained_bytes, str_slice_bytes,
+};
+use super::conversation_history_index::{ChunkLines, HistoryIndex, HistoryMetrics};
 use super::conversation_history_stage::{
     AccumDelta, DropRoute, InputEdge, ItemsBatch, ItemsPick, KeysDone, MIN_LARGE_KEY_ROOM,
     MIN_PAGE_ROOM, PullItemBuilder, RESP_WIRE_OVERHEAD, ReduceBatch, ReduceDelta, ReducePick,
@@ -13,18 +22,12 @@ pub(super) use super::conversation_history_stage::{ReduceStep, ReducedChunk};
 use super::runner_impl::InstallationWorld;
 use core::mem;
 use core::sync::atomic::{AtomicU64, Ordering};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 static NEXT_STAGE_ID: AtomicU64 = AtomicU64::new(1);
 
 const PULL_REPLY_CAP: usize = 245_760;
 const MAX_PULL_CHUNKS: usize = 16_384;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StageMode {
-    Reset,
-    Append,
-}
 
 enum ReducePhase {
     Staging {
@@ -42,19 +45,22 @@ enum ReducePhase {
         seen_pos: usize,
         aliases: Vec<(String, Value)>,
         alias_pos: usize,
-        item_keys: Vec<String>,
+        str_pool: Vec<String>,
+        item_refs: Vec<CompactItemRef>,
     },
     Reducing {
         seen: Vec<String>,
         seen_pos: usize,
         aliases: Vec<(String, Value)>,
         alias_pos: usize,
-        items: Vec<(String, Value)>,
-        item_pos: usize,
+        str_pool: Vec<String>,
+        item_refs: Vec<CompactItemRef>,
+        item_ref_pos: usize,
         delta: AccumDelta,
     },
     Pulling {
         delta: ReduceDelta,
+        str_pool: Vec<String>,
         change_count: usize,
         items: Vec<Option<PullItemBuilder>>,
     },
@@ -91,19 +97,36 @@ impl ChunkReducerPass {
     #[cfg(test)]
     pub(super) fn retained_bytes(&self) -> usize {
         let cl_b = self.cl.as_ref().map_or(0, |c| c.bytes.len());
-        let pull_b = match &self.phase {
-            ReducePhase::Pulling { items, .. } => items
-                .iter()
-                .flatten()
-                .map(|b| b.text.len().saturating_add(b.id.len()))
-                .sum(),
-            ReducePhase::Staging { .. }
-            | ReducePhase::DrainKeys { .. }
-            | ReducePhase::NeedItems { .. }
-            | ReducePhase::Reducing { .. }
-            | ReducePhase::Finished => 0,
+        let phase_b = match &self.phase {
+            ReducePhase::Staging { .. } | ReducePhase::Finished => 0,
+            ReducePhase::DrainKeys {
+                replay_keys,
+                alias_keys,
+                ..
+            } => str_slice_bytes(replay_keys).saturating_add(str_slice_bytes(alias_keys)),
+            ReducePhase::NeedItems {
+                seen,
+                aliases,
+                str_pool,
+                item_refs,
+                ..
+            } => need_items_retained_bytes(seen, aliases, str_pool, item_refs),
+            ReducePhase::Reducing {
+                seen,
+                aliases,
+                str_pool,
+                item_refs,
+                delta,
+                ..
+            } => reducing_retained_bytes(seen, aliases, str_pool, item_refs, delta),
+            ReducePhase::Pulling {
+                delta,
+                str_pool,
+                items,
+                ..
+            } => pulling_retained_bytes(delta, str_pool, items),
         };
-        cl_b.saturating_add(pull_b)
+        cl_b.saturating_add(phase_b)
     }
 
     pub(super) fn new(
@@ -185,10 +208,10 @@ impl ChunkReducerPass {
                     self.step_drain_keys(world, route_meta, index, (budget, metrics))
                 }
                 ReducePhase::NeedItems { .. } => {
-                    self.step_items(world, route_meta, index, (budget, metrics))
+                    self.step_items(world, route_meta, (budget, metrics))
                 }
                 ReducePhase::Reducing { .. } => {
-                    self.step_reduce(world, route_meta, (budget, metrics))
+                    self.step_reduce(world, route_meta, index, (budget, metrics))
                 }
                 ReducePhase::Pulling { .. } => self.step_pull(world, route_meta, (budget, metrics)),
                 ReducePhase::Finished => StepTick::Failed,
@@ -237,21 +260,6 @@ impl ChunkReducerPass {
         )
     }
 
-    fn build_stage_req(&self, mode: StageMode, span: &StageSpan, hash_cap: usize) -> Value {
-        let mut req = json!({
-            "phase": "stage",
-            "stageId": self.stage_id,
-            "line": self.base_line,
-            "reset": mode == StageMode::Reset,
-            "final": span.edge == StageEdge::Final,
-            "hashCap": hash_cap,
-        });
-        if let (Some(mb), Some(obj)) = (span.max_bytes, req.as_object_mut()) {
-            obj.insert(String::from("maxBytes"), json!(mb));
-        }
-        req
-    }
-
     fn reserve_stage_slot(&mut self, route_meta: RouteMeta<'_>, raw_len: usize) -> bool {
         #[cfg(not(test))]
         let _ = raw_len;
@@ -286,7 +294,7 @@ impl ChunkReducerPass {
         let Some(hash_res) = budget.reserve_hash(hash_need) else {
             return StepTick::Pending;
         };
-        let mut req = self.build_stage_req(mode, span, hash_need);
+        let mut req = build_stage_req((&self.stage_id, self.base_line), mode, span, hash_need);
         let want_resp = span
             .max_bytes
             .map_or(STAGE_ACK_RESP.saturating_add(RESP_WIRE_OVERHEAD), |mb| {
@@ -389,6 +397,10 @@ impl ChunkReducerPass {
             };
             return StepTick::Continue;
         }
+        if let Some(cl) = self.cl.as_mut() {
+            cl.bytes.clear();
+            cl.bytes.shrink_to_fit();
+        }
         let Some(expected_lines) = self.cl.as_ref().map(|c| c.lines) else {
             return self.fail_and_close(world, (budget, metrics));
         };
@@ -435,12 +447,7 @@ impl ChunkReducerPass {
         if max_bytes < MIN_PAGE_ROOM {
             return StepTick::Pending;
         }
-        let mut req = json!({
-            "phase": "keys",
-            "stageId": self.stage_id,
-            "line": self.base_line,
-            "maxBytes": max_bytes,
-        });
+        let mut req = build_keys_req(&self.stage_id, self.base_line, max_bytes);
         let req_need = exact_req_cap(route_meta, "", &req);
         let want_resp = max_bytes.saturating_add(RESP_WIRE_OVERHEAD);
         let Some(caps) = split_caps(budget.encode_rem(), req_need, want_resp) else {
@@ -520,15 +527,11 @@ impl ChunkReducerPass {
             let Some(cl) = self.take_cl() else {
                 return StepTick::Failed;
             };
-            return StepTick::Done(Box::new(ReducedChunk {
+            return StepTick::Done(Box::new(empty_reduced_chunk(
                 cl,
-                next_line: self.base_line.saturating_add(lines),
-                next_order: self.base_order,
-                seen_delta: Vec::new(),
-                alias_delta: Vec::new(),
-                item_delta: Vec::new(),
-                changes: Vec::new(),
-            }));
+                self.base_line.saturating_add(lines),
+                self.base_order,
+            )));
         }
         let seen = index.lookup_seen(replay_keys, metrics);
         let aliases: Vec<_> = index
@@ -541,7 +544,8 @@ impl ChunkReducerPass {
                 seen_pos: 0,
                 aliases,
                 alias_pos: 0,
-                item_keys: Vec::new(),
+                str_pool: Vec::new(),
+                item_refs: Vec::new(),
             }
         } else {
             ReducePhase::Reducing {
@@ -549,8 +553,9 @@ impl ChunkReducerPass {
                 seen_pos: 0,
                 aliases,
                 alias_pos: 0,
-                items: Vec::new(),
-                item_pos: 0,
+                str_pool: Vec::new(),
+                item_refs: Vec::new(),
+                item_ref_pos: 0,
                 delta: AccumDelta::default(),
             }
         };
@@ -585,7 +590,6 @@ impl ChunkReducerPass {
         &mut self,
         world: &mut InstallationWorld,
         route_meta: RouteMeta<'_>,
-        index: &HistoryIndex,
         (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     ) -> StepTick {
         let batch = match self.pick_items_batch(route_meta, budget) {
@@ -593,15 +597,7 @@ impl ChunkReducerPass {
             ItemsPick::Pending => return StepTick::Pending,
             ItemsPick::Failed => return self.fail_and_close(world, (budget, metrics)),
         };
-        let mut req = json!({
-            "phase": "items",
-            "stageId": self.stage_id,
-            "line": self.base_line,
-            "seen": batch.seen,
-            "aliases": batch.aliases,
-            "moreInputs": batch.input_edge == InputEdge::More,
-            "maxBytes": batch.max_bytes,
-        });
+        let mut req = build_items_req((&self.stage_id, self.base_line), &batch);
         let req_need = exact_req_cap(route_meta, "", &req);
         let want_resp = batch.max_bytes.saturating_add(RESP_WIRE_OVERHEAD);
         let Some(caps) = split_caps(budget.encode_rem(), req_need, want_resp) else {
@@ -612,36 +608,39 @@ impl ChunkReducerPass {
         else {
             return self.fail_and_close(world, (budget, metrics));
         };
-        self.finish_items_reply(&out, &batch, index, (world, budget, metrics))
+        self.finish_items_reply(&out, &batch, (world, budget, metrics))
     }
 
     fn finish_items_reply(
         &mut self,
         out: &Value,
         batch: &ItemsBatch,
-        index: &HistoryIndex,
         (world, budget, metrics): (&mut InstallationWorld, &mut TurnBudget, &mut HistoryMetrics),
     ) -> StepTick {
-        if out.get("phase").and_then(Value::as_str) != Some("items") {
+        if out.get("phase").and_then(Value::as_str) != Some("items")
+            || out.get("itemKeys").and_then(Value::as_array).is_none()
+        {
             return self.fail_and_close(world, (budget, metrics));
         }
-        let Some(keys) = out.get("itemKeys").and_then(read_str_list) else {
-            return self.fail_and_close(world, (budget, metrics));
-        };
         let done = out.get("done").and_then(Value::as_bool).unwrap_or(true);
-        let empty = keys.is_empty();
         let ReducePhase::NeedItems {
+            seen,
             seen_pos,
+            aliases,
             alias_pos,
-            item_keys,
-            ..
+            str_pool,
+            item_refs,
         } = &mut self.phase
         else {
             return self.fail_and_close(world, (budget, metrics));
         };
+        let Some(empty) = parse_items_compact_reply(out, str_pool, item_refs) else {
+            return self.fail_and_close(world, (budget, metrics));
+        };
         *seen_pos = batch.next_seen;
         *alias_pos = batch.next_alias;
-        item_keys.extend(keys);
+        clear_if_consumed(seen, seen_pos);
+        clear_if_consumed(aliases, alias_pos);
         if batch.input_edge == InputEdge::More {
             return StepTick::Continue;
         }
@@ -652,38 +651,40 @@ impl ChunkReducerPass {
                 StepTick::Continue
             };
         }
-        self.transition_items_to_reducing(index, metrics)
+        self.transition_items_to_reducing()
     }
 
-    fn transition_items_to_reducing(
-        &mut self,
-        index: &HistoryIndex,
-        metrics: &mut HistoryMetrics,
-    ) -> StepTick {
-        let ReducePhase::NeedItems { item_keys, .. } =
-            mem::replace(&mut self.phase, ReducePhase::Finished)
+    fn transition_items_to_reducing(&mut self) -> StepTick {
+        let ReducePhase::NeedItems {
+            str_pool,
+            item_refs,
+            ..
+        } = mem::replace(&mut self.phase, ReducePhase::Finished)
         else {
             return StepTick::Failed;
         };
-        let items: Vec<_> = index
-            .lookup_items(&item_keys, metrics)
-            .into_iter()
-            .collect();
         self.phase = ReducePhase::Reducing {
             seen: Vec::new(),
             seen_pos: 0,
             aliases: Vec::new(),
             alias_pos: 0,
-            items,
-            item_pos: 0,
+            str_pool,
+            item_refs,
+            item_ref_pos: 0,
             delta: AccumDelta::default(),
         };
         StepTick::Continue
     }
 
-    fn pick_reduce_batch(&self, route_meta: RouteMeta<'_>, budget: &TurnBudget) -> ReducePick {
+    fn pick_reduce_batch(
+        &self,
+        route_meta: RouteMeta<'_>,
+        index: &HistoryIndex,
+        budget: &TurnBudget,
+        metrics: &mut HistoryMetrics,
+    ) -> ReducePick {
         let req_fixed = base_req_bytes(route_meta)
-            .saturating_add(288)
+            .saturating_add(320)
             .saturating_add(json_str_utf8_bytes(&self.stage_id));
         let avail = budget
             .encode_rem()
@@ -697,18 +698,25 @@ impl ChunkReducerPass {
             seen_pos,
             aliases,
             alias_pos,
-            items,
-            item_pos,
+            str_pool,
+            item_refs,
+            item_ref_pos,
             delta,
         } = &self.phase
         else {
             return ReducePick::Failed;
         };
+        let cursor = CompactLookupCursor {
+            str_pool,
+            item_refs,
+            pos: *item_ref_pos,
+        };
         pack_reduce_inputs(
             (seen, *seen_pos),
             (aliases, *alias_pos),
-            (items, *item_pos),
+            (index, cursor),
             (avail, budget.hash_rem(), delta.hashing_done),
+            metrics,
         )
     }
 
@@ -716,12 +724,13 @@ impl ChunkReducerPass {
         &mut self,
         world: &mut InstallationWorld,
         route_meta: RouteMeta<'_>,
+        index: &HistoryIndex,
         (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     ) -> StepTick {
         let Some(lines) = self.cl.as_ref().map(|c| c.lines) else {
             return self.fail_and_close(world, (budget, metrics));
         };
-        let batch = match self.pick_reduce_batch(route_meta, budget) {
+        let batch = match self.pick_reduce_batch(route_meta, index, budget, metrics) {
             ReducePick::Ready(v) => v,
             ReducePick::Pending => return StepTick::Pending,
             ReducePick::Failed => return self.fail_and_close(world, (budget, metrics)),
@@ -734,18 +743,11 @@ impl ChunkReducerPass {
         let Some(hash_res) = budget.reserve_hash(hash_need) else {
             return StepTick::Pending;
         };
-        let mut req = json!({
-            "phase": "reduce",
-            "stageId": self.stage_id,
-            "line": self.base_line,
-            "nextOrder": self.base_order,
-            "seen": batch.seen,
-            "aliases": batch.aliases,
-            "items": batch.items,
-            "moreInputs": batch.input_edge == InputEdge::More,
-            "hashCap": hash_need,
-            "maxBytes": batch.max_bytes,
-        });
+        let mut req = build_reduce_req(
+            (&self.stage_id, self.base_line, self.base_order),
+            &batch,
+            hash_need,
+        );
         let req_need = exact_req_cap(route_meta, "", &req);
         let want_resp = batch.max_bytes.saturating_add(RESP_WIRE_OVERHEAD);
         let Some(caps) = split_caps(budget.encode_rem(), req_need, want_resp) else {
@@ -788,19 +790,25 @@ impl ChunkReducerPass {
         budget.settle_hash(hash_res, hashed, mode);
         record_js_digest_metrics(metrics, hashed);
         let ReducePhase::Reducing {
+            seen,
             seen_pos,
+            aliases,
             alias_pos,
-            item_pos,
+            str_pool,
+            item_refs,
+            item_ref_pos,
             delta,
-            ..
         } = &mut self.phase
         else {
             return self.fail_and_close(world, (budget, metrics));
         };
         *seen_pos = batch.next_seen;
         *alias_pos = batch.next_alias;
-        *item_pos = batch.next_item;
-        let Some(added) = merge_delta_fields(out, delta) else {
+        *item_ref_pos = batch.next_item_ref;
+        clear_if_consumed(seen, seen_pos);
+        clear_if_consumed(aliases, alias_pos);
+        clear_if_consumed(item_refs, item_ref_pos);
+        let Some(added) = merge_delta_fields(out, str_pool, delta) else {
             return self.fail_and_close(world, (budget, metrics));
         };
         let hashing_done = delta.hashing_done;
@@ -849,8 +857,9 @@ impl ChunkReducerPass {
         else {
             return self.fail_and_close(world, (budget, metrics));
         };
-        let ReducePhase::Reducing { delta, .. } =
-            mem::replace(&mut self.phase, ReducePhase::Finished)
+        let ReducePhase::Reducing {
+            delta, str_pool, ..
+        } = mem::replace(&mut self.phase, ReducePhase::Finished)
         else {
             return self.fail_and_close(world, (budget, metrics));
         };
@@ -860,21 +869,19 @@ impl ChunkReducerPass {
             seen_delta: delta.seen_delta,
             alias_delta: delta.alias_delta,
             item_delta: delta.item_delta,
+            item_delta_compact: delta.item_delta_compact,
         };
         if hdr.inline_changes.len() == hdr.change_count {
             self.mark_js_confirmed_absent();
             let Some(cl) = self.take_cl() else {
                 return StepTick::Failed;
             };
-            return StepTick::Done(Box::new(ReducedChunk {
+            return StepTick::Done(Box::new(into_reduced_chunk(
                 cl,
-                next_line: full.next_line,
-                next_order: full.next_order,
-                seen_delta: full.seen_delta,
-                alias_delta: full.alias_delta,
-                item_delta: full.item_delta,
-                changes: hdr.inline_changes,
-            }));
+                full,
+                str_pool,
+                hdr.inline_changes,
+            )));
         }
         if !hdr.inline_changes.is_empty() || hdr.change_count > MAX_PULL_CHUNKS {
             return self.fail_and_close(world, (budget, metrics));
@@ -882,6 +889,7 @@ impl ChunkReducerPass {
         let items = (0..hdr.change_count).map(|_| None).collect();
         self.phase = ReducePhase::Pulling {
             delta: full,
+            str_pool,
             change_count: hdr.change_count,
             items,
         };
@@ -905,12 +913,7 @@ impl ChunkReducerPass {
         if max_bytes < MIN_PAGE_ROOM {
             return StepTick::Pending;
         }
-        let mut req = json!({
-            "phase": "pull",
-            "stageId": self.stage_id,
-            "line": self.base_line,
-            "maxBytes": max_bytes,
-        });
+        let mut req = build_pull_req(&self.stage_id, self.base_line, max_bytes);
         let req_need = exact_req_cap(route_meta, "", &req);
         let want_resp = max_bytes.saturating_add(RESP_WIRE_OVERHEAD);
         let Some(caps) = split_caps(budget.encode_rem(), req_need, want_resp) else {
@@ -943,11 +946,15 @@ impl ChunkReducerPass {
         if !done && chunks.is_empty() {
             return self.pending_or_fail(max_bytes, world, (budget, metrics));
         }
-        let ReducePhase::Pulling { items, .. } = &mut self.phase else {
+        let ReducePhase::Pulling {
+            items, str_pool, ..
+        } = &mut self.phase
+        else {
             return self.fail_and_close(world, (budget, metrics));
         };
+        let pool_len = str_pool.len();
         for raw in chunks {
-            if apply_pull_chunk(items, raw).is_none() {
+            if apply_pull_chunk(items, raw, pool_len).is_none() {
                 return self.fail_and_close(world, (budget, metrics));
             }
         }
@@ -961,13 +968,14 @@ impl ChunkReducerPass {
     fn finish_pull(&mut self) -> StepTick {
         let ReducePhase::Pulling {
             delta,
+            str_pool,
             change_count,
             items,
         } = mem::replace(&mut self.phase, ReducePhase::Finished)
         else {
             return StepTick::Failed;
         };
-        let Some(changes) = finalize_pulled_items(items) else {
+        let Some(changes) = finalize_pulled_items(items, &str_pool) else {
             return StepTick::Failed;
         };
         if changes.len() != change_count {
@@ -976,14 +984,6 @@ impl ChunkReducerPass {
         let Some(cl) = self.cl.take() else {
             return StepTick::Failed;
         };
-        StepTick::Done(Box::new(ReducedChunk {
-            cl,
-            next_line: delta.next_line,
-            next_order: delta.next_order,
-            seen_delta: delta.seen_delta,
-            alias_delta: delta.alias_delta,
-            item_delta: delta.item_delta,
-            changes,
-        }))
+        StepTick::Done(Box::new(into_reduced_chunk(cl, delta, str_pool, changes)))
     }
 }

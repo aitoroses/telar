@@ -2,6 +2,8 @@ use super::network_bridge::GrantedJsNetworkBridge;
 use super::process_stub::StubProcess;
 use super::read_bridge::GrantedReadBridge;
 use super::sdk::sdk_js_modules;
+#[cfg(test)]
+use core::cell::Cell;
 use core::fmt;
 use std::collections::BTreeSet;
 use std::io::{self, Write};
@@ -131,6 +133,32 @@ pub(super) struct JsTransport {
     reuses: u32,
     tainted: bool,
     last_wire_bytes: (usize, usize),
+}
+
+#[cfg(test)]
+thread_local! {
+    static DROP_REPLY_FAULTS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn fail_next_drop_replies_for_test(count: usize) {
+    DROP_REPLY_FAULTS.with(|c| c.set(count));
+}
+
+#[cfg(test)]
+fn take_drop_reply_fault(line: &str) -> bool {
+    if !line.contains("\"phase\":\"drop\"") {
+        return false;
+    }
+    DROP_REPLY_FAULTS.with(|c| {
+        let n = c.get();
+        if n > 0 {
+            c.set(n.saturating_sub(1));
+            true
+        } else {
+            false
+        }
+    })
 }
 
 impl JsTransport {
@@ -302,15 +330,8 @@ impl JsTransport {
         #[cfg(test)]
         {
             let prod = self.plugin.last_bounded_production();
-            let actual = prod
-                .sink
-                .saturating_add(prod.converted_err.max(prod.error_message));
-            let excess_conv = prod
-                .converted_str
-                .saturating_add(prod.converted_key)
-                .saturating_sub(prod.sink);
             super::conversation_budget::observe::record_bridge_resp(
-                resp_bytes.max(actual.saturating_add(excess_conv)),
+                resp_bytes.max(prod.total_produced()),
             );
         }
         let reply = raw.map_err(|err| {
@@ -319,6 +340,12 @@ impl JsTransport {
                 message,
             })
         })?;
+        #[cfg(test)]
+        if take_drop_reply_fault(&line) {
+            return Err(PluginError::InvalidAnswer {
+                message: String::from("simulated lost drop acknowledgement"),
+            });
+        }
         decode_wire_frame(&reply)
     }
 }

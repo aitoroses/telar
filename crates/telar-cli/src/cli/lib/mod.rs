@@ -33,6 +33,8 @@ mod conversation_bridge_progress_test;
 #[cfg(test)]
 mod conversation_bridge_r2_test;
 #[cfg(test)]
+mod conversation_bridge_r3_test;
+#[cfg(test)]
 mod conversation_bridge_wire_test;
 mod conversation_budget;
 mod conversation_delivery;
@@ -45,6 +47,7 @@ mod conversation_focus;
 mod conversation_history;
 #[cfg(test)]
 mod conversation_history_budget_test;
+mod conversation_history_compact;
 mod conversation_history_index;
 #[cfg(test)]
 mod conversation_history_proof_test;

@@ -5,8 +5,7 @@ mod tests {
     use super::super::conversation_endpoint::{ConversationEndpoint, Paged, SnapshotSource};
     use super::super::conversation_history::{NativeHistory, Routes, reinstall, set_test_route};
     use super::super::conversation_history_stage::{
-        DropOutcome, DropRoute, StageEdge, StagePick, StageRecord, StageTracker, drop_one_budgeted,
-        pick_stage_span_from_rest,
+        StageEdge, StagePick, pick_stage_span_from_rest,
     };
     use super::super::conversation_history_test::tests::{
         ClientSock, auth_seats, handshake, install_acp_routes, user_line,
@@ -14,7 +13,9 @@ mod tests {
     use super::super::conversation_host::ConversationDriver;
     use super::super::conversation_lifecycle::StreamOwner;
     use super::super::conversation_turn_budget_test::tests::PeerMeteredSource;
+    use super::super::js_transport::fail_next_drop_replies_for_test;
     use serde_json::{Value, json};
+    use std::collections::BTreeSet;
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::path::{Path, PathBuf};
@@ -421,59 +422,58 @@ mod tests {
         (dummy_root, loaded.config, home, world)
     }
 
-    fn verify_failed_drop_requeues(
-        cwd: &str,
-        world: &mut super::super::runner_impl::InstallationWorld,
-        metrics: &mut super::super::conversation_history_index::HistoryMetrics,
-    ) {
-        let tracker = StageTracker::new();
-        assert!(tracker.try_reserve(StageRecord {
-            world_gen: tracker.current_world_gen(),
-            owner: 9,
-            stage_id: String::from("o9-p1"),
-            route: DropRoute {
-                seat: String::from(SEAT2),
-                profile: json!({}),
-                session: String::from("s2"),
-                cwd: cwd.to_owned(),
-            },
-            bytes: 1_000,
-        }));
-        tracker.transfer_to_closing("o9-p1");
-        let rec = tracker.pop_closing_for_owner(9).unwrap();
-        let mut zero_budget = TurnBudget::fresh();
-        zero_budget.charge_encode(TURN_ENCODE_CAP);
-        assert_eq!(
-            drop_one_budgeted(world, rec, &tracker, (&mut zero_budget, metrics)),
-            DropOutcome::NoBudget
-        );
-        assert_eq!(tracker.closing_len(), 1);
-        let mut bad_rec = tracker.pop_closing_for_owner(9).unwrap();
-        let mut fresh_b = TurnBudget::fresh();
-        assert_eq!(
-            drop_one_budgeted(world, bad_rec.clone(), &tracker, (&mut fresh_b, metrics)),
-            DropOutcome::Failed
-        );
-        assert_eq!(tracker.closing_len(), 1);
-        drop(tracker.pop_closing_for_owner(9).unwrap());
-        bad_rec.route.profile = json!({
-            "runtime": "telar.std/runtime/acp/1",
-            "account": "acct-test",
-            "cfg": {
-                "executable": "/bin/echo",
-                "args": [],
-                "env": { "CLAUDE_CONFIG_DIR": cwd },
-                "transcriptLayout": "claude-project"
+    fn stage_one_real_id(hist: &mut NativeHistory, b1: &Binding, owner: StreamOwner) -> String {
+        for _ in 0..8 {
+            drop(hist.page(b1, owner, ("r-stage", None), &mut TurnBudget::fresh()));
+            if let Some(id) = hist.active_stage_ids_for_test().into_iter().next() {
+                return id;
             }
-        });
-        tracker.requeue_closing(bad_rec);
-        let recovered = tracker.pop_closing_for_owner(9).unwrap();
-        let mut rec_b = TurnBudget::fresh();
-        assert_eq!(
-            drop_one_budgeted(world, recovered, &tracker, (&mut rec_b, metrics)),
-            DropOutcome::Confirmed
-        );
-        assert_eq!(tracker.closing_len(), 0);
+        }
+        panic!("real staged chunk id must be created");
+    }
+
+    fn verify_real_lost_drop_ack_and_recovery(
+        hist: &mut NativeHistory,
+        b1: &Binding,
+        b3: &Binding,
+    ) {
+        let real_id = stage_one_real_id(hist, b1, StreamOwner(11));
+        hist.release(b1, StreamOwner(11));
+        assert!(hist.closing_stage_ids_for_test().contains(&real_id));
+        let active = BTreeSet::from([3_u64, 12_u64]);
+        drop(hist.page(
+            b3,
+            StreamOwner(3),
+            ("r-sib-1", None),
+            &mut TurnBudget::fresh(),
+        ));
+        fail_next_drop_replies_for_test(1);
+        observe::reset();
+        let _ = hist.service_cleanup(&active);
+        assert_eq!(observe::seat_bytes("_unscoped").total_encode(), 0);
+        assert!(observe::seat_bytes(SEAT1).total_encode() <= TURN_ENCODE_CAP);
+        assert!(hist.closing_stage_ids_for_test().contains(&real_id));
+        observe::reset();
+        let _ = hist.service_cleanup(&active);
+        assert_eq!(observe::seat_bytes("_unscoped").total_encode(), 0);
+        assert!(observe::seat_bytes(SEAT1).total_encode() <= TURN_ENCODE_CAP);
+        assert!(!hist.closing_stage_ids_for_test().contains(&real_id));
+        let mut ok_reg = false;
+        for _ in 0..16 {
+            if matches!(
+                hist.page(
+                    b3,
+                    StreamOwner(3),
+                    ("r-sib-2", None),
+                    &mut TurnBudget::fresh()
+                ),
+                Paged::Ready(_)
+            ) {
+                ok_reg = true;
+                break;
+            }
+        }
+        assert!(ok_reg, "surviving owner registration must succeed");
     }
 
     #[test]
@@ -482,6 +482,9 @@ mod tests {
         let big1 = "中".repeat(70_000);
         let mut hist = init_three_cleanup_routes(&r, &big1);
         let b1 = binding_for(SEAT1, "gen-1");
+        let b3_ok = binding_for(SEAT3, "gen-3");
+        verify_real_lost_drop_ack_and_recovery(&mut hist, &b1, &b3_ok);
+
         for _ in 0..8 {
             drop(hist.page(
                 &b1,
@@ -495,9 +498,7 @@ mod tests {
         }
         let live_bytes = hist.retained_js_bytes();
         assert!(live_bytes > 0);
-        let (_dummy, mut cfg, home, mut world) = open_test_world("hb-clean-world");
-        let mut metrics = hist.metrics_snapshot().0;
-        verify_failed_drop_requeues(&r.cwd, &mut world, &mut metrics);
+        let (_dummy, mut cfg, home, _world) = open_test_world("hb-clean-world");
 
         cfg.js_pool = None;
         cfg.checkout_dir = r.f2.clone();

@@ -1,10 +1,13 @@
 use super::conversation_budget::{SettleMode, TURN_ENCODE_CAP, TURN_HASH_CAP, TurnBudget};
+use super::conversation_history_compact::{
+    CompactItemDelta, CompactLookupCursor, CompactRole, PullItemId, extend_str_pool,
+    format_compact_id, pack_compact_item_meta_batch, parse_pull_chunk_id, read_compact_item_deltas,
+    resolve_compact_item_deltas,
+};
 use super::conversation_history_index::{
     AliasDelta, ChunkLines, HistoryIndex, HistoryMetrics, ItemDelta, json_u64, read_alias_delta,
     read_item_delta, read_str_list,
 };
-#[cfg(test)]
-use super::conversation_history_reduce::ChunkReducerPass;
 use super::js_transport::JsTransport;
 use super::runner_impl::InstallationWorld;
 use serde_json::{Map, Value, json};
@@ -53,10 +56,11 @@ pub(super) enum StagePick {
 pub(super) struct ReduceBatch {
     pub(super) seen: Vec<String>,
     pub(super) aliases: Map<String, Value>,
-    pub(super) items: Map<String, Value>,
+    pub(super) owner_pool: Vec<String>,
+    pub(super) item_meta: Vec<Value>,
     pub(super) next_seen: usize,
     pub(super) next_alias: usize,
-    pub(super) next_item: usize,
+    pub(super) next_item_ref: usize,
     pub(super) input_edge: InputEdge,
     pub(super) hashing_done: bool,
     pub(super) hash_cap: usize,
@@ -95,16 +99,23 @@ pub(super) struct ReducedChunk {
     pub(super) cl: ChunkLines,
     pub(super) next_line: u64,
     pub(super) next_order: u64,
+    pub(super) str_pool: Vec<String>,
     pub(super) seen_delta: Vec<String>,
     pub(super) alias_delta: AliasDelta,
     pub(super) item_delta: ItemDelta,
+    pub(super) item_delta_compact: Vec<CompactItemDelta>,
     pub(super) changes: Vec<Value>,
 }
 
 pub(super) type CommittedChunk = (ChunkLines, Vec<Value>);
 
 impl ReducedChunk {
-    pub(super) fn commit_index(self, index: &mut HistoryIndex) -> Option<CommittedChunk> {
+    pub(super) fn commit_index(mut self, index: &mut HistoryIndex) -> Option<CommittedChunk> {
+        resolve_compact_item_deltas(
+            &self.str_pool,
+            self.item_delta_compact,
+            &mut self.item_delta,
+        )?;
         index.apply_validated(
             (self.next_line, self.next_order),
             self.seen_delta,
@@ -127,6 +138,7 @@ pub(super) struct ReduceDelta {
     pub(super) seen_delta: Vec<String>,
     pub(super) alias_delta: AliasDelta,
     pub(super) item_delta: ItemDelta,
+    pub(super) item_delta_compact: Vec<CompactItemDelta>,
 }
 
 #[derive(Clone)]
@@ -247,30 +259,37 @@ pub(super) fn pick_stage_span_from_rest(
 pub(super) fn pack_reduce_inputs(
     (seen, seen_pos): (&[String], usize),
     (aliases, alias_pos): (&[KvEntry], usize),
-    (items, item_pos): (&[KvEntry], usize),
+    (index, cursor): (&HistoryIndex, CompactLookupCursor<'_>),
     (avail, hash_cap, hashing_done): (usize, usize, bool),
+    metrics: &mut HistoryMetrics,
 ) -> ReducePick {
-    let has_inputs = seen_pos < seen.len() || alias_pos < aliases.len() || item_pos < items.len();
+    let has_inputs =
+        seen_pos < seen.len() || alias_pos < aliases.len() || cursor.pos < cursor.item_refs.len();
     let req_room = avail.saturating_sub(MIN_PAGE_ROOM);
     let (b_seen, n_seen, u_s) = pack_str_batch(seen, seen_pos, req_room);
     let ab = pack_kv_batch(aliases, alias_pos, req_room.saturating_sub(u_s));
-    let ib = pack_kv_batch(
-        items,
-        item_pos,
+    let ib = pack_compact_item_meta_batch(
+        index,
+        cursor,
         req_room.saturating_sub(u_s).saturating_sub(ab.used),
+        metrics,
     );
-    if has_inputs && n_seen == seen_pos && ab.next == alias_pos && ib.next == item_pos {
+    if ib.failed {
+        return ReducePick::Failed;
+    }
+    if has_inputs && n_seen == seen_pos && ab.next == alias_pos && ib.next == cursor.pos {
         return if req_room < MIN_LARGE_KEY_ROOM {
             ReducePick::Pending
         } else {
             ReducePick::Failed
         };
     }
-    let input_edge = if n_seen < seen.len() || ab.next < aliases.len() || ib.next < items.len() {
-        InputEdge::More
-    } else {
-        InputEdge::Done
-    };
+    let input_edge =
+        if n_seen < seen.len() || ab.next < aliases.len() || ib.next < cursor.item_refs.len() {
+            InputEdge::More
+        } else {
+            InputEdge::Done
+        };
     if input_edge == InputEdge::Done && !hashing_done && hash_cap < 4 {
         return ReducePick::Pending;
     }
@@ -281,10 +300,11 @@ pub(super) fn pack_reduce_inputs(
     ReducePick::Ready(ReduceBatch {
         seen: b_seen,
         aliases: ab.map,
-        items: ib.map,
+        owner_pool: ib.owner_pool,
+        item_meta: ib.item_meta,
         next_seen: n_seen,
         next_alias: ab.next,
-        next_item: ib.next,
+        next_item_ref: ib.next,
         input_edge,
         hashing_done,
         hash_cap,
@@ -471,6 +491,15 @@ impl StageTracker {
     }
 
     #[cfg(test)]
+    pub(super) fn closing_stage_ids(&self) -> Vec<String> {
+        self.lock()
+            .closing
+            .iter()
+            .map(|r| r.stage_id.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(super) fn retained_js_bytes(&self) -> usize {
         let st = self.lock();
         let active: usize = st.active.values().map(|r| r.bytes).sum();
@@ -549,14 +578,15 @@ pub(super) struct AccumDelta {
     pub(super) seen_delta: Vec<String>,
     pub(super) alias_delta: AliasDelta,
     pub(super) item_delta: ItemDelta,
+    pub(super) item_delta_compact: Vec<CompactItemDelta>,
     pub(super) hashing_done: bool,
 }
 
 pub(super) struct PullItemBuilder {
-    pub(super) id: String,
+    pub(super) id: PullItemId,
     pub(super) order: u64,
     pub(super) revision: u64,
-    pub(super) role: String,
+    pub(super) role: CompactRole,
     pub(super) text: String,
     pub(super) complete: bool,
 }
@@ -782,13 +812,17 @@ pub(super) fn pack_kv_batch(list: &[(String, Value)], pos: usize, room: usize) -
     KvBatch { map, next, used }
 }
 
-pub(super) fn apply_pull_chunk(items: &mut [Option<PullItemBuilder>], raw: &Value) -> Option<()> {
+pub(super) fn apply_pull_chunk(
+    items: &mut [Option<PullItemBuilder>],
+    raw: &Value,
+    pool_len: usize,
+) -> Option<()> {
     let obj = raw.as_object()?;
     let idx = usize::try_from(json_u64(obj.get("index")?)?).ok()?;
-    let id = obj.get("id")?.as_str()?;
+    let role = CompactRole::from_name(obj.get("role")?.as_str()?)?;
+    let id = parse_pull_chunk_id(obj, role, pool_len)?;
     let order = json_u64(obj.get("order")?)?;
     let revision = json_u64(obj.get("revision")?)?;
-    let role = obj.get("role")?.as_str()?;
     let text = obj.get("text")?.as_str()?;
     let complete = obj.get("complete")?.as_bool()?;
     let slot = items.get_mut(idx)?;
@@ -807,10 +841,10 @@ pub(super) fn apply_pull_chunk(items: &mut [Option<PullItemBuilder>], raw: &Valu
         }
         None => {
             *slot = Some(PullItemBuilder {
-                id: id.to_owned(),
+                id,
                 order,
                 revision,
-                role: role.to_owned(),
+                role,
                 text: text.to_owned(),
                 complete,
             });
@@ -819,26 +853,44 @@ pub(super) fn apply_pull_chunk(items: &mut [Option<PullItemBuilder>], raw: &Valu
     Some(())
 }
 
-pub(super) fn finalize_pulled_items(items: Vec<Option<PullItemBuilder>>) -> Option<Vec<Value>> {
+pub(super) fn finalize_pulled_items(
+    items: Vec<Option<PullItemBuilder>>,
+    str_pool: &[String],
+) -> Option<Vec<Value>> {
     let mut out = Vec::with_capacity(items.len());
     for slot in items {
         let b = slot?;
         if !b.complete {
             return None;
         }
+        let id = match b.id {
+            PullItemId::Full(s) => s,
+            PullItemId::Compact(item_ref) => format_compact_id(item_ref, str_pool)?,
+        };
         out.push(json!({
-            "id": b.id,
+            "id": id,
             "order": b.order,
             "revision": b.revision,
-            "role": b.role,
+            "role": b.role.as_str(),
             "text": b.text,
         }));
     }
     Some(out)
 }
 
-pub(super) fn merge_delta_fields(out: &Value, delta: &mut AccumDelta) -> Option<usize> {
+pub(super) fn merge_delta_fields(
+    out: &Value,
+    str_pool: &mut Vec<String>,
+    delta: &mut AccumDelta,
+) -> Option<usize> {
     let mut added = 0_usize;
+    if let Some(v) = out.get("deltaPool") {
+        let n = extend_str_pool(str_pool, v)?;
+        added = added.saturating_add(n);
+        if n > 0 {
+            delta.hashing_done = true;
+        }
+    }
     if let Some(v) = out.get("seenDelta") {
         let list = read_str_list(v)?;
         added = added.saturating_add(list.len());
@@ -851,6 +903,12 @@ pub(super) fn merge_delta_fields(out: &Value, delta: &mut AccumDelta) -> Option<
         delta.alias_delta.extend(list);
         delta.hashing_done = true;
     }
+    if let Some(v) = out.get("itemDeltaCompact") {
+        let list = read_compact_item_deltas(v, str_pool.len())?;
+        added = added.saturating_add(list.len());
+        delta.item_delta_compact.extend(list);
+        delta.hashing_done = true;
+    }
     if let Some(v) = out.get("itemDelta") {
         let list = read_item_delta(v)?;
         added = added.saturating_add(list.len());
@@ -858,79 +916,4 @@ pub(super) fn merge_delta_fields(out: &Value, delta: &mut AccumDelta) -> Option<
         delta.hashing_done = true;
     }
     Some(added)
-}
-
-#[cfg(test)]
-fn spill_and_reduce_bytes(
-    spill: Option<&super::conversation_history_index::LineSpill>,
-    reduce: Option<&ChunkReducerPass>,
-) -> usize {
-    use super::conversation_history_index::LineSpill;
-    spill
-        .map_or(0, LineSpill::retained_bytes)
-        .saturating_add(reduce.map_or(0, ChunkReducerPass::retained_bytes))
-}
-
-#[cfg(test)]
-fn phase_retained_bytes(phase: &super::conversation_history_state::StreamPhase) -> usize {
-    use super::conversation_history_state::StreamPhase;
-    use super::conversation_page_writer::{EnvelopeBuilder, PageBuilder, SnapshotEnvelope};
-
-    match phase {
-        StreamPhase::Opening(o) => {
-            spill_and_reduce_bytes(o.spill.as_ref(), o.pending_reduce.as_ref()).saturating_add(
-                o.page_builder
-                    .as_ref()
-                    .map_or(0, PageBuilder::retained_bytes),
-            )
-        }
-        StreamPhase::Resuming(r) => {
-            let sp = spill_and_reduce_bytes(r.spill.as_ref(), r.pending_reduce.as_ref());
-            let act = r
-                .active_encode
-                .as_ref()
-                .map_or(0, |(_, w)| w.retained_bytes());
-            let env = r
-                .env_builder
-                .as_ref()
-                .map_or(0, EnvelopeBuilder::retained_bytes)
-                .saturating_add(r.env.as_ref().map_or(0, SnapshotEnvelope::retained_bytes));
-            sp.saturating_add(r.delta_total_bytes)
-                .saturating_add(act)
-                .saturating_add(env)
-        }
-        StreamPhase::Rebuilding(rb) => {
-            spill_and_reduce_bytes(rb.spill.as_ref(), rb.pending_reduce.as_ref())
-        }
-        StreamPhase::Live | StreamPhase::Detached => 0,
-    }
-}
-
-#[cfg(test)]
-impl super::conversation_history_state::Stream {
-    pub(super) fn retained_bytes(&self) -> usize {
-        use super::conversation_history_index::LineSpill;
-        use super::conversation_page_writer::PageBuilder;
-
-        let items_b: usize = self.items.iter().map(|v| v.to_string().len()).sum();
-        let spill_b = self
-            .tail_spill
-            .as_ref()
-            .map_or(0, LineSpill::retained_bytes)
-            .saturating_add(
-                self.tail_reduce
-                    .as_ref()
-                    .map_or(0, ChunkReducerPass::retained_bytes),
-            );
-        let page_b = self
-            .page_builder
-            .as_ref()
-            .map_or(0, PageBuilder::retained_bytes);
-        self.index
-            .meta_bytes
-            .saturating_add(items_b)
-            .saturating_add(spill_b)
-            .saturating_add(page_b)
-            .saturating_add(phase_retained_bytes(&self.phase))
-    }
 }

@@ -158,6 +158,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/std/claude-transcript.ts"),
     ),
     (
+        "std/claude-transcript-reduce.ts",
+        include_str!("../../../../../packages/telar/src/std/claude-transcript-reduce.ts"),
+    ),
+    (
         "std/claude-transcript-stage.ts",
         include_str!("../../../../../packages/telar/src/std/claude-transcript-stage.ts"),
     ),

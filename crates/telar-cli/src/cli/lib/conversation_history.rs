@@ -227,8 +227,23 @@ impl NativeHistory {
     }
 
     #[cfg(test)]
+    pub(super) fn reducer_retained_bytes_for_test(&self) -> usize {
+        self.streams
+            .values()
+            .chain(self.focuses.values())
+            .chain(self.displaced.iter())
+            .map(Stream::reducer_retained_bytes)
+            .sum()
+    }
+
+    #[cfg(test)]
     pub(super) fn active_stage_ids_for_test(&self) -> Vec<String> {
         self.stages.active_stage_ids()
+    }
+
+    #[cfg(test)]
+    pub(super) fn closing_stage_ids_for_test(&self) -> Vec<String> {
+        self.stages.closing_stage_ids()
     }
 
     #[cfg(test)]

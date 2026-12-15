@@ -1,0 +1,695 @@
+#[cfg(test)]
+mod tests {
+    use super::super::conversation_auth::Binding;
+    use super::super::conversation_budget::{TURN_ENCODE_CAP, TURN_HASH_CAP, TurnBudget, observe};
+    use super::super::conversation_endpoint::{ConversationEndpoint, Paged, SnapshotSource};
+    use super::super::conversation_history::{NativeHistory, set_test_route};
+    use super::super::conversation_history_test::tests::{
+        ClientSock, auth_seats, handshake, install_acp_routes, user_line,
+    };
+    use super::super::conversation_host::ConversationDriver;
+    use super::super::conversation_lifecycle::StreamOwner;
+    use super::super::conversation_turn_budget_test::tests::{PeerMeteredSource, TurnWorkMap};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use telar_core::world::{ManualClock, TimestampMs};
+    use telar_scratch::{Scratch, scratch, socket_dir};
+
+    const CHAT: &str = "acme/surface/chat/1";
+    const SEAT1: &str = "s-000001";
+    const SEAT2: &str = "s-000002";
+    const MAX_STAGED_BYTES: usize = 1_048_576;
+
+    fn binding_for(seat: &str, gen_id: &str) -> Binding {
+        Binding {
+            instance: String::from("acme"),
+            surface: String::from(CHAT),
+            seat: seat.to_owned(),
+            generation: gen_id.to_owned(),
+        }
+    }
+
+    fn append_raw(path: &Path, text: &str) {
+        let mut f = OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+        f.flush().unwrap();
+    }
+
+    fn near_limit_500_row(cwd: &str, uuid: &str, tag: &str) -> String {
+        let pad = "x".repeat(2_050);
+        let blocks: Vec<Value> = (0..500_usize)
+            .map(|i| json!({ "type": "text", "text": format!("{tag}{i}-{pad}") }))
+            .collect();
+        format!(
+            "{}\n",
+            json!({
+                "sessionId": "s1",
+                "cwd": cwd,
+                "timestamp": "2026-12-14T10:00:00.000Z",
+                "type": "user",
+                "uuid": uuid,
+                "message": { "role": "user", "content": blocks }
+            })
+        )
+    }
+
+    fn assert_seats_bounded(tag: &str, step: usize) {
+        assert_eq!(
+            observe::seat_bytes("_unscoped").total_encode(),
+            0,
+            "{tag} step {step}: unscoped encode bytes"
+        );
+        for (seat, rec) in observe::snapshot() {
+            assert!(
+                rec.total_encode() <= TURN_ENCODE_CAP,
+                "{tag} step {step} seat {seat}: encode {} > {TURN_ENCODE_CAP} ({rec:?})",
+                rec.total_encode()
+            );
+            assert!(
+                rec.total_hash() <= TURN_HASH_CAP,
+                "{tag} step {step} seat {seat}: hash {} > {TURN_HASH_CAP}",
+                rec.total_hash()
+            );
+        }
+    }
+
+    struct EpFixture {
+        _root: Scratch,
+        _sock_dir: Scratch,
+        ep: ConversationEndpoint,
+        clock: ManualClock,
+        hist: Arc<Mutex<NativeHistory>>,
+        creds: PathBuf,
+        cwd: String,
+        f1: PathBuf,
+    }
+
+    fn open_ep_fixture(label: &str, s1_body: &str, s2_body: &str) -> EpFixture {
+        let (root, sock_dir) = (scratch(label).unwrap(), socket_dir(label).unwrap());
+        let (routes, creds) = install_acp_routes(&root);
+        let dir = root.join("tr");
+        fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.canonicalize().unwrap().display().to_string();
+        let (f1, f2) = (dir.join("s1.jsonl"), dir.join("s2.jsonl"));
+        fs::write(&f1, s1_body.replace("__CWD__", &cwd)).unwrap();
+        fs::write(&f2, s2_body.replace("__CWD__", &cwd)).unwrap();
+        set_test_route(
+            &routes,
+            SEAT1,
+            "gen-1",
+            "s1",
+            (&cwd, &cwd, &f1.display().to_string()),
+        );
+        set_test_route(
+            &routes,
+            SEAT2,
+            "gen-2",
+            "s2",
+            (&cwd, &cwd, &f2.display().to_string()),
+        );
+        let hist = Arc::new(Mutex::new(NativeHistory::new_with_manual_watch(routes)));
+        let auth = auth_seats(&[(SEAT1, "gen-1"), (SEAT2, "gen-2")]);
+        let turn: TurnWorkMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let ep = ConversationEndpoint::open(
+            &sock_dir,
+            &creds,
+            auth,
+            Box::new(PeerMeteredSource {
+                hist: Arc::clone(&hist),
+                turn,
+            }),
+        )
+        .unwrap();
+        EpFixture {
+            _root: root,
+            _sock_dir: sock_dir,
+            ep,
+            clock: ManualClock::new(TimestampMs::new(1_000)),
+            hist,
+            creds,
+            cwd,
+            f1,
+        }
+    }
+
+    fn handle_snapshot_frame(
+        f: &Value,
+        ui: &mut ClientSock,
+        items: &mut Vec<Value>,
+    ) -> Option<Value> {
+        if f["kind"] != json!("snapshot") {
+            return None;
+        }
+        items.extend(f["items"].as_array()?.iter().cloned());
+        if f["complete"] == json!(true) {
+            return Some(f["cursor"].clone());
+        }
+        ui.send(&ui.frame(
+            "register",
+            &json!({ "requestId": f["requestId"], "cursor": f["cursor"] }),
+        ));
+        None
+    }
+
+    fn drain_snapshot_step(ui: &mut ClientSock, items: &mut Vec<Value>) -> Option<Value> {
+        for f in ui.drain().1 {
+            if let Some(cur) = handle_snapshot_frame(&f, ui, items) {
+                return Some(cur);
+            }
+        }
+        None
+    }
+
+    fn collect_snapshot_tracked(
+        fx: &mut EpFixture,
+        ui: &mut ClientSock,
+        tag: &str,
+    ) -> (Vec<Value>, Value, usize) {
+        let mut items = Vec::new();
+        let mut peak_rust = 0_usize;
+        for step in 0..800_usize {
+            observe::reset();
+            let _ = fx.ep.turn_clock(&fx.clock);
+            assert_seats_bounded(tag, step);
+            peak_rust = peak_rust.max(fx.hist.lock().unwrap().reducer_retained_bytes_for_test());
+            if let Some(cur) = drain_snapshot_step(ui, &mut items) {
+                return (items, cur, peak_rust);
+            }
+        }
+        panic!(
+            "{tag}: snapshot never completed (got {} items)",
+            items.len()
+        );
+    }
+
+    fn drain_upsert_frames(ui: &mut ClientSock, out: &mut Vec<Value>, tag: &str) {
+        for f in ui.drain().1 {
+            assert_ne!(f["kind"], json!("error"), "{tag}: unexpected error {f}");
+            if f["kind"] == json!("upsert") {
+                out.push(f["item"].clone());
+            }
+        }
+    }
+
+    fn collect_upserts_tracked(
+        fx: &mut EpFixture,
+        ui: &mut ClientSock,
+        want: usize,
+        tag: &str,
+    ) -> (Vec<Value>, usize) {
+        let mut out = Vec::new();
+        let mut peak_rust = 0_usize;
+        for step in 0..1_200_usize {
+            observe::reset();
+            let _ = fx.ep.turn_clock(&fx.clock);
+            assert_seats_bounded(tag, step);
+            peak_rust = peak_rust.max(fx.hist.lock().unwrap().reducer_retained_bytes_for_test());
+            drain_upsert_frames(ui, &mut out, tag);
+            if out.len() >= want {
+                return (out, peak_rust);
+            }
+        }
+        panic!("{tag}: got {}/{want} upserts", out.len());
+    }
+
+    fn assert_500_near_limit(items: &[Value], uuid: &str, tag: &str, rev: u64) {
+        let pad = "x".repeat(2_050);
+        assert_eq!(items.len(), 500);
+        for (i, item) in items.iter().enumerate() {
+            assert_eq!(item["id"], json!(format!("user:u:{uuid}:{i}")));
+            assert_eq!(item["order"], json!(i));
+            assert_eq!(item["revision"], json!(rev));
+            assert_eq!(item["text"], json!(format!("{tag}{i}-{pad}")));
+        }
+    }
+
+    fn assert_stage_and_rust_peaks(tag: &str, peak_rust: usize) {
+        let (live, peak_js) = observe::stage_retained_snapshot();
+        assert_eq!(live, 0, "{tag}: live js retained {live}");
+        assert!(peak_js <= MAX_STAGED_BYTES, "{tag}: js peak {peak_js}");
+        assert!(
+            peak_rust <= MAX_STAGED_BYTES,
+            "{tag}: rust peak {peak_rust}"
+        );
+    }
+
+    fn verify_near_limit_reconn(fx: &mut EpFixture, uuid: &str) {
+        let mut ui2 = ClientSock::connect(fx.ep.socket());
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui2,
+            ("surface", SEAT1),
+            &fx.creds,
+        );
+        ui2.send(&ui2.frame("register", &json!({ "requestId": "r-reconn" })));
+        let (reconn, _, _) = collect_snapshot_tracked(fx, &mut ui2, "r3-f1-reconn");
+        assert_500_near_limit(&reconn, uuid, "b", 1);
+    }
+
+    #[test]
+    fn history_bridge_wire_r3_near_limit_500_block_row_open_rev_reconnect() {
+        let uuid = "字".repeat(1_000);
+        let row1 = near_limit_500_row("__CWD__", &uuid, "a");
+        assert!(row1.len() > 1_040_000 && row1.len() <= MAX_STAGED_BYTES);
+        let s2 = format!("{}\n", user_line("s2", "__CWD__", "s2-0", "ok"));
+        let mut fx = open_ep_fixture("r3-f1", &row1, &s2);
+        observe::reset_stage_retained();
+        let mut ui1 = ClientSock::connect(fx.ep.socket());
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui1,
+            ("surface", SEAT1),
+            &fx.creds,
+        );
+        ui1.send(&ui1.frame("register", &json!({ "requestId": "r-open" })));
+        let (open_items, cur, peak_rust_open) =
+            collect_snapshot_tracked(&mut fx, &mut ui1, "r3-f1-open");
+        assert_500_near_limit(&open_items, &uuid, "a", 0);
+        assert_stage_and_rust_peaks("r3-f1-open", peak_rust_open);
+        ui1.send(&ui1.frame("ack", &json!({ "requestId": "r-open", "cursor": cur })));
+        let _ = fx.ep.turn_clock(&fx.clock);
+        let state_before = fx
+            .hist
+            .lock()
+            .unwrap()
+            .metrics_snapshot()
+            .0
+            .proj_state_bytes;
+        observe::reset_stage_retained();
+        append_raw(&fx.f1, &near_limit_500_row(&fx.cwd, &uuid, "b"));
+        let (rev_items, peak_rust_rev) =
+            collect_upserts_tracked(&mut fx, &mut ui1, 500, "r3-f1-rev");
+        assert_500_near_limit(&rev_items, &uuid, "b", 1);
+        assert_stage_and_rust_peaks("r3-f1-rev", peak_rust_rev);
+        let rev_state = fx
+            .hist
+            .lock()
+            .unwrap()
+            .metrics_snapshot()
+            .0
+            .proj_state_bytes
+            .saturating_sub(state_before);
+        assert!(rev_state < 1_300_000, "rev state {rev_state} expanded keys");
+        drop(ui1);
+        let _ = fx.ep.turn_clock(&fx.clock);
+        verify_near_limit_reconn(&mut fx, &uuid);
+    }
+
+    fn drive_cancelled_300k_register(fx: &mut EpFixture) {
+        let mut ui = ClientSock::connect(fx.ep.socket());
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui,
+            ("surface", SEAT1),
+            &fx.creds,
+        );
+        let wire = format!(
+            "{}\n",
+            ui.frame("register", &json!({ "requestId": "c".repeat(300_000) }))
+        );
+        let bytes = wire.as_bytes();
+        let (mut off, mut staged) = (0_usize, false);
+        for step in 0..256_usize {
+            if off < bytes.len() {
+                let end = off.saturating_add(4_096).min(bytes.len());
+                ui.send_raw_nonblocking(&bytes[off..end], &mut off);
+            }
+            observe::reset();
+            let _ = fx.ep.turn_clock(&fx.clock);
+            assert_seats_bounded("r3-f2-partial", step);
+            if observe::seat_bytes(SEAT1).encode > 200_000 {
+                staged = true;
+                break;
+            }
+        }
+        assert!(staged, "300k register must stage non-final chunk");
+        drop(ui);
+        let wire_prefix = format!("{SEAT1}:wire-");
+        let mut saw_drop = false;
+        for step in 0..16_usize {
+            observe::reset();
+            let _ = fx.ep.turn_clock(&fx.clock);
+            assert_seats_bounded("r3-f2-cancel", step);
+            if observe::snapshot()
+                .iter()
+                .any(|(k, v)| k.starts_with(&wire_prefix) && v.encode > 0)
+            {
+                saw_drop = true;
+                break;
+            }
+        }
+        assert!(saw_drop, "cancelled validation must run budgeted dropBuf");
+    }
+
+    #[test]
+    fn history_bridge_turn_budget_r3_300k_register_and_cancelled_validation() {
+        let seed = format!("{}\n", user_line("s1", "__CWD__", "u0", "seed"));
+        let mut fx = open_ep_fixture(
+            "r3-f2",
+            &seed,
+            &format!("{}\n", user_line("s2", "__CWD__", "s2-0", "ok")),
+        );
+        let mut ui = ClientSock::connect(fx.ep.socket());
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui,
+            ("surface", SEAT1),
+            &fx.creds,
+        );
+        let req300 = "r".repeat(300_000);
+        let wire = format!(
+            "{}\n",
+            ui.frame("register", &json!({ "requestId": req300 }))
+        );
+        let bytes = wire.as_bytes();
+        let mut off = 0_usize;
+        let mut got_snap = false;
+        for step in 0..ClientSock::drain_turns(128, bytes.len().saturating_mul(2)) {
+            if off < bytes.len() {
+                let end = off.saturating_add(4_096).min(bytes.len());
+                ui.send_raw_nonblocking(&bytes[off..end], &mut off);
+            }
+            observe::reset();
+            let _ = fx.ep.turn_clock(&fx.clock);
+            assert_seats_bounded("r3-f2-reg300", step);
+            if ui.drain().1.iter().any(|f| f["kind"] == json!("snapshot")) {
+                got_snap = true;
+                break;
+            }
+        }
+        assert!(
+            got_snap,
+            "300k register must complete within per-turn encode budget"
+        );
+        drop(ui);
+        let _ = fx.ep.turn_clock(&fx.clock);
+        drive_cancelled_300k_register(&mut fx);
+    }
+
+    type PendingUpsert = Arc<Mutex<Option<(Value, Value)>>>;
+
+    struct FocusChurnSource {
+        s1_pending: PendingUpsert,
+        s2_pending: PendingUpsert,
+    }
+
+    impl SnapshotSource for FocusChurnSource {
+        fn page(
+            &mut self,
+            binding: &Binding,
+            _: StreamOwner,
+            _: (&str, Option<&Value>),
+            _: &mut TurnBudget,
+        ) -> Paged {
+            let item = json!({
+                "id": format!("user:u:{}:0", binding.seat),
+                "order": 0,
+                "revision": 0,
+                "role": "user",
+                "text": "seed"
+            });
+            Paged::Ready(super::super::conversation_endpoint::Page {
+                items: vec![item],
+                cursor: json!({ "epoch": "ep-focus", "offset": 1 }),
+                complete: true,
+                encoded_line: None,
+            })
+        }
+
+        fn changes(
+            &mut self,
+            binding: &Binding,
+            _: StreamOwner,
+            _: &mut TurnBudget,
+        ) -> Option<Vec<(Value, Value)>> {
+            let slot = if binding.seat == SEAT1 {
+                &self.s1_pending
+            } else {
+                &self.s2_pending
+            };
+            Some(slot.lock().unwrap().take().into_iter().collect())
+        }
+
+        fn has_pending_work(&self, binding: &Binding, _: StreamOwner) -> bool {
+            let slot = if binding.seat == SEAT1 {
+                &self.s1_pending
+            } else {
+                &self.s2_pending
+            };
+            slot.lock().unwrap().is_some()
+        }
+    }
+
+    fn connect_and_ack_ep(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        creds: &Path,
+        seat: &str,
+        req: &str,
+    ) -> ClientSock {
+        let mut ui = ClientSock::connect(ep.socket());
+        handshake(ep, clock, &mut ui, ("surface", seat), creds);
+        ui.send(&ui.frame("register", &json!({ "requestId": req })));
+        let mut cur = None;
+        for step in 0..32_usize {
+            observe::reset();
+            let _ = ep.turn_clock(clock);
+            assert_seats_bounded(req, step);
+            if let Some(f) = ui
+                .drain()
+                .1
+                .into_iter()
+                .find(|f| f["kind"] == json!("snapshot") && f["complete"] == json!(true))
+            {
+                cur = Some(f["cursor"].clone());
+                break;
+            }
+        }
+        let cursor = cur.expect("snapshot must arrive");
+        ui.send(&ui.frame("ack", &json!({ "requestId": req, "cursor": cursor })));
+        let _ = ep.turn_clock(clock);
+        ui
+    }
+
+    fn absorb_focus_frames(
+        ui: &mut ClientSock,
+        lead: &mut Option<Value>,
+        snap: &mut Option<Value>,
+    ) {
+        for f in ui.drain().1 {
+            if f["kind"] == json!("focus") {
+                *lead = Some(f);
+            } else if f["kind"] == json!("snapshot") && f["complete"] == json!(true) {
+                *snap = Some(f);
+            }
+        }
+    }
+
+    fn await_focus_lead_and_snap(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        ui: &mut ClientSock,
+    ) -> (Value, Value) {
+        let (mut lead, mut snap) = (None, None);
+        for step in 0..32_usize {
+            observe::reset();
+            let _ = ep.turn_clock(clock);
+            assert_seats_bounded("r3-f4-focus", step);
+            absorb_focus_frames(ui, &mut lead, &mut snap);
+            if let (Some(l), Some(s)) = (&lead, &snap) {
+                return (l.clone(), s.clone());
+            }
+        }
+        panic!("focus lead and snapshot must arrive");
+    }
+
+    fn run_one_focus_cycle(
+        (ep, clock, creds): (&mut ConversationEndpoint, &ManualClock, &Path),
+        ui: &mut ClientSock,
+        s1_pending: &PendingUpsert,
+        (cycle, big_text): (usize, &str),
+    ) {
+        let rev = u64::try_from(cycle).unwrap_or(0).saturating_add(1);
+        *s1_pending.lock().unwrap() = Some((
+            json!({ "epoch": "ep-focus", "offset": rev.saturating_add(1) }),
+            json!({
+                "id": "user:u:big:0",
+                "order": 1,
+                "revision": rev,
+                "role": "user",
+                "text": format!("{cycle}-{big_text}")
+            }),
+        ));
+        let mut staged = false;
+        for step in 0..16_usize {
+            observe::reset();
+            let _ = ep.turn_clock(clock);
+            assert_seats_bounded("r3-f4-upsert", step);
+            if observe::seat_bytes(SEAT1).encode > 200_000 {
+                staged = true;
+                break;
+            }
+        }
+        assert!(staged, "cycle {cycle}: 320k upsert must stage in BUFS");
+        let mut op = ClientSock::connect(ep.socket());
+        handshake(ep, clock, &mut op, ("operator", SEAT1), creds);
+        let (lead, snap) = await_focus_lead_and_snap(ep, clock, ui);
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": lead["requestId"], "cursor": snap["cursor"] }),
+        ));
+        observe::reset();
+        let _ = ep.turn_clock(clock);
+        assert_seats_bounded("r3-f4-ack", cycle);
+        assert_eq!(op.drain().1, vec![json!({ "result": "FOCUSED" })]);
+    }
+
+    fn verify_sibling_update(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        sib: &mut ClientSock,
+        s2_pending: &PendingUpsert,
+        cycle: usize,
+    ) {
+        let text = format!("sib-{cycle}");
+        *s2_pending.lock().unwrap() = Some((
+            json!({ "epoch": "ep-focus", "offset": cycle.saturating_add(2) }),
+            json!({ "id": format!("user:u:s2-{cycle}:0"), "order": 1, "revision": 1, "role": "user", "text": text }),
+        ));
+        for step in 0..16_usize {
+            observe::reset();
+            let _ = ep.turn_clock(clock);
+            assert_seats_bounded("r3-f4-sib", step);
+            if sib
+                .drain()
+                .1
+                .iter()
+                .any(|f| f["kind"] == json!("upsert") && f["item"]["text"] == json!(text))
+            {
+                return;
+            }
+        }
+        panic!("sibling must advance on cycle {cycle}");
+    }
+
+    #[test]
+    fn history_bridge_cleanup_r3_focus_promotion_65_cycles_and_sibling() {
+        let (root, sock_dir) = (scratch("r3-f4").unwrap(), socket_dir("r3-f4").unwrap());
+        let (_, creds) = install_acp_routes(&root);
+        let s1_pending: PendingUpsert = Arc::new(Mutex::new(None));
+        let s2_pending: PendingUpsert = Arc::new(Mutex::new(None));
+        let auth = auth_seats(&[(SEAT1, "gen-1"), (SEAT2, "gen-2")]);
+        let mut ep = ConversationEndpoint::open(
+            &sock_dir,
+            &creds,
+            auth,
+            Box::new(FocusChurnSource {
+                s1_pending: Arc::clone(&s1_pending),
+                s2_pending: Arc::clone(&s2_pending),
+            }),
+        )
+        .unwrap();
+        let clock = ManualClock::new(TimestampMs::new(1_000));
+        let mut sib = connect_and_ack_ep(&mut ep, &clock, &creds, SEAT2, "r-sib");
+        let mut cur_ui = connect_and_ack_ep(&mut ep, &clock, &creds, SEAT1, "r-s1-0");
+        let big_text = "m".repeat(320_000);
+        let mut sib_updates = 0_usize;
+        for cycle in 0..66_usize {
+            run_one_focus_cycle(
+                (&mut ep, &clock, &creds),
+                &mut cur_ui,
+                &s1_pending,
+                (cycle, &big_text),
+            );
+            if cycle % 11 == 0 {
+                verify_sibling_update(&mut ep, &clock, &mut sib, &s2_pending, cycle);
+                sib_updates = sib_updates.saturating_add(1);
+            }
+        }
+        assert_eq!(sib_updates, 6);
+        drop(cur_ui);
+        let _ = ep.turn_clock(&clock);
+        let _fresh = connect_and_ack_ep(&mut ep, &clock, &creds, SEAT1, "r-fresh-after-66");
+    }
+
+    fn verify_shorter_replacement_no_watch() {
+        let root = scratch("r3-f6-short").unwrap();
+        let (routes, _) = install_acp_routes(&root);
+        let dir = root.join("tr");
+        fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.canonicalize().unwrap().display().to_string();
+        let (file, tmp) = (dir.join("s1.jsonl"), dir.join("s1.tmp"));
+        let two_rows = format!(
+            "{}\n{}\n",
+            user_line("s1", &cwd, "u-a", "first-longer-row"),
+            user_line("s1", &cwd, "u-b", "second-longer-row")
+        );
+        fs::write(&file, &two_rows).unwrap();
+        set_test_route(
+            &routes,
+            SEAT1,
+            "gen-1",
+            "s1",
+            (&cwd, &cwd, &file.display().to_string()),
+        );
+        let mut hist = NativeHistory::new_with_manual_watch(routes);
+        let b = binding_for(SEAT1, "gen-1");
+        let mut opened = false;
+        for _ in 0..16 {
+            if matches!(
+                hist.page(&b, StreamOwner(1), ("r-0", None), &mut TurnBudget::fresh()),
+                Paged::Ready(_)
+            ) {
+                opened = true;
+                break;
+            }
+        }
+        assert!(opened);
+        let short_row = format!("{}\n", user_line("s1", &cwd, "u-short", "short"));
+        assert!(short_row.len() < two_rows.len());
+        fs::write(&tmp, &short_row).unwrap();
+        fs::rename(&tmp, &file).unwrap();
+        assert!(hist.has_pending_work(&b, StreamOwner(1)));
+        assert!(
+            hist.changes(&b, StreamOwner(1), &mut TurnBudget::fresh())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn history_bridge_wire_r3_shrunk_socket_buf_and_shorter_replacement_no_watch() {
+        let big = format!(
+            "{}\n",
+            user_line("s1", "__CWD__", "u-big-sock", &"p".repeat(300_000))
+        );
+        let mut fx = open_ep_fixture(
+            "r3-f6",
+            &big,
+            &format!("{}\n", user_line("s2", "__CWD__", "s2-0", "ok")),
+        );
+        let mut ui = ClientSock::connect(fx.ep.socket());
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui,
+            ("surface", SEAT1),
+            &fx.creds,
+        );
+        for peer in fx.ep.peers.values() {
+            peer.io.set_fixture_send_capacity(4_096).unwrap();
+        }
+        ui.send(&ui.frame("register", &json!({ "requestId": "r-4k-buf" })));
+        let (items, _, _) = collect_snapshot_tracked(&mut fx, &mut ui, "r3-f6-4k");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["text"], json!("p".repeat(300_000)));
+        verify_shorter_replacement_no_watch();
+    }
+}

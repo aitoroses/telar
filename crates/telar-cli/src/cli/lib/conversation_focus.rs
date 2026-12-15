@@ -13,7 +13,7 @@ use super::conversation_lifecycle::{
     AckMatch, ClientPhase, FocusPhase, Stage, StreamOwner, Waiter, catchup_match, clear_focus_slot,
     lock_perms, retire_peer_focus, set_focus_verifying_ack,
 };
-use super::conversation_wire::queue_focus_lead_frame;
+use super::conversation_wire::{queue_focus_lead_frame, retire_peer_ready_upsert};
 use super::home::files_for_dir;
 use core::time::Duration;
 use serde_json::{Value, json};
@@ -688,10 +688,10 @@ fn apply_focus_decision(
 ) {
     match decision {
         FocusDecision::Committed => {
+            retire_peer_ready_upsert(&mut ep.decoder, peer);
             if let Stage::Client(c) = &mut peer.stage {
                 c.pending_upserts.clear();
                 c.upsert_encoder = None;
-                c.ready_upsert = None;
             }
             ep.counters.ack_accepted = ep.counters.ack_accepted.saturating_add(1);
             ep.counters.focus_committed = ep.counters.focus_committed.saturating_add(1);

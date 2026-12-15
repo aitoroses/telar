@@ -658,13 +658,42 @@ mod tests {
         assert_eq!(got[0].1["text"], json!("real-watch-ok"));
     }
 
-    fn verify_partial_snapshot_cut(fx: &mut CaptureFixture) {
+    fn establish_cut_seed_epoch(fx: &mut CaptureFixture) -> String {
         fs::write(
             &fx.tmp,
             format!("{}\n", user_line("s1", &fx.cwd, "u-cut-seed", "cut-seed")),
         )
         .unwrap();
         fs::rename(&fx.tmp, &fx.file).unwrap();
+        let mut seed_ui = ClientSock::connect(fx.ep.socket());
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut seed_ui,
+            ("surface", SEAT1),
+            &fx.creds,
+        );
+        let mut seed_raw = Vec::new();
+        seed_ui.send(&seed_ui.frame("register", &json!({ "requestId": "r-cut-seed" })));
+        let epoch = await_fresh_epoch_snapshot(&mut fx.ep, &fx.clock, &mut seed_ui, &mut seed_raw);
+        seed_ui.send(&seed_ui.frame(
+            "ack",
+            &json!({ "requestId": "r-cut-seed", "cursor": { "epoch": epoch, "offset": 1 } }),
+        ));
+        for _ in 0..8 {
+            let _ = fx.ep.turn_clock(&fx.clock);
+        }
+        drop(seed_ui);
+        for _ in 0..4 {
+            let _ = fx.ep.turn_clock(&fx.clock);
+        }
+        epoch
+    }
+
+    fn verify_partial_snapshot_cut(fx: &mut CaptureFixture) {
+        let epoch = establish_cut_seed_epoch(fx);
+        let expected_full = expected_snapshot("r-cap", &epoch, 1, &json!([]));
+        let expected_48 = &expected_full.as_bytes()[..48];
         let mut ui = ClientSock::connect(fx.ep.socket());
         handshake(
             &mut fx.ep,
@@ -690,14 +719,22 @@ mod tests {
             })));
         fx.ep.set_client_write_cap(Some(24));
         let mut raw = Vec::new();
-        ui.send(&ui.frame("register", &json!({ "requestId": "r-cap" })));
+        ui.send(&ui.frame(
+            "register",
+            &json!({ "requestId": "r-cap", "cursor": { "epoch": epoch, "offset": 1 } }),
+        ));
         drain_to_eof_raw(&mut fx.ep, &fx.clock, &mut ui, &mut raw);
         fx.ep.set_delivery_seam(None);
         fx.ep.set_client_write_cap(None);
         assert_eq!(raw.len(), 48, "exact 48-byte partial snapshot cut expected");
-        let prefix = String::from_utf8_lossy(&raw);
-        assert!(prefix.starts_with("{\"complete\":true,\"cursor\":{\"epoch\":\""));
-        assert!(!prefix.contains("after-24b"));
+        assert_eq!(
+            raw.as_slice(),
+            expected_48,
+            "all 48 bytes must match fixture-derived snapshot prefix for epoch {epoch}"
+        );
+        let mut corrupted = raw.clone();
+        corrupted[47] ^= 1;
+        assert_ne!(corrupted.as_slice(), expected_48);
         assert_eq!(
             operator_focus_status(&mut fx.ep, &fx.clock, &fx.creds).as_deref(),
             Some("NO_CLIENT")

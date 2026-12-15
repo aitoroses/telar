@@ -1,7 +1,7 @@
 use super::conversation_auth::Binding;
 use super::conversation_budget::TurnBudget;
 #[cfg(test)]
-use super::conversation_budget::observe;
+use super::conversation_budget::observe::{self, SeatGuard};
 use super::conversation_delivery::{OwnedFrameTag, Peer, WitnessMode};
 use super::conversation_endpoint::{ConversationEndpoint, Page};
 use super::conversation_history_index::HistoryMetrics;
@@ -10,7 +10,7 @@ use super::conversation_lifecycle::{PageKind, Stage, apply_offered_page};
 use super::sdk::sdk_js_modules;
 use core::mem;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
 use telar_core::world::Clock;
 use telar_js::{JsPlugin, Limits, VerifiedModule};
@@ -157,6 +157,7 @@ pub(super) struct PendingFocusLead {
 
 #[derive(Default)]
 pub(super) struct PeerWireState {
+    pub(super) owner_id: u64,
     pub(super) inbound: Option<PendingInbound>,
     pub(super) control: VecDeque<FrameEncodeJob>,
     pub(super) activities: VecDeque<(FrameEncodeJob, OwnedFrameTag)>,
@@ -180,9 +181,55 @@ impl PeerWireState {
     }
 }
 
+struct WireDropObligation {
+    owner_id: u64,
+    #[cfg(test)]
+    seat: String,
+    buf_id: u64,
+}
+
 pub(super) struct Decoder {
     plugin: JsPlugin,
     next_id: u64,
+    pending_drops: VecDeque<WireDropObligation>,
+}
+
+const fn decimal_len(mut n: u64) -> usize {
+    let mut digits = 1_usize;
+    while n >= 10 {
+        n /= 10;
+        digits = digits.saturating_add(1);
+    }
+    digits
+}
+
+fn json_quoted_len(s: &str) -> usize {
+    let mut len = 2_usize;
+    for b in s.bytes() {
+        let add = match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+        len = len.saturating_add(add);
+    }
+    len
+}
+
+fn meta_json_len_upper(id: u64, max: usize, binding: &Binding, dir: WireDirection) -> usize {
+    let max_u64 = u64::try_from(max).unwrap_or(u64::MAX);
+    98_usize
+        .saturating_add(json_quoted_len(&binding.generation))
+        .saturating_add(json_quoted_len(&binding.instance))
+        .saturating_add(json_quoted_len(&binding.seat))
+        .saturating_add(json_quoted_len(&binding.surface))
+        .saturating_add(json_quoted_len(dir.as_str()))
+        .saturating_add(decimal_len(id))
+        .saturating_add(decimal_len(max_u64))
+}
+
+const fn drop_meta_len(buf_id: u64) -> usize {
+    8_usize.saturating_add(decimal_len(buf_id))
 }
 
 const fn utf8_floor_boundary(s: &str, max_bytes: usize) -> usize {
@@ -226,7 +273,11 @@ impl Decoder {
         let modules = sdk_js_modules().map_err(unavailable)?;
         let plugin = JsPlugin::load_with_modules(&module, modules, Limits::standard(), || false)
             .map_err(|e| unavailable(e.to_string()))?;
-        Ok(Self { plugin, next_id: 0 })
+        Ok(Self {
+            plugin,
+            next_id: 0,
+            pending_drops: VecDeque::new(),
+        })
     }
 
     pub(super) const fn next_id(&mut self) -> u64 {
@@ -234,19 +285,106 @@ impl Decoder {
         self.next_id
     }
 
-    pub(super) fn drop_job(&mut self, job: &mut WireValidateJob) {
+    pub(super) fn retire_job(&mut self, owner_id: u64, seat: &str, job: &mut WireValidateJob) {
         if !job.staged {
             return;
         }
         job.staged = false;
-        let meta = json!({ "id": job.id }).to_string();
-        drop(self.plugin.call_raw_str("dropBuf", "", &meta, || false));
+        #[cfg(not(test))]
+        let _ = seat;
+        self.pending_drops.push_back(WireDropObligation {
+            owner_id,
+            #[cfg(test)]
+            seat: seat.to_owned(),
+            buf_id: job.id,
+        });
     }
 
-    pub(super) fn drop_encode_job(&mut self, job: &mut FrameEncodeJob) {
+    pub(super) fn retire_encode_job(
+        &mut self,
+        owner_id: u64,
+        seat: &str,
+        job: &mut FrameEncodeJob,
+    ) {
         if let FrameEncodeJob::Validating(v) = job {
-            self.drop_job(v);
+            self.retire_job(owner_id, seat, v);
         }
+    }
+
+    fn attempt_drop_buf(&mut self, buf_id: u64, budget: &mut TurnBudget) -> Option<bool> {
+        let need = drop_meta_len(buf_id).saturating_add(RESP_RESERVE);
+        if budget.encode_rem() < need {
+            return None;
+        }
+        let meta = json!({ "id": buf_id }).to_string();
+        let reply = self.plugin.call_raw_str("dropBuf", "", &meta, || false);
+        let (resp_bytes, outcome) = parse_validate_reply(reply);
+        let total = meta.len().saturating_add(resp_bytes);
+        budget.charge_encode(total);
+        #[cfg(test)]
+        observe::record_encode(total);
+        Some(outcome.is_ok())
+    }
+
+    pub(super) fn step_owner_drops(&mut self, owner_id: u64, budget: &mut TurnBudget) -> usize {
+        let mut work = 0_usize;
+        let count = self.pending_drops.len();
+        for _ in 0..count {
+            let Some(ob) = self.pending_drops.pop_front() else {
+                break;
+            };
+            if ob.owner_id != owner_id {
+                self.pending_drops.push_back(ob);
+                continue;
+            }
+            match self.attempt_drop_buf(ob.buf_id, budget) {
+                Some(true) => work = work.saturating_add(1),
+                Some(false) => {
+                    work = work.saturating_add(1);
+                    self.pending_drops.push_back(ob);
+                    break;
+                }
+                None => {
+                    self.pending_drops.push_front(ob);
+                    break;
+                }
+            }
+        }
+        work
+    }
+
+    pub(super) fn service_retired_drops(&mut self, active_peers: &BTreeSet<u64>) -> usize {
+        let mut budgets: BTreeMap<u64, TurnBudget> = BTreeMap::new();
+        let mut stalled: BTreeSet<u64> = BTreeSet::new();
+        let mut work = 0_usize;
+        let count = self.pending_drops.len();
+        for _ in 0..count {
+            let Some(ob) = self.pending_drops.pop_front() else {
+                break;
+            };
+            if active_peers.contains(&ob.owner_id) || stalled.contains(&ob.owner_id) {
+                self.pending_drops.push_back(ob);
+                continue;
+            }
+            let budget = budgets.entry(ob.owner_id).or_insert_with(TurnBudget::fresh);
+            #[cfg(test)]
+            let seat_key = format!("{}:wire-{}", ob.seat, ob.owner_id);
+            #[cfg(test)]
+            let _guard = SeatGuard::enter(Some(seat_key.as_str()));
+            match self.attempt_drop_buf(ob.buf_id, budget) {
+                Some(true) => work = work.saturating_add(1),
+                Some(false) => {
+                    work = work.saturating_add(1);
+                    stalled.insert(ob.owner_id);
+                    self.pending_drops.push_back(ob);
+                }
+                None => {
+                    stalled.insert(ob.owner_id);
+                    self.pending_drops.push_back(ob);
+                }
+            }
+        }
+        work
     }
 
     pub(super) fn step_validate(
@@ -254,15 +392,8 @@ impl Decoder {
         job: &mut WireValidateJob,
         budget: &mut TurnBudget,
     ) -> ValidateStep {
-        let meta_sample = json!({
-            "id": job.id,
-            "max": MAX_LINE,
-            "final": false,
-            "binding": &job.binding,
-            "direction": job.direction.as_str(),
-        })
-        .to_string();
-        let fixed = meta_sample.len().saturating_add(RESP_RESERVE);
+        let meta_upper = meta_json_len_upper(job.id, MAX_LINE, &job.binding, job.direction);
+        let fixed = meta_upper.saturating_add(RESP_RESERVE);
         let avail = budget.encode_rem();
         if avail <= fixed {
             return ValidateStep::Pending;
@@ -360,34 +491,57 @@ impl Decoder {
     }
 }
 
-pub(super) fn clear_peer_non_control_wire(decoder: &mut Decoder, peer: &mut Peer) {
-    if let Some(mut p) = peer.wire.inbound.take() {
-        decoder.drop_job(&mut p.job);
+fn peer_wire_seat(peer: &Peer) -> String {
+    if let Some(c) = peer.stage.client() {
+        return c.binding.seat.clone();
     }
-    while let Some((mut j, _)) = peer.wire.activities.pop_front() {
-        decoder.drop_encode_job(&mut j);
+    #[cfg(test)]
+    if let Some(seat) = &peer.wire.closing_seat {
+        return seat.clone();
     }
-    if let Some(mut o) = peer.wire.offer.take() {
-        decoder.drop_encode_job(&mut o.job);
-    }
-    if let Some(mut f) = peer.wire.focus_lead.take() {
-        decoder.drop_encode_job(&mut f.job);
-    }
+    format!("peer-{}", peer.wire.owner_id)
+}
+
+pub(super) fn retire_peer_ready_upsert(decoder: &mut Decoder, peer: &mut Peer) {
+    let owner_id = peer.wire.owner_id;
+    let seat = peer_wire_seat(peer);
     if let Stage::Client(c) = &mut peer.stage
         && let Some(ReadyUpsert::Validating(mut u)) = c.ready_upsert.take()
     {
-        decoder.drop_job(&mut u);
+        decoder.retire_job(owner_id, &seat, &mut u);
     }
 }
 
+pub(super) fn clear_peer_non_control_wire(decoder: &mut Decoder, peer: &mut Peer) {
+    let owner_id = peer.wire.owner_id;
+    let seat = peer_wire_seat(peer);
+    if let Some(mut p) = peer.wire.inbound.take() {
+        decoder.retire_job(owner_id, &seat, &mut p.job);
+    }
+    while let Some((mut j, _)) = peer.wire.activities.pop_front() {
+        decoder.retire_encode_job(owner_id, &seat, &mut j);
+    }
+    if let Some(mut o) = peer.wire.offer.take() {
+        decoder.retire_encode_job(owner_id, &seat, &mut o.job);
+    }
+    if let Some(mut f) = peer.wire.focus_lead.take() {
+        decoder.retire_encode_job(owner_id, &seat, &mut f.job);
+    }
+    retire_peer_ready_upsert(decoder, peer);
+}
+
 pub(super) fn clear_peer_all_wire(decoder: &mut Decoder, peer: &mut Peer) {
+    let owner_id = peer.wire.owner_id;
+    let seat = peer_wire_seat(peer);
     clear_peer_non_control_wire(decoder, peer);
     while let Some(mut c) = peer.wire.control.pop_front() {
-        decoder.drop_encode_job(&mut c);
+        decoder.retire_encode_job(owner_id, &seat, &mut c);
     }
 }
 
 pub(super) fn clear_peer_focus_wire(decoder: &mut Decoder, peer: &mut Peer, request: &str) {
+    let owner_id = peer.wire.owner_id;
+    let seat = peer_wire_seat(peer);
     if peer
         .wire
         .focus_lead
@@ -395,7 +549,7 @@ pub(super) fn clear_peer_focus_wire(decoder: &mut Decoder, peer: &mut Peer, requ
         .is_some_and(|f| f.request == request)
         && let Some(mut f) = peer.wire.focus_lead.take()
     {
-        decoder.drop_encode_job(&mut f.job);
+        decoder.retire_encode_job(owner_id, &seat, &mut f.job);
     }
     if peer
         .wire
@@ -404,7 +558,7 @@ pub(super) fn clear_peer_focus_wire(decoder: &mut Decoder, peer: &mut Peer, requ
         .is_some_and(|o| o.kind == PageKind::Focus && o.request == request)
         && let Some(mut o) = peer.wire.offer.take()
     {
-        decoder.drop_encode_job(&mut o.job);
+        decoder.retire_encode_job(owner_id, &seat, &mut o.job);
     }
 }
 
@@ -530,7 +684,9 @@ pub(super) fn step_pending_offer(
         && offer.deadline > 0
         && clk.now_utc_ms().as_i64() > offer.deadline
     {
-        ep.decoder.drop_encode_job(&mut offer.job);
+        let seat = peer_wire_seat(peer);
+        ep.decoder
+            .retire_encode_job(peer.wire.owner_id, &seat, &mut offer.job);
         ep.gap(peer, &offer.request);
         return 1;
     }
@@ -629,7 +785,8 @@ pub(super) fn step_ready_upsert_wire(
         ReadyUpsert::Validated(line) => line,
         ReadyUpsert::Validating(mut job) => {
             if peer.out_len().saturating_add(job.line_len()) >= out_limit {
-                ep.decoder.drop_job(&mut job);
+                let seat = peer_wire_seat(peer);
+                ep.decoder.retire_job(peer.wire.owner_id, &seat, &mut job);
                 ep.gap(peer, request);
                 return (UpsertQueueOutcome::Failed, 0);
             }
@@ -676,6 +833,7 @@ pub(super) enum InboundStep {
 }
 
 pub(super) fn step_pending_inbound(decoder: &mut Decoder, peer: &mut Peer) -> InboundStep {
+    let _ = decoder.step_owner_drops(peer.wire.owner_id, &mut peer.budget);
     let Some(mut pending) = peer.wire.inbound.take() else {
         return InboundStep::None;
     };
@@ -718,7 +876,10 @@ pub(super) fn queue_initial_activity(ep: &mut ConversationEndpoint, peer: &mut P
 }
 
 pub(super) fn step_closing_peer(ep: &mut ConversationEndpoint, peer: &mut Peer) -> usize {
-    let mut work = step_pending_control(ep, peer);
+    let drop_work = ep
+        .decoder
+        .step_owner_drops(peer.wire.owner_id, &mut peer.budget);
+    let mut work = drop_work.saturating_add(step_pending_control(ep, peer));
     let fl = ep.flush_control(peer);
     work = work.saturating_add(fl.sent);
     let more = !peer.dead && peer.wire.has_pending_control();
@@ -735,7 +896,10 @@ pub(super) fn step_wire_before_action(
     peer: &mut Peer,
     clock: &dyn Clock,
 ) -> PreStepWire {
-    let work = step_pending_activities(ep, peer);
+    let drop_work = ep
+        .decoder
+        .step_owner_drops(peer.wire.owner_id, &mut peer.budget);
+    let work = drop_work.saturating_add(step_pending_activities(ep, peer));
     if !peer.wire.activities.is_empty() || peer.dead {
         return PreStepWire::Stop(work);
     }

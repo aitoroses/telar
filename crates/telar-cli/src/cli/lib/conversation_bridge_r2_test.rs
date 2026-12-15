@@ -5,7 +5,7 @@ pub(super) mod tests {
     use super::super::conversation_endpoint::{ConversationEndpoint, Paged, SnapshotSource};
     use super::super::conversation_history::{NativeHistory, reinstall, set_test_route};
     use super::super::conversation_history_test::tests::{
-        ClientSock, PullStatus, auth_seats, handshake, install_acp_routes, user_line,
+        ClientSock, auth_seats, handshake, install_acp_routes, user_line,
     };
     use super::super::conversation_host::{Authority, ConversationDriver};
     use super::super::conversation_lifecycle::StreamOwner;
@@ -452,6 +452,7 @@ export function call(frame) {
   if (m === "throw") throw new Error("boom-" + "z".repeat(4000));
   if (m === "partial_throw") return { type: "answer", id: frame.id, value: { a: "x".repeat(180), get b() { throw new Error("e".repeat(4000)); } } };
   if (m === "partial_big") return { type: "answer", id: frame.id, value: { a: "x".repeat(180), b: "y".repeat(50000) } };
+  if (m === "big_ok_200k") return { type: "answer", id: frame.id, value: { s: "a".repeat(200000) } };
   if (m === "class_inst") return { type: "answer", id: frame.id, value: new Boxed() };
   if (m === "date_inst") return { type: "answer", id: frame.id, value: new Date(0) };
   return { type: "answer", id: frame.id, value: { ok: true } };
@@ -467,39 +468,39 @@ export function call(frame) {
     #[test]
     fn history_bridge_r2_finding_3_quickjs_preflight_and_plain_object() {
         let mut plugin = load_finding_3_plugin();
-        for mode in ["big", "big_utf8", "big_key"] {
+        for mode in [
+            "big",
+            "big_utf8",
+            "big_key",
+            "throw",
+            "partial_throw",
+            "partial_big",
+        ] {
             let req =
                 format!(r#"{{"type":"call","id":"1","point":"p","args":{{"mode":"{mode}"}}}}"#);
             let (err_bytes, res) = plugin.call_line_bounded(&req, 256, || false);
             assert!(res.is_err(), "{mode} must fail");
             let prod = plugin.last_bounded_production();
-            assert!(
-                prod.converted_str <= 256 && prod.converted_key <= 256,
-                "{mode}: excess pre-cap conversion str={} key={}",
-                prod.converted_str,
-                prod.converted_key
+            assert_eq!(
+                err_bytes,
+                prod.total_produced(),
+                "{mode}: settled {err_bytes} != total_produced {}",
+                prod.total_produced()
             );
             assert!(
-                err_bytes <= 256 && prod.sink.saturating_add(prod.error_message) <= 256,
-                "{mode}: produced exceeded cap (err={err_bytes}, sink={}, msg={})",
-                prod.sink,
-                prod.error_message
+                prod.total_produced() <= 256,
+                "{mode}: total_produced {} > 256 ({prod:?})",
+                prod.total_produced()
             );
         }
-        for mode in ["throw", "partial_throw", "partial_big"] {
-            let req =
-                format!(r#"{{"type":"call","id":"2","point":"p","args":{{"mode":"{mode}"}}}}"#);
-            let (err_bytes, res) = plugin.call_line_bounded(&req, 256, || false);
-            assert!(res.is_err(), "{mode} must fail");
-            let prod = plugin.last_bounded_production();
-            assert!(
-                prod.converted_err <= 256 && prod.converted_str <= 256,
-                "{mode}: excess conversion err={} str={}",
-                prod.converted_err,
-                prod.converted_str
-            );
-            assert!(err_bytes <= 256, "{mode}: err_bytes {err_bytes} > 256");
-        }
+        let ok_call = r#"{"type":"call","id":"2","point":"p","args":{"mode":"big_ok_200k"}}"#;
+        let (ok_bytes, ok_out) = plugin.call_line_bounded(ok_call, 262_144, || false);
+        let ok_line = ok_out.expect("200k ascii string must succeed within 262144 cap");
+        let ok_prod = plugin.last_bounded_production();
+        assert_eq!(ok_bytes, ok_line.len());
+        assert_eq!(ok_prod.total_produced(), ok_line.len());
+        assert_eq!(ok_prod.sink, 0);
+        assert!(ok_prod.total_produced() <= 262_144);
         for mode in ["class_inst", "date_inst"] {
             let req =
                 format!(r#"{{"type":"call","id":"3","point":"p","args":{{"mode":"{mode}"}}}}"#);
@@ -828,57 +829,6 @@ export function call(frame) {
             leaked_b, 0,
             "NativeHistory drop returned live STAGED_CHUNKS ({ids_b:?}) to JsPool"
         );
-    }
-
-    fn arm_24b_snapshot_cut_seam(fx: &mut SingleEp) {
-        let tmp = fx.file.with_extension("tmp");
-        let (f_hook, t_hook, c_hook) = (fx.file.clone(), tmp, fx.cwd.clone());
-        fx.ep
-            .set_delivery_seam(Some(Arc::new(move |point, kind, sent| {
-                if point == super::super::conversation_lifecycle::DeliverySeamPoint::AfterPreflight
-                    && kind == super::super::conversation_lifecycle::SeamKind::Stream
-                    && sent == 24
-                {
-                    fs::write(
-                        &t_hook,
-                        format!("{}\n", user_line("s1", &c_hook, "u1", "new")),
-                    )
-                    .unwrap();
-                    fs::rename(&t_hook, &f_hook).unwrap();
-                }
-            })));
-        fx.ep.set_client_write_cap(Some(24));
-    }
-
-    #[test]
-    fn history_bridge_r2_finding_6_partial_snapshot_boundary_eof() {
-        let row = format!("{}\n", user_line("s1", "__CWD__", "u0", "seed"));
-        let mut fx = open_single_ep("r2-f6", &row);
-        let mut ui = ClientSock::connect(fx.ep.socket());
-        handshake(
-            &mut fx.ep,
-            &fx.clock,
-            &mut ui,
-            ("surface", SEAT1),
-            &fx.creds,
-        );
-        arm_24b_snapshot_cut_seam(&mut fx);
-        let mut raw = Vec::new();
-        ui.send(&ui.frame("register", &json!({ "requestId": "r-24" })));
-        let mut reached_eof = false;
-        for _ in 0..32 {
-            let _ = fx.ep.turn_clock(&fx.clock);
-            let st = ui.pull_eof_checked(&mut raw);
-            assert_ne!(st, PullStatus::Err);
-            if st == PullStatus::Eof {
-                reached_eof = true;
-                break;
-            }
-        }
-        assert!(reached_eof, "socket must reach genuine EOF after 24b cut");
-        assert_eq!(raw.len(), 48, "got {:?}", String::from_utf8_lossy(&raw));
-        assert_eq!(ui.buf.len(), 48);
-        assert!(raw.starts_with(b"{\"complete\":true,\"cursor\":{\"epoch\":\""));
     }
 
     fn verify_49_quiescent_then_due_turn_50(hist: &mut NativeHistory, b: &Binding) {

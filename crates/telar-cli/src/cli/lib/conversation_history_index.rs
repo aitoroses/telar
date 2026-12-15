@@ -5,7 +5,7 @@ use super::conversation_budget::TurnBudget;
 use super::conversation_budget::observe;
 #[cfg(test)]
 use core::sync::atomic::{AtomicBool, Ordering};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use telar_powers::files::{FileDirty, FileIdentity, FileStamp};
@@ -17,8 +17,8 @@ pub(super) const CHUNK_BYTES: usize = 262_144;
 pub(super) const MAX_RECORD_BYTES: usize = 1_048_576;
 pub(super) const HASH_CHUNK_BYTES: usize = 262_144;
 const VERIFY_RETRIES: usize = 3;
-const MAX_CHUNK_KEYS: usize = 512;
-const MAX_KEY_BYTES: usize = 4_096;
+pub(super) const MAX_CHUNK_KEYS: usize = 512;
+pub(super) const MAX_KEY_BYTES: usize = 4_096;
 const MAX_META_BYTES: usize = 16_777_216;
 
 pub(super) fn hash_update(hasher: &mut Sha256, bytes: &[u8]) {
@@ -524,10 +524,6 @@ impl ItemMeta {
             .saturating_add(16)
     }
 
-    fn to_json(&self) -> Value {
-        json!({ "order": self.order, "hash": self.hash, "owner": self.owner })
-    }
-
     fn from_json(v: &Value) -> Option<Self> {
         let obj = v.as_object()?;
         let order = json_u64(obj.get("order")?)?;
@@ -581,21 +577,6 @@ impl HistoryIndex {
             metrics.key_visits = metrics.key_visits.saturating_add(1);
             if let Some(v) = self.aliases.get(k) {
                 out.insert(k.clone(), Value::String(v.clone()));
-            }
-        }
-        out
-    }
-
-    pub(super) fn lookup_items(
-        &self,
-        keys: &[String],
-        metrics: &mut HistoryMetrics,
-    ) -> Map<String, Value> {
-        let mut out = Map::new();
-        for k in keys {
-            metrics.key_visits = metrics.key_visits.saturating_add(1);
-            if let Some(m) = self.items.get(k) {
-                out.insert(k.clone(), m.to_json());
             }
         }
         out

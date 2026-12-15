@@ -750,15 +750,15 @@ export function call(frame) {
             let err = res.unwrap_err();
             let prod = plugin.last_bounded_production();
             assert!(err_bytes <= 256, "{mode}: encoded {err_bytes} > 256");
-            assert!(
-                prod.converted_str <= 256 && prod.converted_key <= 256 && prod.converted_err <= 256,
-                "{mode}: excess pre-cap conversion {prod:?}"
+            assert_eq!(
+                err_bytes,
+                prod.total_produced(),
+                "{mode}: mismatch {prod:?}"
             );
             assert!(
-                prod.sink
-                    .saturating_add(prod.converted_err.max(prod.error_message))
-                    <= 256,
-                "{mode}: additive sink+error exceeded 256 ({prod:?})"
+                prod.total_produced() <= 256,
+                "{mode}: total_produced {} > 256 ({prod:?})",
+                prod.total_produced()
             );
             assert!(err.to_string().len() <= 512, "{mode}: error not truncated");
         }

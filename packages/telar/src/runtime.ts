@@ -191,6 +191,10 @@ export interface RuntimePlugin<
               { readonly order: number; readonly hash: string; readonly owner: string }
             >
           >;
+          readonly ownerPool?: readonly string[] | undefined;
+          readonly itemMeta?:
+            | readonly (readonly [string, string, number, number, number, string, number])[]
+            | undefined;
           readonly moreInputs?: boolean | undefined;
           readonly maxBytes?: number | undefined;
         }
@@ -233,6 +237,8 @@ export interface RuntimePlugin<
     | {
         readonly phase: "items";
         readonly itemKeys: readonly string[];
+        readonly itemPool?: readonly string[] | undefined;
+        readonly itemRefs?: readonly (readonly [string, string, number, number])[] | undefined;
         readonly done?: boolean | undefined;
       }
     | {
@@ -249,6 +255,10 @@ export interface RuntimePlugin<
               >
             >
           | undefined;
+        readonly deltaPool?: readonly string[] | undefined;
+        readonly itemDeltaCompact?:
+          | readonly (readonly [string, string, number, number, number, string, number])[]
+          | undefined;
       }
     | {
         readonly phase: "reduce";
@@ -261,6 +271,10 @@ export interface RuntimePlugin<
         readonly itemDelta: Readonly<
           Record<string, { readonly order: number; readonly hash: string; readonly owner: string }>
         >;
+        readonly deltaPool?: readonly string[] | undefined;
+        readonly itemDeltaCompact?:
+          | readonly (readonly [string, string, number, number, number, string, number])[]
+          | undefined;
         readonly changes: readonly ConversationItem[];
         readonly changeCount?: number | undefined;
       }
@@ -270,6 +284,9 @@ export interface RuntimePlugin<
         readonly chunks: readonly {
           readonly index: number;
           readonly id: string;
+          readonly anchorPrefix?: string | undefined;
+          readonly anchorIdx?: number | undefined;
+          readonly slot?: number | undefined;
           readonly order: number;
           readonly revision: number;
           readonly role: ConversationItem["role"];
@@ -455,6 +472,8 @@ const readReducerInput = (raw: unknown): HistoryReducerReq | undefined => {
     const seen = readStrList(raw["seen"]);
     const aliases = readStrMap(raw["aliases"]);
     const items = readItemMetaMap(raw["items"]);
+    const ownerPool = readOptStrList(raw, "ownerPool");
+    const itemMeta = readOptCompactMetaList(raw, "itemMeta");
     const hashCap = readOptCount(raw, "hashCap");
     const moreInputs = readOptBool(raw, "moreInputs");
     const maxBytes = readOptCount(raw, "maxBytes");
@@ -463,6 +482,8 @@ const readReducerInput = (raw: unknown): HistoryReducerReq | undefined => {
       hashCap === null ||
       moreInputs === null ||
       maxBytes === null ||
+      ownerPool === null ||
+      itemMeta === null ||
       !isSafeCount(nextOrder) ||
       !seen ||
       !aliases ||
@@ -478,6 +499,8 @@ const readReducerInput = (raw: unknown): HistoryReducerReq | undefined => {
       seen,
       aliases,
       items,
+      ...(ownerPool === undefined ? {} : { ownerPool }),
+      ...(itemMeta === undefined ? {} : { itemMeta }),
       ...(moreInputs === undefined ? {} : { moreInputs }),
       ...(maxBytes === undefined ? {} : { maxBytes }),
     });
@@ -490,6 +513,51 @@ const readReducerInput = (raw: unknown): HistoryReducerReq | undefined => {
     return Object.freeze({ phase: "pull", stageId, line: raw["line"], maxBytes });
   }
   return undefined;
+};
+const readOptStrList = (raw: Readonly<Record<string, unknown>>, k: string) => {
+  if (!Object.hasOwn(raw, k) || raw[k] === undefined) return undefined;
+  return readStrList(raw[k]) ?? null;
+};
+const readOptCompactRefList = (raw: Readonly<Record<string, unknown>>, k: string) => {
+  if (!Object.hasOwn(raw, k) || raw[k] === undefined) return undefined;
+  const v = raw[k];
+  if (!Array.isArray(v)) return null;
+  const out: (readonly [string, string, number, number])[] = [];
+  for (const e of v) {
+    if (
+      !Array.isArray(e) ||
+      e.length !== 4 ||
+      typeof e[0] !== "string" ||
+      typeof e[1] !== "string" ||
+      !isSafeCount(e[2]) ||
+      !isSafeCount(e[3])
+    )
+      return null;
+    out.push(Object.freeze([e[0], e[1], e[2], e[3]] as const));
+  }
+  return Object.freeze(out);
+};
+const readOptCompactMetaList = (raw: Readonly<Record<string, unknown>>, k: string) => {
+  if (!Object.hasOwn(raw, k) || raw[k] === undefined) return undefined;
+  const v = raw[k];
+  if (!Array.isArray(v)) return null;
+  const out: (readonly [string, string, number, number, number, string, number])[] = [];
+  for (const e of v) {
+    if (
+      !Array.isArray(e) ||
+      e.length !== 7 ||
+      typeof e[0] !== "string" ||
+      typeof e[1] !== "string" ||
+      !isSafeCount(e[2]) ||
+      !isSafeCount(e[3]) ||
+      !isSafeCount(e[4]) ||
+      typeof e[5] !== "string" ||
+      !isSafeCount(e[6])
+    )
+      return null;
+    out.push(Object.freeze([e[0], e[1], e[2], e[3], e[4], e[5], e[6]] as const));
+  }
+  return Object.freeze(out);
 };
 const readKeysBody = (raw: unknown) => {
   if (!isRec(raw)) return undefined;
@@ -529,10 +597,25 @@ const readPullChunks = (raw: unknown) => {
       typeof c["complete"] !== "boolean"
     )
       return undefined;
+    const anchorPrefix =
+      Object.hasOwn(c, "anchorPrefix") && c["anchorPrefix"] !== undefined
+        ? c["anchorPrefix"]
+        : undefined;
+    const anchorIdx = readOptCount(c, "anchorIdx");
+    const slot = readOptCount(c, "slot");
+    if (
+      (anchorPrefix !== undefined && typeof anchorPrefix !== "string") ||
+      anchorIdx === null ||
+      slot === null
+    )
+      return undefined;
     out.push(
       Object.freeze({
         index: c["index"],
         id: c["id"],
+        ...(anchorPrefix === undefined ? {} : { anchorPrefix }),
+        ...(anchorIdx === undefined ? {} : { anchorIdx }),
+        ...(slot === undefined ? {} : { slot }),
         order: c["order"],
         revision: c["revision"],
         role: c["role"],
@@ -577,11 +660,15 @@ const readReducerOutput = (phase: HistoryReducerReq["phase"], out: unknown): unk
   }
   if (phase === "items") {
     const itemKeys = readStrList(out["itemKeys"]);
+    const itemPool = readOptStrList(out, "itemPool");
+    const itemRefs = readOptCompactRefList(out, "itemRefs");
     const done = readOptBool(out, "done");
-    if (!itemKeys || done === null) return undefined;
+    if (!itemKeys || itemPool === null || itemRefs === null || done === null) return undefined;
     return Object.freeze({
       phase: "items",
       itemKeys,
+      ...(itemPool === undefined ? {} : { itemPool }),
+      ...(itemRefs === undefined ? {} : { itemRefs }),
       ...(done === undefined ? {} : { done }),
     });
   }
@@ -605,8 +692,12 @@ const readReducerOutput = (phase: HistoryReducerReq["phase"], out: unknown): unk
       Object.hasOwn(out, "itemDelta") && out["itemDelta"] !== undefined
         ? readItemMetaMap(out["itemDelta"])
         : undefined;
+    const deltaPool = readOptStrList(out, "deltaPool");
+    const itemDeltaCompact = readOptCompactMetaList(out, "itemDeltaCompact");
     if (
       !isSafeCount(hashedBytes) ||
+      deltaPool === null ||
+      itemDeltaCompact === null ||
       (Object.hasOwn(out, "seenDelta") && out["seenDelta"] !== undefined && !seenDelta) ||
       (Object.hasOwn(out, "aliasDelta") && out["aliasDelta"] !== undefined && !aliasDelta) ||
       (Object.hasOwn(out, "itemDelta") && out["itemDelta"] !== undefined && !itemDelta)
@@ -619,6 +710,8 @@ const readReducerOutput = (phase: HistoryReducerReq["phase"], out: unknown): unk
       ...(seenDelta === undefined ? {} : { seenDelta }),
       ...(aliasDelta === undefined ? {} : { aliasDelta }),
       ...(itemDelta === undefined ? {} : { itemDelta }),
+      ...(deltaPool === undefined ? {} : { deltaPool }),
+      ...(itemDeltaCompact === undefined ? {} : { itemDeltaCompact }),
     });
   }
   const line = out["line"];
@@ -626,6 +719,8 @@ const readReducerOutput = (phase: HistoryReducerReq["phase"], out: unknown): unk
   const seenDelta = readStrList(out["seenDelta"]);
   const aliasDelta = readStrMap(out["aliasDelta"]);
   const itemDelta = readItemMetaMap(out["itemDelta"]);
+  const deltaPool = readOptStrList(out, "deltaPool");
+  const itemDeltaCompact = readOptCompactMetaList(out, "itemDeltaCompact");
   const changes = readConversationChanges(out["changes"]);
   const hasHashed = Object.hasOwn(out, "hashedBytes") && out["hashedBytes"] !== undefined;
   const hasCount = Object.hasOwn(out, "changeCount") && out["changeCount"] !== undefined;
@@ -635,6 +730,8 @@ const readReducerOutput = (phase: HistoryReducerReq["phase"], out: unknown): unk
     !seenDelta ||
     !aliasDelta ||
     !itemDelta ||
+    deltaPool === null ||
+    itemDeltaCompact === null ||
     !changes ||
     (hasHashed && !isSafeCount(out["hashedBytes"])) ||
     (hasCount && !isSafeCount(out["changeCount"]))
@@ -649,6 +746,8 @@ const readReducerOutput = (phase: HistoryReducerReq["phase"], out: unknown): unk
     seenDelta,
     aliasDelta,
     itemDelta,
+    ...(deltaPool === undefined ? {} : { deltaPool }),
+    ...(itemDeltaCompact === undefined ? {} : { itemDeltaCompact }),
     changes,
     ...(typeof out["changeCount"] === "number" ? { changeCount: out["changeCount"] } : {}),
   });

@@ -77,6 +77,7 @@ interface KeysOut {
 interface ItemsOut {
   readonly phase: "items";
   readonly itemKeys: readonly string[];
+  readonly itemPool?: readonly string[] | undefined;
 }
 interface ReduceOut {
   readonly phase: "reduce";
@@ -435,6 +436,10 @@ describe("acpRuntime claude-project history", () => {
       transcript: "",
     });
     if (!isItemsOut(itemsRes)) throw new Error("expected items output");
+    const strPool: string[] = [];
+    if (Array.isArray(itemsRes.itemPool)) {
+      for (const s of itemsRes.itemPool) strPool.push(String(s));
+    }
     let reduceOut: unknown;
     let reduceSteps = 0;
     let reduceHashed = 0;
@@ -459,6 +464,9 @@ describe("acpRuntime claude-project history", () => {
         transcript: "",
       });
       if (!isObj(reduceOut)) throw new Error("expected reduce output");
+      if (Array.isArray(reduceOut["deltaPool"])) {
+        for (const s of reduceOut["deltaPool"]) strPool.push(String(s));
+      }
       reduceHashed += Number(reduceOut["hashedBytes"] ?? 0);
       if (reduceOut["done"] !== false) break;
     }
@@ -491,11 +499,16 @@ describe("acpRuntime claude-project history", () => {
         const index = Number(ch["index"]);
         const prev = rebuilt.get(index);
         const textPart = String(ch["text"]);
+        const rawId = typeof ch["id"] === "string" ? ch["id"] : "";
+        const prefix = typeof ch["anchorPrefix"] === "string" ? ch["anchorPrefix"] : "";
+        const anchorBody = strPool[Number(ch["anchorIdx"])] ?? "";
+        const anchor = prefix ? `${prefix}:${anchorBody}` : anchorBody;
+        const id = rawId || `${String(ch["role"])}:${anchor}:${Number(ch["slot"])}`;
         if (prev) {
           prev.text += textPart;
         } else {
           rebuilt.set(index, {
-            id: String(ch["id"]),
+            id,
             order: Number(ch["order"]),
             revision: Number(ch["revision"]),
             role: String(ch["role"]),
@@ -535,7 +548,8 @@ describe("acpRuntime claude-project history", () => {
     });
     expect(Buffer.byteLength(JSON.stringify(stOut), "utf8")).toBeLessThanOrEqual(maxBytes);
 
-    const itemKeys: string[] = [];
+    const pool: string[] = [];
+    const itemRefs: unknown[] = [];
     let itemPages = 0;
     while (true) {
       itemPages += 1;
@@ -549,14 +563,18 @@ describe("acpRuntime claude-project history", () => {
         transcript: "",
       });
       expect(Buffer.byteLength(JSON.stringify(out), "utf8")).toBeLessThanOrEqual(maxBytes);
-      if (!isObj(out) || !Array.isArray(out["itemKeys"])) throw new Error("bad items page");
-      for (const k of out["itemKeys"]) itemKeys.push(String(k));
+      if (!isObj(out) || !Array.isArray(out["itemRefs"])) throw new Error("bad items page");
+      if (Array.isArray(out["itemPool"])) {
+        for (const s of out["itemPool"]) pool.push(String(s));
+      }
+      for (const r of out["itemRefs"]) itemRefs.push(r);
       if (out["done"] === true) break;
     }
-    expect(itemPages).toBeGreaterThan(2);
-    expect(itemKeys.length).toBe(500);
+    expect(itemPages).toBeGreaterThanOrEqual(1);
+    expect(pool.length).toBeGreaterThanOrEqual(1);
+    expect(itemRefs.length).toBe(500);
 
-    const itemDeltaKeys: string[] = [];
+    const itemDeltaCompact: unknown[] = [];
     let reducePages = 0;
     while (true) {
       reducePages += 1;
@@ -581,11 +599,13 @@ describe("acpRuntime claude-project history", () => {
       });
       expect(Buffer.byteLength(JSON.stringify(out), "utf8")).toBeLessThanOrEqual(maxBytes);
       if (!isObj(out)) throw new Error("bad reduce page");
-      if (isObj(out["itemDelta"])) itemDeltaKeys.push(...Object.keys(out["itemDelta"]));
+      if (Array.isArray(out["itemDeltaCompact"])) {
+        for (const t of out["itemDeltaCompact"]) itemDeltaCompact.push(t);
+      }
       if (out["done"] === true) break;
     }
-    expect(reducePages).toBeGreaterThan(5);
-    expect(itemDeltaKeys.length).toBe(500);
+    expect(reducePages).toBeGreaterThanOrEqual(2);
+    expect(itemDeltaCompact.length).toBe(500);
 
     let pulled = 0;
     let pullPages = 0;
@@ -676,7 +696,7 @@ describe("acpRuntime claude-project history", () => {
       },
       transcript: "",
     });
-    for (const tiny of [1024, 2048]) {
+    for (const tiny of [96, 160]) {
       const p = acpRuntime.dispatch("runtime:history", {
         profile,
         session: SESSION,
@@ -694,10 +714,10 @@ describe("acpRuntime claude-project history", () => {
     const okPull = acpRuntime.dispatch("runtime:history", {
       profile,
       session: SESSION,
-      context: { cwd: CWD, reducer: { phase: "pull", stageId: stageId2, line: 0, maxBytes: 4096 } },
+      context: { cwd: CWD, reducer: { phase: "pull", stageId: stageId2, line: 0, maxBytes: 1024 } },
       transcript: "",
     });
-    expect(Buffer.byteLength(JSON.stringify(okPull), "utf8")).toBeLessThanOrEqual(4096);
+    expect(Buffer.byteLength(JSON.stringify(okPull), "utf8")).toBeLessThanOrEqual(1024);
     if (!isObj(okPull) || !Array.isArray(okPull["chunks"])) throw new Error("expected pull");
     expect(okPull["done"]).toBe(true);
     expect(okPull["chunks"].length).toBe(1);

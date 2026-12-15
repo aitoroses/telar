@@ -344,7 +344,9 @@ impl ConversationEndpoint {
             }
             self.next_id = self.next_id.saturating_add(1);
             let now = clock.now_utc_ms().as_i64();
-            self.peers.insert(self.next_id, Peer::new(io, now));
+            let mut peer = Peer::new(io, now);
+            peer.wire.owner_id = self.next_id;
+            self.peers.insert(self.next_id, peer);
         }
         accepted
     }
@@ -971,7 +973,10 @@ impl ConversationDriver for ConversationEndpoint {
         );
         work = work.saturating_add(self.pump(clock));
         self.reap();
-        work.saturating_add(self.source.service_cleanup(&active))
+        let live_peers: BTreeSet<u64> = self.peers.keys().copied().collect();
+        let drop_work = self.decoder.service_retired_drops(&live_peers);
+        work.saturating_add(drop_work)
+            .saturating_add(self.source.service_cleanup(&active))
     }
 }
 

@@ -557,13 +557,11 @@ impl JsPlugin {
             Err(err) => {
                 let err_room = max_reply_bytes.saturating_sub(prod.sink);
                 let err = bounded_json::bound_js_error_to(err, err_room);
-                let msg_bytes = bounded_json::error_message_bytes(&err);
-                prod.error_message = prod.error_message.max(msg_bytes);
+                if prod.converted_err == 0 {
+                    prod.error_message = bounded_json::error_message_bytes(&err);
+                }
                 self.last_production = prod;
-                let total = prod
-                    .sink
-                    .saturating_add(prod.converted_err.max(prod.error_message));
-                (accounted.max(total), Err(err))
+                (prod.total_produced(), Err(err))
             }
         }
     }
@@ -629,8 +627,8 @@ fn init_plugin_contexts(
     source: &str,
 ) -> Result<(), JsError> {
     let (saved, helpers) = context.with(|ctx| {
-        let ns = evaluate_module(&ctx, "plugin.js", source)?;
         let h = bounded_json::eval_helpers(&ctx)?;
+        let ns = evaluate_module(&ctx, "plugin.js", source)?;
         Ok((ns, h))
     })?;
     if rt.is_job_pending() {
@@ -900,16 +898,14 @@ fn invoke_call_bounded(
         Ok(ns) => ns,
         Err(err) => {
             let err = helpers.map_quick_err(ctx, &err, max_reply_bytes, &mut prod);
-            prod.error_message = bounded_json::error_message_bytes(&err);
-            return (prod.converted_err.max(prod.error_message), prod, Err(err));
+            return (prod.total_produced(), prod, Err(err));
         }
     };
     let raw: Value<'_> = match ns.get("call") {
         Ok(v) => v,
         Err(err) => {
             let err = helpers.map_quick_err(ctx, &err, max_reply_bytes, &mut prod);
-            prod.error_message = bounded_json::error_message_bytes(&err);
-            return (prod.converted_err.max(prod.error_message), prod, Err(err));
+            return (prod.total_produced(), prod, Err(err));
         }
     };
     let Some(func) = raw.into_function() else {
@@ -919,16 +915,14 @@ fn invoke_call_bounded(
         Ok(v) => v,
         Err(err) => {
             let err = helpers.map_quick_err(ctx, &err, max_reply_bytes, &mut prod);
-            prod.error_message = bounded_json::error_message_bytes(&err);
-            return (prod.converted_err.max(prod.error_message), prod, Err(err));
+            return (prod.total_produced(), prod, Err(err));
         }
     };
     let reply: Value<'_> = match func.call((arg,)) {
         Ok(v) => v,
         Err(err) => {
             let err = helpers.map_quick_err(ctx, &err, max_reply_bytes, &mut prod);
-            prod.error_message = bounded_json::error_message_bytes(&err);
-            return (prod.converted_err.max(prod.error_message), prod, Err(err));
+            return (prod.total_produced(), prod, Err(err));
         }
     };
     bounded_json::encode_js_value_bounded(ctx, &helpers, &reply, max_reply_bytes)
