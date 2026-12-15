@@ -327,53 +327,49 @@ impl Write for CappedWrite {
     }
 }
 
-fn call_frame_value(frame: &StdioFrame) -> Result<serde_json::Value, PluginError> {
-    match frame {
-        StdioFrame::Call {
-            id,
-            point,
-            args,
-            wrap,
-        } => {
-            let mut map = serde_json::Map::new();
-            map.insert(
-                String::from("type"),
-                serde_json::Value::String(String::from("call")),
-            );
-            map.insert(String::from("id"), serde_json::Value::String(id.clone()));
-            map.insert(
-                String::from("point"),
-                serde_json::Value::String(point.clone()),
-            );
-            if let Some(a) = args {
-                map.insert(String::from("args"), a.clone());
-            }
-            if let Some(w) = wrap {
-                map.insert(String::from("wrap"), serde_json::Value::Bool(*w));
-            }
-            Ok(serde_json::Value::Object(map))
-        }
-        StdioFrame::Declare { .. } | StdioFrame::Answer { .. } | StdioFrame::Error { .. } => {
-            Err(PluginError::InvalidAnswer {
-                message: String::from("bounded encode only accepts call frames"),
-            })
-        }
-    }
+#[derive(serde::Serialize)]
+struct CallWire<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: &'a str,
+    point: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    args: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wrap: Option<bool>,
 }
 
 fn encode_wire_frame_bounded(
     frame: &StdioFrame,
     max_bytes: usize,
 ) -> (usize, Result<String, PluginError>) {
-    let val = match call_frame_value(frame) {
-        Ok(v) => v,
-        Err(err) => return (0, Err(err)),
+    let wire = match frame {
+        StdioFrame::Call {
+            id,
+            point,
+            args,
+            wrap,
+        } => CallWire {
+            kind: "call",
+            id: id.as_str(),
+            point: point.as_str(),
+            args: args.as_ref(),
+            wrap: *wrap,
+        },
+        StdioFrame::Declare { .. } | StdioFrame::Answer { .. } | StdioFrame::Error { .. } => {
+            return (
+                0,
+                Err(PluginError::InvalidAnswer {
+                    message: String::from("bounded encode only accepts call frames"),
+                }),
+            );
+        }
     };
     let mut sink = CappedWrite {
         buf: Vec::with_capacity(max_bytes.min(4_096)),
         cap: max_bytes,
     };
-    match serde_json::to_writer(&mut sink, &val) {
+    match serde_json::to_writer(&mut sink, &wire) {
         Ok(()) => {
             let written = sink.buf.len();
             let line = String::from_utf8(sink.buf).map_err(|err| PluginError::InvalidAnswer {

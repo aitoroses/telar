@@ -579,11 +579,18 @@ fn json_char_escaped_len(ch: char) -> usize {
 }
 
 pub(super) fn json_str_utf8_bytes(s: &str) -> usize {
-    let mut bytes = 2_usize;
-    for ch in s.chars() {
-        bytes = bytes.saturating_add(json_char_escaped_len(ch));
+    let mut extra = 2_usize;
+    for &b in s.as_bytes() {
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            continue;
+        }
+        let add = match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 1,
+            _ => 5,
+        };
+        extra = extra.saturating_add(add);
     }
-    bytes
+    s.len().saturating_add(extra)
 }
 
 pub(super) fn json_value_utf8_bytes(v: &Value) -> usize {

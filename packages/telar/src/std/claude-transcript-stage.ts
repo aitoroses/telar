@@ -72,8 +72,11 @@ export const newDigest = (): DigestState => ({
 });
 
 const hex32 = (n: number) => (n >>> 0).toString(16).padStart(8, "0");
+const NON_PRINTABLE_ASCII = /[^\x20-\x7e]/;
+const NEEDS_JSON_SLOW = /[^\x20-\x7e]|["\\]/;
 
 export const hasLoneSurrogate = (s: string): boolean => {
+  if (!NON_PRINTABLE_ASCII.test(s)) return false;
   for (let i = 0; i < s.length; i += 1) {
     const c = s.charCodeAt(i);
     if (c >= 0xd800 && c <= 0xdbff) {
@@ -115,15 +118,18 @@ export const jsonCharBytes = (c: number, hasPair: boolean): number => {
 };
 
 export const utf8ByteLen = (s: string, start = 0, end: number = s.length): number => {
+  if (end <= start) return 0;
+  const sub = start === 0 && end === s.length ? s : s.slice(start, end);
+  if (!NON_PRINTABLE_ASCII.test(sub)) return sub.length;
   let bytes = 0;
-  for (let i = start; i < end; i += 1) {
-    const c = s.charCodeAt(i);
+  for (let i = 0; i < sub.length; i += 1) {
+    const c = sub.charCodeAt(i);
     const hasPair =
       c >= 0xd800 &&
       c <= 0xdbff &&
-      i + 1 < end &&
-      s.charCodeAt(i + 1) >= 0xdc00 &&
-      s.charCodeAt(i + 1) <= 0xdfff;
+      i + 1 < sub.length &&
+      sub.charCodeAt(i + 1) >= 0xdc00 &&
+      sub.charCodeAt(i + 1) <= 0xdfff;
     bytes += utf8CharBytes(c, hasPair);
     if (hasPair) i += 1;
   }
@@ -131,6 +137,7 @@ export const utf8ByteLen = (s: string, start = 0, end: number = s.length): numbe
 };
 
 export const jsonStrUtf8Bytes = (s: string): number => {
+  if (!NEEDS_JSON_SLOW.test(s)) return s.length + 2;
   let bytes = 2;
   for (let i = 0; i < s.length; i += 1) {
     const c = s.charCodeAt(i);
@@ -157,8 +164,9 @@ export const updateDigest = (
   s: string,
   start = 0,
   end: number = s.length,
+  knownBytes?: number,
 ): number => {
-  const bytes = utf8ByteLen(s, start, end);
+  const bytes = knownBytes ?? utf8ByteLen(s, start, end);
   notifyDigestObserver(bytes);
   let { h1, h2, h3, h4, len } = d;
   for (let idx = start; idx < end; idx += 1) {
@@ -189,7 +197,7 @@ export const updateDigestBounded = (
   if (bytes > allow.remaining) return undefined;
   allow.remaining -= bytes;
   allow.used += bytes;
-  return updateDigest(d, s, start, end);
+  return updateDigest(d, s, start, end, bytes);
 };
 
 export const finishDigest = (d: DigestState): string =>
@@ -206,6 +214,11 @@ export const sliceJsonBounded = (
   start: number,
   budget: number,
 ): { end: number; used: number } => {
+  if (budget <= 0 || start >= text.length) return { end: start, used: 0 };
+  const fastEnd = Math.min(text.length, start + budget);
+  if (!NEEDS_JSON_SLOW.test(text.slice(start, fastEnd))) {
+    return { end: fastEnd, used: fastEnd - start };
+  }
   let pos = start;
   let used = 0;
   while (pos < text.length) {
@@ -226,6 +239,9 @@ export const sliceJsonBounded = (
 };
 
 const sliceUtf8Bounded = (text: string, start: number, maxUtf8Bytes: number): number => {
+  if (maxUtf8Bytes <= 0 || start >= text.length) return start;
+  const fastEnd = Math.min(text.length, start + maxUtf8Bytes);
+  if (!NON_PRINTABLE_ASCII.test(text.slice(start, fastEnd))) return fastEnd;
   let pos = start;
   let used = 0;
   while (pos < text.length) {
@@ -376,11 +392,20 @@ export const feedStagedFragment = (
     used: 0,
   };
   let segStart = 0;
-  for (let i = 0; i < fragment.length; i += 1) {
-    const ch = fragment.charCodeAt(i);
+  while (segStart < fragment.length) {
+    const lf = fragment.indexOf("\n", segStart);
+    const cr = fragment.indexOf("\r", segStart);
+    const next = lf === -1 ? cr : cr === -1 ? lf : lf < cr ? lf : cr;
+    if (next === -1) break;
+    const ch = fragment.charCodeAt(next);
     if (ch === 0x0a) {
-      if (i > segStart) {
-        const piece = fragment.slice(segStart, i);
+      if (next > segStart) {
+        if (st.pendingCr) {
+          if (updateDigestBounded(st.curDigest, "\r", 0, 1, allow) === undefined) return undefined;
+          st.curLine += "\r";
+          st.pendingCr = false;
+        }
+        const piece = fragment.slice(segStart, next);
         if (updateDigestBounded(st.curDigest, piece, 0, piece.length, allow) === undefined)
           return undefined;
         st.curLine += piece;
@@ -389,7 +414,7 @@ export const feedStagedFragment = (
       st.rawLines.push({ text: st.curLine, replayKey: finishDigest(st.curDigest) });
       st.curLine = "";
       st.curDigest = newDigest();
-      segStart = i + 1;
+      segStart = next + 1;
       continue;
     }
     if (st.pendingCr) {
@@ -397,18 +422,21 @@ export const feedStagedFragment = (
       st.curLine += "\r";
       st.pendingCr = false;
     }
-    if (ch === 0x0d) {
-      if (i > segStart) {
-        const piece = fragment.slice(segStart, i);
-        if (updateDigestBounded(st.curDigest, piece, 0, piece.length, allow) === undefined)
-          return undefined;
-        st.curLine += piece;
-      }
-      st.pendingCr = true;
-      segStart = i + 1;
+    if (next > segStart) {
+      const piece = fragment.slice(segStart, next);
+      if (updateDigestBounded(st.curDigest, piece, 0, piece.length, allow) === undefined)
+        return undefined;
+      st.curLine += piece;
     }
+    st.pendingCr = true;
+    segStart = next + 1;
   }
   if (fragment.length > segStart) {
+    if (st.pendingCr) {
+      if (updateDigestBounded(st.curDigest, "\r", 0, 1, allow) === undefined) return undefined;
+      st.curLine += "\r";
+      st.pendingCr = false;
+    }
     const piece = fragment.slice(segStart);
     if (updateDigestBounded(st.curDigest, piece, 0, piece.length, allow) === undefined)
       return undefined;

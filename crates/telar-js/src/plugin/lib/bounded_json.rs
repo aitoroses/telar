@@ -61,30 +61,50 @@ impl CappedJsonSink {
             return Err(self.overflow());
         }
         self.write_raw(b"\"")?;
-        for ch in s.chars() {
-            self.write_escaped_char(ch)?;
+        let bytes = s.as_bytes();
+        let mut run_start = 0_usize;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b >= 0x20 && b != b'"' && b != b'\\' {
+                continue;
+            }
+            if idx > run_start
+                && let Some(chunk) = bytes.get(run_start..idx)
+            {
+                self.write_raw(chunk)?;
+            }
+            self.write_escaped_byte(b)?;
+            run_start = idx.saturating_add(1);
+        }
+        if run_start < bytes.len()
+            && let Some(tail) = bytes.get(run_start..)
+        {
+            self.write_raw(tail)?;
         }
         self.write_raw(b"\"")
     }
 
-    fn write_escaped_char(&mut self, ch: char) -> Result<(), JsError> {
-        match ch {
-            '"' => self.write_raw(b"\\\""),
-            '\\' => self.write_raw(b"\\\\"),
-            '\x08' => self.write_raw(b"\\b"),
-            '\x0c' => self.write_raw(b"\\f"),
-            '\n' => self.write_raw(b"\\n"),
-            '\r' => self.write_raw(b"\\r"),
-            '\t' => self.write_raw(b"\\t"),
-            c if u32::from(c) < 0x20 => {
-                let code = u32::from(c);
-                let escaped = format!("\\u{code:04x}");
-                self.write_raw(escaped.as_bytes())
-            }
+    fn write_escaped_byte(&mut self, b: u8) -> Result<(), JsError> {
+        match b {
+            b'"' => self.write_raw(b"\\\""),
+            b'\\' => self.write_raw(b"\\\\"),
+            0x08 => self.write_raw(b"\\b"),
+            0x0c => self.write_raw(b"\\f"),
+            b'\n' => self.write_raw(b"\\n"),
+            b'\r' => self.write_raw(b"\\r"),
+            b'\t' => self.write_raw(b"\\t"),
             c => {
-                let mut tmp = [0_u8; 4];
-                let encoded = c.encode_utf8(&mut tmp);
-                self.write_raw(encoded.as_bytes())
+                let hex = b"0123456789abcdef";
+                let hi = usize::from(c >> 4);
+                let lo = usize::from(c & 0x0f);
+                let buf = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    hex.get(hi).copied().unwrap_or(b'0'),
+                    hex.get(lo).copied().unwrap_or(b'0'),
+                ];
+                self.write_raw(&buf)
             }
         }
     }
