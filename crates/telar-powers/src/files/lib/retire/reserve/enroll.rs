@@ -357,8 +357,9 @@ where
     F: FnOnce(&[u8]) -> Checked<Vec<u8>>,
 {
     let Fresh { creation } = fresh;
+    bounded(expected_instance, MAX_INSTANCE)?;
     let (_base, root) = verify_state_root(state)?;
-    verify_creation_binding(&creation, expected_instance, &root)?;
+    verify_creation_binding(&creation, &creation.instance, &root)?;
     let ticket = creation.to_bytes();
     let readback = confirm(&ticket)?;
     if readback != ticket {
@@ -368,7 +369,7 @@ where
     }
     reach("creation-confirmed")?;
     let (base, root) = verify_state_root(state)?;
-    verify_creation_binding(&creation, expected_instance, &root)?;
+    verify_creation_binding(&creation, &creation.instance, &root)?;
     match mkdirat(&base, DIR, Mode::RWXU) {
         Ok(()) => initialize_fresh(state, base, root, &creation),
         Err(Errno::EXIST) => resume_existing(state, base, root, &creation),
