@@ -17,3 +17,7 @@ platform = 'cfg(target_os = "macos")'
 filter = "test(conversation_history_coalesces_pre_ack_writes_and_bounds_detached_checkpoints)"
 priority = 100
 threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+filter = "test(history_lf_boundary_3000_anchor_three_blocks_1048545_to_1048576)"
+priority = 100
