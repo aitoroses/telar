@@ -4,9 +4,9 @@ use super::{
     walk_existing_without_symlinks,
 };
 use core::fmt;
-use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(target_os = "linux", test))]
 use core::sync::atomic::AtomicU8;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use notify::event::{AccessKind, AccessMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
