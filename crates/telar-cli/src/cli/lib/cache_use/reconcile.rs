@@ -506,9 +506,17 @@ fn verify_no_surviving_or_retained(
     }
     for desc in &consumers.retained_descriptors {
         let same_launch = desc.launch_id.as_deref() == Some(evidence.launch_id.as_str());
-        let overlaps = row_witnesses
-            .iter()
-            .any(|rw| compare_witness_to_open_object(rw, desc.witness.as_ref()).may_overlap());
+        let overlaps = row_witnesses.iter().any(|rw| {
+            if desc.witness.is_none()
+                && let Some(live) = witness_absolute(&desc.path)
+                && live.leaf.is_some()
+                && live.complete_ancestry
+            {
+                compare_witness_to_prospective_path(rw, &desc.path).may_overlap()
+            } else {
+                compare_witness_to_open_object(rw, desc.witness.as_ref()).may_overlap()
+            }
+        });
         if same_launch || overlaps {
             return Err(DeferReason::RetainedDescriptor {
                 holder: desc.holder.clone(),
