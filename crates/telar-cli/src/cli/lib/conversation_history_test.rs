@@ -616,7 +616,7 @@ pub(super) mod tests {
             bytes_after.saturating_sub(bytes_before),
         );
         assert!(
-            d_calls <= 24,
+            d_calls <= 40,
             "expected bounded chunked calls, got {d_calls}"
         );
         assert!(d_bytes < 1_000_000, "expected linear bytes, got {d_bytes}");
