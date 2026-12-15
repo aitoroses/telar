@@ -8,6 +8,7 @@ use super::physical::{
     PhysicalWitness, compare_witness_to_open_object, compare_witness_to_prospective_path,
     witness_absolute, witness_covers_prior,
 };
+use super::types::PublisherEntry;
 use super::{
     AttemptEvidence, ChildRetainedObjects, DeferReason, ExitProof, ObservedConsumers,
     PendingResolution, PolicyOutcome, PublisherParticipation, PublisherState, SharedUseRequest,
@@ -461,18 +462,27 @@ fn verify_subject_cleared(
             }
             Ok(())
         }
-        Subject::Publisher(id) => {
-            let cleared = ctx.consumers.publishers.iter().any(|p| {
-                p.id == *id
-                    && p.participation == PublisherParticipation::Participates
-                    && p.state == PublisherState::Exited
-            });
-            if cleared {
-                Ok(())
-            } else {
-                Err(DeferReason::ActiveOwner(format!("publisher:{id}")))
-            }
+        Subject::Publisher(id) => verify_publisher_cleared(id, &ctx.consumers.publishers),
+    }
+}
+
+fn verify_publisher_cleared(id: &str, publishers: &[PublisherEntry]) -> Result<(), DeferReason> {
+    let mut saw_matching = false;
+    for entry in publishers {
+        if entry.id != id {
+            continue;
         }
+        saw_matching = true;
+        if entry.participation != PublisherParticipation::Participates
+            || entry.state != PublisherState::Exited
+        {
+            return Err(DeferReason::ActiveOwner(format!("publisher:{id}")));
+        }
+    }
+    if saw_matching {
+        Ok(())
+    } else {
+        Err(DeferReason::ActiveOwner(format!("publisher:{id}")))
     }
 }
 
@@ -546,18 +556,27 @@ fn verify_positive_exit_proof(
     consumers: &ObservedConsumers,
 ) -> Result<ExitProofKind, DeferReason> {
     let mut proven_paths = BTreeMap::new();
-    let mut any_ran = false;
+    let mut saw_nospawn = false;
+    let mut saw_ran = false;
     for proof in &consumers.exit_proofs {
-        if check_proof_identity(evidence, proof, &mut proven_paths)? == Some(ExitProofKind::Ran) {
-            any_ran = true;
+        match check_proof_identity(evidence, proof, &mut proven_paths)? {
+            Some(ExitProofKind::NoSpawnOnly) => saw_nospawn = true,
+            Some(ExitProofKind::Ran) => saw_ran = true,
+            None => {}
         }
+    }
+    if saw_nospawn && saw_ran {
+        return Err(DeferReason::AmbiguousBinding(format!(
+            "attempt {} has contradictory no-spawn and ran exit proofs",
+            evidence.attempt_id
+        )));
     }
     let all_covered = rows.iter().all(|r| {
         let key = (r.path.root.clone(), r.path.relative.clone());
         proven_paths.get(&key).copied() == Some(r.path.generation)
     });
     if all_covered {
-        Ok(if any_ran {
+        Ok(if saw_ran {
             ExitProofKind::Ran
         } else {
             ExitProofKind::NoSpawnOnly

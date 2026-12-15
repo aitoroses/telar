@@ -201,17 +201,21 @@ enum PersistedStage {
 pub(super) fn probe_proven_unmanaged(
     inst: &CheckedInstallation<'_>,
 ) -> Result<bool, PolicyOutcome> {
-    let state_power = open_state_power(inst)?;
+    inst.recheck()?;
+    let state_power = open_verified_state_power(inst)?;
     if probe_flag(&state_power, ENROLLMENT_DIR)?
         || probe_flag(&state_power, LEGACY_ENROLLMENT_FILE)?
     {
         return Ok(false);
     }
-    match Reservations::prepare(&state_power, inst.instance()) {
-        Ok(_fresh) => Ok(true),
-        Err(RetireError::Rejected(_)) => Ok(false),
-        Err(other) => Err(map_u1_reopen_err(other)),
-    }
+    let unmanaged = match Reservations::prepare(&state_power, inst.instance()) {
+        Ok(_fresh) => true,
+        Err(RetireError::Rejected(_)) => false,
+        Err(other) => return Err(map_u1_reopen_err(other)),
+    };
+    verify_state_power_identity(inst, &state_power)?;
+    inst.recheck()?;
+    Ok(unmanaged)
 }
 
 pub(super) fn load_under_exclusion(
@@ -670,6 +674,33 @@ fn probe_flag(state_power: &FilesPower, rel: &str) -> Result<bool, PolicyOutcome
         ))),
         Err(e) => Err(PolicyOutcome::Deferred(DeferReason::Io(e.to_string()))),
     }
+}
+
+fn open_verified_state_power(inst: &CheckedInstallation<'_>) -> Result<FilesPower, PolicyOutcome> {
+    let state_power = open_state_power(inst)?;
+    verify_state_power_identity(inst, &state_power)?;
+    Ok(state_power)
+}
+
+fn verify_state_power_identity(
+    inst: &CheckedInstallation<'_>,
+    state_power: &FilesPower,
+) -> Result<(), PolicyOutcome> {
+    let real = state_power
+        .real_path("")
+        .map_err(|e| store_mismatch(format!("state root unavailable: {e}")))?;
+    let ident = state_power
+        .file_identity("")
+        .map_err(|e| store_mismatch(format!("state root identity unavailable: {e}")))?;
+    let prov = inst.provenance();
+    if real != prov.state_root || ident.parts() != prov.state_ident {
+        return Err(store_mismatch(format!(
+            "state directory {} no longer matches checked installation root {}",
+            real.display(),
+            prov.state_root.display()
+        )));
+    }
+    Ok(())
 }
 
 fn open_state_power(inst: &CheckedInstallation<'_>) -> Result<FilesPower, PolicyOutcome> {

@@ -143,7 +143,10 @@ fn compare_target_with_live_object(
     {
         return PhysicalRelation::Overlap;
     }
-    if live.source != WitnessSource::OpenObject
+    if target.leaf.is_none()
+        || !target.complete_ancestry
+        || target.is_multi_link()
+        || live.source != WitnessSource::OpenObject
         || live.leaf.is_none()
         || !live.complete_ancestry
         || live.is_multi_link()

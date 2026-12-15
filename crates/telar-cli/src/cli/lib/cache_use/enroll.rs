@@ -124,6 +124,7 @@ impl CachePolicy<'_> {
     ) -> Result<EnrollPrep, PolicyOutcome> {
         self.inst.recheck()?;
         let snap = self.checked_snapshot(observer)?;
+        self.inst.recheck()?;
         require_clean_baseline(&snap).map_err(PolicyOutcome::Denied)?;
         let plan = self.plan_coverage(&snap, initial_targets, worker_outputs, (&[], &[]))?;
         if let Some(reason) = first_outstanding(&plan) {
@@ -153,6 +154,7 @@ impl CachePolicy<'_> {
     ) -> Result<(), PolicyOutcome> {
         self.inst.recheck()?;
         let snap = self.checked_snapshot(observer)?;
+        self.inst.recheck()?;
         if snap.revision != expected_rev {
             return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
                 String::from("observer revision changed during enrollment"),

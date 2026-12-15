@@ -5,8 +5,9 @@ mod tests {
         proof_nospawn, shared_paid_req, shared_req, target,
     };
     use super::super::{
-        ChildRetainedObjects, DeferReason, HandoffAction, ObservedConsumers, PhysicalWitness,
-        PolicyDecision, RetainedDescriptor, StaticObserver, SurvivingChild,
+        ChildRetainedObjects, DeferReason, ExitProof, HandoffAction, ObservedConsumers,
+        PhysicalWitness, PolicyDecision, PublisherEntry, PublisherParticipation, PublisherState,
+        RetainedDescriptor, SharedUseRequest, StaticObserver, Subject, SurvivingChild,
     };
     use std::fs::{self, File};
     use std::os::unix::fs::symlink;
@@ -323,5 +324,312 @@ mod tests {
             PolicyDecision::Admitted(())
         ));
         assert_eq!(fx.observe_ready().uses(), []);
+    }
+
+    #[test]
+    fn prospective_absent_target_created_moved_and_recreated_blocks_until_reader_closes() {
+        let mut fx = Fixture::new(
+            "cache-use-prospective-moved-a",
+            &[decl_shared("telar/a"), decl_shared("telar/b")],
+        );
+        let sid = fx.add_active_seat();
+        fx.create_tagged_dir("cache", "telar/b");
+        fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
+
+        let sreq = shared_req(
+            vec![target("telar/a"), target("telar/b")],
+            sid.as_str(),
+            "att-prosp-a",
+            "launch-prosp-a",
+        );
+        let permit = expect_admitted(
+            fx.policy()
+                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
+        );
+        let grant = permit.grant().to_owned();
+        drop(permit.associate().unwrap());
+
+        let dir_a = fx.create_tagged_dir("cache", "telar/a");
+        let moved_a = dir_a.parent().unwrap().join("a-moved");
+        let open_reader = File::open(dir_a.join("payload.bin")).unwrap();
+        fs::rename(&dir_a, &moved_a).unwrap();
+        fx.create_tagged_dir("cache", "telar/a");
+        let moved_payload = moved_a.join("payload.bin");
+        let witness = PhysicalWitness::from_power(
+            inspect_open_file_witness(&open_reader, Some(&moved_payload)).unwrap(),
+        );
+        assert_prospective_moved_blocks_then_clears(
+            &mut fx,
+            &grant,
+            (&moved_payload, witness),
+            open_reader,
+        );
+    }
+
+    fn assert_prospective_moved_blocks_then_clears(
+        fx: &mut Fixture,
+        grant: &str,
+        (moved_payload, witness): (&Path, PhysicalWitness),
+        open_reader: File,
+    ) {
+        let rev_before = fx.observe_ready().revision();
+        let make_obs = |fx: &Fixture, keep_reader: bool| {
+            let mut obs = fx.clean_consumers();
+            obs.exit_proofs.push(proof_exited(
+                "att-prosp-a",
+                "launch-prosp-a",
+                grant,
+                both_paths(fx, 0, 0),
+            ));
+            if keep_reader {
+                obs.retained_descriptors.push(RetainedDescriptor {
+                    holder: String::from("reader-on-moved-prospective-a"),
+                    launch_id: None,
+                    path: moved_payload.to_path_buf(),
+                    witness: Some(witness.clone()),
+                });
+            }
+            obs
+        };
+        let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-prosp-a");
+        let called = AtomicBool::new(false);
+        assert!(matches!(
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &StaticObserver(make_obs(fx, true)), |_| {
+                    called.store(true, Ordering::SeqCst);
+                    (HandoffAction::Abort, ())
+                }),
+            PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
+        ));
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(fx.observe_ready().uses().len(), 2);
+        assert_eq!(fx.observe_ready().revision(), rev_before);
+
+        fx.set_declarations(&[]);
+        let seen = expect_admitted(
+            fx.policy()
+                .reconcile(&[], &StaticObserver(make_obs(fx, true))),
+        );
+        assert_eq!(seen.uses().len(), 2);
+        assert_eq!(seen.revision(), rev_before);
+
+        drop(open_reader);
+        let cleared = expect_admitted(
+            fx.policy()
+                .reconcile(&[], &StaticObserver(make_obs(fx, false))),
+        );
+        assert_eq!(cleared.uses(), []);
+    }
+
+    #[test]
+    fn contradictory_publisher_active_and_exited_preserves_rows_in_both_orders() {
+        let mut fx = Fixture::new(
+            "cache-use-pub-contradict",
+            &[decl_shared("telar/a"), decl_shared("telar/b")],
+        );
+        let dir_a = fx.create_tagged_dir("cache", "telar/a");
+        let dir_b = fx.create_tagged_dir("cache", "telar/b");
+        fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
+
+        let preq = SharedUseRequest {
+            targets: vec![target("telar/a"), target("telar/b")],
+            subject: Subject::Publisher(String::from("pub-1")),
+            purpose: String::from("publish"),
+            attempt_id: String::from("att-pub-c"),
+            launch_id: String::from("launch-pub-c"),
+            paid_ordinal: None,
+            route: String::from("publisher/pub-1"),
+            worker_outputs: Vec::new(),
+        };
+        let permit = expect_admitted(
+            fx.policy()
+                .try_shared_use(&preq, &StaticObserver(fx.clean_consumers())),
+        );
+        let grant = permit.grant().to_owned();
+        drop(permit.associate().unwrap());
+
+        assert_contradictory_publisher_orders_preserve_then_clean_clears(
+            &mut fx,
+            &grant,
+            vec![dir_a, dir_b],
+        );
+    }
+
+    fn assert_contradictory_publisher_orders_preserve_then_clean_clears(
+        fx: &mut Fixture,
+        grant: &str,
+        dirs: Vec<PathBuf>,
+    ) {
+        let rev_before = fx.observe_ready().revision();
+        let active = PublisherEntry {
+            id: String::from("pub-1"),
+            participation: PublisherParticipation::Participates,
+            state: PublisherState::Active,
+            reachable_paths: dirs.clone(),
+        };
+        let exited = PublisherEntry {
+            id: String::from("pub-1"),
+            participation: PublisherParticipation::Participates,
+            state: PublisherState::Exited,
+            reachable_paths: dirs,
+        };
+        for pair in [
+            vec![active.clone(), exited.clone()],
+            vec![exited.clone(), active],
+        ] {
+            assert_publisher_pair_blocked(fx, grant, pair, rev_before);
+        }
+        let clean = make_pub_obs(fx, grant, vec![exited]);
+        let cleared = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(clean)));
+        assert_eq!(cleared.uses(), []);
+    }
+
+    fn make_pub_obs(fx: &Fixture, grant: &str, entries: Vec<PublisherEntry>) -> ObservedConsumers {
+        let mut obs = fx.clean_consumers();
+        obs.publishers = entries;
+        obs.exit_proofs.push(proof_exited(
+            "att-pub-c",
+            "launch-pub-c",
+            grant,
+            both_paths(fx, 0, 0),
+        ));
+        obs
+    }
+
+    fn assert_publisher_pair_blocked(
+        fx: &mut Fixture,
+        grant: &str,
+        pair: Vec<PublisherEntry>,
+        rev_before: u64,
+    ) {
+        let called = AtomicBool::new(false);
+        let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-pub-c");
+        assert!(matches!(
+            fx.policy().with_exclusive_handoff(
+                &hreq,
+                &StaticObserver(make_pub_obs(fx, grant, pair.clone())),
+                |_| {
+                    called.store(true, Ordering::SeqCst);
+                    (HandoffAction::Abort, ())
+                }
+            ),
+            PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
+        ));
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(fx.observe_ready().uses().len(), 2);
+        assert_eq!(fx.observe_ready().revision(), rev_before);
+
+        fx.set_declarations(&[]);
+        let seen = expect_admitted(
+            fx.policy()
+                .reconcile(&[], &StaticObserver(make_pub_obs(fx, grant, pair))),
+        );
+        assert_eq!(seen.uses().len(), 2);
+        assert_eq!(seen.revision(), rev_before);
+        fx.set_declarations(&[decl_shared("telar/a"), decl_shared("telar/b")]);
+    }
+
+    #[test]
+    fn contradictory_nospawn_and_ran_exit_proofs_preserve_rows_in_both_orders() {
+        let mut fx = Fixture::new(
+            "cache-use-proof-contradict",
+            &[decl_shared("telar/a"), decl_shared("telar/b")],
+        );
+        let sid = fx.add_active_seat();
+        fx.create_tagged_dir("cache", "telar/a");
+        fx.create_tagged_dir("cache", "telar/b");
+        fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
+
+        let sreq = shared_req(
+            vec![target("telar/a"), target("telar/b")],
+            sid.as_str(),
+            "att-mix-1",
+            "launch-mix-1",
+        );
+        let permit = expect_admitted(
+            fx.policy()
+                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
+        );
+        let grant = permit.grant().to_owned();
+        drop(permit.associate().unwrap());
+
+        assert_mixed_proofs_preserve_then_consistent_controls_clear(&mut fx, &sid, &grant);
+    }
+
+    fn assert_mixed_proofs_preserve_then_consistent_controls_clear(
+        fx: &mut Fixture,
+        sid: &SeatId,
+        grant: &str,
+    ) {
+        let rev_before = fx.observe_ready().revision();
+        let path_a = vec![((fx.root_str("cache"), String::from("telar/a")), 0)];
+        let path_b = vec![((fx.root_str("cache"), String::from("telar/b")), 0)];
+        let ns_a = proof_nospawn("att-mix-1", "launch-mix-1", grant, path_a.clone());
+        let ex_a = proof_exited("att-mix-1", "launch-mix-1", grant, path_a);
+        let ex_b = proof_exited("att-mix-1", "launch-mix-1", grant, path_b);
+        for mixed in [vec![ns_a.clone(), ex_b.clone()], vec![ex_b.clone(), ns_a]] {
+            assert_mixed_pair_blocked(fx, mixed, rev_before);
+        }
+
+        let mut consistent_ran = fx.clean_consumers();
+        consistent_ran.exit_proofs = vec![ex_a, ex_b];
+        let cleared = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(consistent_ran)));
+        assert_eq!(cleared.uses(), []);
+
+        let sreq2 = shared_req(
+            vec![target("telar/a"), target("telar/b")],
+            sid.as_str(),
+            "att-ns-perpath",
+            "launch-ns-perpath",
+        );
+        let permit2 = expect_admitted(
+            fx.policy()
+                .try_shared_use(&sreq2, &StaticObserver(fx.clean_consumers())),
+        );
+        let grant2 = permit2.grant().to_owned();
+        drop(permit2.associate().unwrap());
+        let mut consistent_ns = fx.clean_consumers();
+        consistent_ns.exit_proofs = vec![
+            proof_nospawn(
+                "att-ns-perpath",
+                "launch-ns-perpath",
+                &grant2,
+                vec![((fx.root_str("cache"), String::from("telar/a")), 0)],
+            ),
+            proof_nospawn(
+                "att-ns-perpath",
+                "launch-ns-perpath",
+                &grant2,
+                vec![((fx.root_str("cache"), String::from("telar/b")), 0)],
+            ),
+        ];
+        let cleared2 = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(consistent_ns)));
+        assert_eq!(cleared2.uses(), []);
+    }
+
+    fn assert_mixed_pair_blocked(fx: &mut Fixture, proofs: Vec<ExitProof>, rev_before: u64) {
+        let mut obs = fx.clean_consumers();
+        obs.exit_proofs = proofs.clone();
+        let called = AtomicBool::new(false);
+        let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-mix-1");
+        assert!(matches!(
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &StaticObserver(obs), |_| {
+                    called.store(true, Ordering::SeqCst);
+                    (HandoffAction::Abort, ())
+                }),
+            PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
+        ));
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(fx.observe_ready().uses().len(), 2);
+        assert_eq!(fx.observe_ready().revision(), rev_before);
+
+        fx.set_declarations(&[]);
+        let mut empty_obs = fx.clean_consumers();
+        empty_obs.exit_proofs = proofs;
+        let seen = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(empty_obs)));
+        assert_eq!(seen.uses().len(), 2);
+        assert_eq!(seen.revision(), rev_before);
+        fx.set_declarations(&[decl_shared("telar/a"), decl_shared("telar/b")]);
     }
 }

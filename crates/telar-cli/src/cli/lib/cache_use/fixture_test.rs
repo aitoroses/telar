@@ -188,20 +188,27 @@ pub(super) mod fixture {
         }
 
         pub(in super::super) fn reopen_engine(&self) -> Engine<SqliteTrailStore, ManualClock> {
-            let db = self
-                .home
-                .share_files()
-                .unwrap()
-                .open_existing_sqlite_rw("trail.sqlite")
-                .unwrap();
-            let trail = SqliteTrailStore::open_granted(db).unwrap();
-            Engine::open_existing(
-                trail,
-                ManualClock::new(TimestampMs::new(1_797_069_600_000)),
-                default_validators(),
-                (Box::new(default_evaluators()), |_| Ok(None)),
+            open_rw_engine_at(&self.home)
+        }
+
+        pub(in super::super) fn set_worker_profiles(&mut self, profiles: &Value) {
+            let raw = json!({
+                "name": self.home.name,
+                "seating": {
+                    "roles": {
+                        "worker": {
+                            "profiles": profiles
+                        }
+                    }
+                },
+                "disposableCaches": self.decl_entries
+            });
+            self.config = parse_host_config_from_value(
+                &raw,
+                self.config.spec.clone(),
+                self.checkout_dir.clone(),
             )
-            .unwrap()
+            .unwrap();
         }
 
         pub(in super::super) fn reopen_pool(&self) -> TurnPool {
@@ -544,6 +551,42 @@ pub(super) mod fixture {
             operation: op.to_owned(),
             worker_outputs: Vec::new(),
         }
+    }
+
+    pub(in super::super) fn open_rw_engine_at(
+        home: &InstallationHome,
+    ) -> Engine<SqliteTrailStore, ManualClock> {
+        let db = home
+            .share_files()
+            .unwrap()
+            .open_existing_sqlite_rw("trail.sqlite")
+            .unwrap();
+        let trail = SqliteTrailStore::open_granted(db).unwrap();
+        Engine::open_existing(
+            trail,
+            ManualClock::new(TimestampMs::new(1_797_069_600_000)),
+            default_validators(),
+            (Box::new(default_evaluators()), |_| Ok(None)),
+        )
+        .unwrap()
+    }
+
+    pub(in super::super) fn open_snapshot_engine_at(
+        home: &InstallationHome,
+    ) -> Engine<SqliteTrailStore, ManualClock> {
+        let db = home
+            .share_files()
+            .unwrap()
+            .open_existing_sqlite_snapshot("trail.sqlite")
+            .unwrap();
+        let trail = SqliteTrailStore::open_existing_granted(db).unwrap();
+        Engine::open_existing(
+            trail,
+            ManualClock::new(TimestampMs::new(1_797_069_600_000)),
+            default_validators(),
+            (Box::new(default_evaluators()), |_| Ok(None)),
+        )
+        .unwrap()
     }
 
     pub(in super::super) fn observe_count<F: Fn() -> ObservedConsumers>(f: F) -> FnObserver<F> {

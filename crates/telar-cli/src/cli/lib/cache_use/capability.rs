@@ -314,10 +314,7 @@ fn verify_trail(
             "opened trail specification disagrees with loaded host config",
         )));
     }
-    let (_version, durable_seq) = engine
-        .store()
-        .watch_state()
-        .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e.to_string())))?;
+    let durable_seq = read_live_durable_seq(share_power, &expected_path, expected_id)?;
     let applied_seq = engine.last_seq();
     if durable_seq != applied_seq {
         return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
@@ -325,6 +322,38 @@ fn verify_trail(
         )));
     }
     Ok((expected_path, expected_id, applied_seq))
+}
+
+fn read_live_durable_seq(
+    share_power: &FilesPower,
+    expected_path: &Path,
+    expected_id: FileIdentity,
+) -> Result<u64, PolicyOutcome> {
+    let live_db = share_power
+        .open_existing_sqlite("trail.sqlite")
+        .map_err(|e| match e {
+            FilesError::SymlinkRejected { .. } | FilesError::PathEscape { .. } => {
+                mismatch(format!("installation trail containment failed: {e}"))
+            }
+            other @ (FilesError::InvalidRoot { .. }
+            | FilesError::NotFound { .. }
+            | FilesError::Io { .. }
+            | FilesError::Sqlite { .. }) => {
+                PolicyOutcome::Deferred(DeferReason::Io(other.to_string()))
+            }
+        })?;
+    if live_db.opened_file() != Some((expected_path, expected_id)) {
+        return Err(mismatch(format!(
+            "live trail handle does not match installation trail {}",
+            expected_path.display()
+        )));
+    }
+    let live_store = SqliteTrailStore::open_existing_granted(live_db)
+        .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e.to_string())))?;
+    let (_version, durable_seq) = live_store
+        .watch_state()
+        .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e.to_string())))?;
+    Ok(durable_seq)
 }
 
 type GrantedRootInfo = (PathBuf, Option<(u64, u64)>);
@@ -417,29 +446,30 @@ fn compute_generation(
     (ids, trail_seq): ([FileIdentity; 5], u64),
     (granted_ident, subroot_idents): RootIdents<'_>,
 ) -> String {
-    let mut buf = String::new();
-    buf.push_str(instance);
-    buf.push('|');
-    buf.push_str(config.spec.cases().name());
-    buf.push('|');
-    buf.push_str(config.spec.version().spec_hash().as_str());
+    let mut buf = String::from("v2;");
+    push_str_framed(&mut buf, instance);
+    push_str_framed(&mut buf, config.spec.cases().name());
+    push_str_framed(&mut buf, config.spec.version().spec_hash().as_str());
     for id in ids {
         let (dev, ino) = id.parts();
-        push_pair(&mut buf, "|", dev, ino);
+        push_pair(&mut buf, "id:", dev, ino);
     }
-    buf.push_str("|seq:");
+    buf.push_str("seq:");
     buf.push_str(&trail_seq.to_string());
+    buf.push(';');
     if let Some((dev, ino)) = granted_ident {
-        push_pair(&mut buf, "|g:", dev, ino);
+        push_pair(&mut buf, "g1:", dev, ino);
+    } else {
+        buf.push_str("g0;");
     }
+    push_len(&mut buf, "sr:", subroot_idents.len());
     for (name, (dev, ino)) in subroot_idents {
-        buf.push_str("|sr:");
-        buf.push_str(name);
-        push_pair(&mut buf, ":", *dev, *ino);
+        push_str_framed(&mut buf, name);
+        push_pair(&mut buf, "", *dev, *ino);
     }
+    push_len(&mut buf, "dc:", config.disposable_caches.len());
     for decl in &config.disposable_caches {
-        buf.push('|');
-        buf.push_str(&decl.key());
+        push_str_framed(&mut buf, &decl.key());
     }
     push_shared_caches(&mut buf, &config.shared_caches);
     push_seating(&mut buf, &config.seating);
@@ -447,76 +477,83 @@ fn compute_generation(
 }
 
 fn push_shared_caches(buf: &mut String, shared_caches: &BTreeMap<String, SharedCacheConfig>) {
+    push_len(buf, "sc:", shared_caches.len());
     for (name, cfg) in shared_caches {
-        buf.push_str("|sc:");
-        buf.push_str(name);
-        buf.push(':');
+        push_str_framed(buf, name);
         buf.push_str(&cfg.max_bytes.to_string());
+        buf.push(';');
     }
 }
 
 fn push_seating(buf: &mut String, seating: &SeatingConfig) {
-    push_opt(buf, "|r:", seating.runner.as_deref());
-    push_opt(buf, "|os:", seating.on_stuck_role.as_deref());
-    buf.push_str("|wt:");
+    push_opt(buf, "r:", seating.runner.as_deref());
+    push_opt(buf, "os:", seating.on_stuck_role.as_deref());
+    buf.push_str("wt:");
     buf.push_str(&seating.wake_timeout_ms.to_string());
-    buf.push_str("|pt:");
+    buf.push_str(";pt:");
     buf.push_str(&seating.poll_timeout_ms.to_string());
-    push_exact_map(buf, "|so:", &seating.options);
+    buf.push(';');
+    push_exact_map(buf, "so:", &seating.options);
+    push_len(buf, "roles:", seating.roles.len());
     for (role, rc) in &seating.roles {
         push_role_seating(buf, role, rc);
     }
 }
 
 fn push_role_seating(buf: &mut String, role: &str, rc: &RoleSeatingConfig) {
-    buf.push_str("|role:");
-    buf.push_str(role);
+    push_str_framed(buf, role);
     buf.push_str(match rc.mode {
-        SeatingMode::Auto => ":auto",
-        SeatingMode::Manual => ":manual",
+        SeatingMode::Auto => "auto;",
+        SeatingMode::Manual => "manual;",
     });
-    push_opt(buf, ":r=", rc.runner.as_deref());
-    push_opt(buf, ":m=", rc.machine.as_deref());
-    push_opt(buf, ":ph=", rc.profile_hook.as_deref());
-    push_opt(buf, ":rm=", rc.run_mode.as_deref());
-    push_opt(buf, ":sf=", rc.surface.as_deref());
-    push_opt(buf, ":os=", rc.on_stuck_role.as_deref());
-    buf.push_str(if rc.profile_list { ":pl=1" } else { ":pl=0" });
-    push_exact_map(buf, ":ro=", &rc.options);
+    push_opt(buf, "r:", rc.runner.as_deref());
+    push_opt(buf, "m:", rc.machine.as_deref());
+    push_opt(buf, "ph:", rc.profile_hook.as_deref());
+    push_opt(buf, "rm:", rc.run_mode.as_deref());
+    push_opt(buf, "sf:", rc.surface.as_deref());
+    push_opt(buf, "os:", rc.on_stuck_role.as_deref());
+    buf.push_str(if rc.profile_list { "pl:1;" } else { "pl:0;" });
+    push_exact_map(buf, "ro:", &rc.options);
+    push_len(buf, "profiles:", rc.profiles.len());
     for prof in &rc.profiles {
         push_profile(buf, prof);
     }
 }
 
 fn push_profile(buf: &mut String, prof: &ProfileConfig) {
-    buf.push_str("|p:");
-    buf.push_str(&prof.runtime);
-    buf.push('@');
-    buf.push_str(&prof.account);
-    push_opt(buf, ":g=", prof.group.as_deref());
-    push_exact_map(buf, ":c=", &prof.cfg);
+    push_str_framed(buf, &prof.runtime);
+    push_str_framed(buf, &prof.account);
+    push_opt(buf, "g:", prof.group.as_deref());
+    push_exact_map(buf, "c:", &prof.cfg);
+}
+
+fn push_str_framed(buf: &mut String, text: &str) {
+    buf.push_str(&text.len().to_string());
+    buf.push(':');
+    buf.push_str(text);
+    buf.push(';');
+}
+
+fn push_len(buf: &mut String, tag: &str, count: usize) {
+    buf.push_str(tag);
+    buf.push_str(&count.to_string());
+    buf.push(':');
 }
 
 fn push_opt(buf: &mut String, prefix: &str, val: Option<&str>) {
     buf.push_str(prefix);
     if let Some(text) = val {
-        buf.push('1');
-        buf.push(':');
-        buf.push_str(&text.len().to_string());
-        buf.push(':');
-        buf.push_str(text);
+        buf.push_str("1:");
+        push_str_framed(buf, text);
     } else {
-        buf.push('0');
+        buf.push_str("0;");
     }
 }
 
 fn push_exact_map(buf: &mut String, prefix: &str, map: &BTreeMap<String, ExactJson>) {
-    buf.push_str(prefix);
+    push_len(buf, prefix, map.len());
     for (k, v) in map {
-        buf.push_str(&k.len().to_string());
-        buf.push(':');
-        buf.push_str(k);
-        buf.push('=');
+        push_str_framed(buf, k);
         push_exact_json(buf, v);
         buf.push(';');
     }
@@ -524,31 +561,24 @@ fn push_exact_map(buf: &mut String, prefix: &str, map: &BTreeMap<String, ExactJs
 
 fn push_exact_json(buf: &mut String, val: &ExactJson) {
     match val {
-        ExactJson::Null => buf.push('n'),
-        ExactJson::Bool(b) => buf.push(if *b { 't' } else { 'f' }),
+        ExactJson::Null => buf.push_str("n;"),
+        ExactJson::Bool(b) => buf.push_str(if *b { "t;" } else { "f;" }),
         ExactJson::Number(num) => {
             buf.push('d');
-            buf.push_str(num.as_str());
-            buf.push(';');
+            push_str_framed(buf, num.as_str());
         }
         ExactJson::String(s) => {
             buf.push('s');
-            buf.push_str(&s.len().to_string());
-            buf.push(':');
-            buf.push_str(s);
+            push_str_framed(buf, s);
         }
         ExactJson::Array(items) => {
-            buf.push('[');
+            push_len(buf, "a:", items.len());
             for item in items {
                 push_exact_json(buf, item);
-                buf.push(',');
             }
-            buf.push(']');
         }
         ExactJson::Object(map) => {
-            buf.push('{');
-            push_exact_map(buf, "", map);
-            buf.push('}');
+            push_exact_map(buf, "o:", map);
         }
     }
 }
@@ -558,6 +588,7 @@ fn push_pair(buf: &mut String, prefix: &str, dev: u64, ino: u64) {
     buf.push_str(&dev.to_string());
     buf.push(':');
     buf.push_str(&ino.to_string());
+    buf.push(';');
 }
 
 const fn mismatch(detail: String) -> PolicyOutcome {

@@ -6,11 +6,13 @@ mod tests {
     use super::super::super::release::CachePolicy as ReleaseCachePolicy;
     use super::super::super::seat_state::guard_seat_in;
     use super::super::fixture_test::fixture::{
-        Fixture, handoff_req, observe_count, shared_req, target,
+        Fixture, decl_shared, expect_admitted, handoff_req, observe_count, shared_req, target,
     };
-    use super::super::{DeferReason, EnrollOutcome, HandoffAction, PolicyDecision};
+    use super::super::{
+        DeferReason, DenyReason, EnrollOutcome, HandoffAction, PolicyDecision, StaticObserver,
+    };
     use std::fs;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
     use std::thread;
 
@@ -85,7 +87,7 @@ mod tests {
             fs::set_permissions(&meta_file, fs::Permissions::from_mode(0o600)).unwrap();
         }
 
-        let obs = super::super::StaticObserver(fx.clean_consumers());
+        let obs = StaticObserver(fx.clean_consumers());
         assert!(matches!(
             fx.policy().check_empty_transition(),
             PolicyDecision::Deferred(DeferReason::EnrolledStateChanged(_))
@@ -104,14 +106,14 @@ mod tests {
     fn empty_declaration_missing_u2_metadata_over_established_u1_store_defers_via_prepare() {
         let mut fx = Fixture::new(
             "cache-use-empty-missing-u2-over-u1",
-            &[super::super::fixture_test::fixture::decl_shared("telar/a")],
+            &[decl_shared("telar/a")],
         );
         fx.create_tagged_dir("cache", "telar/a");
         fx.enroll_clean(&[target("telar/a")]);
         fs::remove_dir_all(fx.home.state_dir.join("cache-use")).unwrap();
         fx.set_declarations(&[]);
 
-        let obs = super::super::StaticObserver(fx.clean_consumers());
+        let obs = StaticObserver(fx.clean_consumers());
         assert!(matches!(
             fx.policy().check_empty_transition(),
             PolicyDecision::Deferred(DeferReason::EnrolledStateChanged(_))
@@ -191,5 +193,63 @@ mod tests {
 
         sweep_ended_seats(&fx.engine, &fx.home, (&fx.pool, false, &mut err)).unwrap();
         assert!(!root.root.exists());
+    }
+
+    #[test]
+    fn empty_transition_rejects_substituted_state_directory_after_policy_construction() {
+        let mut fx = Fixture::new(
+            "cache-use-subst-state-dir",
+            &[decl_shared("telar/a"), decl_shared("telar/b")],
+        );
+        let sid = fx.add_active_seat();
+        fx.create_tagged_dir("cache", "telar/a");
+        fx.create_tagged_dir("cache", "telar/b");
+        fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
+
+        let sreq = shared_req(
+            vec![target("telar/a"), target("telar/b")],
+            sid.as_str(),
+            "att-subst-state",
+            "launch-subst-state",
+        );
+        let permit = expect_admitted(
+            fx.policy()
+                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
+        );
+        drop(permit.associate().unwrap());
+        let rev_before = fx.observe_ready().revision();
+
+        fx.set_declarations(&[]);
+        let pinned_policy = fx.policy();
+        let pinned_obs = StaticObserver(fx.clean_consumers());
+
+        let moved_state = fx.home.state_dir.parent().unwrap().join("state-orig");
+        fs::rename(&fx.home.state_dir, &moved_state).unwrap();
+        fs::create_dir_all(&fx.home.state_dir).unwrap();
+
+        let called = AtomicBool::new(false);
+        let hreq = handoff_req(vec![target("telar/a")], "op-subst-state");
+        assert!(matches!(
+            pinned_policy.check_empty_transition(),
+            PolicyDecision::Denied(DenyReason::StoreMismatch(_))
+        ));
+        assert!(matches!(
+            pinned_policy.reconcile(&[], &pinned_obs),
+            PolicyDecision::Denied(DenyReason::StoreMismatch(_))
+        ));
+        assert!(matches!(
+            pinned_policy.with_exclusive_handoff(&hreq, &pinned_obs, |_| {
+                called.store(true, Ordering::SeqCst);
+                (HandoffAction::Abort, ())
+            }),
+            PolicyDecision::Denied(DenyReason::StoreMismatch(_))
+        ));
+        assert!(!called.load(Ordering::SeqCst));
+
+        fs::remove_dir_all(&fx.home.state_dir).unwrap();
+        fs::rename(&moved_state, &fx.home.state_dir).unwrap();
+        let restored = fx.observe_ready();
+        assert_eq!(restored.uses().len(), 2);
+        assert_eq!(restored.revision(), rev_before);
     }
 }

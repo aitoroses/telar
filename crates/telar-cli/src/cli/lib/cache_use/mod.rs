@@ -36,10 +36,11 @@ use self::coverage::{
     seat_routes_provably_disjoint, subject_label,
 };
 use self::guard::{
-    ActivePathToken, OrderedSeatGuards, add_subject_seat, check_acquired_generations,
-    check_shared_preconditions, collect_path_keys_and_witnesses, extract_attempt_grant,
-    finish_handoff, first_outstanding, map_acquire_error, next_two_revisions, observe_store,
-    unwind_handoff, unwind_shared, verify_handoff_delta, verify_shared_delta,
+    ActivePathToken, OrderedSeatGuards, PathKeysAndWitnesses, add_subject_seat,
+    check_acquired_generations, check_shared_preconditions, collect_path_keys_and_witnesses,
+    extract_attempt_grant, finish_handoff, first_outstanding, map_acquire_error,
+    next_two_revisions, observe_store, unwind_handoff, unwind_shared, verify_handoff_delta,
+    verify_shared_delta,
 };
 #[cfg(test)]
 pub(super) use self::permit::AssociatedUsePermit;
@@ -223,6 +224,7 @@ impl<'a> CachePolicy<'a> {
         let seat_guards = OrderedSeatGuards::try_acquire(&self.inst.home().state_dir, &seats)?;
         self.inst.recheck()?;
         let consumers_2 = self.checked_snapshot(observer)?;
+        self.inst.recheck()?;
         if let Some(reason) = &consumers_2.unknown_reach {
             return Err(PolicyOutcome::Denied(DenyReason::UnknownReach(
                 reason.clone(),
@@ -354,7 +356,6 @@ impl<'a> CachePolicy<'a> {
     ) -> Result<ReservedUsePermit, PolicyOutcome> {
         match self.revalidate_after_shared_acquire(&ready.reservations, observer, check) {
             Ok(acquired) => {
-                let (path_keys, witnesses) = collect_path_keys_and_witnesses(&check.plan.targets);
                 let evidence = AttemptEvidence::for_request(
                     check.req,
                     (
@@ -362,7 +363,7 @@ impl<'a> CachePolicy<'a> {
                         ready.receipt.digest().to_owned(),
                         acquired.grant,
                     ),
-                    (path_keys, witnesses),
+                    acquired.keys_and_witnesses,
                     &acquired.paths,
                 );
                 drop(seat_guards);
@@ -657,6 +658,7 @@ impl<'a> CachePolicy<'a> {
     ) -> Result<(ObservedConsumers, Observed), PolicyOutcome> {
         self.inst.recheck()?;
         let snap_2 = self.checked_snapshot(observer)?;
+        self.inst.recheck()?;
         let seen_2 = observe_store(reservations)?;
         if snap_2.revision != pinned.obs_rev || seen_2.revision() != pinned.store_rev {
             return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
@@ -686,6 +688,7 @@ impl<'a> CachePolicy<'a> {
     ) -> Result<SharedAcquired, PolicyOutcome> {
         self.inst.recheck()?;
         let snap_3 = self.checked_snapshot(observer)?;
+        self.inst.recheck()?;
         if snap_3.revision != check.expected_obs_rev {
             return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
                 String::from("new user or revision arrived during shared path acquisition"),
@@ -714,7 +717,13 @@ impl<'a> CachePolicy<'a> {
                 String::from("new seat user appeared under path protection"),
             )));
         }
-        Ok(SharedAcquired { paths, grant })
+        check_acquired_generations(&plan_3.targets, &paths)?;
+        let keys_and_witnesses = collect_path_keys_and_witnesses(&plan_3.targets);
+        Ok(SharedAcquired {
+            paths,
+            grant,
+            keys_and_witnesses,
+        })
     }
 
     fn revalidate_after_handoff_acquire(
@@ -725,6 +734,7 @@ impl<'a> CachePolicy<'a> {
     ) -> Result<Vec<ReservedPath>, PolicyOutcome> {
         self.inst.recheck()?;
         let snap_3 = self.checked_snapshot(observer)?;
+        self.inst.recheck()?;
         if snap_3.revision != check.expected_obs_rev {
             return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
                 String::from("new user or revision arrived during handoff acquisition"),
@@ -863,6 +873,7 @@ impl<'a> CachePolicy<'a> {
 struct SharedAcquired {
     paths: Vec<ReservedPath>,
     grant: String,
+    keys_and_witnesses: PathKeysAndWitnesses,
 }
 
 struct SharedPrep {
