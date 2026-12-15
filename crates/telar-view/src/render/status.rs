@@ -1,3 +1,5 @@
+use super::status_summary as summary;
+
 use super::lib::{Line, Span, Style, duration, format_bytes, format_exact_bytes, is_http_url};
 use crate::doc::{
     DiskLowerBoundDoc, DiskUsageDoc, LowerBoundOverBudget, StatusActionableDoc, StatusDiskDoc,
@@ -6,10 +8,26 @@ use crate::doc::{
 };
 use crate::layout::{Layout, Toggle};
 
-const GROUP_LABEL_WIDTH: usize = 12;
+pub(super) const GROUP_LABEL_WIDTH: usize = 12;
 
 #[must_use]
 pub fn status(doc: &StatusDoc, layout: &Layout) -> Vec<Line> {
+    render_status(doc, layout, Detail::AllCases)
+}
+
+#[must_use]
+pub fn status_summary(doc: &StatusDoc, layout: &Layout) -> Vec<Line> {
+    render_status(doc, layout, Detail::Summary)
+}
+
+#[derive(Clone, Copy)]
+enum Detail {
+    Summary,
+    AllCases,
+}
+
+fn render_status(doc: &StatusDoc, layout: &Layout, detail: Detail) -> Vec<Line> {
+    let compact = matches!(detail, Detail::Summary);
     let mut lines = Vec::new();
     for (idx, inst) in doc.instances.iter().enumerate() {
         if idx > 0 {
@@ -25,9 +43,22 @@ pub fn status(doc: &StatusDoc, layout: &Layout) -> Vec<Line> {
     }
     render_stuck_group(&doc.stuck, &mut lines);
     render_actionable_group("running", "/running", &doc.running, &mut lines);
-    render_waiting_group(&doc.waiting, &mut lines);
-    if !doc.idle.is_empty() {
+    let collapsed = compact && summary::render_waiting(doc, &mut lines);
+    if !collapsed {
+        render_waiting_group(&doc.waiting, &mut lines);
+    }
+    let count_idle = compact && doc.idle.len() > 1;
+    if count_idle {
+        lines.push(summary::count_line("idle", doc.idle.len()));
+    } else if !doc.idle.is_empty() {
         render_idle_group(&doc.idle, &mut lines);
+    }
+    if collapsed || count_idle {
+        lines.push(vec![Span::label(if doc.multi_instance {
+            "details: telar status --all --all-cases"
+        } else {
+            "details: telar status --all-cases"
+        })]);
     }
     if let Some(since) = &doc.since {
         lines.push(Vec::new());
@@ -604,7 +635,12 @@ fn empty_group_line(label: &str) -> Line {
     ]
 }
 
-fn push_case_id_spans(instance: Option<&str>, case: &str, ptr_base: &str, spans: &mut Line) {
+pub(super) fn push_case_id_spans(
+    instance: Option<&str>,
+    case: &str,
+    ptr_base: &str,
+    spans: &mut Line,
+) {
     if let Some(inst) = instance {
         spans.push(sourced(
             inst.to_owned(),
@@ -767,25 +803,29 @@ fn render_waiting_group(items: &[StatusWaitingDoc], lines: &mut Vec<Line>) {
     }
     lines.push(vec![Span::label("waiting")]);
     for (idx, item) in items.iter().enumerate() {
-        let base = format!("/waiting/{idx}");
-        let mut spans = vec![Span::gap(2)];
-        push_case_id_spans(item.instance.as_deref(), &item.case, &base, &mut spans);
-        spans.extend([
-            Span::gap(2),
-            sourced(item.title.clone(), Style::Plain, format!("{base}/title")),
-            Span::gap(2),
-            sourced(
-                item.missing.clone(),
-                Style::Plain,
-                format!("{base}/missing"),
-            ),
-            Span::gap(1),
-            Span::label("·"),
-            Span::gap(1),
-            sourced(duration(item.age_ms), Style::Dim, format!("{base}/ageMs")),
-        ]);
-        lines.push(spans);
+        lines.push(waiting_line(idx, item));
     }
+}
+
+pub(super) fn waiting_line(idx: usize, item: &StatusWaitingDoc) -> Line {
+    let base = format!("/waiting/{idx}");
+    let mut spans = vec![Span::gap(2)];
+    push_case_id_spans(item.instance.as_deref(), &item.case, &base, &mut spans);
+    spans.extend([
+        Span::gap(2),
+        sourced(item.title.clone(), Style::Plain, format!("{base}/title")),
+        Span::gap(2),
+        sourced(
+            item.missing.clone(),
+            Style::Plain,
+            format!("{base}/missing"),
+        ),
+        Span::gap(1),
+        Span::label("·"),
+        Span::gap(1),
+        sourced(duration(item.age_ms), Style::Dim, format!("{base}/ageMs")),
+    ]);
+    spans
 }
 
 fn render_idle_group(items: &[StatusIdleDoc], lines: &mut Vec<Line>) {

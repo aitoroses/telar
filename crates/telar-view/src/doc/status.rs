@@ -342,6 +342,8 @@ pub struct StatusStuckDoc {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusWaitingDoc {
+    #[serde(skip)]
+    pub targets: Vec<String>,
     pub case: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,

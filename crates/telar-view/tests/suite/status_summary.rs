@@ -1,0 +1,123 @@
+#[cfg(test)]
+mod tests {
+    use crate::both_ways::tests::{both_ways_status, layout_80, sample_status_inputs};
+    use telar_core::world::TimestampMs;
+    use telar_view::build::{StatusCaseKind, StatusInputs, status};
+    use telar_view::render;
+
+    fn fixture() -> StatusInputs {
+        let mut inputs = sample_status_inputs(TimestampMs::new(1_796_800_000_000));
+        inputs.multi_instance = false;
+        inputs
+    }
+
+    fn wait(inputs: &mut StatusInputs, id: &str, targets: &[&str]) {
+        let cases = &mut inputs.instances[0].cases;
+        let mut row = cases[3].clone();
+        id.clone_into(&mut row.case);
+        row.title = format!("Work {id}");
+        row.kind = StatusCaseKind::Waiting {
+            missing: format!("waiting on {}", targets.join(", ")),
+            targets: targets.iter().map(|id| (*id).to_owned()).collect(),
+        };
+        cases.push(row);
+    }
+
+    fn summary(inputs: &StatusInputs) -> String {
+        render::plain(&render::status_summary(
+            &status(inputs),
+            &layout_80(inputs.now),
+        ))
+    }
+
+    #[test]
+    fn shared_paths_count_once_and_keep_actionable_rows() {
+        let mut inputs = fixture();
+        wait(&mut inputs, "c-000006", &["c-000003"]);
+        wait(&mut inputs, "c-000007", &["c-000003"]);
+        wait(&mut inputs, "c-000008", &["c-000007", "c-000006"]);
+        wait(&mut inputs, "c-000009", &["c-000008", "c-000002"]);
+        wait(&mut inputs, "c-000010", &["c-000009"]);
+        wait(&mut inputs, "c-000011", &["c-000001"]);
+        wait(&mut inputs, "c-000012", &["c-000011"]);
+        let text = summary(&inputs);
+        for expected in [
+            "8 cases",
+            "3 cases depend on c-000003",
+            "2 cases depend on c-000002 + c-000003",
+            "2 cases depend on c-000001 (your turn #1)",
+            "waiting for slot build (2/2)",
+            "Approve release for production?",
+            "ended idle without acting",
+            "Build feature",
+            "Idle room",
+            "details: telar status --all-cases",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert_eq!(text.matches("cases depend on").count(), 3);
+        assert!(!text.contains("Work c-"));
+        let doc = status(&inputs);
+        let lines = render::status(&doc, &layout_80(inputs.now));
+        both_ways_status(&doc, &lines, inputs.now).unwrap();
+        assert_eq!(render::plain(&lines).matches("Work c-").count(), 7);
+    }
+
+    #[test]
+    fn cycles_unknowns_partial_resolution_and_singletons_stay_detailed() {
+        let mut inputs = fixture();
+        wait(&mut inputs, "c-000006", &["c-000007"]);
+        wait(&mut inputs, "c-000007", &["c-000006"]);
+        wait(&mut inputs, "c-000008", &["c-000007", "c-000003"]);
+        wait(&mut inputs, "c-000009", &["c-000003", "c-000099"]);
+        wait(&mut inputs, "c-000010", &["c-000003"]);
+        wait(&mut inputs, "c-000011", &["c-000005"]);
+        wait(&mut inputs, "c-000012", &["c-000004"]);
+        let text = summary(&inputs);
+        assert_eq!(
+            text,
+            render::plain(&render::status(&status(&inputs), &layout_80(inputs.now)))
+        );
+        assert_eq!(text.matches("Work c-").count(), 7);
+    }
+
+    #[test]
+    fn a_wide_group_keeps_every_wait_instead_of_truncating_prerequisites() {
+        let mut inputs = fixture();
+        let cases = &mut inputs.instances[0].cases;
+        for id in ["c-000006", "c-000007"] {
+            let mut active = cases[2].clone();
+            id.clone_into(&mut active.case);
+            cases.push(active);
+        }
+        let roots = ["c-000001", "c-000002", "c-000003", "c-000006", "c-000007"];
+        wait(&mut inputs, "c-000008", &roots);
+        wait(&mut inputs, "c-000009", &["c-000008"]);
+        let text = summary(&inputs);
+        assert_eq!(text.matches("Work c-").count(), 2);
+        assert!(!text.contains("cases depend on"));
+    }
+
+    #[test]
+    fn independent_instances_do_not_share_roots_or_counts() {
+        let mut inputs = fixture();
+        inputs.multi_instance = true;
+        wait(&mut inputs, "c-000006", &["c-000003"]);
+        wait(&mut inputs, "c-000007", &["c-000006"]);
+        let mut other = inputs.instances[0].clone();
+        other.name = String::from("other");
+        for case in &mut other.cases {
+            case.instance.clone_from(&other.name);
+        }
+        inputs.instances.push(other);
+        let text = summary(&inputs);
+        assert!(text.contains("2 cases depend on other/c-000003"), "{text}");
+        assert_eq!(text.matches("2 cases depend on").count(), 2);
+        assert!(text.contains("idle        2 cases"));
+        assert!(text.contains("details: telar status --all --all-cases"));
+        inputs.instances[1].cases.remove(2);
+        let partial = summary(&inputs);
+        assert_eq!(partial.matches("2 cases depend on").count(), 1);
+        assert_eq!(partial.matches("Work c-").count(), 2);
+    }
+}
