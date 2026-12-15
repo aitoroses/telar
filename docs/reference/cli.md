@@ -206,7 +206,7 @@ Runs one installation continuously or one pass with `--once`, after it registers
 ### `telar status`
 
 ```sh
-telar status [--all] [--since <dur|date>] [--check] [--watch] [--json]
+telar status [--all] [--all-cases] [--since <dur|date>] [--check] [--watch] [--json]
 telar [-i <instance>] status --surface <id> [--watch]
 ```
 
@@ -223,11 +223,19 @@ stuck
   c-000005  Ship release  merge-requested · waits on github.merged {"repo":"api"}: no pull request · 4m
 running
   c-000003  Build feature  open · worker · 4m
-waiting
-  c-000004  Queued work  waiting on c-000003 (open) · 2m
+waiting     9 cases
+  6 cases depend on c-000003
+  2 cases depend on c-000003 + c-000005
+  c-000004  Queued work  waiting for slot build (2/2) · 2m
+idle        3 cases
+details: telar status --all-cases
 
 next: telar case <id>
 ```
+
+The text summary counts each waiting case once. In this example, eight cases depend on other cases and one needs a free slot. Follow a listed prerequisite with `telar case <id>`. Use `telar status --all-cases` to see each case, its immediate wait and its age. Add `--all` to inspect every instance.
+
+In both one-shot and `--watch` output, two or more cases form a group when their case dependencies lead to the same set of up to four running cases, stuck cases or questions in the same instance. A question number refers to its position under `your turn`. Checks, messages, retry notes, mixed waits, cycles and incomplete chains keep their own lines. Multiple idle cases appear as a count. JSON always includes the full lists.
 
 Each status document carries:
 
@@ -247,7 +255,7 @@ Each status document carries:
 
 `--surface <id>` prints one instance's inbox as the installation's [surface plugin](runners.md#surface-plugins) `<id>` projects it ([ADR 0079](../adr/0079-telar-status-surface-prints-one-instance-inbox-through-a-surface-plugin.md)). It is an Operator mode:
 
-- It resolves exactly one instance by the normal rules and keeps it for the whole command. It never falls back to `--all`: with no instance chosen it refuses with `NO_INSTANCE`, and its fix never suggests `--all`: an unregistered or ambiguous configuration directory gets `Pass -i <instance>, run telar use <instance>, or register this directory's instance with telar check.` It cannot be combined with `--all`, `--json`, `--since` or `--check` (a usage error, exit `2`), and any `TELAR_SEAT` refuses with `STATUS_NEEDS_HOST`, even with `-i` or a `view: "all"` seat.
+- It resolves exactly one instance by the normal rules and keeps it for the whole command. It never falls back to `--all`: with no instance chosen it refuses with `NO_INSTANCE`, and its fix never suggests `--all`: an unregistered or ambiguous configuration directory gets `Pass -i <instance>, run telar use <instance>, or register this directory's instance with telar check.` It cannot be combined with `--all`, `--all-cases`, `--json`, `--since` or `--check` (a usage error, exit `2`), and any `TELAR_SEAT` refuses with `STATUS_NEEDS_HOST`, even with `-i` or a `view: "all"` seat.
 - It builds the instance's `telar.status/2` document, loads the locked installation read-only (no lock, cache, release download or trail write), admits the surface with its `surfaces` cfg from `telar.config.ts` (or `{}`), and calls `surface:inbox` once with `{ surface, cfg, status }`. The surface gets no seat, no powers and no other instance's data. Every installation has `telar.std/surface/terminal/1`.
 - It prints a heading line, then one row per item in the order the surface returns them, or `Inbox empty`. An open question row starts with its fact id, which [`telar reply`](#telar-reply) takes. Control characters (CR, LF, ESC, DEL, C1) in any field, and in any refusal this mode prints, appear as visible escapes such as `\u{1b}`.
 - `--watch` redraws on the same trail and state changes as `telar status --watch`, only when the projected items change. A refresh that fails prints the refusal and exits `1`.

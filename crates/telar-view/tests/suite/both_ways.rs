@@ -3160,9 +3160,7 @@ pub(crate) mod tests {
             sample_case(
                 ("c-000004", "outcome", "shaped", "Queued slice"),
                 ago(180_000),
-                StatusCaseKind::Waiting {
-                    missing: String::from("waiting for slot build (2/2)"),
-                },
+                StatusCaseKind::waiting(String::from("waiting for slot build (2/2)")),
             ),
             sample_case(
                 ("c-000005", "chat", "open", "Idle room"),
@@ -4229,9 +4227,7 @@ pub(crate) mod tests {
                 w,
                 "c-000004",
                 None,
-                StatusCaseKind::Waiting {
-                    missing: String::from("waiting on check ci.green"),
-                },
+                StatusCaseKind::waiting(String::from("waiting on check ci.green")),
             ),
             parity_status_input(
                 w,

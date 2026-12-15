@@ -483,22 +483,14 @@ export const call = demo.call;
     }
 
     fn status_specs() -> [StatusCmd; 2] {
-        [
-            StatusCmd {
-                scope: StatusScope::Single,
-                since_raw: Some(String::from("24h")),
-                check: CheckMode::Normal,
-                watch: WatchMode::Once,
-                format: Format::Json,
-            },
-            StatusCmd {
-                scope: StatusScope::Single,
-                since_raw: Some(String::from("24h")),
-                check: CheckMode::Normal,
-                watch: WatchMode::Once,
-                format: Format::Text,
-            },
-        ]
+        [Format::Json, Format::Text].map(|format| StatusCmd {
+            scope: StatusScope::Single,
+            all_cases: false,
+            since_raw: Some(String::from("24h")),
+            check: CheckMode::Normal,
+            watch: WatchMode::Once,
+            format,
+        })
     }
 
     fn assert_delta_replay(root: &Path, home: &InstallationHome, saved_ckpt: &[u8]) {

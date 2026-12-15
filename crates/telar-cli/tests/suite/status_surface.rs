@@ -334,6 +334,7 @@ export const { declare, call } = NAME;
         for flags in [
             &["--json"][..],
             &["--all"],
+            &["--all-cases"],
             &["--since", "1h"],
             &["--check"],
         ] {

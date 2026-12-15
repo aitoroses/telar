@@ -16,10 +16,7 @@ use super::plugins::InstallationSource;
 use super::refusal::cli_refusal;
 use super::seat_hold::{held_seat_docs, seat_case_id};
 use super::seat_identity::{is_manual_seat, merged_seat_holder};
-use super::show::{
-    StuckDetail, append_missing_note, stranded_map_with_detail, transient_retry_note,
-    waiting_check_note,
-};
+use super::show::{StuckDetail, stranded_map_with_detail};
 use super::status_surface::status_needs_host;
 use super::watch::{
     StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, WatchTarget, open_watcher,
@@ -29,7 +26,7 @@ use super::your_turn::your_turn_case_kind;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::Path;
-use telar_core::case::{CasePhase, CaseProgress, Engine, MissingNeed, Refusal};
+use telar_core::case::{CasePhase, CaseProgress, Engine, Refusal};
 use telar_core::protocol::{CaseId, RoleName, data_map_to_value};
 use telar_core::seat::SeatId;
 use telar_core::world::{ManualClock, TimestampMs};
@@ -41,7 +38,7 @@ use telar_std::host::{
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{
     StatusCaseInput, StatusCaseKind, StatusInputs, StatusInstanceInput, StatusSinceInput,
-    case_title_with_spec, format_missing_need_with, parse_since, status,
+    case_title_with_spec, parse_since, status,
 };
 use telar_view::doc::{
     StatusCheckDoc, StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusHeldDoc,
@@ -50,7 +47,7 @@ use telar_view::doc::{
 };
 use telar_view::render;
 
-type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
+pub(super) type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
 
 const STOPPED_HOST_HINT: &str = "No telar host is running. Start it with `telar host`, or run it under launchd, systemd, or cron (see docs/reference/host.md).";
 const STALE_PASS_MS: i64 = 300_000;
@@ -70,6 +67,7 @@ pub(super) enum CheckMode {
 
 #[derive(Clone)]
 pub(super) struct StatusCmd {
+    pub all_cases: bool,
     pub scope: StatusScope,
     pub since_raw: Option<String>,
     pub check: CheckMode,
@@ -145,6 +143,7 @@ pub(super) fn cmd_bare<O: Write, E: Write>(
         Err(refusal) => return streams.refused(&refusal),
     };
     let cmd = StatusCmd {
+        all_cases: false,
         scope,
         since_raw: None,
         check: CheckMode::Normal,
@@ -171,7 +170,7 @@ pub(super) fn cmd_status<O: Write, E: Write>(
         Ok(doc) => doc,
         Err(refusal) => return streams.refused(&refusal),
     };
-    emit_status(&doc, cmd.format, now, cli_env, streams.out)?;
+    emit_status(&doc, cmd, now, cli_env, streams.out)?;
     if cmd.check == CheckMode::Check && has_check_failure(&doc) {
         return Ok(ExitCode::from(1));
     }
@@ -217,6 +216,7 @@ pub fn watch_status_with_source<S: WatchSource, O: Write, E: Write>(
 ) -> io::Result<ExitCode> {
     let cli_env = env.into_cli_env();
     let cmd = StatusCmd {
+        all_cases: false,
         scope: StatusScope::Single,
         since_raw: None,
         check: CheckMode::Normal,
@@ -249,7 +249,7 @@ fn render_status_frame<E: Write>(
     };
     let key = status_key(&doc)?;
     let mut output = Vec::new();
-    emit_status(&doc, cmd.format, now, cli_env, &mut output)?;
+    emit_status(&doc, cmd, now, cli_env, &mut output)?;
     Ok(Ok(WatchFrame {
         key,
         output,
@@ -958,12 +958,10 @@ fn classify_for_status(
         CaseStatus::Running(a) => StatusCaseKind::Running {
             roles: a.roles.iter().map(|r| r.as_str().to_owned()).collect(),
         },
-        CaseStatus::Waiting { missing, .. } => StatusCaseKind::Waiting {
-            missing: format_waiting_missing(engine, cid, &missing, maps.waiting, maps.transient),
-        },
-        CaseStatus::Unread { reads, .. } => StatusCaseKind::Waiting {
-            missing: pending_reads_summary(&reads),
-        },
+        CaseStatus::Waiting { missing, .. } => {
+            super::status_waiting::classify(engine, cid, &missing, maps.waiting, maps.transient)
+        }
+        CaseStatus::Unread { reads, .. } => StatusCaseKind::waiting(pending_reads_summary(&reads)),
         CaseStatus::Idle { .. } => StatusCaseKind::Idle,
         CaseStatus::Stuck {
             role,
@@ -978,21 +976,6 @@ fn classify_for_status(
         },
     };
     (kind, running_turn_started_at)
-}
-
-fn format_waiting_missing(
-    engine: &TrailEngine,
-    cid: &CaseId,
-    missing: &MissingNeed,
-    waiting: &WaitingCheckMap,
-    transient: &BTreeMap<String, ErrorRecord>,
-) -> String {
-    let mut text = format_missing_need_with(missing, |id| engine.snapshot(id), None);
-    let wait_note = waiting_check_note(engine, cid, waiting);
-    append_missing_note(&mut text, wait_note.as_deref());
-    let retry_note = transient_retry_note(engine, cid, transient);
-    append_missing_note(&mut text, retry_note.as_deref());
-    text
 }
 
 fn case_seat_statuses<'a>(
@@ -1227,17 +1210,21 @@ fn has_check_failure(doc: &StatusDoc) -> bool {
 
 fn emit_status<O: Write>(
     doc: &StatusDoc,
-    format: Format,
+    cmd: &StatusCmd,
     now: TimestampMs,
     cli_env: &CliEnv,
     out: &mut O,
 ) -> io::Result<()> {
-    if format == Format::Json {
+    if cmd.format == Format::Json {
         let text = render::json(doc).map_err(io::Error::other)?;
         writeln!(out, "{text}")?;
         return Ok(());
     }
     let lay = layout(&cli_env.terminal, now);
-    let lines = render::status(doc, &lay);
+    let lines = if cmd.all_cases {
+        render::status(doc, &lay)
+    } else {
+        render::status_summary(doc, &lay)
+    };
     emit(&lines, &cli_env.terminal, out)
 }

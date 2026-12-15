@@ -190,11 +190,13 @@ pub(super) enum Verb {
     },
     #[command(
         about = "Case-centred status: your turn, stuck, running, and waiting cases",
-        after_help = "Examples:\n  telar status\n  telar status --all\n  telar status --since 1d\n  telar status --check\n  telar status --json\n  telar status --surface telar.std/surface/terminal/1 --watch"
+        after_help = "Examples:\n  telar status\n  telar status --all-cases\n  telar status --all\n  telar status --since 1d\n  telar status --check\n  telar status --json\n  telar status --surface telar.std/surface/terminal/1 --watch"
     )]
     Status {
         #[arg(long, help = "Show every registered instance")]
         all: bool,
+        #[arg(long, help = "Expand all waiting and idle cases in text output")]
+        all_cases: bool,
         #[arg(
             long,
             value_name = "DURATION|DATE",
@@ -214,7 +216,7 @@ pub(super) enum Verb {
             long,
             value_name = "ID",
             value_parser = clap::builder::NonEmptyStringValueParser::new(),
-            conflicts_with_all = ["all", "since", "check", "json"],
+            conflicts_with_all = ["all", "all_cases", "since", "check", "json"],
             help = "Print one instance's inbox as the installation's surface ID projects it"
         )]
         surface: Option<String>,

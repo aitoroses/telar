@@ -4,6 +4,8 @@
 
 Amended. User, 2026-11-29. Built verb by verb; until each lands, `telar --help` and skills/telar describe the verbs the binary has.
 
+[ADR 0091](0091-status-summarizes-dependent-cases.md) amends the default status text and adds `--all-cases` for the complete list.
+
 ## Decision
 
 The context comes from `telar.config.ts` in the working directory, the installation's home, and `TELAR_SEAT`. No verb takes a flag for the trail, the spec, the installation or a plugin.
