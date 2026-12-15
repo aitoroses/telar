@@ -11,3 +11,8 @@ threads-required = "num-test-threads"
 
 [profile.formal]
 slow-timeout = { period = "60s" }
+
+[[profile.default.overrides]]
+filter = "test(reserve_before_produce_numeric_and_throwing_getter)"
+priority = 100
+threads-required = "num-test-threads"
