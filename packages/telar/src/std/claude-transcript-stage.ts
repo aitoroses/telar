@@ -130,7 +130,10 @@ export const updateDigest = (
   d.h3 = h3;
   d.h4 = h4;
   d.len = len;
-  return utf8ByteLen(s, start, end);
+  const bytes = utf8ByteLen(s, start, end);
+  const obs: unknown = Reflect.get(globalThis, "__telar_observe_digest");
+  if (typeof obs === "function") Reflect.apply(obs, undefined, [bytes]);
+  return bytes;
 };
 
 export const finishDigest = (d: DigestState): string =>

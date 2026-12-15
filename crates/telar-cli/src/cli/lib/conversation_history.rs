@@ -12,6 +12,8 @@ use super::draft::OpenedTrail;
 use super::home::InstallationHome;
 use super::runner_impl::{InstallationWorld, RunnerRegistry};
 use core::mem;
+#[cfg(test)]
+use core::sync::atomic::Ordering;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -237,6 +239,13 @@ impl NativeHistory {
     #[cfg(test)]
     pub(super) fn retained_js_bytes(&self) -> usize {
         self.stages.retained_js_bytes()
+    }
+
+    #[cfg(test)]
+    pub(super) fn inject_dirty_for_test(&self, binding: &Binding) {
+        if let Some(s) = self.streams.get(&stream_key(binding)) {
+            s.injected_dirty.store(true, Ordering::Release);
+        }
     }
 
     #[cfg(test)]

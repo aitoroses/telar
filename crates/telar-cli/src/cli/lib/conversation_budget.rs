@@ -102,6 +102,7 @@ pub(super) mod observe {
         pub(in super::super) bridge_req: usize,
         pub(in super::super) bridge_resp: usize,
         pub(in super::super) js_digest: usize,
+        pub(in super::super) js_source_digest: usize,
         pub(in super::super) upserts_queued: usize,
         pub(in super::super) upsert_bytes_queued: usize,
     }
@@ -202,6 +203,12 @@ pub(super) mod observe {
     pub(in super::super) fn record_js_digest(bytes: usize) {
         if bytes > 0 {
             record(|o| o.js_digest = o.js_digest.saturating_add(bytes));
+        }
+    }
+
+    pub(in super::super) fn record_js_source_digest(bytes: usize) {
+        if bytes > 0 {
+            record(|o| o.js_source_digest = o.js_source_digest.saturating_add(bytes));
         }
     }
 

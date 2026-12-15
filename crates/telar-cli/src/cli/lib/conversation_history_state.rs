@@ -17,6 +17,8 @@ use super::conversation_page_writer::{
 };
 use super::runner_impl::InstallationWorld;
 use core::mem;
+#[cfg(test)]
+use core::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
@@ -150,6 +152,8 @@ pub(super) struct Stream {
     pub(super) epoch: String,
     pub(super) at: Transcript,
     pub(super) watch: Option<FileDirty>,
+    #[cfg(test)]
+    pub(super) injected_dirty: AtomicBool,
     pub(super) file_id: FileIdentity,
     pub(super) validated_stamp: FileStamp,
     pub(super) committed_end: u64,
@@ -197,6 +201,8 @@ impl Stream {
             epoch,
             at,
             watch: Some(watch),
+            #[cfg(test)]
+            injected_dirty: AtomicBool::new(false),
             file_id: stamp.id(),
             validated_stamp: stamp,
             committed_end: 0,
@@ -774,6 +780,14 @@ impl Stream {
         Some(())
     }
 
+    pub(super) fn take_dirty(&self) -> bool {
+        #[cfg(test)]
+        if self.injected_dirty.swap(false, Ordering::AcqRel) {
+            return true;
+        }
+        self.watch.as_ref().is_some_and(FileDirty::take)
+    }
+
     pub(super) fn step_tail(
         &mut self,
         world: &mut InstallationWorld,
@@ -805,7 +819,7 @@ impl Stream {
         if self.recheck_incomplete == IncompleteRecheck::Pending {
             return self.consume_verified_uncommitted(world, budget, metrics);
         }
-        let woke = self.watch.as_ref().is_some_and(FileDirty::take);
+        let woke = self.take_dirty();
         self.idle = self.idle.saturating_add(1);
         let draining = self.validated_stamp.size() > self.known_end()
             || self.tail_spill.is_some()

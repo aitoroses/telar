@@ -26,6 +26,12 @@ mod configuration;
 mod context;
 mod conversation_admit;
 mod conversation_auth;
+#[cfg(test)]
+mod conversation_bridge_capture_test;
+#[cfg(test)]
+mod conversation_bridge_progress_test;
+#[cfg(test)]
+mod conversation_bridge_wire_test;
 mod conversation_budget;
 mod conversation_delivery;
 #[cfg(test)]
