@@ -514,17 +514,29 @@ fn push_role_seating(buf: &mut String, role: &str, rc: &RoleSeatingConfig) {
     push_opt(buf, "os:", rc.on_stuck_role.as_deref());
     buf.push_str(if rc.profile_list { "pl:1;" } else { "pl:0;" });
     push_exact_map(buf, "ro:", &rc.options);
-    push_len(buf, "profiles:", rc.profiles.len());
     for prof in &rc.profiles {
         push_profile(buf, prof);
     }
 }
 
 fn push_profile(buf: &mut String, prof: &ProfileConfig) {
-    push_str_framed(buf, &prof.runtime);
-    push_str_framed(buf, &prof.account);
-    push_opt(buf, "g:", prof.group.as_deref());
-    push_exact_map(buf, "c:", &prof.cfg);
+    buf.push_str("|p:");
+    buf.push_str(&prof.runtime);
+    buf.push('@');
+    buf.push_str(&prof.account);
+    buf.push_str(":g=");
+    if let Some(text) = prof.group.as_deref() {
+        buf.push_str("1:");
+        push_str_framed(buf, text);
+    } else {
+        buf.push('0');
+    }
+    buf.push_str(":c=");
+    for (k, v) in &prof.cfg {
+        push_str_framed(buf, k);
+        push_exact_json(buf, v);
+        buf.push(';');
+    }
 }
 
 fn push_str_framed(buf: &mut String, text: &str) {
