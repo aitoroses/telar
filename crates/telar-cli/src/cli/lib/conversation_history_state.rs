@@ -916,6 +916,16 @@ impl Stream {
             self.log.push_back((id, order));
             self.pending.push_back((self.cursor(self.sent), item));
         }
+        #[cfg(test)]
+        {
+            use super::conversation_history_stage::{QUEUE_PEAK, payload};
+            let bytes = self
+                .pending
+                .iter()
+                .map(|(_, item)| payload(item))
+                .sum::<usize>();
+            QUEUE_PEAK.set(bytes.max(QUEUE_PEAK.get()));
+        }
         self.log.drain(..self.log.len().saturating_sub(MAX_LOG));
         self.prefix_hasher = cl.new_hasher;
         self.committed_end = cl.new_end;

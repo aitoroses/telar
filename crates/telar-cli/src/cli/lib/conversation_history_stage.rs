@@ -109,6 +109,22 @@ pub(super) struct ReducedChunk {
 
 pub(super) type CommittedChunk = (ChunkLines, Vec<Value>);
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static PULL_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static COMMIT_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static QUEUE_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn payload(item: &Value) -> usize {
+    ["id", "text"]
+        .iter()
+        .filter_map(|k| item[*k].as_str())
+        .map(str::len)
+        .sum()
+}
+
 impl ReducedChunk {
     pub(super) fn commit_index(mut self, index: &mut HistoryIndex) -> Option<CommittedChunk> {
         resolve_compact_item_deltas(
@@ -116,6 +132,19 @@ impl ReducedChunk {
             self.item_delta_compact,
             &mut self.item_delta,
         )?;
+        #[cfg(test)]
+        {
+            let bytes = self
+                .item_delta
+                .iter()
+                .map(|(key, meta)| {
+                    key.len()
+                        .saturating_add(meta.hash.len())
+                        .saturating_add(meta.owner.len())
+                })
+                .sum::<usize>();
+            COMMIT_PEAK.set(bytes.max(COMMIT_PEAK.get()));
+        }
         index.apply_validated(
             (self.next_line, self.next_order),
             self.seen_delta,
@@ -875,6 +904,8 @@ pub(super) fn finalize_pulled_items(
             "text": b.text,
         }));
     }
+    #[cfg(test)]
+    PULL_PEAK.set(out.iter().map(payload).sum::<usize>().max(PULL_PEAK.get()));
     Some(out)
 }
 

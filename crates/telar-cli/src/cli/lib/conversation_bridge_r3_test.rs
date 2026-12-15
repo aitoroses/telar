@@ -252,6 +252,45 @@ mod tests {
     }
 
     #[test]
+    fn allocation_site_pull_is_compact() {
+        use super::super::conversation_history_stage::PULL_PEAK as PEAK;
+        PEAK.set(0);
+        history_bridge_wire_r3_near_limit_500_block_row_open_rev_reconnect();
+        let bytes = PEAK.get();
+        assert!(bytes > 0, "missing pull observation");
+        assert!(
+            bytes <= 1_400_000,
+            "pull held {bytes} payload bytes at allocation"
+        );
+    }
+
+    #[test]
+    fn allocation_site_commit_is_compact() {
+        use super::super::conversation_history_stage::COMMIT_PEAK as PEAK;
+        PEAK.set(0);
+        history_bridge_wire_r3_near_limit_500_block_row_open_rev_reconnect();
+        let bytes = PEAK.get();
+        assert!(bytes > 0, "missing commit observation");
+        assert!(
+            bytes <= 1_400_000,
+            "commit held {bytes} payload bytes at allocation"
+        );
+    }
+
+    #[test]
+    fn allocation_site_queue_is_compact() {
+        use super::super::conversation_history_stage::QUEUE_PEAK as PEAK;
+        PEAK.set(0);
+        history_bridge_wire_r3_near_limit_500_block_row_open_rev_reconnect();
+        let bytes = PEAK.get();
+        assert!(bytes > 0, "missing queue observation");
+        assert!(
+            bytes <= 1_400_000,
+            "queue held {bytes} payload bytes at allocation"
+        );
+    }
+
+    #[test]
     fn history_bridge_wire_r3_near_limit_500_block_row_open_rev_reconnect() {
         let uuid = "字".repeat(1_000);
         let row1 = near_limit_500_row("__CWD__", &uuid, "a");
