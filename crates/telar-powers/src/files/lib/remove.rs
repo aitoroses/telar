@@ -45,6 +45,43 @@ pub(super) fn check_contained_subroot_prefix(
     Ok(())
 }
 
+pub(super) fn check_contained_entry(root: &Path, relative: &str) -> Result<(), FilesError> {
+    let parts = parse_prefix_parts(relative)?;
+    let Some(root_fd) = open_root_no_follow(root)? else {
+        return Ok(());
+    };
+    let Some((leaf, parents)) = parts.split_last() else {
+        return Ok(());
+    };
+    let Some(parent_fd) = walk_chain(root_fd, parents, relative, StepKind::Child)? else {
+        return Ok(());
+    };
+    match statat(&parent_fd, *leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => Ok(()),
+        Err(err) => Err(io_errno(err)),
+        Ok(st) => match FileType::from_raw_mode(st.st_mode) {
+            FileType::Symlink => Err(FilesError::SymlinkRejected {
+                path: relative.to_owned(),
+            }),
+            FileType::Directory => Ok(()),
+            FileType::RegularFile if st.st_nlink == 1 => Ok(()),
+            FileType::RegularFile => Err(FilesError::Io {
+                message: format!(
+                    "hard-linked entry rejected under granted root: {relative} (links={})",
+                    st.st_nlink
+                ),
+            }),
+            FileType::Fifo
+            | FileType::Socket
+            | FileType::CharacterDevice
+            | FileType::BlockDevice
+            | FileType::Unknown => Err(FilesError::Io {
+                message: format!("unsupported entry kind under granted root: {relative}"),
+            }),
+        },
+    }
+}
+
 pub(super) fn remove_dir_all_in_subroot(
     root: &Path,
     subroot: &str,

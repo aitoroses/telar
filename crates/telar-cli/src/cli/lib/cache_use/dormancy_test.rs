@@ -8,7 +8,7 @@ mod tests {
     use super::super::fixture_test::fixture::{
         Fixture, clean_consumers, handoff_req, observe_count, shared_req, target,
     };
-    use super::super::{HandoffAction, PolicyDecision};
+    use super::super::{EnrollOutcome, HandoffAction, PolicyDecision};
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
@@ -37,7 +37,7 @@ mod tests {
         let hreq = handoff_req(vec![target("telar/shared")], "op-empty");
         assert!(matches!(
             fx.policy(None).enroll(&[], &[], &obs),
-            PolicyDecision::EmptyPass
+            EnrollOutcome::EmptyPass
         ));
         assert!(matches!(
             fx.policy(None).reconcile(&[], &obs),
@@ -59,6 +59,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(!fx.home.state_dir.join("reserve").exists());
         assert!(!fx.home.state_dir.join("retire").exists());
+        assert!(!fx.home.state_dir.join("cache-use-enrollment.json").exists());
 
         release.wait();
         holder.join().unwrap();

@@ -30,6 +30,7 @@ pub(in super::super) enum DenyReason {
     SeatUnderPathForbidden(String),
     OutOfOrderSeatLock(String),
     InvalidTarget(String),
+    StoreMismatch(String),
     RetireRejected(String),
 }
 
@@ -54,6 +55,7 @@ pub(in super::super) enum DeferReason {
     IncompleteRouteCoverage(String),
     AmbiguousBinding(String),
     EnrolledStateChanged(String),
+    EnrollmentUnvalidated(String),
     MembershipChanged(String),
     StaleObservation(String),
     RetireDeferred(String),
@@ -169,16 +171,19 @@ pub(in super::super) enum ExitProof {
     NoSpawnProven {
         attempt_id: String,
         launch_id: String,
+        grant: String,
         paths: BTreeSet<(String, String)>,
     },
     GroupAndDescriptorsExited {
         attempt_id: String,
         launch_id: String,
+        grant: String,
         paths: BTreeSet<(String, String)>,
     },
     UnverifiedSignal {
         attempt_id: String,
         launch_id: String,
+        grant: String,
         signal: WeakExitSignal,
     },
 }
@@ -255,6 +260,7 @@ pub(in super::super) struct ObservedConsumers {
 pub(in super::super) struct AttemptEvidence {
     pub format: String,
     pub attempt_id: String,
+    pub grant: String,
     pub subject: Subject,
     pub purpose: String,
     pub launch_id: String,

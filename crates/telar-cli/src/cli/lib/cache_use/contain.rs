@@ -2,7 +2,7 @@ use super::coverage::ResolvedTarget;
 use super::{DenyReason, PolicyOutcome};
 use std::ffi::OsStr;
 use std::path::{Component, Path};
-use telar_powers::files::{FilesError, FilesPower};
+use telar_powers::files::{FilesError, FilesPower, check_contained_entry, is_physically_disjoint};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TargetKind {
@@ -18,6 +18,10 @@ pub(super) fn verify_target_physical_path(
         return Ok(());
     }
     verify_physical_prefix(out_power, relative, TargetKind::DirOnly)
+}
+
+pub(super) fn target_physically_disjoint(target: &ResolvedTarget, candidate: &Path) -> bool {
+    is_physically_disjoint(&target.out_power, &target.relative, candidate).unwrap_or(false)
 }
 
 pub(super) fn is_physically_contained(
@@ -106,13 +110,14 @@ fn verify_physical_prefix(
     out_power
         .check_contained_prefix("")
         .map_err(|e| deny(format!("root containment failed: {e}")))?;
-    match out_power.check_contained_prefix(combined) {
+    let walk_res = match kind {
+        TargetKind::DirOnly => out_power.check_contained_prefix(combined),
+        TargetKind::AnyEntry => check_contained_entry(out_power, combined),
+    };
+    match walk_res {
         Ok(()) => {}
         Err(FilesError::SymlinkRejected { path }) => {
             return Err(deny(format!("symlink escape rejected at {path}")));
-        }
-        Err(FilesError::Io { .. }) if kind == TargetKind::AnyEntry => {
-            verify_leaf_parent_dir(out_power, combined)?;
         }
         Err(e) => {
             return Err(deny(format!(
@@ -121,14 +126,6 @@ fn verify_physical_prefix(
         }
     }
     verify_existing_prefixes_exact(out_power, combined)
-}
-
-fn verify_leaf_parent_dir(out_power: &FilesPower, combined: &str) -> Result<(), PolicyOutcome> {
-    let deny = |msg: String| PolicyOutcome::Denied(DenyReason::UncoveredWorkerOutput(msg));
-    let parent = combined.rsplit_once('/').map_or("", |(head, _)| head);
-    out_power
-        .check_contained_prefix(parent)
-        .map_err(|e| deny(format!("parent containment failed for {combined}: {e}")))
 }
 
 fn verify_existing_prefixes_exact(

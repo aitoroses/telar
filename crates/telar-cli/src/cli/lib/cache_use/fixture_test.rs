@@ -11,8 +11,9 @@ pub(super) mod fixture {
     use super::super::super::turn_pool::TurnPool;
     use super::super::super::{default_evaluators, default_validators};
     use super::super::{
-        BaselineStatus, CachePolicy, Confinement, DeferReason, HandoffRequest, ObservedConsumers,
-        PolicyDecision, PolicyObserver, SharedUseRequest, StaticObserver, Subject, TargetSpec,
+        BaselineStatus, CachePolicy, Confinement, DeferReason, EnrollOutcome, HandoffRequest,
+        ObservedConsumers, PolicyAnchor, PolicyContext, PolicyDecision, PolicyObserver,
+        PolicyOutcome, PolicyStore, SharedUseRequest, StaticObserver, Subject, TargetSpec,
     };
     use core::fmt::Debug;
     use serde_json::{Value, json};
@@ -26,7 +27,6 @@ pub(super) mod fixture {
     };
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::world::{ManualClock, TimestampMs};
-    use telar_powers::files::{Anchor, Reservations};
     use telar_scratch::{Scratch, scratch};
     use telar_std::host::{RunnerState, SeatRunnerState, TurnPhase, TurnRecord, WorldRoots};
     use telar_store::sqlite::SqliteTrailStore;
@@ -92,22 +92,31 @@ pub(super) mod fixture {
             }
         }
 
+        pub(in super::super) fn try_policy<'a>(
+            &'a self,
+            store: Option<&'a PolicyStore>,
+        ) -> Result<CachePolicy<'a>, PolicyOutcome> {
+            CachePolicy::new(
+                PolicyContext {
+                    instance: "demo",
+                    roster: &self.roster,
+                    seating: &self.seating,
+                    shared_caches: &self.shared_caches,
+                    declarations: &self.declarations,
+                    roots: &self.roots,
+                    engine: &self.engine,
+                    home: &self.home,
+                    pool: &self.pool,
+                },
+                store,
+            )
+        }
+
         pub(in super::super) fn policy<'a>(
             &'a self,
-            reservations: Option<&'a Reservations>,
+            store: Option<&'a PolicyStore>,
         ) -> CachePolicy<'a> {
-            CachePolicy {
-                instance: "demo",
-                roster: &self.roster,
-                seating: &self.seating,
-                shared_caches: &self.shared_caches,
-                declarations: &self.declarations,
-                roots: &self.roots,
-                engine: &self.engine,
-                home: &self.home,
-                pool: &self.pool,
-                reservations,
-            }
+            self.try_policy(store).unwrap()
         }
 
         pub(in super::super) fn create_tagged_dir(&self, root: &str, relative: &str) -> PathBuf {
@@ -152,9 +161,31 @@ pub(super) mod fixture {
         pub(in super::super) fn enroll_clean(
             &self,
             targets: &[TargetSpec],
-        ) -> (Reservations, Anchor) {
+        ) -> (PolicyStore, PolicyAnchor) {
             let observer = StaticObserver(clean_consumers());
-            expect_admitted(self.policy(None).enroll(targets, &[], &observer))
+            let EnrollOutcome::Enrolled { store, anchor } =
+                self.policy(None).enroll(targets, &[], &observer)
+            else {
+                panic!("expected Enrolled");
+            };
+            (store, anchor)
+        }
+
+        pub(in super::super) fn reopen_engine(&self) -> Engine<SqliteTrailStore, ManualClock> {
+            let db = self
+                .home
+                .share_files()
+                .unwrap()
+                .open_existing_sqlite_rw("trail.sqlite")
+                .unwrap();
+            let trail = SqliteTrailStore::open_granted(db).unwrap();
+            Engine::open_existing(
+                trail,
+                ManualClock::new(TimestampMs::new(1_797_069_600_000)),
+                default_validators(),
+                (Box::new(default_evaluators()), |_| Ok(None)),
+            )
+            .unwrap()
         }
 
         pub(in super::super) fn add_other_grantee_files(

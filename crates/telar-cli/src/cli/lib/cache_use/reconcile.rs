@@ -20,6 +20,7 @@ pub(super) const EVIDENCE_FORMAT: &str = "telar.cache-use.evidence/1";
 impl AttemptEvidence {
     pub(super) fn for_request(
         req: &SharedUseRequest,
+        grant: String,
         path_keys: &BTreeMap<String, String>,
         paths: &[ReservedPath],
     ) -> Self {
@@ -30,6 +31,7 @@ impl AttemptEvidence {
         Self {
             format: String::from(EVIDENCE_FORMAT),
             attempt_id: req.attempt_id.clone(),
+            grant,
             subject: req.subject.clone(),
             purpose: req.purpose.clone(),
             launch_id: req.launch_id.clone(),
@@ -50,9 +52,10 @@ impl AttemptEvidence {
         if parsed.format != EVIDENCE_FORMAT
             || parsed.attempt_id.is_empty()
             || parsed.launch_id.is_empty()
+            || parsed.grant.is_empty()
         {
             return Err(DeferReason::AmbiguousBinding(String::from(
-                "binding evidence has wrong format or missing attempt_id/launch_id",
+                "binding evidence has wrong format or missing attempt_id/launch_id/grant",
             )));
         }
         Ok(parsed)
@@ -242,6 +245,12 @@ fn parse_consistent_evidence(
                 row.attempt, evidence.attempt_id
             )));
         }
+        if evidence.grant != row.grant || row.grant.is_empty() {
+            return Err(DeferReason::AmbiguousBinding(format!(
+                "attempt {} evidence grant {} disagrees with bound grant {}",
+                row.attempt, evidence.grant, row.grant
+            )));
+        }
         if row.evidence != first.evidence
             || row.seat != expected_subject
             || row.purpose != evidence.purpose
@@ -350,33 +359,48 @@ fn check_proof_identity(
     proof: &ExitProof,
     proven_paths: &mut BTreeSet<(String, String)>,
 ) -> Result<(), DeferReason> {
-    let (att, launch, positive_paths) = match proof {
+    let (att, launch, grant, positive_paths) = match proof {
         ExitProof::NoSpawnProven {
             attempt_id,
             launch_id,
+            grant,
             paths,
         }
         | ExitProof::GroupAndDescriptorsExited {
             attempt_id,
             launch_id,
+            grant,
             paths,
-        } => (attempt_id.as_str(), launch_id.as_str(), Some(paths)),
+        } => (
+            attempt_id.as_str(),
+            launch_id.as_str(),
+            grant.as_str(),
+            Some(paths),
+        ),
         ExitProof::UnverifiedSignal {
             attempt_id,
             launch_id,
+            grant,
             ..
-        } => (attempt_id.as_str(), launch_id.as_str(), None),
+        } => (
+            attempt_id.as_str(),
+            launch_id.as_str(),
+            grant.as_str(),
+            None,
+        ),
     };
     let same_attempt = att == evidence.attempt_id;
     let same_launch = launch == evidence.launch_id;
-    if same_attempt != same_launch {
+    let same_grant = !grant.is_empty() && grant == evidence.grant;
+    if same_attempt != same_launch || (same_grant && (!same_attempt || !same_launch)) {
         return Err(DeferReason::AmbiguousBinding(format!(
-            "exit proof ({att}, {launch}) conflicts with attempt ({}, {})",
-            evidence.attempt_id, evidence.launch_id
+            "exit proof ({att}, {launch}, {grant}) conflicts with attempt ({}, {}, {})",
+            evidence.attempt_id, evidence.launch_id, evidence.grant
         )));
     }
     if same_attempt
         && same_launch
+        && same_grant
         && let Some(paths) = positive_paths
     {
         proven_paths.extend(paths.iter().cloned());

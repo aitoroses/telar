@@ -1,9 +1,9 @@
 use super::super::seat_state::{SeatGuard, guard_seat_in, held_seats_in, is_seat_busy};
-use super::coverage::{CoveragePlan, ResolvedTarget, UserStatus};
-use super::reconcile::{generation_key, map_retire_defer};
+use super::coverage::{CoveragePlan, ResolvedTarget, UserStatus, check_route_union_paths};
+use super::reconcile::{check_route_union, generation_key, map_retire_defer};
 use super::{
-    BaselineStatus, DeferReason, DenyReason, HandoffAction, ObservedConsumers, PolicyOutcome,
-    Subject,
+    AttemptEvidence, BaselineStatus, DeferReason, DenyReason, HandoffAction, ObservedConsumers,
+    PolicyOutcome, SharedUseRequest, Subject,
 };
 use core::cell::Cell;
 use core::marker::PhantomData;
@@ -12,7 +12,8 @@ use std::path::Path;
 use std::rc::Rc;
 use telar_core::seat::SeatId;
 use telar_powers::files::{
-    CacheUse, Handoff, Observed, Outcome, Pending, Reservations, Reserve, ReservedPath, RetireError,
+    Binding, CacheUse, Handoff, Observed, Outcome, Pending, Reservations, Reserve, ReservedPath,
+    RetireError,
 };
 
 thread_local!(static HELD_PATH_GUARDS: Cell<usize> = const { Cell::new(0) });
@@ -357,4 +358,75 @@ pub(super) fn map_acquire_error(err: RetireError) -> PolicyOutcome {
             PolicyOutcome::Deferred(map_retire_defer(other))
         }
     }
+}
+
+pub(super) fn next_two_revisions(base: u64) -> Result<u64, PolicyOutcome> {
+    base.checked_add(2).ok_or_else(|| {
+        PolicyOutcome::Deferred(DeferReason::StaleObservation(String::from(
+            "reservation revision overflow",
+        )))
+    })
+}
+
+pub(super) fn extract_attempt_grant(
+    uses: &[Binding],
+    attempt_id: &str,
+) -> Result<String, PolicyOutcome> {
+    let mut found: Option<&str> = None;
+    for row in uses {
+        if row.attempt != attempt_id {
+            continue;
+        }
+        if row.grant.is_empty() {
+            return Err(PolicyOutcome::Deferred(DeferReason::AmbiguousBinding(
+                format!("attempt {attempt_id} acquired empty U1 grant"),
+            )));
+        }
+        match found {
+            None => found = Some(&row.grant),
+            Some(prev) if prev == row.grant => {}
+            Some(_) => {
+                return Err(PolicyOutcome::Deferred(DeferReason::AmbiguousBinding(
+                    format!("attempt {attempt_id} acquired disagreeing U1 grants"),
+                )));
+            }
+        }
+    }
+    found.map(str::to_owned).ok_or_else(|| {
+        PolicyOutcome::Deferred(DeferReason::AmbiguousBinding(format!(
+            "attempt {attempt_id} missing from post-acquire observation"
+        )))
+    })
+}
+
+pub(super) fn check_shared_preconditions(
+    plan: &CoveragePlan,
+    req: &SharedUseRequest,
+    all_uses: &[Binding],
+) -> Result<(), PolicyOutcome> {
+    if req.attempt_id.is_empty() || req.launch_id.is_empty() {
+        return Err(PolicyOutcome::Denied(DenyReason::InvalidTarget(
+            String::from("shared use requires non-empty attempt_id and launch_id"),
+        )));
+    }
+    if let Some(op) = plan.overlapping_pending.first() {
+        return Err(PolicyOutcome::Deferred(DeferReason::PendingHandoff(
+            op.operation.clone(),
+        )));
+    }
+    for binding in all_uses {
+        if !binding.evidence.is_empty()
+            && let Ok(ev) = AttemptEvidence::decode(&binding.evidence)
+            && ev.launch_id == req.launch_id
+        {
+            return Err(PolicyOutcome::Deferred(DeferReason::AmbiguousBinding(
+                format!(
+                    "launch {} is already bound to live attempt {}",
+                    req.launch_id, binding.attempt
+                ),
+            )));
+        }
+    }
+    let target_paths = check_route_union_paths(&plan.targets);
+    check_route_union(&req.subject, &target_paths, all_uses)
 }
