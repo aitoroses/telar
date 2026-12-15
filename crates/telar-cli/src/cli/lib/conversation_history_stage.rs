@@ -944,7 +944,7 @@ fn finalize_pulled_items_inner(
             text: b.text,
         });
         #[cfg(test)]
-        if out.len() == 500 && live_ledger::unannounced_pull_clone_enabled() {
+        if out.len() == 500 || (out.len() == 501 && live_ledger::unannounced_pull_clone_enabled()) {
             let clone_probe: Vec<String> = out.iter().map(|i| i.text.clone()).collect();
             let total: usize = clone_probe.iter().map(String::len).sum();
             drop(black_box((clone_probe, total)));
