@@ -1,5 +1,64 @@
 # Changelog
 
+## [6.49.2](https://github.com/aitoroses/telar/compare/v6.49.1...v6.49.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **powers,cli,docs:** preserve Linux watch coverage across overlapping scans, restoration and replacement ([#732](https://github.com/aitoroses/telar/issues/732)) ([93beaa6](https://github.com/aitoroses/telar/commit/93beaa62c58a7973ddbb306eaf4a96bf2c4ec14d))
+
+## [6.49.1](https://github.com/aitoroses/telar/compare/v6.49.0...v6.49.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **powers,view,cli,docs:** report disk lower bound and tolerate scoped seat-temp watch denial ([#728](https://github.com/aitoroses/telar/issues/728)) ([a0c9d02](https://github.com/aitoroses/telar/commit/a0c9d02a728a032080f0edb26563ad691f6f31a4))
+
+## [6.49.0](https://github.com/aitoroses/telar/compare/v6.48.3...v6.49.0) (2026-12-14)
+
+
+### Features
+
+* **conversation:** add the durable per-seat request journal ([#544](https://github.com/aitoroses/telar/issues/544) Part 10.4a) ([#707](https://github.com/aitoroses/telar/issues/707)) ([452c392](https://github.com/aitoroses/telar/commit/452c39296eb3a63dedc3e9a7c99eaa5e2d0d8bc6))
+* **conversation:** admit session-bound requests with durable host refusal reports ([#544](https://github.com/aitoroses/telar/issues/544) Part 10.4b) ([#723](https://github.com/aitoroses/telar/issues/723)) ([91effc8](https://github.com/aitoroses/telar/commit/91effc850a8d99cf81308c93a4c5c997d2fe1504))
+
+## [6.48.3](https://github.com/aitoroses/telar/compare/v6.48.2...v6.48.3) (2026-12-14)
+
+
+### Bug Fixes
+
+* **build:** check seat output directories before compiling ([#718](https://github.com/aitoroses/telar/issues/718)) ([b2f8f70](https://github.com/aitoroses/telar/commit/b2f8f7078db6436120f1b633b6b518c5463dea72))
+* **conversation:** drain replies and preserve busy listeners on macOS ([#720](https://github.com/aitoroses/telar/issues/720)) ([db275c8](https://github.com/aitoroses/telar/commit/db275c83942ba6c65b4762dd730fcc4b0e878a44)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
+## [6.48.2](https://github.com/aitoroses/telar/compare/v6.48.1...v6.48.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **attach:** bind resume to the recorded session across profile changes ([#715](https://github.com/aitoroses/telar/issues/715)) ([fff8601](https://github.com/aitoroses/telar/commit/fff8601de575209bc1eda2f74c98707bb9e3f012)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
+## [6.48.1](https://github.com/aitoroses/telar/compare/v6.48.0...v6.48.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **attach:** distinguish seats by project or ancestor when choosing a role ([#711](https://github.com/aitoroses/telar/issues/711)) ([4a984e4](https://github.com/aitoroses/telar/commit/4a984e489befadab9260a3aae8a194e96f651638))
+
+## [6.48.0](https://github.com/aitoroses/telar/compare/v6.47.0...v6.48.0) (2026-12-14)
+
+
+### Features
+
+* **attach:** resume an active seat by role in the terminal ([#708](https://github.com/aitoroses/telar/issues/708)) ([e3a0397](https://github.com/aitoroses/telar/commit/e3a039762471b48ab53a8fe18b8999127018fc9c))
+
+## [6.47.0](https://github.com/aitoroses/telar/compare/v6.46.1...v6.47.0) (2026-12-14)
+
+
+### Features
+
+* **conversation:** add the authenticated conversation endpoint library ([#544](https://github.com/aitoroses/telar/issues/544) Part 10.2b-1) ([#701](https://github.com/aitoroses/telar/issues/701)) ([11fe6e3](https://github.com/aitoroses/telar/commit/11fe6e3c6124984b9a04ffd2fa9346410b2852b6))
+* **conversation:** serve the conversation endpoint from telar host ([#544](https://github.com/aitoroses/telar/issues/544) Part 10.2b-2) ([#690](https://github.com/aitoroses/telar/issues/690)) ([7989724](https://github.com/aitoroses/telar/commit/79897246338b5c84e5e0524663c5b55b9c71ce59))
+
 ## [6.46.1](https://github.com/aitoroses/telar/compare/v6.46.0...v6.46.1) (2026-12-14)
 
 

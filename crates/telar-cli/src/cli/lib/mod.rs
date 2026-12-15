@@ -24,9 +24,13 @@ mod config_types;
 mod config_update;
 mod configuration;
 mod context;
+mod conversation_admit;
 mod conversation_auth;
+mod conversation_endpoint;
 mod conversation_focus;
 mod conversation_host;
+mod conversation_requests;
+mod conversation_wire;
 #[cfg(test)]
 mod crash_seam_test;
 mod disk;
@@ -71,6 +75,7 @@ mod reply;
 mod retire;
 mod runner_impl;
 mod sdk;
+mod sealed;
 mod seam_ids;
 mod seat_hold;
 mod seat_identity;
@@ -112,8 +117,11 @@ use self::context::{
     Context, describe, pause_instance, resume_instance, seat_address, unresolved_names,
     use_instance,
 };
+pub use self::conversation_auth::Binding;
+pub use self::conversation_endpoint::{ConversationEndpoint, NoHistory, Page, SnapshotSource};
 pub use self::conversation_focus::{FocusEnv, FocusTarget, request_focus};
 pub use self::conversation_host::{Authority, ConversationDriver, ConversationService};
+pub use self::conversation_requests::{Candidate, ConversationRequests, Reason, Receipt, Target};
 pub use self::disk::{
     MeasuredDisk, ReclaimCandidate, ReclaimClass, ReclaimPlan, ReclaimRefusal, plan_reclaim,
 };

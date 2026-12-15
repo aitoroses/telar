@@ -1,9 +1,14 @@
+use super::super::conversation_admit::{admit, recheck, reconcile};
+use super::super::conversation_auth::Binding;
+use super::super::conversation_host::Keys;
+use super::super::conversation_requests::{Candidate, Receipt};
 use super::super::exe_watch::{ExeWatch, ExecGate};
 use super::super::turn_pool::{CancelReason, NewTurns, unproven_groups};
 use super::{
     CliEnv, Clock, ClockPower, Duration, ExitCode, HostMode, HostSession, PassStats, Streams,
     Write, io, mint_clock_power, run_seat_turn_pass,
 };
+use std::path::Path;
 use telar_powers::process::{CallDeadline, StopRequest, wait_pgid_gone};
 
 const STOP_POLL: Duration = Duration::from_millis(200);
@@ -18,6 +23,7 @@ pub(super) fn run_loop<O: Write, E: Write>(
         Err(msg) => return streams.failed(&msg),
     };
     let mut watch = ExeWatch::start(&cli_env.argv);
+    session.serve_conversation(Keys::from_env(), HostMode::Loop);
     while !stop.requested() {
         if let Some(watch) = watch.as_mut() {
             let held = watch.reexec_if_replaced(streams.err, &mut session)?;
@@ -62,7 +68,8 @@ pub(super) fn run_once<O: Write, E: Write>(
         Ok(clock) => clock,
         Err(msg) => return streams.failed(&msg),
     };
-    let outcome = session.run_loaded_pass_with_clock(&clock, streams.err);
+    session.serve_conversation(Keys::from_env(), HostMode::Once);
+    let outcome = session.run_pass_with_clock(&clock, streams.err);
     session.stop(&clock, streams.err)?;
     match outcome {
         Ok(_) => Ok(ExitCode::SUCCESS),
@@ -87,8 +94,48 @@ impl HostSession {
         clock: &dyn Clock,
         err: &mut impl Write,
     ) -> Result<PassStats, String> {
-        let _ = self.reload_if_changed(err)?;
-        self.run_loaded_pass_with_clock(clock, err)
+        if self.reload_if_changed(err)? {
+            self.conversation.reset();
+        }
+        let stats = self.run_loaded_pass_with_clock(clock, err)?;
+        if let Some(opened) = self.opened.as_ref() {
+            let cx = (&self.loaded.config, &self.home, opened);
+            self.conversation.refresh(cx, err);
+        }
+        if let Some(t) = self.opened.as_mut() {
+            let keys = self.conversation.keys();
+            reconcile((&self.loaded.config, &self.home, keys), t, err)?;
+        }
+        Ok(stats)
+    }
+
+    pub fn submit_request(
+        &mut self,
+        credentials: &Path,
+        (binding, id): (&Binding, &str),
+        text: &str,
+    ) -> Result<Receipt, String> {
+        let t = self.opened.as_mut().ok_or("HOST_ERROR: trail not open")?;
+        admit(
+            (&self.loaded.config, &self.home, credentials),
+            t,
+            (binding, id),
+            text,
+        )
+    }
+
+    pub fn launch_request(
+        &mut self,
+        credentials: &Path,
+        seat: &str,
+        err: &mut impl Write,
+    ) -> Result<Option<Candidate>, String> {
+        let t = self.opened.as_mut().ok_or("HOST_ERROR: trail not open")?;
+        recheck((&self.loaded.config, &self.home, credentials), t, seat, err)
+    }
+
+    pub(in super::super) fn serve_conversation(&mut self, keys: Keys, mode: HostMode) {
+        self.conversation.serve(keys, mode);
     }
 
     #[must_use]
@@ -193,6 +240,6 @@ impl ExecGate for HostSession {
     }
 
     fn close_conversation(&mut self) {
-        drop(self.conversation.take());
+        self.conversation.close();
     }
 }

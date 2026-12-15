@@ -4,6 +4,7 @@ mod tests {
     use assert_cmd::assert::Assert;
     use predicates::prelude::PredicateBooleanExt;
     use predicates::str::contains;
+    use std::env::current_exe;
     use std::fs;
     use std::path::Path;
     use telar_scratch::{Scratch, scratch};
@@ -228,11 +229,14 @@ libc = "0.2"
     }
 
     fn shell(dir: &Path, line: &str) -> Assert {
+        let binary = current_exe().unwrap();
+        let output = telar_scratch::scratch_in(binary.parent().unwrap(), "probe").unwrap();
         Command::new("sh")
             .arg("-c")
             .arg(line)
             .current_dir(dir)
-            .env("CARGO_TARGET_DIR", dir.join("target"))
+            .env("CARGO_TARGET_DIR", output.as_os_str())
+            .env("CARGO_BUILD_BUILD_DIR", output.as_os_str())
             .assert()
     }
 

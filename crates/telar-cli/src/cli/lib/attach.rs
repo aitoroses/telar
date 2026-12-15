@@ -9,7 +9,7 @@ use super::host_runner::{attach_ok, granted_process};
 use super::refusal::render_refusal;
 use super::runner_impl::RunnerRegistry;
 use super::seat_hold::{SeatHoldFile, claim_seat_hold, release_seat_hold, with_trail};
-use super::seat_state::{SeatGuard, guard_seat, is_seat_busy};
+use super::seat_state::{SeatGuard, guard_seat, is_seat_busy, read_seat_state_opt};
 use super::{Streams, completion};
 use clap::Args;
 use clap_complete::engine::ArgValueCandidates;
@@ -28,11 +28,11 @@ use telar_core::world::Clock;
 use telar_powers::files::FilesError;
 use telar_powers::process::{CommandRequest, ExitCode, current_pid};
 use telar_scenario::plugin::PluginHost;
-use telar_std::host::{SeatRef, format_utc_iso, recorded_ref};
+use telar_std::host::{SeatRef, SeatRunnerState, format_utc_iso};
 
 #[derive(Args)]
 pub(super) struct AttachArgs {
-    #[arg(value_name = "SEAT", add = ArgValueCandidates::new(completion::seats), help = "The seat (<seat> or <instance>/<seat>)")]
+    #[arg(value_name = "SEAT", add = ArgValueCandidates::new(completion::attach_targets), help = "Seat id or role with one active seat, optionally prefixed by <instance>/")]
     pub seat: String,
     #[arg(long, help = "Cancel the seat's running turn instead of waiting")]
     pub now: bool,
@@ -62,11 +62,11 @@ impl AttachCtx<'_> {
         self.reg
             .call_runtime(&t.engine, self.sid.as_str(), point, args)
     }
+}
 
-    fn surface_cfg(&self, id: Option<&str>) -> Value {
-        let cfg = id.and_then(|id| self.cfg.surfaces.get(id));
-        cfg.map_or_else(|| json!({}), data_map_to_value)
-    }
+fn surface_cfg(cfg: &HostConfig, id: Option<&str>) -> Value {
+    let cfg = id.and_then(|id| cfg.surfaces.get(id));
+    cfg.map_or_else(|| json!({}), data_map_to_value)
 }
 
 pub(super) fn cmd_attach<O: Write, E: Write>(
@@ -78,6 +78,7 @@ pub(super) fn cmd_attach<O: Write, E: Write>(
 }
 
 type Target = (InstallationHome, PathBuf, SeatId);
+pub(super) type Admitted = (String, Option<String>);
 
 fn resolve_target(raw: &str, cli: &CliEnv) -> Result<Target, String> {
     let rr = |r| render_refusal(&r);
@@ -93,6 +94,47 @@ fn resolve_target(raw: &str, cli: &CliEnv) -> Result<Target, String> {
     let ctx = Context::resolve(&env).map_err(rr)?;
     let home = ctx.home(&env).map_err(rr)?;
     Ok((home, ctx.require_config_dir(&env).map_err(rr)?, sid))
+}
+
+pub(super) fn describe_target(name: &str, binding: &SeatKey) -> String {
+    match binding {
+        SeatKey::All => name.to_owned(),
+        SeatKey::Case { case_id } | SeatKey::Ancestor { case_id, .. } => {
+            format!("{name} ({case_id})")
+        }
+        SeatKey::Field { field, value } => {
+            let key = field.as_str().escape_debug();
+            let text = value.as_str().escape_debug();
+            format!("{name} ({key}={text})")
+        }
+    }
+}
+
+fn select_seat(trail: &OpenedTrail, instance: &str, target: SeatId) -> Result<SeatId, String> {
+    let seats = trail.engine.seats();
+    if seats.contains_key(&target) {
+        return Ok(target);
+    }
+    let matches: Vec<_> = seats
+        .iter()
+        .filter(|(_, seat)| {
+            seat.phase() == SeatPhase::Active && seat.role().as_str() == target.as_str()
+        })
+        .collect();
+    match matches.as_slice() {
+        [] => Err(format!("UNKNOWN_SEAT: {target}")),
+        [(id, _)] => Ok((*id).clone()),
+        _ => {
+            let choices = matches
+                .into_iter()
+                .map(|(id, seat)| describe_target(&format!("{instance}/{id}"), seat.binding()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "AMBIGUOUS_SEAT: {target} has several active seats. Choose one of {choices}"
+            ))
+        }
+    }
 }
 
 fn prepare_attach(
@@ -118,37 +160,82 @@ fn prepare_attach(
         role,
         binding: r.binding().clone(),
     };
-    let args = json!({ "surface": surface, "cfg": ac.surface_cfg(surface) });
-    let res = ac.call(t, "install:surface-admit", args)?;
+    let (id, mode) = admit_surface(ac.reg, t, (ac.cfg, sid.as_str()), surface)?;
+    match mode.as_deref() {
+        None | Some("inherited-tty") => Ok((sref, id)),
+        Some(mode) => Err(format!(
+            "ATTACH_UNSUPPORTED: {id} opens a {mode} surface, which telar attach does not open yet"
+        )),
+    }
+}
+
+pub(super) fn admit_surface(
+    reg: &RunnerRegistry<'_>,
+    t: &OpenedTrail,
+    (cfg, sid): (&HostConfig, &str),
+    surface: Option<&str>,
+) -> Result<Admitted, String> {
+    let args = json!({ "surface": surface, "cfg": surface_cfg(cfg, surface) });
+    let res = reg.call_runtime(&t.engine, sid, "install:surface-admit", args)?;
     let issues = res.get("issues").unwrap_or(&res);
     let mode = res.get("mode").map(Value::as_str);
     let ok = res.get("ok") == Some(&Value::Bool(true));
     match (res.get("surface").and_then(Value::as_str), mode) {
-        (Some(id), None | Some(Some("inherited-tty"))) if ok => Ok((sref, id.to_owned())),
-        (Some(id), Some(Some(mode))) if ok => Err(format!(
-            "ATTACH_UNSUPPORTED: {id} opens a {mode} surface, which telar attach does not open yet"
-        )),
+        (Some(id), None) if ok => Ok((id.to_owned(), None)),
+        (Some(id), Some(Some(mode))) if ok => Ok((id.to_owned(), Some(mode.to_owned()))),
         _ => Err(format!("INVALID_SURFACE: {issues}")),
     }
 }
 
-fn pick_session(
-    ac: &AttachCtx<'_>,
+pub(super) fn pick_session(
+    (cfg, home): (&HostConfig, &InstallationHome),
     t: &OpenedTrail,
-    role: &str,
+    (sid, role): (&SeatId, &str),
 ) -> Result<(ProfileConfig, String), String> {
-    let state = ac.home.read_seat_state(ac.sid.as_str())?;
-    let profiles = ac.cfg.seating.effective_profiles(role);
-    let idx = state.active_profile_index.checked_rem(profiles.len());
-    let p = profiles
-        .get(idx.unwrap_or(0))
-        .ok_or("ATTACH_UNSUPPORTED: no runtime profile")?;
-    let legacy = (profiles.len() == 1 && state.profile_sessions.is_empty())
-        .then(|| recorded_ref(&t.engine, ac.sid))
-        .flatten();
-    let sess = state.profile_sessions.get(&p.key()).cloned().or(legacy);
-    let sess = sess.ok_or_else(|| format!("NO_SESSION: {} has no session", ac.sid))?;
-    Ok((p.clone(), sess))
+    let state = read_seat_state_opt(home, sid.as_str())?;
+    pick_session_from(cfg, t, (sid, role), state.as_ref())
+}
+
+pub(super) fn pick_session_from(
+    cfg: &HostConfig,
+    t: &OpenedTrail,
+    (sid, role): (&SeatId, &str),
+    state: Option<&SeatRunnerState>,
+) -> Result<(ProfileConfig, String), String> {
+    let profiles = cfg.seating.effective_profiles(role);
+    let seat = t
+        .engine
+        .seats()
+        .get(sid)
+        .ok_or_else(|| format!("UNKNOWN_SEAT: {sid}"))?;
+    let value = |name: &str| {
+        NonEmptyString::new(name)
+            .ok()
+            .and_then(|key| seat.holder().get(&key))
+            .map(NonEmptyString::as_str)
+    };
+    let session = value("ref").ok_or_else(|| format!("NO_SESSION: {sid} has no session"))?;
+    let saved = state.map(|s| &s.profile_sessions);
+    let owner = (value("runtime"), value("account"));
+    let mut matching = profiles.iter().filter(|p| {
+        let legacy = saved.is_none_or(BTreeMap::is_empty) && profiles.len() == 1;
+        let agrees = saved
+            .and_then(|m| m.get(&p.key()))
+            .is_some_and(|s| s == session);
+        match owner {
+            (Some(runtime), Some(account)) => {
+                p.runtime == runtime && p.account == account && (agrees || legacy)
+            }
+            (None, None) => legacy || (agrees && saved.is_some_and(|m| m.len() == 1)),
+            _ => false,
+        }
+    });
+    match (matching.next(), matching.next(), value("runner")) {
+        (Some(profile), None, None) => Ok((profile.clone(), session.to_owned())),
+        _ => Err(format!(
+            "NO_SESSION: {sid} has no unique configured profile for its recorded session"
+        )),
+    }
 }
 
 fn hold_ready(h: &InstallationHome, sid: &SeatId, pid: u32) -> Result<bool, String> {
@@ -185,14 +272,16 @@ fn run_attach<E: Write>(args: &AttachArgs, env: &CliEnv, err: &mut E) -> Result<
         RunnerRegistry::new(&loaded.config, &home),
         mint_clock_power()?,
     );
-    let ac = AttachCtx {
-        reg: &reg,
-        cfg: &loaded.config,
-        home: &home,
-        sid: &sid,
-        wall: &wall,
-    };
-    let res = attach_held(&ac, &mut trail, args);
+    let res = select_seat(&trail, &home.name, sid).and_then(|sid| {
+        let ac = AttachCtx {
+            reg: &reg,
+            cfg: &loaded.config,
+            home: &home,
+            sid: &sid,
+            wall: &wall,
+        };
+        attach_held(&ac, &mut trail, args)
+    });
     close_plugins(&trail.plugins, err).map_err(|e| e.to_string())?;
     res
 }
@@ -225,7 +314,7 @@ fn run_held(
     hold: &mut SeatHoldFile,
 ) -> Result<(), String> {
     drop(authorized(ac, t, hold.pid)?);
-    let (p, sess) = pick_session(ac, t, &at.0.role)?;
+    let (p, sess) = pick_session((ac.cfg, ac.home), t, (ac.sid, &at.0.role))?;
     let after = ac.wall.now_utc_ms().as_i64();
     hold.attached_at_ms = Some(after);
     let pv =
@@ -286,7 +375,7 @@ fn surface_command(
             resume_root,
         }
     });
-    let (cfg, ws) = (ac.surface_cfg(Some(surface)), base.get("workspace"));
+    let (cfg, ws) = (surface_cfg(ac.cfg, Some(surface)), base.get("workspace"));
     let sa = json!({ "surface": surface, "cfg": cfg, "seat": sref, "session": base.get("session"), "workspace": ws, "resumeCmd": res });
     let raw = ac.call(t, "surface:attach", sa)?;
     let mut cmd: AttachCmd =
@@ -445,4 +534,31 @@ pub(super) fn write_attach_work(
         let recorded = tr.engine.record_work(sid, Work { cases, ..work });
         recorded.map(drop).map_err(|e| engine_err(&e))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CaseId, NonEmptyString, SeatKey, describe_target};
+    use telar_core::protocol::{FieldName, ProtocolName};
+
+    #[test]
+    fn attach_options_distinguish_projects_and_ancestors_on_one_line() {
+        let project = SeatKey::Field {
+            field: FieldName::new("project").unwrap(),
+            value: NonEmptyString::new("alpha\nbeta\t\u{1b}").unwrap(),
+        };
+        assert_eq!(
+            describe_target("reviewer", &project),
+            r"reviewer (project=alpha\nbeta\t\u{1b})"
+        );
+        let parent = SeatKey::Ancestor {
+            protocol: ProtocolName::new("review").unwrap(),
+            case_id: CaseId::new("c-000001").unwrap(),
+        };
+        assert_eq!(
+            describe_target("acme/s-000001", &parent),
+            "acme/s-000001 (c-000001)"
+        );
+        assert_eq!(describe_target("reviewer", &SeatKey::All), "reviewer");
+    }
 }

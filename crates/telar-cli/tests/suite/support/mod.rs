@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 use telar_scenario::fixture::{Applied, Stdio, apply, installation, write_trail};
+pub(super) use telar_scratch::TemporaryMode;
 use telar_scratch::{Scratch, scratch};
 
 const EXPLORE: &str = concat!(

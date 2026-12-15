@@ -28,7 +28,7 @@ impl Purpose {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Binding {
+pub struct Binding {
     pub instance: String,
     pub surface: String,
     pub seat: String,
@@ -98,11 +98,37 @@ impl Key {
         Some(hex(&self.mac(side, t)?.finalize().into_bytes()))
     }
 
+    pub(super) fn authority(&self, binding: &Binding) -> Option<String> {
+        let (purpose, epoch, nonce, challenge) = (Purpose::Surface, "", "", "");
+        let t = Transcript {
+            purpose,
+            binding,
+            epoch,
+            nonce,
+            challenge,
+        };
+        self.prove("authority", &t)
+    }
+
     pub(super) fn verify(&self, side: &str, t: &Transcript<'_>, proof: &str) -> bool {
         let wanted = unhex(proof);
         let mac = self.mac(side, t);
         mac.zip(wanted)
             .is_some_and(|(m, w)| m.verify_slice(&w).is_ok())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum KeyError {
+    Invalid(String),
+    Unavailable(String),
+}
+
+impl KeyError {
+    pub(super) fn message(&self) -> &str {
+        match self {
+            Self::Invalid(m) | Self::Unavailable(m) => m,
+        }
     }
 }
 
@@ -120,19 +146,23 @@ impl Credentials {
         instance: &str,
         purpose: Purpose,
         surface: &str,
-    ) -> Result<Key, String> {
+    ) -> Result<Key, KeyError> {
         let scope = if purpose == Purpose::Operator {
             ""
         } else {
             surface
         };
         let name = sha256_hex(&format!("{instance}\0{}\0{scope}", purpose.label()));
-        let raw = read_private(&self.files, &name, 65).map_err(|e| {
-            if matches!(e, FilesError::NotFound { .. }) {
-                format!("no {} credential", purpose.label())
-            } else {
-                e.to_string()
+        let raw = read_private(&self.files, &name, 65).map_err(|e| match e {
+            FilesError::NotFound { .. } => {
+                KeyError::Invalid(format!("no {} credential", purpose.label()))
             }
+            FilesError::Io { .. } | FilesError::Sqlite { .. } => {
+                KeyError::Unavailable(e.to_string())
+            }
+            FilesError::InvalidRoot { .. }
+            | FilesError::PathEscape { .. }
+            | FilesError::SymlinkRejected { .. } => KeyError::Invalid(e.to_string()),
         })?;
         let text = raw.strip_suffix(b"\n").unwrap_or(&raw);
         let bytes = str::from_utf8(text)
@@ -140,8 +170,36 @@ impl Credentials {
             .filter(|t| t.len() == 64)
             .and_then(unhex);
         let key = bytes.and_then(|b| <[u8; 32]>::try_from(b).ok());
-        key.map(Key)
-            .ok_or_else(|| format!("the {} credential is not 64 hex digits", purpose.label()))
+        key.map(Key).ok_or_else(|| {
+            KeyError::Invalid(format!(
+                "the {} credential is not 64 hex digits",
+                purpose.label()
+            ))
+        })
+    }
+
+    pub(super) fn distinct_key(
+        &self,
+        instance: &str,
+        (purpose, surface): (Purpose, &str),
+        surfaces: impl Iterator<Item = String>,
+    ) -> Result<Key, KeyError> {
+        let key = self.key(instance, purpose, surface)?;
+        let others = surfaces.filter(|s| purpose == Purpose::Operator || s != surface);
+        let scopes = others.map(|s| (Purpose::Surface, s));
+        let operator = (purpose == Purpose::Surface).then(|| (Purpose::Operator, String::new()));
+        for (p, s) in scopes.chain(operator) {
+            match self.key(instance, p, &s) {
+                Ok(other) if other == key => {
+                    return Err(KeyError::Invalid(String::from(
+                        "a credential is reused across scopes",
+                    )));
+                }
+                Err(KeyError::Unavailable(e)) => return Err(KeyError::Unavailable(e)),
+                Ok(_) | Err(KeyError::Invalid(_)) => {}
+            }
+        }
+        Ok(key)
     }
 }
 
@@ -151,7 +209,15 @@ pub(super) fn nonce_hex() -> Result<String, String> {
         .map_err(|e| format!("CONVERSATION_UNAVAILABLE: {e}"))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn is_nonce(text: &str) -> bool {
+    text.len() == 64 && unhex(text).is_some()
+}
+
+pub(super) fn generation(profile: &str, session: &str) -> String {
+    sha256_hex(&format!("{profile}\0{session}"))
+}
+
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes
         .iter()
         .flat_map(|b| [b / 16, b % 16])

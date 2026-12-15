@@ -86,7 +86,7 @@ jobs:
       - if: steps.affected.outputs.code == 'true'
         run: |
           TMPDIR="$RUNNER_TEMP/telar/telar/seat-roots/s-000000/a-path-deeper-than-a-runtime-seat-root-so-socket-paths-overflow/tmp"
-          mkdir -p "$TMPDIR"
+          mkdir -p "$TMPDIR" "$GITHUB_WORKSPACE/target/darwin-check"
           export TMPDIR
           TELAR_EXPLORE_WORKERS="$(nproc)" just ${{ matrix.recipe }} ${ALL:+--all}
         env:

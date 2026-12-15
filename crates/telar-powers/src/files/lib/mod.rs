@@ -16,15 +16,23 @@ use std::time::Duration;
 use telar_core::world::{Grant, GrantError, PowerKind};
 use thiserror::Error;
 
+mod cursor;
 mod held_lock;
 mod identity;
+mod private;
 mod remove;
 mod retire;
 mod size;
+pub use self::size::DirSize;
 mod socket;
 mod wal_snapshot;
 mod watch;
 pub use self::identity::{EntryKind, FileIdentity};
+#[cfg(any(test, feature = "fixture"))]
+pub use self::private::{DurableFault, DurablePoint};
+pub use self::private::{
+    list_private_names, read_durable_private, remove_private, replace_private,
+};
 pub use self::retire::*;
 pub use self::socket::{
     LineError, Lines, PeerRead, UnixEndpoint, UnixPeer, fresh_nonce, read_private,
@@ -63,6 +71,7 @@ enum PublishMode {
     Replace,
     ReplaceExecutable,
     Create,
+    Durable,
 }
 
 impl FilesPower {
@@ -379,19 +388,16 @@ impl FilesPower {
     }
 
     pub fn dir_size_bytes(&self, relative_path: &str) -> Result<u64, FilesError> {
-        let rel = if relative_path.is_empty() || relative_path == "." {
-            None
-        } else {
-            Some(parse_relative_path(relative_path)?)
-        };
-        let Some(canonical_root) = canonical_root_if_present(&self.root)? else {
-            return Ok(0);
-        };
-        let target = match rel {
-            None => canonical_root,
-            Some(ref path) => walk_existing_without_symlinks(&canonical_root, path)?,
-        };
-        size::sum_path_bytes(target)
+        self.dir_size_with_denied_policy(relative_path, |_| false)
+            .map(|size| size.bytes)
+    }
+
+    pub fn dir_size_with_denied_policy(
+        &self,
+        relative_path: &str,
+        allow_denied: impl Fn(&Path) -> bool + Sync,
+    ) -> Result<DirSize, FilesError> {
+        size::measure_dir(&self.root, relative_path, &allow_denied)
     }
 
     pub fn remove_file(&self, relative_path: &str) -> Result<bool, FilesError> {
@@ -501,9 +507,7 @@ impl FilesPower {
         content: &[u8],
         mode: PublishMode,
     ) -> Result<bool, FilesError> {
-        let io_error = |err: io::Error| FilesError::Io {
-            message: err.to_string(),
-        };
+        let io_error = |err: io::Error| socket::io_err(&err);
         let rel = parse_relative_path(relative_path)?;
         reject_if_symlink(&self.root)?;
         let canonical_root = canonical_root_dir(&self.root)?;
@@ -511,29 +515,23 @@ impl FilesPower {
         let parent = target.parent().ok_or_else(|| FilesError::PathEscape {
             path: relative_path.to_owned(),
         })?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
+        let mut temporary = private::stage(parent, &target).map_err(io_error)?;
         temporary.write_all(content).map_err(io_error)?;
         match mode {
-            PublishMode::Create => match temporary.persist_noclobber(target) {
-                Ok(_) => Ok(true),
-                Err(err) if err.error.kind() == ErrorKind::AlreadyExists => Ok(false),
-                Err(err) => Err(io_error(err.error)),
+            PublishMode::Create => match temporary.persist_noclobber(&target) {
+                Ok(_) => return Ok(true),
+                Err(err) if err.error.kind() == ErrorKind::AlreadyExists => return Ok(false),
+                Err(err) => return Err(io_error(err.error)),
             },
             PublishMode::ReplaceExecutable => {
                 fs::set_permissions(temporary.path(), Permissions::from_mode(EXECUTABLE_MODE))
                     .map_err(io_error)?;
-                temporary
-                    .persist(target)
-                    .map_err(|err| io_error(err.error))?;
-                Ok(true)
             }
-            PublishMode::Replace => {
-                temporary
-                    .persist(target)
-                    .map_err(|err| io_error(err.error))?;
-                Ok(true)
-            }
+            PublishMode::Durable => return private::publish_durable(temporary, &target, parent),
+            PublishMode::Replace => {}
         }
+        temporary.persist(&target).map_err(|e| io_error(e.error))?;
+        Ok(true)
     }
 
     pub fn expand_scenario_paths(&self, relative_path: &str) -> Result<Vec<String>, FilesError> {

@@ -60,7 +60,8 @@ pub(in crate::cli::lib) mod kit {
             peers: Vec::new(),
         };
         let clock = Box::new(ManualClock::new(TimestampMs::new(0)));
-        session.conversation = Some(ConversationService::start(Box::new(echo), clock).unwrap());
+        session.conversation.service =
+            Some(ConversationService::start(Box::new(echo), clock).unwrap());
     }
 
     pub(in crate::cli::lib) fn ping(state: &Path, word: &str) -> String {
@@ -81,6 +82,10 @@ pub(in crate::cli::lib) mod kit {
 #[cfg(test)]
 mod tests {
     use super::kit::{ping, serve, socket, stalled};
+    use crate::cli::lib::conversation_auth::Binding;
+    use crate::cli::lib::conversation_requests::{
+        ConversationRequests, Reason, Receipt, Target, fault,
+    };
     use crate::cli::lib::exe_watch::ExecGate;
     use crate::cli::lib::home::{HOST_LOCK, InstallationHome, files_for_dir};
     use crate::cli::lib::host::{
@@ -91,7 +96,7 @@ mod tests {
     };
     use std::path::Path;
     use telar_core::world::{ManualClock, TimestampMs};
-    use telar_scratch::{scratch, socket_dir};
+    use telar_scratch::{TemporaryMode, scratch, socket_dir};
 
     const NOW: i64 = 1_797_069_595_000;
 
@@ -147,5 +152,88 @@ mod tests {
         drop(second);
         assert!(!socket(&state).exists());
         assert!(!locked(&home));
+    }
+
+    fn pass_err(session: &mut HostSession, clock: &ManualClock) -> String {
+        let mut err = Vec::new();
+        session.run_pass_with_clock(clock, &mut err).unwrap();
+        String::from_utf8_lossy(&err).into_owned()
+    }
+
+    fn prepare_interrupted_refusal(home: &InstallationHome) -> (Binding, ConversationRequests) {
+        let journal = ConversationRequests::open(&home.state_dir, &home.name);
+        let b = Binding {
+            instance: home.name.clone(),
+            surface: "acme/surface/chat/1".into(),
+            seat: "s-000001".into(),
+            generation: "gen-1".into(),
+        };
+        let target = Target::new("p", "s", "a");
+        assert_eq!(
+            journal.submit(&b, "r1", &target, "secret composer payload"),
+            Ok(Receipt::Pending)
+        );
+        let arm = fault::FaultGuard::arm(|step, _, seat, _| {
+            if step == fault::Step::Report && seat == "s-000001" {
+                return Err(format!("REQUESTS_BLOCKED: seat {seat}: injected"));
+            }
+            Ok(())
+        });
+        assert!(
+            journal
+                .refuse_pending("s-000001", Reason::SessionChanged)
+                .is_err()
+        );
+        drop(arm);
+        (b, journal)
+    }
+
+    fn check_requests_dir_mode_recovers_report_once(tag: &str, mode: u32) {
+        use std::fs;
+
+        let root = scratch(tag).unwrap();
+        let (team, home, _) = gated_team(&root, &test_cli_env(&root));
+        let (b, journal) = prepare_interrupted_refusal(&home);
+        let guard = TemporaryMode::set(&home.state_dir.join("requests"), mode).unwrap();
+        let clock = ManualClock::new(TimestampMs::new(NOW));
+        let mut first = session(&team, &home);
+        let err1 = pass_err(&mut first, &clock);
+        assert!(err1.contains("REQUESTS_BLOCKED"), "{err1}");
+        assert!(!err1.contains("conversation request is refused"), "{err1}");
+        assert_eq!(work_recorded(&home), 0);
+        drop(first);
+        drop(guard);
+        assert_eq!(journal.reserved("s-000001"), Ok(true));
+        let mut second = session(&team, &home);
+        let err2 = pass_err(&mut second, &clock);
+        assert!(err2.contains("host-refusals/"), "{err2}");
+        assert!(!err2.contains("conversation request is refused"), "{err2}");
+        assert!(
+            !err2.contains("secret composer payload") && !err2.contains("r1"),
+            "{err2}"
+        );
+        let report =
+            fs::read_to_string(home.state_dir.join("host-refusals/s-000001.0.log")).unwrap();
+        assert_eq!(
+            report,
+            "seat s-000001: its conversation request is refused: its session changed\n"
+        );
+        assert_eq!(journal.reserved("s-000001"), Ok(false));
+        assert_eq!(
+            journal.status(&b, "r1"),
+            Ok(Some(Receipt::Refused(Reason::SessionChanged)))
+        );
+        assert!(!pass_err(&mut second, &clock).contains("host-refusals/"));
+        assert_eq!(work_recorded(&home), 1);
+    }
+
+    #[test]
+    fn conversation_requests_sync_failure_refusal_recovers_report_once() {
+        check_requests_dir_mode_recovers_report_once("conv-req-sync-refusal", 0o300);
+    }
+
+    #[test]
+    fn conversation_requests_readonly_requests_dir_does_not_duplicate_report() {
+        check_requests_dir_mode_recovers_report_once("conv-req-ro-dir", 0o500);
     }
 }

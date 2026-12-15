@@ -1,16 +1,18 @@
 use super::Streams;
 use super::args::Format;
 use super::context::Context;
+use super::disk::is_managed_seat_temp_descendant;
 use super::home::{CliEnv, InstallationHome, RegisteredEntry, TRAIL_FILE, Terminal, files_for_dir};
 use super::query::open_readonly_store;
 use super::refusal::cli_refusal;
+use core::time::Duration;
 use std::io::{self, ErrorKind, Write};
 use std::path::PathBuf;
 use telar_core::case::Refusal;
 use telar_powers::files::{FileWatcher, FilesError, FilesPower, WatchChange};
 use telar_powers::process::ExitCode;
 use telar_store::sqlite::SqliteTrailStore;
-use telar_view::doc::{CaseDoc, CasesDoc, StatusDoc, StoryDoc};
+use telar_view::doc::{CaseDoc, CasesDoc, StatusDiskDoc, StatusDoc, StoryDoc};
 
 const CLEAR_HOME: &[u8] = b"\x1b[2J\x1b[H";
 
@@ -131,6 +133,16 @@ enum BurstKind {
     Other,
 }
 
+const MAX_BURST_DRAIN: usize = 64;
+
+fn watch_runtime_refusal(err: &FilesError) -> Refusal {
+    cli_refusal(
+        "TRAIL_ERROR",
+        format!("file watcher failed: {err}"),
+        "Restart telar status --watch and check permissions and watcher limits.",
+    )
+}
+
 impl WatchHandle {
     fn any_trail_changed(&mut self) -> bool {
         let mut changed = false;
@@ -153,8 +165,15 @@ impl WatchHandle {
         } else {
             BurstKind::Other
         };
-        while let Some(next) = self.watcher.try_recv() {
-            if next != WatchChange::FileCloseWrite {
+        for _ in 0..MAX_BURST_DRAIN {
+            let next = self
+                .watcher
+                .recv_timeout(Duration::ZERO)
+                .map_err(|err| watch_runtime_refusal(&err))?;
+            let Some(change) = next else {
+                break;
+            };
+            if change != WatchChange::FileCloseWrite {
                 kind = BurstKind::Other;
             }
         }
@@ -165,9 +184,10 @@ impl WatchHandle {
 impl WatchSource for WatchHandle {
     fn wait_change(&mut self) -> Result<bool, Refusal> {
         loop {
-            let Ok(first) = self.watcher.recv() else {
-                return Ok(false);
-            };
+            let first = self
+                .watcher
+                .recv()
+                .map_err(|err| watch_runtime_refusal(&err))?;
             if self.process_burst(first)? {
                 return Ok(true);
             }
@@ -319,7 +339,7 @@ fn watch_state_tree(watcher: &mut FileWatcher, home: &InstallationHome) -> Resul
             "Check the installation state directory.",
         )
     })?;
-    match watcher.add_tree(&state_files, ".") {
+    match watcher.add_tree_with_denied_policy(&state_files, ".", is_managed_seat_temp_descendant) {
         Ok(()) => Ok(true),
         Err(FilesError::NotFound { .. }) => Ok(false),
         Err(err) => Err(cli_refusal(
@@ -511,10 +531,18 @@ pub(super) fn status_key(doc: &StatusDoc) -> io::Result<String> {
         inst.last_pass_at = None;
         inst.last_pass_age_ms = None;
         let has_measured_disk = inst.disk.is_some();
-        if let Some(disk) = &mut inst.disk {
-            disk.total_bytes = 0;
-            disk.share_bytes = 0;
-            disk.state_bytes = 0;
+        match &mut inst.disk {
+            Some(StatusDiskDoc::Disk(disk)) => {
+                disk.total_bytes = 0;
+                disk.share_bytes = 0;
+                disk.state_bytes = 0;
+            }
+            Some(StatusDiskDoc::DiskLowerBound(lb)) => {
+                lb.total_bytes_at_least = 0;
+                lb.share_bytes = 0;
+                lb.state_bytes_at_least = 0;
+            }
+            None => {}
         }
         if has_measured_disk && let Some(checks) = &mut inst.checks {
             for check in checks.iter_mut().filter(|check| check.name == "disk") {
@@ -577,7 +605,10 @@ mod tests {
     use telar_powers::files::FilesPower;
     use telar_powers::process::ExitCode;
     use telar_store::sqlite::SqliteTrailStore;
-    use telar_view::doc::{DiskUsageDoc, StatusCheckDoc, StatusDoc, StatusInstanceDoc};
+    use telar_view::doc::{
+        DiskLowerBoundDoc, DiskUsageDoc, LowerBoundOverBudget, StatusCheckDoc, StatusDiskDoc,
+        StatusDoc, StatusInstanceDoc,
+    };
 
     fn open_rw_trail(home: &InstallationHome) -> SqliteTrailStore {
         fs::create_dir_all(&home.share_dir).unwrap();
@@ -747,7 +778,7 @@ mod tests {
         assert_eq!(lines, vec!["{\"seq\":null}", "{\"seq\":1}", "{\"seq\":2}"]);
     }
 
-    fn status_doc_for_key(disk: Option<DiskUsageDoc>, disk_check: StatusCheckDoc) -> StatusDoc {
+    fn status_doc_for_key(disk: Option<StatusDiskDoc>, disk_check: StatusCheckDoc) -> StatusDoc {
         StatusDoc {
             format: StatusDoc::FORMAT,
             multi_instance: false,
@@ -792,33 +823,33 @@ mod tests {
             detail: Some(detail.to_owned()),
         };
         let under_a = status_doc_for_key(
-            Some(DiskUsageDoc {
+            Some(StatusDiskDoc::Disk(DiskUsageDoc {
                 total_bytes: 1_000,
                 share_bytes: 900,
                 state_bytes: 100,
                 budget_bytes: 1_000_000,
                 over_budget: false,
-            }),
+            })),
             chk(true, "1.0 KiB / 976.6 KiB"),
         );
         let under_b = status_doc_for_key(
-            Some(DiskUsageDoc {
+            Some(StatusDiskDoc::Disk(DiskUsageDoc {
                 total_bytes: 100_000,
                 share_bytes: 900,
                 state_bytes: 99_100,
                 budget_bytes: 1_000_000,
                 over_budget: false,
-            }),
+            })),
             chk(true, "97.7 KiB / 976.6 KiB"),
         );
         let over = status_doc_for_key(
-            Some(DiskUsageDoc {
+            Some(StatusDiskDoc::Disk(DiskUsageDoc {
                 total_bytes: 2_000_000,
                 share_bytes: 900,
                 state_bytes: 1_999_100,
                 budget_bytes: 1_000_000,
                 over_budget: true,
-            }),
+            })),
             chk(false, "disk budget exceeded: 1.9 MiB / 976.6 KiB"),
         );
         assert_eq!(status_key(&under_a).unwrap(), status_key(&under_b).unwrap());
@@ -830,5 +861,96 @@ mod tests {
             status_key(&unverified_a).unwrap(),
             status_key(&unverified_b).unwrap()
         );
+    }
+
+    #[test]
+    fn status_key_tracks_disk_lower_bound_completeness_and_overage_transitions() {
+        let chk = |ok, detail: &str| StatusCheckDoc {
+            name: String::from("disk"),
+            ok,
+            detail: Some(detail.to_owned()),
+        };
+        let complete = |over_budget| {
+            status_doc_for_key(
+                Some(StatusDiskDoc::Disk(DiskUsageDoc {
+                    total_bytes: 1_000,
+                    share_bytes: 900,
+                    state_bytes: 100,
+                    budget_bytes: 1_000_000,
+                    over_budget,
+                })),
+                chk(!over_budget, "1.0 KiB / 976.6 KiB"),
+            )
+        };
+        let lower_bound = |total, over_budget, detail| {
+            status_doc_for_key(
+                Some(StatusDiskDoc::DiskLowerBound(DiskLowerBoundDoc {
+                    total_bytes_at_least: total,
+                    share_bytes: 900,
+                    state_bytes_at_least: total - 900,
+                    budget_bytes: 1_000_000,
+                    over_budget,
+                    reason: String::from("seat temporary data unreadable"),
+                })),
+                chk(false, detail),
+            )
+        };
+        let lb_a = lower_bound(1_000, LowerBoundOverBudget::Unknown, "unverified: 1000 B");
+        let lb_b = lower_bound(50_000, LowerBoundOverBudget::Unknown, "unverified: 50000 B");
+        let lb_over = lower_bound(
+            2_000_000,
+            LowerBoundOverBudget::Proven,
+            "exceeded: 2000000 B",
+        );
+        assert_eq!(status_key(&lb_a).unwrap(), status_key(&lb_b).unwrap());
+        assert_ne!(
+            status_key(&lb_a).unwrap(),
+            status_key(&complete(false)).unwrap()
+        );
+        assert_ne!(status_key(&lb_a).unwrap(), status_key(&lb_over).unwrap());
+        assert_ne!(
+            status_key(&lb_over).unwrap(),
+            status_key(&complete(true)).unwrap()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watch_handle_fatal_error_surfaces_trail_error_refusal_instead_of_success() {
+        let dir = telar_scratch::scratch("watch-fatal-refusal").unwrap();
+        let home = InstallationHome {
+            name: String::from("fatal"),
+            config_dir: dir.join("cfg"),
+            share_dir: dir.join("share"),
+            state_dir: dir.join("state"),
+        };
+        let _writer = open_rw_trail(&home);
+        fs::create_dir_all(&home.state_dir).unwrap();
+        let target = [WatchTarget {
+            home: &home,
+            state: StateWatch::FullTrees,
+        }];
+        let handle = open_watcher(&target).unwrap().unwrap();
+        fs::remove_dir_all(&home.state_dir).unwrap();
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut streams = Streams::new(&mut out, &mut err, Format::Json);
+        let code = run_loop_with(
+            Some(handle),
+            Format::Json,
+            &Terminal::default(),
+            &mut streams,
+            |_err| {
+                Ok(Ok(WatchFrame {
+                    key: String::from("k1"),
+                    output: b"{\"frame\":1}\n".to_vec(),
+                    flow: WatchFlow::Continue,
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::FAILURE);
+        let text = str::from_utf8(&out).unwrap();
+        assert!(text.contains("TRAIL_ERROR"), "{text}");
     }
 }

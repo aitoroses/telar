@@ -17,8 +17,8 @@ pub use self::lib::{
 pub use self::lib::{case_cost_from_index, collect_advisory_checks};
 pub use self::show::{ShowInputs, ShowMode, show};
 pub use self::status::{
-    DiskUsageInput, StatusCaseInput, StatusCaseKind, StatusInputs, StatusInstanceInput,
-    StatusSinceInput, format_missing_need, format_missing_need_scoped, format_missing_need_with,
-    missing_need_reason, status,
+    DiskInput, DiskLowerBoundInput, DiskUsageInput, StatusCaseInput, StatusCaseKind, StatusInputs,
+    StatusInstanceInput, StatusSinceInput, format_missing_need, format_missing_need_scoped,
+    format_missing_need_with, missing_need_reason, status,
 };
 pub use self::view::{InstanceViewRows, ViewBuildError, ViewFilter, ViewInputs, view};

@@ -27,6 +27,41 @@ expect "Cargo.lock" "all"
 expect $'crates/telar-cli/src/main.rs\njustfile' "all"
 expect "" "none"
 
+(
+  export XDG_STATE_HOME
+  XDG_STATE_HOME="$(mktemp -d)"
+  trap 'rm -rf "$XDG_STATE_HOME"' EXIT
+  export TELAR_SEAT="sample/s-000001"
+  cache="$XDG_STATE_HOME/telar/sample/roots/cache"
+  export CARGO_TARGET_DIR="$cache/first target"
+  unset CARGO_BUILD_BUILD_DIR
+  mkdir -p "$CARGO_TARGET_DIR" "$cache/second" "$cache/build" "$cache-other"
+  ln -s "$cache-other" "$cache/escape"
+  check=scripts/check-cargo-output.sh
+  test "$("$check" test)" = "$CARGO_TARGET_DIR"
+  test "$("$check" test --target-dir "$cache/second" --config "build.build-dir=\"$cache/build\"")" = "$cache/second"
+  refuses() {
+    local message
+    if message="$("$check" test "$@" 2>&1)" || [[ "$message" != *"Cannot run test."* ]]; then
+      echo "expected an output allocation refusal, got: $message" >&2
+      exit 1
+    fi
+  }
+  refuses --target-dir="$cache-other"
+  refuses --target-dir "$cache/missing"
+  refuses --config "build.build-dir=\"$cache/escape\""
+  CARGO_BUILD_BUILD_DIR="$cache-other" refuses
+  CARGO_TARGET_DIR="$cache" refuses
+  test ! -e "$cache/missing"
+  export GITHUB_ACTIONS=true GITHUB_WORKSPACE="$XDG_STATE_HOME/checkout" TELAR_SEAT=ci/s-000000
+  export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+  mkdir -p "$CARGO_TARGET_DIR/darwin-check"
+  test "$("$check" test)" = "$CARGO_TARGET_DIR"
+  "$check" lint --target-dir "$CARGO_TARGET_DIR/darwin-check" >/dev/null
+  refuses --target-dir "$cache-other"
+  TELAR_SEAT=sample/s-000001 refuses
+)
+
 test_recipe="$(awk '/^test /{found=1; next} found && /^    /{sub(/^    /, ""); print; next} found{exit}' justfile)"
 if [ "$test_recipe" != "scripts/test.sh {{args}}" ]; then
   echo "test plan failed: justfile test recipe must delegate solely to scripts/test.sh {{args}}, got: $test_recipe" >&2

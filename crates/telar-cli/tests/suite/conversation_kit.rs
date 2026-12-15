@@ -10,23 +10,27 @@ use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use telar_cli::cli::{Authority, ConversationDriver};
+use telar_cli::cli::{
+    Authority, Binding, ConversationDriver, ConversationEndpoint, FocusEnv, FocusTarget, Page,
+    SnapshotSource, request_focus,
+};
 use telar_powers::files::{Lines, PeerRead, UnixEndpoint, UnixPeer};
 use telar_powers::process::{Monotonic, Stopwatch};
-use telar_scratch::{Scratch, scratch};
+use telar_scratch::{Scratch, scratch, socket_dir};
 
 pub(crate) const INSTANCE: &str = "acme";
 pub(crate) const CHAT: &str = "acme/surface/chat/1";
 pub(crate) const SEAT: &str = "s-000001";
 pub(crate) const OPERATOR_KEY: [u8; 32] = [7; 32];
 pub(crate) const UI_KEY: [u8; 32] = [9; 32];
+pub(crate) const WRONG_KEY: [u8; 32] = [5; 32];
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut out, b| {
@@ -97,14 +101,14 @@ impl Keys {
     }
 }
 
-pub(crate) fn mac(key: [u8; 32], side: &str, offer: &Value, nonce: &str) -> String {
+pub(crate) fn mac(key: [u8; 32], side: &str, purpose: &str, offer: &Value, nonce: &str) -> String {
     let b = &offer["binding"];
     let mut m = Hmac::<Sha256>::new_from_slice(&key).unwrap();
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
     let fields = [
         "telar.conversation-auth/1".to_owned(),
         side.to_owned(),
-        "operator".to_owned(),
+        purpose.to_owned(),
         text(&b["instance"]),
         text(&b["surface"]),
         text(&b["seat"]),
@@ -227,7 +231,7 @@ pub(crate) struct Responder {
 
 impl Responder {
     pub(crate) fn serve(tag: &str, script: Script) -> Self {
-        let state = telar_scratch::socket_dir(tag).unwrap();
+        let state = socket_dir(tag).unwrap();
         private_dir(&state.join("conversation"));
         let listener = UnixListener::bind(socket(&state)).unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
@@ -275,4 +279,278 @@ pub(crate) fn recv(io: &mut BufReader<UnixStream>) -> String {
     let mut line = String::new();
     io.read_line(&mut line).unwrap();
     line
+}
+
+pub(crate) type Asked = Arc<Mutex<Vec<Option<Value>>>>;
+
+pub(crate) struct Pages(pub(crate) Asked, pub(crate) Option<Vec<Page>>);
+
+impl SnapshotSource for Pages {
+    fn page(&mut self, _: &Binding, from: Option<&Value>) -> Option<Page> {
+        self.0.lock().unwrap().push(from.cloned());
+        let pages = self.1.as_ref()?;
+        let after = pages
+            .iter()
+            .position(|p| !p.complete && Some(&p.cursor) == from);
+        pages
+            .get(after.map_or(0, |at| at.saturating_add(1)))
+            .cloned()
+    }
+}
+
+pub(crate) fn history(offset: u64) -> Vec<Page> {
+    let item = |i: u64, role: &str| json!({ "id": format!("m{i}"), "order": i, "revision": 0, "role": role, "text": format!("text {i}") });
+    vec![Page {
+        cursor: json!({ "epoch": "e1", "offset": offset }),
+        items: vec![item(0, "user"), item(1, "assistant")],
+        complete: true,
+    }]
+}
+
+pub(crate) struct Rig {
+    pub(crate) ep: ConversationEndpoint,
+    pub(crate) keys: Keys,
+    _dir: Scratch,
+    pub(crate) state: PathBuf,
+    pub(crate) now: i64,
+    pub(crate) asked: Asked,
+}
+
+impl Rig {
+    pub(crate) fn new(tag: &str, pages: Option<Vec<Page>>) -> Self {
+        let dir = socket_dir(tag).unwrap();
+        let keys = Keys::new(tag);
+        let asked = Asked::default();
+        let source = Box::new(Pages(Arc::clone(&asked), pages));
+        let ep = ConversationEndpoint::open(&dir, &keys.host, authority("gen-1"), source).unwrap();
+        Self {
+            state: dir.to_path_buf(),
+            _dir: dir,
+            keys,
+            ep,
+            now: 1_000,
+            asked,
+        }
+    }
+
+    pub(crate) fn settle(&mut self) -> usize {
+        let mut total = 0_usize;
+        for _ in 0..256 {
+            let work = self.ep.turn(self.now);
+            if work == 0 {
+                break;
+            }
+            total = total.saturating_add(work);
+        }
+        total
+    }
+
+    pub(crate) fn cursors(&self) -> usize {
+        let debug = format!("{:?}", self.ep);
+        let (_, rest) = debug.split_once("cursors: ").unwrap();
+        rest.split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    pub(crate) fn ui(&self) -> Ui {
+        Ui::connect(self.ep.socket())
+    }
+
+    pub(crate) fn registered(&mut self) -> Ui {
+        let mut ui = self.ui();
+        ui.handshake(self, "surface", UI_KEY);
+        ui.send(&ui.frame("register", &json!({ "requestId": "r-1" })));
+        let page = ui.recv(self).unwrap();
+        ui.send(&ui.frame(
+            "ack",
+            &json!({ "requestId": "r-1", "cursor": page["cursor"] }),
+        ));
+        self.settle();
+        ui
+    }
+
+    pub(crate) fn focus(&self, wait: Duration) -> JoinHandle<Result<(), String>> {
+        let (state, creds) = (self.state.clone(), self.keys.operator.clone());
+        thread::spawn(move || {
+            let (time, wait) = within(wait);
+            let env = FocusEnv {
+                state_dir: &state,
+                credentials: Some(&creds),
+                seat_context: None,
+                time,
+                wait,
+            };
+            let target = FocusTarget {
+                instance: INSTANCE,
+                surface: CHAT,
+                seat: SEAT,
+            };
+            request_focus(&env, &target)
+        })
+    }
+
+    pub(crate) fn finish(&mut self, focus: JoinHandle<Result<(), String>>) -> Result<(), String> {
+        for _ in 0..2_000 {
+            if focus.is_finished() {
+                break;
+            }
+            if self.settle() == 0 {
+                self.ep.wait(Duration::from_millis(5));
+            }
+        }
+        focus
+            .join()
+            .unwrap_or_else(|_| Err(String::from("the requester panicked")))
+    }
+}
+
+pub(crate) struct Ui {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    pub(crate) binding: Value,
+    pub(crate) last_proof: String,
+}
+
+impl Ui {
+    pub(crate) fn connect(path: &Path) -> Self {
+        let stream = UnixStream::connect(path).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        Self {
+            stream,
+            buf: Vec::new(),
+            binding: Value::Null,
+            last_proof: String::new(),
+        }
+    }
+
+    pub(crate) fn send(&mut self, line: &str) {
+        self.raw(format!("{line}\n").as_bytes());
+    }
+
+    pub(crate) fn raw(&mut self, bytes: &[u8]) {
+        self.stream.set_nonblocking(false).unwrap();
+        self.stream.write_all(bytes).unwrap();
+        self.stream.set_nonblocking(true).unwrap();
+    }
+
+    pub(crate) fn push(&mut self, rig: &mut Rig, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            match self.stream.write(bytes) {
+                Ok(n) => bytes = &bytes[n..],
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => panic!("{e}"),
+            }
+            rig.settle();
+        }
+    }
+
+    pub(crate) fn offer(&mut self, bytes: &[u8], mut sent: usize) -> usize {
+        let at = |sent: usize| sent.checked_rem(bytes.len()).unwrap();
+        while let Ok(n) = self.stream.write(&bytes[at(sent)..]) {
+            if n == 0 {
+                break;
+            }
+            sent = sent.checked_add(n).unwrap();
+        }
+        sent
+    }
+
+    fn pull(&mut self) -> bool {
+        let mut chunk = vec![0_u8; 65_536];
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return false,
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    pub(crate) fn recv(&mut self, rig: &mut Rig) -> Option<Value> {
+        for _ in 0..4_000 {
+            rig.settle();
+            let open = self.pull();
+            if let Some(at) = self.buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=at).collect();
+                return Some(serde_json::from_slice(&line).unwrap());
+            }
+            if !open {
+                return None;
+            }
+            rig.ep.wait(Duration::from_millis(5));
+        }
+        None
+    }
+
+    pub(crate) fn open(&mut self, rig: &mut Rig) -> bool {
+        rig.settle();
+        self.pull()
+    }
+
+    pub(crate) fn peek(&mut self) -> (bool, usize) {
+        let open = self.pull();
+        (open, self.buf.len())
+    }
+
+    pub(crate) fn closed(&mut self, rig: &mut Rig) -> bool {
+        while self.recv(rig).is_some() {}
+        !self.pull()
+    }
+
+    pub(crate) fn frame(&self, kind: &str, body: &Value) -> String {
+        let mut f = json!({ "format": "telar.conversation/1", "kind": kind });
+        for (k, v) in self
+            .binding
+            .as_object()
+            .unwrap()
+            .iter()
+            .chain(body.as_object().unwrap())
+        {
+            f[k] = v.clone();
+        }
+        f.to_string()
+    }
+
+    pub(crate) fn handshake(&mut self, rig: &mut Rig, purpose: &str, key: [u8; 32]) {
+        let outcome = self.handshake_as(rig, (purpose, SEAT), key, None);
+        assert_eq!(outcome, "ACCEPTED");
+    }
+
+    pub(crate) fn handshake_as(
+        &mut self,
+        rig: &mut Rig,
+        (purpose, seat): (&str, &str),
+        key: [u8; 32],
+        replay: Option<&str>,
+    ) -> String {
+        let nonce = hex(&[3_u8; 32]);
+        let hello = json!({ "auth": "telar.conversation-auth/1", "purpose": purpose, "surface": CHAT, "seat": seat, "nonce": nonce });
+        self.send(&hello.to_string());
+        let Some(offer) = self.recv(rig) else {
+            return String::from("CLOSED");
+        };
+        if let Some(code) = offer["refused"].as_str() {
+            return code.to_owned();
+        }
+        let host_proved =
+            offer["proof"].as_str() == Some(&mac(key, "host", purpose, &offer, &nonce));
+        let proof = replay.map_or_else(|| mac(key, "peer", purpose, &offer, &nonce), str::to_owned);
+        self.send(&json!({ "proof": proof }).to_string());
+        self.last_proof = proof;
+        let accepted = self.recv(rig).unwrap_or_default();
+        if let Some(code) = accepted["refused"].as_str() {
+            return code.to_owned();
+        }
+        self.binding = offer["binding"].clone();
+        let ok = accepted == json!({ "accepted": true }) && host_proved;
+        if ok {
+            "ACCEPTED".into()
+        } else {
+            accepted.to_string()
+        }
+    }
 }

@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -31,6 +31,7 @@ impl StatusDoc {
         "/instances/*/runnerErrors/*/nextRetryAtMs",
         "/instances/*/checks/*/ok",
         "/instances/*/disk/overBudget",
+        "/instances/*/diskLowerBound/overBudget",
         "/instances/*/inbox/*/seat",
         "/instances/*/inbox/*/askedAtMs",
         "/yourTurn/*/case",
@@ -71,8 +72,10 @@ impl StatusDoc {
         "ok",
         "fail",
         "disk",
+        "at least",
         "share",
         "state",
+        "[incomplete]",
         "[over budget]",
         "unobservable",
         "check error",
@@ -139,8 +142,8 @@ pub struct StatusInstanceDoc {
     pub held_seats: Vec<StatusHeldDoc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checks: Option<Vec<StatusCheckDoc>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub disk: Option<DiskUsageDoc>,
+    #[serde(flatten)]
+    pub disk: Option<StatusDiskDoc>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inbox: Vec<StatusInboxItemDoc>,
 }
@@ -159,12 +162,45 @@ pub struct StatusInboxItemDoc {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub enum StatusDiskDoc {
+    Disk(DiskUsageDoc),
+    DiskLowerBound(DiskLowerBoundDoc),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DiskUsageDoc {
     pub total_bytes: u64,
     pub share_bytes: u64,
     pub state_bytes: u64,
     pub budget_bytes: u64,
     pub over_budget: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LowerBoundOverBudget {
+    Proven,
+    Unknown,
+}
+
+impl Serialize for LowerBoundOverBudget {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Proven => serializer.serialize_bool(true),
+            Self::Unknown => serializer.serialize_none(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskLowerBoundDoc {
+    pub total_bytes_at_least: u64,
+    pub share_bytes: u64,
+    pub state_bytes_at_least: u64,
+    pub budget_bytes: u64,
+    pub over_budget: LowerBoundOverBudget,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

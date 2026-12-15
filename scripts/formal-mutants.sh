@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [ -n "${TELAR_SEAT:-}" ]; then scripts/check-cargo-output.sh 'just formal-mutants' >/dev/null; fi
 
 dir=.claude/skills/core-formal/mutants
 expected="$dir/expected-misses.tsv"

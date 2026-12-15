@@ -174,7 +174,7 @@ const isFrame = (raw: unknown, bodies: readonly [Shape, Shape?][]): raw is Conve
 
 const lexicallyAmbiguous = (line: string): boolean => {
   const open: Set<unknown>[] = [];
-  for (const [t] of line.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]|-?[0-9][0-9.eE+-]*/g)) {
+  for (const [t] of line.matchAll(/"(?:[^"\\]+|\\.)*"\s*:?|[{}]|-?[0-9][0-9.eE+-]*/g)) {
     if (/^[-0-9]/.test(t)) {
       if (!/^(0|[1-9][0-9]*)$/.test(t)) return true;
     } else if (t === "{") open.push(new Set());

@@ -14,10 +14,11 @@ pub use self::show::{
 };
 pub use self::status::StatusHeldDoc;
 pub use self::status::{
-    DiskUsageDoc, StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc,
-    StatusErrorDoc, StatusIdleDoc, StatusInboxItemDoc, StatusInstanceDoc, StatusPinnedDoc,
-    StatusRotatedDoc, StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc,
-    StatusUnobservableDoc, StatusWaitingDoc, StatusYourTurnDoc,
+    DiskLowerBoundDoc, DiskUsageDoc, LowerBoundOverBudget, StatusActionableDoc, StatusCheckDoc,
+    StatusCheckErrorDoc, StatusDiskDoc, StatusDoc, StatusErrorDoc, StatusIdleDoc,
+    StatusInboxItemDoc, StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc, StatusRunnerErrorDoc,
+    StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc, StatusUnobservableDoc, StatusWaitingDoc,
+    StatusYourTurnDoc,
 };
 pub use self::view::{
     ColumnRole, ScalarColumnRole, ViewArgMeta, ViewCompletes, ViewDoc, ViewMeta, format_view_cmd,

@@ -26,9 +26,17 @@ lint:
         "$@" >"$tmp/$idx.out" 2>"$tmp/$idx.err" &
         pids+=("$!")
     }
+    darwin_env=(CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/darwin-check")
+    if [ -n "${TELAR_SEAT:-}" ]; then
+        target="$(scripts/check-cargo-output.sh 'just lint')"
+        if [ "${TELAR_CHECK_DARWIN:-}" = 1 ]; then
+            darwin_env=("CARGO_TARGET_DIR=$target/darwin-check" "CARGO_BUILD_BUILD_DIR=$target/darwin-check")
+            env "${darwin_env[@]}" scripts/check-cargo-output.sh 'just lint (aarch64-apple-darwin)' >/dev/null
+        fi
+    fi
     run_bg "cargo" bash -euo pipefail -c 'cargo clippy --workspace --all-targets --locked -- -D warnings && cargo check -p telar-core --all-targets --locked && cargo run --quiet --locked -p telar-source-check -- .'
     if [ "${TELAR_CHECK_DARWIN:-}" = 1 ]; then
-        run_bg "aarch64-apple-darwin" env CC_aarch64_apple_darwin="$PWD/scripts/darwin-cc.sh" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/darwin-check" bash -euo pipefail -c 'cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings && echo "lint: cargo clippy --workspace --all-targets --target aarch64-apple-darwin passed in ${SECONDS}s"'
+        run_bg "aarch64-apple-darwin" env CC_aarch64_apple_darwin="$PWD/scripts/darwin-cc.sh" "${darwin_env[@]}" bash -euo pipefail -c 'cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings && echo "lint: cargo clippy --workspace --all-targets --target aarch64-apple-darwin passed in ${SECONDS}s"'
     fi
     run_bg "ast-grep" ast-grep test --skip-snapshot-tests
     if [ -n "$base" ]; then
@@ -62,6 +70,7 @@ test *args:
 formal:
     #!/usr/bin/env bash
     set -euo pipefail
+    if [ -n "${TELAR_SEAT:-}" ]; then scripts/check-cargo-output.sh 'just formal' >/dev/null; fi
     meta="$(mktemp -d)"
     trap 'rm -rf "$meta"' EXIT
     scripts/explore-lock.sh cargo nextest run --locked --profile formal --cargo-profile release -p telar-core --run-ignored all --test formal
