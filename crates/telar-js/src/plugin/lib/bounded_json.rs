@@ -464,6 +464,59 @@ mod tests {
         assert_eq!(message.as_ptr(), address);
     }
 
+    fn measured_conversion(probe: &str) -> i32 {
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        let probe = format!(
+            r#"
+            let bytes = 0;
+            const native = String;
+            const slice = native.prototype.slice;
+            native.prototype.slice = function (a, b) {{
+                if (this.startsWith("Error: ") && this.length > 35) bytes += this.length;
+                return slice.call(this, a, b);
+            }};
+            globalThis.String = function (x) {{
+                const s = native(x);
+                if (x === Number.MAX_VALUE) bytes += s.length;
+                return s;
+            }};
+            String.prototype = native.prototype;
+            const h = {HELPERS_JS};
+            for (const cap of [256, 262144]) {{
+                {probe}
+            }}
+            bytes;
+        "#
+        );
+        ctx.with(|ctx| ctx.eval::<i32, _>(probe)).unwrap()
+    }
+
+    #[test]
+    fn bounded_numeric_conversion_reserves_before_formatting() {
+        let bytes = measured_conversion(
+            r#"
+            const [status, used, message] = h.serializeBounded(
+                ["x".repeat(cap - 5), Number.MAX_VALUE], cap, () => false);
+            if (status !== 1 || used + message.length > cap) throw Error("bad rejection");
+            "#,
+        );
+        assert_eq!(bytes, 0, "discarded numeric conversion");
+    }
+
+    #[test]
+    fn bounded_diagnostics_never_create_an_oversized_prefix() {
+        let bytes = measured_conversion(
+            r#"
+            const value = {a:"x".repeat(cap - 76), get b() {throw Error("e".repeat(4000))}};
+            const [status, used, message] = h.serializeBounded(
+                {type:"answer",id:"1",value}, cap, () => false);
+            if (status !== 2 || used + message.length > cap) throw Error("bad exception");
+            "#,
+        );
+        assert_eq!(bytes, 0, "discarded formatted diagnostic");
+    }
+
     #[test]
     fn rejected_escapes_do_not_spend_the_diagnostic_allowance() {
         let rt = Runtime::new().unwrap();
