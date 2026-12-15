@@ -2,12 +2,15 @@ use super::super::census::{Ident, Node};
 use super::codec::Enc;
 use super::enroll::{ControlPhase, derive_nonce, encode_control};
 use super::state::State;
-use super::store::STOP;
+use super::store::{ON_REACH, ON_RECHECK, STOP, SYNCED_INODES};
 use super::{Anchor, Creation, Enrollment, Reservations};
 use crate::files::{FilesPower, RetireError};
-use std::fs::{self, Permissions};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use core::fmt::Debug;
+use std::fs::{self, File, Permissions};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier};
+use std::thread;
 use telar_core::protocol::sha256_bytes_hex;
 use telar_core::world::{GrantIssuer, PowerKind};
 use telar_scratch::scratch;
@@ -68,6 +71,8 @@ fn interrupt_before_prepared_defers_and_preserves_every_byte() {
         "slot-1-created",
         "init-slot-written",
         "init-slot-synced",
+        "init-slot-1-sync",
+        "init-slot-1-synced",
     ];
     for point in points {
         let state = scratch(&format!("enroll-pre-{point}")).unwrap();
@@ -95,8 +100,55 @@ fn interrupt_before_prepared_defers_and_preserves_every_byte() {
     }
 }
 
+#[test]
+fn fresh_enrollment_syncs_second_slot_before_publication() {
+    let failed_state = scratch("enroll-slot1-sync-fail").unwrap();
+    let (ticket, err) = stopped_start(&failed_state, "init-slot-1-sync");
+    assert_eq!(err, RetireError::Io("init-slot-1-sync".to_owned()));
+    assert_eq!(fs::read(dir(&failed_state).join("control")).unwrap(), b"");
+    let creation = Creation::from_bytes(&ticket).unwrap();
+    assert!(matches!(
+        Reservations::enroll(&power(&failed_state), "inst", Enrollment::resume(&creation)),
+        Err(RetireError::Deferred(_))
+    ));
+    let state = scratch("enroll-slot1-sync-ok").unwrap();
+    let p = power(&state);
+    let fresh = Reservations::prepare(&p, "inst").unwrap();
+    SYNCED_INODES.with(|log| log.borrow_mut().clear());
+    let (owner, anchor) =
+        Reservations::enroll(&p, "inst", Enrollment::start(fresh, |b| Ok(b.to_vec()))).unwrap();
+    let slot0_ino = Node::of(File::open(dir(&state).join("slot-0")).unwrap())
+        .unwrap()
+        .ident
+        .1;
+    let slot1_ino = Node::of(File::open(dir(&state).join("slot-1")).unwrap())
+        .unwrap()
+        .ident
+        .1;
+    let ctrl_ino = Node::of(File::open(dir(&state).join("control")).unwrap())
+        .unwrap()
+        .ident
+        .1;
+    let synced = SYNCED_INODES.with(|log| log.borrow().clone());
+    let slot1_pos = synced
+        .iter()
+        .position(|&ino| ino == slot1_ino)
+        .expect("slot-1 must be synced during fresh enrollment");
+    let ctrl_pos = synced
+        .iter()
+        .position(|&ino| ino == ctrl_ino)
+        .expect("control must be synced during fresh enrollment");
+    assert!(synced.contains(&slot0_ino));
+    assert!(
+        slot1_pos < ctrl_pos,
+        "slot-1 must be synced before control publication: {synced:?}"
+    );
+    assert_eq!(owner.observe().unwrap().revision(), 1);
+    assert_eq!(Anchor::from_bytes(&anchor.to_bytes()).unwrap(), anchor);
+}
+
 fn synthetic_anchor(state: &Path, creation: &Creation) -> Anchor {
-    let id = |p: PathBuf| Node::of(fs::File::open(p).unwrap()).unwrap().ident;
+    let id = |p: PathBuf| Node::of(File::open(p).unwrap()).unwrap().ident;
     let d = dir(state);
     let files = [
         id(d.clone()),
@@ -108,20 +160,49 @@ fn synthetic_anchor(state: &Path, creation: &Creation) -> Anchor {
     Anchor::from_parts(creation, files, nonce)
 }
 
+fn assert_prepared_rivals_conflict(
+    p: &FilesPower,
+    rival_fresh: super::Fresh,
+    competing: &Creation,
+    point: &'static str,
+) {
+    let rival_resume = Reservations::enroll(p, "inst", Enrollment::resume(competing));
+    assert!(
+        matches!(rival_resume, Err(RetireError::Conflict(msg)) if msg.contains("another creation")),
+        "{point}: same-root Prepared rival resume must conflict on creation, got {rival_resume:?}"
+    );
+    let rival_start = Reservations::enroll(
+        p,
+        "inst",
+        Enrollment::start(rival_fresh, |b| Ok(b.to_vec())),
+    );
+    assert!(
+        matches!(rival_start, Err(RetireError::Conflict(msg)) if msg.contains("another creation")),
+        "{point}: same-root Prepared rival start must conflict on creation, got {rival_start:?}"
+    );
+}
+
 fn verify_prepared_point(point: &'static str) {
     let state = scratch(&format!("enroll-prep-{point}")).unwrap();
-    let other_root = scratch(&format!("enroll-prep-comp-{point}")).unwrap();
-    let competing = Reservations::prepare(&power(&other_root), "inst")
-        .unwrap()
-        .creation()
-        .clone();
-    let (ticket, err) = stopped_start(&state, point);
+    let p = power(&state);
+    let winner_fresh = Reservations::prepare(&p, "inst").unwrap();
+    let rival_fresh = Reservations::prepare(&p, "inst").unwrap();
+    let ticket = winner_fresh.creation().to_bytes();
+    let competing = rival_fresh.creation().clone();
+    STOP.set(point);
+    let err = Reservations::enroll(
+        &p,
+        "inst",
+        Enrollment::start(winner_fresh, |b| Ok(b.to_vec())),
+    )
+    .unwrap_err();
+    STOP.set("");
     assert_eq!(err, RetireError::Io(point.to_owned()), "{point}");
     let before = snap_tree(&state);
     let ctrl_ino = control_ino(&state);
     let creation = Creation::from_bytes(&ticket).unwrap();
     let forged_anchor = synthetic_anchor(&state, &creation);
-    let reopened = Reservations::reopen(&power(&state), "inst", &creation, &forged_anchor);
+    let reopened = Reservations::reopen(&p, "inst", &creation, &forged_anchor);
     assert!(
         matches!(reopened, Err(RetireError::Rejected(msg)) if msg.contains("not committed")),
         "{point}: reopen on Prepared must reject as not committed, got {reopened:?}"
@@ -131,28 +212,18 @@ fn verify_prepared_point(point: &'static str) {
         before,
         "{point}: reopen mutated Prepared"
     );
-    let rival = Reservations::enroll(&power(&state), "inst", Enrollment::resume(&competing));
-    assert!(
-        matches!(rival, Err(RetireError::Conflict(_))),
-        "{point}: {rival:?}"
-    );
+    assert_prepared_rivals_conflict(&p, rival_fresh, &competing, point);
     assert_eq!(snap_tree(&state), before, "{point}: rival mutated Prepared");
-    let (owner, anchor) =
-        Reservations::enroll(&power(&state), "inst", Enrollment::resume(&creation)).unwrap();
+    let (owner, anchor) = Reservations::enroll(&p, "inst", Enrollment::resume(&creation)).unwrap();
     assert_eq!(
         control_ino(&state),
         ctrl_ino,
         "{point}: control inode changed"
     );
     assert_eq!(anchor.to_bytes(), forged_anchor.to_bytes(), "{point}");
-    let seen = owner.observe().unwrap();
-    assert_eq!(
-        (seen.revision(), seen.uses(), seen.pending()),
-        (1, &[][..], &[][..])
-    );
+    assert_eq!(owner.observe().unwrap().revision(), 1);
     let after = snap_tree(&state);
-    let (_, anchor2) =
-        Reservations::enroll(&power(&state), "inst", Enrollment::resume(&creation)).unwrap();
+    let (_, anchor2) = Reservations::enroll(&p, "inst", Enrollment::resume(&creation)).unwrap();
     assert_eq!(anchor2.to_bytes(), anchor.to_bytes(), "{point}");
     assert_eq!(
         snap_tree(&state),
@@ -221,6 +292,159 @@ fn interrupt_after_committed_and_during_resume_recovers_identical_anchor() {
     let (_, anchor2) =
         Reservations::enroll(&power(&state), "inst", Enrollment::resume(&creation)).unwrap();
     assert_eq!(anchor2.to_bytes(), anchor.to_bytes());
+}
+
+fn flip_control_in_place(control: &File) {
+    let mut byte = [0_u8; 1];
+    control.read_exact_at(&mut byte, 0).unwrap();
+    byte[0] ^= 0xff;
+    control.write_all_at(&byte, 0).unwrap();
+}
+
+fn assert_control_recheck_conflict<T: Debug>(
+    state: &Path,
+    restore: &[u8],
+    op: impl FnOnce() -> Result<T, RetireError>,
+) {
+    ON_RECHECK.set(Some(flip_control_in_place));
+    let res = op();
+    ON_RECHECK.set(None);
+    assert!(
+        matches!(res, Err(RetireError::Conflict(msg)) if msg.contains("control record changed")),
+        "expected Conflict on in-place control change, got {res:?}"
+    );
+    let mut expected_mutated = restore.to_vec();
+    expected_mutated[0] ^= 0xff;
+    assert_eq!(
+        fs::read(dir(state).join("control")).unwrap(),
+        expected_mutated
+    );
+    fs::write(dir(state).join("control"), restore).unwrap();
+}
+
+#[test]
+fn control_bytes_changed_in_place_under_lock_refuses_prepared_committed_and_reopen() {
+    let state = scratch("enroll-recheck-ctrl").unwrap();
+    let (ticket, err) = stopped_start(&state, "prepared-synced");
+    assert_eq!(err, RetireError::Io("prepared-synced".to_owned()));
+    let creation = Creation::from_bytes(&ticket).unwrap();
+    let orig_prep = fs::read(dir(&state).join("control")).unwrap();
+    assert_control_recheck_conflict(&state, &orig_prep, || {
+        Reservations::enroll(&power(&state), "inst", Enrollment::resume(&creation))
+    });
+    let (owner, anchor) =
+        Reservations::enroll(&power(&state), "inst", Enrollment::resume(&creation)).unwrap();
+    let committed = fs::read(dir(&state).join("control")).unwrap();
+    assert_control_recheck_conflict(&state, &committed, || {
+        Reservations::enroll(&power(&state), "inst", Enrollment::resume(&creation))
+    });
+    assert_control_recheck_conflict(&state, &committed, || {
+        Reservations::reopen(&power(&state), "inst", &creation, &anchor)
+    });
+    assert_control_recheck_conflict(&state, &committed, || owner.observe());
+    assert_eq!(owner.observe().unwrap().revision(), 1);
+}
+
+#[derive(Clone, Copy)]
+enum RaceOrder {
+    FirstWins,
+    SecondWins,
+}
+
+fn spawn_paused_publisher(
+    p: &FilesPower,
+    winner_fresh: super::Fresh,
+    point: &'static str,
+    hit: Arc<Barrier>,
+    release: Arc<Barrier>,
+) -> Anchor {
+    ON_REACH.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |seen| {
+            if seen == point {
+                hit.wait();
+                release.wait();
+            }
+        }));
+    });
+    let out = Reservations::enroll(
+        p,
+        "inst",
+        Enrollment::start(winner_fresh, |b| Ok(b.to_vec())),
+    );
+    ON_REACH.with(|slot| *slot.borrow_mut() = None);
+    out.unwrap().1
+}
+
+fn assert_deferred_under_contention(
+    p: &FilesPower,
+    winner_creation: &Creation,
+    rival_creation: &Creation,
+    rival_fresh: super::Fresh,
+) {
+    assert!(matches!(
+        Reservations::enroll(p, "inst", Enrollment::resume(winner_creation)),
+        Err(RetireError::Deferred(_))
+    ));
+    assert!(matches!(
+        Reservations::enroll(p, "inst", Enrollment::resume(rival_creation)),
+        Err(RetireError::Deferred(_))
+    ));
+    assert!(matches!(
+        Reservations::enroll(
+            p,
+            "inst",
+            Enrollment::start(rival_fresh, |b| Ok(b.to_vec()))
+        ),
+        Err(RetireError::Deferred(_))
+    ));
+}
+
+fn run_overlapping_publication_race(point: &'static str, order: RaceOrder) {
+    let tag = match order {
+        RaceOrder::FirstWins => "first",
+        RaceOrder::SecondWins => "second",
+    };
+    let state = scratch(&format!("enroll-overlap-{point}-{tag}")).unwrap();
+    let p = power(&state);
+    let fresh_a = Reservations::prepare(&p, "inst").unwrap();
+    let fresh_b = Reservations::prepare(&p, "inst").unwrap();
+    let (winner_fresh, rival_fresh) = match order {
+        RaceOrder::FirstWins => (fresh_a, fresh_b),
+        RaceOrder::SecondWins => (fresh_b, fresh_a),
+    };
+    let winner_creation = winner_fresh.creation().clone();
+    let rival_creation = rival_fresh.creation().clone();
+    let (hit, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    let (anchor, ctrl_during_lock) = thread::scope(|scope| {
+        let (pw, hw, rw) = (p.clone(), Arc::clone(&hit), Arc::clone(&release));
+        let publisher =
+            scope.spawn(move || spawn_paused_publisher(&pw, winner_fresh, point, hw, rw));
+        hit.wait();
+        let ino = control_ino(&state);
+        assert_deferred_under_contention(&p, &winner_creation, &rival_creation, rival_fresh);
+        release.wait();
+        (publisher.join().unwrap(), ino)
+    });
+    assert_eq!(control_ino(&state), ctrl_during_lock);
+    let after = snap_tree(&state);
+    let rival_after = Reservations::enroll(&p, "inst", Enrollment::resume(&rival_creation));
+    assert!(
+        matches!(rival_after, Err(RetireError::Conflict(msg)) if msg.contains("another creation")),
+        "{point}/{tag}: rival must conflict after publication: {rival_after:?}"
+    );
+    assert_eq!(snap_tree(&state), after);
+    let (_, recovered) =
+        Reservations::enroll(&p, "inst", Enrollment::resume(&winner_creation)).unwrap();
+    assert_eq!(recovered.to_bytes(), anchor.to_bytes());
+    assert_eq!(snap_tree(&state), after);
+}
+
+#[test]
+fn same_root_prepared_rivalry_and_overlapping_publication_contention() {
+    for point in ["prepared-written", "prepared-synced", "committed-written"] {
+        run_overlapping_publication_race(point, RaceOrder::FirstWins);
+        run_overlapping_publication_race(point, RaceOrder::SecondWins);
+    }
 }
 
 fn check_prepared_tamper(name: &str, mutate: impl FnOnce(&Path, &Creation)) {

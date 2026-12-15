@@ -4,8 +4,8 @@ use super::super::{Checked, FilesPower, MAX_INSTANCE, MAX_KEY, bounded, open_roo
 use super::codec::{Dec, Enc};
 use super::state::State;
 use super::store::{
-    CONTROL, DIR, MAX_CONTROL, MAX_SNAPSHOT, PERMS, SLOTS, Share, lock, make, open_private, reach,
-    read_all, still,
+    CONTROL, DIR, MAX_CONTROL, MAX_SNAPSHOT, PERMS, SLOTS, Share, before_control_recheck, lock,
+    make, open_private, reach, read_all, still, sync_file,
 };
 use super::{Anchor, Creation, Enrollment, Fresh};
 use crate::files::RetireError::{Conflict, Deferred, Invalid, Io, Rejected};
@@ -47,6 +47,7 @@ pub(super) enum ControlPhase {
 }
 
 pub(super) struct ControlRecord {
+    pub(super) raw: Vec<u8>,
     pub(super) phase: ControlPhase,
     pub(super) nonce: Vec<u8>,
     pub(super) active: usize,
@@ -142,8 +143,8 @@ pub(super) fn encode_control(
     enc.ident(anchor.root_id).num(anchor.root_mount).seal()
 }
 
-pub(super) fn decode_control(raw: &[u8]) -> Checked<ControlRecord> {
-    let (magic, mut dec) = Dec::open_any(raw, MAX_MAGIC)?;
+pub(super) fn decode_control(raw: Vec<u8>) -> Checked<ControlRecord> {
+    let (magic, mut dec) = Dec::open_any(&raw, MAX_MAGIC)?;
     let phase = match magic.as_str() {
         CONTROL_PREPARED => ControlPhase::Prepared,
         CONTROL_COMMITTED => ControlPhase::Committed,
@@ -164,6 +165,7 @@ pub(super) fn decode_control(raw: &[u8]) -> Checked<ControlRecord> {
     }
     distinct_idents(root_id, &files)?;
     Ok(ControlRecord {
+        raw,
         phase,
         nonce,
         active,
@@ -202,7 +204,7 @@ impl LockedStore {
         ]
     }
 
-    pub(super) fn recheck(&self, state: &FilesPower) -> Checked<()> {
+    pub(super) fn recheck(&self, state: &FilesPower, expected_control: &[u8]) -> Checked<()> {
         let (_fresh_base, seen) = verify_state_root(state)?;
         if seen != self.root {
             return Err(Conflict("the physical state root changed"));
@@ -215,6 +217,10 @@ impl LockedStore {
         still(&self.dir, CONTROL, &self.control)?;
         still(&self.dir, SLOTS[0], &self.slots[0])?;
         still(&self.dir, SLOTS[1], &self.slots[1])?;
+        before_control_recheck(&self.control);
+        if read_all(&self.control, MAX_CONTROL)? != expected_control {
+            return Err(Conflict("the control record changed under lock"));
+        }
         Ok(())
     }
 
@@ -238,9 +244,9 @@ impl LockedStore {
     }
 
     fn sync_all(&self) -> Checked<()> {
-        self.slots[0].sync_all()?;
-        self.slots[1].sync_all()?;
-        self.control.sync_all()?;
+        sync_file(&self.slots[0], "sync-slot-0")?;
+        sync_file(&self.slots[1], "sync-slot-1")?;
+        sync_file(&self.control, "sync-control")?;
         fsync(&self.dir)?;
         fsync(&self.base)?;
         Ok(())
@@ -250,18 +256,13 @@ impl LockedStore {
         let committed = encode_control(ControlPhase::Committed, anchor, 0, 1, digest);
         self.control.write_all_at(&committed, 0)?;
         reach("committed-written")?;
-        self.control.sync_all()?;
+        sync_file(&self.control, "committed-sync")?;
         reach("committed-synced")?;
         fsync(&self.dir)?;
         reach("committed-dir-synced")?;
         fsync(&self.base)?;
         reach("committed-parent-synced")?;
-        if read_all(&self.control, MAX_CONTROL)? != committed {
-            return Err(Io(
-                "the committed control record did not read back".to_owned()
-            ));
-        }
-        self.recheck(state)
+        self.recheck(state, &committed)
     }
 }
 
@@ -456,8 +457,10 @@ fn write_prepared(state: &FilesPower, store: &LockedStore, anchor: &Anchor) -> C
     let raw = State::default().encode(anchor, 1);
     store.slots[0].write_all_at(&raw, 0)?;
     reach("init-slot-written")?;
-    store.slots[0].sync_all()?;
+    sync_file(&store.slots[0], "init-slot-0-sync")?;
     reach("init-slot-synced")?;
+    sync_file(&store.slots[1], "init-slot-1-sync")?;
+    reach("init-slot-1-synced")?;
     if read_all(&store.slots[0], MAX_SNAPSHOT)? != raw
         || !read_all(&store.slots[1], MAX_SNAPSHOT)?.is_empty()
     {
@@ -467,7 +470,7 @@ fn write_prepared(state: &FilesPower, store: &LockedStore, anchor: &Anchor) -> C
     let prepared = encode_control(ControlPhase::Prepared, anchor, 0, 1, &digest);
     store.control.write_all_at(&prepared, 0)?;
     reach("prepared-written")?;
-    store.control.sync_all()?;
+    sync_file(&store.control, "prepared-sync")?;
     reach("prepared-synced")?;
     fsync(&store.dir)?;
     reach("prepared-dir-synced")?;
@@ -483,8 +486,7 @@ fn verify_prepared_readback(
     prepared: &[u8],
     init_raw: &[u8],
 ) -> Checked<()> {
-    if read_all(&store.control, MAX_CONTROL)? != prepared
-        || read_all(&store.slots[0], MAX_SNAPSHOT)? != init_raw
+    if read_all(&store.slots[0], MAX_SNAPSHOT)? != init_raw
         || !read_all(&store.slots[1], MAX_SNAPSHOT)?.is_empty()
     {
         return Err(Io(
@@ -492,7 +494,7 @@ fn verify_prepared_readback(
         ));
     }
     exact_initial_entries(&store.dir)?;
-    store.recheck(state)
+    store.recheck(state, prepared)
 }
 
 fn resume_existing(
@@ -523,7 +525,7 @@ fn resume_existing(
             "the reservation creation is incomplete and unproved",
         ));
     }
-    let rec = decode_control(&raw)?;
+    let rec = decode_control(raw)?;
     let (slot0, slot0_node) = open_private_node(&dir, SLOTS[0], root.mount)?;
     let (slot1, slot1_node) = open_private_node(&dir, SLOTS[1], root.mount)?;
     let store = LockedStore {
@@ -594,7 +596,7 @@ fn complete_prepared(
         ));
     }
     store.sync_all()?;
-    store.recheck(state)?;
+    store.recheck(state, &rec.raw)?;
     store.publish_committed(state, anchor, &rec.digest)
 }
 
@@ -606,12 +608,12 @@ fn recover_committed(
 ) -> Checked<()> {
     let _state = store.validate_committed(anchor, rec)?;
     if let Some(slot) = store.slots.get(rec.active) {
-        slot.sync_all()?;
+        sync_file(slot, "recover-slot-sync")?;
     }
-    store.control.sync_all()?;
+    sync_file(&store.control, "recover-control-sync")?;
     fsync(&store.dir)?;
     fsync(&store.base)?;
-    store.recheck(state)
+    store.recheck(state, &rec.raw)
 }
 
 fn open_private_node(dir: &OwnedFd, name: &str, mount: u64) -> Checked<(File, Node)> {

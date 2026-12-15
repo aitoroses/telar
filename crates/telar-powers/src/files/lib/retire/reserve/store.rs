@@ -43,15 +43,28 @@ pub(super) struct Txn {
 }
 
 #[cfg(test)]
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
+
+#[cfg(test)]
+type RecheckHook = fn(&File);
+#[cfg(test)]
+type ReachHook = Box<dyn FnMut(&'static str)>;
 
 #[cfg(test)]
 thread_local! {
     pub(super) static STOP: Cell<&'static str> = const { Cell::new("") };
+    pub(super) static SYNCED_INODES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    pub(super) static ON_RECHECK: Cell<Option<RecheckHook>> = const { Cell::new(None) };
+    pub(super) static ON_REACH: RefCell<Option<ReachHook>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
 pub(super) fn reach(point: &'static str) -> Checked<()> {
+    ON_REACH.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(point);
+        }
+    });
     if STOP.get() == point {
         return Err(Io(point.to_owned()));
     }
@@ -63,6 +76,31 @@ pub(super) fn reach(point: &'static str) -> Checked<()> {
 pub(super) const fn reach(_point: &'static str) -> Checked<()> {
     Ok(())
 }
+
+#[cfg(test)]
+pub(super) fn sync_file(file: &File, point: &'static str) -> Checked<()> {
+    reach(point)?;
+    file.sync_all()?;
+    let ino = Node::of(file)?.ident.1;
+    SYNCED_INODES.with(|log| log.borrow_mut().push(ino));
+    Ok(())
+}
+
+#[cfg(not(test))]
+pub(super) fn sync_file(file: &File, _point: &'static str) -> Checked<()> {
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn before_control_recheck(control: &File) {
+    if let Some(hook) = ON_RECHECK.take() {
+        hook(control);
+    }
+}
+
+#[cfg(not(test))]
+pub(super) const fn before_control_recheck(_control: &File) {}
 
 pub(super) fn begin(owner: &Reservations) -> Checked<Txn> {
     let anchor = &owner.anchor;
@@ -101,12 +139,12 @@ pub(super) fn begin(owner: &Reservations) -> Checked<Txn> {
 
 fn begin_locked(owner: &Reservations, store: LockedStore) -> Checked<Txn> {
     let raw = read_all(&store.control, MAX_CONTROL)?;
-    let rec = decode_control(&raw)?;
+    let rec = decode_control(raw)?;
     if rec.phase != ControlPhase::Committed {
         return Err(Rejected("the reservation state is not committed"));
     }
     let state = store.validate_committed(&owner.anchor, &rec)?;
-    store.recheck(&owner.state)?;
+    store.recheck(&owner.state, &rec.raw)?;
     Ok(Txn {
         dir: store.dir,
         mount: store.root.mount,
