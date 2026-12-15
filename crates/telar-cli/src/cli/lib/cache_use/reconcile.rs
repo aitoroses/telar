@@ -556,20 +556,11 @@ fn verify_positive_exit_proof(
     consumers: &ObservedConsumers,
 ) -> Result<ExitProofKind, DeferReason> {
     let mut proven_paths = BTreeMap::new();
-    let mut saw_nospawn = false;
     let mut saw_ran = false;
     for proof in &consumers.exit_proofs {
-        match check_proof_identity(evidence, proof, &mut proven_paths)? {
-            Some(ExitProofKind::NoSpawnOnly) => saw_nospawn = true,
-            Some(ExitProofKind::Ran) => saw_ran = true,
-            None => {}
+        if check_proof_identity(evidence, proof, &mut proven_paths)? == Some(ExitProofKind::Ran) {
+            saw_ran = true;
         }
-    }
-    if saw_nospawn && saw_ran {
-        return Err(DeferReason::AmbiguousBinding(format!(
-            "attempt {} has contradictory no-spawn and ran exit proofs",
-            evidence.attempt_id
-        )));
     }
     let all_covered = rows.iter().all(|r| {
         let key = (r.path.root.clone(), r.path.relative.clone());
