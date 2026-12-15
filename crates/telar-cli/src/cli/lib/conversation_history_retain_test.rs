@@ -245,6 +245,38 @@ impl Stream {
         )
     }
 
+    pub(super) const fn reset_items_text_bytes(&mut self) {
+        self.items_text_bytes = 0;
+    }
+
+    pub(super) fn record_tail_peaks(&self) {
+        super::conversation_budget::observe::record_rust_queue_peak(self.pending_retained_bytes());
+        super::conversation_budget::observe::record_rust_stream_peak(
+            self.fast_stream_retained_bytes(),
+        );
+    }
+
+    pub(super) fn track_folded_item_bytes(&mut self, item: &CompactHistoryItem) {
+        if let Ok(order) = usize::try_from(item.order) {
+            let prev = self
+                .items
+                .get(order)
+                .map_or(0, |old| old.text.len().saturating_add(32));
+            let next = item.text.len().saturating_add(32);
+            self.items_text_bytes = self
+                .items_text_bytes
+                .saturating_sub(prev)
+                .saturating_add(next);
+        }
+    }
+
+    pub(super) fn fast_stream_retained_bytes(&self) -> usize {
+        self.index
+            .meta_bytes
+            .saturating_add(self.items_text_bytes)
+            .saturating_add(self.pending.len().saturating_mul(16))
+    }
+
     pub(super) fn pending_retained_bytes(&self) -> usize {
         let mut tracker = ArcByteTracker::new();
         for (_, item) in &self.pending {

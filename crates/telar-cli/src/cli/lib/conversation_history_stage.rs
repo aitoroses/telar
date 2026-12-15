@@ -118,9 +118,8 @@ impl ReducedChunk {
         #[cfg(test)]
         {
             let mut before = ArcByteTracker::new();
-            before.add_index(index);
             before.add_reduced_chunk(&self);
-            observe::record_rust_commit_peak(before.total());
+            observe::record_rust_commit_peak(index.meta_bytes.saturating_add(before.total()));
         }
         index.apply_compact_validated(
             (self.next_line, self.next_order),
@@ -132,15 +131,6 @@ impl ReducedChunk {
                 legacy: self.item_delta,
             },
         )?;
-        #[cfg(test)]
-        {
-            let mut after = ArcByteTracker::new();
-            after.add_index(index);
-            for item in &self.changes {
-                after.add_item(item);
-            }
-            observe::record_rust_commit_peak(after.total());
-        }
         Some((self.cl, self.changes))
     }
 }
