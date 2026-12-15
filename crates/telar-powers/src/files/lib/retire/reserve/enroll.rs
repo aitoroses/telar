@@ -596,7 +596,7 @@ fn complete_prepared(
         ));
     }
     store.sync_all()?;
-    verify_prepared_readback(state, store, &rec.raw, &expected_init)?;
+    store.recheck(state, &rec.raw)?;
     store.publish_committed(state, anchor, &rec.digest)
 }
 
