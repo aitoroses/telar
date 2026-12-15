@@ -813,7 +813,7 @@ mod tests {
     ) -> (Vec<String>, bool, bool, usize) {
         let mut all_texts = Vec::new();
         let (mut hit_item_cap, mut hit_byte_defer, mut s2_hits) = (false, false, 0_usize);
-        let mut prev_380_and_160 = false;
+        let mut previous_large_frame = false;
         for step in 0..128_usize {
             append_line(
                 &h.f2,
@@ -829,14 +829,14 @@ mod tests {
             let obs = assert_obs_all_seats("live-caps", step);
             assert!(obs.upserts_queued <= 16 && obs.upsert_bytes_queued <= 524_288);
             hit_item_cap |= obs.upserts_queued == 16;
-            if prev_380_and_160
+            if previous_large_frame
                 && obs.upserts_queued == 1
                 && obs.encode == 0
                 && obs.upsert_bytes_queued > 85_000
             {
                 hit_byte_defer = true;
             }
-            prev_380_and_160 = obs.upserts_queued == 1
+            previous_large_frame = obs.upserts_queued == 1
                 && obs.upsert_bytes_queued > 440_000
                 && obs.encode > 200_000;
             s2_hits = s2_hits.saturating_add(drain_upsert_texts(&mut h.ui2).len());
@@ -852,7 +852,11 @@ mod tests {
     fn proof_live_upsert_turn_item_and_byte_caps_and_530k_gap() {
         let mut h = open_enc_harness("prf-r3-live-caps", "live");
         let mut want_texts: Vec<String> = (0..16_usize).map(|i| format!("s-{i}")).collect();
-        want_texts.extend(["a".repeat(100_000), "b".repeat(450_000), "c".repeat(90_000)]);
+        want_texts.extend([
+            "a".repeat(100_000),
+            "\"".repeat(225_000),
+            "c".repeat(90_000),
+        ]);
         append_line(
             &h.f1,
             &multi_block_user_row("s1", &h.cwd, "u-live-19", &want_texts),
