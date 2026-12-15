@@ -121,6 +121,10 @@ pub(super) mod tests {
     }
 
     impl ClientSock {
+        pub(in super::super) const fn drain_turns(base: usize, bytes: usize) -> usize {
+            base.saturating_add(bytes.div_ceil(4096))
+        }
+
         pub(in super::super) fn connect(path: &Path) -> Self {
             let io = UnixStream::connect(path).unwrap();
             io.set_nonblocking(true).unwrap();
@@ -458,7 +462,7 @@ pub(super) mod tests {
         let mut pages = 0_usize;
         let mut last = Value::Null;
         let mut seen = Vec::new();
-        for _ in 0..64 {
+        for _ in 0..ClientSock::drain_turns(64, 2 * 1_048_576) {
             let _ = ep.turn_clock(clock);
             let batch = sock.drain().1;
             seen.extend(batch.clone());

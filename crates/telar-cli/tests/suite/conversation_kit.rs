@@ -26,6 +26,8 @@ use telar_powers::files::{Lines, PeerRead, UnixEndpoint, UnixPeer};
 use telar_powers::process::{Monotonic, Stopwatch};
 use telar_scratch::{Scratch, scratch, socket_dir};
 
+pub(crate) const BULK_DRAIN_TURNS: usize = 32 + 24 * 65_536_usize.div_ceil(4096);
+
 pub(crate) const INSTANCE: &str = "acme";
 pub(crate) const CHAT: &str = "acme/surface/chat/1";
 pub(crate) const SEAT: &str = "s-000001";
@@ -486,6 +488,7 @@ impl Ui {
     }
 
     pub(crate) fn raw(&mut self, bytes: &[u8]) {
+        UnixPeer::reserve_fixture_send(&self.stream, bytes.len()).unwrap();
         self.stream.set_nonblocking(false).unwrap();
         self.stream.write_all(bytes).unwrap();
         self.stream.set_nonblocking(true).unwrap();

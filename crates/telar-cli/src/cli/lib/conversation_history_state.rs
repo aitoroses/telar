@@ -252,9 +252,10 @@ impl Stream {
             || self.recheck_incomplete == IncompleteRecheck::Pending
             || self.watch_is_dirty()
             || self.periodic_poll_due()
-            || self.at.stamp().is_some_and(|st| {
-                st.size() > self.known_end() || self.incomplete.is_some_and(|w| st != w.stamp)
-            })
+            || self
+                .at
+                .stamp()
+                .is_none_or(|st| st != self.validated_stamp || st.size() > self.known_end())
     }
 
     pub(super) fn pop_page(
@@ -797,10 +798,7 @@ impl Stream {
         let draining = self.validated_stamp.size() > self.known_end()
             || self.tail_spill.is_some()
             || self.tail_reduce.is_some();
-        let stamp_moved = self.at.stamp().is_some_and(|st| {
-            st != self.validated_stamp
-                && (st.size() > self.known_end() || self.incomplete.is_some_and(|w| st != w.stamp))
-        });
+        let stamp_moved = self.at.stamp().is_none_or(|st| st != self.validated_stamp);
         let periodic = self.periodic_poll_due() && !draining;
         self.idle = self.idle.saturating_add(1);
         if self.pending.len() < UPSERT_TURN_ITEMS && (woke || periodic || draining || stamp_moved) {

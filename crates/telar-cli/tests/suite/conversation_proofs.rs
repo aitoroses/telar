@@ -433,7 +433,7 @@ mod proof_suite {
         let got: Vec<(Value, Value)> = (0..4)
             .map(|_| {
                 let u = ui.recv();
-                assert_eq!(u["kind"], json!("upsert"));
+                assert_eq!(u["kind"], json!("upsert"), "reply {u}");
                 (u["cursor"]["offset"].clone(), u["item"].clone())
             })
             .collect();

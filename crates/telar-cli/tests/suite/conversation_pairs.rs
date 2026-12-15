@@ -676,6 +676,18 @@ mod ordered_pairs {
         Ok(())
     }
 
+    fn drain_closing(p: &mut Probe, second: &mut Vec<Value>) {
+        for _ in 0..256 {
+            let (open, frames) = drain(p.ui.as_mut().unwrap());
+            second.extend(frames);
+            if !open {
+                return;
+            }
+            let _ = p.ep.turn(p.now);
+        }
+        panic!("closing peer never drained");
+    }
+
     fn run_pair_expecting(
         exercised: &mut PairSet,
         phase: Phase,
@@ -685,7 +697,10 @@ mod ordered_pairs {
         let mut p = build_probe(phase);
         let init_phase = p.observed_phase;
         let first = apply_event(&mut p, first_ev);
-        let second = apply_event(&mut p, second_ev);
+        let mut second = apply_event(&mut p, second_ev);
+        if phase == Phase::Closing {
+            drain_closing(&mut p, &mut second);
+        }
         record_observed_pair(exercised, init_phase, &p.observed, expected).unwrap();
         let s = p.oracle.lock().unwrap();
         assert_eq!(s.changes_without_owner, 0);

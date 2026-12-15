@@ -5,7 +5,7 @@ mod stream_and_focus_traces {
         user_row,
     };
     use crate::conversation_kit::{
-        CHAT, Keys, OPERATOR_KEY, SEAT, UI_KEY, Ui, authority, hex, mac,
+        BULK_DRAIN_TURNS, CHAT, Keys, OPERATOR_KEY, SEAT, UI_KEY, Ui, authority, hex, mac,
     };
     use serde_json::{Value, json};
     use std::collections::VecDeque;
@@ -404,7 +404,7 @@ mod stream_and_focus_traces {
         );
         drop(op);
 
-        for _ in 0..32 {
+        for _ in 0..BULK_DRAIN_TURNS {
             let _ = ep.turn_clock(&clock);
             let (_, batch) = drain_now(&mut ui);
             if batch.is_empty() && received.len() >= 24 {

@@ -731,7 +731,9 @@ mod tests {
         )
         .unwrap();
         route_seat(routes, (SEAT1, "gen-r", "sess-r"), (&cwd, &file));
-        let hist = Arc::new(Mutex::new(NativeHistory::new(Arc::clone(routes))));
+        let hist = Arc::new(Mutex::new(NativeHistory::new_with_manual_watch(
+            Arc::clone(routes),
+        )));
         let sock_dir = socket_dir("prf-rep-orders").unwrap();
         let mut ep = ConversationEndpoint::open(
             &sock_dir,

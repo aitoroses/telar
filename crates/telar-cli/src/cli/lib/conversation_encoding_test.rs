@@ -207,7 +207,7 @@ mod tests {
         want: usize,
     ) {
         let mut got = 0_usize;
-        for _ in 0..64 {
+        for _ in 0..ClientSock::drain_turns(64, 2 * TURN_CAP) {
             let _ = ep.turn_clock(clock);
             let n = ui
                 .drain()
@@ -409,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn proof_bounded_work_bursts_encoding_oversized_first_impossible_and_overflow_fallback() {
+    fn proof_bounded_work_bursts_encoding_oversized_first_and_overflow_fallback() {
         let mut h = open_enc_harness("prf-f3-first-ovf", "first");
         let first_300k = "b".repeat(300_000);
         append_line(&h.f1, &user_line("s1", &h.cwd, "u-big-1", &first_300k));
@@ -450,7 +450,13 @@ mod tests {
             s2_ovf > 0 && s2_rec > 0,
             "sibling must advance in BOTH overflow ({s2_ovf}) and recovery ({s2_rec})"
         );
+    }
 
+    #[test]
+    fn proof_impossible_item_returns_correlated_error_before_any_partial_page() {
+        let mut h = open_enc_harness("prf-imp", "first");
+        drop(h.ui1_a.take());
+        let _ = h.ep.turn_clock(&h.clock);
         append_line(
             &h.f1,
             &user_line("s1", &h.cwd, "u-imp", &"z".repeat(530_000)),
