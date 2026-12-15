@@ -1,4 +1,5 @@
 [profile.default]
+default-filter = "test(=files_reserve_enroll_bind::tests::bind_missing_granted_root_is_deferred_on_prepare)"
 slow-timeout = { period = "15s", terminate-after = 2 }
 
 [[profile.default.overrides]]

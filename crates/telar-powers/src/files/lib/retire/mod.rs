@@ -210,7 +210,7 @@ impl Observation {
 
 fn open_root(root: &Path) -> Checked<Pinned> {
     let root = open_root_no_follow(root).map_err(|_err| Rejected("a root is invalid"))?;
-    let root = root.ok_or(Deferred("a granted root does not exist"))?;
+    let root = root.ok_or(Rejected("a granted root does not exist"))?;
     let node = Node::of(&root)?;
     Ok((root, node.admit(node.mount, FileType::Directory)?))
 }
