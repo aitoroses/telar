@@ -16,6 +16,7 @@ use rusqlite::types::{Type, Value as SqlValue, ValueRef};
 use rusqlite::{Error as RusqliteError, Row, ToSql, params};
 use serde_json::{Map, Number, Value};
 use std::collections::BTreeSet;
+use std::path::Path;
 use telar_core::case::ActiveProjectionInputs;
 use telar_core::protocol::{
     CaseId, CasesHash, JsonInteger, RulesSpec, parse_exact_json, sha256_hex,
@@ -27,7 +28,7 @@ use telar_core::trail::{
 };
 use telar_core::world::TimestampMs;
 pub use telar_powers::files::StatementAudit;
-use telar_powers::files::{FilesError, GrantedSqlite};
+use telar_powers::files::{FileIdentity, FilesError, GrantedSqlite};
 
 pub type SelectedRow = Map<String, Value>;
 
@@ -152,6 +153,11 @@ impl SqliteTrailStore {
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let db = GrantedSqlite::open_in_memory().map_err(|err| map_files_err(&err))?;
         Self::open_granted(db)
+    }
+
+    #[must_use]
+    pub fn file_provenance(&self) -> Option<(&Path, FileIdentity)> {
+        self.db.opened_file()
     }
 
     pub fn read_active_projection(

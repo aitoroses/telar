@@ -10,8 +10,8 @@ use super::{
     ActiveLaunchGuard, BTreeMap, BTreeSet, Engine, Fact, HostConfig, InstallationHome, ManualClock,
     NonEmptyString, RunnerOp, RunnerState, SeatId, SeatPassCtx, SeatPassError, SeatRecord,
     SeatRunnerState, SqliteTrailStore, StuckReason, TurnPhase, TurnPool, TurnRecord, WorkOutcome,
-    Write, host_lease, is_pgid_gone, is_seat_busy, is_seat_ended_in_trail, profile_session_ref,
-    read_seat_state, report_seat_failure, seat_has_runtime_provenance, write_seat_state,
+    Write, host_lease, is_pgid_gone, is_seat_busy, profile_session_ref, read_seat_state,
+    report_seat_failure, seat_has_runtime_provenance, write_seat_state,
 };
 use std::io;
 use telar_core::trail::Work;
@@ -254,34 +254,53 @@ fn apply_repair(
     Ok(write_seat_state(home, seat, state)?)
 }
 
-fn recover_turn(
-    (store, home): (&SqliteTrailStore, &InstallationHome),
+enum TurnCheck {
+    Clean,
+    Settled {
+        ordinal: u64,
+        launch: TurnRecord,
+        work: Work,
+    },
+    NeedsRepair {
+        ordinal: u64,
+        launch: TurnRecord,
+        work: Work,
+    },
+    WorkingUncommitted,
+}
+
+fn inspect_turn_recovery(
+    store: &SqliteTrailStore,
     (sid, rec): (&SeatId, &SeatRecord),
-    state: &mut SeatRunnerState,
-) -> Result<(), SeatPassError> {
+    state: &SeatRunnerState,
+    slot: Option<&TurnRecord>,
+) -> Result<TurnCheck, SeatPassError> {
     let seat = sid.as_str();
     if !seat_has_runtime_provenance(rec, state) {
-        return Ok(());
+        return Ok(TurnCheck::Clean);
     }
     let working = state.last_state == RunnerState::Working;
     let Some(n) = state.completed_turns.checked_add(u64::from(working)) else {
         let detail = "the turn counter cannot advance";
         return Err(SeatPassError::Runner(conflict(seat, detail)));
     };
-    let prev = checked_slot(home, seat).map_err(SeatPassError::Runner)?;
-    if prev.is_none() && !working {
-        return Ok(());
+    if slot.is_none() && !working {
+        return Ok(TurnCheck::Clean);
     }
-    let launch = prev.filter(|p| is_launch_of(p, n, state.last_state));
+    let launch = slot.filter(|p| is_launch_of(p, n, state.last_state));
     let history = SeatHistory::read(store, sid)?;
     history.later_than(seat, n)?;
     if (!working && launch.is_none()) || n == 0 {
-        return Ok(());
+        return Ok(TurnCheck::Clean);
     }
     let block = |detail: String| Err(SeatPassError::Runner(conflict(seat, &detail)));
     let Some(work) = history.turns.get(&n) else {
         let unproven = format!("turn {n} is counted but no work commits it");
-        return if working { Ok(()) } else { block(unproven) };
+        return if working {
+            Ok(TurnCheck::WorkingUncommitted)
+        } else {
+            block(unproven)
+        };
     };
     let Some(launch) = launch.filter(|l| explains(l, work, n)) else {
         return block(format!(
@@ -289,8 +308,54 @@ fn recover_turn(
             work.id
         ));
     };
-    check_match(seat, state, (&launch, work))?;
-    apply_repair(home, (seat, n), (state, &launch, work))
+    check_match(seat, state, (launch, work))?;
+    let clean = !working && project(launch, work, n) == *launch;
+    if clean {
+        Ok(TurnCheck::Settled {
+            ordinal: n,
+            launch: launch.clone(),
+            work: work.clone(),
+        })
+    } else {
+        Ok(TurnCheck::NeedsRepair {
+            ordinal: n,
+            launch: launch.clone(),
+            work: work.clone(),
+        })
+    }
+}
+
+fn recover_turn(
+    (store, home): (&SqliteTrailStore, &InstallationHome),
+    (sid, rec): (&SeatId, &SeatRecord),
+    state: &mut SeatRunnerState,
+) -> Result<(), SeatPassError> {
+    if !seat_has_runtime_provenance(rec, state) {
+        return Ok(());
+    }
+    let working = state.last_state == RunnerState::Working;
+    if state
+        .completed_turns
+        .checked_add(u64::from(working))
+        .is_none()
+    {
+        let detail = "the turn counter cannot advance";
+        return Err(SeatPassError::Runner(conflict(sid.as_str(), detail)));
+    }
+    let slot = checked_slot(home, sid.as_str()).map_err(SeatPassError::Runner)?;
+    match inspect_turn_recovery(store, (sid, rec), state, slot.as_ref())? {
+        TurnCheck::Clean | TurnCheck::WorkingUncommitted => Ok(()),
+        TurnCheck::Settled {
+            ordinal,
+            launch,
+            work,
+        }
+        | TurnCheck::NeedsRepair {
+            ordinal,
+            launch,
+            work,
+        } => apply_repair(home, (sid.as_str(), ordinal), (state, &launch, &work)),
+    }
 }
 
 const fn exits(rec: &TurnRecord) -> bool {
@@ -360,25 +425,199 @@ fn prove_exit(
     Ok(None)
 }
 
+enum WrapCheck {
+    None,
+    Restore(Option<Box<TurnRecord>>),
+}
+
+fn check_wrapped(
+    store: &SqliteTrailStore,
+    (sid, completed): (&SeatId, u64),
+    slot: Option<&TurnRecord>,
+) -> Result<WrapCheck, SeatPassError> {
+    let Some(wrapper) = slot.filter(|r| is_wrapper(r)) else {
+        return Ok(WrapCheck::None);
+    };
+    let unlaunched = || SeatHistory::read(store, sid).map(|h| h.turns.is_empty());
+    match &wrapper.prior {
+        Some(prior) => Ok(WrapCheck::Restore(Some(prior.clone()))),
+        None if completed == 0 && unlaunched()? => Ok(WrapCheck::Restore(None)),
+        None => {
+            let detail = "its unproven-exit record keeps no prior turn";
+            Err(SeatPassError::Runner(conflict(sid.as_str(), detail)))
+        }
+    }
+}
+
 fn restore_wrapped(
     (store, home): (&SqliteTrailStore, &InstallationHome),
     (sid, completed): (&SeatId, u64),
-    slot: Option<TurnRecord>,
+    slot: Option<&TurnRecord>,
 ) -> Result<(), SeatPassError> {
-    let Some(wrapper) = slot.filter(is_wrapper) else {
-        return Ok(());
-    };
-    let seat = sid.as_str();
-    let unlaunched = || SeatHistory::read(store, sid).map(|h| h.turns.is_empty());
-    match wrapper.prior {
-        Some(prior) => home.write_turn(&prior)?,
-        None if completed == 0 && unlaunched()? => home.remove_turn(seat)?,
-        None => {
-            let detail = "its unproven-exit record keeps no prior turn";
-            return Err(SeatPassError::Runner(conflict(seat, detail)));
+    match check_wrapped(store, (sid, completed), slot)? {
+        WrapCheck::None => Ok(()),
+        WrapCheck::Restore(Some(prior)) => {
+            home.write_turn(&prior)?;
+            Ok(home.clear_stuck_notice(sid.as_str())?)
+        }
+        WrapCheck::Restore(None) => {
+            home.remove_turn(sid.as_str())?;
+            Ok(home.clear_stuck_notice(sid.as_str())?)
         }
     }
-    Ok(home.clear_stuck_notice(seat)?)
+}
+
+fn polled_slot(
+    home: &InstallationHome,
+    seat: &str,
+    rec: Option<&SeatRecord>,
+) -> Result<Option<TurnRecord>, SeatPassError> {
+    let runner = NonEmptyString::new("runner").ok();
+    let polled = rec.is_some_and(|r| runner.is_some_and(|k| r.holder().get(&k).is_some()));
+    if polled {
+        Ok(None)
+    } else {
+        checked_slot(home, seat).map_err(SeatPassError::Runner)
+    }
+}
+
+fn load_staged(home: &InstallationHome, seat: &str) -> Result<Option<Box<Ready>>, SeatPassError> {
+    match load(home, seat).map_err(SeatPassError::Runner)? {
+        Some(Staged::Ready(ready)) => Ok(Some(ready)),
+        Some(Staged::Resolving(_)) => {
+            let detail = "its paid result is still resolving";
+            Err(SeatPassError::Runner(conflict(seat, detail)))
+        }
+        None => Ok(None),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
+    )
+)]
+pub(in super::super) enum GateInspection {
+    Settled,
+    NeedsRepair,
+    HasLease,
+    Unproven,
+    Staged,
+    Conflict(String),
+}
+
+pub(in super::super) const fn lease_cleared(state: &SeatRunnerState) -> bool {
+    state.lease.is_none()
+}
+
+pub(in super::super) fn is_seat_ended_in_trail(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    seat: &str,
+) -> bool {
+    SeatId::new(seat)
+        .ok()
+        .and_then(|sid| engine.seats().get(&sid))
+        .is_some_and(|rec| rec.as_active().is_none())
+}
+
+pub(in super::super) fn seat_ended_and_idle(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    turns: &TurnPool,
+    seat: &str,
+) -> bool {
+    !turns.contains(seat) && is_seat_ended_in_trail(engine, seat)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
+    )
+)]
+pub(in super::super) fn is_paid_turn_settled(
+    store: &SqliteTrailStore,
+    seat: &SeatId,
+    state: &SeatRunnerState,
+    ordinal: u64,
+) -> Result<bool, String> {
+    if ordinal == 0 || state.completed_turns < ordinal {
+        return Ok(false);
+    }
+    let history = SeatHistory::read(store, seat).map_err(|err| match err {
+        SeatPassError::Host(msg) | SeatPassError::Runner(msg) => msg,
+        SeatPassError::StuckWake => String::from("seat wake is stuck"),
+    })?;
+    Ok(history.turns.contains_key(&ordinal))
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
+    )
+)]
+pub(in super::super) fn inspect_seat_gate(
+    stores: (&SqliteTrailStore, &InstallationHome),
+    (sid, rec, owned): GateSeat<'_>,
+    state: &SeatRunnerState,
+) -> Result<GateInspection, String> {
+    match inspect_seat_gate_inner(stores, (sid, rec, owned), state) {
+        Ok(status) => Ok(status),
+        Err(SeatPassError::Runner(detail)) => Ok(GateInspection::Conflict(detail)),
+        Err(SeatPassError::Host(err)) => Err(err),
+        Err(SeatPassError::StuckWake) => Ok(GateInspection::NeedsRepair),
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
+    )
+)]
+fn inspect_seat_gate_inner(
+    stores: (&SqliteTrailStore, &InstallationHome),
+    (sid, rec, owned): GateSeat<'_>,
+    state: &SeatRunnerState,
+) -> Result<GateInspection, SeatPassError> {
+    let slot = polled_slot(stores.1, sid.as_str(), rec)?;
+    if exit_unproven(state, slot.as_ref(), owned).is_some() {
+        return Ok(GateInspection::Unproven);
+    }
+    if load_staged(stores.1, sid.as_str())?.is_some() {
+        return Ok(GateInspection::Staged);
+    }
+    let wrapped = check_wrapped(stores.0, (sid, state.completed_turns), slot.as_ref())?;
+    let repair_pending = matches!(wrapped, WrapCheck::Restore(_))
+        || state.active_pgid.is_some_and(|pgid| owned != Some(pgid))
+        || state.completion_conflict.is_some()
+        || state.last_state == RunnerState::Working
+        || !state.in_flight_cases.is_empty();
+    let effective = match &wrapped {
+        WrapCheck::None => slot.as_ref(),
+        WrapCheck::Restore(prior) => prior.as_deref(),
+    };
+    let turn_repair = if let Some(rec) = rec {
+        matches!(
+            inspect_turn_recovery(stores.0, (sid, rec), state, effective)?,
+            TurnCheck::NeedsRepair { .. } | TurnCheck::WorkingUncommitted
+        )
+    } else {
+        false
+    };
+    if repair_pending || turn_repair {
+        return Ok(GateInspection::NeedsRepair);
+    }
+    if !lease_cleared(state) {
+        return Ok(GateInspection::HasLease);
+    }
+    Ok(GateInspection::Settled)
 }
 
 type GateSeat<'a> = (&'a SeatId, Option<&'a SeatRecord>, Option<u32>);
@@ -394,25 +633,14 @@ fn open_gate(
     state: &mut SeatRunnerState,
 ) -> Result<Option<Held>, SeatPassError> {
     let seat = sid.as_str();
-    let runner = NonEmptyString::new("runner").ok();
-    let polled = rec.is_some_and(|r| runner.is_some_and(|k| r.holder().get(&k).is_some()));
-    let slot = if polled {
-        None
-    } else {
-        checked_slot(stores.1, seat).map_err(SeatPassError::Runner)?
-    };
+    let slot = polled_slot(stores.1, seat, rec)?;
     if let Some(guard) = prove_exit(stores.1, (seat, owned), (state, slot.as_ref()))? {
         return Ok(Some(Held::Unproven(guard)));
     }
-    match load(stores.1, seat).map_err(SeatPassError::Runner)? {
-        Some(Staged::Ready(ready)) => return Ok(Some(Held::Staged(ready))),
-        Some(Staged::Resolving(_)) => {
-            let detail = "its paid result is still resolving";
-            return Err(SeatPassError::Runner(conflict(seat, detail)));
-        }
-        None => {}
+    if let Some(ready) = load_staged(stores.1, seat)? {
+        return Ok(Some(Held::Staged(ready)));
     }
-    restore_wrapped(stores, (sid, state.completed_turns), slot)?;
+    restore_wrapped(stores, (sid, state.completed_turns), slot.as_ref())?;
     if let Some(rec) = rec {
         recover_turn(stores, (sid, rec), state)?;
     }
@@ -486,7 +714,7 @@ fn cleared_for_removal(
     if all {
         host_lease::release(home, seat, &mut state)?;
     }
-    Ok(state.lease.is_none())
+    Ok(lease_cleared(&state))
 }
 
 fn finish_seat_local(err: &mut impl Write, seat: &str, e: String) -> Result<(), String> {
@@ -506,7 +734,7 @@ pub(in super::super) fn sweep_ended_seats(
     if all {
         seats.extend(home.tracked_seat_state_ids()?);
     }
-    let ended = |s: &&String| !turns.contains(s) && is_seat_ended_in_trail(engine, s);
+    let ended = |s: &&String| seat_ended_and_idle(engine, turns, s);
     let mut first_err = None;
     for seat in seats.iter().filter(ended) {
         let swept = guard_seat(home, seat).and_then(|_held| {

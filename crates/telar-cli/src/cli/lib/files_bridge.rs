@@ -1,3 +1,5 @@
+use super::config::HostConfig;
+use super::home::InstallationHome;
 use super::refusal::cli_refusal;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -8,7 +10,7 @@ use telar_core::protocol::{FilesGrantDecl, FilesGrantMode, RosterSpec};
 use telar_core::world::{GrantIssuer, PowerKind};
 use telar_js::JsFilesBridge;
 use telar_powers::files::{FilesError, FilesPower};
-use telar_std::host::{GrantedBridge, PieceId, WorldRoots};
+use telar_std::host::{ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, GrantedBridge, PieceId, WorldRoots};
 
 #[derive(Clone, Copy)]
 enum RootAccess {
@@ -93,15 +95,7 @@ impl GrantedJsFilesBridge {
                 "Call powers.files only from a piece's operation.",
             ));
         };
-        let decl = self
-            .roster
-            .grants_for(&grantee)
-            .and_then(|g| g.files.iter().find(|f| f.root == root_name))
-            .ok_or_else(|| root_not_granted(&grantee, root_name, required))?;
-        if required == FilesGrantMode::ReadWrite && decl.mode != FilesGrantMode::ReadWrite {
-            return Err(write_not_granted(&grantee, decl));
-        }
-        Ok(decl)
+        authorize_grantee_root(&self.roster, &grantee, root_name, required)
     }
 
     fn resolve_power(
@@ -111,16 +105,7 @@ impl GrantedJsFilesBridge {
         access: RootAccess,
     ) -> Result<FilesPower, Refusal> {
         let decl = self.authorize_root(root_name, required)?;
-        if decl.root == "config" {
-            return files_power_for_dir(&self.roots.config);
-        }
-        let base = files_power_for_dir(&self.roots.granted)?;
-        let resolved = match access {
-            RootAccess::ReadExisting => base.resolve_subroot(&decl.root),
-            RootAccess::CreateWrite => base.ensure_subroot(&decl.root),
-        }
-        .map_err(|err| map_files_err(&err))?;
-        files_power_for_dir(&resolved)
+        resolve_granted_power(&self.roots, decl, access)
     }
 
     fn check_writable_root(&self, root_name: &str, path: Option<&str>) -> Result<(), Refusal> {
@@ -178,6 +163,61 @@ impl GrantedJsFilesBridge {
             }
         }
     }
+}
+
+pub(super) fn world_roots_for(config: &HostConfig, home: &InstallationHome) -> WorldRoots {
+    WorldRoots {
+        config: config.checkout_dir.clone(),
+        granted: home.state_dir.join(GRANTED_ROOTS_DIR),
+        artifacts: home.share_dir.join(ARTIFACTS_ROOT),
+    }
+}
+
+pub(super) fn authorize_grantee_root<'a>(
+    roster: &'a RosterSpec,
+    grantee: &str,
+    root_name: &str,
+    required: FilesGrantMode,
+) -> Result<&'a FilesGrantDecl, Refusal> {
+    let decl = roster
+        .grants_for(grantee)
+        .and_then(|g| g.files.iter().find(|f| f.root == root_name))
+        .ok_or_else(|| root_not_granted(grantee, root_name, required))?;
+    if required == FilesGrantMode::ReadWrite && decl.mode != FilesGrantMode::ReadWrite {
+        return Err(write_not_granted(grantee, decl));
+    }
+    Ok(decl)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
+    )
+)]
+pub(super) fn resolve_granted_root_readonly(
+    roots: &WorldRoots,
+    decl: &FilesGrantDecl,
+) -> Result<FilesPower, Refusal> {
+    resolve_granted_power(roots, decl, RootAccess::ReadExisting)
+}
+
+fn resolve_granted_power(
+    roots: &WorldRoots,
+    decl: &FilesGrantDecl,
+    access: RootAccess,
+) -> Result<FilesPower, Refusal> {
+    if decl.root == "config" {
+        return files_power_for_dir(&roots.config);
+    }
+    let base = files_power_for_dir(&roots.granted)?;
+    let resolved = match access {
+        RootAccess::ReadExisting => base.resolve_subroot(&decl.root),
+        RootAccess::CreateWrite => base.ensure_subroot(&decl.root),
+    }
+    .map_err(|err| map_files_err(&err))?;
+    files_power_for_dir(&resolved)
 }
 
 fn files_power_for_dir(dir: &Path) -> Result<FilesPower, Refusal> {
