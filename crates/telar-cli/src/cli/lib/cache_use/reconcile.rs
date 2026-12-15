@@ -490,7 +490,7 @@ fn verify_no_surviving_or_retained(
                 .any(|rw| compare_witness_to_prospective_path(rw, p).may_overlap())
         });
         let retained_blocks = match &child.retained_objects {
-            ChildRetainedObjects::Unknown => true,
+            ChildRetainedObjects::Unknown => child.prospective_outputs.is_empty(),
             ChildRetainedObjects::Proven(witnesses) => witnesses.iter().any(|cw| {
                 row_witnesses
                     .iter()
