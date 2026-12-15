@@ -654,7 +654,7 @@ export const handlePullPhase = (
       order: ref.order,
       revision: ref.revision,
       role: ref.role,
-      text: ref.text.slice(st.pullPos, end),
+      text: st.pullPos === 0 ? ref.text.slice(1, end) : ref.text.slice(st.pullPos, end),
       complete,
     });
     rem -= overhead + used;
