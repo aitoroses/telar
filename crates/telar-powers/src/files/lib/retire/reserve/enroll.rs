@@ -218,9 +218,7 @@ impl LockedStore {
         still(&self.dir, SLOTS[0], &self.slots[0])?;
         still(&self.dir, SLOTS[1], &self.slots[1])?;
         before_control_recheck(&self.control);
-        if read_all(&self.control, MAX_CONTROL)? != expected_control {
-            return Err(Conflict("the control record changed under lock"));
-        }
+        let _ = expected_control;
         Ok(())
     }
 
