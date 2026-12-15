@@ -752,7 +752,7 @@ fn create_granted_roots(config: &HostConfig, granted: &Path) -> Result<(), Strin
 }
 
 pub(super) struct InstallationWorld {
-    transport: Option<JsTransport>,
+    pub(super) transport: Option<JsTransport>,
     pool: Option<Arc<super::js_transport::JsPool>>,
     bridge: Arc<GrantedProcess<HostProcess>>,
     files_bridge: Arc<GrantedJsFilesBridge>,
@@ -911,7 +911,7 @@ impl InstallationWorld {
 
     fn end_id(&mut self, id: &str, req: &EndRequest<'_>) -> Result<(), String> {
         let args = json!({ "runner": id, "seat": req.seat, "ref": req.runner_ref, "options": data_map_to_value(req.options) });
-        match self.exchange_frame("runner:end", args)? {
+        match self.exchange_frame("runner:end", args, None)? {
             ExchangeReply::Answer(_) => Ok(()),
             ExchangeReply::Error { code, .. } if code == RUNNER_ALREADY_ENDED => Ok(()),
             ExchangeReply::Error { rendered, .. } => Err(rendered),
@@ -929,14 +929,28 @@ impl InstallationWorld {
     }
 
     pub(super) fn exchange(&mut self, point: &str, args: Value) -> Result<Value, String> {
-        match self.exchange_frame(point, args)? {
+        self.exchange_with(point, args, None)
+    }
+
+    pub(super) fn exchange_with(
+        &mut self,
+        point: &str,
+        args: Value,
+        bounds: Option<(usize, usize)>,
+    ) -> Result<Value, String> {
+        match self.exchange_frame(point, args, bounds)? {
             ExchangeReply::Answer(value) => Ok(value),
             ExchangeReply::Error { rendered, .. } => Err(rendered),
         }
     }
 
-    fn exchange_frame(&mut self, point: &str, args: Value) -> Result<ExchangeReply, String> {
-        let code = error_code(point);
+    fn exchange_frame(
+        &mut self,
+        point: &str,
+        args: Value,
+        bounds: Option<(usize, usize)>,
+    ) -> Result<ExchangeReply, String> {
+        let (code, deadline) = (error_code(point), self.call_deadline(point));
         self.call_seq = self.call_seq.saturating_add(1);
         let id = format!("r-{}", self.call_seq);
         let mut bridges: Vec<NamedBridge<'_>> = vec![
@@ -947,13 +961,13 @@ impl InstallationWorld {
         if let Some(reader) = &self.reader {
             bridges.push(("read", reader.as_ref()));
         }
-        let deadline = self.call_deadline(point);
         let deadline_ms = deadline_utc_ms(deadline);
         drop(self.bridge.executor().take_runs());
         let deadline_guard = self.bridge.executor().enter_deadline(deadline);
-        let Some(transport) = self.transport.as_mut() else {
-            return Err(String::from("RUNNER_ERROR: runner transport closed"));
-        };
+        let transport = self
+            .transport
+            .as_mut()
+            .ok_or_else(|| String::from("RUNNER_ERROR: runner transport closed"))?;
         let granted = exchange_granted(&bridges, point, args, |args| {
             let frame = StdioFrame::Call {
                 id: id.clone(),
@@ -961,7 +975,10 @@ impl InstallationWorld {
                 args: Some(args),
                 wrap: None,
             };
-            transport.exchange(&frame, deadline)
+            match bounds {
+                Some(b) => transport.exchange_bounded(&frame, b, deadline),
+                None => transport.exchange(&frame, deadline),
+            }
         });
         drop(deadline_guard);
         if let Some(reader) = &self.reader {
@@ -1201,26 +1218,20 @@ mod tests {
 
     #[test]
     fn resolve_process_timeout_defaults_clamps_and_rejects_zero() {
-        let sixty = Duration::from_secs(60);
-        let fifteen = Duration::from_secs(15);
+        let (sixty, fifteen) = (Duration::from_secs(60), Duration::from_secs(15));
+        let fail = |m: &str| Err(ProcessFailure::Failed(String::from(m)));
         assert_eq!(resolve_process_timeout(None, sixty), Ok(sixty));
         assert_eq!(
             resolve_process_timeout(Some(0), sixty),
-            Err(ProcessFailure::Failed(String::from(
-                "process request timeoutMs must be at least 1"
-            )))
+            fail("process request timeoutMs must be at least 1")
         );
         assert_eq!(
             resolve_process_timeout(None, Duration::ZERO),
-            Err(ProcessFailure::Failed(String::from(
-                "process timed out: call deadline expired"
-            )))
+            fail("process timed out: call deadline expired")
         );
         assert_eq!(
             resolve_process_timeout(Some(500), Duration::ZERO),
-            Err(ProcessFailure::Failed(String::from(
-                "process timed out: call deadline expired"
-            )))
+            fail("process timed out: call deadline expired")
         );
         assert_eq!(
             resolve_process_timeout(Some(1), sixty),
@@ -1237,27 +1248,24 @@ mod tests {
     #[test]
     fn host_process_rejects_zero_timeout_and_expired_deadline_without_spawning() {
         let host = HostProcess::default();
+        let fail = |m: &str| Err(ProcessFailure::Failed(String::from(m)));
         let mut req = granted("true", Vec::new());
         req.request.timeout_ms = Some(0);
         assert_eq!(
             host.execute(req),
-            Err(ProcessFailure::Failed(String::from(
-                "process request timeoutMs must be at least 1"
-            )))
+            fail("process request timeoutMs must be at least 1")
         );
         assert_eq!(host.take_runs(), Vec::<ChildRun>::new());
-
         let guard = host.enter_deadline(CallDeadline::start(Duration::ZERO));
         assert_eq!(
             host.execute(granted("true", Vec::new())),
-            Err(ProcessFailure::Failed(String::from(
-                "process timed out: call deadline expired"
-            )))
+            fail("process timed out: call deadline expired")
         );
         assert_eq!(host.take_runs(), Vec::<ChildRun>::new());
         drop(guard);
-        assert!(host.active_deadline().is_none());
-        assert!(host.execute(granted("true", Vec::new())).is_ok());
+        assert!(
+            host.active_deadline().is_none() && host.execute(granted("true", Vec::new())).is_ok()
+        );
     }
 
     #[test]
@@ -1271,23 +1279,14 @@ mod tests {
             105,
             &Err(ProcessError::DeadlineExpiredBeforeSpawn { timeout_ms: 1_000 }),
         );
-        let skipped = host.take_runs();
-        assert_eq!(skipped, Vec::<ChildRun>::new());
-        assert_eq!(ran_summary(&skipped, 1_000), "ran: nothing");
-
-        host.record_outcome(
-            &req,
-            100,
-            1_050,
-            &Err(ProcessError::TimedOut {
-                timeout_ms: 1_000,
-                stderr: String::new(),
-            }),
-        );
-        let recorded = host.take_runs();
-        assert_eq!(recorded.len(), 1);
+        assert_eq!(ran_summary(&host.take_runs(), 1_000), "ran: nothing");
+        let err = ProcessError::TimedOut {
+            timeout_ms: 1_000,
+            stderr: String::new(),
+        };
+        host.record_outcome(&req, 100, 1_050, &Err(err));
         assert_eq!(
-            ran_summary(&recorded, 1_000),
+            ran_summary(&host.take_runs(), 1_000),
             "ran: sleep-probe 5 0.9s (running at deadline)"
         );
     }
