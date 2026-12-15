@@ -302,7 +302,7 @@ pub(super) struct CompactHistoryItem {
     pub(super) order: u64,
     pub(super) revision: u64,
     pub(super) role: CompactRole,
-    pub(super) text: Arc<str>,
+    pub(super) text: String,
 }
 
 impl CompactHistoryItem {
@@ -312,7 +312,7 @@ impl CompactHistoryItem {
             "order": self.order,
             "revision": self.revision,
             "role": self.role.as_str(),
-            "text": self.text.as_ref(),
+            "text": self.text,
         })
     }
 
@@ -322,7 +322,7 @@ impl CompactHistoryItem {
         let order = json_u64(obj.get("order")?)?;
         let revision = json_u64(obj.get("revision")?)?;
         let role = CompactRole::from_name(obj.get("role")?.as_str()?)?;
-        let text: Arc<str> = Arc::from(obj.get("text")?.as_str()?);
+        let text = obj.get("text")?.as_str()?.to_owned();
         Some(Self {
             id,
             order,
@@ -332,18 +332,9 @@ impl CompactHistoryItem {
         })
     }
 
-    pub(super) fn re_intern_id(self: &Arc<Self>, interner: &mut StringInterner) -> Arc<Self> {
-        let next_id = self.id.re_intern(interner);
-        if Arc::ptr_eq(next_id.anchor_arc(), self.id.anchor_arc()) {
-            return Arc::clone(self);
-        }
-        Arc::new(Self {
-            id: next_id,
-            order: self.order,
-            revision: self.revision,
-            role: self.role,
-            text: Arc::clone(&self.text),
-        })
+    pub(super) fn re_intern_id(mut self, interner: &mut StringInterner) -> Arc<Self> {
+        self.id = self.id.re_intern(interner);
+        Arc::new(self)
     }
 
     pub(super) fn estimated_json_bytes(&self) -> usize {
@@ -562,7 +553,7 @@ pub(super) fn pack_compact_item_meta_batch(
 
 pub(super) fn validate_fold_compact_items(
     existing: &[Arc<CompactHistoryItem>],
-    changes: &[Arc<CompactHistoryItem>],
+    changes: &[CompactHistoryItem],
 ) -> Option<()> {
     let mut appended: Vec<&CompactItemId> = Vec::new();
     for item in changes {
@@ -602,7 +593,7 @@ pub(super) fn fold_one_compact_item(
 
 pub(super) fn fold_compact_items(
     items: &mut Vec<Arc<CompactHistoryItem>>,
-    changes: Vec<Arc<CompactHistoryItem>>,
+    changes: Vec<CompactHistoryItem>,
     interner: &mut StringInterner,
 ) -> Option<()> {
     for item in changes {
@@ -660,7 +651,7 @@ pub(super) fn into_reduced_chunk(
     cl: super::conversation_history_index::ChunkLines,
     delta: super::conversation_history_stage::ReduceDelta,
     str_pool: Vec<Arc<str>>,
-    changes: Vec<Arc<CompactHistoryItem>>,
+    changes: Vec<CompactHistoryItem>,
 ) -> super::conversation_history_stage::ReducedChunk {
     super::conversation_history_stage::ReducedChunk {
         cl,

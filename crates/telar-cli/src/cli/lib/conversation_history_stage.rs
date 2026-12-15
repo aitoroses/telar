@@ -95,7 +95,7 @@ pub(super) enum ItemsPick {
 pub(super) struct DoneHeader {
     pub(super) next_line: u64,
     pub(super) next_order: u64,
-    pub(super) inline_changes: Vec<Arc<CompactHistoryItem>>,
+    pub(super) inline_changes: Vec<CompactHistoryItem>,
     pub(super) change_count: usize,
 }
 
@@ -108,10 +108,10 @@ pub(super) struct ReducedChunk {
     pub(super) alias_delta: AliasDelta,
     pub(super) item_delta: ItemDelta,
     pub(super) item_delta_compact: Vec<CompactItemDelta>,
-    pub(super) changes: Vec<Arc<CompactHistoryItem>>,
+    pub(super) changes: Vec<CompactHistoryItem>,
 }
 
-pub(super) type CommittedChunk = (ChunkLines, Vec<Arc<CompactHistoryItem>>);
+pub(super) type CommittedChunk = (ChunkLines, Vec<CompactHistoryItem>);
 
 impl ReducedChunk {
     pub(super) fn commit_index(self, index: &mut HistoryIndex) -> Option<CommittedChunk> {
@@ -406,10 +406,7 @@ pub(super) fn parse_done_header(
     let mut interner = StringInterner::default();
     let mut inline_changes = Vec::with_capacity(raw_inline.len());
     for entry in raw_inline {
-        inline_changes.push(Arc::new(CompactHistoryItem::from_value(
-            entry,
-            &mut interner,
-        )?));
+        inline_changes.push(CompactHistoryItem::from_value(entry, &mut interner)?);
     }
     let change_count = out
         .get("changeCount")
@@ -844,16 +841,20 @@ pub(super) fn pack_kv_batch(list: &[(String, Value)], pos: usize, room: usize) -
 
 pub(super) fn apply_pull_chunk(
     items: &mut [Option<PullItemBuilder>],
-    raw: &Value,
+    raw: Value,
     str_pool: &[Arc<str>],
 ) -> Option<()> {
-    let obj = raw.as_object()?;
+    let Value::Object(mut obj) = raw else {
+        return None;
+    };
     let idx = usize::try_from(json_u64(obj.get("index")?)?).ok()?;
     let role = CompactRole::from_name(obj.get("role")?.as_str()?)?;
-    let id = parse_pull_chunk_id(obj, role, str_pool)?;
+    let id = parse_pull_chunk_id(&obj, role, str_pool)?;
     let order = json_u64(obj.get("order")?)?;
     let revision = json_u64(obj.get("revision")?)?;
-    let text = obj.get("text")?.as_str()?;
+    let Value::String(text) = obj.remove("text")? else {
+        return None;
+    };
     let complete = obj.get("complete")?.as_bool()?;
     let slot = items.get_mut(idx)?;
     match slot {
@@ -866,7 +867,7 @@ pub(super) fn apply_pull_chunk(
             {
                 return None;
             }
-            existing.text.push_str(text);
+            existing.text.push_str(&text);
             existing.complete = complete;
         }
         None => {
@@ -875,7 +876,7 @@ pub(super) fn apply_pull_chunk(
                 order,
                 revision,
                 role,
-                text: text.to_owned(),
+                text,
                 complete,
             });
         }
@@ -885,20 +886,20 @@ pub(super) fn apply_pull_chunk(
 
 pub(super) fn finalize_pulled_items(
     items: Vec<Option<PullItemBuilder>>,
-) -> Option<Vec<Arc<CompactHistoryItem>>> {
+) -> Option<Vec<CompactHistoryItem>> {
     let mut out = Vec::with_capacity(items.len());
     for slot in items {
         let b = slot?;
         if !b.complete {
             return None;
         }
-        out.push(Arc::new(CompactHistoryItem {
+        out.push(CompactHistoryItem {
             id: b.id,
             order: b.order,
             revision: b.revision,
             role: b.role,
-            text: Arc::from(b.text),
-        }));
+            text: b.text,
+        });
     }
     #[cfg(test)]
     if observe::tracking_rust_peaks() {
