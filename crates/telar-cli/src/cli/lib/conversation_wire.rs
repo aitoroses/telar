@@ -265,10 +265,14 @@ fn parse_validate_reply(reply: Result<String, telar_js::JsError>) -> (usize, Res
 
 impl Decoder {
     pub(super) fn load() -> Result<Self, String> {
+        Self::load_entry(ENTRY)
+    }
+
+    fn load_entry(entry: &str) -> Result<Self, String> {
         let unavailable = |e: String| format!("CONVERSATION_UNAVAILABLE: {e}");
-        let hash = Sha256Hex::new(sha256_bytes_hex(ENTRY.as_bytes()))
+        let hash = Sha256Hex::new(sha256_bytes_hex(entry.as_bytes()))
             .map_err(|e| unavailable(e.to_string()))?;
-        let module = VerifiedModule::from_bytes(ENTRY.as_bytes(), &hash)
+        let module = VerifiedModule::from_bytes(entry.as_bytes(), &hash)
             .map_err(|e| unavailable(e.to_string()))?;
         let modules = sdk_js_modules().map_err(unavailable)?;
         let plugin = JsPlugin::load_with_modules(&module, modules, Limits::standard(), || false)
@@ -936,3 +940,7 @@ pub(super) fn step_pending_focus_lead(ep: &mut ConversationEndpoint, peer: &mut 
         }
     }
 }
+
+#[cfg(test)]
+#[path = "conversation_wire_test.rs"]
+mod tests;

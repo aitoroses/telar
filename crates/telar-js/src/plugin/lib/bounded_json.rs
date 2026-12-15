@@ -438,3 +438,44 @@ pub(super) fn encode_js_value_bounded<'js>(
     }
     finish_bounded_error(code, used, payload, max_bytes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{HELPERS_JS, JsError, bound_js_error_to};
+    use rquickjs::{Context, Runtime};
+
+    #[test]
+    fn bounded_error_transfers_the_original_allocation() {
+        let message = "é".repeat(18);
+        let address = message.as_ptr();
+        let JsError::Runtime { message } = bound_js_error_to(JsError::Runtime { message }, 35)
+        else {
+            panic!("expected runtime error");
+        };
+        assert_eq!(message.len(), 34);
+        assert_eq!(message.as_ptr(), address);
+    }
+
+    #[test]
+    fn rejected_escapes_do_not_spend_the_diagnostic_allowance() {
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        let probe = format!(
+            r#"
+            let emitted = 0;
+            const original = Array.prototype.push;
+            Array.prototype.push = function (x) {{
+                if (typeof x === "string" && x.startsWith("\\u00")) emitted += x.length;
+                return original.call(this,x);
+            }};
+            const h = {HELPERS_JS};
+            const [status, used, message] = h.serializeBounded(
+                {{type:"answer",id:"1",value:{{s:"\u0001".repeat(200)}}}},256,()=>false);
+            if (status !== 1 || used + message.length > 256) throw Error("bad rejection");
+            emitted;
+        "#
+        );
+        let bytes = ctx.with(|ctx| ctx.eval::<i32, _>(probe)).unwrap();
+        assert_eq!(bytes, 0, "escaped fragments produced before rejection");
+    }
+}
