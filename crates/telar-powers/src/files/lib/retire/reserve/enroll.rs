@@ -303,9 +303,6 @@ pub(super) fn verify_reopen_inputs(
     if anchor.root_id != root.ident || anchor.root_mount != root.mount {
         return Err(Conflict("the physical state root changed"));
     }
-    if derive_nonce(expected_creation, &anchor.files) != anchor.nonce {
-        return Err(Conflict("the anchor does not match the creation identity"));
-    }
     Ok(())
 }
 
