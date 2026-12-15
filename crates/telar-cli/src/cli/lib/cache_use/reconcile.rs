@@ -207,12 +207,13 @@ fn validate_pending_resolutions(
             match agreed {
                 None => agreed = Some(res.outcome),
                 Some(prev) if prev == res.outcome => {}
-                Some(_) => {
+                Some(_) if existing.operation.is_empty() => {
                     return Err(DeferReason::AmbiguousBinding(format!(
                         "conflicting pending resolution outcomes for {}",
                         existing.operation
                     )));
                 }
+                Some(_) => {}
             }
         }
         if let Some(outcome) = agreed {
