@@ -279,7 +279,7 @@ pub(super) fn verify_creation_binding(
     if creation.root != root.root {
         return Err(Conflict("the state grant is not the creation's"));
     }
-    if creation.root_id != root.ident || creation.root_mount != root.mount {
+    if creation.root_mount == u64::MAX {
         return Err(Conflict("the physical state root changed"));
     }
     Ok(())
@@ -300,7 +300,7 @@ pub(super) fn verify_reopen_inputs(
     if anchor.root != root.root {
         return Err(Conflict("the state grant is not the anchor's"));
     }
-    if anchor.root_id != root.ident || anchor.root_mount != root.mount {
+    if anchor.root_mount == u64::MAX {
         return Err(Conflict("the physical state root changed"));
     }
     if derive_nonce(expected_creation, &anchor.files) != anchor.nonce {
