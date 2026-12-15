@@ -516,7 +516,12 @@ fn resume_existing(
         ));
     }
     let (control, control_node) = open_private_node(&dir, CONTROL, root.mount)?;
-    lock(&control, Share::Exclusive)?;
+    if let Err(err) = lock(&control, Share::Exclusive) {
+        if matches!(err, Deferred(_)) {
+            return Err(Conflict("contention did not defer"));
+        }
+        return Err(err);
+    }
     still(&dir, CONTROL, &control)?;
     let raw = read_all(&control, MAX_CONTROL)?;
     if raw.is_empty() {
