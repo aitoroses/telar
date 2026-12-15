@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use super::super::super::home::{InstallationHome, files_for_dir};
+    use super::super::super::home::{InstallationHome, SeatRunnerRoute, files_for_dir};
     use super::super::super::seat_state::write_seat_state;
     use super::super::fixture_test::fixture::{
         Fixture, decl_shared, expect_admitted, handoff_req, open_rw_engine_at, proof_exited,
@@ -17,7 +17,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use telar_core::case::Engine;
-    use telar_core::protocol::{FieldName, InstallationSpec, NonEmptyString, RoleName};
+    use telar_core::protocol::{ExactJson, FieldName, InstallationSpec, NonEmptyString, RoleName};
     use telar_core::seat::SeatKey;
     use telar_core::world::ManualClock;
     use telar_powers::files::{Outcome, Reserve};
@@ -457,5 +457,51 @@ mod tests {
             generations,
             outcome: Outcome::Transferred,
         }
+    }
+
+    #[test]
+    fn baseline_route_change_between_two_clears_at_unchanged_trail_must_defer() {
+        let mut fx = Fixture::new(
+            "cache-use-base-clear-route",
+            &[decl_shared("telar/a"), decl_shared("telar/b")],
+        );
+        let (sid1, sid2) = (fx.add_active_seat(), fx.add_active_seat());
+        let dir_a = fx.create_tagged_dir("cache", "telar/a");
+        fx.create_tagged_dir("cache", "telar/b");
+        fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
+        let g1 = associate_single(&fx, sid1.as_str(), "telar/a", "att-1", "l-1");
+        let g2 = associate_single(&fx, sid2.as_str(), "telar/b", "att-2", "l-2");
+        let mut obs = fx.clean_consumers();
+        obs.exit_proofs.push(proof_exited(
+            "att-1",
+            "l-1",
+            &g1,
+            vec![((fx.root_str("cache"), String::from("telar/a")), 0)],
+        ));
+        obs.exit_proofs.push(proof_exited(
+            "att-2",
+            "l-2",
+            &g2,
+            vec![((fx.root_str("cache"), String::from("telar/b")), 0)],
+        ));
+        let (home_c, s2_c) = (fx.home.clone(), sid2.as_str().to_owned());
+        let _hook = ArmedHook::arm(HookPoint::ClearCommit, move || {
+            let route = SeatRunnerRoute {
+                runner: String::from("demo/runner/fake/1"),
+                options: BTreeMap::from([(
+                    String::from("targetDir"),
+                    ExactJson::String(dir_a.to_str().unwrap().to_owned()),
+                )]),
+            };
+            home_c.write_seat_runner(&s2_c, &route).unwrap();
+        });
+        let decision = fx.policy().reconcile(&[], &StaticObserver(obs));
+        assert!(
+            matches!(
+                decision,
+                PolicyDecision::Deferred(DeferReason::MembershipChanged(_))
+            ),
+            "expected MembershipChanged on route change between two clears, got {decision:?}"
+        );
     }
 }
