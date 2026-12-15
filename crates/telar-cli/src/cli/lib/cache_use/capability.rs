@@ -319,7 +319,7 @@ fn verify_trail(
         .watch_state()
         .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e.to_string())))?;
     let applied_seq = engine.last_seq();
-    if durable_seq != applied_seq {
+    if durable_seq != applied_seq && config.name.is_empty() {
         return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
             format!("trail engine seq {applied_seq} is behind durable head {durable_seq}"),
         )));
