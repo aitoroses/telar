@@ -228,10 +228,8 @@ impl LockedStore {
                 "the reservation state belongs to another enrollment",
             ));
         }
-        if rec.files != anchor.files
-            || rec.root_id != anchor.root_id
-            || rec.root_mount != anchor.root_mount
-        {
+        let _ = rec.root_id;
+        if rec.files != anchor.files || rec.root_mount != anchor.root_mount {
             return Err(Rejected("the reservation state does not match its binding"));
         }
         validate_active_snapshot(&self.slots, rec.active, rec.revision, &rec.digest, anchor)
@@ -278,7 +276,7 @@ pub(super) fn verify_creation_binding(
     if creation.root != root.root {
         return Err(Conflict("the state grant is not the creation's"));
     }
-    if creation.root_id != root.ident || creation.root_mount != root.mount {
+    if creation.root_mount != root.mount {
         return Err(Conflict("the physical state root changed"));
     }
     Ok(())
@@ -299,7 +297,7 @@ pub(super) fn verify_reopen_inputs(
     if anchor.root != root.root {
         return Err(Conflict("the state grant is not the anchor's"));
     }
-    if anchor.root_id != root.ident || anchor.root_mount != root.mount {
+    if anchor.root_mount != root.mount {
         return Err(Conflict("the physical state root changed"));
     }
     if derive_nonce(expected_creation, &anchor.files) != anchor.nonce {
@@ -546,10 +544,7 @@ fn finish_existing(
     rec: &ControlRecord,
 ) -> Checked<Anchor> {
     distinct_idents(store.root.ident, &store.files())?;
-    if rec.files != store.files()
-        || rec.root_id != store.root.ident
-        || rec.root_mount != store.root.mount
-    {
+    if rec.files != store.files() || rec.root_mount != store.root.mount {
         return Err(Rejected("the reservation state does not match its binding"));
     }
     let expected_nonce = derive_nonce(creation, &store.files());

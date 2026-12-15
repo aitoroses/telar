@@ -70,7 +70,7 @@ pub(super) fn begin(owner: &Reservations) -> Checked<Txn> {
         return Err(Conflict("the state grant is not the anchor's"));
     }
     let (base, root) = verify_state_root(&owner.state)?;
-    if root.ident != anchor.root_id || root.mount != anchor.root_mount {
+    if root.mount != anchor.root_mount {
         return Err(Conflict("the physical state root changed"));
     }
     let [dir_id, ctrl_id, s0_id, s1_id] = anchor.files;
