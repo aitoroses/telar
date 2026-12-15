@@ -912,6 +912,10 @@ impl Stream {
     }
 
     fn commit_tail_reduced(&mut self, red: ReducedChunk) -> Option<()> {
+        #[cfg(test)]
+        if observe::tracking_rust_peaks() {
+            observe::record_rust_stream_peak(self.simultaneous_commit_bytes(&red));
+        }
         validate_fold_compact_items(&self.items, &red.changes)?;
         if self.pending.len().saturating_add(red.changes.len()) > MAX_PENDING_ITEMS {
             return None;

@@ -346,6 +346,38 @@ mod tests {
         assert_allocation_sites_compact();
     }
 
+    #[test]
+    fn live_peak_ledger_500_block_simultaneous_revision() {
+        let uuid = "字".repeat(1_000);
+        let row1 = near_limit_500_row("__CWD__", &uuid, "a");
+        let s2 = format!("{}\n", user_line("s2", "__CWD__", "s2-0", "ok"));
+        let _tracking = observe::track_rust_peaks();
+        observe::reset_rust_alloc_peaks();
+        let mut fx = open_ep_fixture("red-live-peak", &row1, &s2);
+        let mut ui1 = ClientSock::connect(fx.ep.socket());
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui1,
+            ("surface", SEAT1),
+            &fx.creds,
+        );
+        ui1.send(&ui1.frame("register", &json!({ "requestId": "r-open" })));
+        let (open_items, cur, _) = collect_snapshot_tracked(&mut fx, &mut ui1, "red-peak-open");
+        assert_500_near_limit(&open_items, &uuid, "a", 0);
+        ui1.send(&ui1.frame("ack", &json!({ "requestId": "r-open", "cursor": cur })));
+        let _ = fx.ep.turn_clock(&fx.clock);
+        observe::reset_rust_history_peaks();
+        append_raw(&fx.f1, &near_limit_500_row(&fx.cwd, &uuid, "b"));
+        let (rev_items, _) = collect_upserts_tracked(&mut fx, &mut ui1, 500, "red-peak-rev");
+        assert_500_near_limit(&rev_items, &uuid, "b", 1);
+        let (_, _, simultaneous_peak) = observe::rust_history_peaks();
+        assert!(
+            simultaneous_peak > 1_000_000 && simultaneous_peak <= 1_400_000,
+            "simultaneous live peak during 500-block revision exceeded 1400000: peak={simultaneous_peak}"
+        );
+    }
+
     fn drive_cancelled_300k_register(fx: &mut EpFixture) {
         let mut ui = ClientSock::connect(fx.ep.socket());
         handshake(

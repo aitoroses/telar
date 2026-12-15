@@ -287,4 +287,22 @@ impl Stream {
             .saturating_add(page_b)
             .saturating_add(phase_retained_bytes(&self.phase))
     }
+
+    pub(super) fn simultaneous_commit_bytes(&self, red: &ReducedChunk) -> usize {
+        let mut tracker = ArcByteTracker::new();
+        tracker.add_index(&self.index);
+        for item in &self.items {
+            tracker.add_item(item);
+        }
+        for (id, _) in &self.log {
+            tracker.add_arc(id.anchor_arc());
+            tracker.add_raw(16);
+        }
+        for (_, item) in &self.pending {
+            tracker.add_item(item);
+            tracker.add_raw(16);
+        }
+        tracker.add_reduced_chunk(red);
+        tracker.total()
+    }
 }
