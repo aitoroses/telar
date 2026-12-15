@@ -892,4 +892,109 @@ mod tests {
         ));
         assert_eq!(fx.observe_ready().uses(), []);
     }
+
+    struct MidSwapObserver {
+        base: ObservedConsumers,
+        calls: AtomicUsize,
+        dir_a: PathBuf,
+        moved_a: PathBuf,
+    }
+
+    impl PolicyObserver for MidSwapObserver {
+        fn snapshot(&self) -> Result<ObservedConsumers, DeferReason> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                fs::rename(&self.dir_a, &self.moved_a).unwrap();
+                fs::create_dir_all(&self.dir_a).unwrap();
+                fs::write(self.dir_a.join("payload.bin"), b"dir-b-swap").unwrap();
+            }
+            Ok(self.base.clone())
+        }
+    }
+
+    #[test]
+    fn baseline_middle_swap_restored_endpoints_must_block_surviving_child() {
+        let mut fx = Fixture::new(
+            "cache-use-base-mid-swap",
+            &[decl_shared("telar/a"), decl_shared("telar/b")],
+        );
+        let sid = fx.add_active_seat();
+        fx.create_tagged_dir("cache", "telar/b");
+        fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
+        let pre_req = shared_req(vec![target("telar/b")], sid.as_str(), "att-pre", "l-pre");
+        let pre_p = expect_admitted(
+            fx.policy()
+                .try_shared_use(&pre_req, &StaticObserver(fx.clean_consumers())),
+        );
+        let pre_g = pre_p.grant().to_owned();
+        drop(pre_p.associate().unwrap());
+
+        let dir_a = fx.create_tagged_dir("cache", "telar/a");
+        let moved_a = dir_a.parent().unwrap().join("a-mid-away");
+        let dir_b_hold = dir_a.parent().unwrap().join("b-swap-out");
+        let mut base_obs = fx.clean_consumers();
+        base_obs.exit_proofs.push(proof_exited(
+            "att-pre",
+            "l-pre",
+            &pre_g,
+            vec![((fx.root_str("cache"), String::from("telar/b")), 0)],
+        ));
+        let obs = MidSwapObserver {
+            base: base_obs,
+            calls: AtomicUsize::new(0),
+            dir_a: dir_a.clone(),
+            moved_a: moved_a.clone(),
+        };
+        let (da, ma, bh) = (dir_a.clone(), moved_a, dir_b_hold);
+        let _hook = super::super::guard::hook::ArmedHook::arm(
+            super::super::guard::hook::HookPoint::ClearCommit,
+            move || {
+                fs::rename(&da, &bh).unwrap();
+                fs::rename(&ma, &da).unwrap();
+            },
+        );
+        let sreq = shared_req(
+            vec![target("telar/a"), target("telar/b")],
+            sid.as_str(),
+            "att-mid-swap",
+            "launch-mid-swap",
+        );
+        let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &obs));
+        assert_eq!(obs.calls.load(Ordering::SeqCst), 3);
+        let grant = permit.grant().to_owned();
+        drop(permit.associate().unwrap());
+        assert_mid_swap_child_blocks(&fx, &dir_a, &grant);
+    }
+
+    fn assert_mid_swap_child_blocks(fx: &Fixture, dir_a: &Path, grant: &str) {
+        let child_out = dir_a
+            .parent()
+            .unwrap()
+            .join("b-swap-out")
+            .join("payload.bin");
+        let mut hobs = fx.clean_consumers();
+        hobs.exit_proofs.push(proof_exited(
+            "att-mid-swap",
+            "launch-mid-swap",
+            grant,
+            both_paths(fx, 0, 0),
+        ));
+        hobs.surviving_children.push(SurvivingChild {
+            launch_id: String::from("launch-other-child"),
+            seat: None,
+            prospective_outputs: vec![child_out],
+            retained_objects: ChildRetainedObjects::Proven(Vec::new()),
+        });
+        let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-mid-swap");
+        let decision = fx
+            .policy()
+            .with_exclusive_handoff(&hreq, &StaticObserver(hobs), |_| (HandoffAction::Abort, ()));
+        assert!(
+            matches!(
+                decision,
+                PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
+            ),
+            "expected OutstandingUse after A->B->A swap for surviving child, got {decision:?}"
+        );
+    }
 }
