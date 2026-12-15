@@ -1,5 +1,17 @@
 # Changelog
 
+## [6.51.0](https://github.com/aitoroses/telar/compare/v6.50.1...v6.51.0) (2026-12-15)
+
+
+### Features
+
+* **powers:** dormant path reservations and isolated cross-grant proofs (U1) ([#735](https://github.com/aitoroses/telar/issues/735)) ([e493552](https://github.com/aitoroses/telar/commit/e49355205d639ef8acfe6d6aad1c8caae77054ca))
+
+
+### Bug Fixes
+
+* **status:** group chains by outstanding cases while a check is pending ([#743](https://github.com/aitoroses/telar/issues/743)) ([4f1cab2](https://github.com/aitoroses/telar/commit/4f1cab22c961758eef8d27f4697197d67f928f69))
+
 ## [6.50.1](https://github.com/aitoroses/telar/compare/v6.50.0...v6.50.1) (2026-12-15)
 
 
