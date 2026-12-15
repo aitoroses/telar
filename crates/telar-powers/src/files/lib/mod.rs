@@ -16,13 +16,13 @@ use std::time::Duration;
 use telar_core::world::{Grant, GrantError, PowerKind};
 use thiserror::Error;
 
+mod cursor;
 mod held_lock;
 mod identity;
 mod private;
 mod remove;
 mod retire;
 mod size;
-
 pub use self::size::DirSize;
 mod socket;
 mod wal_snapshot;

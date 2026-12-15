@@ -11,10 +11,16 @@ pub(crate) mod tests {
     use std::collections::BTreeSet;
     use std::collections::VecDeque;
     use std::fs::{self, Permissions};
+    #[cfg(target_os = "linux")]
+    use std::io::Read;
     use std::io::{BufRead, BufReader, ErrorKind};
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsFd;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    #[cfg(target_os = "linux")]
+    use std::process::ExitStatus;
     use std::process::{Child, ChildStdout, Stdio};
     #[cfg(target_os = "linux")]
     use std::thread;
@@ -22,6 +28,8 @@ pub(crate) mod tests {
     use telar_core::case::Refusal;
     use telar_core::protocol::{parse_exact_json, validate_json_schema};
     use telar_core::world::{AllowedCommand, GrantIssuer, ManualClock, PowerKind, TimestampMs};
+    #[cfg(target_os = "linux")]
+    use telar_powers::process::fd_is_readable;
     use telar_powers::process::{ExitCode, GrantedStdioProcess, ProcessPower};
     use telar_scratch::{Scratch, scratch};
 
@@ -269,6 +277,19 @@ export const { declare, call } = NAME;
                 .expect("expected matching status watch frame within 16 updates")
         }
 
+        #[cfg(target_os = "linux")]
+        pub(crate) fn stdout_is_drained(&self) -> bool {
+            self.stdout.buffer().is_empty() && !fd_is_readable(self.stdout.get_ref().as_fd())
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(crate) fn read_all_and_wait(mut self) -> (ExitStatus, String) {
+            let mut rest = String::new();
+            drop(Read::read_to_string(&mut self.stdout, &mut rest));
+            let status = self.child.wait().unwrap();
+            (status, rest)
+        }
+
         pub(crate) fn pid(&self) -> u32 {
             self.child.id()
         }
@@ -276,13 +297,6 @@ export const { declare, call } = NAME;
         pub(crate) fn stop(mut self) {
             drop(self.child.kill());
             drop(self.child.wait());
-        }
-
-        #[cfg(target_os = "linux")]
-        pub(crate) fn stop_and_drain(mut self) -> Vec<String> {
-            drop(self.child.kill());
-            drop(self.child.wait());
-            (&mut self.stdout).lines().map(Result::unwrap).collect()
         }
     }
 
@@ -842,34 +856,72 @@ export const { declare, call } = NAME;
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn dir_ino(path: &Path) -> u64 {
+    pub(crate) fn dir_sdev_ino(path: &Path) -> (u64, u64) {
         use std::os::unix::fs::MetadataExt;
-        fs::metadata(path).unwrap().ino()
+        let meta = fs::metadata(path).unwrap();
+        let dev = meta.dev();
+        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+        let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+        let sdev = (major << 20) | minor;
+        (sdev, meta.ino())
     }
 
     #[cfg(target_os = "linux")]
-    fn parse_inotify_inodes(raw: &str, inodes: &mut BTreeSet<u64>) {
-        inodes.extend(
+    fn parse_inotify_line(line: &str) -> Option<(u64, u64)> {
+        let mut ino = None;
+        let mut sdev = None;
+        for tok in line.split_whitespace() {
+            if let Some(hex) = tok.strip_prefix("ino:") {
+                ino = u64::from_str_radix(hex, 16).ok();
+            } else if let Some(hex) = tok.strip_prefix("sdev:") {
+                sdev = u64::from_str_radix(hex, 16).ok();
+            }
+        }
+        sdev.zip(ino)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parse_inotify_dev_inodes(raw: &str, marks: &mut BTreeSet<(u64, u64)>) {
+        marks.extend(
             raw.lines()
                 .filter(|line| line.starts_with("inotify "))
-                .flat_map(str::split_whitespace)
-                .filter_map(|token| token.strip_prefix("ino:"))
-                .filter_map(|hex| u64::from_str_radix(hex, 16).ok()),
+                .filter_map(parse_inotify_line),
         );
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn watched_inodes(pid: u32) -> BTreeSet<u64> {
-        let mut inodes = BTreeSet::new();
+    pub(crate) fn watched_dev_inodes(pid: u32) -> BTreeSet<(u64, u64)> {
+        let mut marks = BTreeSet::new();
         let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fdinfo")) else {
-            return inodes;
+            return marks;
         };
         for entry in entries.flatten() {
             if let Ok(raw) = fs::read_to_string(entry.path()) {
-                parse_inotify_inodes(&raw, &mut inodes);
+                parse_inotify_dev_inodes(&raw, &mut marks);
             }
         }
-        inodes
+        marks
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn classify_thread_idle(
+        tid: &str,
+        pid_str: &str,
+        comm: &str,
+        sym: &str,
+    ) -> Option<(bool, bool, bool)> {
+        if sym.is_empty() || sym == "0" {
+            return None;
+        }
+        let waiting_futex = sym.contains("futex");
+        let waiting_poll = sym.contains("poll");
+        if tid == pid_str {
+            return waiting_futex.then_some((true, false, false));
+        }
+        if comm.starts_with("telar-linux-wat") {
+            return (waiting_poll && !sym.contains("epoll")).then_some((false, true, true));
+        }
+        (waiting_futex || waiting_poll).then_some((false, waiting_poll, false))
     }
 
     #[cfg(target_os = "linux")]
@@ -877,22 +929,25 @@ export const { declare, call } = NAME;
         let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) else {
             return false;
         };
-        let (mut saw_futex, mut saw_epoll) = (false, false);
+        let pid_str = pid.to_string();
+        let (mut saw_main, mut saw_poll) = (false, false);
         for entry in entries.flatten() {
+            let tid = entry.file_name();
             let Ok(wchan) = fs::read_to_string(entry.path().join("wchan")) else {
                 return false;
             };
-            let sym = wchan.trim();
-            if sym.is_empty() || sym == "0" {
+            let Ok(comm) = fs::read_to_string(entry.path().join("comm")) else {
                 return false;
-            }
-            if sym.contains("futex") {
-                saw_futex = true;
-            } else if sym.contains("epoll") || sym.contains("poll") {
-                saw_epoll = true;
-            }
+            };
+            let Some((main_ok, poll_ok, _)) =
+                classify_thread_idle(&tid.to_string_lossy(), &pid_str, comm.trim(), wchan.trim())
+            else {
+                return false;
+            };
+            saw_main |= main_ok;
+            saw_poll |= poll_ok;
         }
-        saw_futex && saw_epoll
+        saw_main && saw_poll
     }
 
     #[cfg(target_os = "linux")]
@@ -903,7 +958,7 @@ export const { declare, call } = NAME;
             }
             thread::yield_now();
         }
-        panic!("watcher pid {pid} did not reach idle futex+epoll state");
+        panic!("watcher pid {pid} did not reach idle futex+poll state");
     }
 
     #[cfg(not(target_os = "linux"))]

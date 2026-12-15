@@ -23,6 +23,16 @@ impl FileIdentity {
             ino: meta.ino(),
         }
     }
+
+    #[cfg(target_os = "linux")]
+    pub(super) const fn from_dev_ino(dev: u64, ino: u64) -> Self {
+        Self { dev, ino }
+    }
+
+    #[cfg(all(target_os = "linux", test))]
+    pub(super) const fn dev_ino(self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,4 +1,3 @@
-use super::size::allow_child_meta_denial;
 use super::{
     FilesError, FilesPower, SQLITE_SIDECARS, canonical_root_dir, canonical_root_if_present,
     check_sqlite_and_sidecars, parse_relative_path, reject_if_symlink, resolve_entry_under_root,
@@ -6,17 +5,44 @@ use super::{
 };
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "linux", test))]
+use core::sync::atomic::AtomicU8;
 use core::time::Duration;
 use notify::event::{AccessKind, AccessMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
-use std::io::{self, ErrorKind};
-use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+
+#[cfg(target_os = "linux")]
+mod anchor;
+#[cfg(target_os = "linux")]
+mod backend;
+#[cfg(target_os = "linux")]
+mod engine;
+#[cfg(target_os = "linux")]
+mod engine_events;
+#[cfg(target_os = "linux")]
+mod engine_scan;
+#[cfg(target_os = "linux")]
+mod handle;
+#[cfg(not(target_os = "linux"))]
+mod non_linux;
+
+#[cfg(target_os = "linux")]
+use self::handle::{LinuxTreeHandle, spawn_linux_tree};
 
 type WatchTarget = (PathBuf, Vec<OsString>);
+
+#[cfg(any(target_os = "linux", test))]
+const WAKE_IDLE: u8 = 0;
+#[cfg(any(target_os = "linux", test))]
+const WAKE_CLOSE_WRITE: u8 = 1;
+#[cfg(any(target_os = "linux", test))]
+const WAKE_DIR: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchChange {
@@ -25,29 +51,102 @@ pub enum WatchChange {
     Dir,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct ScopedRoot<'a> {
-    pub(super) canonical_root: &'a Path,
-    pub(super) subtree: &'a Path,
+#[cfg(any(target_os = "linux", test))]
+pub(super) struct CoalescedWake {
+    state: AtomicU8,
 }
 
-#[derive(Clone, Copy)]
-struct BranchStep<'a> {
-    parent: &'a Path,
-    parent_rel: &'a Path,
-    skip_name: &'a OsStr,
+#[cfg(any(target_os = "linux", test))]
+impl CoalescedWake {
+    pub(super) const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(WAKE_IDLE),
+        }
+    }
+
+    pub(super) fn signal(self: &Arc<Self>, change: WatchChange, tx: &Sender<WatchSignal>) {
+        let want = match change {
+            WatchChange::FileCloseWrite => WAKE_CLOSE_WRITE,
+            WatchChange::File | WatchChange::Dir => WAKE_DIR,
+        };
+        let prev = self.state.fetch_max(want, Ordering::AcqRel);
+        if prev == WAKE_IDLE {
+            drop(tx.send(WatchSignal::TreeWake(Arc::clone(self))));
+        }
+    }
+
+    pub(super) fn consume(&self) -> WatchChange {
+        match self.state.swap(WAKE_IDLE, Ordering::AcqRel) {
+            WAKE_CLOSE_WRITE => WatchChange::FileCloseWrite,
+            _ => WatchChange::Dir,
+        }
+    }
+}
+
+pub(super) enum WatchSignal {
+    Change(WatchChange),
+    #[cfg(any(target_os = "linux", test))]
+    TreeWake(Arc<CoalescedWake>),
+    #[cfg(any(target_os = "linux", test))]
+    Fatal,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone)]
+pub(super) struct WatchSink {
+    tx: Sender<WatchSignal>,
+    sticky_error: Arc<Mutex<Option<FilesError>>>,
+    wake: Arc<CoalescedWake>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl WatchSink {
+    pub(super) fn new(
+        tx: Sender<WatchSignal>,
+        sticky_error: Arc<Mutex<Option<FilesError>>>,
+    ) -> Self {
+        Self {
+            tx,
+            sticky_error,
+            wake: Arc::new(CoalescedWake::new()),
+        }
+    }
+
+    pub(super) fn wake_dir(&self) {
+        self.wake.signal(WatchChange::Dir, &self.tx);
+    }
+
+    pub(super) fn wake_close_write(&self) {
+        self.wake.signal(WatchChange::FileCloseWrite, &self.tx);
+    }
+
+    pub(super) fn set_fatal(&self, err: FilesError) {
+        if let Ok(mut guard) = self.sticky_error.lock()
+            && guard.is_none()
+        {
+            *guard = Some(err);
+        }
+        drop(self.tx.send(WatchSignal::Fatal));
+    }
 }
 
 pub struct FileWatcher {
     watchers: Vec<RecommendedWatcher>,
-    tx: Sender<WatchChange>,
-    rx: Receiver<WatchChange>,
+    #[cfg(target_os = "linux")]
+    linux_trees: Vec<LinuxTreeHandle>,
+    tx: Sender<WatchSignal>,
+    rx: Receiver<WatchSignal>,
+    sticky_error: Arc<Mutex<Option<FilesError>>>,
 }
 
 impl fmt::Debug for FileWatcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(target_os = "linux")]
+        let count = self.watchers.len().saturating_add(self.linux_trees.len());
+        #[cfg(not(target_os = "linux"))]
+        let count = self.watchers.len();
         f.debug_struct("FileWatcher")
-            .field("watchers", &self.watchers.len())
+            .field("watchers", &count)
             .finish_non_exhaustive()
     }
 }
@@ -58,8 +157,11 @@ impl FileWatcher {
         let watcher = build_file_watcher(root, relative_path, tx.clone())?;
         Ok(Self {
             watchers: vec![watcher],
+            #[cfg(target_os = "linux")]
+            linux_trees: Vec::new(),
             tx,
             rx,
+            sticky_error: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -82,43 +184,131 @@ impl FileWatcher {
     }
 
     pub fn add_tree(&mut self, files: &FilesPower, relative_path: &str) -> Result<(), FilesError> {
-        self.add_tree_with_denied_policy(files, relative_path, |_| false)
+        let tx = self.tx.clone();
+        let watcher = build_strict_tree_watcher(files.root(), relative_path, move |event| {
+            dispatch_tree_event(event, &tx);
+        })?;
+        self.watchers.push(watcher);
+        Ok(())
     }
 
     pub fn add_tree_with_denied_policy(
         &mut self,
         files: &FilesPower,
         relative_path: &str,
-        allow_denied: impl Fn(&Path) -> bool,
+        allow_denied: impl Fn(&Path) -> bool + Send + 'static,
     ) -> Result<(), FilesError> {
-        let tx = self.tx.clone();
-        let watcher =
-            build_tree_watcher(files.root(), relative_path, &allow_denied, move |event| {
-                dispatch_tree_event(event, &tx);
-            })?;
-        self.watchers.push(watcher);
-        Ok(())
+        #[cfg(target_os = "linux")]
+        {
+            let sink = WatchSink::new(self.tx.clone(), Arc::clone(&self.sticky_error));
+            let handle = spawn_linux_tree(files.root(), relative_path, allow_denied, sink)?;
+            self.linux_trees.push(handle);
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let tx = self.tx.clone();
+            let watcher = non_linux::build_tree_watcher(
+                files.root(),
+                relative_path,
+                &allow_denied,
+                move |event| {
+                    dispatch_tree_event(event, &tx);
+                },
+            )?;
+            self.watchers.push(watcher);
+            Ok(())
+        }
+    }
+
+    fn take_sticky_error(&self) -> Result<(), FilesError> {
+        self.sticky_error.lock().map_or_else(
+            |_| {
+                Err(FilesError::Io {
+                    message: String::from("file watcher state lock poisoned"),
+                })
+            },
+            |guard| guard.as_ref().map_or(Ok(()), |err| Err(err.clone())),
+        )
+    }
+
+    fn has_sticky_error(&self) -> bool {
+        !self.sticky_error.lock().is_ok_and(|guard| guard.is_none())
     }
 
     pub fn recv(&self) -> Result<WatchChange, FilesError> {
-        self.rx.recv().map_err(|err| FilesError::Io {
-            message: err.to_string(),
-        })
+        self.take_sticky_error()?;
+        match self.rx.recv() {
+            Ok(WatchSignal::Change(change)) => {
+                self.take_sticky_error()?;
+                Ok(change)
+            }
+            #[cfg(any(target_os = "linux", test))]
+            Ok(WatchSignal::TreeWake(wake)) => {
+                self.take_sticky_error()?;
+                Ok(wake.consume())
+            }
+            #[cfg(any(target_os = "linux", test))]
+            Ok(WatchSignal::Fatal) => {
+                self.take_sticky_error()?;
+                Err(FilesError::Io {
+                    message: String::from("file watcher fatal error"),
+                })
+            }
+            Err(_) => {
+                self.take_sticky_error()?;
+                Err(FilesError::Io {
+                    message: String::from("file watcher disconnected"),
+                })
+            }
+        }
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Option<WatchChange>, FilesError> {
+        self.take_sticky_error()?;
         match self.rx.recv_timeout(timeout) {
-            Ok(change) => Ok(Some(change)),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => Err(FilesError::Io {
-                message: String::from("file watcher disconnected"),
-            }),
+            Ok(WatchSignal::Change(change)) => {
+                self.take_sticky_error()?;
+                Ok(Some(change))
+            }
+            #[cfg(any(target_os = "linux", test))]
+            Ok(WatchSignal::TreeWake(wake)) => {
+                self.take_sticky_error()?;
+                Ok(Some(wake.consume()))
+            }
+            #[cfg(any(target_os = "linux", test))]
+            Ok(WatchSignal::Fatal) => {
+                self.take_sticky_error()?;
+                Err(FilesError::Io {
+                    message: String::from("file watcher fatal error"),
+                })
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.take_sticky_error()?;
+                Ok(None)
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.take_sticky_error()?;
+                Err(FilesError::Io {
+                    message: String::from("file watcher disconnected"),
+                })
+            }
         }
     }
 
     #[must_use]
     pub fn try_recv(&self) -> Option<WatchChange> {
-        self.rx.try_recv().ok()
+        if self.has_sticky_error() {
+            return None;
+        }
+        match self.rx.try_recv() {
+            Ok(WatchSignal::Change(change)) => (!self.has_sticky_error()).then_some(change),
+            #[cfg(any(target_os = "linux", test))]
+            Ok(WatchSignal::TreeWake(wake)) => (!self.has_sticky_error()).then(|| wake.consume()),
+            #[cfg(any(target_os = "linux", test))]
+            Ok(WatchSignal::Fatal) => None,
+            Err(_) => None,
+        }
     }
 }
 
@@ -204,7 +394,7 @@ fn resolve_watch_target(root: &Path, relative_path: &str) -> Result<WatchTarget,
 fn build_file_watcher(
     root: &Path,
     relative_path: &str,
-    tx: Sender<WatchChange>,
+    tx: Sender<WatchSignal>,
 ) -> Result<RecommendedWatcher, FilesError> {
     let (parent, names) = resolve_watch_target(root, relative_path)?;
     let config = Config::default().with_follow_symlinks(false);
@@ -230,7 +420,7 @@ const fn is_close_write(kind: EventKind) -> bool {
     )
 }
 
-pub(super) const fn is_ignored_access(kind: EventKind) -> bool {
+const fn is_ignored_access(kind: EventKind) -> bool {
     matches!(kind, EventKind::Access(_)) && !is_close_write(kind)
 }
 
@@ -243,14 +433,14 @@ fn dispatch_dirty_event(event: &Event, names: &[OsString], dirty: &AtomicBool) -
     }
 }
 
-fn dispatch_file_event(event: &Event, names: &[OsString], tx: &Sender<WatchChange>) {
+fn dispatch_file_event(event: &Event, names: &[OsString], tx: &Sender<WatchSignal>) {
     if matches_file_event(event, names) {
         let change = if is_close_write(event.kind) {
             WatchChange::FileCloseWrite
         } else {
             WatchChange::File
         };
-        if tx.send(change).is_err() {}
+        if tx.send(WatchSignal::Change(change)).is_err() {}
     }
 }
 
@@ -271,7 +461,7 @@ fn build_dir_json_watcher(
     root: &Path,
     relative_path: &str,
     watch_subdirs: &[&str],
-    tx: Sender<WatchChange>,
+    tx: Sender<WatchSignal>,
 ) -> Result<RecommendedWatcher, FilesError> {
     let Some(canonical_root) = canonical_root_if_present(root)? else {
         return Err(FilesError::NotFound {
@@ -291,7 +481,7 @@ fn build_dir_json_watcher(
         move |res: notify::Result<Event>| {
             if let Ok(event) = res
                 && matches_json_dir_event(&event, &watch_dir, &subdirs)
-                && tx.send(WatchChange::Dir).is_err()
+                && tx.send(WatchSignal::Change(WatchChange::Dir)).is_err()
             {}
         },
         config,
@@ -319,10 +509,9 @@ fn matches_json_dir_event(event: &Event, dir: &Path, subdirs: &[OsString]) -> bo
     })
 }
 
-pub(super) fn build_tree_watcher(
+fn build_strict_tree_watcher(
     root: &Path,
     relative_path: &str,
-    allow_denied: &impl Fn(&Path) -> bool,
     dispatch: impl Fn(&Event) + Send + 'static,
 ) -> Result<RecommendedWatcher, FilesError> {
     let Some(canonical_root) = canonical_root_if_present(root)? else {
@@ -346,336 +535,13 @@ pub(super) fn build_tree_watcher(
         config,
     )
     .map_err(|err| watch_err(&err))?;
-    register_tree_scoped(&mut watcher, &canonical_root, target, allow_denied)?;
+    watcher
+        .watch(&target, RecursiveMode::Recursive)
+        .map_err(|err| watch_err(&err))?;
     Ok(watcher)
 }
 
-fn has_only_normal_components(rel: &Path) -> bool {
-    rel.components()
-        .all(|comp| matches!(comp, Component::Normal(_)))
-}
-
-pub(super) fn register_tree_scoped(
-    watcher: &mut RecommendedWatcher,
-    canonical_root: &Path,
-    start: PathBuf,
-    allow_denied: &impl Fn(&Path) -> bool,
-) -> Result<(), FilesError> {
-    register_tree_with(canonical_root, start, allow_denied, &mut |path, mode| {
-        watcher.watch(path, mode)
-    })
-}
-
-pub(super) fn register_tree_with(
-    canonical_root: &Path,
-    start: PathBuf,
-    allow_denied: &impl Fn(&Path) -> bool,
-    watch_path: &mut impl FnMut(&Path, RecursiveMode) -> notify::Result<()>,
-) -> Result<(), FilesError> {
-    let start_abs = start.clone();
-    let mut stack = vec![start];
-    while let Some(abs) = stack.pop() {
-        let is_continuation = abs != start_abs;
-        let checked = if is_continuation {
-            let Some(verified) = revalidate_queued_root(canonical_root, &abs, allow_denied)? else {
-                continue;
-            };
-            verified
-        } else {
-            abs
-        };
-        match watch_path(&checked, RecursiveMode::Recursive) {
-            Ok(()) => {}
-            Err(err) if is_continuation && is_missing_queued_root(&err, &checked) => {}
-            Err(err) => {
-                let scope = ScopedRoot {
-                    canonical_root,
-                    subtree: &checked,
-                };
-                let Some(denied_path) = scoped_denied_path(&err, scope, allow_denied) else {
-                    return Err(watch_err(&err));
-                };
-                if denied_path != checked {
-                    enqueue_failing_branch_siblings(scope, denied_path, &mut stack, allow_denied)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn check_dir_component(
-    parent: &Path,
-    parent_rel: &Path,
-    comp: Component<'_>,
-    allow_denied: &impl Fn(&Path) -> bool,
-) -> Result<bool, FilesError> {
-    let name = comp.as_os_str();
-    let current = parent.join(name);
-    let current_rel = parent_rel.join(name);
-    match fs::symlink_metadata(&current) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(FilesError::SymlinkRejected {
-            path: current_rel.display().to_string(),
-        }),
-        Ok(meta) if !meta.is_dir() => Err(FilesError::Io {
-            message: format!("{} is not a directory", current.display()),
-        }),
-        Ok(_) => Ok(true),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(err)
-            if err.kind() == ErrorKind::PermissionDenied
-                && allow_child_meta_denial(parent, parent_rel, name, allow_denied) =>
-        {
-            Ok(false)
-        }
-        Err(err) => Err(FilesError::Io {
-            message: err.to_string(),
-        }),
-    }
-}
-
-fn verify_canonical_dir(
-    canonical_root: &Path,
-    rel: &Path,
-    current: PathBuf,
-    allow_denied: &impl Fn(&Path) -> bool,
-) -> Result<Option<PathBuf>, FilesError> {
-    match fs::canonicalize(&current) {
-        Ok(canon) if canon == current && canon.starts_with(canonical_root) => Ok(Some(current)),
-        Ok(_) => Err(FilesError::PathEscape {
-            path: current.display().to_string(),
-        }),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err)
-            if err.kind() == ErrorKind::PermissionDenied
-                && let (Some(parent), Some(parent_rel), Some(name)) =
-                    (current.parent(), rel.parent(), current.file_name())
-                && allow_child_meta_denial(parent, parent_rel, name, allow_denied) =>
-        {
-            Ok(None)
-        }
-        Err(err) => Err(FilesError::Io {
-            message: err.to_string(),
-        }),
-    }
-}
-
-fn revalidate_queued_root(
-    canonical_root: &Path,
-    abs: &Path,
-    allow_denied: &impl Fn(&Path) -> bool,
-) -> Result<Option<PathBuf>, FilesError> {
-    let rel = checked_rel(canonical_root, abs)?;
-    if rel.as_os_str().is_empty() {
-        return Err(FilesError::PathEscape {
-            path: abs.display().to_string(),
-        });
-    }
-    let mut current = canonical_root.to_path_buf();
-    let mut current_rel = PathBuf::new();
-    for comp in rel.components() {
-        if !check_dir_component(&current, &current_rel, comp, allow_denied)? {
-            return Ok(None);
-        }
-        current.push(comp);
-        current_rel.push(comp);
-    }
-    verify_canonical_dir(canonical_root, rel, current, allow_denied)
-}
-
-fn is_missing_queued_root(err: &notify::Error, root_abs: &Path) -> bool {
-    if !is_watch_not_found(err) {
-        return false;
-    }
-    match err.paths.as_slice() {
-        [path] => path == root_abs,
-        [] => {
-            matches!(err.kind, notify::ErrorKind::PathNotFound)
-                && matches!(fs::symlink_metadata(root_abs), Err(io_err) if io_err.kind() == ErrorKind::NotFound)
-        }
-        _ => false,
-    }
-}
-
-fn is_watch_not_found(err: &notify::Error) -> bool {
-    matches!(&err.kind, notify::ErrorKind::PathNotFound)
-        || matches!(
-            &err.kind,
-            notify::ErrorKind::Io(io_err) if io_err.kind() == ErrorKind::NotFound
-        )
-}
-
-pub(super) fn scoped_denied_path<'a>(
-    err: &'a notify::Error,
-    scope: ScopedRoot<'_>,
-    allow_denied: &impl Fn(&Path) -> bool,
-) -> Option<&'a Path> {
-    let notify::ErrorKind::Io(io_err) = &err.kind else {
-        return None;
-    };
-    if io_err.kind() != ErrorKind::PermissionDenied {
-        return None;
-    }
-    let [path] = err.paths.as_slice() else {
-        return None;
-    };
-    let within_subtree = path.strip_prefix(scope.subtree).ok()?;
-    if !has_only_normal_components(within_subtree) {
-        return None;
-    }
-    let rel = path.strip_prefix(scope.canonical_root).ok()?;
-    if rel.as_os_str().is_empty() || !has_only_normal_components(rel) {
-        return None;
-    }
-    allow_denied(rel).then_some(path.as_path())
-}
-
-fn enqueue_failing_branch_siblings(
-    scope: ScopedRoot<'_>,
-    denied_path: &Path,
-    stack: &mut Vec<PathBuf>,
-    allow_denied: &impl Fn(&Path) -> bool,
-) -> Result<(), FilesError> {
-    let mut current = denied_path;
-    while current != scope.subtree {
-        let Some(parent) = current.parent() else {
-            return Err(FilesError::PathEscape {
-                path: denied_path.display().to_string(),
-            });
-        };
-        let Some(skip_name) = current.file_name() else {
-            return Err(FilesError::PathEscape {
-                path: denied_path.display().to_string(),
-            });
-        };
-        let parent_rel = checked_rel(scope.canonical_root, parent)?;
-        let step = BranchStep {
-            parent,
-            parent_rel,
-            skip_name,
-        };
-        push_sibling_dirs(scope, step, stack, allow_denied)?;
-        current = parent;
-    }
-    Ok(())
-}
-
-fn checked_rel<'a>(canonical_root: &Path, path: &'a Path) -> Result<&'a Path, FilesError> {
-    let rel = path
-        .strip_prefix(canonical_root)
-        .map_err(|_err| FilesError::PathEscape {
-            path: path.display().to_string(),
-        })?;
-    if !has_only_normal_components(rel) {
-        return Err(FilesError::PathEscape {
-            path: path.display().to_string(),
-        });
-    }
-    Ok(rel)
-}
-
-fn open_sibling_dir(
-    scope: ScopedRoot<'_>,
-    step: BranchStep<'_>,
-    allow_denied: &impl Fn(&Path) -> bool,
-) -> Result<Option<fs::ReadDir>, FilesError> {
-    let io = |err: io::Error| FilesError::Io {
-        message: err.to_string(),
-    };
-    let meta = match fs::symlink_metadata(step.parent) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound && step.parent != scope.subtree => {
-            return Ok(None);
-        }
-        Err(err) if err.kind() == ErrorKind::PermissionDenied && allow_denied(step.parent_rel) => {
-            return Ok(None);
-        }
-        Err(err) => return Err(io(err)),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(FilesError::SymlinkRejected {
-            path: step.parent_rel.display().to_string(),
-        });
-    }
-    match fs::read_dir(step.parent) {
-        Ok(entries) => Ok(Some(entries)),
-        Err(err) if err.kind() == ErrorKind::NotFound && step.parent != scope.subtree => Ok(None),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied && allow_denied(step.parent_rel) => {
-            Ok(None)
-        }
-        Err(err) => Err(io(err)),
-    }
-}
-
-fn checked_sibling_dir(
-    scope: ScopedRoot<'_>,
-    step: BranchStep<'_>,
-    entry: &fs::DirEntry,
-    allow_denied: &impl Fn(&Path) -> bool,
-) -> Result<Option<PathBuf>, FilesError> {
-    let name = entry.file_name();
-    if name == step.skip_name {
-        return Ok(None);
-    }
-    let meta = match entry.metadata() {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err)
-            if err.kind() == ErrorKind::PermissionDenied
-                && allow_child_meta_denial(step.parent, step.parent_rel, &name, allow_denied) =>
-        {
-            return Ok(None);
-        }
-        Err(err) => {
-            return Err(FilesError::Io {
-                message: err.to_string(),
-            });
-        }
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Ok(None);
-    }
-    let child_abs = entry.path();
-    let child_rel = checked_rel(scope.canonical_root, &child_abs)?;
-    if child_abs.strip_prefix(scope.subtree).is_err() || child_rel != step.parent_rel.join(&name) {
-        return Err(FilesError::PathEscape {
-            path: child_abs.display().to_string(),
-        });
-    }
-    Ok(Some(child_abs))
-}
-
-fn push_sibling_dirs(
-    scope: ScopedRoot<'_>,
-    step: BranchStep<'_>,
-    stack: &mut Vec<PathBuf>,
-    allow_denied: &impl Fn(&Path) -> bool,
-) -> Result<(), FilesError> {
-    let Some(entries) = open_sibling_dir(scope, step, allow_denied)? else {
-        return Ok(());
-    };
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err)
-                if err.kind() == ErrorKind::PermissionDenied && allow_denied(step.parent_rel) =>
-            {
-                break;
-            }
-            Err(err) => {
-                return Err(FilesError::Io {
-                    message: err.to_string(),
-                });
-            }
-        };
-        if let Some(child_abs) = checked_sibling_dir(scope, step, &entry, allow_denied)? {
-            stack.push(child_abs);
-        }
-    }
-    Ok(())
-}
-
-fn dispatch_tree_event(event: &Event, tx: &Sender<WatchChange>) {
+fn dispatch_tree_event(event: &Event, tx: &Sender<WatchSignal>) {
     if is_ignored_access(event.kind) {
         return;
     }
@@ -684,7 +550,7 @@ fn dispatch_tree_event(event: &Event, tx: &Sender<WatchChange>) {
     } else {
         WatchChange::Dir
     };
-    if tx.send(change).is_err() {}
+    if tx.send(WatchSignal::Change(change)).is_err() {}
 }
 
 fn watch_err(err: &notify::Error) -> FilesError {
@@ -696,17 +562,27 @@ fn watch_err(err: &notify::Error) -> FilesError {
 #[cfg(test)]
 mod tests {
     use super::{
-        WatchChange, build_tree_watcher, dispatch_file_event, dispatch_tree_event,
-        is_ignored_access, matches_file_event, matches_json_dir_event,
+        CoalescedWake, FileWatcher, FilesError, WatchChange, WatchSignal, WatchSink,
+        build_strict_tree_watcher, dispatch_file_event, dispatch_tree_event, is_ignored_access,
+        matches_file_event, matches_json_dir_event,
     };
+    use core::time::Duration;
     use notify::event::{AccessKind, AccessMode, DataChange, ModifyKind};
     use notify::{Event, EventKind};
     use std::ffi::OsString;
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
-    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex, mpsc};
     use telar_scratch::scratch;
+
+    fn unwrap_signal(sig: WatchSignal) -> Option<WatchChange> {
+        match sig {
+            WatchSignal::Change(c) => Some(c),
+            WatchSignal::TreeWake(w) => Some(w.consume()),
+            WatchSignal::Fatal => None,
+        }
+    }
 
     #[test]
     fn files_watcher_add_tree_does_not_follow_symlinks_outside_root() {
@@ -721,7 +597,7 @@ mod tests {
         symlink(outside.join("missing.txt"), root.join("dangling")).unwrap();
 
         let (tx, rx) = mpsc::channel();
-        let _watcher = build_tree_watcher(&root, ".", &|_| false, move |event| {
+        let _watcher = build_strict_tree_watcher(&root, ".", move |event| {
             if !is_ignored_access(event.kind) {
                 drop(tx.send(event.paths.clone()));
             }
@@ -753,7 +629,10 @@ mod tests {
         let early_modify =
             Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any))).add_path(wal.clone());
         dispatch_file_event(&early_modify, &names, &tx);
-        assert_eq!(rx.try_recv().ok(), Some(WatchChange::File));
+        assert_eq!(
+            rx.try_recv().ok().and_then(unwrap_signal),
+            Some(WatchChange::File)
+        );
 
         let read_open =
             Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any))).add_path(wal.clone());
@@ -764,13 +643,16 @@ mod tests {
         dispatch_file_event(&read_open, &names, &tx);
         dispatch_file_event(&read_close, &names, &tx);
         dispatch_file_event(&unrelated_close_write, &names, &tx);
-        assert_eq!(rx.try_recv().ok(), None);
+        assert!(rx.try_recv().is_err());
 
         let wal_close_write =
             Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write))).add_path(wal);
         assert!(matches_file_event(&wal_close_write, &names));
         dispatch_file_event(&wal_close_write, &names, &tx);
-        assert_eq!(rx.try_recv().ok(), Some(WatchChange::FileCloseWrite));
+        assert_eq!(
+            rx.try_recv().ok().and_then(unwrap_signal),
+            Some(WatchChange::FileCloseWrite)
+        );
 
         let dir = PathBuf::from("state");
         let json_close_write = Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write)))
@@ -796,15 +678,79 @@ mod tests {
         let log_read = Event::new(EventKind::Access(AccessKind::Close(AccessMode::Read)))
             .add_path(dir.join("host.log"));
         dispatch_tree_event(&log_write, &tx);
-        assert_eq!(rx.try_recv().ok(), Some(WatchChange::Dir));
+        assert_eq!(
+            rx.try_recv().ok().and_then(unwrap_signal),
+            Some(WatchChange::Dir)
+        );
         dispatch_tree_event(&nested_write, &tx);
-        assert_eq!(rx.try_recv().ok(), Some(WatchChange::Dir));
+        assert_eq!(
+            rx.try_recv().ok().and_then(unwrap_signal),
+            Some(WatchChange::Dir)
+        );
         dispatch_tree_event(&shm_write, &tx);
-        assert_eq!(rx.try_recv().ok(), Some(WatchChange::Dir));
+        assert_eq!(
+            rx.try_recv().ok().and_then(unwrap_signal),
+            Some(WatchChange::Dir)
+        );
         dispatch_tree_event(&close_write, &tx);
-        assert_eq!(rx.try_recv().ok(), Some(WatchChange::FileCloseWrite));
+        assert_eq!(
+            rx.try_recv().ok().and_then(unwrap_signal),
+            Some(WatchChange::FileCloseWrite)
+        );
         dispatch_tree_event(&log_read, &tx);
-        assert_eq!(rx.try_recv().ok(), None);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn coalesced_wake_limits_queue_to_one_and_dir_dominates_close_write() {
+        let (tx, rx) = mpsc::channel();
+        let wake = Arc::new(CoalescedWake::new());
+        wake.signal(WatchChange::FileCloseWrite, &tx);
+        wake.signal(WatchChange::Dir, &tx);
+        wake.signal(WatchChange::FileCloseWrite, &tx);
+        assert_eq!(
+            rx.try_recv().ok().and_then(unwrap_signal),
+            Some(WatchChange::Dir)
+        );
+        assert!(rx.try_recv().is_err());
+
+        wake.signal(WatchChange::FileCloseWrite, &tx);
+        assert_eq!(
+            rx.try_recv().ok().and_then(unwrap_signal),
+            Some(WatchChange::FileCloseWrite)
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn fatal_error_surfaces_even_with_queued_ordinary_wake_and_stopped_worker() {
+        let (tx, rx) = mpsc::channel();
+        let sticky_error = Arc::new(Mutex::new(None));
+        let sink = WatchSink::new(tx.clone(), Arc::clone(&sticky_error));
+        sink.wake_close_write();
+        sink.wake_dir();
+        sink.set_fatal(FilesError::Io {
+            message: String::from("inotify event queue overflow"),
+        });
+        drop(sink);
+
+        let watcher = FileWatcher {
+            watchers: Vec::new(),
+            #[cfg(target_os = "linux")]
+            linux_trees: Vec::new(),
+            tx,
+            rx,
+            sticky_error,
+        };
+        assert_eq!(watcher.try_recv(), None);
+        assert!(matches!(
+            watcher.recv(),
+            Err(FilesError::Io { message }) if message.contains("overflow")
+        ));
+        assert!(matches!(
+            FileWatcher::recv_timeout(&watcher, Duration::ZERO),
+            Err(FilesError::Io { message }) if message.contains("overflow")
+        ));
     }
 
     #[test]
@@ -814,7 +760,7 @@ mod tests {
         assert_ne!(RecommendedWatcher::kind(), WatcherKind::Kqueue);
     }
 
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::Condvar;
 
     #[derive(Default, PartialEq, Eq)]
     enum GatePhase {
@@ -954,6 +900,13 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-#[path = "watch_test.rs"]
-mod watch_test;
+#[cfg(all(test, target_os = "linux"))]
+mod linux_controls_test;
+#[cfg(all(test, target_os = "linux"))]
+mod linux_reconcile_test;
+#[cfg(all(test, target_os = "linux"))]
+mod linux_redesign_test;
+#[cfg(all(test, target_os = "linux"))]
+mod linux_test;
+#[cfg(all(test, not(target_os = "linux")))]
+mod non_linux_test;
