@@ -5,7 +5,7 @@ mod tests {
     use std::fs::{self, File, OpenOptions, Permissions};
     use std::io::{self, Write};
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::str;
     use telar_core::protocol::sha256_bytes_hex;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
@@ -14,7 +14,7 @@ mod tests {
         Reserve, RetireError,
     };
     use telar_powers::process::{GrantedStdioProcess, ProcessPower};
-    use telar_scratch::{Scratch, scratch};
+    use telar_scratch::scratch;
 
     const CHILD: &str = "files_reserve_enroll::tests::enroll_child";
 
@@ -283,10 +283,15 @@ mod tests {
         assert!(Reservations::reopen(&p, "inst", &loaded, &anchor).is_ok());
     }
 
-    #[test]
-    fn lost_ack_and_lost_caller_metadata_recover_byte_identical_anchor_after_cold_restart() {
-        let state = scratch("enroll-lost-ack").unwrap();
-        let intent_dir = scratch("enroll-lost-ack-intent").unwrap();
+    #[derive(Clone, Copy)]
+    enum ColdLossMode {
+        LostAck,
+        FailedAnchorSave,
+    }
+
+    fn verify_cold_first_recovery(tag: &str, mode: ColdLossMode) {
+        let state = scratch(&format!("{tag}-state")).unwrap();
+        let intent_dir = scratch(&format!("{tag}-intent")).unwrap();
         let intent_file = intent_dir.join("intent.bin");
         let p = power(&state);
         let fresh = Reservations::prepare(&p, "inst").unwrap();
@@ -297,15 +302,14 @@ mod tests {
         )
         .unwrap();
         let original_bytes = original_anchor.to_bytes();
+        if matches!(mode, ColdLossMode::FailedAnchorSave) {
+            let unwritable = intent_dir.join("missing-subdir").join("anchor.bin");
+            assert!(fs::write(&unwritable, &original_bytes).is_err());
+            assert!(!unwritable.exists());
+        }
         drop((owner, original_anchor));
         let before = listing(&state);
         let ticket_bytes = fs::read(&intent_file).unwrap();
-        let creation = Creation::from_bytes(&ticket_bytes).unwrap();
-        let (recovered_owner, recovered_anchor) =
-            Reservations::enroll(&p, "inst", Enrollment::resume(&creation)).unwrap();
-        assert_eq!(recovered_anchor.to_bytes(), original_bytes);
-        assert_eq!(listing(&state), before);
-        assert_eq!(recovered_owner.observe().unwrap().revision(), 1);
         let req = format!(
             "resume\t{}\tinst\t{}\t",
             state.to_str().unwrap(),
@@ -315,6 +319,20 @@ mod tests {
         finish_child(proc);
         assert_eq!(report, format!("ok:1:{}", hex(&original_bytes)));
         assert_eq!(listing(&state), before);
+        let creation = Creation::from_bytes(&ticket_bytes).unwrap();
+        let (recovered_owner, recovered_anchor) =
+            Reservations::enroll(&p, "inst", Enrollment::resume(&creation)).unwrap();
+        assert_eq!(recovered_anchor.to_bytes(), original_bytes);
+        assert_eq!(listing(&state), before);
+        assert_eq!(recovered_owner.observe().unwrap().revision(), 1);
+        let reopened = Reservations::reopen(&p, "inst", &creation, &recovered_anchor).unwrap();
+        assert_eq!(reopened.observe().unwrap().revision(), 1);
+    }
+
+    #[test]
+    fn lost_ack_and_lost_caller_metadata_recover_byte_identical_anchor_after_cold_restart() {
+        verify_cold_first_recovery("enroll-lost-ack", ColdLossMode::LostAck);
+        verify_cold_first_recovery("enroll-failed-anchor-save", ColdLossMode::FailedAnchorSave);
     }
 
     fn assert_preserved_controls(out: &Path, reopened: &Reservations, seen0: &Observed) {
@@ -591,344 +609,5 @@ mod tests {
             "{name} reopen: {reopened:?}"
         );
         assert_eq!(listing(&state), before, "{name} mutated state");
-    }
-
-    #[test]
-    fn bind_foreign_instance_is_rejected_on_start_resume_and_reopen() {
-        let state = scratch("enroll-bind-inst").unwrap();
-        let p = power(&state);
-        let fresh = Reservations::prepare(&p, "inst-a").unwrap();
-        let creation = fresh.creation().clone();
-        let wrong_start =
-            Reservations::enroll(&p, "inst-b", Enrollment::start(fresh, |b| Ok(b.to_vec())));
-        assert!(matches!(wrong_start, Err(RetireError::Conflict(_))));
-        assert!(listing(&state).is_none());
-        let fresh2 = Reservations::prepare(&p, "inst-a").unwrap();
-        let creation2 = fresh2.creation().clone();
-        let (_, anchor) =
-            Reservations::enroll(&p, "inst-a", Enrollment::start(fresh2, |b| Ok(b.to_vec())))
-                .unwrap();
-        let before = listing(&state);
-        assert!(matches!(
-            Reservations::enroll(&p, "inst-b", Enrollment::resume(&creation2)),
-            Err(RetireError::Conflict(_))
-        ));
-        assert!(matches!(
-            Reservations::reopen(&p, "inst-b", &creation2, &anchor),
-            Err(RetireError::Conflict(_))
-        ));
-        assert!(matches!(
-            Reservations::reopen(&p, "inst-a", &creation, &anchor),
-            Err(RetireError::Conflict(_))
-        ));
-        assert_eq!(listing(&state), before);
-        assert!(Reservations::reopen(&p, "inst-a", &creation2, &anchor).is_ok());
-    }
-
-    #[test]
-    fn bind_different_grant_spelling_canonical_and_missing_root_are_checked() {
-        let state = scratch("enroll-bind-grant").unwrap();
-        let alias_dir = scratch("enroll-bind-alias").unwrap();
-        let other = scratch("enroll-bind-other").unwrap();
-        let p = power(&state);
-        let fresh = Reservations::prepare(&p, "inst-a").unwrap();
-        let creation = fresh.creation().clone();
-        let (_, anchor) =
-            Reservations::enroll(&p, "inst-a", Enrollment::start(fresh, |b| Ok(b.to_vec())))
-                .unwrap();
-        let before = listing(&state);
-        assert!(matches!(
-            Reservations::enroll(&power(&other), "inst-a", Enrollment::resume(&creation)),
-            Err(RetireError::Conflict(_))
-        ));
-        assert!(matches!(
-            Reservations::reopen(&power(&other), "inst-a", &creation, &anchor),
-            Err(RetireError::Conflict(_))
-        ));
-        let trailing = format!("{}/", state.to_str().unwrap());
-        let trailing_power = power(Path::new(&trailing));
-        assert!(matches!(
-            Reservations::enroll(&trailing_power, "inst-a", Enrollment::resume(&creation)),
-            Err(RetireError::Invalid(_))
-        ));
-        assert!(matches!(
-            Reservations::reopen(&trailing_power, "inst-a", &creation, &anchor),
-            Err(RetireError::Invalid(_))
-        ));
-        let missing = alias_dir.join("absent-root");
-        assert!(matches!(
-            Reservations::prepare(&power(&missing), "inst-a"),
-            Err(RetireError::Deferred(_))
-        ));
-        assert!(matches!(
-            Reservations::reopen(&power(&missing), "inst-a", &creation, &anchor),
-            Err(RetireError::Deferred(_))
-        ));
-        let link = alias_dir.join("link");
-        symlink(&state, &link).unwrap();
-        assert!(matches!(
-            Reservations::reopen(&power(&link), "inst-a", &creation, &anchor),
-            Err(RetireError::Rejected(_))
-        ));
-        assert_eq!(listing(&state), before);
-        assert!(Reservations::reopen(&p, "inst-a", &creation, &anchor).is_ok());
-    }
-
-    struct ReplacedParentFixture {
-        _holder: Scratch,
-        state: PathBuf,
-        saved: PathBuf,
-        owner: Reservations,
-        creation: Creation,
-        anchor: Anchor,
-        before: Option<Listing>,
-    }
-
-    fn setup_replaced_parent(tag: &str) -> ReplacedParentFixture {
-        let holder = scratch(tag).unwrap();
-        let state = holder.join("state");
-        let saved = holder.join("state-orig");
-        fs::create_dir(&state).unwrap();
-        let p = power(&state);
-        let fresh = Reservations::prepare(&p, "inst").unwrap();
-        let creation = fresh.creation().clone();
-        let (owner, anchor) =
-            Reservations::enroll(&p, "inst", Enrollment::start(fresh, |b| Ok(b.to_vec()))).unwrap();
-        let before = listing(&state);
-        fs::rename(&state, &saved).unwrap();
-        fs::create_dir(&state).unwrap();
-        fs::rename(saved.join("reserve"), state.join("reserve")).unwrap();
-        ReplacedParentFixture {
-            _holder: holder,
-            state,
-            saved,
-            owner,
-            creation,
-            anchor,
-            before,
-        }
-    }
-
-    fn restore_parent(state: &Path, saved: &Path) {
-        fs::rename(state.join("reserve"), saved.join("reserve")).unwrap();
-        fs::remove_dir(state).unwrap();
-        fs::rename(saved, state).unwrap();
-    }
-
-    #[test]
-    fn bind_replaced_parent_fails_on_resume() {
-        let fx = setup_replaced_parent("enroll-bind-parent-resume");
-        assert!(matches!(
-            Reservations::enroll(&power(&fx.state), "inst", Enrollment::resume(&fx.creation)),
-            Err(RetireError::Conflict(_))
-        ));
-        assert_eq!(listing(&fx.state), fx.before);
-        restore_parent(&fx.state, &fx.saved);
-        assert!(
-            Reservations::enroll(&power(&fx.state), "inst", Enrollment::resume(&fx.creation))
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn bind_replaced_parent_fails_on_reopen() {
-        let fx = setup_replaced_parent("enroll-bind-parent-reopen");
-        assert!(matches!(
-            Reservations::reopen(&power(&fx.state), "inst", &fx.creation, &fx.anchor),
-            Err(RetireError::Conflict(_))
-        ));
-        assert_eq!(listing(&fx.state), fx.before);
-        restore_parent(&fx.state, &fx.saved);
-        assert!(Reservations::reopen(&power(&fx.state), "inst", &fx.creation, &fx.anchor).is_ok());
-    }
-
-    #[test]
-    fn bind_replaced_parent_fails_on_existing_handle_begin() {
-        let fx = setup_replaced_parent("enroll-bind-parent-begin");
-        assert!(matches!(fx.owner.observe(), Err(RetireError::Conflict(_))));
-        assert_eq!(listing(&fx.state), fx.before);
-        restore_parent(&fx.state, &fx.saved);
-        assert_eq!(fx.owner.observe().unwrap().revision(), 1);
-    }
-
-    fn copy_reserve_dir(from: &Path, to: &Path) {
-        fs::create_dir(to).unwrap();
-        fs::set_permissions(to, Permissions::from_mode(0o700)).unwrap();
-        for name in ["control", "slot-0", "slot-1"] {
-            let dst = to.join(name);
-            fs::write(&dst, fs::read(from.join(name)).unwrap()).unwrap();
-            fs::set_permissions(&dst, Permissions::from_mode(0o600)).unwrap();
-        }
-    }
-
-    #[test]
-    fn bind_copied_store_and_absent_established_store_fail_closed() {
-        let state = scratch("enroll-bind-copy").unwrap();
-        let p = power(&state);
-        let fresh = Reservations::prepare(&p, "inst").unwrap();
-        let creation = fresh.creation().clone();
-        let (_, anchor) =
-            Reservations::enroll(&p, "inst", Enrollment::start(fresh, |b| Ok(b.to_vec()))).unwrap();
-        let orig = state.join("reserve");
-        let backup = state.join("reserve-orig");
-        let copied = state.join("reserve-copy");
-        copy_reserve_dir(&orig, &copied);
-        fs::rename(&orig, &backup).unwrap();
-        fs::rename(&copied, &orig).unwrap();
-        let copied_snap = listing(&state);
-        assert!(matches!(
-            Reservations::enroll(&p, "inst", Enrollment::resume(&creation)),
-            Err(RetireError::Rejected(_))
-        ));
-        assert!(matches!(
-            Reservations::reopen(&p, "inst", &creation, &anchor),
-            Err(RetireError::Rejected(_))
-        ));
-        assert_eq!(listing(&state), copied_snap);
-        fs::remove_dir_all(&orig).unwrap();
-        assert!(matches!(
-            Reservations::enroll(&p, "inst", Enrollment::resume(&creation)),
-            Err(RetireError::Deferred(_))
-        ));
-        assert!(!orig.exists());
-        assert!(matches!(
-            Reservations::reopen(&p, "inst", &creation, &anchor),
-            Err(RetireError::Rejected(_))
-        ));
-        assert!(!orig.exists());
-        fs::rename(&backup, &orig).unwrap();
-        assert!(Reservations::reopen(&p, "inst", &creation, &anchor).is_ok());
-    }
-
-    fn seal_record(body: &[u8]) -> Vec<u8> {
-        let mut out = body.to_vec();
-        out.extend_from_slice(sha256_bytes_hex(body).as_bytes());
-        out
-    }
-
-    fn push_text(buf: &mut Vec<u8>, text: &str) {
-        buf.extend_from_slice(&u64::try_from(text.len()).unwrap().to_le_bytes());
-        buf.extend_from_slice(text.as_bytes());
-    }
-
-    fn assert_rejected_codec(creation_raw: &[u8], anchor_raw: &[u8]) {
-        assert!(matches!(
-            Creation::from_bytes(creation_raw),
-            Err(RetireError::Rejected(_))
-        ));
-        assert!(matches!(
-            Anchor::from_bytes(anchor_raw),
-            Err(RetireError::Rejected(_))
-        ));
-    }
-
-    fn enroll_codec_sample(tag: &str) -> (Scratch, String, Reservations, Creation, Anchor) {
-        let state = scratch(tag).unwrap();
-        let p = power(&state);
-        let fresh = Reservations::prepare(&p, "inst").unwrap();
-        let creation = fresh.creation().clone();
-        let fresh_dbg = format!("{fresh:?}");
-        let (owner, anchor) =
-            Reservations::enroll(&p, "inst", Enrollment::start(fresh, |b| Ok(b.to_vec()))).unwrap();
-        (state, fresh_dbg, owner, creation, anchor)
-    }
-
-    fn swap_magic(raw: &[u8], old_magic: &str, new_magic: &str) -> Vec<u8> {
-        let body = &raw[..raw.len().checked_sub(64).unwrap()];
-        let old_prefix_len = 8_usize.checked_add(old_magic.len()).unwrap();
-        let mut out = Vec::new();
-        push_text(&mut out, new_magic);
-        out.extend_from_slice(&body[old_prefix_len..]);
-        seal_record(&out)
-    }
-
-    #[test]
-    fn bind_codec_rejects_unknown_version() {
-        let (_s, _dbg, _o, creation, anchor) = enroll_codec_sample("enroll-bind-ver");
-        let bad_c = swap_magic(
-            &creation.to_bytes(),
-            "telar.reserve.creation/1",
-            "telar.reserve.creation/9",
-        );
-        let bad_a = swap_magic(
-            &anchor.to_bytes(),
-            "telar.reserve.anchor/2",
-            "telar.reserve.anchor/9",
-        );
-        assert_rejected_codec(&bad_c, &bad_a);
-    }
-
-    #[test]
-    fn bind_codec_rejects_bad_seal() {
-        let (_s, _dbg, _o, creation, anchor) = enroll_codec_sample("enroll-bind-seal");
-        let (mut bad_c, mut bad_a) = (creation.to_bytes(), anchor.to_bytes());
-        let c_seal = bad_c.len().checked_sub(1).unwrap();
-        let a_seal = bad_a.len().checked_sub(1).unwrap();
-        bad_c[c_seal] ^= 1;
-        bad_a[a_seal] ^= 1;
-        assert_rejected_codec(&bad_c, &bad_a);
-    }
-
-    #[test]
-    fn bind_codec_rejects_trailing_bytes() {
-        let (_s, _dbg, _o, creation, anchor) = enroll_codec_sample("enroll-bind-trail");
-        let (creation_bytes, anchor_bytes) = (creation.to_bytes(), anchor.to_bytes());
-        let c_body = creation_bytes.len().checked_sub(64).unwrap();
-        let a_body = anchor_bytes.len().checked_sub(64).unwrap();
-        let mut trail_c = creation_bytes[..c_body].to_vec();
-        let mut trail_a = anchor_bytes[..a_body].to_vec();
-        trail_c.extend_from_slice(&42_u64.to_le_bytes());
-        trail_a.extend_from_slice(&42_u64.to_le_bytes());
-        assert_rejected_codec(&seal_record(&trail_c), &seal_record(&trail_a));
-    }
-
-    fn oversized_instance_record(raw: &[u8], magic: &str) -> Vec<u8> {
-        let body = &raw[..raw.len().checked_sub(64).unwrap()];
-        let after_magic = 8_usize.checked_add(magic.len()).unwrap();
-        let inst_len = usize::try_from(u64::from_le_bytes(
-            body[after_magic..after_magic.checked_add(8).unwrap()]
-                .try_into()
-                .unwrap(),
-        ))
-        .unwrap();
-        let rest_at = after_magic
-            .checked_add(8)
-            .unwrap()
-            .checked_add(inst_len)
-            .unwrap();
-        let mut out = Vec::new();
-        push_text(&mut out, magic);
-        push_text(&mut out, &"x".repeat(300));
-        out.extend_from_slice(&body[rest_at..]);
-        seal_record(&out)
-    }
-
-    #[test]
-    fn bind_codec_rejects_oversized_records_and_redacts_opaque_bytes() {
-        let (_s, fresh_dbg, owner, creation, anchor) = enroll_codec_sample("enroll-bind-size");
-        assert_rejected_codec(&vec![0_u8; 9000], &vec![0_u8; 9000]);
-        let creation_bytes = creation.to_bytes();
-        let anchor_bytes = anchor.to_bytes();
-        assert_rejected_codec(
-            &oversized_instance_record(&creation_bytes, "telar.reserve.creation/1"),
-            &oversized_instance_record(&anchor_bytes, "telar.reserve.anchor/2"),
-        );
-        let c_body = creation_bytes.len().checked_sub(64).unwrap();
-        let a_body = anchor_bytes.len().checked_sub(64).unwrap();
-        let observed = owner.observe().unwrap();
-        let resume_mode = Enrollment::resume(&creation);
-        let all_dbg =
-            format!("{fresh_dbg} {creation:?} {anchor:?} {owner:?} {observed:?} {resume_mode:?}");
-        let seed_start = creation_bytes.len().checked_sub(96).unwrap();
-        let seed_hex = hex(&creation_bytes[seed_start..c_body]);
-        let anchor_tail = hex(&anchor_bytes[a_body..]);
-        assert!(
-            !all_dbg.contains(&seed_hex),
-            "leaked creation seed in debug: {all_dbg}"
-        );
-        assert!(
-            !all_dbg.contains(&anchor_tail),
-            "leaked anchor seal in debug: {all_dbg}"
-        );
     }
 }

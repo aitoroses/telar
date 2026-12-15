@@ -9,7 +9,8 @@ use core::fmt::Debug;
 use std::fs::{self, File, Permissions};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Barrier};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use telar_core::protocol::sha256_bytes_hex;
 use telar_core::world::{GrantIssuer, PowerKind};
@@ -101,7 +102,7 @@ fn interrupt_before_prepared_defers_and_preserves_every_byte() {
 }
 
 #[test]
-fn fresh_enrollment_syncs_second_slot_before_publication() {
+fn fresh_enrollment_slot1_sync_failure_defers_resume_with_empty_control() {
     let failed_state = scratch("enroll-slot1-sync-fail").unwrap();
     let (ticket, err) = stopped_start(&failed_state, "init-slot-1-sync");
     assert_eq!(err, RetireError::Io("init-slot-1-sync".to_owned()));
@@ -111,6 +112,10 @@ fn fresh_enrollment_syncs_second_slot_before_publication() {
         Reservations::enroll(&power(&failed_state), "inst", Enrollment::resume(&creation)),
         Err(RetireError::Deferred(_))
     ));
+}
+
+#[test]
+fn fresh_enrollment_syncs_second_slot_inode_before_control_publication() {
     let state = scratch("enroll-slot1-sync-ok").unwrap();
     let p = power(&state);
     let fresh = Reservations::prepare(&p, "inst").unwrap();
@@ -322,128 +327,472 @@ fn assert_control_recheck_conflict<T: Debug>(
     fs::write(dir(state).join("control"), restore).unwrap();
 }
 
-#[test]
-fn control_bytes_changed_in_place_under_lock_refuses_prepared_committed_and_reopen() {
-    let state = scratch("enroll-recheck-ctrl").unwrap();
+fn setup_prepared_fixture(tag: &str) -> (telar_scratch::Scratch, Creation, Vec<u8>) {
+    let state = scratch(tag).unwrap();
     let (ticket, err) = stopped_start(&state, "prepared-synced");
     assert_eq!(err, RetireError::Io("prepared-synced".to_owned()));
     let creation = Creation::from_bytes(&ticket).unwrap();
     let orig_prep = fs::read(dir(&state).join("control")).unwrap();
-    assert_control_recheck_conflict(&state, &orig_prep, || {
-        Reservations::enroll(&power(&state), "inst", Enrollment::resume(&creation))
-    });
+    (state, creation, orig_prep)
+}
+
+struct CommittedFixture {
+    state: telar_scratch::Scratch,
+    owner: Reservations,
+    creation: Creation,
+    anchor: Anchor,
+    committed: Vec<u8>,
+}
+
+fn setup_committed_fixture(tag: &str) -> CommittedFixture {
+    let (state, creation, _) = setup_prepared_fixture(tag);
     let (owner, anchor) =
         Reservations::enroll(&power(&state), "inst", Enrollment::resume(&creation)).unwrap();
     let committed = fs::read(dir(&state).join("control")).unwrap();
-    assert_control_recheck_conflict(&state, &committed, || {
+    CommittedFixture {
+        state,
+        owner,
+        creation,
+        anchor,
+        committed,
+    }
+}
+
+#[test]
+fn resumed_prepared_refuses_slot_mutation_during_sync() {
+    let (state, creation, orig_prep) = setup_prepared_fixture("enroll-resume-slot-sync");
+    let slot0_path = dir(&state).join("slot-0");
+    let orig_slot0 = fs::read(&slot0_path).unwrap();
+    let ctrl_ino = control_ino(&state);
+    let slot0_ino = fs::metadata(&slot0_path).unwrap().ino();
+    let mutate_path = slot0_path.clone();
+    ON_REACH.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |seen| {
+            if seen == "sync-control" {
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&mutate_path)
+                    .unwrap();
+                let mut byte = [0_u8; 1];
+                file.read_exact_at(&mut byte, 16).unwrap();
+                byte[0] ^= 0xff;
+                file.write_all_at(&byte, 16).unwrap();
+            }
+        }));
+    });
+    let res = Reservations::enroll(&power(&state), "inst", Enrollment::resume(&creation));
+    ON_REACH.with(|slot| *slot.borrow_mut() = None);
+    assert!(
+        matches!(res, Err(RetireError::Io(ref msg)) if msg.contains("did not read back")),
+        "expected readback refusal after in-place slot-0 mutation during sync, got {res:?}"
+    );
+    assert_eq!(fs::read(dir(&state).join("control")).unwrap(), orig_prep);
+    assert_eq!(control_ino(&state), ctrl_ino);
+    assert_eq!(fs::metadata(&slot0_path).unwrap().ino(), slot0_ino);
+    assert_eq!(fs::read(&slot0_path).unwrap().len(), orig_slot0.len());
+    let restored = fs::OpenOptions::new()
+        .write(true)
+        .open(&slot0_path)
+        .unwrap();
+    restored.write_all_at(&orig_slot0, 0).unwrap();
+    let (owner, anchor) =
+        Reservations::enroll(&power(&state), "inst", Enrollment::resume(&creation)).unwrap();
+    assert_eq!(owner.observe().unwrap().revision(), 1);
+    let reopened = Reservations::reopen(&power(&state), "inst", &creation, &anchor).unwrap();
+    assert_eq!(reopened.observe().unwrap().revision(), 1);
+}
+
+#[test]
+fn control_recheck_refuses_in_place_change_on_prepared_resume() {
+    let (state, creation, orig_prep) = setup_prepared_fixture("enroll-recheck-prep");
+    assert_control_recheck_conflict(&state, &orig_prep, || {
         Reservations::enroll(&power(&state), "inst", Enrollment::resume(&creation))
     });
-    assert_control_recheck_conflict(&state, &committed, || {
-        Reservations::reopen(&power(&state), "inst", &creation, &anchor)
-    });
-    assert_control_recheck_conflict(&state, &committed, || owner.observe());
+    let (owner, _) =
+        Reservations::enroll(&power(&state), "inst", Enrollment::resume(&creation)).unwrap();
     assert_eq!(owner.observe().unwrap().revision(), 1);
 }
 
+#[test]
+fn control_recheck_refuses_in_place_change_on_committed_resume() {
+    let fx = setup_committed_fixture("enroll-recheck-comm");
+    assert_control_recheck_conflict(&fx.state, &fx.committed, || {
+        Reservations::enroll(&power(&fx.state), "inst", Enrollment::resume(&fx.creation))
+    });
+    let (_, recovered) =
+        Reservations::enroll(&power(&fx.state), "inst", Enrollment::resume(&fx.creation)).unwrap();
+    assert_eq!(recovered.to_bytes(), fx.anchor.to_bytes());
+}
+
+#[test]
+fn control_recheck_refuses_in_place_change_on_reopen() {
+    let fx = setup_committed_fixture("enroll-recheck-reopen");
+    assert_control_recheck_conflict(&fx.state, &fx.committed, || {
+        Reservations::reopen(&power(&fx.state), "inst", &fx.creation, &fx.anchor)
+    });
+    let reopened =
+        Reservations::reopen(&power(&fx.state), "inst", &fx.creation, &fx.anchor).unwrap();
+    assert_eq!(reopened.observe().unwrap().revision(), 1);
+}
+
+#[test]
+fn control_recheck_refuses_in_place_change_on_observe() {
+    let fx = setup_committed_fixture("enroll-recheck-obs");
+    assert_control_recheck_conflict(&fx.state, &fx.committed, || fx.owner.observe());
+    assert_eq!(fx.owner.observe().unwrap().revision(), 1);
+}
+
 #[derive(Clone, Copy)]
-enum RaceOrder {
-    FirstWins,
-    SecondWins,
+enum CallOrder {
+    WinnerFirst,
+    RivalFirst,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PausePhase {
+    Running,
+    Paused,
+    Released,
+    Done,
+}
+
+struct PauseGate {
+    phase: Mutex<PausePhase>,
+    cv: Condvar,
+}
+
+impl PauseGate {
+    fn new() -> Self {
+        Self {
+            phase: Mutex::new(PausePhase::Running),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn pause_and_wait(&self) {
+        {
+            let mut guard = self.phase.lock().unwrap();
+            if *guard == PausePhase::Running {
+                *guard = PausePhase::Paused;
+            }
+        }
+        self.cv.notify_all();
+        let waited = self
+            .cv
+            .wait_while(self.phase.lock().unwrap(), |phase| {
+                *phase == PausePhase::Paused
+            })
+            .unwrap();
+        drop(waited);
+    }
+
+    fn mark_done(&self) {
+        *self.phase.lock().unwrap() = PausePhase::Done;
+        self.cv.notify_all();
+    }
+
+    fn wait_until_paused(&self) -> bool {
+        let guard = self
+            .cv
+            .wait_while(self.phase.lock().unwrap(), |phase| {
+                *phase == PausePhase::Running
+            })
+            .unwrap();
+        *guard == PausePhase::Paused
+    }
+
+    fn release(&self) {
+        {
+            let mut guard = self.phase.lock().unwrap();
+            if *guard != PausePhase::Done {
+                *guard = PausePhase::Released;
+            }
+        }
+        self.cv.notify_all();
+    }
+}
+
+struct DoneGuard(Arc<PauseGate>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.mark_done();
+    }
+}
+
+struct ReleaseGuard(Arc<PauseGate>);
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+struct ReachClearGuard;
+
+impl Drop for ReachClearGuard {
+    fn drop(&mut self) {
+        ON_REACH.with(|slot| *slot.borrow_mut() = None);
+    }
 }
 
 fn spawn_paused_publisher(
     p: &FilesPower,
     winner_fresh: super::Fresh,
     point: &'static str,
-    hit: Arc<Barrier>,
-    release: Arc<Barrier>,
-) -> Anchor {
+    gate: &Arc<PauseGate>,
+    committed_writes: Arc<AtomicUsize>,
+) -> Result<Anchor, RetireError> {
+    let _done = DoneGuard(Arc::clone(gate));
+    let _clear = ReachClearGuard;
+    let hook_gate = Arc::clone(gate);
     ON_REACH.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move |seen| {
+            if seen == "committed-written" {
+                committed_writes.fetch_add(1, Ordering::SeqCst);
+            }
             if seen == point {
-                hit.wait();
-                release.wait();
+                hook_gate.pause_and_wait();
             }
         }));
     });
-    let out = Reservations::enroll(
+    Reservations::enroll(
         p,
         "inst",
         Enrollment::start(winner_fresh, |b| Ok(b.to_vec())),
-    );
-    ON_REACH.with(|slot| *slot.borrow_mut() = None);
-    out.unwrap().1
+    )
+    .map(|(_, anchor)| anchor)
 }
 
-fn assert_deferred_under_contention(
-    p: &FilesPower,
-    winner_creation: &Creation,
-    rival_creation: &Creation,
+struct ContentionOutcome {
+    label: &'static str,
+    result: Result<Anchor, RetireError>,
+    before: Option<Listing>,
+    after: Option<Listing>,
+}
+
+struct RaceContext {
+    state: telar_scratch::Scratch,
+    p: FilesPower,
+    winner_creation: Creation,
+    rival_creation: Creation,
+    order: CallOrder,
+    ctx: String,
+}
+
+struct RaceRun {
+    paused: bool,
+    ctrl_during_lock: Option<u64>,
+    contended: Vec<ContentionOutcome>,
+    pub_res: Result<Anchor, RetireError>,
+}
+
+fn run_contender(
+    state: &Path,
+    label: &'static str,
+    op: impl FnOnce() -> Result<(Reservations, Anchor), RetireError>,
+) -> ContentionOutcome {
+    let before = snap_tree(state);
+    let result = op().map(|(_, anchor)| anchor);
+    let after = snap_tree(state);
+    ContentionOutcome {
+        label,
+        result,
+        before,
+        after,
+    }
+}
+
+fn collect_contention(race: &RaceContext, rival_fresh: super::Fresh) -> Vec<ContentionOutcome> {
+    let s = &race.state;
+    let p = &race.p;
+    match race.order {
+        CallOrder::WinnerFirst => vec![
+            run_contender(s, "winner-resume", || {
+                Reservations::enroll(p, "inst", Enrollment::resume(&race.winner_creation))
+            }),
+            run_contender(s, "rival-resume", || {
+                Reservations::enroll(p, "inst", Enrollment::resume(&race.rival_creation))
+            }),
+            run_contender(s, "rival-start", || {
+                Reservations::enroll(
+                    p,
+                    "inst",
+                    Enrollment::start(rival_fresh, |b| Ok(b.to_vec())),
+                )
+            }),
+        ],
+        CallOrder::RivalFirst => vec![
+            run_contender(s, "rival-start", || {
+                Reservations::enroll(
+                    p,
+                    "inst",
+                    Enrollment::start(rival_fresh, |b| Ok(b.to_vec())),
+                )
+            }),
+            run_contender(s, "rival-resume", || {
+                Reservations::enroll(p, "inst", Enrollment::resume(&race.rival_creation))
+            }),
+            run_contender(s, "winner-resume", || {
+                Reservations::enroll(p, "inst", Enrollment::resume(&race.winner_creation))
+            }),
+        ],
+    }
+}
+
+fn assert_post_release_order(race: &RaceContext, anchor: &Anchor) {
+    let after = snap_tree(&race.state);
+    let run_rival = || {
+        let rival = Reservations::enroll(&race.p, "inst", Enrollment::resume(&race.rival_creation));
+        assert!(
+            matches!(rival, Err(RetireError::Conflict(msg)) if msg.contains("another creation")),
+            "{}: rival must conflict after publication: {rival:?}",
+            race.ctx
+        );
+        assert_eq!(snap_tree(&race.state), after, "{}: rival mutated", race.ctx);
+    };
+    let run_winner = || {
+        let (_, recovered) =
+            Reservations::enroll(&race.p, "inst", Enrollment::resume(&race.winner_creation))
+                .unwrap();
+        assert_eq!(recovered.to_bytes(), anchor.to_bytes(), "{}", race.ctx);
+        assert_eq!(
+            snap_tree(&race.state),
+            after,
+            "{}: winner mutated",
+            race.ctx
+        );
+    };
+    match race.order {
+        CallOrder::WinnerFirst => {
+            run_winner();
+            run_rival();
+        }
+        CallOrder::RivalFirst => {
+            run_rival();
+            run_winner();
+        }
+    }
+}
+
+fn assert_contention_outcomes(contended: Vec<ContentionOutcome>, ctx: &str) {
+    for outcome in contended {
+        assert!(
+            matches!(outcome.result, Err(RetireError::Deferred(_))),
+            "{ctx} {}: expected Deferred under live lock, got {:?}",
+            outcome.label,
+            outcome.result
+        );
+        assert_eq!(
+            outcome.after, outcome.before,
+            "{ctx} {}: contention refusal mutated bytes or inodes",
+            outcome.label
+        );
+    }
+}
+
+fn execute_race(
+    race: &RaceContext,
+    winner_fresh: super::Fresh,
     rival_fresh: super::Fresh,
-) {
-    assert!(matches!(
-        Reservations::enroll(p, "inst", Enrollment::resume(winner_creation)),
-        Err(RetireError::Deferred(_))
-    ));
-    assert!(matches!(
-        Reservations::enroll(p, "inst", Enrollment::resume(rival_creation)),
-        Err(RetireError::Deferred(_))
-    ));
-    assert!(matches!(
-        Reservations::enroll(
-            p,
-            "inst",
-            Enrollment::start(rival_fresh, |b| Ok(b.to_vec()))
-        ),
-        Err(RetireError::Deferred(_))
-    ));
+    point: &'static str,
+    committed_writes: &Arc<AtomicUsize>,
+) -> RaceRun {
+    let gate = Arc::new(PauseGate::new());
+    thread::scope(|scope| {
+        let (pw, gw, cw) = (
+            race.p.clone(),
+            Arc::clone(&gate),
+            Arc::clone(committed_writes),
+        );
+        let publisher =
+            scope.spawn(move || spawn_paused_publisher(&pw, winner_fresh, point, &gw, cw));
+        let _release = ReleaseGuard(Arc::clone(&gate));
+        let paused = gate.wait_until_paused();
+        let (ctrl_during_lock, contended) = if paused {
+            (
+                Some(control_ino(&race.state)),
+                collect_contention(race, rival_fresh),
+            )
+        } else {
+            (None, Vec::new())
+        };
+        gate.release();
+        RaceRun {
+            paused,
+            ctrl_during_lock,
+            contended,
+            pub_res: publisher.join().unwrap(),
+        }
+    })
 }
 
-fn run_overlapping_publication_race(point: &'static str, order: RaceOrder) {
+fn run_overlapping_publication_race(point: &'static str, order: CallOrder) {
     let tag = match order {
-        RaceOrder::FirstWins => "first",
-        RaceOrder::SecondWins => "second",
+        CallOrder::WinnerFirst => "winner-first",
+        CallOrder::RivalFirst => "rival-first",
     };
     let state = scratch(&format!("enroll-overlap-{point}-{tag}")).unwrap();
     let p = power(&state);
     let fresh_a = Reservations::prepare(&p, "inst").unwrap();
     let fresh_b = Reservations::prepare(&p, "inst").unwrap();
     let (winner_fresh, rival_fresh) = match order {
-        RaceOrder::FirstWins => (fresh_a, fresh_b),
-        RaceOrder::SecondWins => (fresh_b, fresh_a),
+        CallOrder::WinnerFirst => (fresh_a, fresh_b),
+        CallOrder::RivalFirst => (fresh_b, fresh_a),
     };
-    let winner_creation = winner_fresh.creation().clone();
-    let rival_creation = rival_fresh.creation().clone();
-    let (hit, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
-    let (anchor, ctrl_during_lock) = thread::scope(|scope| {
-        let (pw, hw, rw) = (p.clone(), Arc::clone(&hit), Arc::clone(&release));
-        let publisher =
-            scope.spawn(move || spawn_paused_publisher(&pw, winner_fresh, point, hw, rw));
-        hit.wait();
-        let ino = control_ino(&state);
-        assert_deferred_under_contention(&p, &winner_creation, &rival_creation, rival_fresh);
-        release.wait();
-        (publisher.join().unwrap(), ino)
+    let race = RaceContext {
+        winner_creation: winner_fresh.creation().clone(),
+        rival_creation: rival_fresh.creation().clone(),
+        state,
+        p,
+        order,
+        ctx: format!("{point}/{tag}"),
+    };
+    let committed_writes = Arc::new(AtomicUsize::new(0));
+    let _clear = ReachClearGuard;
+    let main_counter = Arc::clone(&committed_writes);
+    ON_REACH.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |seen| {
+            if seen == "committed-written" {
+                main_counter.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
     });
-    assert_eq!(control_ino(&state), ctrl_during_lock);
-    let after = snap_tree(&state);
-    let rival_after = Reservations::enroll(&p, "inst", Enrollment::resume(&rival_creation));
-    assert!(
-        matches!(rival_after, Err(RetireError::Conflict(msg)) if msg.contains("another creation")),
-        "{point}/{tag}: rival must conflict after publication: {rival_after:?}"
+    let run = execute_race(&race, winner_fresh, rival_fresh, point, &committed_writes);
+    assert!(run.paused, "{}: publisher exited before {point}", race.ctx);
+    let anchor = run.pub_res.expect("paused publisher must commit");
+    assert_contention_outcomes(run.contended, &race.ctx);
+    assert_eq!(
+        Some(control_ino(&race.state)),
+        run.ctrl_during_lock,
+        "{}",
+        race.ctx
     );
-    assert_eq!(snap_tree(&state), after);
-    let (_, recovered) =
-        Reservations::enroll(&p, "inst", Enrollment::resume(&winner_creation)).unwrap();
-    assert_eq!(recovered.to_bytes(), anchor.to_bytes());
-    assert_eq!(snap_tree(&state), after);
+    assert_post_release_order(&race, &anchor);
+    assert_eq!(
+        committed_writes.load(Ordering::SeqCst),
+        1,
+        "{}: committed control must be written exactly once",
+        race.ctx
+    );
 }
 
 #[test]
 fn same_root_prepared_rivalry_and_overlapping_publication_contention() {
-    for point in ["prepared-written", "prepared-synced", "committed-written"] {
-        run_overlapping_publication_race(point, RaceOrder::FirstWins);
-        run_overlapping_publication_race(point, RaceOrder::SecondWins);
+    let stops = [
+        "prepared-written",
+        "prepared-synced",
+        "prepared-dir-synced",
+        "prepared-parent-synced",
+        "committed-written",
+        "committed-synced",
+        "committed-dir-synced",
+        "committed-parent-synced",
+    ];
+    for point in stops {
+        run_overlapping_publication_race(point, CallOrder::WinnerFirst);
+        run_overlapping_publication_race(point, CallOrder::RivalFirst);
     }
 }
 
