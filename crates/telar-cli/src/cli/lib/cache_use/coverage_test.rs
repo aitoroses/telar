@@ -418,14 +418,14 @@ mod tests {
 
     #[test]
     fn worker_output_case_mismatch_and_symlink_escape_denied_while_real_child_admitted() {
-        let fx = Fixture::new(
+        let mut fx = Fixture::new(
             "cache-use-physical-containment",
             &[decl_shared("telar/shared")],
         );
+        let sid = fx.add_active_seat();
         let dir = fx.create_tagged_dir("cache", "telar/shared");
         let outside = fx.home.state_dir.join("outside-escape");
         fs::create_dir_all(&outside).unwrap();
-        symlink(&outside, dir.join("escape")).unwrap();
         let (res, _anchor) = fx.enroll_clean(&[target("telar/shared")]);
         let obs = StaticObserver(clean_consumers());
 
@@ -451,20 +451,39 @@ mod tests {
             PolicyDecision::Denied(DenyReason::UncoveredWorkerOutput(_))
         ));
 
-        for escaped in [dir.join("escape"), dir.join("escape/sub")] {
-            let mut sym_req = handoff_req(vec![target("telar/shared")], "op-symlink-escape");
-            sym_req.worker_outputs.push(WorkerOutput {
+        assert_symlink_escape_and_swap(&fx, &res, (&dir, &outside), sid.as_str());
+    }
+
+    fn assert_symlink_escape_and_swap(
+        fx: &Fixture,
+        res: &Reservations,
+        (dir, outside): (&Path, &Path),
+        seat: &str,
+    ) {
+        let obs = StaticObserver(clean_consumers());
+        let escape_link = dir.join("escape");
+        symlink(outside, &escape_link).unwrap();
+        for (idx, escaped) in [escape_link.clone(), escape_link.join("sub")]
+            .into_iter()
+            .enumerate()
+        {
+            let mut sreq = shared_req(
+                vec![target("telar/shared")],
+                seat,
+                &format!("att-sym-{idx}"),
+                &format!("l-sym-{idx}"),
+            );
+            sreq.worker_outputs.push(WorkerOutput {
                 label: String::from("CARGO_TARGET_DIR"),
                 path: escaped,
             });
             assert!(matches!(
-                fx.policy(Some(&res))
-                    .with_exclusive_handoff(&sym_req, &obs, |_| (HandoffAction::Abort, ())),
+                fx.policy(Some(res)).try_shared_use(&sreq, &obs),
                 PolicyDecision::Denied(DenyReason::UncoveredWorkerOutput(_))
             ));
         }
-
-        assert_symlink_swap_caught_under_protection(&fx, &res, &dir, &outside);
+        fs::remove_file(&escape_link).unwrap();
+        assert_symlink_swap_caught_under_protection(fx, res, (dir, outside), seat);
     }
 
     struct SwapObserver {
@@ -487,8 +506,8 @@ mod tests {
     fn assert_symlink_swap_caught_under_protection(
         fx: &Fixture,
         res: &Reservations,
-        dir: &Path,
-        outside: &Path,
+        (dir, outside): (&Path, &Path),
+        seat: &str,
     ) {
         let link_path = dir.join("late-sub");
         let swap_obs = SwapObserver {
@@ -496,16 +515,20 @@ mod tests {
             link_path: link_path.clone(),
             outside: outside.to_path_buf(),
         };
-        let mut late_req = handoff_req(vec![target("telar/shared")], "op-late-symlink");
+        let mut late_req = shared_req(
+            vec![target("telar/shared")],
+            seat,
+            "att-late-symlink",
+            "l-late-symlink",
+        );
         late_req.worker_outputs.push(WorkerOutput {
             label: String::from("CARGO_TARGET_DIR"),
             path: link_path.join("debug"),
         });
         assert!(matches!(
-            fx.policy(Some(res))
-                .with_exclusive_handoff(&late_req, &swap_obs, |_| (HandoffAction::Abort, ())),
+            fx.policy(Some(res)).try_shared_use(&late_req, &swap_obs),
             PolicyDecision::Denied(DenyReason::UncoveredWorkerOutput(_))
         ));
-        assert_eq!(res.observe().unwrap().pending(), []);
+        assert_eq!(res.observe().unwrap().uses(), []);
     }
 }
