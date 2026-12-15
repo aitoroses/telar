@@ -7,11 +7,14 @@ mod tests {
         Fixture, clean_consumers, decl_ended, expect_admitted, handoff_req, shared_req, target,
     };
     use super::super::{
-        DeferReason, DenyReason, HandoffAction, PendingStart, PolicyDecision, StaticObserver,
-        Subject, TerminalHold,
+        BaselineStatus, DeferReason, DenyReason, HandoffAction, ObservedConsumers, PendingStart,
+        PolicyDecision, PolicyObserver, StaticObserver, Subject, TerminalHold,
     };
+    use serde_json::json;
     use std::fs;
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use telar_core::protocol::ExactJson;
     use telar_powers::files::Reservations;
     use telar_std::host::{ActiveLease, RunnerState, SeatRunnerState};
 
@@ -290,6 +293,164 @@ mod tests {
                     ()
                 )),
             PolicyDecision::Deferred(DeferReason::SeatHeld(_))
+        ));
+    }
+
+    #[test]
+    fn ended_seat_handoff_guards_shared_live_route_and_rejects_invalid_route_seat() {
+        let mut fx = Fixture::new(
+            "cache-use-ended-live-route",
+            &[decl_ended("telar/cargo-{seat}")],
+        );
+        let s1 = fx.add_active_seat();
+        let s2 = fx.add_active_seat();
+        fx.end_seat(&s1);
+        fx.pool.hold_recovery(s2.as_str());
+        let rel_a = format!("telar/cargo-{}", s1.as_str());
+        let rel_b = format!("telar/cargo-{}", s2.as_str());
+        let dir_a = fx.create_tagged_dir("cache", &rel_a);
+        let dir_b = fx.create_tagged_dir("cache", &rel_b);
+        let (res, _anchor) = fx.enroll_clean(&[target(&rel_a), target(&rel_b)]);
+        let hreq = handoff_req(vec![target(&rel_a)], "op-ended-shared-route");
+        let obs = StaticObserver(clean_consumers());
+
+        fx.seating.roles.get_mut("worker").unwrap().profiles[0]
+            .cfg
+            .insert(
+                String::from("cacheDir"),
+                ExactJson::String(dir_a.to_str().unwrap().to_owned()),
+            );
+        let called = AtomicBool::new(false);
+        assert!(matches!(
+            fx.policy(Some(&res))
+                .with_exclusive_handoff(&hreq, &obs, |_| {
+                    called.store(true, Ordering::SeqCst);
+                    (HandoffAction::Abort, ())
+                }),
+            PolicyDecision::Deferred(DeferReason::SeatPoolActive(ref s)) if s == s2.as_str()
+        ));
+        assert!(!called.load(Ordering::SeqCst));
+
+        fx.seating.roles.get_mut("worker").unwrap().profiles[0]
+            .cfg
+            .clear();
+        assert_runner_route_disjoint_and_invalid_seat(
+            &fx,
+            &res,
+            (&hreq, s2.as_str()),
+            (&dir_a, &dir_b),
+        );
+    }
+
+    fn assert_runner_route_disjoint_and_invalid_seat(
+        fx: &Fixture,
+        res: &Reservations,
+        (hreq, s2): (&super::super::HandoffRequest, &str),
+        (dir_a, dir_b): (&Path, &Path),
+    ) {
+        let obs = StaticObserver(clean_consumers());
+        let set_route = |dir: &Path| {
+            let entry = json!({
+                s2: {
+                    "runner": "demo/runner/fake/1",
+                    "options": { "targetDir": dir.to_str().unwrap() }
+                }
+            });
+            fs::write(
+                fx.home.share_dir.join("seat-runners.json"),
+                format!("{entry}\n"),
+            )
+            .unwrap();
+        };
+
+        set_route(dir_a);
+        let called = AtomicBool::new(false);
+        assert!(matches!(
+            fx.policy(Some(res))
+                .with_exclusive_handoff(hreq, &obs, |_| {
+                    called.store(true, Ordering::SeqCst);
+                    (HandoffAction::Abort, ())
+                }),
+            PolicyDecision::Deferred(DeferReason::SeatPoolActive(ref s)) if s == s2
+        ));
+        assert!(!called.load(Ordering::SeqCst));
+
+        set_route(dir_b);
+        assert!(matches!(
+            fx.policy(Some(res))
+                .with_exclusive_handoff(hreq, &obs, |_| (HandoffAction::Abort, ())),
+            PolicyDecision::Admitted(())
+        ));
+
+        let mut bad_route = clean_consumers();
+        bad_route.extra_route_seats.insert(String::from("S-000002"));
+        let bad_called = AtomicBool::new(false);
+        assert!(matches!(
+            fx.policy(Some(res))
+                .with_exclusive_handoff(hreq, &StaticObserver(bad_route), |_| {
+                    bad_called.store(true, Ordering::SeqCst);
+                    (HandoffAction::Abort, ())
+                }),
+            PolicyDecision::Deferred(DeferReason::AmbiguousBinding(_))
+        ));
+        assert!(!bad_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn enroll_holds_and_revalidates_clean_baseline_under_seat_guards() {
+        struct FlipEnrollObserver {
+            calls: AtomicUsize,
+            flip_at: usize,
+            dirty_baseline: bool,
+        }
+        impl PolicyObserver for FlipEnrollObserver {
+            fn snapshot(&self) -> Result<ObservedConsumers, DeferReason> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut c = clean_consumers();
+                if n >= self.flip_at {
+                    if self.dirty_baseline {
+                        c.baseline = Some(BaselineStatus::Unknown(String::from("raced")));
+                    } else {
+                        c.revision = 1;
+                    }
+                }
+                Ok(c)
+            }
+        }
+
+        let fx_pre = Fixture::new(
+            "cache-use-enroll-reval-pre",
+            &[decl_ended("telar/cargo-{seat}")],
+        );
+        fx_pre.create_tagged_dir("cache", "telar/cargo-s-000001");
+        let obs_pre = FlipEnrollObserver {
+            calls: AtomicUsize::new(0),
+            flip_at: 1,
+            dirty_baseline: true,
+        };
+        assert!(matches!(
+            fx_pre
+                .policy(None)
+                .enroll(&[target("telar/cargo-s-000001")], &[], &obs_pre),
+            PolicyDecision::Denied(DenyReason::UnknownBaseline(_))
+        ));
+        assert!(!fx_pre.home.state_dir.join("reserve").exists());
+
+        let fx_post = Fixture::new(
+            "cache-use-enroll-reval-post",
+            &[decl_ended("telar/cargo-{seat}")],
+        );
+        fx_post.create_tagged_dir("cache", "telar/cargo-s-000001");
+        let obs_post = FlipEnrollObserver {
+            calls: AtomicUsize::new(0),
+            flip_at: 2,
+            dirty_baseline: false,
+        };
+        assert!(matches!(
+            fx_post
+                .policy(None)
+                .enroll(&[target("telar/cargo-s-000001")], &[], &obs_post),
+            PolicyDecision::Deferred(DeferReason::MembershipChanged(_))
         ));
     }
 }

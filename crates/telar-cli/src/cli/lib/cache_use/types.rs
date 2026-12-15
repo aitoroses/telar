@@ -167,14 +167,17 @@ pub(in super::super) enum WeakExitSignal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in super::super) enum ExitProof {
     NoSpawnProven {
+        attempt_id: String,
         launch_id: String,
         paths: BTreeSet<(String, String)>,
     },
     GroupAndDescriptorsExited {
+        attempt_id: String,
         launch_id: String,
         paths: BTreeSet<(String, String)>,
     },
     UnverifiedSignal {
+        attempt_id: String,
         launch_id: String,
         signal: WeakExitSignal,
     },
@@ -251,6 +254,7 @@ pub(in super::super) struct ObservedConsumers {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(in super::super) struct AttemptEvidence {
     pub format: String,
+    pub attempt_id: String,
     pub subject: Subject,
     pub purpose: String,
     pub launch_id: String,

@@ -1,4 +1,5 @@
 mod clearance;
+mod contain;
 mod coverage;
 mod guard;
 mod reconcile;
@@ -19,13 +20,18 @@ mod recovery_test;
 
 use self::clearance::{ClearanceMode, check_seat_cleared_readonly};
 use self::coverage::{
-    CoverageCtx, CoveragePlan, ResolvedTarget, UserStatus, build_coverage, check_route_union_paths,
-    subject_label,
+    CoverageCtx, CoveragePlan, ResolvedTarget, build_coverage, check_route_union_paths,
+    require_canonical_route_seat, seat_routes_overlap_targets, subject_label,
 };
-use self::guard::{ActivePathToken, OrderedSeatGuards, verify_handoff_delta, verify_shared_delta};
+use self::guard::{
+    ActivePathToken, OrderedSeatGuards, add_subject_seat, check_acquired_generations,
+    collect_path_keys, finish_handoff, first_outstanding, map_acquire_error, observe_store,
+    require_clean_baseline, unwind_handoff, unwind_shared, verify_handoff_delta,
+    verify_shared_delta,
+};
 use self::reconcile::{
-    ReconcileCtx, check_route_union, generation_key, map_retire_defer,
-    reconcile_attempts_under_guards, remaining_blocking_reason, resolve_explicit_pending,
+    ReconcileCtx, check_route_union, map_retire_defer, reconcile_attempts_under_guards,
+    remaining_blocking_reason, resolve_explicit_pending,
 };
 use self::types::PolicyOutcome;
 pub(super) use self::types::{
@@ -40,7 +46,7 @@ use self::types::{
 };
 use super::config::{SeatingConfig, SharedCacheConfig};
 use super::disposable_caches::{DisposableCache, DisposableOwner};
-use super::home::InstallationHome;
+use super::home::{InstallationHome, SeatRunnerEntry};
 use super::turn_pool::TurnPool;
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::Engine;
@@ -48,8 +54,8 @@ use telar_core::protocol::RosterSpec;
 use telar_core::seat::SeatId;
 use telar_core::world::ManualClock;
 use telar_powers::files::{
-    Anchor, Attempt, Binding, CacheUse, Handoff, Observed, Outcome, Pending, Reservations, Reserve,
-    ReservedPath, RetireError, RetireScope, RetireSelection, RetireTarget,
+    Anchor, Attempt, Binding, CacheUse, Observed, Pending, Reservations, Reserve, ReservedPath,
+    RetireScope, RetireSelection, RetireTarget,
 };
 use telar_std::host::WorldRoots;
 use telar_store::sqlite::SqliteTrailStore;
@@ -59,17 +65,17 @@ pub(super) struct SharedUsePermit {
     guard: CacheUse,
     _path_token: ActivePathToken,
     paths: Vec<ReservedPath>,
-    path_keys: BTreeMap<String, String>,
+    evidence: AttemptEvidence,
 }
 
 impl SharedUsePermit {
-    pub(super) fn associate(&self, evidence: &AttemptEvidence) -> Result<(), DeferReason> {
-        let encoded = evidence.encode()?;
+    pub(super) fn associate(&self) -> Result<(), DeferReason> {
+        let encoded = self.evidence.encode()?;
         self.guard.associate(&encoded).map_err(map_retire_defer)
     }
 
-    pub(super) fn evidence_for(&self, req: &SharedUseRequest) -> AttemptEvidence {
-        AttemptEvidence::for_request(req, &self.path_keys, &self.paths)
+    pub(super) const fn evidence(&self) -> &AttemptEvidence {
+        &self.evidence
     }
 
     pub(super) fn finish(self, reservations: &Reservations) -> Result<(), DeferReason> {
@@ -129,42 +135,85 @@ impl CachePolicy<'_> {
         if self.declarations.is_empty() && self.reservations.is_none() {
             return PolicyDecision::EmptyPass;
         }
-        let consumers = match observer.snapshot() {
-            Ok(c) => c,
-            Err(r) => return PolicyDecision::Deferred(r),
-        };
-        if let Err(reason) = require_clean_baseline(&consumers) {
-            return PolicyDecision::Denied(reason);
+        match self.execute_enroll(initial_targets, worker_outputs, observer) {
+            Ok(pair) => PolicyDecision::Admitted(pair),
+            Err(outcome) => outcome.into(),
         }
-        let plan = match self.plan_coverage(&consumers, initial_targets, worker_outputs, (&[], &[]))
-        {
-            Ok(p) => p,
-            Err(outcome) => return outcome.into(),
-        };
-        if let Some(reason) = first_outstanding(&plan) {
-            return PolicyDecision::Deferred(reason);
-        }
-        self.persist_enrollment(&plan)
     }
 
-    fn persist_enrollment(&self, plan: &CoveragePlan) -> PolicyDecision<(Reservations, Anchor)> {
-        let state_power = match self.home.state_files() {
-            Ok(p) => p,
-            Err(e) => return PolicyDecision::Deferred(DeferReason::Io(e)),
-        };
-        let (reservations, anchor) = match Reservations::enroll(&state_power, self.instance) {
-            Ok(pair) => pair,
-            Err(err) => return map_enroll_error(err),
-        };
+    fn execute_enroll(
+        &self,
+        initial_targets: &[TargetSpec],
+        worker_outputs: &[WorkerOutput],
+        observer: &dyn PolicyObserver,
+    ) -> Result<(Reservations, Anchor), PolicyOutcome> {
+        let snap_1 = observer.snapshot().map_err(PolicyOutcome::Deferred)?;
+        require_clean_baseline(&snap_1).map_err(PolicyOutcome::Denied)?;
+        let plan_1 = self.plan_coverage(&snap_1, initial_targets, worker_outputs, (&[], &[]))?;
+        if let Some(reason) = first_outstanding(&plan_1) {
+            return Err(PolicyOutcome::Deferred(reason));
+        }
+        let seat_guards = OrderedSeatGuards::try_acquire(&self.home.state_dir, &plan_1.seat_ids)?;
+        self.revalidate_enroll_baseline(
+            observer,
+            snap_1.revision,
+            (initial_targets, worker_outputs),
+            seat_guards.seats(),
+        )?;
+        let pair = self.persist_enrollment(&plan_1)?;
+        self.revalidate_enroll_baseline(
+            observer,
+            snap_1.revision,
+            (initial_targets, worker_outputs),
+            seat_guards.seats(),
+        )?;
+        drop(seat_guards);
+        Ok(pair)
+    }
+
+    fn revalidate_enroll_baseline(
+        &self,
+        observer: &dyn PolicyObserver,
+        expected_rev: u64,
+        (targets, worker_outputs): (&[TargetSpec], &[WorkerOutput]),
+        guarded_seats: &BTreeSet<SeatId>,
+    ) -> Result<(), PolicyOutcome> {
+        let snap = observer.snapshot().map_err(PolicyOutcome::Deferred)?;
+        if snap.revision != expected_rev {
+            return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
+                String::from("observer revision changed during enrollment"),
+            )));
+        }
+        require_clean_baseline(&snap).map_err(PolicyOutcome::Denied)?;
+        let plan = self.plan_coverage(&snap, targets, worker_outputs, (&[], &[]))?;
+        if !plan.seat_ids.is_subset(guarded_seats) {
+            return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
+                String::from("new seat user appeared during enrollment"),
+            )));
+        }
+        if let Some(reason) = first_outstanding(&plan) {
+            return Err(PolicyOutcome::Deferred(reason));
+        }
+        Ok(())
+    }
+
+    fn persist_enrollment(
+        &self,
+        plan: &CoveragePlan,
+    ) -> Result<(Reservations, Anchor), PolicyOutcome> {
+        let state_power = self
+            .home
+            .state_files()
+            .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e)))?;
+        let (reservations, anchor) =
+            Reservations::enroll(&state_power, self.instance).map_err(map_acquire_error)?;
         let reserves: Vec<Reserve> = plan
             .targets
             .iter()
             .map(ResolvedTarget::to_reserve)
             .collect();
-        if let Err(err) = reservations.extend(&reserves) {
-            return map_enroll_error(err);
-        }
-        PolicyDecision::Admitted((reservations, anchor))
+        reservations.extend(&reserves).map_err(map_acquire_error)?;
+        Ok((reservations, anchor))
     }
 
     pub(super) fn reopen(
@@ -328,7 +377,7 @@ impl CachePolicy<'_> {
     ) -> Result<SharedUsePermit, PolicyOutcome> {
         let prep = self.prepare_shared_under_seats(reservations, req, observer)?;
         let rctx = self.reconcile_ctx(&prep.snap, prep.seat_guards.seats());
-        let _reconciled = reconcile_attempts_under_guards(reservations, &rctx, prep.seen)
+        let seen_rec = reconcile_attempts_under_guards(reservations, &rctx, prep.seen)
             .map_err(PolicyOutcome::Deferred)?;
         let reserves: Vec<Reserve> = prep
             .plan
@@ -337,7 +386,6 @@ impl CachePolicy<'_> {
             .map(ResolvedTarget::to_reserve)
             .collect();
         reservations.extend(&reserves).map_err(map_acquire_error)?;
-        let seen_pre = observe_store(reservations)?;
         let attempt = Attempt {
             seat: subject_label(&req.subject),
             purpose: req.purpose.clone(),
@@ -347,22 +395,29 @@ impl CachePolicy<'_> {
             .try_use(&reserves, &attempt)
             .map_err(map_acquire_error)?;
         let path_token = ActivePathToken::enter();
+        let expected_store_rev = seen_rec.revision().checked_add(2).ok_or_else(|| {
+            PolicyOutcome::Deferred(DeferReason::StaleObservation(String::from(
+                "reservation revision overflow",
+            )))
+        })?;
         let check = SharedRecheck {
             plan: &prep.plan,
             req,
-            seen_pre: &seen_pre,
+            seen_pre: &seen_rec,
+            expected_store_rev,
             reserves: &reserves,
             expected_obs_rev: prep.snap.revision,
         };
         match self.revalidate_after_shared_acquire(reservations, observer, &check) {
             Ok(paths) => {
                 let path_keys = collect_path_keys(&prep.plan.targets);
+                let evidence = AttemptEvidence::for_request(req, &path_keys, &paths);
                 drop(prep.seat_guards);
                 Ok(SharedUsePermit {
                     guard,
                     _path_token: path_token,
                     paths,
-                    path_keys,
+                    evidence,
                 })
             }
             Err(outcome) => {
@@ -422,15 +477,20 @@ impl CachePolicy<'_> {
             .map(ResolvedTarget::to_reserve)
             .collect();
         reservations.extend(&reserves).map_err(map_acquire_error)?;
-        let seen_pre = observe_store(reservations)?;
         let handoff = reservations
             .try_handoff(&reserves, &req.operation)
             .map_err(map_acquire_error)?;
         let path_token = ActivePathToken::enter();
+        let expected_store_rev = prep.seen.revision().checked_add(2).ok_or_else(|| {
+            PolicyOutcome::Deferred(DeferReason::StaleObservation(String::from(
+                "reservation revision overflow",
+            )))
+        })?;
         let check = HandoffRecheck {
             plan: &prep.plan,
             req,
-            seen_pre: &seen_pre,
+            seen_pre: &prep.seen,
+            expected_store_rev,
             reserves: &reserves,
             selections: &prep.selections,
             expected_obs_rev: prep.snap.revision,
@@ -502,6 +562,7 @@ impl CachePolicy<'_> {
         Ok(HandoffPrep {
             plan: plan_2,
             snap: snap_2,
+            seen: seen_rec,
             selections,
             seat_guards,
         })
@@ -529,28 +590,59 @@ impl CachePolicy<'_> {
     }
 
     fn extend_plan_with_live_routes(&self, plan: &mut CoveragePlan) -> Result<(), PolicyOutcome> {
-        let has_shared = plan
-            .targets
-            .iter()
-            .any(|t| t.owner == DisposableOwner::Shared);
-        if !has_shared {
-            return Ok(());
-        }
         let runners = self
             .home
             .read_seat_runners()
             .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e)))?;
+        let mut candidates = BTreeSet::new();
         for seat in runners.keys() {
-            if let Some(sid) = super::disk::canonical_seat_id(seat) {
-                plan.seat_ids.insert(sid);
-            }
+            candidates.insert(require_canonical_route_seat(seat, "seat runner")?);
         }
         for seat in self.pool.tracked_seats() {
-            if let Some(sid) = super::disk::canonical_seat_id(&seat) {
+            candidates.insert(require_canonical_route_seat(&seat, "turn pool")?);
+        }
+        for sid in self.engine.seats().keys() {
+            candidates.insert(sid.clone());
+        }
+        let has_shared = plan
+            .targets
+            .iter()
+            .any(|t| t.owner == DisposableOwner::Shared);
+        for sid in candidates {
+            let live_or_tracked =
+                runners.contains_key(sid.as_str()) || self.pool.has_live_or_pending(sid.as_str());
+            let include = if has_shared {
+                live_or_tracked
+                    || self
+                        .engine
+                        .seats()
+                        .get(&sid)
+                        .is_some_and(|rec| rec.as_active().is_some())
+            } else {
+                !self.seat_is_provably_disjoint(&sid, &runners, &plan.targets)
+            };
+            if include {
                 plan.seat_ids.insert(sid);
             }
         }
         Ok(())
+    }
+
+    fn seat_is_provably_disjoint(
+        &self,
+        sid: &SeatId,
+        runners: &BTreeMap<String, SeatRunnerEntry>,
+        targets: &[ResolvedTarget],
+    ) -> bool {
+        let Some(rec) = self.engine.seats().get(sid) else {
+            return false;
+        };
+        !seat_routes_overlap_targets(
+            self.seating,
+            rec.role().as_str(),
+            runners.get(sid.as_str()),
+            targets,
+        )
     }
 
     fn collect_reconcile_seats(
@@ -566,9 +658,7 @@ impl CachePolicy<'_> {
             }
         }
         for raw in &consumers.extra_route_seats {
-            if let Some(sid) = super::disk::canonical_seat_id(raw) {
-                seats.insert(sid);
-            }
+            seats.insert(require_canonical_route_seat(raw, "extra route")?);
         }
         if !targets.is_empty() && !self.declarations.is_empty() {
             let plan =
@@ -622,6 +712,7 @@ impl CachePolicy<'_> {
         let paths = verify_shared_delta(
             check.seen_pre,
             &seen_post,
+            check.expected_store_rev,
             &check.req.attempt_id,
             check.reserves,
         )
@@ -661,6 +752,7 @@ impl CachePolicy<'_> {
         let paths = verify_handoff_delta(
             check.seen_pre,
             &seen_post,
+            check.expected_store_rev,
             &check.req.operation,
             check.reserves,
         )
@@ -790,6 +882,7 @@ struct SharedPrep {
 struct HandoffPrep {
     plan: CoveragePlan,
     snap: ObservedConsumers,
+    seen: Observed,
     selections: Vec<RetireSelection>,
     seat_guards: OrderedSeatGuards,
 }
@@ -807,6 +900,7 @@ struct SharedRecheck<'a> {
     plan: &'a CoveragePlan,
     req: &'a SharedUseRequest,
     seen_pre: &'a Observed,
+    expected_store_rev: u64,
     reserves: &'a [Reserve],
     expected_obs_rev: u64,
 }
@@ -815,38 +909,10 @@ struct HandoffRecheck<'a> {
     plan: &'a CoveragePlan,
     req: &'a HandoffRequest,
     seen_pre: &'a Observed,
+    expected_store_rev: u64,
     reserves: &'a [Reserve],
     selections: &'a [RetireSelection],
     expected_obs_rev: u64,
-}
-
-fn collect_path_keys(targets: &[ResolvedTarget]) -> BTreeMap<String, String> {
-    let mut keys = BTreeMap::new();
-    for target in targets {
-        if let Some(root_str) = target.out_power.root().to_str() {
-            keys.insert(
-                generation_key(root_str, &target.relative),
-                target.key.clone(),
-            );
-        }
-    }
-    keys
-}
-
-fn require_clean_baseline(consumers: &ObservedConsumers) -> Result<(), DenyReason> {
-    match &consumers.baseline {
-        Some(BaselineStatus::ProvenClean) => Ok(()),
-        Some(BaselineStatus::Unknown(why)) => Err(DenyReason::UnknownBaseline(why.clone())),
-        None => Err(DenyReason::UnknownBaseline(String::from(
-            "pre-enrollment baseline is unknown",
-        ))),
-    }
-}
-
-fn observe_store(reservations: &Reservations) -> Result<Observed, PolicyOutcome> {
-    reservations
-        .observe()
-        .map_err(|e| PolicyOutcome::Deferred(map_retire_defer(e)))
 }
 
 fn check_shared_preconditions(
@@ -854,123 +920,29 @@ fn check_shared_preconditions(
     req: &SharedUseRequest,
     all_uses: &[Binding],
 ) -> Result<(), PolicyOutcome> {
+    if req.attempt_id.is_empty() || req.launch_id.is_empty() {
+        return Err(PolicyOutcome::Denied(DenyReason::InvalidTarget(
+            String::from("shared use requires non-empty attempt_id and launch_id"),
+        )));
+    }
     if let Some(op) = plan.overlapping_pending.first() {
         return Err(PolicyOutcome::Deferred(DeferReason::PendingHandoff(
             op.operation.clone(),
         )));
     }
+    for binding in all_uses {
+        if !binding.evidence.is_empty()
+            && let Ok(ev) = AttemptEvidence::decode(&binding.evidence)
+            && ev.launch_id == req.launch_id
+        {
+            return Err(PolicyOutcome::Deferred(DeferReason::AmbiguousBinding(
+                format!(
+                    "launch {} is already bound to live attempt {}",
+                    req.launch_id, binding.attempt
+                ),
+            )));
+        }
+    }
     let target_paths = check_route_union_paths(&plan.targets);
     check_route_union(&req.subject, &target_paths, all_uses)
-}
-
-fn check_acquired_generations(
-    targets: &[ResolvedTarget],
-    acquired: &[ReservedPath],
-) -> Result<(), PolicyOutcome> {
-    for target in targets {
-        let Some(expected) = target.expected_generation else {
-            continue;
-        };
-        let Some(root_str) = target.out_power.root().to_str() else {
-            continue;
-        };
-        if let Some(found) = acquired
-            .iter()
-            .find(|p| p.root == root_str && p.relative == target.relative)
-            && found.generation != expected
-        {
-            return Err(PolicyOutcome::Denied(DenyReason::GenerationMismatch {
-                path: target.full_path.display().to_string(),
-                expected,
-                actual: found.generation,
-            }));
-        }
-    }
-    Ok(())
-}
-
-fn add_subject_seat(subject: &Subject, seats: &mut BTreeSet<SeatId>) -> Result<(), PolicyOutcome> {
-    match subject {
-        Subject::Seat(raw) => {
-            let sid = super::disk::canonical_seat_id(raw).ok_or_else(|| {
-                PolicyOutcome::Denied(DenyReason::InvalidSeatSpelling(format!(
-                    "noncanonical subject seat {raw:?}"
-                )))
-            })?;
-            seats.insert(sid);
-            Ok(())
-        }
-        Subject::Publisher(_) => Ok(()),
-    }
-}
-
-fn first_outstanding(plan: &CoveragePlan) -> Option<DeferReason> {
-    plan.consumers.iter().find_map(|c| match &c.status {
-        UserStatus::PotentialGated => None,
-        UserStatus::Outstanding(reason) => Some(reason.clone()),
-    })
-}
-
-fn unwind_shared(reservations: &Reservations, guard: CacheUse, token: ActivePathToken) {
-    if let Ok(seen) = reservations.observe() {
-        drop(guard.finish(&seen));
-    }
-    drop(token);
-}
-
-fn unwind_handoff(reservations: &Reservations, handoff: Handoff, token: ActivePathToken) {
-    if let Ok(seen) = reservations.observe() {
-        drop(handoff.resolve(&seen, Outcome::Aborted));
-    }
-    drop(token);
-}
-
-fn finish_handoff(
-    reservations: &Reservations,
-    handoff: Handoff,
-    token: ActivePathToken,
-    action: HandoffAction,
-) -> Result<(), DeferReason> {
-    let res = match action {
-        HandoffAction::Abort => {
-            let seen = reservations.observe().map_err(map_retire_defer)?;
-            handoff
-                .resolve(&seen, Outcome::Aborted)
-                .map_err(map_retire_defer)
-        }
-        HandoffAction::Transfer => {
-            let seen = reservations.observe().map_err(map_retire_defer)?;
-            handoff
-                .resolve(&seen, Outcome::Transferred)
-                .map_err(map_retire_defer)
-        }
-        HandoffAction::LeavePending => {
-            drop(handoff);
-            Ok(())
-        }
-    };
-    drop(token);
-    res
-}
-
-fn map_enroll_error<T>(err: RetireError) -> PolicyDecision<T> {
-    match err {
-        RetireError::Invalid(msg) | RetireError::Rejected(msg) => {
-            PolicyDecision::Denied(DenyReason::RetireRejected(msg.to_owned()))
-        }
-        other @ (RetireError::Deferred(_) | RetireError::Conflict(_) | RetireError::Io(_)) => {
-            PolicyDecision::Deferred(map_retire_defer(other))
-        }
-    }
-}
-
-fn map_acquire_error(err: RetireError) -> PolicyOutcome {
-    match err {
-        RetireError::Invalid(msg) | RetireError::Rejected(msg) => {
-            PolicyOutcome::Denied(DenyReason::RetireRejected(msg.to_owned()))
-        }
-        other @ (RetireError::Deferred(_) | RetireError::Conflict(_) | RetireError::Io(_)) => {
-            PolicyOutcome::Deferred(map_retire_defer(other))
-        }
-    }
 }

@@ -6,11 +6,14 @@ mod tests {
     };
     use super::super::{
         BaselineStatus, Confinement, DeferReason, DenyReason, ExitProof, HandoffAction,
-        HandoffRequest, Mediation, PluginAccess, PolicyDecision, PublisherEntry,
-        PublisherParticipation, StaticObserver, TargetSpec, WorkerOutput,
+        HandoffRequest, Mediation, ObservedConsumers, PluginAccess, PolicyDecision, PolicyObserver,
+        PublisherEntry, PublisherParticipation, StaticObserver, TargetSpec, WorkerOutput,
     };
     use std::collections::{BTreeMap, BTreeSet};
-    use std::path::Path;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use telar_core::protocol::FilesGrantMode;
     use telar_powers::files::Reservations;
 
@@ -34,9 +37,7 @@ mod tests {
             "launch-old-prof",
         );
         let old_permit = expect_admitted(fx.policy(Some(&res)).try_shared_use(&old_req, &obs));
-        old_permit
-            .associate(&old_permit.evidence_for(&old_req))
-            .unwrap();
+        old_permit.associate().unwrap();
         drop(old_permit);
 
         fx.seating.roles.get_mut("worker").unwrap().profiles = vec![ProfileConfig {
@@ -85,6 +86,7 @@ mod tests {
         cleared
             .exit_proofs
             .push(ExitProof::GroupAndDescriptorsExited {
+                attempt_id: String::from("att-old-prof"),
                 launch_id: String::from("launch-old-prof"),
                 paths: BTreeSet::from([(fx.root_str("cache"), String::from("telar/shared"))]),
             });
@@ -113,7 +115,7 @@ mod tests {
             "l-rev",
         );
         let permit = expect_admitted(fx.policy(Some(&res)).try_shared_use(&sreq, &obs));
-        permit.associate(&permit.evidence_for(&sreq)).unwrap();
+        permit.associate().unwrap();
         drop(permit);
 
         let saved_grants = fx.roster.grants.clone();
@@ -156,6 +158,7 @@ mod tests {
         clear_obs
             .exit_proofs
             .push(ExitProof::GroupAndDescriptorsExited {
+                attempt_id: String::from("att-rev"),
                 launch_id: String::from("l-rev"),
                 paths: BTreeSet::from([(fx.root_str("cache"), String::from("telar/shared"))]),
             });
@@ -411,5 +414,95 @@ mod tests {
             PolicyDecision::Denied(DenyReason::UnmediatedHostOverlap(_))
         ));
         fx.roots.granted = saved_granted;
+    }
+
+    #[test]
+    fn worker_output_case_mismatch_and_symlink_escape_denied_while_real_child_admitted() {
+        let fx = Fixture::new(
+            "cache-use-physical-containment",
+            &[decl_shared("telar/shared")],
+        );
+        let dir = fx.create_tagged_dir("cache", "telar/shared");
+        let outside = fx.home.state_dir.join("outside-escape");
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, dir.join("escape")).unwrap();
+        let (res, _anchor) = fx.enroll_clean(&[target("telar/shared")]);
+        let obs = StaticObserver(clean_consumers());
+
+        let mut good = handoff_req(vec![target("telar/shared")], "op-real-child");
+        good.worker_outputs.push(WorkerOutput {
+            label: String::from("CARGO_TARGET_DIR"),
+            path: dir.join("debug"),
+        });
+        assert!(matches!(
+            fx.policy(Some(&res))
+                .with_exclusive_handoff(&good, &obs, |_| (HandoffAction::Abort, ())),
+            PolicyDecision::Admitted(())
+        ));
+
+        let mut wrong_case = handoff_req(vec![target("telar/shared")], "op-case-alias");
+        wrong_case.worker_outputs.push(WorkerOutput {
+            label: String::from("CARGO_TARGET_DIR"),
+            path: fx.roots.granted.join("cache/telar/SHARED/debug"),
+        });
+        assert!(matches!(
+            fx.policy(Some(&res))
+                .with_exclusive_handoff(&wrong_case, &obs, |_| (HandoffAction::Abort, ())),
+            PolicyDecision::Denied(DenyReason::UncoveredWorkerOutput(_))
+        ));
+
+        for escaped in [dir.join("escape"), dir.join("escape/sub")] {
+            let mut sym_req = handoff_req(vec![target("telar/shared")], "op-symlink-escape");
+            sym_req.worker_outputs.push(WorkerOutput {
+                label: String::from("CARGO_TARGET_DIR"),
+                path: escaped,
+            });
+            assert!(matches!(
+                fx.policy(Some(&res))
+                    .with_exclusive_handoff(&sym_req, &obs, |_| (HandoffAction::Abort, ())),
+                PolicyDecision::Denied(DenyReason::UncoveredWorkerOutput(_))
+            ));
+        }
+
+        assert_symlink_swap_caught_under_protection(&fx, &res, &dir, &outside);
+    }
+
+    fn assert_symlink_swap_caught_under_protection(
+        fx: &Fixture,
+        res: &Reservations,
+        dir: &Path,
+        outside: &Path,
+    ) {
+        struct SwapObserver {
+            calls: AtomicUsize,
+            link_path: PathBuf,
+            outside: PathBuf,
+        }
+        impl PolicyObserver for SwapObserver {
+            fn snapshot(&self) -> Result<ObservedConsumers, DeferReason> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 2 && !self.link_path.exists() {
+                    symlink(&self.outside, &self.link_path).unwrap();
+                }
+                Ok(clean_consumers())
+            }
+        }
+        let link_path = dir.join("late-sub");
+        let swap_obs = SwapObserver {
+            calls: AtomicUsize::new(0),
+            link_path: link_path.clone(),
+            outside: outside.to_path_buf(),
+        };
+        let mut late_req = handoff_req(vec![target("telar/shared")], "op-late-symlink");
+        late_req.worker_outputs.push(WorkerOutput {
+            label: String::from("CARGO_TARGET_DIR"),
+            path: link_path.join("debug"),
+        });
+        assert!(matches!(
+            fx.policy(Some(res))
+                .with_exclusive_handoff(&late_req, &swap_obs, |_| (HandoffAction::Abort, ())),
+            PolicyDecision::Denied(DenyReason::UncoveredWorkerOutput(_))
+        ));
+        assert_eq!(res.observe().unwrap().pending(), []);
     }
 }

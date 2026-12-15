@@ -2,13 +2,17 @@
 mod tests {
     use super::super::super::home::files_for_dir;
     use super::super::super::seat_state::{guard_seat, guard_seat_in};
+    use super::super::super::turn_pool::TurnPool;
     use super::super::fixture_test::fixture::{
         Fixture, clean_consumers, decl_shared, expect_admitted, handoff_req, observe_count,
         shared_req, target,
     };
+    use super::super::guard::ActivePathToken;
     use super::super::{
-        DeferReason, DenyReason, HandoffAction, PendingResolution, PolicyDecision, StaticObserver,
+        CachePolicy, DeferReason, DenyReason, HandoffAction, ObservedConsumers, PendingResolution,
+        PolicyDecision, PolicyObserver, SharedUsePermit, StaticObserver,
     };
+    use core::marker::PhantomData;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
@@ -336,12 +340,7 @@ mod tests {
         })
     }
 
-    fn bump_on(
-        counter: &AtomicUsize,
-        at: usize,
-        s1: &str,
-        s2: &str,
-    ) -> super::super::ObservedConsumers {
+    fn bump_on(counter: &AtomicUsize, at: usize, s1: &str, s2: &str) -> ObservedConsumers {
         let n = counter.fetch_add(1, Ordering::SeqCst);
         let mut c = clean_consumers();
         c.extra_route_seats.insert(s1.to_owned());
@@ -350,5 +349,276 @@ mod tests {
             c.extra_route_seats.insert(s2.to_owned());
         }
         c
+    }
+
+    #[test]
+    fn intervening_disjoint_commit_with_same_observer_revision_unwinds_shared_and_handoff() {
+        let mut fx = Fixture::new(
+            "cache-use-intervening-rev",
+            &[decl_shared("telar/shared"), decl_shared("telar/other")],
+        );
+        let s1 = fx.add_active_seat();
+        fx.create_tagged_dir("cache", "telar/shared");
+        fx.create_tagged_dir("cache", "telar/other");
+        let (res, _anchor) = fx.enroll_clean(&[target("telar/shared"), target("telar/other")]);
+        let other_key = fx.declarations[1].key();
+
+        let obs_shared = make_intervening_observer(
+            res.clone(),
+            fx.roots.granted.join("cache"),
+            other_key.clone(),
+            2,
+            "att-intervene-s",
+        );
+        let sreq = shared_req(
+            vec![target("telar/shared")],
+            s1.as_str(),
+            "att-raced-s",
+            "l-raced-s",
+        );
+        assert!(matches!(
+            fx.policy(Some(&res)).try_shared_use(&sreq, &obs_shared),
+            PolicyDecision::Deferred(DeferReason::StaleObservation(_))
+        ));
+        assert_eq!(res.observe().unwrap().uses(), []);
+
+        let obs_handoff = make_intervening_observer(
+            res.clone(),
+            fx.roots.granted.join("cache"),
+            other_key,
+            2,
+            "att-intervene-h",
+        );
+        let hreq = handoff_req(vec![target("telar/shared")], "op-raced-h");
+        assert!(matches!(
+            fx.policy(Some(&res))
+                .with_exclusive_handoff(&hreq, &obs_handoff, |_| (HandoffAction::Abort, ())),
+            PolicyDecision::Deferred(DeferReason::StaleObservation(_))
+        ));
+        assert_eq!(res.observe().unwrap().pending(), []);
+    }
+
+    struct InterveningCommitObserver {
+        calls: AtomicUsize,
+        trigger_at: usize,
+        res: Reservations,
+        cache_dir: PathBuf,
+        other_key: String,
+        attempt_id: String,
+    }
+
+    impl PolicyObserver for InterveningCommitObserver {
+        fn snapshot(&self) -> Result<ObservedConsumers, DeferReason> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == self.trigger_at {
+                run_disjoint_commit_on_other_thread(
+                    self.res.clone(),
+                    self.cache_dir.clone(),
+                    self.other_key.clone(),
+                    self.attempt_id.clone(),
+                );
+            }
+            Ok(clean_consumers())
+        }
+    }
+
+    fn make_intervening_observer(
+        res: Reservations,
+        cache_dir: PathBuf,
+        other_key: String,
+        trigger_at: usize,
+        attempt_id: &str,
+    ) -> InterveningCommitObserver {
+        InterveningCommitObserver {
+            calls: AtomicUsize::new(0),
+            trigger_at,
+            res,
+            cache_dir,
+            other_key,
+            attempt_id: attempt_id.to_owned(),
+        }
+    }
+
+    fn run_disjoint_commit_on_other_thread(
+        res: Reservations,
+        cache_dir: PathBuf,
+        other_key: String,
+        attempt_id: String,
+    ) {
+        let done = Arc::new(Barrier::new(2));
+        let bg = Arc::clone(&done);
+        let handle = thread::spawn(move || {
+            let out = files_for_dir(&cache_dir).unwrap();
+            let items = vec![Reserve {
+                out,
+                key: other_key,
+                relative: String::from("telar/other"),
+            }];
+            let attempt = Attempt {
+                seat: String::from("publisher:other"),
+                purpose: String::from("bg-disjoint"),
+                id: attempt_id,
+            };
+            let guard = res.try_use(&items, &attempt).unwrap();
+            let seen = res.observe().unwrap();
+            guard.finish(&seen).unwrap();
+            bg.wait();
+        });
+        done.wait();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn shared_permit_is_non_send_and_cross_thread_release_reacquires_cleanly() {
+        trait NotSend {
+            fn is_send(&self) -> bool {
+                false
+            }
+        }
+        impl<T> NotSend for &T {}
+        struct SendProbe<T>(PhantomData<T>);
+        impl<T: Send> SendProbe<T> {
+            const fn is_send(&self) -> bool {
+                true
+            }
+        }
+        trait NotSync {
+            fn is_sync(&self) -> bool {
+                false
+            }
+        }
+        impl<T> NotSync for &T {}
+        struct SyncProbe<T>(PhantomData<T>);
+        impl<T: Sync> SyncProbe<T> {
+            const fn is_sync(&self) -> bool {
+                true
+            }
+        }
+        assert!((&SendProbe::<String>(PhantomData)).is_send());
+        assert!(!(&SendProbe::<ActivePathToken>(PhantomData)).is_send());
+        assert!(!(&SendProbe::<SharedUsePermit>(PhantomData)).is_send());
+        assert!((&SyncProbe::<String>(PhantomData)).is_sync());
+        assert!(!(&SyncProbe::<ActivePathToken>(PhantomData)).is_sync());
+        assert!(!(&SyncProbe::<SharedUsePermit>(PhantomData)).is_sync());
+        assert_cross_thread_independent_release_and_reacquire();
+    }
+
+    fn assert_cross_thread_independent_release_and_reacquire() {
+        let mut fx = Fixture::new(
+            "cache-use-cross-thread-release",
+            &[decl_shared("telar/shared"), decl_shared("telar/other")],
+        );
+        let s1 = fx.add_active_seat();
+        fx.create_tagged_dir("cache", "telar/shared");
+        fx.create_tagged_dir("cache", "telar/other");
+        let (res, anchor) = fx.enroll_clean(&[target("telar/shared"), target("telar/other")]);
+        let obs = StaticObserver(clean_consumers());
+
+        let (b1, b2, b3) = (
+            Arc::new(Barrier::new(2)),
+            Arc::new(Barrier::new(2)),
+            Arc::new(Barrier::new(2)),
+        );
+        let bg = spawn_thread_b_policy(
+            (&fx, anchor, s1.as_str().to_owned()),
+            (Arc::clone(&b1), Arc::clone(&b2), Arc::clone(&b3)),
+        );
+
+        let sreq = shared_req(
+            vec![target("telar/shared")],
+            s1.as_str(),
+            "att-ct-a",
+            "l-ct-a",
+        );
+        let permit_a = expect_admitted(fx.policy(Some(&res)).try_shared_use(&sreq, &obs));
+        let nested_req = shared_req(
+            vec![target("telar/other")],
+            s1.as_str(),
+            "att-ct-n",
+            "l-ct-n",
+        );
+        assert!(matches!(
+            fx.policy(Some(&res)).try_shared_use(&nested_req, &obs),
+            PolicyDecision::Denied(DenyReason::SeatUnderPathForbidden(_))
+        ));
+        b1.wait();
+        b2.wait();
+        permit_a.finish(&res).unwrap();
+        let hreq_a = handoff_req(vec![target("telar/shared")], "op-ct-a-reacquire");
+        assert!(matches!(
+            fx.policy(Some(&res))
+                .with_exclusive_handoff(&hreq_a, &obs, |_| (HandoffAction::Abort, ())),
+            PolicyDecision::Admitted(())
+        ));
+        b3.wait();
+        bg.join().unwrap();
+    }
+
+    fn reopen_thread_b_engine(
+        home: &super::super::super::home::InstallationHome,
+    ) -> telar_core::case::Engine<
+        telar_store::sqlite::SqliteTrailStore,
+        telar_core::world::ManualClock,
+    > {
+        let db = home
+            .share_files()
+            .unwrap()
+            .open_existing_sqlite("trail.sqlite")
+            .unwrap();
+        let store = telar_store::sqlite::SqliteTrailStore::open_granted(db).unwrap();
+        telar_core::case::Engine::open_existing(
+            store,
+            telar_core::world::ManualClock::new(telar_core::world::TimestampMs::new(
+                1_797_069_600_000,
+            )),
+            super::super::super::default_validators(),
+            (Box::new(super::super::super::default_evaluators()), |_| {
+                Ok(None)
+            }),
+        )
+        .unwrap()
+    }
+
+    fn spawn_thread_b_policy(
+        (fx, anchor, seat): (&Fixture, telar_powers::files::Anchor, String),
+        (b1, b2, b3): (Arc<Barrier>, Arc<Barrier>, Arc<Barrier>),
+    ) -> thread::JoinHandle<()> {
+        let (home_b, roots_b) = (fx.home.clone(), fx.roots.clone());
+        let (roster_b, seating_b) = (fx.roster.clone(), fx.seating.clone());
+        let (shared_b, decls_b) = (fx.shared_caches.clone(), fx.declarations.clone());
+        thread::spawn(move || {
+            let engine = reopen_thread_b_engine(&home_b);
+            let pool = TurnPool::default();
+            let res_b = CachePolicy::reopen(&home_b, &anchor).unwrap();
+            let policy = CachePolicy {
+                instance: "demo",
+                roster: &roster_b,
+                seating: &seating_b,
+                shared_caches: &shared_b,
+                declarations: &decls_b,
+                roots: &roots_b,
+                engine: &engine,
+                home: &home_b,
+                pool: &pool,
+                reservations: Some(&res_b),
+            };
+            let obs = StaticObserver(clean_consumers());
+            b1.wait();
+            let req_b = shared_req(vec![target("telar/other")], &seat, "att-ct-b", "l-ct-b");
+            let permit_b = expect_admitted(policy.try_shared_use(&req_b, &obs));
+            permit_b.finish(&res_b).unwrap();
+            let hreq_other = handoff_req(vec![target("telar/other")], "op-ct-b-other");
+            assert!(matches!(
+                policy.with_exclusive_handoff(&hreq_other, &obs, |_| (HandoffAction::Abort, ())),
+                PolicyDecision::Admitted(())
+            ));
+            b2.wait();
+            b3.wait();
+            let hreq_shared = handoff_req(vec![target("telar/shared")], "op-ct-b-shared");
+            assert!(matches!(
+                policy.with_exclusive_handoff(&hreq_shared, &obs, |_| (HandoffAction::Abort, ())),
+                PolicyDecision::Admitted(())
+            ));
+        })
     }
 }

@@ -29,6 +29,7 @@ impl AttemptEvidence {
         }
         Self {
             format: String::from(EVIDENCE_FORMAT),
+            attempt_id: req.attempt_id.clone(),
             subject: req.subject.clone(),
             purpose: req.purpose.clone(),
             launch_id: req.launch_id.clone(),
@@ -46,9 +47,12 @@ impl AttemptEvidence {
     pub(super) fn decode(raw: &str) -> Result<Self, DeferReason> {
         let parsed: Self = serde_json::from_str(raw)
             .map_err(|e| DeferReason::AmbiguousBinding(format!("invalid binding evidence: {e}")))?;
-        if parsed.format != EVIDENCE_FORMAT || parsed.launch_id.is_empty() {
+        if parsed.format != EVIDENCE_FORMAT
+            || parsed.attempt_id.is_empty()
+            || parsed.launch_id.is_empty()
+        {
             return Err(DeferReason::AmbiguousBinding(String::from(
-                "binding evidence has wrong format or missing launch_id",
+                "binding evidence has wrong format or missing attempt_id/launch_id",
             )));
         }
         Ok(parsed)
@@ -108,12 +112,18 @@ pub(super) fn reconcile_attempts_under_guards(
         if rows.is_empty() {
             continue;
         }
-        if verify_attempt_clearable(&rows, ctx).is_err() {
+        if verify_attempt_clearable(&rows, seen.uses(), ctx).is_err() {
             continue;
         }
+        let prev_rev = seen.revision();
         match reservations.clear(&seen, &attempt) {
             Ok(()) => {
                 seen = reservations.observe().map_err(map_retire_defer)?;
+                if Some(seen.revision()) != prev_rev.checked_add(1) {
+                    return Err(DeferReason::StaleObservation(String::from(
+                        "intervening reservation commit during attempt clearance",
+                    )));
+                }
             }
             Err(RetireError::Conflict(msg)) => {
                 return Err(DeferReason::StaleObservation(msg.to_owned()));
@@ -143,9 +153,15 @@ pub(super) fn resolve_explicit_pending(
                 resolution.operation
             )));
         }
+        let prev_rev = seen.revision();
         match reservations.resolve(&seen, &resolution.operation, resolution.outcome) {
             Ok(()) => {
                 seen = reservations.observe().map_err(map_retire_defer)?;
+                if Some(seen.revision()) != prev_rev.checked_add(1) {
+                    return Err(DeferReason::StaleObservation(String::from(
+                        "intervening reservation commit during pending handoff resolution",
+                    )));
+                }
             }
             Err(RetireError::Conflict(msg)) => {
                 return Err(DeferReason::StaleObservation(msg.to_owned()));
@@ -164,14 +180,40 @@ fn unique_attempt_ids(uses: &[Binding]) -> Vec<String> {
     set.into_iter().collect()
 }
 
-fn verify_attempt_clearable(rows: &[Binding], ctx: &ReconcileCtx<'_>) -> Result<(), DeferReason> {
+fn verify_attempt_clearable(
+    rows: &[Binding],
+    all_uses: &[Binding],
+    ctx: &ReconcileCtx<'_>,
+) -> Result<(), DeferReason> {
     let first = rows
         .first()
         .ok_or_else(|| DeferReason::AmbiguousBinding(String::from("empty attempt")))?;
     let evidence = parse_consistent_evidence(rows, first)?;
+    verify_unique_launch_binding(&evidence, first, all_uses)?;
     verify_subject_cleared(&evidence, ctx)?;
     verify_no_surviving_or_retained(&evidence, rows, ctx.consumers)?;
-    verify_positive_exit_proof(&evidence.launch_id, rows, ctx.consumers)
+    verify_positive_exit_proof(&evidence, rows, ctx.consumers)
+}
+
+fn verify_unique_launch_binding(
+    evidence: &AttemptEvidence,
+    first: &Binding,
+    all_uses: &[Binding],
+) -> Result<(), DeferReason> {
+    for other in all_uses {
+        if other.attempt == first.attempt || other.evidence.is_empty() {
+            continue;
+        }
+        if let Ok(other_ev) = AttemptEvidence::decode(&other.evidence)
+            && other_ev.launch_id == evidence.launch_id
+        {
+            return Err(DeferReason::AmbiguousBinding(format!(
+                "launch {} is claimed by both {} and {}",
+                evidence.launch_id, first.attempt, other.attempt
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn parse_consistent_evidence(
@@ -186,9 +228,16 @@ fn parse_consistent_evidence(
     }
     let evidence = AttemptEvidence::decode(&first.evidence)?;
     let expected_subject = subject_label(&evidence.subject);
+    if evidence.keys.len() != rows.len() || evidence.generations.len() != rows.len() {
+        return Err(DeferReason::AmbiguousBinding(format!(
+            "attempt {} evidence path count does not match bound rows",
+            first.attempt
+        )));
+    }
     for row in rows {
         let gkey = generation_key(&row.path.root, &row.path.relative);
         if row.evidence != first.evidence
+            || evidence.attempt_id != row.attempt
             || row.seat != expected_subject
             || row.purpose != evidence.purpose
             || row.grant != first.grant
@@ -269,27 +318,13 @@ fn verify_no_surviving_or_retained(
 }
 
 fn verify_positive_exit_proof(
-    launch_id: &str,
+    evidence: &AttemptEvidence,
     rows: &[Binding],
     consumers: &ObservedConsumers,
 ) -> Result<(), DeferReason> {
     let mut proven_paths = BTreeSet::new();
     for proof in &consumers.exit_proofs {
-        match proof {
-            ExitProof::NoSpawnProven {
-                launch_id: id,
-                paths,
-            }
-            | ExitProof::GroupAndDescriptorsExited {
-                launch_id: id,
-                paths,
-            } if id == launch_id => {
-                proven_paths.extend(paths.iter().cloned());
-            }
-            ExitProof::NoSpawnProven { .. }
-            | ExitProof::GroupAndDescriptorsExited { .. }
-            | ExitProof::UnverifiedSignal { .. } => {}
-        }
+        check_proof_identity(evidence, proof, &mut proven_paths)?;
     }
     let required: BTreeSet<(String, String)> = rows
         .iter()
@@ -299,10 +334,49 @@ fn verify_positive_exit_proof(
         Ok(())
     } else {
         Err(DeferReason::OutstandingUse {
-            attempt: rows.first().map_or_else(String::new, |r| r.attempt.clone()),
+            attempt: evidence.attempt_id.clone(),
             detail: String::from("incomplete positive exit proof across all attempt paths"),
         })
     }
+}
+
+fn check_proof_identity(
+    evidence: &AttemptEvidence,
+    proof: &ExitProof,
+    proven_paths: &mut BTreeSet<(String, String)>,
+) -> Result<(), DeferReason> {
+    let (att, launch, positive_paths) = match proof {
+        ExitProof::NoSpawnProven {
+            attempt_id,
+            launch_id,
+            paths,
+        }
+        | ExitProof::GroupAndDescriptorsExited {
+            attempt_id,
+            launch_id,
+            paths,
+        } => (attempt_id.as_str(), launch_id.as_str(), Some(paths)),
+        ExitProof::UnverifiedSignal {
+            attempt_id,
+            launch_id,
+            ..
+        } => (attempt_id.as_str(), launch_id.as_str(), None),
+    };
+    let same_attempt = att == evidence.attempt_id;
+    let same_launch = launch == evidence.launch_id;
+    if same_attempt != same_launch {
+        return Err(DeferReason::AmbiguousBinding(format!(
+            "exit proof ({att}, {launch}) conflicts with attempt ({}, {})",
+            evidence.attempt_id, evidence.launch_id
+        )));
+    }
+    if same_attempt
+        && same_launch
+        && let Some(paths) = positive_paths
+    {
+        proven_paths.extend(paths.iter().cloned());
+    }
+    Ok(())
 }
 
 pub(super) fn remaining_blocking_reason(

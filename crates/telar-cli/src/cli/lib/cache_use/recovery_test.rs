@@ -34,7 +34,7 @@ mod tests {
             fx.policy(Some(&res))
                 .try_shared_use(&sreq, &StaticObserver(clean_consumers())),
         );
-        permit.associate(&permit.evidence_for(&sreq)).unwrap();
+        permit.associate().unwrap();
         drop(permit);
         assert_partial_blocks_then_full_clears(&fx, &res);
     }
@@ -45,6 +45,7 @@ mod tests {
         partial
             .exit_proofs
             .push(ExitProof::GroupAndDescriptorsExited {
+                attempt_id: String::from("att-multi"),
                 launch_id: String::from("launch-multi"),
                 paths: BTreeSet::from([(root.clone(), String::from("telar/a"))]),
             });
@@ -66,6 +67,7 @@ mod tests {
 
         let mut full = clean_consumers();
         full.exit_proofs.push(ExitProof::GroupAndDescriptorsExited {
+            attempt_id: String::from("att-multi"),
             launch_id: String::from("launch-multi"),
             paths: BTreeSet::from([
                 (root.clone(), String::from("telar/a")),
@@ -95,7 +97,7 @@ mod tests {
             fx.policy(Some(&res))
                 .try_shared_use(&sreq, &StaticObserver(clean_consumers())),
         );
-        permit.associate(&permit.evidence_for(&sreq)).unwrap();
+        permit.associate().unwrap();
         drop(permit);
         drop(res);
 
@@ -105,6 +107,7 @@ mod tests {
         proof_only
             .exit_proofs
             .push(ExitProof::GroupAndDescriptorsExited {
+                attempt_id: String::from("att-r"),
                 launch_id: String::from("l-r"),
                 paths: BTreeSet::from([(fx.root_str("cache"), String::from("telar/shared"))]),
             });
@@ -175,7 +178,7 @@ mod tests {
             fx.policy(Some(&res))
                 .try_shared_use(&sreq, &StaticObserver(clean_consumers())),
         );
-        permit.associate(&permit.evidence_for(&sreq)).unwrap();
+        permit.associate().unwrap();
         drop(permit);
 
         let hreq = handoff_req(vec![target("telar/shared")], "op-weak");
@@ -193,6 +196,7 @@ mod tests {
         ] {
             let mut weak = clean_consumers();
             weak.exit_proofs.push(ExitProof::UnverifiedSignal {
+                attempt_id: String::from("att-w"),
                 launch_id: String::from("l-w"),
                 signal,
             });
@@ -223,6 +227,7 @@ mod tests {
         retained
             .exit_proofs
             .push(ExitProof::GroupAndDescriptorsExited {
+                attempt_id: String::from("att-w"),
                 launch_id: String::from("l-w"),
                 paths: BTreeSet::from([(root.clone(), String::from("telar/shared"))]),
             });
@@ -236,6 +241,7 @@ mod tests {
         ));
         let mut clear_obs = clean_consumers();
         clear_obs.exit_proofs.push(ExitProof::NoSpawnProven {
+            attempt_id: String::from("att-w"),
             launch_id: String::from("l-w"),
             paths: BTreeSet::from([(root, String::from("telar/shared"))]),
         });
@@ -247,5 +253,165 @@ mod tests {
                 )),
             PolicyDecision::Admitted(())
         ));
+    }
+
+    #[test]
+    fn exit_proof_bound_to_own_attempt_cannot_clear_different_live_attempt() {
+        let mut fx = Fixture::new(
+            "cache-use-attempt-bound-proof",
+            &[decl_shared("telar/a"), decl_shared("telar/b")],
+        );
+        let sid = fx.add_active_seat();
+        fx.create_tagged_dir("cache", "telar/a");
+        fx.create_tagged_dir("cache", "telar/b");
+        let (res, _anchor) = fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
+        let obs = StaticObserver(clean_consumers());
+
+        let req_a = shared_req(
+            vec![target("telar/a"), target("telar/b")],
+            sid.as_str(),
+            "att-a",
+            "launch-a",
+        );
+        let req_b = shared_req(
+            vec![target("telar/a"), target("telar/b")],
+            sid.as_str(),
+            "att-b",
+            "launch-b",
+        );
+        let permit_a = expect_admitted(fx.policy(Some(&res)).try_shared_use(&req_a, &obs));
+        assert_eq!(permit_a.evidence().attempt_id, "att-a");
+        assert_eq!(permit_a.evidence().launch_id, "launch-a");
+        permit_a.associate().unwrap();
+        let permit_b = expect_admitted(fx.policy(Some(&res)).try_shared_use(&req_b, &obs));
+        assert_eq!(permit_b.evidence().attempt_id, "att-b");
+        assert_eq!(permit_b.evidence().launch_id, "launch-b");
+        permit_b.associate().unwrap();
+        let reused_ev = serde_json::to_string(permit_a.evidence()).unwrap();
+        drop(permit_a);
+        drop(permit_b);
+
+        assert_cross_attempt_proof_blocked(&fx, &res, &reused_ev, sid.as_str());
+    }
+
+    fn assert_cross_attempt_proof_blocked(
+        fx: &Fixture,
+        res: &Reservations,
+        reused_ev: &str,
+        seat: &str,
+    ) {
+        let root = fx.root_str("cache");
+        let both = BTreeSet::from([
+            (root.clone(), String::from("telar/a")),
+            (root.clone(), String::from("telar/b")),
+        ]);
+        let mut only_a = clean_consumers();
+        only_a
+            .exit_proofs
+            .push(ExitProof::GroupAndDescriptorsExited {
+                attempt_id: String::from("att-a"),
+                launch_id: String::from("launch-a"),
+                paths: both.clone(),
+            });
+        for rel in ["telar/a", "telar/b"] {
+            let hreq = handoff_req(
+                vec![target(rel)],
+                &format!("op-a-only-{}", rel.replace('/', "-")),
+            );
+            assert!(matches!(
+                fx.policy(Some(res)).with_exclusive_handoff(
+                    &hreq,
+                    &StaticObserver(only_a.clone()),
+                    |_| (HandoffAction::Abort, ())
+                ),
+                PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
+            ));
+        }
+        assert_eq!(res.observe().unwrap().uses().len(), 2);
+
+        let mut forged_proof = clean_consumers();
+        forged_proof
+            .exit_proofs
+            .push(ExitProof::GroupAndDescriptorsExited {
+                attempt_id: String::from("att-b"),
+                launch_id: String::from("launch-a"),
+                paths: both.clone(),
+            });
+        let hreq_both = handoff_req(vec![target("telar/a"), target("telar/b")], "op-b-check");
+        assert!(matches!(
+            fx.policy(Some(res)).with_exclusive_handoff(
+                &hreq_both,
+                &StaticObserver(forged_proof),
+                |_| (HandoffAction::Abort, ())
+            ),
+            PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
+        ));
+        assert_eq!(res.observe().unwrap().uses().len(), 2);
+
+        assert_forged_evidence_row_and_final_clear(fx, res, (reused_ev, seat, &both), &hreq_both);
+    }
+
+    fn assert_forged_evidence_row_and_final_clear(
+        fx: &Fixture,
+        res: &Reservations,
+        (reused_ev, seat, both): (&str, &str, &BTreeSet<(String, String)>),
+        hreq_both: &HandoffRequest,
+    ) {
+        let mut own_b = clean_consumers();
+        own_b
+            .exit_proofs
+            .push(ExitProof::GroupAndDescriptorsExited {
+                attempt_id: String::from("att-b"),
+                launch_id: String::from("launch-b"),
+                paths: both.clone(),
+            });
+        assert!(matches!(
+            fx.policy(Some(res))
+                .with_exclusive_handoff(hreq_both, &StaticObserver(own_b), |_| (
+                    HandoffAction::Abort,
+                    ()
+                )),
+            PolicyDecision::Admitted(())
+        ));
+        assert_eq!(res.observe().unwrap().uses(), []);
+
+        let out =
+            super::super::super::home::files_for_dir(&fx.roots.granted.join("cache")).unwrap();
+        let raw_items = vec![telar_powers::files::Reserve {
+            out,
+            key: fx.declarations[0].key(),
+            relative: String::from("telar/a"),
+        }];
+        let forged = res
+            .try_use(
+                &raw_items,
+                &telar_powers::files::Attempt {
+                    seat: seat.to_owned(),
+                    purpose: String::from("worker"),
+                    id: String::from("att-forged"),
+                },
+            )
+            .unwrap();
+        forged.associate(reused_ev).unwrap();
+        drop(forged);
+
+        let mut proof_a = clean_consumers();
+        proof_a
+            .exit_proofs
+            .push(ExitProof::GroupAndDescriptorsExited {
+                attempt_id: String::from("att-a"),
+                launch_id: String::from("launch-a"),
+                paths: both.clone(),
+            });
+        let hreq_a = handoff_req(vec![target("telar/a")], "op-forged-check");
+        assert!(matches!(
+            fx.policy(Some(res))
+                .with_exclusive_handoff(&hreq_a, &StaticObserver(proof_a), |_| (
+                    HandoffAction::Abort,
+                    ()
+                )),
+            PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
+        ));
+        assert_eq!(res.observe().unwrap().uses().len(), 1);
     }
 }
