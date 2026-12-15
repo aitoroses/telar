@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use super::super::conversation_auth::{Binding, Credentials, Purpose, Transcript};
+    use super::super::conversation_budget::TurnBudget;
     use super::super::conversation_delivery::WriteBlock;
     use super::super::conversation_endpoint::{
         ConversationEndpoint, Page, Paged, SnapshotSource, Upserts,
@@ -271,23 +272,31 @@ mod tests {
     struct ScriptSource(Arc<Mutex<ScriptState>>);
 
     impl SnapshotSource for ScriptSource {
-        fn page(&mut self, _: &Binding, _: StreamOwner, _: &str, _: Option<&Value>) -> Paged {
+        fn page(
+            &mut self,
+            _: &Binding,
+            _: StreamOwner,
+            _: (&str, Option<&Value>),
+            _: &mut TurnBudget,
+        ) -> Paged {
             Paged::Ready(Page {
                 cursor: json!({ "epoch": "e-reg", "offset": 1 }),
                 items: vec![
                     json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "seed" }),
                 ],
                 complete: true,
+                encoded_line: None,
             })
         }
 
-        fn focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> Paged {
+        fn focus(&mut self, _: &Binding, _: StreamOwner, _: &str, _: &mut TurnBudget) -> Paged {
             Paged::Ready(Page {
                 cursor: json!({ "epoch": "e-foc", "offset": 1 }),
                 items: vec![
                     json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "focused" }),
                 ],
                 complete: true,
+                encoded_line: None,
             })
         }
 
@@ -296,6 +305,7 @@ mod tests {
             _: &Binding,
             _: StreamOwner,
             _: &str,
+            _: &mut TurnBudget,
         ) -> super::super::conversation_endpoint::WitnessStatus {
             let hook = self.0.lock().unwrap().prepare_hook.clone();
             hook.map_or(
@@ -315,7 +325,7 @@ mod tests {
             s.aborted = s.aborted.saturating_add(1);
         }
 
-        fn changes(&mut self, _: &Binding, _: StreamOwner) -> Option<Upserts> {
+        fn changes(&mut self, _: &Binding, _: StreamOwner, _: &mut TurnBudget) -> Option<Upserts> {
             let mut s = self.0.lock().unwrap();
             Some(s.upserts.drain(..).collect())
         }

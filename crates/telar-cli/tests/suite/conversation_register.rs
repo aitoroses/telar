@@ -5,7 +5,8 @@ mod tests {
     use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
     use telar_cli::cli::{
-        Binding, ConversationDriver, ConversationEndpoint, Page, Paged, SnapshotSource, StreamOwner,
+        Binding, ConversationDriver, ConversationEndpoint, Page, Paged, SnapshotSource,
+        StreamOwner, TurnBudget,
     };
     use telar_scratch::socket_dir;
 
@@ -74,6 +75,7 @@ mod tests {
             cursor: json!({ "epoch": "e1", "offset": i.checked_add(1).unwrap() }),
             items: vec![item(i)],
             complete,
+            encoded_line: None,
         };
         vec![page(0, false), page(1, true)]
     }
@@ -182,23 +184,36 @@ mod tests {
     }
 
     impl SnapshotSource for MultiPage {
-        fn page(&mut self, _: &Binding, _: StreamOwner, _: &str, _: Option<&Value>) -> Paged {
+        fn page(
+            &mut self,
+            _: &Binding,
+            _: StreamOwner,
+            _: (&str, Option<&Value>),
+            _: &mut TurnBudget,
+        ) -> Paged {
             let item = |i: u64| json!({ "id": format!("m{i}"), "order": i, "revision": 0, "role": "user", "text": format!("p{i}") });
             self.pages = vec![Page {
                 cursor: json!({ "epoch": "e2", "offset": 2 }),
                 items: vec![item(1)],
                 complete: true,
+                encoded_line: None,
             }];
             Paged::Ready(Page {
                 cursor: json!({ "epoch": "e2", "offset": 1 }),
                 items: vec![item(0)],
                 complete: false,
+                encoded_line: None,
             })
         }
-        fn next(&mut self, _: &Binding, _: StreamOwner, _: &Value) -> Paged {
+        fn next(&mut self, _: &Binding, _: StreamOwner, _: &Value, _: &mut TurnBudget) -> Paged {
             self.pages.pop().map_or(Paged::Unavailable, Paged::Ready)
         }
-        fn changes(&mut self, _: &Binding, _: StreamOwner) -> Option<Vec<(Value, Value)>> {
+        fn changes(
+            &mut self,
+            _: &Binding,
+            _: StreamOwner,
+            _: &mut TurnBudget,
+        ) -> Option<Vec<(Value, Value)>> {
             let mut n = self.polled.lock().unwrap();
             *n = n.saturating_add(1);
             drop(n);
@@ -383,7 +398,13 @@ mod tests {
     }
 
     impl SnapshotSource for ResumeSource {
-        fn page(&mut self, _: &Binding, _: StreamOwner, _: &str, from: Option<&Value>) -> Paged {
+        fn page(
+            &mut self,
+            _: &Binding,
+            _: StreamOwner,
+            (_, from): (&str, Option<&Value>),
+            _: &mut TurnBudget,
+        ) -> Paged {
             if let Some(c) = from
                 && !self.attached
                 && c["epoch"] == json!(format!("e{}", self.epoch))
@@ -396,6 +417,7 @@ mod tests {
                     cursor: json!({ "epoch": c["epoch"], "offset": offset }),
                     items,
                     complete: true,
+                    encoded_line: None,
                 });
             }
             self.epoch = self.epoch.saturating_add(1);
@@ -406,9 +428,15 @@ mod tests {
                     json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "hi" }),
                 ],
                 complete: true,
+                encoded_line: None,
             })
         }
-        fn changes(&mut self, _: &Binding, _: StreamOwner) -> Option<Vec<(Value, Value)>> {
+        fn changes(
+            &mut self,
+            _: &Binding,
+            _: StreamOwner,
+            _: &mut TurnBudget,
+        ) -> Option<Vec<(Value, Value)>> {
             let mut p = self.polled.lock().unwrap();
             *p = p.saturating_add(1);
             drop(p);

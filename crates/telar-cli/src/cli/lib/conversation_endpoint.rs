@@ -5,7 +5,7 @@ use super::conversation_auth::{
 use super::conversation_delivery::WriteBlock;
 use super::conversation_delivery::{
     ACCEPTS_PER_TURN, FOCUS_MS, FRAMES_PER_TURN, FlushOutcome, HANDSHAKE_MS, LINE_MS,
-    MAX_HANDSHAKES, MAX_PEERS, OUT_BYTES, Peer, WitnessMode, deliver_peer,
+    MAX_HANDSHAKES, MAX_PEERS, Peer, WitnessMode, deliver_peer, stream_peer,
 };
 use super::conversation_focus::{run_ack, step_focus_ack_verify, step_focus_pending};
 use super::conversation_host::{Authority, ConversationDriver};
@@ -17,7 +17,7 @@ use super::conversation_lifecycle::{
 };
 #[cfg(test)]
 use super::conversation_lifecycle::{DeliverySeamHook, DeliverySeamPoint, SeamKind};
-use super::conversation_wire::{Decoder, Direction};
+use super::conversation_wire::Decoder;
 use super::home::files_for_dir;
 use core::time::Duration;
 use core::{fmt, mem};
@@ -31,6 +31,15 @@ use telar_powers::files::{UnixEndpoint, UnixPeer};
 pub(super) use super::conversation_lifecycle::Upserts;
 pub use super::conversation_lifecycle::{Page, Paged, SnapshotSource, WitnessStatus};
 
+type PageStepTarget<'a> = (
+    &'a Binding,
+    StreamOwner,
+    u64,
+    &'a str,
+    PageKind,
+    Option<i64>,
+);
+
 pub struct ConversationEndpoint {
     pub(super) io: UnixEndpoint,
     pub(super) creds: Credentials,
@@ -43,7 +52,6 @@ pub struct ConversationEndpoint {
     pub(super) next_id: u64,
     pub(super) next_owner: u64,
     pub(super) rr_next: u64,
-    pub(super) turn_seq: u64,
     pub(super) counters: EndpointCounters,
     pub(super) held: Arc<()>,
     #[cfg(test)]
@@ -75,7 +83,6 @@ impl ConversationEndpoint {
             next_id: 0,
             next_owner: 0,
             rr_next: 0,
-            turn_seq: 0,
             counters: EndpointCounters::default(),
             held: Arc::new(()),
             #[cfg(test)]
@@ -286,6 +293,8 @@ impl ConversationEndpoint {
             self.source.abort_focus(&binding, owner, &req);
         }
         c.phase = ClientPhase::Unregistered;
+        c.pending_upserts.clear();
+        c.upsert_encoder = None;
         peer.discard_non_control_or_cut();
         self.source.release(&binding, owner);
     }
@@ -445,6 +454,7 @@ impl ConversationEndpoint {
         peer: &mut Peer,
         (op_id, request, kind): (u64, &str, PageKind),
         page: Page,
+        deadline: i64,
     ) {
         let Some((binding, _owner)) = peer
             .stage
@@ -453,14 +463,22 @@ impl ConversationEndpoint {
         else {
             return;
         };
-        let body = json!({
-            "requestId": request,
-            "cursor": page.cursor,
-            "items": page.items,
-            "complete": page.complete
-        });
-        let Some(line) = self.decoder.encode(&binding, "snapshot", &body) else {
-            return self.gap(peer, request);
+        let line = if let Some(pre_encoded) = page.encoded_line {
+            if !self.decoder.validate_outbound(&pre_encoded, &binding) {
+                return self.gap(peer, request);
+            }
+            pre_encoded
+        } else {
+            let body = json!({
+                "requestId": request,
+                "cursor": page.cursor,
+                "items": page.items,
+                "complete": page.complete
+            });
+            let Some(encoded) = self.decoder.encode(&binding, "snapshot", &body) else {
+                return self.gap(peer, request);
+            };
+            encoded
         };
         let focus = (kind == PageKind::Focus).then(|| (op_id, request.to_owned()));
         let Some(tag) = peer.client_frame_tag(Some(request.to_owned()), focus, WitnessMode::Check)
@@ -478,7 +496,7 @@ impl ConversationEndpoint {
             }
             None
         };
-        apply_offered_page(peer, (op_id, request, kind), page.cursor, end);
+        apply_offered_page(peer, (op_id, request, kind), page.cursor, end, deadline);
     }
 
     pub(super) fn gap(&mut self, peer: &mut Peer, request: &str) {
@@ -510,7 +528,7 @@ impl ConversationEndpoint {
             return;
         };
         let binding = c.binding.clone();
-        let frame = match self.decoder.decode(line, &binding, Direction::ClientToHost) {
+        let frame = match self.decoder.decode(line, &binding) {
             Ok(frame) => frame,
             Err(code) => return self.malformed(id, peer, &code),
         };
@@ -618,9 +636,17 @@ impl ConversationEndpoint {
             self.gap(peer, &request);
             return 1;
         }
-        let first = match self.source.page(&binding, owner, &request, cursor.as_ref()) {
+        let first = match self.source.page(
+            &binding,
+            owner,
+            (&request, cursor.as_ref()),
+            &mut peer.budget,
+        ) {
             Paged::Pending if clock.now_utc_ms().as_i64() <= deadline => {
-                return usize::from(self.source.has_pending_work(&binding, owner));
+                let busy = self.source.has_pending_work(&binding, owner)
+                    || !peer.budget.can_read_and_hash()
+                    || peer.budget.encode_rem() == 0;
+                return usize::from(busy);
             }
             Paged::Ready(first) if clock.now_utc_ms().as_i64() <= deadline => first,
             Paged::Ready(_) | Paged::Pending | Paged::Unavailable => {
@@ -634,7 +660,7 @@ impl ConversationEndpoint {
             self.release_peer(peer);
             return 1;
         }
-        self.offer(peer, (0, &request, PageKind::Register), first);
+        self.offer(peer, (0, &request, PageKind::Register), first, deadline);
         1
     }
 
@@ -728,74 +754,55 @@ impl ConversationEndpoint {
                 request,
                 cursor,
                 kind,
-            } => self.step_page(id, peer, (&binding, owner, op_id, &request, kind), &cursor),
+                deadline,
+            } => self.step_page(
+                (id, clock),
+                peer,
+                (&binding, owner, op_id, &request, kind, deadline),
+                &cursor,
+            ),
             StepAction::Stream {
                 binding,
                 owner,
                 request,
-            } => self.stream(peer, &binding, owner, &request),
+            } => stream_peer(self, peer, &binding, owner, &request),
         }
     }
 
     fn step_page(
         &mut self,
-        client_id: u64,
+        (client_id, clock): (u64, &dyn Clock),
         peer: &mut Peer,
-        (binding, owner, op_id, request, kind): (&Binding, StreamOwner, u64, &str, PageKind),
+        (binding, owner, op_id, request, kind, deadline): PageStepTarget<'_>,
         cursor: &Value,
     ) -> usize {
-        match self.source.next(binding, owner, cursor) {
-            Paged::Ready(p) if p.cursor.get("epoch") == cursor.get("epoch") => {
+        if let Some(dl) = deadline
+            && clock.now_utc_ms().as_i64() > dl
+        {
+            self.gap(peer, request);
+            return 1;
+        }
+        match self.source.next(binding, owner, cursor, &mut peer.budget) {
+            Paged::Pending if deadline.is_none_or(|dl| clock.now_utc_ms().as_i64() <= dl) => 1,
+            Paged::Ready(p)
+                if p.cursor.get("epoch") == cursor.get("epoch")
+                    && deadline.is_none_or(|dl| clock.now_utc_ms().as_i64() <= dl) =>
+            {
                 if !self.peer_authorized(peer) {
                     self.invalidate_removed(client_id, peer);
                     return 1;
                 }
-                self.offer(peer, (op_id, request, kind), p);
+                self.offer(peer, (op_id, request, kind), p, deadline.unwrap_or(0));
+                1
             }
             Paged::Ready(_) | Paged::Pending | Paged::Unavailable => {
                 if kind == PageKind::Focus {
                     self.retire_client_on_loss(client_id, peer);
                 }
                 self.gap(peer, request);
+                1
             }
         }
-        1
-    }
-
-    fn stream(
-        &mut self,
-        peer: &mut Peer,
-        binding: &Binding,
-        owner: StreamOwner,
-        request: &str,
-    ) -> usize {
-        if peer.out_len() >= OUT_BYTES / 2 {
-            return 0;
-        }
-        let Some(upserts) = self.source.changes(binding, owner) else {
-            self.gap(peer, request);
-            return 1;
-        };
-        if !self.peer_authorized(peer) {
-            peer.clear_out();
-            peer.dead = true;
-            self.release_peer(peer);
-            return 1;
-        }
-        let count = upserts.len();
-        for (cursor, item) in upserts {
-            let body = json!({ "cursor": cursor, "item": item });
-            let fit = |l: &String| peer.out_len().saturating_add(l.len()) < OUT_BYTES;
-            let Some(line) = self.decoder.encode(binding, "upsert", &body).filter(fit) else {
-                self.gap(peer, request);
-                break;
-            };
-            let Some(tag) = peer.client_frame_tag(None, None, WitnessMode::Check) else {
-                break;
-            };
-            let _ = peer.queue_owned(&line, tag);
-        }
-        count.max(usize::from(self.source.has_pending_work(binding, owner)))
     }
 
     fn expire(&mut self, clock: &dyn Clock) {
@@ -920,7 +927,9 @@ impl ConversationDriver for ConversationEndpoint {
     }
 
     fn turn_clock(&mut self, clock: &dyn Clock) -> usize {
-        self.turn_seq = self.turn_seq.wrapping_add(1).max(1);
+        for peer in self.peers.values_mut() {
+            peer.budget.reset();
+        }
         self.invalidate_stale_peers();
         let mut work = self.accept(clock);
         self.expire(clock);

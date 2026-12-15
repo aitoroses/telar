@@ -752,7 +752,7 @@ fn create_granted_roots(config: &HostConfig, granted: &Path) -> Result<(), Strin
 }
 
 pub(super) struct InstallationWorld {
-    transport: Option<JsTransport>,
+    pub(super) transport: Option<JsTransport>,
     pool: Option<Arc<super::js_transport::JsPool>>,
     bridge: Arc<GrantedProcess<HostProcess>>,
     files_bridge: Arc<GrantedJsFilesBridge>,

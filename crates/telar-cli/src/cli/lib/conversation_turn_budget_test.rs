@@ -1,6 +1,7 @@
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::conversation_auth::Binding;
+    use super::super::conversation_budget::TurnBudget;
     use super::super::conversation_endpoint::{
         ConversationEndpoint, Paged, SnapshotSource, Upserts, WitnessStatus,
     };
@@ -83,18 +84,30 @@ pub(super) mod tests {
             &mut self,
             binding: &Binding,
             owner: StreamOwner,
-            request: &str,
-            from: Option<&Value>,
+            request: (&str, Option<&Value>),
+            budget: &mut TurnBudget,
         ) -> Paged {
-            self.record(&binding.seat, |h| h.page(binding, owner, request, from))
+            self.record(&binding.seat, |h| h.page(binding, owner, request, budget))
         }
 
-        fn focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> Paged {
-            self.record(&binding.seat, |h| h.focus(binding, owner, request))
+        fn focus(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            request: &str,
+            budget: &mut TurnBudget,
+        ) -> Paged {
+            self.record(&binding.seat, |h| h.focus(binding, owner, request, budget))
         }
 
-        fn next(&mut self, binding: &Binding, owner: StreamOwner, from: &Value) -> Paged {
-            self.record(&binding.seat, |h| h.next(binding, owner, from))
+        fn next(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            from: &Value,
+            budget: &mut TurnBudget,
+        ) -> Paged {
+            self.record(&binding.seat, |h| h.next(binding, owner, from, budget))
         }
 
         fn prepare_focus_commit(
@@ -102,9 +115,10 @@ pub(super) mod tests {
             binding: &Binding,
             owner: StreamOwner,
             request: &str,
+            budget: &mut TurnBudget,
         ) -> WitnessStatus {
             self.record(&binding.seat, |h| {
-                h.prepare_focus_commit(binding, owner, request)
+                h.prepare_focus_commit(binding, owner, request, budget)
             })
         }
 
@@ -126,8 +140,13 @@ pub(super) mod tests {
             self.hist.lock().unwrap().cleanup_displaced();
         }
 
-        fn changes(&mut self, binding: &Binding, owner: StreamOwner) -> Option<Upserts> {
-            self.record(&binding.seat, |h| h.changes(binding, owner))
+        fn changes(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            budget: &mut TurnBudget,
+        ) -> Option<Upserts> {
+            self.record(&binding.seat, |h| h.changes(binding, owner, budget))
         }
 
         fn has_pending_work(&self, binding: &Binding, owner: StreamOwner) -> bool {
@@ -139,9 +158,10 @@ pub(super) mod tests {
             binding: &Binding,
             owner: StreamOwner,
             focus_req: Option<&str>,
+            budget: &mut TurnBudget,
         ) -> WitnessStatus {
             self.record(&binding.seat, |h| {
-                h.revalidate_before_send(binding, owner, focus_req)
+                h.revalidate_before_send(binding, owner, focus_req, budget)
             })
         }
 

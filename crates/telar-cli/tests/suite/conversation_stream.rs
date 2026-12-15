@@ -14,7 +14,7 @@ mod stream_and_focus_traces {
     use std::sync::{Arc, Mutex, mpsc};
     use telar_cli::cli::{
         Binding, ConversationDriver, ConversationEndpoint, ConversationService, Page, Paged,
-        SnapshotSource, StreamOwner,
+        SnapshotSource, StreamOwner, TurnBudget,
     };
     use telar_core::world::{Clock, ManualClock, TimestampMs};
     use telar_scratch::socket_dir;
@@ -226,17 +226,24 @@ mod stream_and_focus_traces {
     struct FocusOrderSource(Arc<Mutex<FocusOrderState>>);
 
     impl SnapshotSource for FocusOrderSource {
-        fn page(&mut self, _: &Binding, _: StreamOwner, _: &str, _: Option<&Value>) -> Paged {
+        fn page(
+            &mut self,
+            _: &Binding,
+            _: StreamOwner,
+            _: (&str, Option<&Value>),
+            _: &mut TurnBudget,
+        ) -> Paged {
             Paged::Ready(Page {
                 cursor: json!({ "epoch": "e-reg", "offset": 1 }),
                 items: vec![
                     json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "init" }),
                 ],
                 complete: true,
+                encoded_line: None,
             })
         }
 
-        fn focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> Paged {
+        fn focus(&mut self, _: &Binding, _: StreamOwner, _: &str, _: &mut TurnBudget) -> Paged {
             self.0.lock().unwrap().staged = Some(String::from("e-focus"));
             Paged::Ready(Page {
                 cursor: json!({ "epoch": "e-focus", "offset": 1 }),
@@ -244,6 +251,7 @@ mod stream_and_focus_traces {
                     json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "foc" }),
                 ],
                 complete: true,
+                encoded_line: None,
             })
         }
 
@@ -263,7 +271,12 @@ mod stream_and_focus_traces {
             }
         }
 
-        fn changes(&mut self, _: &Binding, _: StreamOwner) -> Option<Vec<(Value, Value)>> {
+        fn changes(
+            &mut self,
+            _: &Binding,
+            _: StreamOwner,
+            _: &mut TurnBudget,
+        ) -> Option<Vec<(Value, Value)>> {
             Some(self.0.lock().unwrap().pending_upserts.drain(..).collect())
         }
     }
@@ -327,7 +340,9 @@ mod stream_and_focus_traces {
                 json!({ "id": format!("u-{i}"), "order": off, "revision": off, "role": "assistant", "text": pad }),
             ));
         }
-        let _ = ep.turn_clock(clock);
+        for _ in 0..4 {
+            let _ = ep.turn_clock(clock);
+        }
     }
 
     fn assert_exact_pre_flush_upserts(
@@ -410,7 +425,13 @@ mod stream_and_focus_traces {
     }
 
     impl SnapshotSource for MidTurnResetSource {
-        fn page(&mut self, binding: &Binding, _: StreamOwner, _: &str, _: Option<&Value>) -> Paged {
+        fn page(
+            &mut self,
+            binding: &Binding,
+            _: StreamOwner,
+            _: (&str, Option<&Value>),
+            _: &mut TurnBudget,
+        ) -> Paged {
             let pair = (binding.seat == self.gate_seat)
                 .then(|| self.page_gate.lock().unwrap().take())
                 .flatten();
@@ -424,16 +445,24 @@ mod stream_and_focus_traces {
                     json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "ok" }),
                 ],
                 complete: true,
+                encoded_line: None,
             })
         }
 
-        fn focus(&mut self, binding: &Binding, _: StreamOwner, _: &str) -> Paged {
+        fn focus(
+            &mut self,
+            binding: &Binding,
+            _: StreamOwner,
+            _: &str,
+            _: &mut TurnBudget,
+        ) -> Paged {
             Paged::Ready(Page {
                 cursor: json!({ "epoch": format!("ef-{}", binding.seat), "offset": 1 }),
                 items: vec![
                     json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "foc" }),
                 ],
                 complete: true,
+                encoded_line: None,
             })
         }
 

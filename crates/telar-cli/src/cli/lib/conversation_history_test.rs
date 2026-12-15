@@ -4,6 +4,7 @@ pub(super) mod tests {
     use super::super::args::Format;
     use super::super::config_update::cmd_update;
     use super::super::conversation_auth::{Binding, Credentials, Purpose, Transcript};
+    use super::super::conversation_budget::TurnBudget;
     use super::super::conversation_endpoint::{ConversationEndpoint, Paged, SnapshotSource};
     use super::super::conversation_history::{NativeHistory, Routes, reinstall, set_test_route};
     use super::super::conversation_host::{Authority, ConversationDriver};
@@ -261,21 +262,39 @@ pub(super) mod tests {
             &mut self,
             binding: &Binding,
             owner: StreamOwner,
-            request: &str,
-            from: Option<&Value>,
+            request: (&str, Option<&Value>),
+            budget: &mut TurnBudget,
         ) -> Paged {
             self.inner
                 .lock()
                 .unwrap()
-                .page(binding, owner, request, from)
+                .page(binding, owner, request, budget)
         }
 
-        fn focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> Paged {
-            self.inner.lock().unwrap().focus(binding, owner, request)
+        fn focus(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            request: &str,
+            budget: &mut TurnBudget,
+        ) -> Paged {
+            self.inner
+                .lock()
+                .unwrap()
+                .focus(binding, owner, request, budget)
         }
 
-        fn next(&mut self, binding: &Binding, owner: StreamOwner, from: &Value) -> Paged {
-            self.inner.lock().unwrap().next(binding, owner, from)
+        fn next(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            from: &Value,
+            budget: &mut TurnBudget,
+        ) -> Paged {
+            self.inner
+                .lock()
+                .unwrap()
+                .next(binding, owner, from, budget)
         }
 
         fn prepare_focus_commit(
@@ -283,11 +302,12 @@ pub(super) mod tests {
             binding: &Binding,
             owner: StreamOwner,
             request: &str,
+            budget: &mut TurnBudget,
         ) -> super::super::conversation_endpoint::WitnessStatus {
             self.inner
                 .lock()
                 .unwrap()
-                .prepare_focus_commit(binding, owner, request)
+                .prepare_focus_commit(binding, owner, request, budget)
         }
 
         fn commit_focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> bool {
@@ -313,19 +333,21 @@ pub(super) mod tests {
             binding: &Binding,
             owner: StreamOwner,
             focus_req: Option<&str>,
+            budget: &mut TurnBudget,
         ) -> super::super::conversation_endpoint::WitnessStatus {
             self.inner
                 .lock()
                 .unwrap()
-                .revalidate_before_send(binding, owner, focus_req)
+                .revalidate_before_send(binding, owner, focus_req, budget)
         }
 
         fn changes(
             &mut self,
             binding: &Binding,
             owner: StreamOwner,
+            budget: &mut TurnBudget,
         ) -> Option<Vec<(Value, Value)>> {
-            self.inner.lock().unwrap().changes(binding, owner)
+            self.inner.lock().unwrap().changes(binding, owner, budget)
         }
 
         fn has_pending_work(&self, binding: &Binding, owner: StreamOwner) -> bool {

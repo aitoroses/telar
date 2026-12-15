@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use super::super::conversation_auth::Binding;
+    use super::super::conversation_budget::TurnBudget;
     use super::super::conversation_delivery::{FOCUS_MS, WriteBlock};
     use super::super::conversation_endpoint::{ConversationEndpoint, Page, Paged, SnapshotSource};
     use super::super::conversation_history::{NativeHistory, Routes, set_test_route};
@@ -9,6 +10,7 @@ mod tests {
     };
     use super::super::conversation_host::ConversationDriver;
     use super::super::conversation_lifecycle::StreamOwner;
+    use super::super::conversation_turn_budget_test::tests::{PeerMeteredSource, TurnWorkMap};
     use serde_json::{Value, json};
     use std::fs::{self, OpenOptions};
     use std::io::{Seek, SeekFrom, Write};
@@ -20,7 +22,7 @@ mod tests {
     const CHAT: &str = "acme/surface/chat/1";
     const SEAT1: &str = "s-000001";
     const SEAT2: &str = "s-000002";
-    const CHUNK_CAP: usize = 262_144 + 2_048;
+    const CHUNK_CAP: usize = 262_144;
 
     fn hidden_row(session: &str, cwd: &str, uuid: &str, thinking: &str) -> String {
         json!({
@@ -110,6 +112,23 @@ mod tests {
         snap
     }
 
+    fn drain_next_one(
+        hist: &mut NativeHistory,
+        binding: &Binding,
+        owner: StreamOwner,
+        cur: &Value,
+    ) -> Page {
+        for _ in 0..64 {
+            let mut budget = TurnBudget::fresh();
+            match hist.next(binding, owner, cur, &mut budget) {
+                Paged::Pending => {}
+                Paged::Ready(p) => return p,
+                Paged::Unavailable => panic!("next page failed"),
+            }
+        }
+        panic!("next page stuck");
+    }
+
     fn drive_open_all(
         hist: &mut NativeHistory,
         binding: &Binding,
@@ -120,11 +139,18 @@ mod tests {
         let mut first = None;
         for _ in 0..256 {
             let (before, _) = hist.metrics_snapshot();
-            match hist.page(binding, owner, req, from) {
+            let mut budget = TurnBudget::fresh();
+            match hist.page(binding, owner, (req, from), &mut budget) {
                 Paged::Pending => {
                     let (after, _) = hist.metrics_snapshot();
                     assert!(after.read_bytes.saturating_sub(before.read_bytes) <= CHUNK_CAP);
                     assert!(after.hash_bytes.saturating_sub(before.hash_bytes) <= CHUNK_CAP);
+                    assert!(
+                        after
+                            .page_encode_bytes
+                            .saturating_sub(before.page_encode_bytes)
+                            <= CHUNK_CAP
+                    );
                 }
                 Paged::Ready(p) => {
                     first = Some(p);
@@ -138,9 +164,7 @@ mod tests {
         let mut cur = first.cursor;
         let mut done = first.complete;
         while !done {
-            let Paged::Ready(p) = hist.next(binding, owner, &cur) else {
-                panic!("next page failed");
-            };
+            let p = drain_next_one(hist, binding, owner, &cur);
             cur = p.cursor.clone();
             done = p.complete;
             pages.push(p);
@@ -153,7 +177,8 @@ mod tests {
         assert!(!hist.has_pending_work(binding, owner));
         for _ in 0..4 {
             let (before, _) = hist.metrics_snapshot();
-            let ups = hist.changes(binding, owner).unwrap();
+            let mut budget = TurnBudget::fresh();
+            let ups = hist.changes(binding, owner, &mut budget).unwrap();
             let (after, _) = hist.metrics_snapshot();
             assert_eq!(ups.len(), 0);
             assert_eq!(after.read_bytes, before.read_bytes);
@@ -171,7 +196,8 @@ mod tests {
         let mut got = Vec::new();
         for _ in 0..max_polls {
             let (before, _) = hist.metrics_snapshot();
-            let ups = hist.changes(binding, owner).unwrap();
+            let mut budget = TurnBudget::fresh();
+            let ups = hist.changes(binding, owner, &mut budget).unwrap();
             let (after, _) = hist.metrics_snapshot();
             assert!(after.read_bytes.saturating_sub(before.read_bytes) <= CHUNK_CAP);
             assert!(after.hash_bytes.saturating_sub(before.hash_bytes) <= CHUNK_CAP);
@@ -232,7 +258,10 @@ mod tests {
         let _ = corrupt.seek(SeekFrom::Start(0)).unwrap();
         corrupt.write_all(b"X").unwrap();
         corrupt.flush().unwrap();
-        assert!((0..12).any(|_| hist.changes(b, StreamOwner(1)).is_none()));
+        assert!((0..12).any(|_| {
+            let mut budget = TurnBudget::fresh();
+            hist.changes(b, StreamOwner(1), &mut budget).is_none()
+        }));
     }
 
     #[test]
@@ -299,16 +328,18 @@ mod tests {
 
     fn drive_blocked_send_turns(
         (ep, clock): (&mut ConversationEndpoint, &ManualClock),
-        hist: &Arc<Mutex<NativeHistory>>,
+        turn_work: &TurnWorkMap,
         (ui1, ui2): (&mut ClientSock, &mut ClientSock),
     ) -> (bool, Value) {
         let (mut s2_before_s1, mut s1_snap) = (false, None);
         for _ in 0..128 {
-            let (before, _) = hist.lock().unwrap().metrics_snapshot();
+            turn_work.lock().unwrap().clear();
             let _ = ep.turn_clock(clock);
-            let (after, _) = hist.lock().unwrap().metrics_snapshot();
-            assert!(after.read_bytes.saturating_sub(before.read_bytes) <= CHUNK_CAP);
-            assert!(after.hash_bytes.saturating_sub(before.hash_bytes) <= CHUNK_CAP);
+            for w in turn_work.lock().unwrap().values() {
+                assert!(w.read <= CHUNK_CAP);
+                assert!(w.hash <= CHUNK_CAP);
+                assert!(w.encode <= CHUNK_CAP);
+            }
             let s2_hit = ui2
                 .drain()
                 .1
@@ -339,9 +370,10 @@ mod tests {
         let (routes, creds) = install_acp_routes(&root);
         let (cwd, file1) = write_two_seat_fixture(&routes, &root.join("transcripts"), 2_048);
         let hist = Arc::new(Mutex::new(NativeHistory::new(Arc::clone(&routes))));
+        let (metered, turn_work) = PeerMeteredSource::new(Arc::clone(&hist));
         let auth = auth_seats(&[(SEAT1, "gen-1"), (SEAT2, "gen-2")]);
         let mut ep =
-            ConversationEndpoint::open(&sock_dir, &creds, auth, shared_box(&hist)).unwrap();
+            ConversationEndpoint::open(&sock_dir, &creds, auth, Box::new(metered)).unwrap();
         let clock = ManualClock::new(TimestampMs::new(1_000));
         let (mut ui1, mut ui2) = (
             ClientSock::connect(ep.socket()),
@@ -366,7 +398,7 @@ mod tests {
         ep.set_client_write_block(WriteBlock::Open);
         ui2.send(&ui2.frame("register", &json!({ "requestId": "r-s2" })));
         let (s2_before_s1, snap) =
-            drive_blocked_send_turns((&mut ep, &clock), &hist, (&mut ui1, &mut ui2));
+            drive_blocked_send_turns((&mut ep, &clock), &turn_work, (&mut ui1, &mut ui2));
         assert!(s2_before_s1);
         ui1.send(&ui1.frame(
             "ack",
@@ -389,11 +421,18 @@ mod tests {
         let (mut s2_ready, mut s1_ready) = (false, None);
         for _ in 0..128 {
             let (before, _) = hist.metrics_snapshot();
-            match hist.page(b1, o1, r1, None) {
+            let mut b1_budget = TurnBudget::fresh();
+            match hist.page(b1, o1, (r1, None), &mut b1_budget) {
                 Paged::Pending => {
                     let (after, _) = hist.metrics_snapshot();
                     assert!(after.read_bytes.saturating_sub(before.read_bytes) <= CHUNK_CAP);
                     assert!(after.hash_bytes.saturating_sub(before.hash_bytes) <= CHUNK_CAP);
+                    assert!(
+                        after
+                            .page_encode_bytes
+                            .saturating_sub(before.page_encode_bytes)
+                            <= CHUNK_CAP
+                    );
                 }
                 Paged::Ready(p) => {
                     s1_ready = Some(p);
@@ -401,7 +440,13 @@ mod tests {
                 }
                 Paged::Unavailable => panic!("s1 open failed"),
             }
-            if !s2_ready && matches!(hist.page(b2, o2, r2, None), Paged::Ready(_)) {
+            let mut b2_budget = TurnBudget::fresh();
+            if !s2_ready
+                && matches!(
+                    hist.page(b2, o2, (r2, None), &mut b2_budget),
+                    Paged::Ready(_)
+                )
+            {
                 s2_ready = true;
             }
         }
@@ -484,18 +529,28 @@ mod tests {
                 < 200_000
         );
         let huge_req = "x".repeat(524_288);
-        let (pre_reject, _) = hist.metrics_snapshot();
-        assert!(matches!(
-            hist.page(b2, StreamOwner(13), &huge_req, None),
-            Paged::Unavailable
-        ));
-        let (post_reject, _) = hist.metrics_snapshot();
-        assert!(
-            post_reject
-                .page_encode_bytes
-                .saturating_sub(pre_reject.page_encode_bytes)
-                >= 524_288
-        );
+        let mut rejected = false;
+        for _ in 0..16 {
+            let (pre_reject, _) = hist.metrics_snapshot();
+            let mut budget = TurnBudget::fresh();
+            let step = hist.page(b2, StreamOwner(13), (&huge_req, None), &mut budget);
+            let (post_reject, _) = hist.metrics_snapshot();
+            assert!(
+                post_reject
+                    .page_encode_bytes
+                    .saturating_sub(pre_reject.page_encode_bytes)
+                    <= CHUNK_CAP
+            );
+            match step {
+                Paged::Pending => {}
+                Paged::Unavailable => {
+                    rejected = true;
+                    break;
+                }
+                Paged::Ready(_) => panic!("huge request must be rejected"),
+            }
+        }
+        assert!(rejected);
     }
 
     fn verify_long_request_envelope(routes: &Routes, dir: &Path) {
@@ -543,6 +598,22 @@ mod tests {
         verify_long_request_envelope(&routes, &dir);
     }
 
+    fn probe_seed_sibling(
+        hist: &mut NativeHistory,
+        (b2, o2, r2): (&Binding, StreamOwner, &str),
+        already_ready: &mut bool,
+    ) {
+        let mut b2_budget = TurnBudget::fresh();
+        if *already_ready {
+            assert!(hist.changes(b2, o2, &mut b2_budget).is_some());
+        } else {
+            *already_ready = matches!(
+                hist.page(b2, o2, (r2, None), &mut b2_budget),
+                Paged::Ready(_)
+            );
+        }
+    }
+
     fn drive_chunked_seed_resume(
         hist: &mut NativeHistory,
         (b1, o1, r1): (&Binding, StreamOwner, &str),
@@ -552,22 +623,18 @@ mod tests {
         let (mut seed_turns, mut s2_during_seed, mut ready) = (0_usize, false, None);
         for _ in 0..128 {
             let (before, _) = hist.metrics_snapshot();
-            let step = hist.page(b1, o1, r1, Some(from));
+            let mut b1_budget = TurnBudget::fresh();
+            let step = hist.page(b1, o1, (r1, Some(from)), &mut b1_budget);
             let (after, _) = hist.metrics_snapshot();
             let enc = after
                 .page_encode_bytes
                 .saturating_sub(before.page_encode_bytes);
             let rd = after.read_bytes.saturating_sub(before.read_bytes);
             let hs = after.hash_bytes.saturating_sub(before.hash_bytes);
-            let cap = match &step {
-                Paged::Ready(p) if p.cursor["epoch"] != from["epoch"] => 650_000,
-                Paged::Ready(_) | Paged::Pending | Paged::Unavailable => CHUNK_CAP,
-            };
-            assert!(enc <= cap && rd <= CHUNK_CAP && hs <= CHUNK_CAP);
+            assert!(enc <= CHUNK_CAP && rd <= CHUNK_CAP && hs <= CHUNK_CAP);
             if enc > 0 && rd == 0 {
                 seed_turns = seed_turns.saturating_add(1);
-                s2_during_seed =
-                    s2_during_seed || matches!(hist.page(b2, o2, r2, None), Paged::Ready(_));
+                probe_seed_sibling(hist, (b2, o2, r2), &mut s2_during_seed);
             }
             match step {
                 Paged::Pending => {}

@@ -170,7 +170,12 @@ pub(super) fn run_focus(
     let Ok(request) = nonce_hex() else {
         return op.finish_operator("CAPACITY");
     };
-    match ep.source.focus(&binding, owner, &request) {
+    let Some(mut peer) = ep.peers.remove(&client_id) else {
+        return op.finish_operator("CAPACITY");
+    };
+    let res = ep.source.focus(&binding, owner, &request, &mut peer.budget);
+    ep.peers.insert(client_id, peer);
+    match res {
         Paged::Ready(first) => stage_focus_page(
             ep,
             (op_id, op),
@@ -230,7 +235,7 @@ pub(super) fn step_focus_pending(
         finish_aborted_operator(ep, op_id, status);
         return 1;
     }
-    match ep.source.focus(binding, owner, request) {
+    match ep.source.focus(binding, owner, request, &mut peer.budget) {
         Paged::Pending => 1,
         Paged::Ready(_first) if !ep.peer_authorized(peer) => {
             ep.invalidate_removed(client_id, peer);
@@ -332,7 +337,7 @@ fn queue_focus_first(
     if let Some(lead) = ep.decoder.encode(binding, "focus", &body)
         && peer.queue_owned(&lead, tag)
     {
-        ep.offer(peer, (op_id, request, PageKind::Focus), first);
+        ep.offer(peer, (op_id, request, PageKind::Focus), first, 0);
     }
     !peer.dead
         && peer.stage.client().is_some_and(
@@ -533,7 +538,7 @@ pub(super) fn step_focus_ack_verify(
     peer: &mut Peer,
     (binding, owner, op_id, focus_req): (&Binding, StreamOwner, u64, &str),
 ) -> usize {
-    if ep.turn_seq != 0 && peer.last_witness_turn == ep.turn_seq {
+    if !peer.budget.can_read_and_hash() {
         return 1;
     }
     let Some(mut op) = ep.peers.remove(&op_id) else {
@@ -545,9 +550,11 @@ pub(super) fn step_focus_ack_verify(
         return 1;
     };
     let prep = if ack_peers_still_live(ep, peer, &op, (client_id, owner, focus_req), clock) {
-        match ep.source.prepare_focus_commit(binding, owner, focus_req) {
+        match ep
+            .source
+            .prepare_focus_commit(binding, owner, focus_req, &mut peer.budget)
+        {
             WitnessStatus::Pending => {
-                peer.last_witness_turn = ep.turn_seq;
                 ep.peers.insert(op_id, op);
                 return 1;
             }
@@ -600,6 +607,10 @@ fn apply_focus_decision(
 ) {
     match decision {
         FocusDecision::Committed => {
+            if let Stage::Client(c) = &mut peer.stage {
+                c.pending_upserts.clear();
+                c.upsert_encoder = None;
+            }
             ep.counters.ack_accepted = ep.counters.ack_accepted.saturating_add(1);
             ep.counters.focus_committed = ep.counters.focus_committed.saturating_add(1);
             op.finish_operator("FOCUSED");

@@ -1,9 +1,11 @@
 use super::conversation_auth::{Binding, Key, Purpose};
+use super::conversation_budget::TurnBudget;
 use super::conversation_delivery::{Peer, WitnessMode};
 use super::conversation_endpoint::ConversationEndpoint;
 use super::conversation_host::Authority;
+use super::conversation_page_writer::UpsertEncoder;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,6 +13,7 @@ pub struct Page {
     pub cursor: Value,
     pub items: Vec<Value>,
     pub complete: bool,
+    pub encoded_line: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,16 +37,34 @@ pub trait SnapshotSource: Send {
         &mut self,
         binding: &Binding,
         owner: StreamOwner,
-        request: &str,
-        from: Option<&Value>,
+        request: (&str, Option<&Value>),
+        budget: &mut TurnBudget,
     ) -> Paged;
-    fn focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> Paged {
-        self.page(binding, owner, request, None)
+    fn focus(
+        &mut self,
+        binding: &Binding,
+        owner: StreamOwner,
+        request: &str,
+        budget: &mut TurnBudget,
+    ) -> Paged {
+        self.page(binding, owner, (request, None), budget)
     }
-    fn next(&mut self, binding: &Binding, owner: StreamOwner, from: &Value) -> Paged {
-        self.page(binding, owner, "", Some(from))
+    fn next(
+        &mut self,
+        binding: &Binding,
+        owner: StreamOwner,
+        from: &Value,
+        budget: &mut TurnBudget,
+    ) -> Paged {
+        self.page(binding, owner, ("", Some(from)), budget)
     }
-    fn prepare_focus_commit(&mut self, _: &Binding, _: StreamOwner, _: &str) -> WitnessStatus {
+    fn prepare_focus_commit(
+        &mut self,
+        _: &Binding,
+        _: StreamOwner,
+        _: &str,
+        _: &mut TurnBudget,
+    ) -> WitnessStatus {
         WitnessStatus::Valid
     }
     fn commit_focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> bool {
@@ -51,7 +72,7 @@ pub trait SnapshotSource: Send {
     }
     fn abort_focus(&mut self, _: &Binding, _: StreamOwner, _: &str) {}
     fn cleanup_displaced(&mut self) {}
-    fn changes(&mut self, _: &Binding, _: StreamOwner) -> Option<Upserts> {
+    fn changes(&mut self, _: &Binding, _: StreamOwner, _: &mut TurnBudget) -> Option<Upserts> {
         Some(Vec::new())
     }
     fn has_pending_work(&self, _: &Binding, _: StreamOwner) -> bool {
@@ -62,6 +83,7 @@ pub trait SnapshotSource: Send {
         _: &Binding,
         _: StreamOwner,
         _: Option<&str>,
+        _: &mut TurnBudget,
     ) -> WitnessStatus {
         WitnessStatus::Valid
     }
@@ -388,6 +410,7 @@ pub(super) enum ClientPhase {
         owner: StreamOwner,
         request: String,
         cursor: Value,
+        deadline: i64,
     },
     AwaitAck {
         owner: StreamOwner,
@@ -408,6 +431,8 @@ pub(super) struct Client {
     pub(super) stamp: AuthorityStamp,
     pub(super) phase: ClientPhase,
     pub(super) activity: Option<Value>,
+    pub(super) pending_upserts: VecDeque<(Value, Value)>,
+    pub(super) upsert_encoder: Option<UpsertEncoder>,
 }
 
 pub(super) type ActiveFocus<'a> = (StreamOwner, u64, &'a str);
@@ -524,6 +549,7 @@ pub(super) enum StepAction {
         request: String,
         cursor: Value,
         kind: PageKind,
+        deadline: Option<i64>,
     },
     Stream {
         binding: Binding,
@@ -551,6 +577,7 @@ fn next_focus_action(binding: &Binding, owner: StreamOwner, f: &FocusPhase) -> O
             request: request.clone(),
             cursor: cursor.clone(),
             kind: PageKind::Focus,
+            deadline: None,
         }),
         FocusPhase::AwaitAck { .. } => None,
         FocusPhase::VerifyingAck { operator, request } => Some(StepAction::FocusAckVerify {
@@ -570,6 +597,7 @@ pub(super) fn next_step_action(peer: &Peer) -> Option<StepAction> {
             owner,
             request,
             cursor,
+            deadline,
         } => Some(StepAction::Page {
             binding: c.binding.clone(),
             owner: *owner,
@@ -577,6 +605,7 @@ pub(super) fn next_step_action(peer: &Peer) -> Option<StepAction> {
             request: request.clone(),
             cursor: cursor.clone(),
             kind: PageKind::Register,
+            deadline: Some(*deadline),
         }),
         ClientPhase::Ready {
             owner,
@@ -675,6 +704,7 @@ pub(super) fn apply_offered_page(
     (op_id, request, kind): (u64, &str, PageKind),
     cursor: Value,
     end: Option<u64>,
+    deadline: i64,
 ) {
     let Stage::Client(c) = &mut peer.stage else {
         return;
@@ -695,6 +725,7 @@ pub(super) fn apply_offered_page(
                     owner,
                     request: request.to_owned(),
                     cursor,
+                    deadline,
                 },
             };
         }

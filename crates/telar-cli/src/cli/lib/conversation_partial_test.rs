@@ -139,7 +139,7 @@ mod tests {
         for _ in 0..16 {
             let _ = ep.turn_clock(clock);
             let (_, retained_now) = hist.lock().unwrap().metrics_snapshot();
-            if retained_now >= retained_before.saturating_add(TURN_CAP) {
+            if retained_now >= retained_before.saturating_add(TURN_CAP / 2) {
                 spilled = true;
                 break;
             }

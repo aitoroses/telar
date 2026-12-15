@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use telar_cli::cli::{
     Authority, Binding, ConversationDriver, ConversationEndpoint, FocusEnv, FocusTarget, Page,
-    Paged, SnapshotSource, StreamOwner, request_focus,
+    Paged, SnapshotSource, StreamOwner, TurnBudget, request_focus,
 };
 use telar_powers::files::{Lines, PeerRead, UnixEndpoint, UnixPeer};
 use telar_powers::process::{Monotonic, Stopwatch};
@@ -300,7 +300,13 @@ pub(crate) struct Pages(
 );
 
 impl SnapshotSource for Pages {
-    fn page(&mut self, _: &Binding, _: StreamOwner, _: &str, from: Option<&Value>) -> Paged {
+    fn page(
+        &mut self,
+        _: &Binding,
+        _: StreamOwner,
+        (_, from): (&str, Option<&Value>),
+        _: &mut TurnBudget,
+    ) -> Paged {
         self.0.lock().unwrap().push(from.cloned());
         let Some(pages) = self.2.as_ref() else {
             return Paged::Unavailable;
@@ -325,6 +331,7 @@ pub(crate) fn history(offset: u64) -> Vec<Page> {
         cursor: json!({ "epoch": "e1", "offset": offset }),
         items: vec![item(0, "user"), item(1, "assistant")],
         complete: true,
+        encoded_line: None,
     }]
 }
 

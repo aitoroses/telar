@@ -9,7 +9,7 @@ mod lifecycle_traces {
     use std::sync::{Arc, Mutex, mpsc};
     use telar_cli::cli::{
         Authority, AuthorityUpdate, Binding, ConversationDriver, ConversationEndpoint,
-        ConversationService, LivePermissions, Page, Paged, SnapshotSource, StreamOwner,
+        ConversationService, LivePermissions, Page, Paged, SnapshotSource, StreamOwner, TurnBudget,
     };
     use telar_core::world::{Clock, ManualClock, TimestampMs};
     use telar_scratch::{Scratch, socket_dir};
@@ -128,17 +128,24 @@ mod lifecycle_traces {
     }
 
     impl SnapshotSource for FocusTraceSource {
-        fn page(&mut self, _: &Binding, _: StreamOwner, _: &str, _: Option<&Value>) -> Paged {
+        fn page(
+            &mut self,
+            _: &Binding,
+            _: StreamOwner,
+            _: (&str, Option<&Value>),
+            _: &mut TurnBudget,
+        ) -> Paged {
             Paged::Ready(Page {
                 cursor: json!({ "epoch": self.active, "offset": 1 }),
                 items: vec![
                     json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "reg" }),
                 ],
                 complete: true,
+                encoded_line: None,
             })
         }
 
-        fn focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> Paged {
+        fn focus(&mut self, _: &Binding, _: StreamOwner, _: &str, _: &mut TurnBudget) -> Paged {
             self.staged = Some(String::from("e-focus"));
             Paged::Ready(Page {
                 cursor: json!({ "epoch": "e-focus", "offset": 1 }),
@@ -146,6 +153,7 @@ mod lifecycle_traces {
                     json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "foc" }),
                 ],
                 complete: true,
+                encoded_line: None,
             })
         }
 
@@ -166,7 +174,12 @@ mod lifecycle_traces {
             }
         }
 
-        fn changes(&mut self, _: &Binding, _: StreamOwner) -> Option<Vec<(Value, Value)>> {
+        fn changes(
+            &mut self,
+            _: &Binding,
+            _: StreamOwner,
+            _: &mut TurnBudget,
+        ) -> Option<Vec<(Value, Value)>> {
             let mut emit = self.emit.lock().unwrap();
             if !*emit {
                 return Some(Vec::new());
@@ -508,7 +521,13 @@ mod lifecycle_traces {
     }
 
     impl SnapshotSource for StalledPageSource {
-        fn page(&mut self, _: &Binding, _: StreamOwner, _: &str, _: Option<&Value>) -> Paged {
+        fn page(
+            &mut self,
+            _: &Binding,
+            _: StreamOwner,
+            _: (&str, Option<&Value>),
+            _: &mut TurnBudget,
+        ) -> Paged {
             let pair = self.gate.lock().unwrap().take();
             if let Some((entered, release)) = pair {
                 entered.send(()).unwrap();
@@ -623,8 +642,8 @@ mod lifecycle_traces {
             &mut self,
             binding: &Binding,
             owner: StreamOwner,
-            _: &str,
-            from: Option<&Value>,
+            (_, from): (&str, Option<&Value>),
+            _: &mut TurnBudget,
         ) -> Paged {
             let resumed = from.is_some_and(|c| {
                 self.owner.is_none()
@@ -643,6 +662,7 @@ mod lifecycle_traces {
                     cursor: json!({ "epoch": self.epoch, "offset": self.offset }),
                     items: Vec::new(),
                     complete: true,
+                    encoded_line: None,
                 });
             }
             self.epoch = binding.generation.clone();
@@ -653,6 +673,7 @@ mod lifecycle_traces {
                     json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": self.epoch }),
                 ],
                 complete: true,
+                encoded_line: None,
             })
         }
 
@@ -660,6 +681,7 @@ mod lifecycle_traces {
             &mut self,
             binding: &Binding,
             owner: StreamOwner,
+            _: &mut TurnBudget,
         ) -> Option<Vec<(Value, Value)>> {
             if self.owner.as_ref() != Some(&(owner, binding.generation.clone())) {
                 return None;

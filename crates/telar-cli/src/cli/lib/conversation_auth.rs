@@ -8,6 +8,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Sha256;
+use std::collections::VecDeque;
 use std::path::Path;
 use telar_core::protocol::sha256_hex;
 use telar_core::world::Clock;
@@ -323,6 +324,8 @@ pub(super) fn handle_prove(
         stamp,
         phase: ClientPhase::Unregistered,
         activity: None,
+        pending_upserts: VecDeque::new(),
+        upsert_encoder: None,
     };
     peer.stage = Stage::Client(Box::new(client));
 }

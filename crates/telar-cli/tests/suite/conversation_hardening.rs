@@ -15,7 +15,7 @@ mod hardening_traces {
     use std::sync::{Arc, Mutex, mpsc};
     use telar_cli::cli::{
         Authority, AuthorityUpdate, Binding, ConversationDriver, ConversationEndpoint,
-        ConversationService, LivePermissions, Page, Paged, SnapshotSource, StreamOwner,
+        ConversationService, LivePermissions, Page, Paged, SnapshotSource, StreamOwner, TurnBudget,
     };
     use telar_core::world::{Clock, ManualClock, TimestampMs};
     use telar_scratch::{Scratch, socket_dir};
@@ -113,30 +113,24 @@ mod hardening_traces {
     struct BackpressureSource(Arc<Mutex<BackpressureState>>);
 
     impl SnapshotSource for BackpressureSource {
-        fn page(&mut self, _: &Binding, _: StreamOwner, _: &str, _: Option<&Value>) -> Paged {
+        fn page(
+            &mut self,
+            _: &Binding,
+            _: StreamOwner,
+            _: (&str, Option<&Value>),
+            _: &mut TurnBudget,
+        ) -> Paged {
             let mut s = self.0.lock().unwrap();
             s.active_epoch = String::from("e-reg");
             drop(s);
-            Paged::Ready(Page {
-                cursor: json!({ "epoch": "e-reg", "offset": 1 }),
-                items: vec![
-                    json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "init" }),
-                ],
-                complete: true,
-            })
+            Paged::Ready(mk_reload_page("e-reg", 1, "init", PageMark::Last))
         }
 
-        fn focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> Paged {
+        fn focus(&mut self, _: &Binding, _: StreamOwner, _: &str, _: &mut TurnBudget) -> Paged {
             let mut s = self.0.lock().unwrap();
             s.staged = Some(String::from("e-focus"));
             drop(s);
-            Paged::Ready(Page {
-                cursor: json!({ "epoch": "e-focus", "offset": 1 }),
-                items: vec![
-                    json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "foc" }),
-                ],
-                complete: true,
-            })
+            Paged::Ready(mk_reload_page("e-focus", 1, "foc", PageMark::Last))
         }
 
         fn commit_focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> bool {
@@ -157,7 +151,12 @@ mod hardening_traces {
             }
         }
 
-        fn changes(&mut self, _: &Binding, _: StreamOwner) -> Option<Vec<(Value, Value)>> {
+        fn changes(
+            &mut self,
+            _: &Binding,
+            _: StreamOwner,
+            _: &mut TurnBudget,
+        ) -> Option<Vec<(Value, Value)>> {
             let mut s = self.0.lock().unwrap();
             let out: Vec<_> = s.pending_upserts.drain(..).collect();
             drop(s);
@@ -444,44 +443,43 @@ mod hardening_traces {
         aborted: Arc<Mutex<usize>>,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PageMark {
+        More,
+        Last,
+    }
+
+    fn mk_reload_page(ep: &str, off: u64, text: &str, mark: PageMark) -> Page {
+        Page {
+            cursor: json!({ "epoch": ep, "offset": off }),
+            items: vec![
+                json!({ "id": format!("m{off}"), "order": off, "revision": 0, "role": "user", "text": text }),
+            ],
+            complete: mark == PageMark::Last,
+            encoded_line: None,
+        }
+    }
+
     impl SnapshotSource for ReloadSource {
-        fn page(&mut self, _: &Binding, owner: StreamOwner, _: &str, _: Option<&Value>) -> Paged {
+        fn page(
+            &mut self,
+            _: &Binding,
+            owner: StreamOwner,
+            _: (&str, Option<&Value>),
+            _: &mut TurnBudget,
+        ) -> Paged {
             let ep = format!("e-{}", owner.0);
             if self.three_pages {
                 self.reg_pages = VecDeque::from([
-                    Page {
-                        cursor: json!({ "epoch": ep, "offset": 2 }),
-                        items: vec![
-                            json!({ "id": "m2", "order": 2, "revision": 0, "role": "user", "text": "p2" }),
-                        ],
-                        complete: false,
-                    },
-                    Page {
-                        cursor: json!({ "epoch": ep, "offset": 3 }),
-                        items: vec![
-                            json!({ "id": "m3", "order": 3, "revision": 0, "role": "user", "text": "p3" }),
-                        ],
-                        complete: true,
-                    },
+                    mk_reload_page(&ep, 2, "p2", PageMark::More),
+                    mk_reload_page(&ep, 3, "p3", PageMark::Last),
                 ]);
-                return Paged::Ready(Page {
-                    cursor: json!({ "epoch": ep, "offset": 1 }),
-                    items: vec![
-                        json!({ "id": "m1", "order": 1, "revision": 0, "role": "user", "text": "p1" }),
-                    ],
-                    complete: false,
-                });
+                return Paged::Ready(mk_reload_page(&ep, 1, "p1", PageMark::More));
             }
-            Paged::Ready(Page {
-                cursor: json!({ "epoch": ep, "offset": 1 }),
-                items: vec![
-                    json!({ "id": "m1", "order": 1, "revision": 0, "role": "user", "text": "p1" }),
-                ],
-                complete: true,
-            })
+            Paged::Ready(mk_reload_page(&ep, 1, "p1", PageMark::Last))
         }
 
-        fn next(&mut self, _: &Binding, _: StreamOwner, _: &Value) -> Paged {
+        fn next(&mut self, _: &Binding, _: StreamOwner, _: &Value, _: &mut TurnBudget) -> Paged {
             let pair = self.next_gate.lock().unwrap().take();
             if let Some((entered, release)) = pair {
                 entered.send(()).unwrap();
@@ -492,14 +490,8 @@ mod hardening_traces {
                 .map_or(Paged::Unavailable, Paged::Ready)
         }
 
-        fn focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> Paged {
-            Paged::Ready(Page {
-                cursor: json!({ "epoch": "e-foc", "offset": 1 }),
-                items: vec![
-                    json!({ "id": "m1", "order": 1, "revision": 0, "role": "user", "text": "f" }),
-                ],
-                complete: true,
-            })
+        fn focus(&mut self, _: &Binding, _: StreamOwner, _: &str, _: &mut TurnBudget) -> Paged {
+            Paged::Ready(mk_reload_page("e-foc", 1, "f", PageMark::Last))
         }
 
         fn commit_focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> bool {
@@ -747,30 +739,40 @@ mod hardening_traces {
     }
 
     impl SnapshotSource for AdvancingClockSource {
-        fn page(&mut self, binding: &Binding, _: StreamOwner, _: &str, _: Option<&Value>) -> Paged {
+        fn page(
+            &mut self,
+            binding: &Binding,
+            _: StreamOwner,
+            _: (&str, Option<&Value>),
+            _: &mut TurnBudget,
+        ) -> Paged {
             if *self.route_mode.lock().unwrap() == RouteMode::Pending {
                 return Paged::Pending;
             }
             if binding.seat == self.advance_on_seat && self.advance_ms > 0 {
                 self.clock.advance(self.advance_ms);
             }
-            Paged::Ready(Page {
-                cursor: json!({ "epoch": format!("e-{}", binding.seat), "offset": 1 }),
-                items: vec![
-                    json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "ok" }),
-                ],
-                complete: true,
-            })
+            Paged::Ready(mk_reload_page(
+                &format!("e-{}", binding.seat),
+                1,
+                "ok",
+                PageMark::Last,
+            ))
         }
 
-        fn focus(&mut self, binding: &Binding, _: StreamOwner, _: &str) -> Paged {
-            Paged::Ready(Page {
-                cursor: json!({ "epoch": format!("ef-{}", binding.seat), "offset": 1 }),
-                items: vec![
-                    json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "foc" }),
-                ],
-                complete: true,
-            })
+        fn focus(
+            &mut self,
+            binding: &Binding,
+            _: StreamOwner,
+            _: &str,
+            _: &mut TurnBudget,
+        ) -> Paged {
+            Paged::Ready(mk_reload_page(
+                &format!("ef-{}", binding.seat),
+                1,
+                "foc",
+                PageMark::Last,
+            ))
         }
 
         fn commit_focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> bool {

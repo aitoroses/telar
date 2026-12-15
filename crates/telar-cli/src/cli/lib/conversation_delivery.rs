@@ -1,10 +1,13 @@
 use super::conversation_auth::{Binding, PREFACE_BYTES, Purpose};
+use super::conversation_budget::TurnBudget;
 use super::conversation_endpoint::{ConversationEndpoint, WitnessStatus};
+use super::conversation_history_index::HistoryMetrics;
 #[cfg(test)]
 use super::conversation_lifecycle::DeliverySeamPoint;
 use super::conversation_lifecycle::{
     AuthorityStamp, Permissions, Scoped, Stage, StreamOwner, lock_perms, retire_peer_focus,
 };
+use super::conversation_page_writer::{UpsertEncodeStep, UpsertEncoder};
 use super::conversation_wire::MAX_LINE;
 use serde_json::json;
 use std::collections::VecDeque;
@@ -112,7 +115,7 @@ pub(super) struct Peer {
     pub(super) opened: i64,
     pub(super) dead: bool,
     pub(super) stage: Stage,
-    pub(super) last_witness_turn: u64,
+    pub(super) budget: TurnBudget,
     #[cfg(test)]
     write_cap: Option<usize>,
     #[cfg(test)]
@@ -141,7 +144,7 @@ impl Peer {
             opened,
             dead: false,
             stage: Stage::Hello,
-            last_witness_turn: 0,
+            budget: TurnBudget::fresh(),
             #[cfg(test)]
             write_cap: None,
             #[cfg(test)]
@@ -569,19 +572,16 @@ fn check_witness_preflight(
     if tag.witness == WitnessMode::Skip {
         return Ok(WitnessState::Valid);
     }
-    if ep.turn_seq != 0 && peer.last_witness_turn == ep.turn_seq {
+    if !peer.budget.can_read_and_hash() {
         return Err(DeliverStep::Blocked { held: true });
     }
     let focus_req = tag.focus.as_ref().map(|(_, req)| req.as_str());
     match ep
         .source
-        .revalidate_before_send(&tag.binding, tag.owner, focus_req)
+        .revalidate_before_send(&tag.binding, tag.owner, focus_req, &mut peer.budget)
     {
         WitnessStatus::Valid => Ok(WitnessState::Valid),
-        WitnessStatus::Pending => {
-            peer.last_witness_turn = ep.turn_seq;
-            Err(DeliverStep::Blocked { held: true })
-        }
+        WitnessStatus::Pending => Err(DeliverStep::Blocked { held: true }),
         WitnessStatus::Invalid => Ok(WitnessState::Invalid),
     }
 }
@@ -836,4 +836,103 @@ pub(super) fn finish_aborted_operator(
         }
     }
     ep.peers.insert(op_id, op);
+}
+
+fn take_upsert_encoder(peer: &mut Peer, binding: &Binding) -> Option<UpsertEncoder> {
+    let Stage::Client(c) = &mut peer.stage else {
+        return None;
+    };
+    if let Some(enc) = c.upsert_encoder.take() {
+        return Some(enc);
+    }
+    let (cur, item) = c.pending_upserts.pop_front()?;
+    Some(UpsertEncoder::new(binding, &cur, &item, MAX_LINE))
+}
+
+fn drain_pending_upserts(
+    ep: &mut ConversationEndpoint,
+    peer: &mut Peer,
+    binding: &Binding,
+    request: &str,
+) -> usize {
+    let mut count = 0_usize;
+    let mut scratch_metrics = HistoryMetrics::default();
+    while peer.budget.encode_rem() > 0 && !peer.dead && peer.out_len() < OUT_BYTES / 2 {
+        let Some(mut enc) = take_upsert_encoder(peer, binding) else {
+            break;
+        };
+        match enc.step(&mut peer.budget, &mut scratch_metrics) {
+            UpsertEncodeStep::Pending => {
+                if let Stage::Client(c) = &mut peer.stage {
+                    c.upsert_encoder = Some(enc);
+                }
+                break;
+            }
+            UpsertEncodeStep::Overflow => {
+                ep.gap(peer, request);
+                return count.max(1);
+            }
+            UpsertEncodeStep::Ready(line) => {
+                let fit = peer.out_len().saturating_add(line.len()) < OUT_BYTES;
+                if !fit || !ep.decoder.validate_outbound(&line, binding) {
+                    ep.gap(peer, request);
+                    return count.max(1);
+                }
+                let Some(tag) = peer.client_frame_tag(None, None, WitnessMode::Check) else {
+                    break;
+                };
+                let _ = peer.queue_owned(&line, tag);
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
+pub(super) fn stream_peer(
+    ep: &mut ConversationEndpoint,
+    peer: &mut Peer,
+    binding: &Binding,
+    owner: StreamOwner,
+    request: &str,
+) -> usize {
+    if peer.out_len() >= OUT_BYTES / 2 {
+        return 0;
+    }
+    let mut work = drain_pending_upserts(ep, peer, binding, request);
+    if peer.dead || matches!(peer.stage, Stage::Closing) {
+        return work.max(1);
+    }
+    let has_buffered = peer
+        .stage
+        .client()
+        .is_some_and(|c| c.upsert_encoder.is_some() || !c.pending_upserts.is_empty());
+    if has_buffered {
+        return work.max(usize::from(peer.out_len() < OUT_BYTES / 2));
+    }
+    if peer.out_len() >= OUT_BYTES / 2 {
+        return work;
+    }
+    let Some(upserts) = ep.source.changes(binding, owner, &mut peer.budget) else {
+        ep.gap(peer, request);
+        return 1;
+    };
+    if !ep.peer_authorized(peer) {
+        peer.clear_out();
+        peer.dead = true;
+        ep.release_peer(peer);
+        return 1;
+    }
+    if let Stage::Client(c) = &mut peer.stage {
+        c.pending_upserts.extend(upserts);
+    }
+    work = work.saturating_add(drain_pending_upserts(ep, peer, binding, request));
+    let still_buffered = peer
+        .stage
+        .client()
+        .is_some_and(|c| c.upsert_encoder.is_some() || !c.pending_upserts.is_empty());
+    work.max(usize::from(
+        (still_buffered && peer.out_len() < OUT_BYTES / 2)
+            || ep.source.has_pending_work(binding, owner),
+    ))
 }

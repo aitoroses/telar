@@ -1,0 +1,549 @@
+use super::conversation_auth::Binding;
+use super::conversation_budget::TurnBudget;
+use super::conversation_endpoint::Page;
+use super::conversation_history_index::{HistoryMetrics, PAGE_BYTES, PageEnd, u64_decimal_len};
+use super::conversation_json_writer::{JsonWriter, WriteStep};
+use core::mem;
+use serde_json::{Value, json};
+
+const SNAP_HEAD_TRUE: &[u8] = b"{\"complete\":true";
+const SNAP_HEAD_FALSE: &[u8] = b"{\"complete\":false";
+const SNAP_CURSOR_OPEN: &[u8] = b",\"cursor\":{\"epoch\":";
+const SNAP_OFFSET_KEY: &[u8] = b",\"offset\":";
+const SNAP_FMT_GEN: &[u8] = b"},\"format\":\"telar.conversation/1\",\"generation\":";
+const SNAP_INST_KEY: &[u8] = b",\"instance\":";
+const SNAP_ITEMS_OPEN: &[u8] = b",\"items\":[";
+const SNAP_KIND_REQ: &[u8] = b"],\"kind\":\"snapshot\",\"requestId\":";
+const SNAP_SEAT_KEY: &[u8] = b",\"seat\":";
+const SNAP_SURF_KEY: &[u8] = b",\"surface\":";
+
+const SNAP_FIXED_LEN: usize = SNAP_HEAD_TRUE.len()
+    + SNAP_CURSOR_OPEN.len()
+    + SNAP_OFFSET_KEY.len()
+    + 1
+    + SNAP_FMT_GEN.len()
+    + SNAP_INST_KEY.len()
+    + SNAP_ITEMS_OPEN.len()
+    + SNAP_KIND_REQ.len()
+    + SNAP_SEAT_KEY.len()
+    + SNAP_SURF_KEY.len()
+    + 1;
+
+#[derive(Debug, Clone)]
+pub(super) struct SnapshotEnvelope {
+    epoch: String,
+    mid_cursor: Vec<u8>,
+    mid_meta: Vec<u8>,
+    suffix: Vec<u8>,
+    base_len: usize,
+}
+
+impl SnapshotEnvelope {
+    pub(super) const fn frame_len(&self, offset: u64, end: PageEnd, body_len: usize) -> usize {
+        let extra_digits = u64_decimal_len(offset).saturating_sub(1);
+        let extra_complete = match end {
+            PageEnd::Complete => 0,
+            PageEnd::Partial => 1,
+        };
+        self.base_len
+            .saturating_add(extra_digits)
+            .saturating_add(extra_complete)
+            .saturating_add(body_len)
+    }
+
+    pub(super) const fn max_body_len(&self, offset: u64, end: PageEnd) -> usize {
+        PAGE_BYTES.saturating_sub(self.frame_len(offset, end, 0))
+    }
+
+    pub(super) fn assemble(&self, offset: u64, end: PageEnd, body: &[u8]) -> Option<String> {
+        let total = self.frame_len(offset, end, body.len());
+        if total > PAGE_BYTES {
+            return None;
+        }
+        let mut out = Vec::with_capacity(total);
+        let head = match end {
+            PageEnd::Complete => SNAP_HEAD_TRUE,
+            PageEnd::Partial => SNAP_HEAD_FALSE,
+        };
+        out.extend_from_slice(head);
+        out.extend_from_slice(&self.mid_cursor);
+        out.extend_from_slice(offset.to_string().as_bytes());
+        out.extend_from_slice(&self.mid_meta);
+        out.extend_from_slice(body);
+        out.extend_from_slice(&self.suffix);
+        String::from_utf8(out).ok()
+    }
+
+    pub(super) fn cursor(&self, offset: u64) -> Value {
+        json!({ "epoch": self.epoch, "offset": offset })
+    }
+
+    #[cfg(test)]
+    pub(super) const fn retained_bytes(&self) -> usize {
+        self.mid_cursor
+            .len()
+            .saturating_add(self.mid_meta.len())
+            .saturating_add(self.suffix.len())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct EnvelopeBuilder {
+    epoch: String,
+    fields: [String; 6],
+    encoded: Vec<Vec<u8>>,
+    active: Option<JsonWriter>,
+    fixed_charged: usize,
+    total_len: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum EnvelopeStep {
+    Pending,
+    Ready(SnapshotEnvelope),
+    Overflow,
+}
+
+impl EnvelopeBuilder {
+    pub(super) fn new(binding: &Binding, request: &str, epoch: &str) -> Self {
+        Self {
+            epoch: epoch.to_owned(),
+            fields: [
+                epoch.to_owned(),
+                binding.generation.clone(),
+                binding.instance.clone(),
+                request.to_owned(),
+                binding.seat.clone(),
+                binding.surface.clone(),
+            ],
+            encoded: Vec::with_capacity(6),
+            active: None,
+            fixed_charged: 0,
+            total_len: SNAP_FIXED_LEN,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn retained_bytes(&self) -> usize {
+        let enc: usize = self.encoded.iter().map(Vec::len).sum();
+        let act = self.active.as_ref().map_or(0, JsonWriter::retained_bytes);
+        enc.saturating_add(act)
+    }
+
+    const fn charge_fixed(
+        &mut self,
+        budget: &mut TurnBudget,
+        metrics: &mut HistoryMetrics,
+    ) -> bool {
+        let rem = SNAP_FIXED_LEN.saturating_sub(self.fixed_charged);
+        if rem == 0 {
+            return true;
+        }
+        let take = budget.max_encode(rem);
+        if take == 0 {
+            return false;
+        }
+        budget.charge_encode(take);
+        metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(take);
+        self.fixed_charged = self.fixed_charged.saturating_add(take);
+        self.fixed_charged >= SNAP_FIXED_LEN
+    }
+
+    fn step_one_field(
+        &mut self,
+        budget: &mut TurnBudget,
+        metrics: &mut HistoryMetrics,
+    ) -> Option<bool> {
+        let idx = self.encoded.len();
+        let writer = self.active.get_or_insert_with(|| {
+            let raw = self.fields.get(idx).cloned().unwrap_or_default();
+            let room = PAGE_BYTES.saturating_sub(self.total_len);
+            JsonWriter::new_str(raw, room)
+        });
+        match writer.step(budget, metrics) {
+            WriteStep::Pending => Some(false),
+            WriteStep::Overflow => None,
+            WriteStep::Done(bytes) => {
+                self.total_len = self.total_len.saturating_add(bytes.len());
+                self.encoded.push(bytes);
+                self.active = None;
+                (self.total_len <= PAGE_BYTES).then_some(true)
+            }
+        }
+    }
+
+    pub(super) fn step(
+        &mut self,
+        budget: &mut TurnBudget,
+        metrics: &mut HistoryMetrics,
+    ) -> EnvelopeStep {
+        if !self.charge_fixed(budget, metrics) {
+            return EnvelopeStep::Pending;
+        }
+        while self.encoded.len() < 6 {
+            match self.step_one_field(budget, metrics) {
+                None => return EnvelopeStep::Overflow,
+                Some(false) => return EnvelopeStep::Pending,
+                Some(true) => {}
+            }
+        }
+        self.finish()
+    }
+
+    fn finish(&mut self) -> EnvelopeStep {
+        let mut parts = mem::take(&mut self.encoded).into_iter();
+        let (Some(ep), Some(gen_j), Some(inst), Some(req), Some(seat), Some(surf)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return EnvelopeStep::Overflow;
+        };
+        let mid_cursor = concat_bytes(&[SNAP_CURSOR_OPEN, &ep, SNAP_OFFSET_KEY]);
+        let mid_meta = concat_bytes(&[SNAP_FMT_GEN, &gen_j, SNAP_INST_KEY, &inst, SNAP_ITEMS_OPEN]);
+        let suffix = concat_bytes(&[
+            SNAP_KIND_REQ,
+            &req,
+            SNAP_SEAT_KEY,
+            &seat,
+            SNAP_SURF_KEY,
+            &surf,
+            b"}",
+        ]);
+        let base_len = SNAP_HEAD_TRUE
+            .len()
+            .saturating_add(mid_cursor.len())
+            .saturating_add(1)
+            .saturating_add(mid_meta.len())
+            .saturating_add(suffix.len());
+        EnvelopeStep::Ready(SnapshotEnvelope {
+            epoch: mem::take(&mut self.epoch),
+            mid_cursor,
+            mid_meta,
+            suffix,
+            base_len,
+        })
+    }
+}
+
+fn concat_bytes(slices: &[&[u8]]) -> Vec<u8> {
+    let cap: usize = slices.iter().map(|s| s.len()).sum();
+    let mut out = Vec::with_capacity(cap);
+    for s in slices {
+        out.extend_from_slice(s);
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum PageBuildStep {
+    Pending,
+    Ready { page: Page, next_index: usize },
+    Impossible,
+}
+
+#[derive(Debug, Clone)]
+struct ActivePageItem {
+    item: Value,
+    writer: JsonWriter,
+}
+
+type CarryItem = (usize, Value, Vec<u8>);
+
+enum AcceptItem {
+    Added,
+    PageReady(PageBuildStep),
+    Impossible,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PageBuilder {
+    env_builder: Option<EnvelopeBuilder>,
+    env: Option<SnapshotEnvelope>,
+    cur_index: usize,
+    page_items: Vec<Value>,
+    body: Vec<u8>,
+    active: Option<ActivePageItem>,
+    carry: Option<CarryItem>,
+}
+
+impl PageBuilder {
+    pub(super) fn new(binding: &Binding, request: &str, epoch: &str, start_index: usize) -> Self {
+        Self {
+            env_builder: Some(EnvelopeBuilder::new(binding, request, epoch)),
+            env: None,
+            cur_index: start_index,
+            page_items: Vec::new(),
+            body: Vec::new(),
+            active: None,
+            carry: None,
+        }
+    }
+
+    pub(super) fn continue_next(&mut self, start_index: usize) {
+        self.cur_index = start_index;
+        self.page_items.clear();
+        self.body.clear();
+        self.active = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn retained_bytes(&self) -> usize {
+        let env_b = self
+            .env_builder
+            .as_ref()
+            .map_or(0, EnvelopeBuilder::retained_bytes)
+            .saturating_add(
+                self.env
+                    .as_ref()
+                    .map_or(0, SnapshotEnvelope::retained_bytes),
+            );
+        let act_b = self
+            .active
+            .as_ref()
+            .map_or(0, |a| a.writer.retained_bytes());
+        let carry_b = self.carry.as_ref().map_or(0, |(_, _, b)| b.len());
+        env_b
+            .saturating_add(self.body.len())
+            .saturating_add(act_b)
+            .saturating_add(carry_b)
+    }
+
+    fn ensure_envelope(
+        &mut self,
+        budget: &mut TurnBudget,
+        metrics: &mut HistoryMetrics,
+    ) -> Option<bool> {
+        if self.env.is_some() {
+            return Some(true);
+        }
+        let builder = self.env_builder.as_mut()?;
+        match builder.step(budget, metrics) {
+            EnvelopeStep::Pending => Some(false),
+            EnvelopeStep::Overflow => None,
+            EnvelopeStep::Ready(env) => {
+                self.env = Some(env);
+                self.env_builder = None;
+                Some(true)
+            }
+        }
+    }
+
+    fn seed_from_carry(&mut self, total_items: usize) -> Option<bool> {
+        let Some((ord, item, encoded)) = self.carry.take() else {
+            return Some(true);
+        };
+        if ord != self.cur_index {
+            return Some(true);
+        }
+        let env = self.env.as_ref()?;
+        let next_idx = self.cur_index.saturating_add(1);
+        let next_u64 = u64::try_from(next_idx).ok()?;
+        let end = if next_idx >= total_items {
+            PageEnd::Complete
+        } else {
+            PageEnd::Partial
+        };
+        if env.frame_len(next_u64, end, encoded.len()) > PAGE_BYTES {
+            return None;
+        }
+        self.body.extend_from_slice(&encoded);
+        self.page_items.push(item);
+        self.cur_index = next_idx;
+        Some(true)
+    }
+
+    fn finish_page(&mut self, total_items: usize) -> PageBuildStep {
+        let Some(env) = self.env.as_ref() else {
+            return PageBuildStep::Impossible;
+        };
+        let complete = self.cur_index >= total_items;
+        let Ok(offset) = u64::try_from(self.cur_index) else {
+            return PageBuildStep::Impossible;
+        };
+        let end = if complete {
+            PageEnd::Complete
+        } else {
+            PageEnd::Partial
+        };
+        let Some(line) = env.assemble(offset, end, &self.body) else {
+            return PageBuildStep::Impossible;
+        };
+        let page = Page {
+            cursor: env.cursor(offset),
+            items: mem::take(&mut self.page_items),
+            complete,
+            encoded_line: Some(line),
+        };
+        self.body.clear();
+        PageBuildStep::Ready {
+            page,
+            next_index: self.cur_index,
+        }
+    }
+
+    fn accept_encoded_item(
+        &mut self,
+        item: Value,
+        encoded: Vec<u8>,
+        total_items: usize,
+    ) -> AcceptItem {
+        let Some(env) = self.env.as_ref() else {
+            return AcceptItem::Impossible;
+        };
+        let next_idx = self.cur_index.saturating_add(1);
+        let Ok(next_u64) = u64::try_from(next_idx) else {
+            return AcceptItem::Impossible;
+        };
+        let end = if next_idx >= total_items {
+            PageEnd::Complete
+        } else {
+            PageEnd::Partial
+        };
+        if env.frame_len(next_u64, end, encoded.len()) > PAGE_BYTES {
+            return AcceptItem::Impossible;
+        }
+        let sep = usize::from(!self.body.is_empty());
+        let next_body = self
+            .body
+            .len()
+            .saturating_add(sep)
+            .saturating_add(encoded.len());
+        if !self.page_items.is_empty() && env.frame_len(next_u64, end, next_body) > PAGE_BYTES {
+            self.carry = Some((self.cur_index, item, encoded));
+            return AcceptItem::PageReady(self.finish_page(total_items));
+        }
+        if !self.body.is_empty() {
+            self.body.push(b',');
+        }
+        self.body.extend_from_slice(&encoded);
+        self.page_items.push(item);
+        self.cur_index = next_idx;
+        AcceptItem::Added
+    }
+
+    fn prepare_active_item(&mut self, items: &[Value]) -> AcceptItem {
+        if self.active.is_some() {
+            return AcceptItem::Added;
+        }
+        if self.cur_index >= items.len() {
+            return AcceptItem::PageReady(self.finish_page(items.len()));
+        }
+        let Some(item) = items.get(self.cur_index).cloned() else {
+            return AcceptItem::Impossible;
+        };
+        let next_idx = self.cur_index.saturating_add(1);
+        let Ok(next_u64) = u64::try_from(next_idx) else {
+            return AcceptItem::Impossible;
+        };
+        let end = if next_idx >= items.len() {
+            PageEnd::Complete
+        } else {
+            PageEnd::Partial
+        };
+        let Some(env) = self.env.as_ref() else {
+            return AcceptItem::Impossible;
+        };
+        let max_item = env.max_body_len(next_u64, end);
+        self.active = Some(ActivePageItem {
+            writer: JsonWriter::new_value(item.clone(), max_item),
+            item,
+        });
+        AcceptItem::Added
+    }
+
+    fn step_one_active(
+        &mut self,
+        total_items: usize,
+        budget: &mut TurnBudget,
+        metrics: &mut HistoryMetrics,
+    ) -> AcceptItem {
+        let Some(mut active) = self.active.take() else {
+            return AcceptItem::Impossible;
+        };
+        match active.writer.step(budget, metrics) {
+            WriteStep::Pending => {
+                self.active = Some(active);
+                AcceptItem::PageReady(PageBuildStep::Pending)
+            }
+            WriteStep::Overflow => AcceptItem::Impossible,
+            WriteStep::Done(encoded) => self.accept_encoded_item(active.item, encoded, total_items),
+        }
+    }
+
+    pub(super) fn step(
+        &mut self,
+        items: &[Value],
+        budget: &mut TurnBudget,
+        metrics: &mut HistoryMetrics,
+    ) -> PageBuildStep {
+        match self.ensure_envelope(budget, metrics) {
+            None => return PageBuildStep::Impossible,
+            Some(false) => return PageBuildStep::Pending,
+            Some(true) => {}
+        }
+        if items.is_empty() && self.cur_index == 0 {
+            return self.finish_page(0);
+        }
+        if self.seed_from_carry(items.len()).is_none() {
+            return PageBuildStep::Impossible;
+        }
+        loop {
+            match self.prepare_active_item(items) {
+                AcceptItem::Impossible => return PageBuildStep::Impossible,
+                AcceptItem::PageReady(done) => return done,
+                AcceptItem::Added => {}
+            }
+            match self.step_one_active(items.len(), budget, metrics) {
+                AcceptItem::Impossible => return PageBuildStep::Impossible,
+                AcceptItem::PageReady(done) => return done,
+                AcceptItem::Added => {}
+            }
+        }
+    }
+}
+
+pub(super) enum UpsertEncodeStep {
+    Pending,
+    Ready(String),
+    Overflow,
+}
+
+pub(super) struct UpsertEncoder {
+    writer: JsonWriter,
+}
+
+impl UpsertEncoder {
+    pub(super) fn new(binding: &Binding, cursor: &Value, item: &Value, max_len: usize) -> Self {
+        let full = json!({
+            "format": "telar.conversation/1",
+            "kind": "upsert",
+            "instance": binding.instance,
+            "surface": binding.surface,
+            "seat": binding.seat,
+            "generation": binding.generation,
+            "cursor": cursor,
+            "item": item
+        });
+        Self {
+            writer: JsonWriter::new_value(full, max_len),
+        }
+    }
+
+    pub(super) fn step(
+        &mut self,
+        budget: &mut TurnBudget,
+        metrics: &mut HistoryMetrics,
+    ) -> UpsertEncodeStep {
+        match self.writer.step(budget, metrics) {
+            WriteStep::Pending => UpsertEncodeStep::Pending,
+            WriteStep::Overflow => UpsertEncodeStep::Overflow,
+            WriteStep::Done(bytes) => {
+                String::from_utf8(bytes).map_or(UpsertEncodeStep::Overflow, UpsertEncodeStep::Ready)
+            }
+        }
+    }
+}

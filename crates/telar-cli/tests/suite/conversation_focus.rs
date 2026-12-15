@@ -270,7 +270,9 @@ mod endpoint {
     use core::time::Duration;
     use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
-    use telar_cli::cli::{Binding, ConversationEndpoint, Page, Paged, SnapshotSource, StreamOwner};
+    use telar_cli::cli::{
+        Binding, ConversationEndpoint, Page, Paged, SnapshotSource, StreamOwner, TurnBudget,
+    };
     use telar_scratch::socket_dir;
 
     const WAIT: Duration = Duration::from_secs(20);
@@ -520,16 +522,23 @@ mod endpoint {
     }
 
     impl SnapshotSource for StagedFocus {
-        fn page(&mut self, _: &Binding, _: StreamOwner, _: &str, _: Option<&Value>) -> Paged {
+        fn page(
+            &mut self,
+            _: &Binding,
+            _: StreamOwner,
+            _: (&str, Option<&Value>),
+            _: &mut TurnBudget,
+        ) -> Paged {
             Paged::Ready(Page {
                 cursor: json!({ "epoch": self.active, "offset": 1 }),
                 items: vec![
                     json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "reg" }),
                 ],
                 complete: true,
+                encoded_line: None,
             })
         }
-        fn focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> Paged {
+        fn focus(&mut self, _: &Binding, _: StreamOwner, _: &str, _: &mut TurnBudget) -> Paged {
             self.staged = Some(String::from("e-focus"));
             Paged::Ready(Page {
                 cursor: json!({ "epoch": "e-focus", "offset": 1 }),
@@ -537,6 +546,7 @@ mod endpoint {
                     json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "foc" }),
                 ],
                 complete: true,
+                encoded_line: None,
             })
         }
         fn commit_focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> bool {
@@ -555,7 +565,12 @@ mod endpoint {
                 *n = n.saturating_add(1);
             }
         }
-        fn changes(&mut self, _: &Binding, _: StreamOwner) -> Option<Vec<(Value, Value)>> {
+        fn changes(
+            &mut self,
+            _: &Binding,
+            _: StreamOwner,
+            _: &mut TurnBudget,
+        ) -> Option<Vec<(Value, Value)>> {
             let mut emit = self.emit.lock().unwrap();
             if !*emit {
                 return Some(Vec::new());

@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use super::super::conversation_auth::Binding;
+    use super::super::conversation_budget::TurnBudget;
     use super::super::conversation_delivery::WriteBlock;
     use super::super::conversation_endpoint::{
         ConversationEndpoint, Paged, SnapshotSource, Upserts, WitnessStatus,
@@ -38,31 +39,46 @@ mod tests {
             &mut self,
             binding: &Binding,
             owner: StreamOwner,
-            request: &str,
-            from: Option<&Value>,
+            request: (&str, Option<&Value>),
+            budget: &mut TurnBudget,
         ) -> Paged {
             let out = self
                 .hist
                 .lock()
                 .unwrap()
-                .page(binding, owner, request, from);
-            if from.is_some() && matches!(out, Paged::Pending) {
+                .page(binding, owner, request, budget);
+            if request.1.is_some() && matches!(out, Paged::Pending) {
                 let mut hits = self.resume_pending_hits.lock().unwrap();
                 *hits = hits.saturating_add(1);
             }
             out
         }
 
-        fn focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> Paged {
+        fn focus(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            request: &str,
+            budget: &mut TurnBudget,
+        ) -> Paged {
             self.focus_calls
                 .lock()
                 .unwrap()
                 .push((owner, request.to_owned()));
-            self.hist.lock().unwrap().focus(binding, owner, request)
+            self.hist
+                .lock()
+                .unwrap()
+                .focus(binding, owner, request, budget)
         }
 
-        fn next(&mut self, binding: &Binding, owner: StreamOwner, from: &Value) -> Paged {
-            self.hist.lock().unwrap().next(binding, owner, from)
+        fn next(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            from: &Value,
+            budget: &mut TurnBudget,
+        ) -> Paged {
+            self.hist.lock().unwrap().next(binding, owner, from, budget)
         }
 
         fn prepare_focus_commit(
@@ -70,11 +86,12 @@ mod tests {
             binding: &Binding,
             owner: StreamOwner,
             request: &str,
+            budget: &mut TurnBudget,
         ) -> WitnessStatus {
             self.hist
                 .lock()
                 .unwrap()
-                .prepare_focus_commit(binding, owner, request)
+                .prepare_focus_commit(binding, owner, request, budget)
         }
 
         fn commit_focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> bool {
@@ -95,8 +112,13 @@ mod tests {
             self.hist.lock().unwrap().cleanup_displaced();
         }
 
-        fn changes(&mut self, binding: &Binding, owner: StreamOwner) -> Option<Upserts> {
-            self.hist.lock().unwrap().changes(binding, owner)
+        fn changes(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            budget: &mut TurnBudget,
+        ) -> Option<Upserts> {
+            self.hist.lock().unwrap().changes(binding, owner, budget)
         }
 
         fn has_pending_work(&self, binding: &Binding, owner: StreamOwner) -> bool {
@@ -108,11 +130,12 @@ mod tests {
             binding: &Binding,
             owner: StreamOwner,
             focus_req: Option<&str>,
+            budget: &mut TurnBudget,
         ) -> WitnessStatus {
             self.hist
                 .lock()
                 .unwrap()
-                .revalidate_before_send(binding, owner, focus_req)
+                .revalidate_before_send(binding, owner, focus_req, budget)
         }
 
         fn release(&mut self, binding: &Binding, owner: StreamOwner) {

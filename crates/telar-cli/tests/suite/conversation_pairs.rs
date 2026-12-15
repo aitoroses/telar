@@ -7,7 +7,8 @@ mod ordered_pairs {
     use std::collections::{BTreeSet, VecDeque};
     use std::sync::{Arc, Mutex};
     use telar_cli::cli::{
-        Binding, ConversationDriver, ConversationEndpoint, Page, Paged, SnapshotSource, StreamOwner,
+        Binding, ConversationDriver, ConversationEndpoint, Page, Paged, SnapshotSource,
+        StreamOwner, TurnBudget,
     };
     use telar_scratch::{Scratch, socket_dir};
 
@@ -98,6 +99,7 @@ mod ordered_pairs {
                 "text": format!("p{offset}")
             })],
             complete: end == PageEnd::Last,
+            encoded_line: None,
         }
     }
 
@@ -106,8 +108,8 @@ mod ordered_pairs {
             &mut self,
             _: &Binding,
             owner: StreamOwner,
-            _: &str,
-            from: Option<&Value>,
+            (_, from): (&str, Option<&Value>),
+            _: &mut TurnBudget,
         ) -> Paged {
             let mut s = self.0.lock().unwrap();
             if s.mode == SourceMode::Pending {
@@ -125,6 +127,7 @@ mod ordered_pairs {
                     cursor: c.clone(),
                     items: Vec::new(),
                     complete: true,
+                    encoded_line: None,
                 });
             }
             s.owner = Some(owner);
@@ -143,7 +146,13 @@ mod ordered_pairs {
             Paged::Ready(first)
         }
 
-        fn focus(&mut self, _: &Binding, owner: StreamOwner, request: &str) -> Paged {
+        fn focus(
+            &mut self,
+            _: &Binding,
+            owner: StreamOwner,
+            request: &str,
+            _: &mut TurnBudget,
+        ) -> Paged {
             let mut s = self.0.lock().unwrap();
             if s.owner != Some(owner) {
                 return Paged::Unavailable;
@@ -163,7 +172,13 @@ mod ordered_pairs {
             Paged::Ready(first)
         }
 
-        fn next(&mut self, _: &Binding, owner: StreamOwner, _: &Value) -> Paged {
+        fn next(
+            &mut self,
+            _: &Binding,
+            owner: StreamOwner,
+            _: &Value,
+            _: &mut TurnBudget,
+        ) -> Paged {
             let mut s = self.0.lock().unwrap();
             if s.owner != Some(owner) {
                 return Paged::Unavailable;
@@ -204,7 +219,12 @@ mod ordered_pairs {
             }
         }
 
-        fn changes(&mut self, _: &Binding, owner: StreamOwner) -> Option<Vec<(Value, Value)>> {
+        fn changes(
+            &mut self,
+            _: &Binding,
+            owner: StreamOwner,
+            _: &mut TurnBudget,
+        ) -> Option<Vec<(Value, Value)>> {
             let mut s = self.0.lock().unwrap();
             let bad = s.owner != Some(owner) || s.staged_focus.is_some();
             if bad {

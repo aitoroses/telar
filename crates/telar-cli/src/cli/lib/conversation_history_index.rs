@@ -1,6 +1,7 @@
 use super::attach_transcript::{StampedBytes, Transcript};
-use super::conversation_auth::{Binding, hex};
-use super::conversation_endpoint::Page;
+use super::conversation_auth::hex;
+use super::conversation_budget::TurnBudget;
+use super::js_transport::JsTransport;
 use super::runner_impl::InstallationWorld;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -22,7 +23,7 @@ pub(super) fn digest_hex(hasher: &Sha256) -> String {
     hex(&hasher.clone().finalize())
 }
 
-const fn u64_decimal_len(mut n: u64) -> usize {
+pub(super) const fn u64_decimal_len(mut n: u64) -> usize {
     if n == 0 {
         return 1;
     }
@@ -38,118 +39,6 @@ const fn u64_decimal_len(mut n: u64) -> usize {
 pub(super) enum PageEnd {
     Partial,
     Complete,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct EnvelopeSizing {
-    base_len: usize,
-}
-
-impl EnvelopeSizing {
-    pub(super) fn new(binding: &Binding, request: &str, epoch: &str) -> Self {
-        let head = json!({
-            "format": "telar.conversation/1",
-            "kind": "snapshot",
-            "instance": binding.instance,
-            "surface": binding.surface,
-            "seat": binding.seat,
-            "generation": binding.generation,
-            "requestId": request,
-            "cursor": { "epoch": epoch, "offset": 0 },
-            "items": [],
-            "complete": true
-        });
-        Self {
-            base_len: head.to_string().len(),
-        }
-    }
-
-    pub(super) const fn base_len(self) -> usize {
-        self.base_len
-    }
-
-    pub(super) const fn frame_len(self, offset: u64, end: PageEnd, body: usize) -> usize {
-        let extra_digits = u64_decimal_len(offset).saturating_sub(1);
-        let extra_complete = match end {
-            PageEnd::Complete => 0,
-            PageEnd::Partial => 1,
-        };
-        self.base_len
-            .saturating_add(extra_digits)
-            .saturating_add(extra_complete)
-            .saturating_add(body)
-    }
-}
-
-fn build_empty_page(
-    binding: &Binding,
-    (request, epoch): (&str, &str),
-    metrics: &mut HistoryMetrics,
-) -> Option<(Page, usize)> {
-    let env = EnvelopeSizing::new(binding, request, epoch);
-    let head = env.frame_len(0, PageEnd::Complete, 0);
-    metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(head);
-    (head <= PAGE_BYTES).then_some(())?;
-    Some((
-        Page {
-            cursor: json!({ "epoch": epoch, "offset": 0 }),
-            items: Vec::new(),
-            complete: true,
-        },
-        0,
-    ))
-}
-
-pub(super) fn build_one_page(
-    binding: &Binding,
-    (request, epoch): (&str, &str),
-    items: &[Value],
-    start_index: usize,
-    metrics: &mut HistoryMetrics,
-) -> Option<(Page, usize)> {
-    if items.is_empty() && start_index == 0 {
-        return build_empty_page(binding, (request, epoch), metrics);
-    }
-    let slice = items.get(start_index..)?;
-    if slice.is_empty() {
-        return None;
-    }
-    let env = EnvelopeSizing::new(binding, request, epoch);
-    metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(env.base_len());
-    let mut page_items = Vec::new();
-    let mut body_size = 0_usize;
-    let mut end_index = start_index;
-    for (rel, item) in slice.iter().enumerate() {
-        let next_idx = start_index.saturating_add(rel).saturating_add(1);
-        let next_u64 = u64::try_from(next_idx).ok()?;
-        let end = if next_idx >= items.len() {
-            PageEnd::Complete
-        } else {
-            PageEnd::Partial
-        };
-        let len = item.to_string().len();
-        metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(len);
-        if env.frame_len(next_u64, end, len) > PAGE_BYTES {
-            return None;
-        }
-        let sep = usize::from(body_size > 0);
-        let next_body = body_size.saturating_add(len).saturating_add(sep);
-        if !page_items.is_empty() && env.frame_len(next_u64, end, next_body) > PAGE_BYTES {
-            break;
-        }
-        body_size = if body_size == 0 { len } else { next_body };
-        page_items.push(item.clone());
-        end_index = next_idx;
-    }
-    let complete = end_index >= items.len();
-    Some((
-        Page {
-            cursor: json!({ "epoch": epoch, "offset": end_index }),
-            items: page_items,
-            complete,
-        },
-        end_index,
-    ))
 }
 
 pub(super) fn item_id_order(item: &Value) -> Option<(String, usize)> {
@@ -207,30 +96,42 @@ impl VerifyPass {
         }
     }
 
+    pub(super) fn matches(&self, stamp: FileStamp, target_end: u64) -> bool {
+        self.start_stamp == stamp && self.target_end == target_end
+    }
+
     pub(super) fn step(
         &mut self,
         at: &Transcript,
         file_id: FileIdentity,
         expected_digest: &str,
-        metrics: &mut HistoryMetrics,
+        (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     ) -> VerifyOutcome {
         if self.target_end == 0 {
             return VerifyOutcome::Verified(self.start_stamp);
         }
         let rem = usize::try_from(self.target_end.saturating_sub(self.offset))
             .unwrap_or(HASH_CHUNK_BYTES);
-        let want = rem.min(HASH_CHUNK_BYTES);
-        let chunk = at.read_range(self.offset, want, MAX_BYTES);
-        let Some(chunk) = chunk.filter(|c| c.stamp == self.start_stamp && c.bytes.len() == want)
-        else {
+        let want = budget.max_read_hash(rem.min(HASH_CHUNK_BYTES));
+        if want == 0 {
+            return VerifyOutcome::Pending;
+        }
+        let Some(chunk) = at.read_range(self.offset, want, MAX_BYTES) else {
             return self.restart_or_fail(at, file_id);
         };
-        metrics.read_bytes = metrics.read_bytes.saturating_add(chunk.bytes.len());
-        metrics.hash_bytes = metrics.hash_bytes.saturating_add(chunk.bytes.len());
+        let got = chunk.bytes.len();
+        budget.charge_read(got);
+        metrics.read_bytes = metrics.read_bytes.saturating_add(got);
+        let same_stamp = chunk.stamp == self.start_stamp;
+        if !same_stamp || got != want {
+            return self.restart_or_fail(at, file_id);
+        }
+        budget.charge_hash(got);
+        metrics.hash_bytes = metrics.hash_bytes.saturating_add(got);
         self.hasher.update(&chunk.bytes);
         self.offset = self
             .offset
-            .saturating_add(u64::try_from(chunk.bytes.len()).unwrap_or(u64::MAX));
+            .saturating_add(u64::try_from(got).unwrap_or(u64::MAX));
         if self.offset < self.target_end {
             return VerifyOutcome::Pending;
         }
@@ -261,12 +162,18 @@ impl VerifyPass {
 
 #[derive(Debug, Clone)]
 pub(super) struct LineSpill {
+    pub(super) stamp: FileStamp,
+    pub(super) base: u64,
     pub(super) next: u64,
     pub(super) buf: Vec<u8>,
     pub(super) hasher: Sha256,
 }
 
 impl LineSpill {
+    pub(super) fn matches(&self, stamp: FileStamp, base: u64) -> bool {
+        self.stamp == stamp && self.base == base
+    }
+
     #[cfg(test)]
     pub(super) const fn retained_bytes(&self) -> usize {
         self.buf.len()
@@ -286,8 +193,10 @@ pub(super) struct ChunkLines {
 
 pub(super) enum ChunkStep {
     Lines(ChunkLines),
-    Spilled(FileStamp),
+    Spilled,
     Incomplete { end: u64, stamp: FileStamp },
+    StampChanged(FileStamp),
+    BudgetExhausted,
     Invalid,
 }
 
@@ -302,6 +211,7 @@ struct SpillFinish<'a> {
 fn finish_spilled_lf(
     mut sp: LineSpill,
     fin: SpillFinish<'_>,
+    budget: &mut TurnBudget,
     metrics: &mut HistoryMetrics,
 ) -> ChunkStep {
     let take = fin.pos.saturating_add(1);
@@ -313,6 +223,7 @@ fn finish_spilled_lf(
     }
     sp.buf.extend_from_slice(seg);
     sp.hasher.update(seg);
+    budget.charge_hash(seg.len());
     metrics.hash_bytes = metrics.hash_bytes.saturating_add(seg.len());
     let new_end = sp
         .next
@@ -334,6 +245,7 @@ fn finish_spilled_tail(
     mut sp: LineSpill,
     (stamp, bytes, want, limit): (FileStamp, Vec<u8>, usize, u64),
     spill: &mut Option<LineSpill>,
+    budget: &mut TurnBudget,
     metrics: &mut HistoryMetrics,
 ) -> ChunkStep {
     let end = sp
@@ -347,36 +259,51 @@ fn finish_spilled_tail(
     }
     sp.buf.extend_from_slice(&bytes);
     sp.hasher.update(&bytes);
+    budget.charge_hash(bytes.len());
     metrics.hash_bytes = metrics.hash_bytes.saturating_add(bytes.len());
     sp.next = end;
     *spill = Some(sp);
-    ChunkStep::Spilled(stamp)
+    ChunkStep::Spilled
 }
 
 fn step_spilled_chunk(
     at: &Transcript,
-    (file_id, limit): (FileIdentity, u64),
+    (file_id, expected_stamp, offset, limit): (FileIdentity, FileStamp, u64, u64),
     sp: LineSpill,
     spill: &mut Option<LineSpill>,
-    metrics: &mut HistoryMetrics,
+    (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> ChunkStep {
+    if !sp.matches(expected_stamp, offset) {
+        return ChunkStep::StampChanged(expected_stamp);
+    }
     let rem = usize::try_from(limit.saturating_sub(sp.next)).unwrap_or(CHUNK_BYTES);
-    let want = rem.min(CHUNK_BYTES);
-    if want == 0 {
+    if rem == 0 {
         let Some(stamp) = at.stamp().filter(|st| st.id() == file_id) else {
             return ChunkStep::Invalid;
         };
+        if stamp != sp.stamp {
+            return ChunkStep::StampChanged(stamp);
+        }
         return ChunkStep::Incomplete {
             end: sp.next,
             stamp,
         };
     }
+    let want = budget.max_read_hash(rem.min(CHUNK_BYTES));
+    if want == 0 {
+        *spill = Some(sp);
+        return ChunkStep::BudgetExhausted;
+    }
     let Some(StampedBytes { stamp, bytes }) = at.read_range(sp.next, want, MAX_BYTES) else {
         return ChunkStep::Invalid;
     };
+    budget.charge_read(bytes.len());
     metrics.read_bytes = metrics.read_bytes.saturating_add(bytes.len());
-    if stamp.id() != file_id || stamp.size() < sp.next {
+    if stamp.id() != file_id || stamp.size() < offset {
         return ChunkStep::Invalid;
+    }
+    if stamp != sp.stamp {
+        return ChunkStep::StampChanged(stamp);
     }
     if let Some(pos) = bytes.iter().position(|b| *b == b'\n') {
         return finish_spilled_lf(
@@ -387,10 +314,11 @@ fn step_spilled_chunk(
                 pos,
                 limit,
             },
+            budget,
             metrics,
         );
     }
-    finish_spilled_tail(sp, (stamp, bytes, want, limit), spill, metrics)
+    finish_spilled_tail(sp, (stamp, bytes, want, limit), spill, budget, metrics)
 }
 
 fn finish_fresh_lines(
@@ -398,13 +326,14 @@ fn finish_fresh_lines(
     (offset, limit, read_end, reached_end): (u64, u64, u64, bool),
     (cut, lines): (usize, u64),
     base_hasher: &Sha256,
-    metrics: &mut HistoryMetrics,
+    (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> ChunkStep {
     let Some(slice) = bytes.get(..cut) else {
         return ChunkStep::Invalid;
     };
     let mut new_hasher = base_hasher.clone();
     new_hasher.update(slice);
+    budget.charge_hash(slice.len());
     metrics.hash_bytes = metrics.hash_bytes.saturating_add(slice.len());
     let new_end = offset.saturating_add(u64::try_from(cut).unwrap_or(u64::MAX));
     let tail = bytes.get(cut..).unwrap_or(&[]);
@@ -424,19 +353,26 @@ fn finish_fresh_lines(
 
 fn step_fresh_chunk(
     at: &Transcript,
-    file_id: FileIdentity,
+    (file_id, expected_stamp): (FileIdentity, FileStamp),
     (offset, limit): (u64, u64),
     (spill, base_hasher): (&mut Option<LineSpill>, &Sha256),
-    metrics: &mut HistoryMetrics,
+    (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> ChunkStep {
     let rem = usize::try_from(limit.saturating_sub(offset)).unwrap_or(CHUNK_BYTES);
-    let want = rem.min(CHUNK_BYTES);
+    let want = budget.max_read_hash(rem.min(CHUNK_BYTES));
+    if want == 0 {
+        return ChunkStep::BudgetExhausted;
+    }
     let Some(stamped) = at.read_range(offset, want, MAX_BYTES) else {
         return ChunkStep::Invalid;
     };
+    budget.charge_read(stamped.bytes.len());
     metrics.read_bytes = metrics.read_bytes.saturating_add(stamped.bytes.len());
     if stamped.stamp.id() != file_id || stamped.stamp.size() < offset {
         return ChunkStep::Invalid;
+    }
+    if stamped.stamp != expected_stamp {
+        return ChunkStep::StampChanged(stamped.stamp);
     }
     let read_end = offset.saturating_add(u64::try_from(stamped.bytes.len()).unwrap_or(u64::MAX));
     let reached_end = read_end >= limit || stamped.bytes.len() < want;
@@ -446,7 +382,7 @@ fn step_fresh_chunk(
             (offset, limit, read_end, reached_end),
             (cut, lines),
             base_hasher,
-            metrics,
+            (budget, metrics),
         );
     }
     if reached_end {
@@ -460,27 +396,42 @@ fn step_fresh_chunk(
     }
     let mut hasher = base_hasher.clone();
     hasher.update(&stamped.bytes);
+    budget.charge_hash(stamped.bytes.len());
     metrics.hash_bytes = metrics.hash_bytes.saturating_add(stamped.bytes.len());
     let stamp = stamped.stamp;
     *spill = Some(LineSpill {
+        stamp,
+        base: offset,
         next: read_end,
         buf: stamped.bytes,
         hasher,
     });
-    ChunkStep::Spilled(stamp)
+    ChunkStep::Spilled
 }
 
 pub(super) fn read_chunk_step(
     at: &Transcript,
-    file_id: FileIdentity,
+    (file_id, expected_stamp): (FileIdentity, FileStamp),
     (offset, limit): (u64, u64),
     (spill, base_hasher): (&mut Option<LineSpill>, &Sha256),
-    metrics: &mut HistoryMetrics,
+    (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> ChunkStep {
     if let Some(sp) = spill.take() {
-        step_spilled_chunk(at, (file_id, limit), sp, spill, metrics)
+        step_spilled_chunk(
+            at,
+            (file_id, expected_stamp, offset, limit),
+            sp,
+            spill,
+            (budget, metrics),
+        )
     } else {
-        step_fresh_chunk(at, file_id, (offset, limit), (spill, base_hasher), metrics)
+        step_fresh_chunk(
+            at,
+            (file_id, expected_stamp),
+            (offset, limit),
+            (spill, base_hasher),
+            (budget, metrics),
+        )
     }
 }
 
@@ -753,7 +704,6 @@ fn call_reducer(
     reducer: &Value,
     metrics: &mut HistoryMetrics,
 ) -> Option<(Value, usize)> {
-    let state_in = reducer.to_string().len();
     let args = json!({
         "runtime": profile.get("runtime"),
         "profile": profile,
@@ -761,11 +711,14 @@ fn call_reducer(
         "context": { "cwd": cwd, "reducer": reducer },
         "transcript": transcript
     });
-    let req_bytes = args.to_string().len();
-    let out = world.exchange("runtime:history", args).ok()?;
-    let resp_bytes = out.to_string().len();
-    let state_out = resp_bytes;
-    metrics.charge_exchange(req_bytes, resp_bytes, state_in.saturating_add(state_out));
+    let res = world.exchange("runtime:history", args);
+    let (req_bytes, resp_bytes) = world
+        .transport
+        .as_ref()
+        .map_or((0, 0), JsTransport::last_wire_bytes);
+    let state_in = req_bytes.saturating_sub(transcript.len());
+    metrics.charge_exchange(req_bytes, resp_bytes, state_in.saturating_add(resp_bytes));
+    let out = res.ok()?;
     Some((out, req_bytes.saturating_add(resp_bytes)))
 }
 

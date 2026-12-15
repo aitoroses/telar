@@ -129,6 +129,7 @@ pub(super) struct JsTransport {
     refused_by: Option<&'static str>,
     reuses: u32,
     tainted: bool,
+    last_wire_bytes: (usize, usize),
 }
 
 impl JsTransport {
@@ -184,6 +185,7 @@ impl JsTransport {
             refused_by: None,
             reuses: 0,
             tainted: false,
+            last_wire_bytes: (0, 0),
         })
     }
 
@@ -197,6 +199,10 @@ impl JsTransport {
 
     pub(super) fn memory_usage_bytes(&self) -> usize {
         self.plugin.memory_usage_bytes()
+    }
+
+    pub(super) const fn last_wire_bytes(&self) -> (usize, usize) {
+        self.last_wire_bytes
     }
 
     pub(super) fn rebind_powers(&mut self, bridges: HostBridges) -> Result<(), PluginError> {
@@ -228,7 +234,9 @@ impl JsTransport {
         call: &StdioFrame,
         deadline: CallDeadline,
     ) -> Result<StdioFrame, PluginError> {
+        self.last_wire_bytes = (0, 0);
         let line = encode_wire_frame(call)?;
+        self.last_wire_bytes.0 = line.len();
         let reply = self
             .plugin
             .call_line(&line, move || deadline.is_expired())
@@ -238,6 +246,7 @@ impl JsTransport {
                     message,
                 })
             })?;
+        self.last_wire_bytes.1 = reply.len();
         decode_wire_frame(&reply)
     }
 }

@@ -268,6 +268,7 @@ pub(crate) mod tests {
                 cursor: json!({ "epoch": "e1", "offset": i }),
                 items: vec![item(i)],
                 complete: i == pages,
+                encoded_line: None,
             })
             .collect()
     }

@@ -19,7 +19,7 @@ mod proof_suite {
     use std::sync::{Arc, Mutex};
     use telar_cli::cli::{
         Binding, ConversationDriver, ConversationEndpoint, FocusEnv, FocusTarget, Page, Paged,
-        SnapshotSource, StreamOwner, request_focus,
+        SnapshotSource, StreamOwner, TurnBudget, request_focus,
     };
     use telar_core::world::{Clock, ManualClock, TimestampMs};
     use telar_scratch::socket_dir;
@@ -35,17 +35,24 @@ mod proof_suite {
     struct ProofSource(Arc<Mutex<ProofSourceState>>);
 
     impl SnapshotSource for ProofSource {
-        fn page(&mut self, _: &Binding, _: StreamOwner, _: &str, _: Option<&Value>) -> Paged {
+        fn page(
+            &mut self,
+            _: &Binding,
+            _: StreamOwner,
+            _: (&str, Option<&Value>),
+            _: &mut TurnBudget,
+        ) -> Paged {
             Paged::Ready(Page {
                 cursor: json!({ "epoch": "e-A", "offset": 1 }),
                 items: vec![
                     json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "seed" }),
                 ],
                 complete: true,
+                encoded_line: None,
             })
         }
 
-        fn focus(&mut self, _: &Binding, _: StreamOwner, _: &str) -> Paged {
+        fn focus(&mut self, _: &Binding, _: StreamOwner, _: &str, _: &mut TurnBudget) -> Paged {
             self.0.lock().unwrap().staged = Some(String::from("e-B"));
             Paged::Ready(Page {
                 cursor: json!({ "epoch": "e-B", "offset": 1 }),
@@ -53,6 +60,7 @@ mod proof_suite {
                     json!({ "id": "m0", "order": 0, "revision": 0, "role": "user", "text": "foc" }),
                 ],
                 complete: true,
+                encoded_line: None,
             })
         }
 
@@ -72,7 +80,12 @@ mod proof_suite {
             }
         }
 
-        fn changes(&mut self, _: &Binding, _: StreamOwner) -> Option<Vec<(Value, Value)>> {
+        fn changes(
+            &mut self,
+            _: &Binding,
+            _: StreamOwner,
+            _: &mut TurnBudget,
+        ) -> Option<Vec<(Value, Value)>> {
             let mut s = self.0.lock().unwrap();
             Some(s.pending_upserts.drain(..).collect())
         }

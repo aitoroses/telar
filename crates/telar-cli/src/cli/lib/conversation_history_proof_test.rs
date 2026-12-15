@@ -1,78 +1,32 @@
 #[cfg(test)]
 mod tests {
-    use super::super::Streams;
-    use super::super::args::Format;
-    use super::super::config_update::cmd_update;
     use super::super::conversation_auth::Binding;
+    use super::super::conversation_budget::TurnBudget;
     use super::super::conversation_endpoint::{Page, Paged, SnapshotSource, WitnessStatus};
-    use super::super::conversation_history::{NativeHistory, Routes, reinstall, set_test_route};
+    use super::super::conversation_history::{NativeHistory, Routes, set_test_route};
     use super::super::conversation_history_index::HistoryMetrics;
+    use super::super::conversation_history_test::tests::{
+        install_acp_routes as install_acp_with_creds, user_line as user_row,
+    };
     use super::super::conversation_lifecycle::StreamOwner;
-    use super::super::home::InstallationHome;
-    use super::super::host::load_host_state;
-    use super::super::host_runner_test::unresolved_launch_crash::test_cli_env;
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use telar_powers::process::ExitCode;
     use telar_scratch::scratch;
 
     const CHAT: &str = "acme/surface/chat/1";
     const SEAT1: &str = "s-000001";
     const SEAT2: &str = "s-000002";
 
-    const INST: &str = concat!(
-        "import { answer, contract, defineClass, defineInstallation, defineSurface, fields, installation, protocol, role, step, t } from \"telar/spec\";\n",
-        "import { acpRuntime, terminalSurface } from \"telar/std\";\n",
-        "const reviewer = role(\"reviewer\", { view: \"all\" });\n",
-        "const ops = defineClass(\"ops\", { authorized: [reviewer] });\n",
-        "const empty = contract(\"empty\", {});\n",
-        "const review = protocol(\"review\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(reviewer, empty)] })] });\n",
-        "const chat = defineSurface({ id: \"acme/surface/chat/1\", mode: \"conversation\", conversation: 1, cfg: terminalSurface.cfg, inbox: terminalSurface.inbox, attach: () => ({ mode: \"conversation\" }) });\n",
-        "export const acme = defineInstallation({ name: \"acme\", runtimes: [acpRuntime], surfaces: [chat], spec: () => installation({ name: \"acme\", roles: [reviewer], classes: [ops], protocols: [review], root: review, roster: { seating: {}, caps: {}, bindings: { reviewer: { by: \"case\" } } } }) });\n",
-        "export const { declare, call } = acme;\n",
-    );
-
     fn install_acp_routes(root: &Path) -> Routes {
-        let team = root.join("team");
-        fs::create_dir_all(&team).unwrap();
-        fs::write(team.join("installation.ts"), INST).unwrap();
-        let cfg = format!(
-            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", pollIntervalMs: 5000, initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Chat\" }} }}], surfaces: {{ \"{CHAT}\": {{}} }}, seating: {{ roles: {{ reviewer: {{ mode: \"turn\", surface: \"{CHAT}\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-test\", cfg: {{ executable: \"/bin/echo\", args: [] }} }} }} }} }} }} as never);\n"
-        );
-        fs::write(team.join("telar.config.ts"), cfg).unwrap();
-        let env = test_cli_env(root);
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut streams = Streams {
-            out: &mut out,
-            err: &mut err,
-            format: Format::Text,
-        };
-        assert_eq!(
-            cmd_update(&team, &env, &mut streams).unwrap(),
-            ExitCode::SUCCESS
-        );
-        let home = InstallationHome::resolve("acme", &env).unwrap();
-        home.ensure_created(&team).unwrap();
-        let loaded = load_host_state(&team).unwrap();
-        let routes = Routes::default();
-        reinstall(&routes, &loaded.config, &home);
-        routes
+        install_acp_with_creds(root).0
     }
 
-    fn user_row(session: &str, cwd: &str, uuid: &str, text: &str) -> String {
-        json!({
-            "type": "user",
-            "uuid": uuid,
-            "sessionId": session,
-            "cwd": cwd,
-            "timestamp": "2026-12-14T10:00:00.000Z",
-            "message": { "role": "user", "content": text }
-        })
-        .to_string()
+    const fn tb() -> TurnBudget {
+        TurnBudget::fresh()
     }
 
     fn hidden_row(session: &str, cwd: &str, idx: usize) -> String {
@@ -129,13 +83,22 @@ mod tests {
         from: Option<&Value>,
     ) -> Page {
         for _ in 0..512 {
-            match hist.page(b, owner, req, from) {
+            match hist.page(b, owner, (req, from), &mut tb()) {
                 Paged::Ready(p) => return p,
                 Paged::Pending => {}
                 Paged::Unavailable => panic!("unexpected Unavailable"),
             }
         }
         panic!("open/resume did not finish within bound");
+    }
+
+    fn drain_next_page(hist: &mut NativeHistory, b: &Binding, o: StreamOwner, c: &Value) -> Page {
+        for _ in 0..64 {
+            if let Paged::Ready(p) = hist.next(b, o, c, &mut tb()) {
+                return p;
+            }
+        }
+        panic!("next page did not finish");
     }
 
     fn hidden_burst_with_old(cwd: &str) -> String {
@@ -159,7 +122,7 @@ mod tests {
         hist.release(b, StreamOwner(3));
         append_str(path, &hidden_burst_with_old(cwd));
         assert_eq!(
-            hist.page(b, StreamOwner(4), "r-4", Some(cur_cursor)),
+            hist.page(b, StreamOwner(4), ("r-4", Some(cur_cursor)), &mut tb()),
             Paged::Pending
         );
         let edited = fs::read_to_string(path)
@@ -178,7 +141,7 @@ mod tests {
         .unwrap();
         fs::rename(&repl2, path).unwrap();
         assert_eq!(
-            hist.revalidate_before_send(b, StreamOwner(4), None),
+            hist.revalidate_before_send(b, StreamOwner(4), None, &mut tb()),
             WitnessStatus::Invalid
         );
     }
@@ -201,7 +164,7 @@ mod tests {
         );
         let mut live = Vec::new();
         for _ in 0..64 {
-            live.extend(hist.changes(b, StreamOwner(3)).unwrap());
+            live.extend(hist.changes(b, StreamOwner(3), &mut tb()).unwrap());
             if !live.is_empty() {
                 break;
             }
@@ -239,7 +202,7 @@ mod tests {
 
         append_str(&path, &hidden_burst_with_old(&cwd));
         assert_eq!(
-            hist.page(&b, StreamOwner(2), "r-2", Some(&first.cursor)),
+            hist.page(&b, StreamOwner(2), ("r-2", Some(&first.cursor)), &mut tb()),
             Paged::Pending
         );
 
@@ -280,7 +243,7 @@ mod tests {
         }
         append_str(path, &tail);
         for _ in 0..256 {
-            drop(hist.changes(b, StreamOwner(1)).unwrap());
+            drop(hist.changes(b, StreamOwner(1), &mut tb()).unwrap());
             if !hist.has_pending_work(b, StreamOwner(1)) {
                 break;
             }
@@ -346,10 +309,7 @@ mod tests {
         let b = binding_for(SEAT1, "gen-1");
         let mut page = drain_open_page(&mut hist, &b, StreamOwner(1), "r-1", None);
         while !page.complete {
-            let Paged::Ready(next) = hist.next(&b, StreamOwner(1), &page.cursor) else {
-                panic!("expected next page");
-            };
-            page = next;
+            page = drain_next_page(&mut hist, &b, StreamOwner(1), &page.cursor);
         }
         let (open, retained_open) = hist.metrics_snapshot();
 
@@ -420,8 +380,11 @@ mod tests {
         );
         let mut hist = NativeHistory::new(Arc::clone(&routes));
         let (b1, b2) = (binding_for(SEAT1, "gen-1"), binding_for(SEAT2, "gen-2"));
-        assert_eq!(hist.page(&b1, StreamOwner(1), "r-1", None), Paged::Pending);
-        let p2_ready = hist.page(&b2, StreamOwner(2), "r-2", None);
+        assert_eq!(
+            hist.page(&b1, StreamOwner(1), ("r-1", None), &mut tb()),
+            Paged::Pending
+        );
+        let p2_ready = hist.page(&b2, StreamOwner(2), ("r-2", None), &mut tb());
         assert!(
             matches!(p2_ready, Paged::Ready(_)),
             "seat 2 must progress before seat 1 finishes"
@@ -489,16 +452,11 @@ mod tests {
             "page 1 must build lazily without encoding all pages: {}",
             after_p1.page_encode_bytes
         );
-        let Paged::Ready(mut cur_page) = hist.next(b1, StreamOwner(1), &page1.cursor) else {
-            panic!("expected page 2");
-        };
+        let mut cur_page = drain_next_page(hist, b1, StreamOwner(1), &page1.cursor);
         let (after_p2, _) = hist.metrics_snapshot();
         assert!(after_p2.page_encode_bytes > after_p1.page_encode_bytes);
         while !cur_page.complete {
-            let Paged::Ready(next_p) = hist.next(b1, StreamOwner(1), &cur_page.cursor) else {
-                panic!("expected next page");
-            };
-            cur_page = next_p;
+            cur_page = drain_next_page(hist, b1, StreamOwner(1), &cur_page.cursor);
         }
     }
 
@@ -508,7 +466,7 @@ mod tests {
             &format!("{}\n", user_row("s2", cwd, "u-s2-live", "s2-during-verify")),
         );
         for _ in 0..64 {
-            let got = hist.changes(b2, StreamOwner(2)).unwrap();
+            let got = hist.changes(b2, StreamOwner(2), &mut tb()).unwrap();
             if !got.is_empty() {
                 assert_eq!(got[0].1["text"], json!("s2-during-verify"));
                 return true;
@@ -524,7 +482,7 @@ mod tests {
     ) -> Vec<(Value, Value)> {
         let mut out = Vec::new();
         for _ in 0..64 {
-            out.extend(hist.changes(b, owner).unwrap());
+            out.extend(hist.changes(b, owner, &mut tb()).unwrap());
             if !out.is_empty() {
                 break;
             }
@@ -549,7 +507,7 @@ mod tests {
         let (b1, b2) = (binding_for(SEAT1, "gen-1"), binding_for(SEAT2, "gen-2"));
         verify_lazy_paging_4k(&mut hist, &b1);
         assert!(matches!(
-            hist.page(&b2, StreamOwner(2), "r-2", None),
+            hist.page(&b2, StreamOwner(2), ("r-2", None), &mut tb()),
             Paged::Ready(_)
         ));
         append_str(
@@ -560,7 +518,7 @@ mod tests {
         let mut delivered = Vec::new();
         for _ in 0..32 {
             let (before, _) = hist.metrics_snapshot();
-            let batch = hist.changes(&b1, StreamOwner(1)).unwrap();
+            let batch = hist.changes(&b1, StreamOwner(1), &mut tb()).unwrap();
             let (after, _) = hist.metrics_snapshot();
             let step_hash = after.hash_bytes.saturating_sub(before.hash_bytes);
             assert!(step_hash <= 262_144, "step hashed {step_hash} bytes");
@@ -602,7 +560,10 @@ mod tests {
         assert!(!hist.has_pending_work(&b, StreamOwner(1)));
         let (before, _) = hist.metrics_snapshot();
         for _ in 0..100 {
-            assert_eq!(hist.changes(&b, StreamOwner(1)).unwrap(), Vec::new());
+            assert_eq!(
+                hist.changes(&b, StreamOwner(1), &mut tb()).unwrap(),
+                Vec::new()
+            );
             assert!(!hist.has_pending_work(&b, StreamOwner(1)));
         }
         let (after, _) = hist.metrics_snapshot();
@@ -613,7 +574,10 @@ mod tests {
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].1["text"], json!("completed-after-lf"));
         assert!(!hist.has_pending_work(&b, StreamOwner(1)));
-        assert_eq!(hist.changes(&b, StreamOwner(1)).unwrap(), Vec::new());
+        assert_eq!(
+            hist.changes(&b, StreamOwner(1), &mut tb()).unwrap(),
+            Vec::new()
+        );
     }
 
     fn drain_focus_pages(
@@ -623,17 +587,14 @@ mod tests {
         req: &str,
     ) -> Page {
         let mut p = loop {
-            match hist.focus(b, owner, req) {
+            match hist.focus(b, owner, req, &mut tb()) {
                 Paged::Ready(page) => break page,
                 Paged::Pending => {}
                 Paged::Unavailable => panic!("focus unavailable for {req}"),
             }
         };
         while !p.complete {
-            match hist.next(b, owner, &p.cursor) {
-                Paged::Ready(next_p) => p = next_p,
-                Paged::Pending | Paged::Unavailable => panic!("unexpected focus next"),
-            }
+            p = drain_next_page(hist, b, owner, &p.cursor);
         }
         p
     }
@@ -692,7 +653,7 @@ mod tests {
         let (mut pending_steps, mut seat2_progressed) = (0_usize, false);
         loop {
             let (before, _) = hist.metrics_snapshot();
-            let st = hist.prepare_focus_commit(b1, StreamOwner(1), "r-foc-1");
+            let st = hist.prepare_focus_commit(b1, StreamOwner(1), "r-foc-1", &mut tb());
             let (after, _) = hist.metrics_snapshot();
             assert!(after.read_bytes.saturating_sub(before.read_bytes) <= 262_144);
             assert!(after.hash_bytes.saturating_sub(before.hash_bytes) <= 262_144);
@@ -716,7 +677,7 @@ mod tests {
         drop(drain_focus_pages(hist, b1, StreamOwner(1), "r-foc-fast"));
         let (before_fast, _) = hist.metrics_snapshot();
         assert_eq!(
-            hist.prepare_focus_commit(b1, StreamOwner(1), "r-foc-fast"),
+            hist.prepare_focus_commit(b1, StreamOwner(1), "r-foc-fast", &mut tb()),
             WitnessStatus::Valid
         );
         let (after_fast, _) = hist.metrics_snapshot();
@@ -782,7 +743,7 @@ mod tests {
         let b3 = binding_for(SEAT1, "gen-3");
         let (mc0, _) = hist.metrics_snapshot();
         assert!(matches!(
-            hist.page(&b3, StreamOwner(3), "r-3", None),
+            hist.page(&b3, StreamOwner(3), ("r-3", None), &mut tb()),
             Paged::Ready(_)
         ));
         let (mc1, _) = hist.metrics_snapshot();
@@ -809,21 +770,32 @@ mod tests {
         let mut hist = NativeHistory::new(Arc::clone(&routes));
         let (b1, b2) = (binding_for(SEAT1, "gen-1"), binding_for(SEAT2, "gen-2"));
         let (m0, _) = hist.metrics_snapshot();
-        assert_eq!(hist.page(&b1, StreamOwner(1), "r-1", None), Paged::Pending);
+        assert_eq!(
+            hist.page(&b1, StreamOwner(1), ("r-1", None), &mut tb()),
+            Paged::Pending
+        );
         let (m1, _) = hist.metrics_snapshot();
         assert!(m1.read_bytes.saturating_sub(m0.read_bytes) <= 262_144);
         assert!(m1.hash_bytes.saturating_sub(m0.hash_bytes) <= 262_144);
         assert!(matches!(
-            hist.page(&b2, StreamOwner(2), "r-2", None),
+            hist.page(&b2, StreamOwner(2), ("r-2", None), &mut tb()),
             Paged::Ready(_)
         ));
-        let (m2, _) = hist.metrics_snapshot();
-        let Paged::Ready(page) = hist.page(&b1, StreamOwner(1), "r-1", None) else {
-            panic!("expected ready after second chunk of 300k record");
-        };
+        let mut page = None;
+        for _ in 0..8 {
+            let (mb, _) = hist.metrics_snapshot();
+            let step = hist.page(&b1, StreamOwner(1), ("r-1", None), &mut tb());
+            let (ma, _) = hist.metrics_snapshot();
+            assert!(ma.read_bytes.saturating_sub(mb.read_bytes) <= 262_144);
+            assert!(ma.hash_bytes.saturating_sub(mb.hash_bytes) <= 262_144);
+            assert!(ma.page_encode_bytes.saturating_sub(mb.page_encode_bytes) <= 262_144);
+            if let Paged::Ready(p) = step {
+                page = Some(p);
+                break;
+            }
+        }
+        let page = page.expect("expected ready for 300k record");
         let (m3, _) = hist.metrics_snapshot();
-        assert!(m3.read_bytes.saturating_sub(m2.read_bytes) <= 262_144);
-        assert!(m3.hash_bytes.saturating_sub(m2.hash_bytes) <= 262_144);
         assert!(m3.read_bytes < 310_000 && page.items.len() == 1);
         assert_eq!(page.items[0]["text"].as_str().unwrap().len(), 300_000);
         assert_single_turn_250k(&routes, &mut hist, &tdir, &cwd);
@@ -849,7 +821,7 @@ mod tests {
         let (mut saw_rejected_yield, mut seat2_moved, mut fallback_page) = (false, false, None);
         for _ in 0..64 {
             let (mb, _) = hist.metrics_snapshot();
-            let step = hist.page(b1, StreamOwner(3), "r-ov", Some(cursor));
+            let step = hist.page(b1, StreamOwner(3), ("r-ov", Some(cursor)), &mut tb());
             if let Paged::Ready(p) = step {
                 fallback_page = Some(p);
                 break;
@@ -947,7 +919,7 @@ mod tests {
         let corrupted = with_lf.replacen("one", "ONE", 1);
         assert_eq!(corrupted.len(), with_space.len());
         fs::write(&p, &corrupted).unwrap();
-        assert!((0..64).any(|_| hist.changes(&b2, StreamOwner(2)).is_none()));
+        assert!((0..64).any(|_| { hist.changes(&b2, StreamOwner(2), &mut tb()).is_none() }));
     }
 
     #[test]
@@ -977,7 +949,7 @@ mod tests {
         fs::write(&path, &with_lf).unwrap();
         let mut delivered = Vec::new();
         for _ in 0..64 {
-            delivered.extend(hist.changes(&b, StreamOwner(1)).unwrap());
+            delivered.extend(hist.changes(&b, StreamOwner(1), &mut tb()).unwrap());
             if !delivered.is_empty() {
                 break;
             }
@@ -986,7 +958,10 @@ mod tests {
         assert_eq!(delivered[0].1["text"], json!("same-len-fourth"));
         assert!(!hist.has_pending_work(&b, StreamOwner(1)));
         for _ in 0..200 {
-            assert_eq!(hist.changes(&b, StreamOwner(1)).unwrap(), Vec::new());
+            assert_eq!(
+                hist.changes(&b, StreamOwner(1), &mut tb()).unwrap(),
+                Vec::new()
+            );
         }
         verify_incompatible_same_length_rewrite(&routes, &mut hist, (&tdir, &cwd));
     }

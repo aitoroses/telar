@@ -26,6 +26,7 @@ mod configuration;
 mod context;
 mod conversation_admit;
 mod conversation_auth;
+mod conversation_budget;
 mod conversation_delivery;
 #[cfg(test)]
 mod conversation_delivery_test;
@@ -44,9 +45,11 @@ mod conversation_history_state;
 #[cfg(test)]
 mod conversation_history_test;
 mod conversation_host;
+mod conversation_json_writer;
 mod conversation_lifecycle;
 #[cfg(test)]
 mod conversation_native_history_test;
+mod conversation_page_writer;
 #[cfg(test)]
 mod conversation_partial_test;
 mod conversation_requests;
@@ -140,6 +143,7 @@ use self::context::{
     use_instance,
 };
 pub use self::conversation_auth::Binding;
+pub use self::conversation_budget::TurnBudget;
 pub use self::conversation_endpoint::{
     ConversationEndpoint, Page, Paged, SnapshotSource, WitnessStatus,
 };
