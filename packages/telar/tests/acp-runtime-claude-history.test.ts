@@ -526,6 +526,71 @@ describe("acpRuntime claude-project history", () => {
     expect(view([...snapshot.values()])).toEqual(view(history(rows)));
   });
 
+  it.each([
+    [2, 1_043_191, 160_000, false],
+    [500, 1_048_546, 65_536, true],
+    [500, 1_048_576, 200_000, false],
+  ] as const)(
+    "stages %i blocks in %i bytes with a pooled multibyte identity",
+    (count, bytes, size, separate) => {
+      const uuid = "字".repeat(1_000);
+      const stageId = "edge-" + bytes;
+      const content = Array.from({ length: count }, (_, i) => ({
+        type: "text",
+        text: "a" + i + "-",
+      }));
+      const encode = () =>
+        JSON.stringify({
+          type: "user",
+          sessionId: SESSION,
+          cwd: CWD,
+          uuid,
+          message: { role: "user", content },
+        }) + "\n";
+      const pad = bytes - Buffer.byteLength(encode());
+      const perBlock = Math.floor(pad / count);
+      for (const [i, block] of content.entries()) {
+        block.text += "x".repeat(perBlock + (i === 0 ? pad % count : 0));
+      }
+      const row = encode();
+      expect(Buffer.byteLength(row)).toBe(bytes);
+      const parts = [];
+      for (let pos = 0; pos < row.length; pos += size) parts.push(row.slice(pos, pos + size));
+      if (separate) parts.push("");
+      for (const [i, transcript] of parts.entries()) {
+        const final = i === parts.length - 1;
+        const out = acpRuntime.dispatch("runtime:history", {
+          profile,
+          session: SESSION,
+          transcript,
+          context: {
+            cwd: CWD,
+            reducer: {
+              phase: "stage",
+              line: 0,
+              stageId,
+              reset: i === 0,
+              final,
+              maxBytes: 200_000,
+              hashCap: 210_000,
+            },
+          },
+        });
+        expect(out).toMatchObject({ phase: "stage", accepted: true });
+        if (final)
+          expect(out).toMatchObject({
+            keys: { lines: 1, done: true, aliasKeys: ["u:" + uuid, "um:" + uuid] },
+          });
+      }
+      acpRuntime.dispatch("runtime:history", {
+        profile,
+        session: SESSION,
+        transcript: "",
+        context: { cwd: CWD, reducer: { phase: "drop", stageIds: [stageId] } },
+      });
+    },
+  );
+
   it("paginates 500-block row across items, reduce, and pull within exact UTF-8 maxBytes", () => {
     const blocks = Array.from({ length: 500 }, (_, i) => ({ type: "text", text: `blk-${i}` }));
     const row = `${JSON.stringify({
