@@ -49,6 +49,14 @@ export const dropBuf = id => {
   return 0;
 };
 "#;
+#[cfg(test)]
+const TEST_INSPECT_ENTRY: &str = r"
+export const bufCount = () => BUFS.size;
+export const bufLen = id => {
+  const v = BUFS.get(id);
+  return v === undefined ? -1 : v.length;
+};
+";
 
 #[cfg(test)]
 use observe::record_encode as observe_transport;
@@ -218,7 +226,23 @@ fn status_overhead(b: &Binding, dir: &str) -> usize {
 
 impl Decoder {
     pub(super) fn load() -> Result<Self, String> {
-        Self::load_entry(ENTRY)
+        #[cfg(test)]
+        {
+            Self::load_entry(&format!("{ENTRY}{TEST_INSPECT_ENTRY}"))
+        }
+        #[cfg(not(test))]
+        {
+            Self::load_entry(ENTRY)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_buf_count(&mut self) -> usize {
+        let raw = self
+            .plugin
+            .call_status("bufCount", 0, &[], |_| {})
+            .unwrap_or(0);
+        usize::try_from(raw).unwrap_or(0)
     }
 
     fn load_entry(entry: &str) -> Result<Self, String> {

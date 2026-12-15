@@ -662,6 +662,54 @@ mod tests {
         let _fresh = connect_and_ack_ep(&mut ep, &clock, &creds, SEAT1, "r-fresh-after-66");
     }
 
+    #[test]
+    fn focus_ack_prefix_stored_decoder_and_remaining_credit() {
+        let (root, sock_dir) = (
+            scratch("red-fack").unwrap(),
+            socket_dir("red-fack").unwrap(),
+        );
+        let (_, creds) = install_acp_routes(&root);
+        let s1_pending: PendingUpsert = Arc::new(Mutex::new(None));
+        let s2_pending: PendingUpsert = Arc::new(Mutex::new(None));
+        let auth = auth_seats(&[(SEAT1, "gen-1"), (SEAT2, "gen-2")]);
+        let mut ep = ConversationEndpoint::open(
+            &sock_dir,
+            &creds,
+            auth,
+            Box::new(FocusChurnSource {
+                s1_pending: Arc::clone(&s1_pending),
+                s2_pending: Arc::clone(&s2_pending),
+            }),
+        )
+        .unwrap();
+        let clock = ManualClock::new(TimestampMs::new(1_000));
+        let _ui = connect_and_ack_ep(&mut ep, &clock, &creds, SEAT1, "r-s1-red");
+        let big_text = "m".repeat(320_000);
+        *s1_pending.lock().unwrap() = Some((
+            json!({ "epoch": "ep-focus", "offset": 2 }),
+            json!({
+                "id": "user:u:big:0",
+                "order": 1,
+                "revision": 1,
+                "role": "user",
+                "text": big_text
+            }),
+        ));
+        let mut buf_count_at_200k = 0_usize;
+        for _ in 0..16_usize {
+            observe::reset();
+            let _ = ep.turn_clock(&clock);
+            if observe::seat_bytes(SEAT1).encode > 200_000 {
+                buf_count_at_200k = ep.decoder.test_buf_count();
+                break;
+            }
+        }
+        assert!(
+            buf_count_at_200k > 0,
+            "focus ACK witness gap on baseline: BUFS.size={buf_count_at_200k} when encode>200000"
+        );
+    }
+
     fn verify_shorter_replacement_no_watch() {
         let root = scratch("r3-f6-short").unwrap();
         let (routes, _) = install_acp_routes(&root);
