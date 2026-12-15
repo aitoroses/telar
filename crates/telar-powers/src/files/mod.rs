@@ -5,10 +5,9 @@ pub use self::lib::{
     FileWatcher, FilesError, FilesPower, Fresh, GrantedSqlite, GrantedTx, Handoff, HeldLock,
     LeafLinkState, LineError, Lines, Observed, Outcome, PathWitness, PeerRead, Pending,
     Reservations, Reserve, ReservedPath, RetireError, RetireScope, RetireSelection, RetireTarget,
-    StatementAudit, UnixEndpoint, UnixPeer, WatchChange, check_contained_entry, fresh_nonce,
-    inspect_absolute_witness, inspect_open_file_witness, inspect_path_witness,
-    is_physically_disjoint, list_private_names, read_durable_private, read_private, remove_private,
-    replace_private,
+    StatementAudit, UnixEndpoint, UnixPeer, WatchChange, WitnessOrigin, check_contained_entry,
+    fresh_nonce, inspect_absolute_witness, inspect_open_file_witness, inspect_path_witness,
+    list_private_names, read_durable_private, read_private, remove_private, replace_private,
 };
 #[cfg(any(test, feature = "fixture"))]
 pub use self::lib::{DurableFault, DurablePoint};

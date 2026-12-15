@@ -11,6 +11,8 @@ mod store;
 mod types;
 
 #[cfg(test)]
+mod clearance_test;
+#[cfg(test)]
 mod coverage_test;
 #[cfg(test)]
 mod dormancy_test;
@@ -59,10 +61,10 @@ use self::store::{
 };
 use self::types::PolicyOutcome;
 pub(super) use self::types::{
-    AttemptEvidence, BaselineStatus, Confinement, DeferReason, DenyReason, ExitProof,
-    HandoffAction, HandoffRequest, Mediation, ObservedConsumers, PendingResolution, PolicyDecision,
-    PolicyObserver, PublisherParticipation, PublisherState, RouteOutputSet, SharedUseRequest,
-    Subject, TargetSpec, WorkerOutput,
+    AttemptEvidence, BaselineStatus, ChildRetainedObjects, Confinement, DeferReason, DenyReason,
+    ExitProof, HandoffAction, HandoffRequest, Mediation, ObservedConsumers, PendingResolution,
+    PolicyDecision, PolicyObserver, PublisherParticipation, PublisherState, RouteOutputSet,
+    SharedUseRequest, Subject, TargetSpec, WorkerOutput,
 };
 #[cfg(test)]
 use self::types::{
@@ -211,11 +213,21 @@ impl<'a> CachePolicy<'a> {
     ) -> Result<Observed, PolicyOutcome> {
         self.inst.recheck()?;
         let consumers_1 = self.checked_snapshot(observer)?;
+        if let Some(reason) = &consumers_1.unknown_reach {
+            return Err(PolicyOutcome::Denied(DenyReason::UnknownReach(
+                reason.clone(),
+            )));
+        }
         let seen_1 = observe_store(&ready.reservations)?;
         let seats = self.collect_reconcile_seats(&consumers_1, targets, &seen_1)?;
         let seat_guards = OrderedSeatGuards::try_acquire(&self.inst.home().state_dir, &seats)?;
         self.inst.recheck()?;
         let consumers_2 = self.checked_snapshot(observer)?;
+        if let Some(reason) = &consumers_2.unknown_reach {
+            return Err(PolicyOutcome::Denied(DenyReason::UnknownReach(
+                reason.clone(),
+            )));
+        }
         let seen_2 = observe_store(&ready.reservations)?;
         if consumers_2.revision != consumers_1.revision || seen_2.revision() != seen_1.revision() {
             return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
@@ -590,17 +602,14 @@ impl<'a> CachePolicy<'a> {
         let Some(rec) = self.inst.engine().seats().get(sid) else {
             return false;
         };
-        let has_local_state = self
-            .inst
-            .home()
-            .read_seat_hold(sid.as_str())
-            .ok()
-            .flatten()
-            .is_some()
-            || super::seat_state::read_seat_state_opt(self.inst.home(), sid.as_str())
-                .ok()
-                .flatten()
-                .is_some();
+        let Ok(hold_opt) = self.inst.home().read_seat_hold(sid.as_str()) else {
+            return false;
+        };
+        let Ok(state_opt) = super::seat_state::read_seat_state_opt(self.inst.home(), sid.as_str())
+        else {
+            return false;
+        };
+        let has_local_state = hold_opt.is_some() || state_opt.is_some();
         let is_active_or_tracked = runners.contains_key(sid.as_str())
             || self.inst.pool().has_live_or_pending(sid.as_str())
             || rec.as_active().is_some()

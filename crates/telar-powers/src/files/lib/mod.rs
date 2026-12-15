@@ -28,9 +28,8 @@ mod socket;
 mod wal_snapshot;
 mod watch;
 pub use self::identity::{
-    EntryKind, FileIdentity, LeafLinkState, PathWitness, check_contained_entry,
+    EntryKind, FileIdentity, LeafLinkState, PathWitness, WitnessOrigin, check_contained_entry,
     inspect_absolute_witness, inspect_open_file_witness, inspect_path_witness,
-    is_physically_disjoint,
 };
 #[cfg(any(test, feature = "fixture"))]
 pub use self::private::{DurableFault, DurablePoint};

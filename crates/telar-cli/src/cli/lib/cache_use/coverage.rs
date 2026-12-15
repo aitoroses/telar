@@ -11,9 +11,9 @@ use super::physical::{
 use super::reconcile::generation_key;
 use super::store::ENROLLMENT_DIR;
 use super::{
-    AttemptEvidence, Confinement, DeferReason, DenyReason, Mediation, ObservedConsumers,
-    PolicyOutcome, PublisherParticipation, PublisherState, RouteOutputSet, Subject, TargetSpec,
-    WorkerOutput,
+    AttemptEvidence, ChildRetainedObjects, Confinement, DeferReason, DenyReason, Mediation,
+    ObservedConsumers, PolicyOutcome, PublisherParticipation, PublisherState, RouteOutputSet,
+    Subject, TargetSpec, WorkerOutput,
 };
 use core::iter::once;
 use std::collections::BTreeSet;
@@ -839,9 +839,10 @@ fn collect_holds_and_descriptors(
         }
     }
     for desc in &consumers.retained_descriptors {
-        let blocks = plan.protected_witnesses.iter().any(|w| {
-            compare_witness_to_open_object(w, desc.witness.as_ref(), &desc.path).may_overlap()
-        });
+        let blocks = plan
+            .protected_witnesses
+            .iter()
+            .any(|w| compare_witness_to_open_object(w, desc.witness.as_ref()).may_overlap());
         if blocks {
             plan.consumers.push(ConsumerRecord {
                 actor: desc.holder.clone(),
@@ -862,14 +863,17 @@ fn collect_surviving_children(
     plan: &mut CoveragePlan,
 ) -> Result<(), PolicyOutcome> {
     for child in &consumers.surviving_children {
-        let no_reach = child.paths.is_empty() && child.witnesses.is_empty();
-        let path_blocks = any_prospective_may_overlap(&plan.protected_witnesses, &child.paths);
-        let witness_blocks = child.witnesses.iter().any(|cw| {
-            plan.protected_witnesses
-                .iter()
-                .any(|w| compare_witness_to_open_object(w, Some(cw), Path::new("")).may_overlap())
-        });
-        if no_reach || path_blocks || witness_blocks {
+        let prospective_blocks =
+            any_prospective_may_overlap(&plan.protected_witnesses, &child.prospective_outputs);
+        let retained_blocks = match &child.retained_objects {
+            ChildRetainedObjects::Unknown => true,
+            ChildRetainedObjects::Proven(witnesses) => witnesses.iter().any(|cw| {
+                plan.protected_witnesses
+                    .iter()
+                    .any(|w| compare_witness_to_open_object(w, Some(cw)).may_overlap())
+            }),
+        };
+        if prospective_blocks || retained_blocks {
             if let Some(raw) = &child.seat {
                 plan.seat_ids
                     .insert(require_canonical_route_seat(raw, "surviving child")?);
@@ -880,7 +884,7 @@ fn collect_surviving_children(
                     .clone()
                     .unwrap_or_else(|| child.launch_id.clone()),
                 route: String::from("surviving-child"),
-                paths: child.paths.clone(),
+                paths: child.prospective_outputs.clone(),
                 status: UserStatus::Outstanding(DeferReason::SurvivingChild {
                     launch_id: child.launch_id.clone(),
                     detail: String::from("surviving child retains coverage after restart"),

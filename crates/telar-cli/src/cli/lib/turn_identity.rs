@@ -538,6 +538,29 @@ pub(in super::super) fn seat_ended_and_idle(
         reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
     )
 )]
+pub(in super::super) fn is_paid_turn_settled(
+    store: &SqliteTrailStore,
+    seat: &SeatId,
+    state: &SeatRunnerState,
+    ordinal: u64,
+) -> Result<bool, String> {
+    if ordinal == 0 || state.completed_turns < ordinal {
+        return Ok(false);
+    }
+    let history = SeatHistory::read(store, seat).map_err(|err| match err {
+        SeatPassError::Host(msg) | SeatPassError::Runner(msg) => msg,
+        SeatPassError::StuckWake => String::from("seat wake is stuck"),
+    })?;
+    Ok(history.turns.contains_key(&ordinal))
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
+    )
+)]
 pub(in super::super) fn inspect_seat_gate(
     stores: (&SqliteTrailStore, &InstallationHome),
     (sid, rec, owned): GateSeat<'_>,

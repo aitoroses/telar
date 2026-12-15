@@ -4,7 +4,7 @@ pub(super) mod fixture {
     use super::super::super::disposable_caches::check_disposable_caches;
     use super::super::super::home::InstallationHome;
     use super::super::super::seat_hold::SeatHoldFile;
-    use super::super::super::seat_state::write_seat_state;
+    use super::super::super::seat_state::{read_seat_state_opt, write_seat_state};
     use super::super::super::turn_completion::{Charge, Effects, Launch, Ready, Staged};
     use super::super::super::turn_pool::TurnPool;
     use super::super::super::{default_evaluators, default_validators};
@@ -25,6 +25,7 @@ pub(super) mod fixture {
         StoredInstallationSpec,
     };
     use telar_core::seat::{SeatId, SeatKey};
+    use telar_core::trail::{Work, WorkOutcome};
     use telar_core::world::{ManualClock, TimestampMs};
     use telar_powers::files::Observed;
     use telar_scratch::{Scratch, scratch};
@@ -155,6 +156,26 @@ pub(super) mod fixture {
 
         pub(in super::super) fn end_seat(&mut self, sid: &SeatId) {
             self.engine.close_seat(sid).unwrap();
+        }
+
+        pub(in super::super) fn record_settled_paid_turn(&mut self, sid: &SeatId, ordinal: u64) {
+            let at = NonEmptyString::new("2026-12-15T12:00:00Z").unwrap();
+            let work = Work {
+                id: NonEmptyString::new(format!("{}:turn-{ordinal}", sid.as_str())).unwrap(),
+                started_at: at.clone(),
+                ended_at: at,
+                evidence: None,
+                cases: Vec::new(),
+                outcome: Some(WorkOutcome::Done),
+                profile: Some(NonEmptyString::new("worker@acct-a").unwrap()),
+                session: None,
+            };
+            self.engine.record_work(sid, work).unwrap();
+            let mut state = read_seat_state_opt(&self.home, sid.as_str())
+                .unwrap()
+                .unwrap_or_default();
+            state.completed_turns = state.completed_turns.max(ordinal);
+            write_seat_state(&self.home, sid.as_str(), &state).unwrap();
         }
 
         pub(in super::super) fn enroll_clean(&self, targets: &[TargetSpec]) -> EnrollmentReceipt {
@@ -498,9 +519,22 @@ pub(super) mod fixture {
             purpose: String::from("turn"),
             attempt_id: attempt.to_owned(),
             launch_id: launch.to_owned(),
-            paid_ordinal: Some(1),
+            paid_ordinal: None,
             route: String::from("worker/acct-a"),
             worker_outputs: Vec::new(),
+        }
+    }
+
+    pub(in super::super) fn shared_paid_req(
+        targets: Vec<TargetSpec>,
+        seat: &str,
+        attempt: &str,
+        launch: &str,
+        paid_ordinal: u64,
+    ) -> SharedUseRequest {
+        SharedUseRequest {
+            paid_ordinal: Some(paid_ordinal),
+            ..shared_req(targets, seat, attempt, launch)
         }
     }
 

@@ -7,9 +7,9 @@ mod tests {
         proof_nospawn, shared_req, target,
     };
     use super::super::{
-        AssociatedUsePermit, CachePolicy, CheckedInstallation, DeferReason, ExitProof,
-        HandoffAction, HandoffRequest, ObservedConsumers, PhysicalWitness, PolicyDecision,
-        RetainedDescriptor, StaticObserver, SurvivingChild, WeakExitSignal,
+        AssociatedUsePermit, CachePolicy, CheckedInstallation, ChildRetainedObjects, DeferReason,
+        ExitProof, HandoffAction, HandoffRequest, ObservedConsumers, PhysicalWitness,
+        PolicyDecision, RetainedDescriptor, StaticObserver, SurvivingChild, WeakExitSignal,
     };
     use std::fs::{self, File};
     use std::os::unix::fs::symlink;
@@ -143,10 +143,9 @@ mod tests {
 
     #[test]
     fn partial_associated_permit_has_no_finish_and_drop_keeps_both_rows_blocked() {
-        struct AbsentFinishToken;
         trait ProbeNoFinish {
-            fn finish(&self) -> AbsentFinishToken {
-                AbsentFinishToken
+            fn finish(&self) -> bool {
+                false
             }
         }
         impl ProbeNoFinish for AssociatedUsePermit {}
@@ -173,7 +172,10 @@ mod tests {
         assert_eq!(associated.grant(), reserved_grant);
         assert_eq!(associated.paths().len(), 2);
         assert_eq!(associated.evidence().attempt_id, "att-assoc-drop");
-        let _: AbsentFinishToken = associated.finish();
+        assert!(
+            !associated.finish(),
+            "AssociatedUsePermit must not expose an inherent finish method"
+        );
         drop(associated);
 
         assert_eq!(fx.observe_ready().uses().len(), 2);
@@ -446,8 +448,8 @@ mod tests {
         with_other_child.surviving_children.push(SurvivingChild {
             launch_id: String::from("launch-different"),
             seat: None,
-            paths: vec![dir_a.join("payload.bin")],
-            witnesses: Vec::new(),
+            prospective_outputs: vec![dir_a.join("payload.bin")],
+            retained_objects: ChildRetainedObjects::Proven(Vec::new()),
         });
 
         let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-diff-child");
@@ -514,13 +516,13 @@ mod tests {
             holder: String::from("unrelated-holder"),
             launch_id: None,
             path: unrelated_file,
-            witness: Some(other_witness),
+            witness: Some(other_witness.clone()),
         });
         obs.surviving_children.push(SurvivingChild {
             launch_id: String::from("launch-unrelated"),
             seat: None,
-            paths: vec![unrelated_dir],
-            witnesses: Vec::new(),
+            prospective_outputs: vec![unrelated_dir],
+            retained_objects: ChildRetainedObjects::Proven(vec![other_witness]),
         });
         assert_disjoint_handoff_admitted(&fx, obs);
         drop(open_other);
@@ -569,8 +571,8 @@ mod tests {
         with_child.surviving_children.push(SurvivingChild {
             launch_id: String::from("l-r"),
             seat: Some(sid.as_str().to_owned()),
-            paths: vec![dir],
-            witnesses: Vec::new(),
+            prospective_outputs: vec![dir],
+            retained_objects: ChildRetainedObjects::Unknown,
         });
         assert!(matches!(
             policy_re.with_exclusive_handoff(&hreq, &StaticObserver(with_child), |_| (

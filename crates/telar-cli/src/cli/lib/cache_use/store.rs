@@ -1,5 +1,5 @@
 use super::super::home::files_for_dir;
-use super::capability::CheckedInstallation;
+use super::capability::{CheckedInstallation, InstallationProvenance};
 use super::guard::{map_acquire_error, path_guard_active};
 use super::{DeferReason, DenyReason, PolicyOutcome};
 use core::{fmt, str};
@@ -15,7 +15,6 @@ pub(super) const ENROLLMENT_DIR: &str = "cache-use";
 pub(super) const ENROLLMENT_FILE: &str = "enrollment.json";
 const ENROLLMENT_LOCK: &str = "cache-use-enrollment.lock";
 const LEGACY_ENROLLMENT_FILE: &str = "cache-use-enrollment.json";
-const RESERVE_DIR: &str = "reserve";
 const ENROLLMENT_FORMAT: &str = "telar.cache-use-enrollment/2";
 const MAX_ENROLLMENT_BYTES: u64 = 16_384;
 
@@ -161,11 +160,25 @@ pub(super) type EnrolledParts = (Reservations, Creation, Anchor);
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PersistedHomeTuple {
+    state_root: String,
+    state_ident: (u64, u64),
+    share_root: String,
+    share_ident: (u64, u64),
+    config_root: String,
+    config_ident: (u64, u64),
+    checkout_root: String,
+    checkout_ident: (u64, u64),
+    trail_path: String,
+    trail_ident: (u64, u64),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PersistedEnrollment {
     format: String,
     instance: String,
-    state_root: String,
-    state_ident: (u64, u64),
+    home: PersistedHomeTuple,
     stage: PersistedStage,
 }
 
@@ -189,10 +202,16 @@ pub(super) fn probe_proven_unmanaged(
     inst: &CheckedInstallation<'_>,
 ) -> Result<bool, PolicyOutcome> {
     let state_power = open_state_power(inst)?;
-    let has_dir = probe_flag(&state_power, ENROLLMENT_DIR)?;
-    let has_reserve = probe_flag(&state_power, RESERVE_DIR)?;
-    let has_legacy = probe_flag(&state_power, LEGACY_ENROLLMENT_FILE)?;
-    Ok(!has_dir && !has_reserve && !has_legacy)
+    if probe_flag(&state_power, ENROLLMENT_DIR)?
+        || probe_flag(&state_power, LEGACY_ENROLLMENT_FILE)?
+    {
+        return Ok(false);
+    }
+    match Reservations::prepare(&state_power, inst.instance()) {
+        Ok(_fresh) => Ok(true),
+        Err(RetireError::Rejected(_)) => Ok(false),
+        Err(other) => Err(map_u1_reopen_err(other)),
+    }
 }
 
 pub(super) fn load_under_exclusion(
@@ -378,8 +397,7 @@ fn confirm_creating(
     };
     if parsed.format != ENROLLMENT_FORMAT
         || parsed.instance != inst.instance()
-        || Path::new(&parsed.state_root) != inst.provenance().state_root
-        || parsed.state_ident != inst.provenance().state_ident
+        || !home_matches_provenance(&parsed.home, inst.provenance())
     {
         return Err(RetireError::Conflict(
             "enrollment intent provenance mismatch on readback",
@@ -427,15 +445,16 @@ fn read_enrollment_state(
             String::from("legacy enrollment metadata cannot authorize passage"),
         )));
     }
-    let has_dir = probe_flag(state_power, ENROLLMENT_DIR)?;
-    let has_reserve = probe_flag(state_power, RESERVE_DIR)?;
-    if !has_dir && !has_reserve {
-        return Ok(LoadedEnrollment::Unmanaged);
-    }
-    if !has_dir {
-        return Err(PolicyOutcome::Deferred(DeferReason::EnrolledStateChanged(
-            String::from("reservation store exists without enrollment metadata"),
-        )));
+    if !probe_flag(state_power, ENROLLMENT_DIR)? {
+        return match Reservations::prepare(state_power, inst.instance()) {
+            Ok(_fresh) => Ok(LoadedEnrollment::Unmanaged),
+            Err(RetireError::Rejected(_)) => {
+                Err(PolicyOutcome::Deferred(DeferReason::EnrolledStateChanged(
+                    String::from("reservation store exists without enrollment metadata"),
+                )))
+            }
+            Err(other) => Err(map_u1_reopen_err(other)),
+        };
     }
     let meta_power = open_meta_power(inst)?;
     let raw = match read_durable_private(&meta_power, ENROLLMENT_FILE, MAX_ENROLLMENT_BYTES) {
@@ -470,8 +489,7 @@ fn decode_loaded_record(
         )));
     }
     if record.instance != inst.instance()
-        || Path::new(&record.state_root) != inst.provenance().state_root
-        || record.state_ident != inst.provenance().state_ident
+        || !home_matches_provenance(&record.home, inst.provenance())
     {
         return Err(store_mismatch(String::from(
             "persisted enrollment record belongs to another installation",
@@ -529,25 +547,46 @@ fn reopen_stage(
     Ok((reservations, creation, anchor))
 }
 
+fn path_utf8(path: &Path, label: &str) -> Result<String, PolicyOutcome> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        PolicyOutcome::Deferred(DeferReason::Io(format!("{label} path is not valid utf-8")))
+    })
+}
+
+fn home_matches_provenance(home: &PersistedHomeTuple, prov: &InstallationProvenance) -> bool {
+    Path::new(&home.state_root) == prov.state_root
+        && home.state_ident == prov.state_ident
+        && Path::new(&home.share_root) == prov.share_root
+        && home.share_ident == prov.share_ident
+        && Path::new(&home.config_root) == prov.config_root
+        && home.config_ident == prov.config_ident
+        && Path::new(&home.checkout_root) == prov.checkout_root
+        && home.checkout_ident == prov.checkout_ident
+        && Path::new(&home.trail_path) == prov.trail_path
+        && home.trail_ident == prov.trail_ident
+}
+
 fn build_record(
     inst: &CheckedInstallation<'_>,
     stage: PersistedStage,
 ) -> Result<PersistedEnrollment, PolicyOutcome> {
-    let state_root = inst
-        .provenance()
-        .state_root
-        .to_str()
-        .ok_or_else(|| {
-            PolicyOutcome::Deferred(DeferReason::Io(String::from(
-                "state root path is not valid utf-8",
-            )))
-        })?
-        .to_owned();
+    let prov = inst.provenance();
+    let home = PersistedHomeTuple {
+        state_root: path_utf8(&prov.state_root, "state root")?,
+        state_ident: prov.state_ident,
+        share_root: path_utf8(&prov.share_root, "share root")?,
+        share_ident: prov.share_ident,
+        config_root: path_utf8(&prov.config_root, "config root")?,
+        config_ident: prov.config_ident,
+        checkout_root: path_utf8(&prov.checkout_root, "checkout root")?,
+        checkout_ident: prov.checkout_ident,
+        trail_path: path_utf8(&prov.trail_path, "trail")?,
+        trail_ident: prov.trail_ident,
+    };
     Ok(PersistedEnrollment {
         format: String::from(ENROLLMENT_FORMAT),
         instance: inst.instance().to_owned(),
-        state_root,
-        state_ident: inst.provenance().state_ident,
+        home,
         stage,
     })
 }

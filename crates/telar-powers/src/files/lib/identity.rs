@@ -211,18 +211,16 @@ pub fn check_contained_entry(files: &FilesPower, relative: &str) -> Result<(), F
     super::remove::check_contained_entry(&files.root, relative)
 }
 
-pub fn is_physically_disjoint(
-    files: &FilesPower,
-    target_relative: &str,
-    candidate: &Path,
-) -> Result<bool, FilesError> {
-    check_physically_disjoint(&files.root, target_relative, candidate)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeafLinkState {
     SingleOrDir,
     MultiLinkFile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WitnessOrigin {
+    ProspectivePath,
+    OpenObject,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +229,7 @@ pub struct PathWitness {
     pub ancestors: BTreeSet<(u64, u64)>,
     pub leaf: Option<(u64, u64)>,
     pub link_state: LeafLinkState,
+    pub origin: WitnessOrigin,
     pub complete_ancestry: bool,
 }
 
@@ -287,6 +286,7 @@ pub fn inspect_open_file_witness(
         ancestors,
         leaf: Some(leaf),
         link_state,
+        origin: WitnessOrigin::OpenObject,
         complete_ancestry,
     })
 }
@@ -310,45 +310,9 @@ fn physical_to_witness(phys: PhysicalPath) -> PathWitness {
         ancestors,
         leaf,
         link_state,
+        origin: WitnessOrigin::ProspectivePath,
         complete_ancestry: leaf.is_some(),
     }
-}
-
-fn check_physically_disjoint(
-    root: &Path,
-    target_relative: &str,
-    candidate: &Path,
-) -> Result<bool, FilesError> {
-    if !candidate.is_absolute()
-        || candidate
-            .to_str()
-            .is_some_and(|s| s.is_empty() || s.chars().any(char::is_control))
-    {
-        return Ok(false);
-    }
-    let target_raw = if target_relative.is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(parse_relative_path(target_relative)?)
-    };
-    let Some(target) = resolve_physical(&target_raw) else {
-        return Ok(false);
-    };
-    let Some(cand) = resolve_physical(candidate) else {
-        return Ok(false);
-    };
-    if cand.leaf_multi_link_file
-        || folded_paths_overlap(&target_raw, candidate)
-        || folded_paths_overlap(&target.resolved, &cand.resolved)
-    {
-        return Ok(false);
-    }
-    if target.self_id.is_some_and(|tid| cand.ids.contains(&tid))
-        || cand.self_id.is_some_and(|cid| target.ids.contains(&cid))
-    {
-        return Ok(false);
-    }
-    Ok(true)
 }
 
 struct PhysicalPath {
@@ -490,32 +454,6 @@ impl PhysicalWalk {
         self.queue(&target);
         true
     }
-}
-
-fn folded_paths_overlap(a: &Path, b: &Path) -> bool {
-    let ca = folded_components(a);
-    let cb = folded_components(b);
-    !ca.is_empty() && !cb.is_empty() && ca.iter().zip(&cb).all(|(x, y)| x == y)
-}
-
-fn folded_components(path: &Path) -> Vec<String> {
-    let mut parts = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::RootDir => parts.push(String::from("/")),
-            Component::Normal(s) => parts.push(s.to_string_lossy().to_ascii_lowercase()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if parts.len() > 1 {
-                    drop(parts.pop());
-                }
-            }
-            Component::Prefix(p) => {
-                parts.push(p.as_os_str().to_string_lossy().to_ascii_lowercase());
-            }
-        }
-    }
-    parts
 }
 
 fn io_err(err: &io::Error) -> FilesError {

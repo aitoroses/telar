@@ -50,8 +50,9 @@ mod tests {
         }];
 
         let narrow = shared_req(vec![target("telar/alt")], old_seat.as_str(), "att-n", "l-n");
+        let obs_after = StaticObserver(fx.clean_consumers());
         assert!(matches!(
-            fx.policy().try_shared_use(&narrow, &obs),
+            fx.policy().try_shared_use(&narrow, &obs_after),
             PolicyDecision::Deferred(DeferReason::IncompleteRouteCoverage(_))
         ));
         assert_union_new_and_clear_profile(&fx, (old_seat.as_str(), new_seat.as_str()), &old_grant);

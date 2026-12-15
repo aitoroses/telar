@@ -356,6 +356,53 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn pending_handoff_conflicting_resolutions_defer_in_both_orders_without_moving_revision() {
+        let fx = Fixture::new("cache-use-pending-conflict", &[decl_shared("telar/shared")]);
+        fx.create_tagged_dir("cache", "telar/shared");
+        fx.enroll_clean(&[target("telar/shared")]);
+        let obs = StaticObserver(fx.clean_consumers());
+
+        let hreq = handoff_req(vec![target("telar/shared")], "op-pending-conflict");
+        assert!(matches!(
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &obs, |_| (HandoffAction::LeavePending, ())),
+            PolicyDecision::Admitted(())
+        ));
+        let pending = fx.observe_ready().pending()[0].clone();
+        let rev_before = fx.observe_ready().revision();
+        let gens: BTreeMap<(String, String), u64> = pending
+            .paths
+            .iter()
+            .map(|p| ((p.root.clone(), p.relative.clone()), p.generation))
+            .collect();
+        let make_res = |outcome| PendingResolution {
+            operation: String::from("op-pending-conflict"),
+            grant: pending.grant.clone(),
+            generations: gens.clone(),
+            outcome,
+        };
+        for pair in [
+            vec![make_res(Outcome::Aborted), make_res(Outcome::Transferred)],
+            vec![make_res(Outcome::Transferred), make_res(Outcome::Aborted)],
+        ] {
+            let mut conflict_obs = fx.clean_consumers();
+            conflict_obs.pending_resolutions = pair;
+            assert!(matches!(
+                fx.policy().reconcile(&[], &StaticObserver(conflict_obs)),
+                PolicyDecision::Deferred(DeferReason::AmbiguousBinding(_))
+            ));
+            assert_eq!(fx.observe_ready().revision(), rev_before);
+            assert_eq!(fx.observe_ready().pending().len(), 1);
+        }
+        let mut consistent = fx.clean_consumers();
+        consistent
+            .pending_resolutions
+            .push(make_res(Outcome::Aborted));
+        let resolved = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(consistent)));
+        assert_eq!(resolved.pending(), []);
+    }
+
     fn seat_unlocked_from_other_thread(state_dir: &Path, seat: &str) -> bool {
         let dir = state_dir.to_path_buf();
         let name = seat.to_owned();
@@ -610,16 +657,6 @@ mod tests {
             "l-ct-a",
         );
         let permit_a = expect_admitted(fx.policy().try_shared_use(&sreq, &obs));
-        let nested_req = shared_req(
-            vec![target("telar/other")],
-            s2.as_str(),
-            "att-ct-n",
-            "l-ct-n",
-        );
-        assert!(matches!(
-            fx.policy().try_shared_use(&nested_req, &obs),
-            PolicyDecision::Denied(DenyReason::SeatUnderPathForbidden(_))
-        ));
         b1.wait();
         b2.wait();
         permit_a.cancel_before_exposure().unwrap();

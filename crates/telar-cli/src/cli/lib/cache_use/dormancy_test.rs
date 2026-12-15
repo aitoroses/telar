@@ -101,6 +101,29 @@ mod tests {
     }
 
     #[test]
+    fn empty_declaration_missing_u2_metadata_over_established_u1_store_defers_via_prepare() {
+        let mut fx = Fixture::new(
+            "cache-use-empty-missing-u2-over-u1",
+            &[super::super::fixture_test::fixture::decl_shared("telar/a")],
+        );
+        fx.create_tagged_dir("cache", "telar/a");
+        fx.enroll_clean(&[target("telar/a")]);
+        fs::remove_dir_all(fx.home.state_dir.join("cache-use")).unwrap();
+        fx.set_declarations(&[]);
+
+        let obs = super::super::StaticObserver(fx.clean_consumers());
+        assert!(matches!(
+            fx.policy().check_empty_transition(),
+            PolicyDecision::Deferred(DeferReason::EnrolledStateChanged(_))
+        ));
+        assert!(matches!(
+            fx.policy().reconcile(&[], &obs),
+            PolicyDecision::Deferred(DeferReason::EnrolledStateChanged(_))
+        ));
+        assert!(!fx.home.state_dir.join("cache-use").exists());
+    }
+
+    #[test]
     fn dormant_inactive_configuration_refusal_precedes_persistence() {
         let dir = telar_scratch::scratch("cache-use-inactive-config").unwrap();
         let cfg_dir = dir.join("cfg");

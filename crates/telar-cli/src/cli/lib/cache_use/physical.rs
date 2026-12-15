@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use telar_powers::files::{
-    FilesPower, LeafLinkState, PathWitness, inspect_absolute_witness, inspect_path_witness,
+    FilesPower, LeafLinkState, PathWitness, WitnessOrigin, inspect_absolute_witness,
+    inspect_path_witness,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,13 @@ pub(in super::super) enum WitnessLinkKind {
     MultiLinkFile,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(in super::super) enum WitnessSource {
+    ProspectivePath,
+    OpenObject,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(in super::super) struct PhysicalWitness {
@@ -37,6 +45,7 @@ pub(in super::super) struct PhysicalWitness {
     pub ancestors: BTreeSet<(u64, u64)>,
     pub leaf: Option<(u64, u64)>,
     pub link_kind: WitnessLinkKind,
+    pub source: WitnessSource,
     pub complete_ancestry: bool,
 }
 
@@ -46,11 +55,16 @@ impl PhysicalWitness {
             LeafLinkState::SingleOrDir => WitnessLinkKind::SingleOrDir,
             LeafLinkState::MultiLinkFile => WitnessLinkKind::MultiLinkFile,
         };
+        let source = match w.origin {
+            WitnessOrigin::ProspectivePath => WitnessSource::ProspectivePath,
+            WitnessOrigin::OpenObject => WitnessSource::OpenObject,
+        };
         Self {
             resolved: w.resolved,
             ancestors: w.ancestors,
             leaf: w.leaf,
             link_kind,
+            source,
             complete_ancestry: w.complete_ancestry,
         }
     }
@@ -113,24 +127,11 @@ pub(super) fn compare_witness_to_prospective_path(
 pub(super) fn compare_witness_to_open_object(
     target: &PhysicalWitness,
     open_witness: Option<&PhysicalWitness>,
-    open_path: &Path,
 ) -> PhysicalRelation {
-    if let Some(live) = open_witness {
-        return compare_target_with_live_object(target, live);
-    }
-    if !open_path.is_absolute() {
-        return PhysicalRelation::Unknown;
-    }
-    let Some(live) = witness_absolute(open_path) else {
+    let Some(live) = open_witness else {
         return PhysicalRelation::Unknown;
     };
-    if live.leaf.is_none() || !live.complete_ancestry {
-        return PhysicalRelation::Unknown;
-    }
-    if folded_paths_overlap(&target.resolved, open_path) {
-        return PhysicalRelation::Overlap;
-    }
-    compare_target_with_live_object(target, &live)
+    compare_target_with_live_object(target, live)
 }
 
 fn compare_target_with_live_object(
@@ -142,7 +143,11 @@ fn compare_target_with_live_object(
     {
         return PhysicalRelation::Overlap;
     }
-    if live.leaf.is_none() || !live.complete_ancestry || live.is_multi_link() {
+    if live.source != WitnessSource::OpenObject
+        || live.leaf.is_none()
+        || !live.complete_ancestry
+        || live.is_multi_link()
+    {
         return PhysicalRelation::Unknown;
     }
     if target.resolved.as_os_str().is_empty() || live.resolved.as_os_str().is_empty() {

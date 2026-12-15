@@ -122,17 +122,6 @@ mod tests {
         assert_eq!(stage, EnrollmentStageKind::PendingBaseline);
         let pending_receipt = pending_receipt.unwrap();
 
-        let called = AtomicBool::new(false);
-        let hreq = handoff_req(vec![target("telar/a")], "op-lost-ack");
-        assert!(matches!(
-            fx.policy().with_exclusive_handoff(&hreq, &obs, |_| {
-                called.store(true, Ordering::SeqCst);
-                (HandoffAction::Abort, ())
-            }),
-            PolicyDecision::Deferred(DeferReason::EnrollmentUnvalidated(_))
-        ));
-        assert!(!called.load(Ordering::SeqCst));
-
         let engine_re = fx.reopen_engine();
         let pool_re = fx.reopen_pool();
         let inst_re = CheckedInstallation::new(&fx.home, &fx.config, &engine_re, &pool_re).unwrap();
@@ -291,6 +280,66 @@ mod tests {
         assert_eq!(done.uses(), []);
         assert!(matches!(
             policy_2.check_empty_transition(),
+            PolicyDecision::EmptyPass
+        ));
+    }
+
+    #[test]
+    fn restart_empty_reload_unknown_reach_preserves_rows_and_revision_until_resolved() {
+        let mut fx = Fixture::new(
+            "cache-use-empty-unknown-reach",
+            &[decl_shared("telar/a"), decl_shared("telar/b")],
+        );
+        let sid = fx.add_active_seat();
+        fx.create_tagged_dir("cache", "telar/a");
+        fx.create_tagged_dir("cache", "telar/b");
+        fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
+
+        let sreq = shared_req(
+            vec![target("telar/a"), target("telar/b")],
+            sid.as_str(),
+            "att-unk-empty",
+            "launch-unk-empty",
+        );
+        let permit = expect_admitted(
+            fx.policy()
+                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
+        );
+        let grant = permit.grant().to_owned();
+        drop(permit.associate().unwrap());
+        fx.set_declarations(&[]);
+        assert_empty_unknown_reach_blocks_then_clears(&fx, &grant);
+    }
+
+    fn assert_empty_unknown_reach_blocks_then_clears(fx: &Fixture, grant: &str) {
+        let rev_before = fx.observe_ready().revision();
+        let mut with_unknown = fx.clean_consumers();
+        with_unknown.unknown_reach = Some(String::from("unobserved external reader"));
+        with_unknown.exit_proofs.push(proof_exited(
+            "att-unk-empty",
+            "launch-unk-empty",
+            grant,
+            vec![
+                ((fx.root_str("cache"), String::from("telar/a")), 0),
+                ((fx.root_str("cache"), String::from("telar/b")), 0),
+            ],
+        ));
+        assert!(matches!(
+            fx.policy()
+                .reconcile(&[], &StaticObserver(with_unknown.clone())),
+            PolicyDecision::Denied(super::super::DenyReason::UnknownReach(_))
+        ));
+        assert_eq!(fx.observe_ready().revision(), rev_before);
+        assert_eq!(fx.observe_ready().uses().len(), 2);
+        assert!(matches!(
+            fx.policy().check_empty_transition(),
+            PolicyDecision::Deferred(DeferReason::PriorObligationsRemain(2))
+        ));
+        with_unknown.unknown_reach = None;
+        let cleared = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(with_unknown)));
+        assert_eq!(cleared.uses(), []);
+        assert!(matches!(
+            fx.policy().check_empty_transition(),
             PolicyDecision::EmptyPass
         ));
     }

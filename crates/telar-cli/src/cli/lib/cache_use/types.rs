@@ -255,11 +255,17 @@ pub(in super::super) struct RetainedDescriptor {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(in super::super) enum ChildRetainedObjects {
+    Unknown,
+    Proven(Vec<PhysicalWitness>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in super::super) struct SurvivingChild {
     pub launch_id: String,
     pub seat: Option<String>,
-    pub paths: Vec<PathBuf>,
-    pub witnesses: Vec<PhysicalWitness>,
+    pub prospective_outputs: Vec<PathBuf>,
+    pub retained_objects: ChildRetainedObjects,
 }
 
 #[derive(Debug, Clone, Default)]

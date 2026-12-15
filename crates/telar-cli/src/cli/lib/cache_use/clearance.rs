@@ -2,7 +2,8 @@ use super::super::conversation_requests::ConversationRequests;
 use super::super::disk::canonical_seat_id;
 use super::super::home::InstallationHome;
 use super::super::host_runner::turn_identity::{
-    GateInspection, inspect_seat_gate, is_seat_ended_in_trail, seat_ended_and_idle,
+    GateInspection, inspect_seat_gate, is_paid_turn_settled, is_seat_ended_in_trail,
+    seat_ended_and_idle,
 };
 use super::super::seat_state::read_seat_state_opt;
 use super::super::turn_pool::TurnPool;
@@ -45,6 +46,33 @@ pub(super) fn check_seat_cleared_readonly(
         inspect_seat_gate((engine.store(), home), (seat, Some(rec), None), &state)
             .map_err(DeferReason::Io)?,
     )
+}
+
+pub(super) fn check_paid_turn_settled(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    home: &InstallationHome,
+    seat: &SeatId,
+    ordinal: u64,
+) -> Result<(), DeferReason> {
+    let name = seat.as_str();
+    let Some(state) = read_seat_state_opt(home, name).map_err(DeferReason::Io)? else {
+        return Err(DeferReason::LostSeatState(name.to_owned()));
+    };
+    let settled =
+        is_paid_turn_settled(engine.store(), seat, &state, ordinal).map_err(|detail| {
+            DeferReason::SeatNotSettled {
+                seat: name.to_owned(),
+                detail,
+            }
+        })?;
+    if settled {
+        Ok(())
+    } else {
+        Err(DeferReason::SeatNotSettled {
+            seat: name.to_owned(),
+            detail: format!("paid turn {ordinal} is not settled in committed trail history"),
+        })
+    }
 }
 
 fn check_seat_liveness(

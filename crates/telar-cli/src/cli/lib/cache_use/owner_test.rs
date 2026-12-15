@@ -9,16 +9,17 @@ mod tests {
     };
     use super::super::{
         BaselineStatus, DeferReason, DenyReason, EnrollOutcome, HandoffAction, ObservedConsumers,
-        PendingStart, PolicyDecision, PolicyObserver, PublisherEntry, PublisherParticipation,
-        PublisherState, RetainedDescriptor, RouteOutputSet, SharedUseRequest, StaticObserver,
-        Subject, TerminalHold,
+        PendingStart, PhysicalWitness, PolicyDecision, PolicyObserver, PublisherEntry,
+        PublisherParticipation, PublisherState, RetainedDescriptor, RouteOutputSet,
+        SharedUseRequest, StaticObserver, Subject, TerminalHold,
     };
     use serde_json::{Value, json};
-    use std::fs;
+    use std::fs::{self, File};
     use std::os::unix::fs::symlink;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use telar_core::protocol::ExactJson;
+    use telar_powers::files::inspect_open_file_witness;
     use telar_std::host::{ActiveLease, RunnerState, SeatRunnerState};
 
     #[test]
@@ -54,9 +55,10 @@ mod tests {
         permit.cancel_before_exposure().unwrap();
 
         fx.end_seat(&sid);
+        let obs_ended = StaticObserver(fx.clean_consumers());
         let control = fx
             .policy()
-            .with_exclusive_handoff(&live_req, &obs, |scope| {
+            .with_exclusive_handoff(&live_req, &obs_ended, |scope| {
                 assert_eq!(scope.operation(), "op-active");
                 assert_eq!(scope.selections().len(), 1);
                 assert_eq!(scope.paths().len(), 1);
@@ -675,6 +677,10 @@ mod tests {
         ));
         assert!(!desc_called.load(Ordering::SeqCst));
 
+        let open_disjoint = File::open(dir_b.join("payload.bin")).unwrap();
+        let disjoint_witness = PhysicalWitness::from_power(
+            inspect_open_file_witness(&open_disjoint, Some(&dir_b.join("payload.bin"))).unwrap(),
+        );
         let mut disjoint_desc = fx.clean_consumers();
         disjoint_desc.seat_routes.insert(
             s2.to_owned(),
@@ -687,7 +693,7 @@ mod tests {
             holder: String::from("reader-disjoint"),
             launch_id: None,
             path: dir_b.join("payload.bin"),
-            witness: None,
+            witness: Some(disjoint_witness),
         });
         assert!(matches!(
             fx.policy()
@@ -820,5 +826,89 @@ mod tests {
         ));
         assert!(!fx_pre.home.state_dir.join("reserve").exists());
         assert!(!fx_pre.home.state_dir.join("cache-use").exists());
+    }
+
+    #[test]
+    fn owner_unreadable_seat_state_defers_without_callback() {
+        let mut fx = Fixture::new("cache-use-bad-seat-state", &[decl_shared("telar/shared")]);
+        let s1 = fx.add_active_seat();
+        fx.end_seat(&s1);
+        fx.create_tagged_dir("cache", "telar/shared");
+        fx.enroll_clean(&[target("telar/shared")]);
+
+        let state_file = fx
+            .home
+            .state_dir
+            .join(format!("seats/{}.json", s1.as_str()));
+        fs::write(&state_file, b"{corrupt-seat-state").unwrap();
+
+        let hreq = handoff_req(vec![target("telar/shared")], "op-bad-state");
+        let called = AtomicBool::new(false);
+        assert!(matches!(
+            fx.policy().with_exclusive_handoff(
+                &hreq,
+                &StaticObserver(fx.clean_consumers()),
+                |_| {
+                    called.store(true, Ordering::SeqCst);
+                    (HandoffAction::Abort, ())
+                }
+            ),
+            PolicyDecision::Deferred(DeferReason::Io(_))
+        ));
+        assert!(!called.load(Ordering::SeqCst));
+
+        fs::remove_file(&state_file).unwrap();
+        assert!(matches!(
+            fx.policy().with_exclusive_handoff(
+                &hreq,
+                &StaticObserver(fx.clean_consumers()),
+                |_| (HandoffAction::Abort, ())
+            ),
+            PolicyDecision::Admitted(())
+        ));
+    }
+
+    #[test]
+    fn owner_unreadable_seat_hold_defers_without_callback() {
+        let mut fx = Fixture::new("cache-use-bad-seat-hold", &[decl_shared("telar/shared")]);
+        let s1 = fx.add_active_seat();
+        fx.end_seat(&s1);
+        fx.create_tagged_dir("cache", "telar/shared");
+        fx.enroll_clean(&[target("telar/shared")]);
+
+        let state_file = fx
+            .home
+            .state_dir
+            .join(format!("seats/{}.json", s1.as_str()));
+        fs::remove_file(&state_file).unwrap();
+        let hold_dir = fx.home.state_dir.join("holds");
+        fs::create_dir_all(&hold_dir).unwrap();
+        let hold_file = hold_dir.join(format!("{}.json", s1.as_str()));
+        fs::write(&hold_file, b"{corrupt-seat-hold").unwrap();
+
+        let hreq = handoff_req(vec![target("telar/shared")], "op-bad-hold");
+        let called = AtomicBool::new(false);
+        assert!(matches!(
+            fx.policy().with_exclusive_handoff(
+                &hreq,
+                &StaticObserver(fx.clean_consumers()),
+                |_| {
+                    called.store(true, Ordering::SeqCst);
+                    (HandoffAction::Abort, ())
+                }
+            ),
+            PolicyDecision::Deferred(DeferReason::Io(_))
+        ));
+        assert!(!called.load(Ordering::SeqCst));
+
+        fs::remove_file(&hold_file).unwrap();
+        assert!(matches!(
+            fx.policy().with_exclusive_handoff(
+                &hreq,
+                &StaticObserver(fx.clean_consumers()),
+                |_| (HandoffAction::Abort, ())
+            ),
+            PolicyDecision::Admitted(())
+        ));
     }
 }

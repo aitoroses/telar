@@ -1,7 +1,7 @@
 use super::super::disk::canonical_seat_id;
 use super::super::home::InstallationHome;
 use super::super::turn_pool::TurnPool;
-use super::clearance::{ClearanceMode, check_seat_cleared_readonly};
+use super::clearance::{ClearanceMode, check_paid_turn_settled, check_seat_cleared_readonly};
 use super::coverage::{ResolvedTarget, binding_witnesses, reserved_full_path, subject_label};
 use super::guard::PathKeysAndWitnesses;
 use super::physical::{
@@ -9,15 +9,17 @@ use super::physical::{
     witness_absolute, witness_covers_prior,
 };
 use super::{
-    AttemptEvidence, DeferReason, ExitProof, ObservedConsumers, PendingResolution, PolicyOutcome,
-    PublisherParticipation, PublisherState, SharedUseRequest, Subject,
+    AttemptEvidence, ChildRetainedObjects, DeferReason, ExitProof, ObservedConsumers,
+    PendingResolution, PolicyOutcome, PublisherParticipation, PublisherState, SharedUseRequest,
+    Subject,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use telar_core::case::Engine;
 use telar_core::seat::SeatId;
 use telar_core::world::ManualClock;
-use telar_powers::files::{Binding, Observed, Pending, Reservations, ReservedPath, RetireError};
+use telar_powers::files::{
+    Binding, Observed, Outcome, Pending, Reservations, ReservedPath, RetireError,
+};
 use telar_store::sqlite::SqliteTrailStore;
 
 pub(super) const EVIDENCE_FORMAT: &str = "telar.cache-use.evidence/2";
@@ -166,20 +168,13 @@ pub(super) fn resolve_explicit_pending(
     resolutions: &[PendingResolution],
     mut seen: Observed,
 ) -> Result<Observed, DeferReason> {
-    for resolution in resolutions {
-        let Some(existing) = seen
-            .pending()
-            .iter()
-            .find(|p| p.operation == resolution.operation)
-        else {
-            continue;
-        };
-        verify_pending_resolution_match(existing, resolution)?;
+    let validated = validate_pending_resolutions(seen.pending(), resolutions)?;
+    for (operation, outcome) in validated {
         let prev = seen;
-        match reservations.resolve(&prev, &resolution.operation, resolution.outcome) {
+        match reservations.resolve(&prev, &operation, outcome) {
             Ok(()) => {
                 let next = reservations.observe().map_err(map_retire_defer)?;
-                verify_resolve_delta(&prev, &next, &resolution.operation)?;
+                verify_resolve_delta(&prev, &next, &operation)?;
                 seen = next;
             }
             Err(RetireError::Conflict(msg)) => {
@@ -189,6 +184,42 @@ pub(super) fn resolve_explicit_pending(
         }
     }
     Ok(seen)
+}
+
+type ValidatedPending = Vec<(String, Outcome)>;
+
+fn validate_pending_resolutions(
+    pending: &[Pending],
+    resolutions: &[PendingResolution],
+) -> Result<ValidatedPending, DeferReason> {
+    let mut grouped: BTreeMap<&str, Vec<&PendingResolution>> = BTreeMap::new();
+    for res in resolutions {
+        grouped.entry(res.operation.as_str()).or_default().push(res);
+    }
+    let mut validated = Vec::new();
+    for existing in pending {
+        let Some(entries) = grouped.get(existing.operation.as_str()) else {
+            continue;
+        };
+        let mut agreed: Option<Outcome> = None;
+        for res in entries {
+            verify_pending_resolution_match(existing, res)?;
+            match agreed {
+                None => agreed = Some(res.outcome),
+                Some(prev) if prev == res.outcome => {}
+                Some(_) => {
+                    return Err(DeferReason::AmbiguousBinding(format!(
+                        "conflicting pending resolution outcomes for {}",
+                        existing.operation
+                    )));
+                }
+            }
+        }
+        if let Some(outcome) = agreed {
+            validated.push((existing.operation.clone(), outcome));
+        }
+    }
+    Ok(validated)
 }
 
 fn verify_clear_delta(
@@ -295,9 +326,9 @@ fn verify_attempt_clearable(
         .ok_or_else(|| DeferReason::AmbiguousBinding(String::from("empty attempt")))?;
     let evidence = parse_consistent_evidence(rows, first, ctx.enrollment_digest)?;
     verify_unique_launch_binding(&evidence, first, all_uses)?;
-    verify_subject_cleared(&evidence, ctx)?;
-    verify_no_surviving_or_retained(&evidence, rows, ctx.consumers)?;
-    verify_positive_exit_proof(&evidence, rows, ctx.consumers)
+    let exit_kind = verify_positive_exit_proof(&evidence, rows, ctx.consumers)?;
+    verify_subject_cleared(&evidence, exit_kind, ctx)?;
+    verify_no_surviving_or_retained(&evidence, rows, ctx.consumers)
 }
 
 fn verify_unique_launch_binding(
@@ -395,8 +426,15 @@ fn verify_row_matches_evidence(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitProofKind {
+    NoSpawnOnly,
+    Ran,
+}
+
 fn verify_subject_cleared(
     evidence: &AttemptEvidence,
+    exit_kind: ExitProofKind,
     ctx: &ReconcileCtx<'_>,
 ) -> Result<(), DeferReason> {
     match &evidence.subject {
@@ -415,7 +453,13 @@ fn verify_subject_cleared(
                 ctx.pool,
                 &sid,
                 ClearanceMode::UserAttempt,
-            )
+            )?;
+            if exit_kind == ExitProofKind::Ran
+                && let Some(ordinal) = evidence.paid_ordinal
+            {
+                check_paid_turn_settled(ctx.engine, ctx.home, &sid, ordinal)?;
+            }
+            Ok(())
         }
         Subject::Publisher(id) => {
             let cleared = ctx.consumers.publishers.iter().any(|p| {
@@ -440,18 +484,20 @@ fn verify_no_surviving_or_retained(
     let row_witnesses = collect_row_witnesses(evidence, rows)?;
     for child in &consumers.surviving_children {
         let same_launch = child.launch_id == evidence.launch_id;
-        let unknown_reach = child.paths.is_empty() && child.witnesses.is_empty();
-        let path_overlap = child.paths.iter().any(|p| {
+        let prospective_overlap = child.prospective_outputs.iter().any(|p| {
             row_witnesses
                 .iter()
                 .any(|rw| compare_witness_to_prospective_path(rw, p).may_overlap())
         });
-        let witness_overlap = child.witnesses.iter().any(|cw| {
-            row_witnesses
-                .iter()
-                .any(|rw| compare_witness_to_open_object(rw, Some(cw), Path::new("")).may_overlap())
-        });
-        if same_launch || unknown_reach || path_overlap || witness_overlap {
+        let retained_blocks = match &child.retained_objects {
+            ChildRetainedObjects::Unknown => true,
+            ChildRetainedObjects::Proven(witnesses) => witnesses.iter().any(|cw| {
+                row_witnesses
+                    .iter()
+                    .any(|rw| compare_witness_to_open_object(rw, Some(cw)).may_overlap())
+            }),
+        };
+        if same_launch || prospective_overlap || retained_blocks {
             return Err(DeferReason::SurvivingChild {
                 launch_id: child.launch_id.clone(),
                 detail: String::from("surviving child blocks attempt clearance"),
@@ -460,9 +506,9 @@ fn verify_no_surviving_or_retained(
     }
     for desc in &consumers.retained_descriptors {
         let same_launch = desc.launch_id.as_deref() == Some(evidence.launch_id.as_str());
-        let overlaps = row_witnesses.iter().any(|rw| {
-            compare_witness_to_open_object(rw, desc.witness.as_ref(), &desc.path).may_overlap()
-        });
+        let overlaps = row_witnesses
+            .iter()
+            .any(|rw| compare_witness_to_open_object(rw, desc.witness.as_ref()).may_overlap());
         if same_launch || overlaps {
             return Err(DeferReason::RetainedDescriptor {
                 holder: desc.holder.clone(),
@@ -498,17 +544,24 @@ fn verify_positive_exit_proof(
     evidence: &AttemptEvidence,
     rows: &[Binding],
     consumers: &ObservedConsumers,
-) -> Result<(), DeferReason> {
+) -> Result<ExitProofKind, DeferReason> {
     let mut proven_paths = BTreeMap::new();
+    let mut any_ran = false;
     for proof in &consumers.exit_proofs {
-        check_proof_identity(evidence, proof, &mut proven_paths)?;
+        if check_proof_identity(evidence, proof, &mut proven_paths)? == Some(ExitProofKind::Ran) {
+            any_ran = true;
+        }
     }
     let all_covered = rows.iter().all(|r| {
         let key = (r.path.root.clone(), r.path.relative.clone());
         proven_paths.get(&key).copied() == Some(r.path.generation)
     });
     if all_covered {
-        Ok(())
+        Ok(if any_ran {
+            ExitProofKind::Ran
+        } else {
+            ExitProofKind::NoSpawnOnly
+        })
     } else {
         Err(DeferReason::OutstandingUse {
             attempt: evidence.attempt_id.clone(),
@@ -521,7 +574,7 @@ type ProofParts<'a> = (
     &'a str,
     &'a str,
     &'a str,
-    Option<&'a BTreeMap<(String, String), u64>>,
+    Option<(ExitProofKind, &'a BTreeMap<(String, String), u64>)>,
 );
 
 const fn extract_proof_parts(proof: &ExitProof) -> ProofParts<'_> {
@@ -531,8 +584,13 @@ const fn extract_proof_parts(proof: &ExitProof) -> ProofParts<'_> {
             launch_id,
             grant,
             paths,
-        }
-        | ExitProof::GroupAndDescriptorsExited {
+        } => (
+            attempt_id.as_str(),
+            launch_id.as_str(),
+            grant.as_str(),
+            Some((ExitProofKind::NoSpawnOnly, paths)),
+        ),
+        ExitProof::GroupAndDescriptorsExited {
             attempt_id,
             launch_id,
             grant,
@@ -541,7 +599,7 @@ const fn extract_proof_parts(proof: &ExitProof) -> ProofParts<'_> {
             attempt_id.as_str(),
             launch_id.as_str(),
             grant.as_str(),
-            Some(paths),
+            Some((ExitProofKind::Ran, paths)),
         ),
         ExitProof::UnverifiedSignal {
             attempt_id,
@@ -561,8 +619,8 @@ fn check_proof_identity(
     evidence: &AttemptEvidence,
     proof: &ExitProof,
     proven_paths: &mut BTreeMap<(String, String), u64>,
-) -> Result<(), DeferReason> {
-    let (att, launch, grant, positive_paths) = extract_proof_parts(proof);
+) -> Result<Option<ExitProofKind>, DeferReason> {
+    let (att, launch, grant, positive) = extract_proof_parts(proof);
     let same_attempt = att == evidence.attempt_id;
     let same_launch = launch == evidence.launch_id;
     let same_grant = !grant.is_empty() && grant == evidence.grant;
@@ -575,7 +633,7 @@ fn check_proof_identity(
     if same_attempt
         && same_launch
         && same_grant
-        && let Some(paths) = positive_paths
+        && let Some((kind, paths)) = positive
     {
         for (path, &generation) in paths {
             let gkey = generation_key(&path.0, &path.1);
@@ -587,8 +645,9 @@ fn check_proof_identity(
             }
             proven_paths.insert(path.clone(), generation);
         }
+        return Ok(Some(kind));
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn remaining_blocking_reason(

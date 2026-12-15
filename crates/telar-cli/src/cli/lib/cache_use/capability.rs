@@ -1,14 +1,16 @@
-use super::super::config::{HostConfig, SeatingConfig, SharedCacheConfig};
+use super::super::config::{
+    HostConfig, ProfileConfig, RoleSeatingConfig, SeatingConfig, SeatingMode, SharedCacheConfig,
+};
 use super::super::disposable_caches::DisposableCache;
 use super::super::files_bridge::world_roots_for;
 use super::super::home::{InstallationHome, files_for_dir};
 use super::super::turn_pool::TurnPool;
-use super::{DenyReason, ObservedConsumers, PolicyOutcome};
+use super::{DeferReason, DenyReason, ObservedConsumers, PolicyOutcome};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use telar_core::case::Engine;
-use telar_core::protocol::{RosterSpec, is_valid_instance_name, sha256_bytes_hex};
+use telar_core::protocol::{ExactJson, RosterSpec, is_valid_instance_name, sha256_bytes_hex};
 use telar_core::world::ManualClock;
 use telar_powers::files::{FileIdentity, FilesError, FilesPower};
 use telar_std::host::{GRANTED_ROOTS_DIR, WorldRoots};
@@ -28,6 +30,7 @@ pub(in super::super) struct InstallationProvenance {
     pub checkout_ident: (u64, u64),
     pub trail_path: PathBuf,
     pub trail_ident: (u64, u64),
+    pub trail_seq: u64,
     pub granted_root: PathBuf,
     pub granted_ident: Option<(u64, u64)>,
     pub generation: String,
@@ -102,6 +105,14 @@ impl<'a> CheckedInstallation<'a> {
 
     pub(super) fn recheck(&self) -> Result<(), PolicyOutcome> {
         let (_, current) = validate_provenance(self.home, self.config, self.engine, self.pool)?;
+        if current.trail_seq != self.provenance.trail_seq {
+            return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+                format!(
+                    "trail sequence moved from {} to {} under policy protection",
+                    self.provenance.trail_seq, current.trail_seq
+                ),
+            )));
+        }
         if current != self.provenance {
             return Err(mismatch(String::from(
                 "installation provenance changed under policy protection",
@@ -146,48 +157,88 @@ fn validate_provenance(
     }
     let state_power = home.state_files().map_err(mismatch)?;
     let share_power = home.share_files().map_err(mismatch)?;
+    let dirs = read_home_dirs(&state_power, &share_power, home, config)?;
+    verify_host_meta(home, &dirs.3.0, dirs.3.1)?;
+    let trail = verify_trail(&share_power, engine, config)?;
+    verify_pool_binding(
+        pool,
+        &home.name,
+        [
+            (dirs.0.0.as_path(), dirs.0.1),
+            (dirs.1.0.as_path(), dirs.1.1),
+            (dirs.2.0.as_path(), dirs.2.1),
+        ],
+    )?;
+    let roots = world_roots_for(config, home);
+    let granted = verify_granted_root(&state_power, &roots.granted)?;
+    let subroots = verify_declared_subroots(&state_power, config)?;
+    let provenance = build_provenance(&home.name, config, dirs, trail, (granted, &subroots));
+    Ok((roots, provenance))
+}
+
+type HomeDirIdent = (PathBuf, FileIdentity);
+type HomeDirs = (HomeDirIdent, HomeDirIdent, HomeDirIdent, HomeDirIdent);
+
+fn read_home_dirs(
+    state_power: &FilesPower,
+    share_power: &FilesPower,
+    home: &InstallationHome,
+    config: &HostConfig,
+) -> Result<HomeDirs, PolicyOutcome> {
     let config_power = files_for_dir(&home.config_dir).map_err(mismatch)?;
     let checkout_power = files_for_dir(&config.checkout_dir).map_err(mismatch)?;
-    let (state_root, state_id) = dir_identity(&state_power, "state")?;
-    let (share_root, share_id) = dir_identity(&share_power, "share")?;
-    let (config_root, config_id) = dir_identity(&config_power, "config")?;
-    let (checkout_root, checkout_id) = dir_identity(&checkout_power, "checkout")?;
-    verify_host_meta(home, &checkout_root, checkout_id)?;
-    let (trail_path, trail_id) = verify_trail(&share_power, engine, config)?;
-    if !pool.matches_home(&home.name, &state_root, state_id) {
-        return Err(mismatch(format!(
-            "turn pool is not bound to checked installation {:?} ({})",
-            home.name,
-            state_root.display()
-        )));
-    }
-    let roots = world_roots_for(config, home);
-    let (granted_root, granted_ident) = verify_granted_root(&state_power, &roots.granted)?;
-    let subroot_idents = verify_declared_subroots(&state_power, config)?;
+    Ok((
+        dir_identity(state_power, "state")?,
+        dir_identity(share_power, "share")?,
+        dir_identity(&config_power, "config")?,
+        dir_identity(&checkout_power, "checkout")?,
+    ))
+}
+
+fn build_provenance(
+    instance: &str,
+    config: &HostConfig,
+    ((sr, si), (shr, shi), (cr, ci), (chr, chi)): HomeDirs,
+    (trail_path, trail_id, trail_seq): TrailInfo,
+    ((granted_root, granted_ident), subroots): (GrantedRootInfo, &[SubrootIdent]),
+) -> InstallationProvenance {
     let generation = compute_generation(
-        &home.name,
+        instance,
         config,
-        [state_id, share_id, config_id, checkout_id, trail_id],
-        granted_ident,
-        &subroot_idents,
+        ([si, shi, ci, chi, trail_id], trail_seq),
+        (granted_ident, subroots),
     );
-    let provenance = InstallationProvenance {
-        instance: home.name.clone(),
-        state_root,
-        state_ident: state_id.parts(),
-        share_root,
-        share_ident: share_id.parts(),
-        config_root,
-        config_ident: config_id.parts(),
-        checkout_root,
-        checkout_ident: checkout_id.parts(),
+    InstallationProvenance {
+        instance: instance.to_owned(),
+        state_root: sr,
+        state_ident: si.parts(),
+        share_root: shr,
+        share_ident: shi.parts(),
+        config_root: cr,
+        config_ident: ci.parts(),
+        checkout_root: chr,
+        checkout_ident: chi.parts(),
         trail_path,
         trail_ident: trail_id.parts(),
+        trail_seq,
         granted_root,
         granted_ident,
         generation,
-    };
-    Ok((roots, provenance))
+    }
+}
+
+fn verify_pool_binding(
+    pool: &TurnPool,
+    instance: &str,
+    roots: [(&Path, FileIdentity); 3],
+) -> Result<(), PolicyOutcome> {
+    if !pool.matches_home(instance, roots) {
+        return Err(mismatch(format!(
+            "turn pool is not bound to checked installation {instance:?} ({})",
+            roots[0].0.display()
+        )));
+    }
+    Ok(())
 }
 
 fn dir_identity(power: &FilesPower, label: &str) -> Result<(PathBuf, FileIdentity), PolicyOutcome> {
@@ -231,11 +282,13 @@ fn verify_host_meta(
     Ok(())
 }
 
+type TrailInfo = (PathBuf, FileIdentity, u64);
+
 fn verify_trail(
     share_power: &FilesPower,
     engine: &Engine<SqliteTrailStore, ManualClock>,
     config: &HostConfig,
-) -> Result<(PathBuf, FileIdentity), PolicyOutcome> {
+) -> Result<TrailInfo, PolicyOutcome> {
     let Some((opened_path, opened_id)) = engine.store().file_provenance() else {
         return Err(mismatch(String::from(
             "opened trail has no physical file provenance",
@@ -261,7 +314,17 @@ fn verify_trail(
             "opened trail specification disagrees with loaded host config",
         )));
     }
-    Ok((expected_path, expected_id))
+    let (_version, durable_seq) = engine
+        .store()
+        .watch_state()
+        .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e.to_string())))?;
+    let applied_seq = engine.last_seq();
+    if durable_seq != applied_seq {
+        return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+            format!("trail engine seq {applied_seq} is behind durable head {durable_seq}"),
+        )));
+    }
+    Ok((expected_path, expected_id, applied_seq))
 }
 
 type GrantedRootInfo = (PathBuf, Option<(u64, u64)>);
@@ -346,12 +409,13 @@ fn verify_declared_subroots(
     Ok(out)
 }
 
+type RootIdents<'a> = (Option<(u64, u64)>, &'a [SubrootIdent]);
+
 fn compute_generation(
     instance: &str,
     config: &HostConfig,
-    ids: [FileIdentity; 5],
-    granted_ident: Option<(u64, u64)>,
-    subroot_idents: &[SubrootIdent],
+    (ids, trail_seq): ([FileIdentity; 5], u64),
+    (granted_ident, subroot_idents): RootIdents<'_>,
 ) -> String {
     let mut buf = String::new();
     buf.push_str(instance);
@@ -363,6 +427,8 @@ fn compute_generation(
         let (dev, ino) = id.parts();
         push_pair(&mut buf, "|", dev, ino);
     }
+    buf.push_str("|seq:");
+    buf.push_str(&trail_seq.to_string());
     if let Some((dev, ino)) = granted_ident {
         push_pair(&mut buf, "|g:", dev, ino);
     }
@@ -375,7 +441,116 @@ fn compute_generation(
         buf.push('|');
         buf.push_str(&decl.key());
     }
+    push_shared_caches(&mut buf, &config.shared_caches);
+    push_seating(&mut buf, &config.seating);
     sha256_bytes_hex(buf.as_bytes())
+}
+
+fn push_shared_caches(buf: &mut String, shared_caches: &BTreeMap<String, SharedCacheConfig>) {
+    for (name, cfg) in shared_caches {
+        buf.push_str("|sc:");
+        buf.push_str(name);
+        buf.push(':');
+        buf.push_str(&cfg.max_bytes.to_string());
+    }
+}
+
+fn push_seating(buf: &mut String, seating: &SeatingConfig) {
+    push_opt(buf, "|r:", seating.runner.as_deref());
+    push_opt(buf, "|os:", seating.on_stuck_role.as_deref());
+    buf.push_str("|wt:");
+    buf.push_str(&seating.wake_timeout_ms.to_string());
+    buf.push_str("|pt:");
+    buf.push_str(&seating.poll_timeout_ms.to_string());
+    push_exact_map(buf, "|so:", &seating.options);
+    for (role, rc) in &seating.roles {
+        push_role_seating(buf, role, rc);
+    }
+}
+
+fn push_role_seating(buf: &mut String, role: &str, rc: &RoleSeatingConfig) {
+    buf.push_str("|role:");
+    buf.push_str(role);
+    buf.push_str(match rc.mode {
+        SeatingMode::Auto => ":auto",
+        SeatingMode::Manual => ":manual",
+    });
+    push_opt(buf, ":r=", rc.runner.as_deref());
+    push_opt(buf, ":m=", rc.machine.as_deref());
+    push_opt(buf, ":ph=", rc.profile_hook.as_deref());
+    push_opt(buf, ":rm=", rc.run_mode.as_deref());
+    push_opt(buf, ":sf=", rc.surface.as_deref());
+    push_opt(buf, ":os=", rc.on_stuck_role.as_deref());
+    buf.push_str(if rc.profile_list { ":pl=1" } else { ":pl=0" });
+    push_exact_map(buf, ":ro=", &rc.options);
+    for prof in &rc.profiles {
+        push_profile(buf, prof);
+    }
+}
+
+fn push_profile(buf: &mut String, prof: &ProfileConfig) {
+    buf.push_str("|p:");
+    buf.push_str(&prof.runtime);
+    buf.push('@');
+    buf.push_str(&prof.account);
+    push_opt(buf, ":g=", prof.group.as_deref());
+    push_exact_map(buf, ":c=", &prof.cfg);
+}
+
+fn push_opt(buf: &mut String, prefix: &str, val: Option<&str>) {
+    buf.push_str(prefix);
+    if let Some(text) = val {
+        buf.push('1');
+        buf.push(':');
+        buf.push_str(&text.len().to_string());
+        buf.push(':');
+        buf.push_str(text);
+    } else {
+        buf.push('0');
+    }
+}
+
+fn push_exact_map(buf: &mut String, prefix: &str, map: &BTreeMap<String, ExactJson>) {
+    buf.push_str(prefix);
+    for (k, v) in map {
+        buf.push_str(&k.len().to_string());
+        buf.push(':');
+        buf.push_str(k);
+        buf.push('=');
+        push_exact_json(buf, v);
+        buf.push(';');
+    }
+}
+
+fn push_exact_json(buf: &mut String, val: &ExactJson) {
+    match val {
+        ExactJson::Null => buf.push('n'),
+        ExactJson::Bool(b) => buf.push(if *b { 't' } else { 'f' }),
+        ExactJson::Number(num) => {
+            buf.push('d');
+            buf.push_str(num.as_str());
+            buf.push(';');
+        }
+        ExactJson::String(s) => {
+            buf.push('s');
+            buf.push_str(&s.len().to_string());
+            buf.push(':');
+            buf.push_str(s);
+        }
+        ExactJson::Array(items) => {
+            buf.push('[');
+            for item in items {
+                push_exact_json(buf, item);
+                buf.push(',');
+            }
+            buf.push(']');
+        }
+        ExactJson::Object(map) => {
+            buf.push('{');
+            push_exact_map(buf, "", map);
+            buf.push('}');
+        }
+    }
 }
 
 fn push_pair(buf: &mut String, prefix: &str, dev: u64, ino: u64) {
