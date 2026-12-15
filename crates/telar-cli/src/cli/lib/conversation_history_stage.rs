@@ -1,12 +1,16 @@
+#[cfg(test)]
+use super::conversation_budget::observe;
 use super::conversation_budget::{SettleMode, TURN_ENCODE_CAP, TURN_HASH_CAP, TurnBudget};
+#[cfg(test)]
+use super::conversation_history_compact::ArcByteTracker;
 use super::conversation_history_compact::{
-    CompactItemDelta, CompactLookupCursor, CompactRole, PullItemId, extend_str_pool,
-    format_compact_id, pack_compact_item_meta_batch, parse_pull_chunk_id, read_compact_item_deltas,
-    resolve_compact_item_deltas,
+    CompactHistoryItem, CompactItemDelta, CompactItemId, CompactLookupCursor, CompactRole,
+    StringInterner, extend_str_pool, pack_compact_item_meta_batch, parse_pull_chunk_id,
+    read_compact_item_deltas,
 };
 use super::conversation_history_index::{
-    AliasDelta, ChunkLines, HistoryIndex, HistoryMetrics, ItemDelta, json_u64, read_alias_delta,
-    read_item_delta, read_str_list,
+    AliasDelta, ChunkLines, CompactDeltaApply, HistoryIndex, HistoryMetrics, ItemDelta, json_u64,
+    read_alias_delta, read_item_delta, read_str_list,
 };
 use super::js_transport::JsTransport;
 use super::runner_impl::InstallationWorld;
@@ -91,7 +95,7 @@ pub(super) enum ItemsPick {
 pub(super) struct DoneHeader {
     pub(super) next_line: u64,
     pub(super) next_order: u64,
-    pub(super) inline_changes: Vec<Value>,
+    pub(super) inline_changes: Vec<Arc<CompactHistoryItem>>,
     pub(super) change_count: usize,
 }
 
@@ -99,29 +103,44 @@ pub(super) struct ReducedChunk {
     pub(super) cl: ChunkLines,
     pub(super) next_line: u64,
     pub(super) next_order: u64,
-    pub(super) str_pool: Vec<String>,
+    pub(super) str_pool: Vec<Arc<str>>,
     pub(super) seen_delta: Vec<String>,
     pub(super) alias_delta: AliasDelta,
     pub(super) item_delta: ItemDelta,
     pub(super) item_delta_compact: Vec<CompactItemDelta>,
-    pub(super) changes: Vec<Value>,
+    pub(super) changes: Vec<Arc<CompactHistoryItem>>,
 }
 
-pub(super) type CommittedChunk = (ChunkLines, Vec<Value>);
+pub(super) type CommittedChunk = (ChunkLines, Vec<Arc<CompactHistoryItem>>);
 
 impl ReducedChunk {
-    pub(super) fn commit_index(mut self, index: &mut HistoryIndex) -> Option<CommittedChunk> {
-        resolve_compact_item_deltas(
-            &self.str_pool,
-            self.item_delta_compact,
-            &mut self.item_delta,
-        )?;
-        index.apply_validated(
+    pub(super) fn commit_index(self, index: &mut HistoryIndex) -> Option<CommittedChunk> {
+        #[cfg(test)]
+        {
+            let mut before = ArcByteTracker::new();
+            before.add_index(index);
+            before.add_reduced_chunk(&self);
+            observe::record_rust_commit_peak(before.total());
+        }
+        index.apply_compact_validated(
             (self.next_line, self.next_order),
-            self.seen_delta,
-            self.alias_delta,
-            self.item_delta,
+            &self.str_pool,
+            CompactDeltaApply {
+                seen_delta: self.seen_delta,
+                alias_delta: self.alias_delta,
+                compact: self.item_delta_compact,
+                legacy: self.item_delta,
+            },
         )?;
+        #[cfg(test)]
+        {
+            let mut after = ArcByteTracker::new();
+            after.add_index(index);
+            for item in &self.changes {
+                after.add_item(item);
+            }
+            observe::record_rust_commit_peak(after.total());
+        }
         Some((self.cl, self.changes))
     }
 }
@@ -383,7 +402,15 @@ pub(super) fn parse_done_header(
     if next_order < base_order {
         return None;
     }
-    let inline_changes = out.get("changes").and_then(Value::as_array)?.clone();
+    let raw_inline = out.get("changes").and_then(Value::as_array)?;
+    let mut interner = StringInterner::default();
+    let mut inline_changes = Vec::with_capacity(raw_inline.len());
+    for entry in raw_inline {
+        inline_changes.push(Arc::new(CompactHistoryItem::from_value(
+            entry,
+            &mut interner,
+        )?));
+    }
     let change_count = out
         .get("changeCount")
         .and_then(json_u64)
@@ -583,7 +610,7 @@ pub(super) struct AccumDelta {
 }
 
 pub(super) struct PullItemBuilder {
-    pub(super) id: PullItemId,
+    pub(super) id: CompactItemId,
     pub(super) order: u64,
     pub(super) revision: u64,
     pub(super) role: CompactRole,
@@ -815,12 +842,12 @@ pub(super) fn pack_kv_batch(list: &[(String, Value)], pos: usize, room: usize) -
 pub(super) fn apply_pull_chunk(
     items: &mut [Option<PullItemBuilder>],
     raw: &Value,
-    pool_len: usize,
+    str_pool: &[Arc<str>],
 ) -> Option<()> {
     let obj = raw.as_object()?;
     let idx = usize::try_from(json_u64(obj.get("index")?)?).ok()?;
     let role = CompactRole::from_name(obj.get("role")?.as_str()?)?;
-    let id = parse_pull_chunk_id(obj, role, pool_len)?;
+    let id = parse_pull_chunk_id(obj, role, str_pool)?;
     let order = json_u64(obj.get("order")?)?;
     let revision = json_u64(obj.get("revision")?)?;
     let text = obj.get("text")?.as_str()?;
@@ -855,24 +882,19 @@ pub(super) fn apply_pull_chunk(
 
 pub(super) fn finalize_pulled_items(
     items: Vec<Option<PullItemBuilder>>,
-    str_pool: &[String],
-) -> Option<Vec<Value>> {
+) -> Option<Vec<Arc<CompactHistoryItem>>> {
     let mut out = Vec::with_capacity(items.len());
     for slot in items {
         let b = slot?;
         if !b.complete {
             return None;
         }
-        let id = match b.id {
-            PullItemId::Full(s) => s,
-            PullItemId::Compact(item_ref) => format_compact_id(item_ref, str_pool)?,
-        };
-        out.push(json!({
-            "id": id,
-            "order": b.order,
-            "revision": b.revision,
-            "role": b.role.as_str(),
-            "text": b.text,
+        out.push(Arc::new(CompactHistoryItem {
+            id: b.id,
+            order: b.order,
+            revision: b.revision,
+            role: b.role,
+            text: Arc::from(b.text),
         }));
     }
     Some(out)
@@ -880,7 +902,7 @@ pub(super) fn finalize_pulled_items(
 
 pub(super) fn merge_delta_fields(
     out: &Value,
-    str_pool: &mut Vec<String>,
+    str_pool: &mut Vec<Arc<str>>,
     delta: &mut AccumDelta,
 ) -> Option<usize> {
     let mut added = 0_usize;

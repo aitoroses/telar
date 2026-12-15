@@ -1,12 +1,17 @@
 use super::attach_transcript::Transcript;
 use super::conversation_auth::Binding;
 use super::conversation_budget::TurnBudget;
+#[cfg(test)]
+use super::conversation_budget::observe;
 use super::conversation_endpoint::{Page, Paged, Upserts, WitnessStatus};
 use super::conversation_history::Route;
+use super::conversation_history_compact::{
+    CompactHistoryItem, CompactItemId, MAX_PENDING_ITEMS, PendingItem, fold_compact_items,
+    fold_one_compact_item, pop_bounded_pending, validate_fold_compact_items,
+};
 use super::conversation_history_index::{
     ChunkStep, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, VerifyOutcome, VerifyPass,
-    WatchMode, WatchSource, digest_hex, fold_one_item, fold_snapshot_items, item_id_order,
-    read_chunk_step,
+    WatchMode, WatchSource, digest_hex, read_chunk_step,
 };
 pub(super) use super::conversation_history_index::{
     IncompleteRecheck, IncompleteWitness, PageCursor, PrefixCheck, RebuildMode, SeedPhase,
@@ -24,6 +29,7 @@ use core::mem;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+use std::sync::Arc;
 use telar_powers::files::{FileIdentity, FileStamp};
 
 pub(super) const MAX_LOG: usize = 256;
@@ -92,10 +98,10 @@ pub(super) struct Stream {
     pub(super) prefix_digest: String,
     pub(super) index: HistoryIndex,
     pub(super) index_ready: bool,
-    pub(super) items: Vec<Value>,
-    pub(super) pending: VecDeque<(Value, Value)>,
+    pub(super) items: Vec<Arc<CompactHistoryItem>>,
+    pub(super) pending: VecDeque<PendingItem>,
     pub(super) sent: u64,
-    pub(super) log: VecDeque<(String, usize)>,
+    pub(super) log: VecDeque<(CompactItemId, usize)>,
     pub(super) page_cursor: Option<PageCursor>,
     pub(super) page_builder: Option<PageBuilder>,
     pub(super) prefix_verify: Option<VerifyPass>,
@@ -313,14 +319,7 @@ impl Stream {
     }
 
     pub(super) fn pop_pending(&mut self) -> Upserts {
-        let mut out = Vec::new();
-        while out.len() < UPSERT_TURN_ITEMS {
-            let Some(pair) = self.pending.pop_front() else {
-                break;
-            };
-            out.push(pair);
-        }
-        out
+        pop_bounded_pending(&mut self.pending, &self.epoch, UPSERT_TURN_ITEMS)
     }
 
     pub(super) fn detach(&mut self, touched: u64) {
@@ -537,8 +536,9 @@ impl Stream {
     }
 
     fn commit_open_reduced(&mut self, o: &mut OpenState, red: ReducedChunk) -> Option<bool> {
+        validate_fold_compact_items(&self.items, &red.changes)?;
         let (cl, changes) = red.commit_index(&mut self.index)?;
-        fold_snapshot_items(&mut self.items, changes)?;
+        fold_compact_items(&mut self.items, changes, &mut self.index.interner)?;
         self.prefix_hasher = cl.new_hasher;
         o.read_offset = cl.new_end;
         self.committed_end = cl.new_end;
@@ -547,6 +547,8 @@ impl Stream {
             end,
             stamp: cl.stamp,
         });
+        #[cfg(test)]
+        observe::record_rust_stream_peak(self.retained_bytes());
         Some(cl.has_more_before_limit)
     }
 
@@ -908,13 +910,18 @@ impl Stream {
     }
 
     fn commit_tail_reduced(&mut self, red: ReducedChunk) -> Option<()> {
+        validate_fold_compact_items(&self.items, &red.changes)?;
+        if self.pending.len().saturating_add(red.changes.len()) > MAX_PENDING_ITEMS {
+            return None;
+        }
         let (cl, changes) = red.commit_index(&mut self.index)?;
         for item in changes {
-            let (id, order) = item_id_order(&item)?;
-            fold_one_item(&mut self.items, &item, &id, order)?;
+            let shared = item.re_intern_id(&mut self.index.interner);
+            let id = shared.id.clone();
+            let order = fold_one_compact_item(&mut self.items, Arc::clone(&shared))?;
             self.sent = self.sent.saturating_add(1);
             self.log.push_back((id, order));
-            self.pending.push_back((self.cursor(self.sent), item));
+            self.pending.push_back((self.sent, shared));
         }
         self.log.drain(..self.log.len().saturating_sub(MAX_LOG));
         self.prefix_hasher = cl.new_hasher;
@@ -924,6 +931,8 @@ impl Stream {
             end,
             stamp: cl.stamp,
         });
+        #[cfg(test)]
+        observe::record_rust_stream_peak(self.retained_bytes());
         Some(())
     }
 

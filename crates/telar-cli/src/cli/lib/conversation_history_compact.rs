@@ -1,15 +1,94 @@
 use super::conversation_history_index::{
-    HistoryIndex, HistoryMetrics, ItemDelta, ItemMeta, MAX_CHUNK_KEYS, MAX_KEY_BYTES, json_u64,
+    HistoryIndex, HistoryMetrics, ItemMeta, MAX_CHUNK_KEYS, MAX_KEY_BYTES, PAGE_BYTES, json_u64,
     read_str_list, u64_decimal_len,
 };
+#[cfg(test)]
+pub(super) use super::conversation_history_retain_test::{
+    ArcByteTracker, need_items_retained_bytes, pulling_retained_bytes, reducing_retained_bytes,
+    str_slice_bytes,
+};
 use super::conversation_history_stage::json_str_utf8_bytes;
-use core::fmt::Write as _;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 pub(super) const MAX_POOL_STRINGS: usize = 1_024;
+pub(super) const MAX_PENDING_ITEMS: usize = 1_024;
+pub(super) type PendingItem = (u64, Arc<CompactHistoryItem>);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) fn pop_bounded_pending(
+    pending: &mut VecDeque<PendingItem>,
+    epoch: &str,
+    max_items: usize,
+) -> Vec<(Value, Value)> {
+    let mut out = Vec::new();
+    let mut est_bytes = 0_usize;
+    while out.len() < max_items {
+        let Some((_, item)) = pending.front() else {
+            break;
+        };
+        let need = item.estimated_json_bytes();
+        if !out.is_empty() && est_bytes.saturating_add(need) > PAGE_BYTES {
+            break;
+        }
+        let Some((offset, compact)) = pending.pop_front() else {
+            break;
+        };
+        est_bytes = est_bytes.saturating_add(need);
+        out.push((
+            json!({ "epoch": epoch, "offset": offset }),
+            compact.to_value(),
+        ));
+    }
+    out
+}
+
+#[derive(Debug, Default, Clone)]
+pub(super) struct StringInterner {
+    pool: BTreeSet<Arc<str>>,
+    bytes: usize,
+}
+
+impl StringInterner {
+    pub(super) fn intern(&mut self, s: &str) -> Arc<str> {
+        if let Some(existing) = self.pool.get(s) {
+            return Arc::clone(existing);
+        }
+        let arc: Arc<str> = Arc::from(s);
+        self.bytes = self.bytes.saturating_add(arc.len());
+        self.pool.insert(Arc::clone(&arc));
+        arc
+    }
+
+    pub(super) fn intern_arc(&mut self, s: &Arc<str>) -> Arc<str> {
+        if let Some(existing) = self.pool.get(s.as_ref()) {
+            return Arc::clone(existing);
+        }
+        self.bytes = self.bytes.saturating_add(s.len());
+        self.pool.insert(Arc::clone(s));
+        Arc::clone(s)
+    }
+
+    pub(super) fn contains(&self, s: &str) -> bool {
+        self.pool.contains(s)
+    }
+
+    pub(super) const fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.pool.clear();
+        self.bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn iter(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.pool.iter()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum CompactRole {
     User,
     Assistant,
@@ -47,7 +126,7 @@ impl CompactRole {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum AnchorPrefix {
     None,
     Uuid,
@@ -73,7 +152,7 @@ impl AnchorPrefix {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CompactItemRef {
     pub(super) role: CompactRole,
     pub(super) prefix: AnchorPrefix,
@@ -81,17 +160,206 @@ pub(super) struct CompactItemRef {
     pub(super) slot: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum CompactItemId {
+    Full(Arc<str>),
+    Pooled {
+        role: CompactRole,
+        prefix: AnchorPrefix,
+        anchor: Arc<str>,
+        slot: u64,
+    },
+}
+
+fn parse_role_rest(raw: &str) -> Option<(CompactRole, &str)> {
+    raw.strip_prefix("user:")
+        .map(|rest| (CompactRole::User, rest))
+        .or_else(|| {
+            raw.strip_prefix("assistant:")
+                .map(|rest| (CompactRole::Assistant, rest))
+        })
+}
+
+fn parse_prefix_rest(rest: &str) -> (AnchorPrefix, &str) {
+    rest.strip_prefix("u:").map_or_else(
+        || {
+            rest.strip_prefix("m:")
+                .map_or((AnchorPrefix::None, rest), |body| (AnchorPrefix::Msg, body))
+        },
+        |body| (AnchorPrefix::Uuid, body),
+    )
+}
+
+impl CompactItemId {
+    pub(super) fn from_compact_ref(item: CompactItemRef, pool: &[Arc<str>]) -> Option<Self> {
+        let idx = usize::try_from(item.anchor_idx).ok()?;
+        let anchor = Arc::clone(pool.get(idx)?);
+        Some(Self::Pooled {
+            role: item.role,
+            prefix: item.prefix,
+            anchor,
+            slot: item.slot,
+        })
+    }
+
+    pub(super) fn parse_interned(raw: &str, interner: &mut StringInterner) -> Self {
+        if let Some((role, rest)) = parse_role_rest(raw) {
+            let (prefix, after_prefix) = parse_prefix_rest(rest);
+            if let Some((anchor_str, slot_str)) = after_prefix.rsplit_once(':')
+                && let Ok(slot) = slot_str.parse::<u64>()
+                && (slot == 0 || !slot_str.starts_with('0'))
+                && u64_decimal_len(slot) == slot_str.len()
+            {
+                return Self::Pooled {
+                    role,
+                    prefix,
+                    anchor: interner.intern(anchor_str),
+                    slot,
+                };
+            }
+        }
+        Self::Full(interner.intern(raw))
+    }
+
+    pub(super) fn expanded_len(&self) -> usize {
+        match self {
+            Self::Full(s) => s.len(),
+            Self::Pooled {
+                role,
+                prefix,
+                anchor,
+                slot,
+            } => {
+                let p_len = if prefix.as_str().is_empty() {
+                    0
+                } else {
+                    prefix.as_str().len().saturating_add(1)
+                };
+                role.as_str()
+                    .len()
+                    .saturating_add(1)
+                    .saturating_add(p_len)
+                    .saturating_add(anchor.len())
+                    .saturating_add(1)
+                    .saturating_add(u64_decimal_len(*slot))
+            }
+        }
+    }
+
+    pub(super) fn to_string_id(&self) -> String {
+        match self {
+            Self::Full(s) => s.as_ref().to_owned(),
+            Self::Pooled {
+                role,
+                prefix,
+                anchor,
+                slot,
+            } => {
+                let mut out = String::with_capacity(self.expanded_len());
+                out.push_str(role.as_str());
+                out.push(':');
+                let p = prefix.as_str();
+                if !p.is_empty() {
+                    out.push_str(p);
+                    out.push(':');
+                }
+                out.push_str(anchor);
+                out.push(':');
+                out.push_str(&slot.to_string());
+                out
+            }
+        }
+    }
+
+    pub(super) const fn anchor_arc(&self) -> &Arc<str> {
+        match self {
+            Self::Full(s) => s,
+            Self::Pooled { anchor, .. } => anchor,
+        }
+    }
+
+    pub(super) fn re_intern(&self, interner: &mut StringInterner) -> Self {
+        match self {
+            Self::Full(s) => Self::Full(interner.intern_arc(s)),
+            Self::Pooled {
+                role,
+                prefix,
+                anchor,
+                slot,
+            } => Self::Pooled {
+                role: *role,
+                prefix: *prefix,
+                anchor: interner.intern_arc(anchor),
+                slot: *slot,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CompactHistoryItem {
+    pub(super) id: CompactItemId,
+    pub(super) order: u64,
+    pub(super) revision: u64,
+    pub(super) role: CompactRole,
+    pub(super) text: Arc<str>,
+}
+
+impl CompactHistoryItem {
+    pub(super) fn to_value(&self) -> Value {
+        json!({
+            "id": self.id.to_string_id(),
+            "order": self.order,
+            "revision": self.revision,
+            "role": self.role.as_str(),
+            "text": self.text.as_ref(),
+        })
+    }
+
+    pub(super) fn from_value(v: &Value, interner: &mut StringInterner) -> Option<Self> {
+        let obj = v.as_object()?;
+        let id = CompactItemId::parse_interned(obj.get("id")?.as_str()?, interner);
+        let order = json_u64(obj.get("order")?)?;
+        let revision = json_u64(obj.get("revision")?)?;
+        let role = CompactRole::from_name(obj.get("role")?.as_str()?)?;
+        let text: Arc<str> = Arc::from(obj.get("text")?.as_str()?);
+        Some(Self {
+            id,
+            order,
+            revision,
+            role,
+            text,
+        })
+    }
+
+    pub(super) fn re_intern_id(self: &Arc<Self>, interner: &mut StringInterner) -> Arc<Self> {
+        let next_id = self.id.re_intern(interner);
+        if Arc::ptr_eq(next_id.anchor_arc(), self.id.anchor_arc()) {
+            return Arc::clone(self);
+        }
+        Arc::new(Self {
+            id: next_id,
+            order: self.order,
+            revision: self.revision,
+            role: self.role,
+            text: Arc::clone(&self.text),
+        })
+    }
+
+    pub(super) fn estimated_json_bytes(&self) -> usize {
+        96_usize
+            .saturating_add(self.id.expanded_len())
+            .saturating_add(self.text.len())
+            .saturating_add(u64_decimal_len(self.order))
+            .saturating_add(u64_decimal_len(self.revision))
+    }
+}
+
 pub(super) struct CompactItemDelta {
     pub(super) item_ref: CompactItemRef,
     pub(super) order: u64,
     pub(super) hash: String,
     pub(super) owner_idx: u32,
-}
-
-#[derive(PartialEq, Eq)]
-pub(super) enum PullItemId {
-    Full(String),
-    Compact(CompactItemRef),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,7 +370,7 @@ pub(super) enum StageMode {
 
 #[derive(Clone, Copy)]
 pub(super) struct CompactLookupCursor<'a> {
-    pub(super) str_pool: &'a [String],
+    pub(super) str_pool: &'a [Arc<str>],
     pub(super) item_refs: &'a [CompactItemRef],
     pub(super) pos: usize,
 }
@@ -115,40 +383,19 @@ pub(super) struct CompactMetaBatch {
     pub(super) failed: bool,
 }
 
-pub(super) fn write_compact_id(
-    out: &mut String,
-    item: CompactItemRef,
-    str_pool: &[String],
-) -> Option<()> {
-    let idx = usize::try_from(item.anchor_idx).ok()?;
-    let body = str_pool.get(idx)?;
-    out.clear();
-    out.push_str(item.role.as_str());
-    out.push(':');
-    let prefix = item.prefix.as_str();
-    if !prefix.is_empty() {
-        out.push_str(prefix);
-        out.push(':');
-    }
-    out.push_str(body);
-    out.push(':');
-    write!(out, "{}", item.slot).ok()?;
-    Some(())
-}
-
-pub(super) fn format_compact_id(item: CompactItemRef, str_pool: &[String]) -> Option<String> {
-    let mut out = String::new();
-    write_compact_id(&mut out, item, str_pool)?;
-    Some(out)
-}
-
-pub(super) fn extend_str_pool(pool: &mut Vec<String>, v: &Value) -> Option<usize> {
+pub(super) fn extend_str_pool(pool: &mut Vec<Arc<str>>, v: &Value) -> Option<usize> {
     let list = read_str_list(v)?;
     if pool.len().saturating_add(list.len()) > MAX_POOL_STRINGS {
         return None;
     }
     let added = list.len();
-    pool.extend(list);
+    for s in list {
+        if let Some(existing) = pool.iter().find(|p| p.as_ref() == s.as_str()) {
+            pool.push(Arc::clone(existing));
+        } else {
+            pool.push(Arc::from(s));
+        }
+    }
     Some(added)
 }
 
@@ -272,11 +519,10 @@ pub(super) fn pack_compact_item_meta_batch(
     let mut owner_pool: Vec<String> = Vec::new();
     let mut owner_map: BTreeMap<&str, usize> = BTreeMap::new();
     let mut item_meta: Vec<Value> = Vec::new();
-    let mut key_buf = String::new();
     let mut next = cursor.pos;
     let mut used = 0_usize;
     while let Some(&item) = cursor.item_refs.get(next) {
-        if write_compact_id(&mut key_buf, item, cursor.str_pool).is_none() {
+        let Some(key) = CompactItemId::from_compact_ref(item, cursor.str_pool) else {
             return CompactMetaBatch {
                 owner_pool,
                 item_meta,
@@ -284,21 +530,21 @@ pub(super) fn pack_compact_item_meta_batch(
                 used,
                 failed: true,
             };
-        }
-        let Some(meta) = index.items.get(key_buf.as_str()) else {
+        };
+        let Some(meta) = index.items.get(&key) else {
             metrics.key_visits = metrics.key_visits.saturating_add(1);
             next = next.saturating_add(1);
             continue;
         };
         let (owner_idx, owner_cost) =
-            resolve_owner_slot(meta.owner.as_str(), owner_pool.len(), &owner_map);
+            resolve_owner_slot(meta.owner.as_ref(), owner_pool.len(), &owner_map);
         let add = owner_cost.saturating_add(compact_meta_tuple_bytes(item, meta, owner_idx));
         if used.saturating_add(add) > room {
             break;
         }
         if owner_cost > 0 {
-            owner_map.insert(meta.owner.as_str(), owner_idx);
-            owner_pool.push(meta.owner.clone());
+            owner_map.insert(meta.owner.as_ref(), owner_idx);
+            owner_pool.push(meta.owner.as_ref().to_owned());
         }
         item_meta.push(compact_meta_json(item, meta, owner_idx));
         metrics.key_visits = metrics.key_visits.saturating_add(1);
@@ -314,24 +560,54 @@ pub(super) fn pack_compact_item_meta_batch(
     }
 }
 
-pub(super) fn resolve_compact_item_deltas(
-    str_pool: &[String],
-    compact: Vec<CompactItemDelta>,
-    out: &mut ItemDelta,
+pub(super) fn validate_fold_compact_items(
+    existing: &[Arc<CompactHistoryItem>],
+    changes: &[Arc<CompactHistoryItem>],
 ) -> Option<()> {
-    out.reserve(compact.len());
-    for d in compact {
-        let id = format_compact_id(d.item_ref, str_pool)?;
-        let owner_idx = usize::try_from(d.owner_idx).ok()?;
-        let owner = str_pool.get(owner_idx)?.clone();
-        out.push((
-            id,
-            ItemMeta {
-                order: d.order,
-                hash: d.hash,
-                owner,
-            },
-        ));
+    let mut appended: Vec<&CompactItemId> = Vec::new();
+    for item in changes {
+        let order = usize::try_from(item.order).ok()?;
+        let total = existing.len().saturating_add(appended.len());
+        if let Some(slot) = existing.get(order) {
+            if slot.id != item.id {
+                return None;
+            }
+        } else if order < total {
+            let idx = order.checked_sub(existing.len())?;
+            if appended.get(idx).copied() != Some(&item.id) {
+                return None;
+            }
+        } else if order == total {
+            appended.push(&item.id);
+        } else {
+            return None;
+        }
+    }
+    Some(())
+}
+
+pub(super) fn fold_one_compact_item(
+    items: &mut Vec<Arc<CompactHistoryItem>>,
+    item: Arc<CompactHistoryItem>,
+) -> Option<usize> {
+    let order = usize::try_from(item.order).ok()?;
+    let len = items.len();
+    match items.get_mut(order) {
+        Some(slot) if slot.id == item.id => *slot = item,
+        None if order == len => items.push(item),
+        Some(_) | None => return None,
+    }
+    Some(order)
+}
+
+pub(super) fn fold_compact_items(
+    items: &mut Vec<Arc<CompactHistoryItem>>,
+    changes: Vec<Arc<CompactHistoryItem>>,
+    interner: &mut StringInterner,
+) -> Option<()> {
+    for item in changes {
+        let shared = item.re_intern_id(interner);
+        let _ = fold_one_compact_item(items, shared)?;
     }
     Some(())
 }
@@ -346,7 +622,7 @@ pub(super) fn clear_if_consumed<T>(vec: &mut Vec<T>, pos: &mut usize) {
 
 pub(super) fn parse_items_compact_reply(
     out: &Value,
-    str_pool: &mut Vec<String>,
+    str_pool: &mut Vec<Arc<str>>,
     item_refs: &mut Vec<CompactItemRef>,
 ) -> Option<bool> {
     let pool_added = match out.get("itemPool") {
@@ -383,8 +659,8 @@ pub(super) const fn empty_reduced_chunk(
 pub(super) fn into_reduced_chunk(
     cl: super::conversation_history_index::ChunkLines,
     delta: super::conversation_history_stage::ReduceDelta,
-    str_pool: Vec<String>,
-    changes: Vec<Value>,
+    str_pool: Vec<Arc<str>>,
+    changes: Vec<Arc<CompactHistoryItem>>,
 ) -> super::conversation_history_stage::ReducedChunk {
     super::conversation_history_stage::ReducedChunk {
         cl,
@@ -479,229 +755,23 @@ pub(super) fn build_items_req(
 pub(super) fn parse_pull_chunk_id(
     obj: &Map<String, Value>,
     role: CompactRole,
-    pool_len: usize,
-) -> Option<PullItemId> {
+    str_pool: &[Arc<str>],
+) -> Option<CompactItemId> {
     let raw_id = obj.get("id")?.as_str()?;
     if !raw_id.is_empty() {
-        return Some(PullItemId::Full(raw_id.to_owned()));
+        let mut temp = StringInterner::default();
+        return Some(CompactItemId::parse_interned(raw_id, &mut temp));
     }
     let prefix = AnchorPrefix::from_code(obj.get("anchorPrefix")?.as_str()?)?;
-    let anchor_idx = parse_pool_index(obj.get("anchorIdx")?, pool_len)?;
+    let anchor_idx = parse_pool_index(obj.get("anchorIdx")?, str_pool.len())?;
     let slot = json_u64(obj.get("slot")?)?;
-    Some(PullItemId::Compact(CompactItemRef {
-        role,
-        prefix,
-        anchor_idx,
-        slot,
-    }))
-}
-
-#[cfg(test)]
-pub(super) fn str_slice_bytes(list: &[String]) -> usize {
-    list.iter().map(String::len).sum()
-}
-
-#[cfg(test)]
-pub(super) fn kv_slice_bytes(list: &[(String, Value)]) -> usize {
-    list.iter()
-        .map(|(k, v)| k.len().saturating_add(v.as_str().map_or(0, str::len)))
-        .sum()
-}
-
-#[cfg(test)]
-pub(super) const fn compact_refs_bytes(refs: &[CompactItemRef]) -> usize {
-    refs.len().saturating_mul(size_of::<CompactItemRef>())
-}
-
-#[cfg(test)]
-pub(super) fn delta_retained_bytes(
-    seen: &[String],
-    aliases: &[(String, String)],
-    compact: &[CompactItemDelta],
-    legacy: &ItemDelta,
-) -> usize {
-    let seen_b = str_slice_bytes(seen);
-    let alias_b: usize = aliases
-        .iter()
-        .map(|(k, v)| k.len().saturating_add(v.len()))
-        .sum();
-    let compact_b: usize = compact.iter().map(|d| d.hash.len()).sum();
-    let legacy_b: usize = legacy
-        .iter()
-        .map(|(k, m)| {
-            k.len()
-                .saturating_add(m.hash.len())
-                .saturating_add(m.owner.len())
-        })
-        .sum();
-    seen_b
-        .saturating_add(alias_b)
-        .saturating_add(compact_b)
-        .saturating_add(legacy_b)
-}
-
-#[cfg(test)]
-pub(super) fn pull_items_retained_bytes(
-    items: &[Option<super::conversation_history_stage::PullItemBuilder>],
-) -> usize {
-    items
-        .iter()
-        .flatten()
-        .map(|b| {
-            let id_b = match &b.id {
-                PullItemId::Full(s) => s.len(),
-                PullItemId::Compact(_) => 0,
-            };
-            b.text.len().saturating_add(id_b)
-        })
-        .sum()
-}
-
-#[cfg(test)]
-fn spill_and_reduce_bytes(
-    spill: Option<&super::conversation_history_index::LineSpill>,
-    reduce: Option<&super::conversation_history_reduce::ChunkReducerPass>,
-) -> usize {
-    use super::conversation_history_index::LineSpill;
-    use super::conversation_history_reduce::ChunkReducerPass;
-    spill
-        .map_or(0, LineSpill::retained_bytes)
-        .saturating_add(reduce.map_or(0, ChunkReducerPass::retained_bytes))
-}
-
-#[cfg(test)]
-fn phase_retained_bytes(phase: &super::conversation_history_state::StreamPhase) -> usize {
-    use super::conversation_history_state::StreamPhase;
-    use super::conversation_page_writer::{EnvelopeBuilder, PageBuilder, SnapshotEnvelope};
-
-    match phase {
-        StreamPhase::Opening(o) => {
-            spill_and_reduce_bytes(o.spill.as_ref(), o.pending_reduce.as_ref()).saturating_add(
-                o.page_builder
-                    .as_ref()
-                    .map_or(0, PageBuilder::retained_bytes),
-            )
-        }
-        StreamPhase::Resuming(r) => {
-            let sp = spill_and_reduce_bytes(r.spill.as_ref(), r.pending_reduce.as_ref());
-            let act = r
-                .active_encode
-                .as_ref()
-                .map_or(0, |(_, w)| w.retained_bytes());
-            let env = r
-                .env_builder
-                .as_ref()
-                .map_or(0, EnvelopeBuilder::retained_bytes)
-                .saturating_add(r.env.as_ref().map_or(0, SnapshotEnvelope::retained_bytes));
-            sp.saturating_add(r.delta_total_bytes)
-                .saturating_add(act)
-                .saturating_add(env)
-        }
-        StreamPhase::Rebuilding(rb) => {
-            spill_and_reduce_bytes(rb.spill.as_ref(), rb.pending_reduce.as_ref())
-        }
-        StreamPhase::Live | StreamPhase::Detached => 0,
-    }
-}
-
-#[cfg(test)]
-pub(super) fn need_items_retained_bytes(
-    seen: &[String],
-    aliases: &[(String, Value)],
-    str_pool: &[String],
-    item_refs: &[CompactItemRef],
-) -> usize {
-    str_slice_bytes(seen)
-        .saturating_add(kv_slice_bytes(aliases))
-        .saturating_add(str_slice_bytes(str_pool))
-        .saturating_add(compact_refs_bytes(item_refs))
-}
-
-#[cfg(test)]
-pub(super) fn reducing_retained_bytes(
-    seen: &[String],
-    aliases: &[(String, Value)],
-    str_pool: &[String],
-    item_refs: &[CompactItemRef],
-    delta: &super::conversation_history_stage::AccumDelta,
-) -> usize {
-    need_items_retained_bytes(seen, aliases, str_pool, item_refs).saturating_add(
-        delta_retained_bytes(
-            &delta.seen_delta,
-            &delta.alias_delta,
-            &delta.item_delta_compact,
-            &delta.item_delta,
-        ),
+    CompactItemId::from_compact_ref(
+        CompactItemRef {
+            role,
+            prefix,
+            anchor_idx,
+            slot,
+        },
+        str_pool,
     )
-}
-
-#[cfg(test)]
-pub(super) fn pulling_retained_bytes(
-    delta: &super::conversation_history_stage::ReduceDelta,
-    str_pool: &[String],
-    items: &[Option<super::conversation_history_stage::PullItemBuilder>],
-) -> usize {
-    delta_retained_bytes(
-        &delta.seen_delta,
-        &delta.alias_delta,
-        &delta.item_delta_compact,
-        &delta.item_delta,
-    )
-    .saturating_add(str_slice_bytes(str_pool))
-    .saturating_add(pull_items_retained_bytes(items))
-}
-
-#[cfg(test)]
-impl super::conversation_history_state::Stream {
-    pub(super) fn reducer_retained_bytes(&self) -> usize {
-        use super::conversation_history_reduce::ChunkReducerPass;
-        use super::conversation_history_state::StreamPhase;
-        let phase_r = match &self.phase {
-            StreamPhase::Opening(o) => o
-                .pending_reduce
-                .as_ref()
-                .map_or(0, ChunkReducerPass::retained_bytes),
-            StreamPhase::Resuming(r) => r
-                .pending_reduce
-                .as_ref()
-                .map_or(0, ChunkReducerPass::retained_bytes),
-            StreamPhase::Rebuilding(rb) => rb
-                .pending_reduce
-                .as_ref()
-                .map_or(0, ChunkReducerPass::retained_bytes),
-            StreamPhase::Live | StreamPhase::Detached => 0,
-        };
-        phase_r.saturating_add(
-            self.tail_reduce
-                .as_ref()
-                .map_or(0, ChunkReducerPass::retained_bytes),
-        )
-    }
-
-    pub(super) fn retained_bytes(&self) -> usize {
-        use super::conversation_history_index::LineSpill;
-        use super::conversation_history_reduce::ChunkReducerPass;
-        use super::conversation_page_writer::PageBuilder;
-
-        let items_b: usize = self.items.iter().map(|v| v.to_string().len()).sum();
-        let spill_b = self
-            .tail_spill
-            .as_ref()
-            .map_or(0, LineSpill::retained_bytes)
-            .saturating_add(
-                self.tail_reduce
-                    .as_ref()
-                    .map_or(0, ChunkReducerPass::retained_bytes),
-            );
-        let page_b = self
-            .page_builder
-            .as_ref()
-            .map_or(0, PageBuilder::retained_bytes);
-        self.index
-            .meta_bytes
-            .saturating_add(items_b)
-            .saturating_add(spill_b)
-            .saturating_add(page_b)
-            .saturating_add(phase_retained_bytes(&self.phase))
-    }
 }

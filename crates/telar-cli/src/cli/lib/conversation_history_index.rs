@@ -3,11 +3,13 @@ use super::conversation_auth::hex;
 use super::conversation_budget::TurnBudget;
 #[cfg(test)]
 use super::conversation_budget::observe;
+use super::conversation_history_compact::{CompactItemDelta, CompactItemId, StringInterner};
 #[cfg(test)]
 use core::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use telar_powers::files::{FileDirty, FileIdentity, FileStamp};
 
 pub(super) const PAGE_BYTES: usize = 524_288;
@@ -47,35 +49,6 @@ pub(super) const fn u64_decimal_len(mut n: u64) -> usize {
 pub(super) enum PageEnd {
     Partial,
     Complete,
-}
-
-pub(super) fn item_id_order(item: &Value) -> Option<(String, usize)> {
-    let id = item.get("id")?.as_str()?.to_owned();
-    let order: usize = serde_json::from_value(item.get("order")?.clone()).ok()?;
-    Some((id, order))
-}
-
-pub(super) fn fold_one_item(
-    items: &mut Vec<Value>,
-    item: &Value,
-    id: &str,
-    order: usize,
-) -> Option<()> {
-    let len = items.len();
-    match items.get_mut(order) {
-        Some(slot) if slot.get("id").and_then(Value::as_str) == Some(id) => *slot = item.clone(),
-        None if order == len => items.push(item.clone()),
-        Some(_) | None => return None,
-    }
-    Some(())
-}
-
-pub(super) fn fold_snapshot_items(items: &mut Vec<Value>, changes: Vec<Value>) -> Option<()> {
-    for item in changes {
-        let (id, order) = item_id_order(&item)?;
-        fold_one_item(items, &item, &id, order)?;
-    }
-    Some(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -506,33 +479,41 @@ pub(super) fn read_chunk_step(
 pub(super) struct ItemMeta {
     pub(super) order: u64,
     pub(super) hash: String,
-    pub(super) owner: String,
+    pub(super) owner: Arc<str>,
 }
 
 pub(super) type AliasDelta = Vec<(String, String)>;
 pub(super) type ItemDelta = Vec<(String, ItemMeta)>;
+
+pub(super) struct CompactDeltaApply {
+    pub(super) seen_delta: Vec<String>,
+    pub(super) alias_delta: AliasDelta,
+    pub(super) compact: Vec<CompactItemDelta>,
+    pub(super) legacy: ItemDelta,
+}
 
 pub(super) fn json_u64(v: &Value) -> Option<u64> {
     serde_json::from_value(v.clone()).ok()
 }
 
 impl ItemMeta {
-    const fn byte_len(&self) -> usize {
-        self.hash
-            .len()
-            .saturating_add(self.owner.len())
-            .saturating_add(16)
+    const fn fixed_byte_len(&self) -> usize {
+        self.hash.len().saturating_add(16)
     }
 
     fn from_json(v: &Value) -> Option<Self> {
         let obj = v.as_object()?;
         let order = json_u64(obj.get("order")?)?;
         let hash = obj.get("hash")?.as_str()?.to_owned();
-        let owner = obj.get("owner")?.as_str()?.to_owned();
+        let owner = obj.get("owner")?.as_str()?;
         if hash.len() > MAX_KEY_BYTES || owner.len() > MAX_KEY_BYTES {
             return None;
         }
-        Some(Self { order, hash, owner })
+        Some(Self {
+            order,
+            hash,
+            owner: Arc::from(owner),
+        })
     }
 }
 
@@ -540,16 +521,30 @@ impl ItemMeta {
 pub(super) struct HistoryIndex {
     pub(super) line: u64,
     pub(super) next_order: u64,
+    pub(super) interner: StringInterner,
     pub(super) seen: BTreeSet<String>,
     pub(super) aliases: BTreeMap<String, String>,
-    pub(super) items: BTreeMap<String, ItemMeta>,
+    pub(super) items: BTreeMap<CompactItemId, ItemMeta>,
     pub(super) meta_bytes: usize,
+}
+
+fn add_new_intern_bytes<'a>(
+    interner: &StringInterner,
+    counted: &mut BTreeSet<&'a str>,
+    s: &'a str,
+) -> usize {
+    if !interner.contains(s) && counted.insert(s) {
+        s.len()
+    } else {
+        0
+    }
 }
 
 impl HistoryIndex {
     pub(super) fn clear_metadata(&mut self) {
         self.line = 0;
         self.next_order = 0;
+        self.interner.clear();
         self.seen.clear();
         self.aliases.clear();
         self.items.clear();
@@ -582,20 +577,42 @@ impl HistoryIndex {
         out
     }
 
-    pub(super) fn apply_validated(
-        &mut self,
-        (next_line, next_order): (u64, u64),
-        seen_delta: Vec<String>,
-        alias_delta: Vec<(String, String)>,
-        item_delta: Vec<(String, ItemMeta)>,
-    ) -> Option<()> {
+    fn count_compact_added<'a>(
+        &self,
+        str_pool: &'a [Arc<str>],
+        compact: &[CompactItemDelta],
+        legacy: &'a [(String, ItemMeta)],
+        counted: &mut BTreeSet<&'a str>,
+    ) -> Option<usize> {
         let mut added = 0_usize;
-        for k in &seen_delta {
+        for d in compact {
+            let anchor = str_pool.get(usize::try_from(d.item_ref.anchor_idx).ok()?)?;
+            let key = CompactItemId::from_compact_ref(d.item_ref, str_pool)?;
+            let owner = str_pool.get(usize::try_from(d.owner_idx).ok()?)?;
+            added = added
+                .saturating_add(add_new_intern_bytes(&self.interner, counted, anchor))
+                .saturating_add(add_new_intern_bytes(&self.interner, counted, owner));
+            let prev = self.items.get(&key).map_or(0, ItemMeta::fixed_byte_len);
+            let next = d.hash.len().saturating_add(16);
+            added = added.saturating_add(next.saturating_sub(prev));
+        }
+        for (k, m) in legacy {
+            added = added
+                .saturating_add(add_new_intern_bytes(&self.interner, counted, k))
+                .saturating_add(add_new_intern_bytes(&self.interner, counted, &m.owner))
+                .saturating_add(m.fixed_byte_len());
+        }
+        Some(added)
+    }
+
+    fn count_delta_added(&self, str_pool: &[Arc<str>], delta: &CompactDeltaApply) -> Option<usize> {
+        let mut added = 0_usize;
+        for k in &delta.seen_delta {
             if !self.seen.contains(k) {
                 added = added.saturating_add(k.len());
             }
         }
-        for (k, v) in &alias_delta {
+        for (k, v) in &delta.alias_delta {
             let prev = self
                 .aliases
                 .get(k)
@@ -603,25 +620,87 @@ impl HistoryIndex {
             let next = k.len().saturating_add(v.len());
             added = added.saturating_add(next.saturating_sub(prev));
         }
-        for (k, m) in &item_delta {
-            let prev = self
-                .items
-                .get(k)
-                .map_or(0, |old| k.len().saturating_add(old.byte_len()));
-            let next = k.len().saturating_add(m.byte_len());
-            added = added.saturating_add(next.saturating_sub(prev));
+        let mut counted = BTreeSet::new();
+        let item_added =
+            self.count_compact_added(str_pool, &delta.compact, &delta.legacy, &mut counted)?;
+        Some(added.saturating_add(item_added))
+    }
+
+    fn intern_and_count(&mut self, s: &Arc<str>) -> Arc<str> {
+        let was_new = !self.interner.contains(s);
+        let arc = self.interner.intern_arc(s);
+        if was_new {
+            self.meta_bytes = self.meta_bytes.saturating_add(arc.len());
         }
+        arc
+    }
+
+    fn insert_compact_item(&mut self, key: CompactItemId, meta: ItemMeta) {
+        let next = meta.fixed_byte_len();
+        let prev = self
+            .items
+            .insert(key, meta)
+            .map_or(0, |old| old.fixed_byte_len());
+        self.meta_bytes = self.meta_bytes.saturating_sub(prev).saturating_add(next);
+    }
+
+    fn apply_compact_items(
+        &mut self,
+        str_pool: &[Arc<str>],
+        compact: Vec<CompactItemDelta>,
+        legacy: Vec<(String, ItemMeta)>,
+    ) -> Option<()> {
+        for d in compact {
+            let raw_key = CompactItemId::from_compact_ref(d.item_ref, str_pool)?;
+            let anchor = self.intern_and_count(raw_key.anchor_arc());
+            let raw_owner = str_pool.get(usize::try_from(d.owner_idx).ok()?)?;
+            let owner = self.intern_and_count(raw_owner);
+            let key = CompactItemId::Pooled {
+                role: d.item_ref.role,
+                prefix: d.item_ref.prefix,
+                anchor,
+                slot: d.item_ref.slot,
+            };
+            self.insert_compact_item(
+                key,
+                ItemMeta {
+                    order: d.order,
+                    hash: d.hash,
+                    owner,
+                },
+            );
+        }
+        for (k, mut m) in legacy {
+            let before = self.interner.bytes();
+            let key = CompactItemId::parse_interned(&k, &mut self.interner);
+            self.meta_bytes = self
+                .meta_bytes
+                .saturating_add(self.interner.bytes().saturating_sub(before));
+            m.owner = self.intern_and_count(&m.owner);
+            self.insert_compact_item(key, m);
+        }
+        Some(())
+    }
+
+    pub(super) fn apply_compact_validated(
+        &mut self,
+        (next_line, next_order): (u64, u64),
+        str_pool: &[Arc<str>],
+        delta: CompactDeltaApply,
+    ) -> Option<()> {
+        let added = self.count_delta_added(str_pool, &delta)?;
         if self.meta_bytes.saturating_add(added) > MAX_META_BYTES {
             return None;
         }
         self.line = next_line;
         self.next_order = next_order;
-        for k in seen_delta {
-            if self.seen.insert(k.clone()) {
-                self.meta_bytes = self.meta_bytes.saturating_add(k.len());
+        for k in delta.seen_delta {
+            let len = k.len();
+            if self.seen.insert(k) {
+                self.meta_bytes = self.meta_bytes.saturating_add(len);
             }
         }
-        for (k, v) in alias_delta {
+        for (k, v) in delta.alias_delta {
             let next = k.len().saturating_add(v.len());
             let prev = self
                 .aliases
@@ -629,14 +708,9 @@ impl HistoryIndex {
                 .map_or(0, |old| k.len().saturating_add(old.len()));
             self.meta_bytes = self.meta_bytes.saturating_sub(prev).saturating_add(next);
         }
-        for (k, m) in item_delta {
-            let next = k.len().saturating_add(m.byte_len());
-            let prev = self
-                .items
-                .insert(k.clone(), m)
-                .map_or(0, |old| k.len().saturating_add(old.byte_len()));
-            self.meta_bytes = self.meta_bytes.saturating_sub(prev).saturating_add(next);
-        }
+        self.apply_compact_items(str_pool, delta.compact, delta.legacy)?;
+        #[cfg(test)]
+        observe::record_rust_index_peak(self.meta_bytes);
         Some(())
     }
 }

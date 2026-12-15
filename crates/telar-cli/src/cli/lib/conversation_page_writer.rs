@@ -3,10 +3,12 @@ use super::conversation_auth::Binding;
 use super::conversation_budget::observe;
 use super::conversation_budget::{TURN_ENCODE_CAP, TurnBudget};
 use super::conversation_endpoint::Page;
+use super::conversation_history_compact::CompactHistoryItem;
 use super::conversation_history_index::{HistoryMetrics, PAGE_BYTES, PageEnd, u64_decimal_len};
 use super::conversation_json_writer::{JsonWriter, WriteStep};
 use core::mem;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 const SNAP_HEAD_PREFIX: &[u8] = b"{\"complete\":";
 const SNAP_HEAD_TRUE: &[u8] = b"{\"complete\":true";
@@ -551,7 +553,7 @@ impl PageBuilder {
 
     fn prepare_active_item(
         &mut self,
-        items: &[Value],
+        items: &[Arc<CompactHistoryItem>],
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
     ) -> AcceptItem {
@@ -568,9 +570,10 @@ impl PageBuilder {
         if self.cur_index >= items.len() {
             return AcceptItem::PageReady(self.begin_finish_page(items.len(), budget, metrics));
         }
-        let Some(item) = items.get(self.cur_index).cloned() else {
+        let Some(compact) = items.get(self.cur_index) else {
             return AcceptItem::Impossible;
         };
+        let item = compact.to_value();
         let next_idx = self.cur_index.saturating_add(1);
         let Ok(next_u64) = u64::try_from(next_idx) else {
             return AcceptItem::Impossible;
@@ -621,7 +624,7 @@ impl PageBuilder {
 
     pub(super) fn step(
         &mut self,
-        items: &[Value],
+        items: &[Arc<CompactHistoryItem>],
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
     ) -> PageBuildStep {

@@ -53,6 +53,8 @@ mod conversation_history_index;
 mod conversation_history_proof_test;
 mod conversation_history_reduce;
 mod conversation_history_resume;
+#[cfg(test)]
+mod conversation_history_retain_test;
 mod conversation_history_stage;
 mod conversation_history_state;
 #[cfg(test)]
