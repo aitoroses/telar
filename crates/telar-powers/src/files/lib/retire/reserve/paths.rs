@@ -290,9 +290,6 @@ pub(super) fn establish(state: &mut State, rows: &[usize], check: Check) -> Chec
             row.chain = prev;
         }
     }
-    if check == Check::Exclusive && walks.iter().any(|w| w.leaf.is_none()) {
-        return Err(Deferred("a handoff path is not established"));
-    }
     if check != Check::Guard {
         let live = check_live_rows(state, rows, check, &target_leaves)?;
         check_containment(walks, &live)?;
