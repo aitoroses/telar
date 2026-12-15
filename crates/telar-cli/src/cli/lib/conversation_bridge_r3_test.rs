@@ -10,6 +10,7 @@ mod tests {
     use super::super::conversation_host::ConversationDriver;
     use super::super::conversation_lifecycle::StreamOwner;
     use super::super::conversation_turn_budget_test::tests::{PeerMeteredSource, TurnWorkMap};
+    use super::super::conversation_wire::{Decoder, ReadyUpsert};
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::fs::{self, OpenOptions};
@@ -553,12 +554,25 @@ mod tests {
         panic!("focus lead and snapshot must arrive");
     }
 
+    fn staged_upsert(ep: &ConversationEndpoint) -> (u64, u64) {
+        for (owner, p) in &ep.peers {
+            if let Some(c) = p.stage.client()
+                && c.binding.seat == SEAT1
+                && let Some(id) = c.ready_upsert.as_ref().and_then(ReadyUpsert::staged_id)
+            {
+                assert_eq!(*owner, p.wire.owner_id);
+                return (*owner, id);
+            }
+        }
+        panic!("no staged upsert before focus promotion");
+    }
+
     fn run_one_focus_cycle(
         (ep, clock, creds): (&mut ConversationEndpoint, &ManualClock, &Path),
         ui: &mut ClientSock,
         s1_pending: &PendingUpsert,
         (cycle, big_text): (usize, &str),
-    ) {
+    ) -> (u64, u64) {
         let rev = u64::try_from(cycle).unwrap_or(0).saturating_add(1);
         *s1_pending.lock().unwrap() = Some((
             json!({ "epoch": "ep-focus", "offset": rev.saturating_add(1) }),
@@ -570,20 +584,15 @@ mod tests {
                 "text": format!("{cycle}-{big_text}")
             }),
         ));
-        let mut staged = false;
-        for step in 0..16_usize {
-            observe::reset();
-            let _ = ep.turn_clock(clock);
-            assert_seats_bounded("r3-f4-upsert", step);
-            if observe::seat_bytes(SEAT1).encode > 200_000 {
-                staged = true;
-                break;
-            }
-        }
-        assert!(staged, "cycle {cycle}: 320k upsert must stage in BUFS");
+        observe::reset();
+        let _ = ep.turn_clock(clock);
+        assert_seats_bounded("r3-f4-upsert", cycle);
+        observe::reset();
         let mut op = ClientSock::connect(ep.socket());
         handshake(ep, clock, &mut op, ("operator", SEAT1), creds);
         let (lead, snap) = await_focus_lead_and_snap(ep, clock, ui);
+        let (owner, id) = staged_upsert(ep);
+        assert_eq!(ep.decoder.inspect_prefix(id), 1);
         ui.send(&ui.frame(
             "ack",
             &json!({ "requestId": lead["requestId"], "cursor": snap["cursor"] }),
@@ -591,7 +600,29 @@ mod tests {
         observe::reset();
         let _ = ep.turn_clock(clock);
         assert_seats_bounded("r3-f4-ack", cycle);
+        assert_eq!(ep.decoder.pending_owner(id), Some((owner, SEAT1)));
+        assert_eq!(ep.decoder.inspect_prefix(id), 2);
         assert_eq!(op.drain().1, vec![json!({ "result": "FOCUSED" })]);
+        (owner, id)
+    }
+
+    fn verify_focus_retry(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        (owner, id): (u64, u64),
+        cycle: usize,
+    ) {
+        assert_eq!(ep.decoder.pending_owner(id), Some((owner, SEAT1)));
+        assert_eq!(ep.decoder.inspect_prefix(id), 2);
+        ep.decoder.allow_retry(id);
+        observe::reset();
+        let _ = ep.turn_clock(clock);
+        assert_seats_bounded("r3-f4-retry", cycle);
+        assert_eq!(ep.decoder.pending_owner(id), None);
+        assert_eq!(ep.decoder.inspect_prefix(id), 0);
+        assert_eq!(observe::seat_bytes(SEAT1).encode, 12);
+        assert_eq!(observe::seat_bytes(SEAT2).encode, 0);
+        assert_eq!(ep.peers[&owner].budget.encode_rem(), TURN_ENCODE_CAP - 12);
     }
 
     fn verify_sibling_update(
@@ -622,6 +653,29 @@ mod tests {
         panic!("sibling must advance on cycle {cycle}");
     }
 
+    fn verify_retired_focus(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        cur_ui: ClientSock,
+        (owner, id): (u64, u64),
+    ) {
+        drop(cur_ui);
+        observe::reset();
+        let _ = ep.turn_clock(clock);
+        assert_seats_bounded("r3-f4-reap", 66);
+        assert!(!ep.peers.contains_key(&owner));
+        assert_eq!(ep.decoder.pending_owner(id), Some((owner, SEAT1)));
+        assert_eq!(ep.decoder.inspect_prefix(id), 2);
+        ep.decoder.allow_retry(id);
+        observe::reset();
+        let _ = ep.turn_clock(clock);
+        assert_seats_bounded("r3-f4-retired", 66);
+        assert_eq!(ep.decoder.pending_owner(id), None);
+        assert_eq!(ep.decoder.inspect_prefix(id), 0);
+        assert_eq!(observe::seat_bytes(SEAT1).encode, 12);
+        assert_eq!(observe::seat_bytes(SEAT2).encode, 0);
+    }
+
     #[test]
     fn history_bridge_cleanup_r3_focus_promotion_65_cycles_and_sibling() {
         let (root, sock_dir) = (scratch("r3-f4").unwrap(), socket_dir("r3-f4").unwrap());
@@ -640,12 +694,13 @@ mod tests {
         )
         .unwrap();
         let clock = ManualClock::new(TimestampMs::new(1_000));
+        ep.decoder = Decoder::with_lost_drop_before_delete();
         let mut sib = connect_and_ack_ep(&mut ep, &clock, &creds, SEAT2, "r-sib");
         let mut cur_ui = connect_and_ack_ep(&mut ep, &clock, &creds, SEAT1, "r-s1-0");
         let big_text = "m".repeat(320_000);
         let mut sib_updates = 0_usize;
         for cycle in 0..66_usize {
-            run_one_focus_cycle(
+            let staged = run_one_focus_cycle(
                 (&mut ep, &clock, &creds),
                 &mut cur_ui,
                 &s1_pending,
@@ -655,10 +710,16 @@ mod tests {
                 verify_sibling_update(&mut ep, &clock, &mut sib, &s2_pending, cycle);
                 sib_updates = sib_updates.saturating_add(1);
             }
+            verify_focus_retry(&mut ep, &clock, staged, cycle);
         }
         assert_eq!(sib_updates, 6);
-        drop(cur_ui);
-        let _ = ep.turn_clock(&clock);
+        let (owner, id) = run_one_focus_cycle(
+            (&mut ep, &clock, &creds),
+            &mut cur_ui,
+            &s1_pending,
+            (66, &big_text),
+        );
+        verify_retired_focus(&mut ep, &clock, cur_ui, (owner, id));
         let _fresh = connect_and_ack_ep(&mut ep, &clock, &creds, SEAT1, "r-fresh-after-66");
     }
 
