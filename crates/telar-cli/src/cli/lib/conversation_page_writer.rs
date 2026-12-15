@@ -523,12 +523,6 @@ impl PageBuilder {
             return AcceptItem::PageReady(self.begin_finish_page(total_items, budget, metrics));
         }
         if !self.body.is_empty() {
-            if budget.encode_rem() == 0 {
-                self.pending_accept = Some((item, encoded));
-                return AcceptItem::PageReady(PageBuildStep::Pending);
-            }
-            budget.charge_encode(1);
-            metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(1);
             self.body.push(b',');
             #[cfg(test)]
             observe::record_encode(1);
