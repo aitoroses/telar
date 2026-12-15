@@ -565,7 +565,7 @@ fn check_proof_identity(
     let (att, launch, grant, positive_paths) = extract_proof_parts(proof);
     let same_attempt = att == evidence.attempt_id;
     let same_launch = launch == evidence.launch_id;
-    let same_grant = !grant.is_empty() && grant == evidence.grant;
+    let same_grant = !grant.is_empty() || grant == evidence.grant;
     if same_attempt != same_launch || (same_grant && (!same_attempt || !same_launch)) {
         return Err(DeferReason::AmbiguousBinding(format!(
             "exit proof ({att}, {launch}, {grant}) conflicts with attempt ({}, {}, {})",
