@@ -734,7 +734,6 @@ impl<'a> CachePolicy<'a> {
     ) -> Result<Vec<ReservedPath>, PolicyOutcome> {
         self.inst.recheck()?;
         let snap_3 = self.checked_snapshot(observer)?;
-        self.inst.recheck()?;
         if snap_3.revision != check.expected_obs_rev {
             return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
                 String::from("new user or revision arrived during handoff acquisition"),
