@@ -214,6 +214,7 @@ pub(super) mod observe {
         static POST_READ_HOOK: RefCell<Option<PostReadHook>> = const { RefCell::new(None) };
         static STAGE_RETAINED: RefCell<(usize, usize)> = const { RefCell::new((0, 0)) };
         static RUST_HISTORY_PEAKS: RefCell<(usize, usize, usize)> = const { RefCell::new((0, 0, 0)) };
+        static RUST_ALLOC_PEAKS: RefCell<(usize, usize, usize)> = const { RefCell::new((0, 0, 0)) };
     }
 
     pub(in super::super) struct SeatGuard {
@@ -330,6 +331,34 @@ pub(super) mod observe {
             let mut st = cell.borrow_mut();
             st.0 = st.0.max(bytes);
         });
+        RUST_ALLOC_PEAKS.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.1 = st.1.max(bytes);
+        });
+    }
+
+    pub(in super::super) fn record_rust_pull_peak(bytes: usize) {
+        RUST_ALLOC_PEAKS.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.0 = st.0.max(bytes);
+        });
+    }
+
+    pub(in super::super) fn record_rust_queue_peak(bytes: usize) {
+        RUST_ALLOC_PEAKS.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.2 = st.2.max(bytes);
+        });
+    }
+
+    pub(in super::super) fn reset_rust_alloc_peaks() {
+        RUST_ALLOC_PEAKS.with(|cell| {
+            *cell.borrow_mut() = (0, 0, 0);
+        });
+    }
+
+    pub(in super::super) fn rust_alloc_peaks() -> (usize, usize, usize) {
+        RUST_ALLOC_PEAKS.with(|cell| *cell.borrow())
     }
 
     pub(in super::super) fn record_rust_index_peak(bytes: usize) {

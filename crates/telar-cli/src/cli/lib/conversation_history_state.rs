@@ -932,7 +932,10 @@ impl Stream {
             stamp: cl.stamp,
         });
         #[cfg(test)]
-        observe::record_rust_stream_peak(self.retained_bytes());
+        {
+            observe::record_rust_queue_peak(self.pending_retained_bytes());
+            observe::record_rust_stream_peak(self.retained_bytes());
+        }
         Some(())
     }
 

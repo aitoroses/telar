@@ -798,6 +798,51 @@ mod tests {
     }
 
     #[test]
+    fn allocation_site_pull_is_compact() {
+        observe::reset_rust_alloc_peaks();
+        history_bridge_wire_r3_near_limit_500_block_row_open_rev_reconnect();
+        let (pull_peak, _, _) = observe::rust_alloc_peaks();
+        assert!(
+            pull_peak > 1_000_000,
+            "missing pull observation: {pull_peak}"
+        );
+        assert!(
+            pull_peak <= 1_400_000,
+            "pull held {pull_peak} payload bytes at allocation"
+        );
+    }
+
+    #[test]
+    fn allocation_site_commit_is_compact() {
+        observe::reset_rust_alloc_peaks();
+        history_bridge_wire_r3_near_limit_500_block_row_open_rev_reconnect();
+        let (_, commit_peak, _) = observe::rust_alloc_peaks();
+        assert!(
+            commit_peak > 1_000_000,
+            "missing commit observation: {commit_peak}"
+        );
+        assert!(
+            commit_peak <= 1_400_000,
+            "commit held {commit_peak} payload bytes at allocation"
+        );
+    }
+
+    #[test]
+    fn allocation_site_queue_is_compact() {
+        observe::reset_rust_alloc_peaks();
+        history_bridge_wire_r3_near_limit_500_block_row_open_rev_reconnect();
+        let (_, _, queue_peak) = observe::rust_alloc_peaks();
+        assert!(
+            queue_peak > 1_000_000,
+            "missing queue observation: {queue_peak}"
+        );
+        assert!(
+            queue_peak <= 1_400_000,
+            "queue held {queue_peak} payload bytes at allocation"
+        );
+    }
+
+    #[test]
     fn history_bridge_wire_r4_lf_boundary_1048576_1048546_and_two_block_rows() {
         verify_boundary_row_cycle("r4-lf-500", 500, 1_048_576, 1_048_546);
         verify_boundary_row_cycle("r4-lf-2blk", 2, 1_043_191, 1_043_191);

@@ -245,6 +245,15 @@ impl Stream {
         )
     }
 
+    pub(super) fn pending_retained_bytes(&self) -> usize {
+        let mut tracker = ArcByteTracker::new();
+        for (_, item) in &self.pending {
+            tracker.add_item(item);
+            tracker.add_raw(16);
+        }
+        tracker.total()
+    }
+
     pub(super) fn retained_bytes(&self) -> usize {
         let mut tracker = ArcByteTracker::new();
         tracker.add_index(&self.index);

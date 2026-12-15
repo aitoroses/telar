@@ -897,6 +897,14 @@ pub(super) fn finalize_pulled_items(
             text: Arc::from(b.text),
         }));
     }
+    #[cfg(test)]
+    {
+        let mut tracker = ArcByteTracker::new();
+        for item in &out {
+            tracker.add_item(item);
+        }
+        observe::record_rust_pull_peak(tracker.total());
+    }
     Some(out)
 }
 
