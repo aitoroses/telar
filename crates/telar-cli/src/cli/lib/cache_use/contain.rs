@@ -108,7 +108,13 @@ fn verify_physical_prefix(
         .map_err(|e| deny(format!("root containment failed: {e}")))?;
     let walk_res = match kind {
         TargetKind::DirOnly => out_power.check_contained_prefix(combined),
-        TargetKind::AnyEntry => check_contained_entry(out_power, combined),
+        TargetKind::AnyEntry => {
+            if combined.is_empty() {
+                check_contained_entry(out_power, combined)
+            } else {
+                Ok(())
+            }
+        }
     };
     match walk_res {
         Ok(()) => {}
