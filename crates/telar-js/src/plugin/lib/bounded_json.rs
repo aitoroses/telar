@@ -486,4 +486,55 @@ mod tests {
         let bytes = ctx.with(|ctx| ctx.eval::<i32, _>(probe)).unwrap();
         assert_eq!(bytes, 0, "escaped fragments produced before rejection");
     }
+
+    fn measured_conversion_bytes(body: &str) -> i32 {
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        let probe = format!(
+            r#"
+            let bytes = 0;
+            const native = String;
+            const slice = native.prototype.slice;
+            native.prototype.slice = function (a, b) {{
+                if (this.startsWith("Error: ") && this.length > 35) bytes += this.length;
+                return slice.call(this, a, b);
+            }};
+            globalThis.String = function (x) {{
+                const s = native(x);
+                if (x === Number.MAX_VALUE) bytes += s.length;
+                return s;
+            }};
+            String.prototype = native.prototype;
+            const h = {HELPERS_JS};
+            for (const cap of [256, 262144]) {{
+                {body}
+            }}
+            bytes;
+        "#
+        );
+        ctx.with(|ctx| ctx.eval::<i32, _>(probe)).unwrap()
+    }
+
+    #[test]
+    fn reserve_before_produce_numeric_and_throwing_getter() {
+        let num_bytes = measured_conversion_bytes(
+            r#"
+            const [status, used, message] = h.serializeBounded(
+                ["x".repeat(cap - 5), Number.MAX_VALUE], cap, () => false);
+            if (status !== 1 || used + message.length > cap) throw Error("bad rejection");
+            "#,
+        );
+        let diag_bytes = measured_conversion_bytes(
+            r#"
+            const value = {a:"x".repeat(cap - 76), get b() {throw Error("e".repeat(4000))}};
+            const [status, used, message] = h.serializeBounded(
+                {type:"answer",id:"1",value}, cap, () => false);
+            if (status !== 2 || used + message.length > cap) throw Error("bad exception");
+            "#,
+        );
+        assert!(
+            num_bytes == 0 && diag_bytes == 0,
+            "discarded conversions on baseline: numeric={num_bytes}, diag={diag_bytes}"
+        );
+    }
 }

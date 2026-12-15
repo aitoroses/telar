@@ -19,7 +19,7 @@ mod tests {
     use telar_core::world::{ManualClock, TimestampMs};
     use telar_js::VerifiedModule;
     use telar_powers::process::CallDeadline;
-    use telar_scenario::plugin::{PluginTransport, decode_wire_frame};
+    use telar_scenario::plugin::{PluginError, PluginTransport, decode_wire_frame};
     use telar_scratch::{Scratch, scratch, socket_dir};
 
     const SEAT1: &str = "s-000001";
@@ -409,6 +409,40 @@ export function call(f) {
         assert!(
             obs.js_digest < obs.js_source_digest,
             "understated settle_hash debit must diverge from source digest probe"
+        );
+    }
+
+    #[test]
+    fn reserve_before_produce_throwing_transport_credit() {
+        let src = r#"
+export const declare = { type: "declare", v: 1, name: "probe", capabilities: [], opens: [], fills: ["runtime:history"], wraps: [] };
+export function call() { throw new Error("z".repeat(300000)); }
+"#;
+        let hash = Sha256Hex::new(sha256_bytes_hex(src.as_bytes())).unwrap();
+        let module = VerifiedModule::from_bytes(src.as_bytes(), &hash).unwrap();
+        let call =
+            decode_wire_frame(r#"{"type":"call","id":"1","point":"runtime:history","args":{}}"#)
+                .unwrap();
+        let mut lengths = Vec::new();
+        for cap in [256_usize, TURN_CAP.saturating_sub(60)] {
+            let mut t = JsTransport::open(&module, CallDeadline::default_call()).unwrap();
+            observe::reset();
+            let _guard = observe::SeatGuard::enter(Some(SEAT1));
+            let Err(PluginError::InvalidAnswer { message }) =
+                t.exchange_bounded(&call, (60, cap), CallDeadline::default_call())
+            else {
+                panic!("expected bounded exception");
+            };
+            let (req, resp) = t.last_wire_bytes();
+            assert_eq!(req, 60);
+            assert!(t.is_tainted());
+            assert!(resp <= cap && req.saturating_add(resp) <= TURN_CAP);
+            lengths.push((cap, message.len()));
+        }
+        assert_eq!(
+            lengths,
+            vec![(256, 256), (262_084, 262_084)],
+            "throwing transport exceeded credit on baseline"
         );
     }
 }
