@@ -10,6 +10,7 @@ mod tests {
     use super::super::conversation_host::ConversationDriver;
     use super::super::conversation_lifecycle::StreamOwner;
     use super::super::conversation_turn_budget_test::tests::PeerMeteredSource;
+    use core::mem::take;
     use serde_json::{Value, json};
     use std::fs;
     use std::path::PathBuf;
@@ -291,12 +292,82 @@ export function call(frame) {
             _: StreamOwner,
             _: &mut TurnBudget,
         ) -> Option<Vec<(Value, Value)>> {
-            Some(core::mem::take(&mut self.pending))
+            Some(take(&mut self.pending))
         }
     }
 
-    #[test]
-    fn red_r3_f4_focus_promotion_leaks_bufs() {
+    struct SharedSource(Arc<Mutex<FocusChurnSource>>);
+    impl SnapshotSource for SharedSource {
+        fn page(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            request: (&str, Option<&Value>),
+            budget: &mut TurnBudget,
+        ) -> Paged {
+            self.0.lock().unwrap().page(binding, owner, request, budget)
+        }
+        fn next(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            from: &Value,
+            budget: &mut TurnBudget,
+        ) -> Paged {
+            self.0.lock().unwrap().next(binding, owner, from, budget)
+        }
+        fn focus(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            request: &str,
+            budget: &mut TurnBudget,
+        ) -> Paged {
+            self.0
+                .lock()
+                .unwrap()
+                .focus(binding, owner, request, budget)
+        }
+        fn changes(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            budget: &mut TurnBudget,
+        ) -> Option<Vec<(Value, Value)>> {
+            self.0.lock().unwrap().changes(binding, owner, budget)
+        }
+    }
+
+    fn check_fresh_registration(fx: &mut RedEp) {
+        let mut ui2 = ClientSock::connect(fx.ep.socket());
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui2,
+            ("surface", SEAT1),
+            &fx.creds,
+        );
+        ui2.send(&ui2.frame("register", &json!({ "requestId": "r-after-65" })));
+        for _ in 0..8 {
+            let _ = fx.ep.turn_clock(&fx.clock);
+            let frames = ui2.drain().1;
+            for f in &frames {
+                assert_ne!(
+                    f["kind"],
+                    json!("error"),
+                    "fresh register failed after 65 focus promotions (BUFS leaked): {f}"
+                );
+            }
+            if frames.iter().any(|f| f["kind"] == json!("snapshot")) {
+                return;
+            }
+        }
+        panic!("fresh register never received snapshot after 65 focus promotions");
+    }
+
+    type FocusFixture = (RedEp, ClientSock, Arc<Mutex<FocusChurnSource>>);
+
+    fn ready_focus() -> FocusFixture {
         let (root, sock_dir) = (
             scratch("r3-red-f4").unwrap(),
             socket_dir("r3-red-f4").unwrap(),
@@ -306,44 +377,6 @@ export function call(frame) {
             seq: 1,
             pending: Vec::new(),
         }));
-        struct SharedSource(Arc<Mutex<FocusChurnSource>>);
-        impl SnapshotSource for SharedSource {
-            fn page(
-                &mut self,
-                b: &Binding,
-                o: StreamOwner,
-                r: (&str, Option<&Value>),
-                tb: &mut TurnBudget,
-            ) -> Paged {
-                self.0.lock().unwrap().page(b, o, r, tb)
-            }
-            fn next(
-                &mut self,
-                b: &Binding,
-                o: StreamOwner,
-                c: &Value,
-                tb: &mut TurnBudget,
-            ) -> Paged {
-                self.0.lock().unwrap().next(b, o, c, tb)
-            }
-            fn focus(
-                &mut self,
-                b: &Binding,
-                o: StreamOwner,
-                r: &str,
-                tb: &mut TurnBudget,
-            ) -> Paged {
-                self.0.lock().unwrap().focus(b, o, r, tb)
-            }
-            fn changes(
-                &mut self,
-                b: &Binding,
-                o: StreamOwner,
-                tb: &mut TurnBudget,
-            ) -> Option<Vec<(Value, Value)>> {
-                self.0.lock().unwrap().changes(b, o, tb)
-            }
-        }
         let ep = ConversationEndpoint::open(
             &sock_dir,
             &creds,
@@ -377,6 +410,12 @@ export function call(frame) {
             .clone();
         ui.send(&ui.frame("ack", &json!({ "requestId": "r-init", "cursor": cur })));
         let _ = fx.ep.turn_clock(&fx.clock);
+        (fx, ui, shared)
+    }
+
+    #[test]
+    fn red_r3_f4_focus_promotion_leaks_bufs() {
+        let (mut fx, mut ui, shared) = ready_focus();
         let big = "p".repeat(450_000);
         for cycle in 0..65_usize {
             let off = u64::try_from(cycle).unwrap().saturating_add(10);
@@ -392,29 +431,7 @@ export function call(frame) {
         }
         drop(ui);
         let _ = fx.ep.turn_clock(&fx.clock);
-        let mut ui2 = ClientSock::connect(fx.ep.socket());
-        handshake(
-            &mut fx.ep,
-            &fx.clock,
-            &mut ui2,
-            ("surface", SEAT1),
-            &fx.creds,
-        );
-        ui2.send(&ui2.frame("register", &json!({ "requestId": "r-after-65" })));
-        for _ in 0..8 {
-            let _ = fx.ep.turn_clock(&fx.clock);
-            for f in ui2.drain().1 {
-                assert_ne!(
-                    f["kind"],
-                    json!("error"),
-                    "fresh register failed after 65 focus promotions (BUFS leaked): {f}"
-                );
-                if f["kind"] == json!("snapshot") {
-                    return;
-                }
-            }
-        }
-        panic!("fresh register never received snapshot after 65 focus promotions");
+        check_fresh_registration(&mut fx);
     }
 
     #[test]
