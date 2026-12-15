@@ -341,7 +341,7 @@ where
         }
         Enrollment::Resume(creation) => {
             let (base, root) = verify_state_root(state)?;
-            verify_creation_binding(creation, expected_instance, &root)?;
+            verify_creation_binding(creation, &creation.instance, &root)?;
             resume_existing(state, base, root, creation)
         }
     }
