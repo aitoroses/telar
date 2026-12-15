@@ -27,6 +27,8 @@ mod context;
 mod conversation_admit;
 mod conversation_auth;
 #[cfg(test)]
+mod conversation_batch_split_test;
+#[cfg(test)]
 mod conversation_bridge_capture_test;
 #[cfg(test)]
 mod conversation_bridge_progress_test;
