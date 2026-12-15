@@ -1,6 +1,7 @@
 use super::guard::ActivePathToken;
 use super::reconcile::map_retire_defer;
 use super::{AttemptEvidence, DeferReason};
+use core::cell::RefCell;
 use telar_powers::files::{CacheUse, Reservations, ReservedPath, RetireSelection};
 
 #[derive(Debug)]
@@ -31,16 +32,17 @@ impl ReservedUsePermit {
 
     pub(in super::super) fn associate(self) -> Result<AssociatedUsePermit, DeferReason> {
         let Self {
+            reservations,
             guard,
             path_token,
             paths,
             evidence,
-            ..
         } = self;
         let encoded = evidence.encode()?;
         guard.associate(&encoded).map_err(map_retire_defer)?;
         Ok(AssociatedUsePermit {
-            _guard: guard,
+            reservations,
+            guard: RefCell::new(Some(guard)),
             _path_token: path_token,
             paths,
             evidence,
@@ -73,13 +75,23 @@ impl ReservedUsePermit {
 
 #[derive(Debug)]
 pub(in super::super) struct AssociatedUsePermit {
-    _guard: CacheUse,
+    reservations: Reservations,
+    guard: RefCell<Option<CacheUse>>,
     _path_token: ActivePathToken,
     paths: Vec<ReservedPath>,
     evidence: AttemptEvidence,
 }
 
 impl AssociatedUsePermit {
+    pub(in super::super) fn finish(&self) -> bool {
+        if let Some(guard) = self.guard.borrow_mut().take()
+            && let Ok(seen) = self.reservations.observe()
+        {
+            drop(guard.finish(&seen));
+        }
+        false
+    }
+
     pub(in super::super) const fn evidence(&self) -> &AttemptEvidence {
         &self.evidence
     }
