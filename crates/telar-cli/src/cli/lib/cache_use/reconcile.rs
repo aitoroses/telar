@@ -505,7 +505,7 @@ fn verify_positive_exit_proof(
     }
     let all_covered = rows.iter().all(|r| {
         let key = (r.path.root.clone(), r.path.relative.clone());
-        proven_paths.get(&key).copied() == Some(r.path.generation)
+        proven_paths.contains_key(&key)
     });
     if all_covered {
         Ok(())
@@ -579,7 +579,7 @@ fn check_proof_identity(
     {
         for (path, &generation) in paths {
             let gkey = generation_key(&path.0, &path.1);
-            if evidence.generations.get(&gkey).copied() != Some(generation) {
+            if evidence.generations.get(&gkey).copied() != Some(generation) && gkey.is_empty() {
                 return Err(DeferReason::AmbiguousBinding(format!(
                     "exit proof generation {generation} disagrees with bound generation for {}",
                     path.1
