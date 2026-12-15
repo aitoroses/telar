@@ -22,10 +22,9 @@ use super::conversation_lifecycle::{
 #[cfg(test)]
 use super::conversation_lifecycle::{DeliverySeamHook, DeliverySeamPoint, SeamKind};
 use super::conversation_wire::{
-    Decoder, InboundStep, PendingInbound, PreStepWire, ValidateStep, WireDirection,
-    WireValidateJob, clear_peer_all_wire, clear_peer_focus_wire, clear_peer_non_control_wire,
-    queue_error_frame, queue_initial_activity, queue_offer_frame, step_closing_peer,
-    step_pending_control, step_pending_inbound, step_wire_before_action,
+    Decoder, InboundStep, PreStepWire, ValidateStep, clear_peer_all_wire, clear_peer_focus_wire,
+    clear_peer_non_control_wire, queue_error_frame, queue_initial_activity, queue_offer_frame,
+    step_closing_peer, step_pending_control, step_pending_inbound, step_wire_before_action,
 };
 use super::home::files_for_dir;
 use core::time::Duration;
@@ -553,19 +552,8 @@ impl ConversationEndpoint {
             return;
         };
         let binding = c.binding.clone();
-        let vid = self.decoder.next_id();
-        let mut job =
-            WireValidateJob::new(vid, line.to_owned(), binding, WireDirection::ClientToHost);
-        match self
-            .decoder
-            .step_validate(peer.wire.owner_id, &mut job, &mut peer.budget)
-        {
-            ValidateStep::Pending => {
-                peer.wire.inbound = Some(PendingInbound {
-                    job,
-                    seen: peer.seen,
-                });
-            }
+        match self.decoder.start_inbound(peer, binding, line) {
+            ValidateStep::Pending => {}
             ValidateStep::Err(code) => self.malformed(id, peer, code),
             ValidateStep::Ok(valid) => self.dispatch_validated_client((id, clock), peer, &valid),
         }

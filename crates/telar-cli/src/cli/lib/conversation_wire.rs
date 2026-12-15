@@ -339,6 +339,28 @@ impl Decoder {
         work
     }
 
+    pub(super) fn start_inbound(
+        &mut self,
+        peer: &mut Peer,
+        binding: Binding,
+        line: &str,
+    ) -> ValidateStep {
+        let mut job = WireValidateJob::new(
+            self.next_id(),
+            line.to_owned(),
+            binding,
+            WireDirection::ClientToHost,
+        );
+        let step = self.step_validate(peer.wire.owner_id, &mut job, &mut peer.budget);
+        if matches!(step, ValidateStep::Pending) {
+            peer.wire.inbound = Some(PendingInbound {
+                job,
+                seen: peer.seen,
+            });
+        }
+        step
+    }
+
     pub(super) fn step_validate(
         &mut self,
         owner_id: u64,
