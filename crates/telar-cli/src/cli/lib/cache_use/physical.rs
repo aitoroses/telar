@@ -158,6 +158,9 @@ pub(super) fn witness_covers_prior(requested: &PhysicalWitness, prior: &Physical
     if requested.resolved.as_os_str().is_empty() || prior.resolved.as_os_str().is_empty() {
         return false;
     }
+    if !exact_components(&requested.resolved).is_empty() {
+        return compare_prospective_witnesses(requested, prior).may_overlap();
+    }
     if let Some(req_id) = requested.leaf
         && !prior.ancestors.contains(&req_id)
     {
