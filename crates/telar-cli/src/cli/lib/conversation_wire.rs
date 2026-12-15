@@ -240,7 +240,15 @@ impl Decoder {
         }
         job.staged = false;
         let meta = json!({ "id": job.id }).to_string();
-        drop(self.plugin.call_raw_str("dropBuf", "", &meta, || false));
+        let reply = self.plugin.call_raw_str("dropBuf", "", &meta, || false);
+        #[cfg(test)]
+        {
+            let resp = reply
+                .as_ref()
+                .map_or_else(|e| e.to_string().len(), String::len);
+            observe::record_encode(meta.len().saturating_add(resp));
+        }
+        drop(reply);
     }
 
     pub(super) fn drop_encode_job(&mut self, job: &mut FrameEncodeJob) {
@@ -262,6 +270,8 @@ impl Decoder {
             "direction": job.direction.as_str(),
         })
         .to_string();
+        #[cfg(test)]
+        observe::record_encode(meta_sample.len());
         let fixed = meta_sample.len().saturating_add(RESP_RESERVE);
         let avail = budget.encode_rem();
         if avail <= fixed {
