@@ -246,6 +246,16 @@ impl Stream {
         self.watch.as_ref().is_some_and(WatchSource::is_dirty)
     }
 
+    #[cfg(test)]
+    pub(super) fn freeze_stamp_to_current(&mut self) {
+        if let Some(cur) = self.at.stamp() {
+            self.validated_stamp = cur;
+            if let Some(w) = self.incomplete.as_mut() {
+                w.stamp = cur;
+            }
+        }
+    }
+
     pub(super) fn has_pending_work(&self) -> bool {
         matches!(
             self.phase,

@@ -192,6 +192,7 @@ pub(super) mod observe {
         static ACTIVE_SEAT: RefCell<Option<String>> = const { RefCell::new(None) };
         static BY_SEAT: RefCell<BTreeMap<String, ObservedTurnBytes>> = const { RefCell::new(BTreeMap::new()) };
         static POST_READ_HOOK: RefCell<Option<PostReadHook>> = const { RefCell::new(None) };
+        static STAGE_RETAINED: RefCell<(usize, usize)> = const { RefCell::new((0, 0)) };
     }
 
     pub(in super::super) struct SeatGuard {
@@ -274,6 +275,24 @@ pub(super) mod observe {
                 o.js_source_digest = o.js_source_digest.saturating_add(bytes);
             });
         }
+    }
+
+    pub(in super::super) fn record_stage_retained(bytes: usize) {
+        STAGE_RETAINED.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.0 = bytes;
+            st.1 = st.1.max(bytes);
+        });
+    }
+
+    pub(in super::super) fn reset_stage_retained() {
+        STAGE_RETAINED.with(|cell| {
+            *cell.borrow_mut() = (0, 0);
+        });
+    }
+
+    pub(in super::super) fn stage_retained_snapshot() -> (usize, usize) {
+        STAGE_RETAINED.with(|cell| *cell.borrow())
     }
 
     pub(in super::super) fn record_live_upsert_queued(bytes: usize) {

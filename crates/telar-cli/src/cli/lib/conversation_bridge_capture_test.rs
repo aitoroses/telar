@@ -22,6 +22,69 @@ mod tests {
     const SEAT1: &str = "s-000001";
     const TURN_CAP: usize = 262_144;
 
+    use core::any::Any;
+    use std::panic::catch_unwind;
+
+    type RedCase = (&'static str, fn());
+
+    fn panic_msg(err: &(dyn Any + Send)) -> String {
+        err.downcast_ref::<&str>().map_or_else(
+            || {
+                err.downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_else(|| String::from("panic"))
+            },
+            |s| (*s).to_owned(),
+        )
+    }
+
+    #[test]
+    fn aaa_round2_red_matrix() {
+        use super::super::conversation_bridge_r2_test::tests as r2;
+        let cases: [RedCase; 8] = [
+            (
+                "F1_500_block_separate_chunk_revision",
+                r2::run_finding_1_500_block_separate_chunk_revision,
+            ),
+            (
+                "F2_300k_register_and_error_budget",
+                r2::run_finding_2_300k_register_and_error_budget,
+            ),
+            (
+                "F3_quickjs_preflight_and_plain_object",
+                r2::run_finding_3_quickjs_preflight_and_plain_object,
+            ),
+            (
+                "F4_same_seat_surviving_surface_churn",
+                r2::run_finding_4_same_seat_surviving_surface_churn,
+            ),
+            (
+                "F5_world_retire_destroys_staged_pool_context",
+                r2::run_finding_5_world_retire_destroys_staged_pool_context,
+            ),
+            (
+                "F6_partial_snapshot_boundary_eof",
+                r2::run_finding_6_partial_snapshot_boundary_eof,
+            ),
+            (
+                "F7_rejected_digest_independent_observer",
+                r2::run_finding_7_rejected_digest_independent_observer,
+            ),
+            (
+                "F8_periodic_poll_exact_boundary",
+                r2::run_finding_8_periodic_poll_exact_boundary,
+            ),
+        ];
+        let mut lines = Vec::new();
+        for (name, run) in cases {
+            match catch_unwind(run) {
+                Ok(()) => lines.push(format!("PASS:{name}")),
+                Err(e) => lines.push(format!("FAIL:{name}:{}", panic_msg(e.as_ref()))),
+            }
+        }
+        panic!("ROUND2_RED_MATRIX:\n{}", lines.join("\n"));
+    }
+
     fn binding_for(seat: &str, gen_id: &str) -> Binding {
         Binding {
             instance: String::from("acme"),

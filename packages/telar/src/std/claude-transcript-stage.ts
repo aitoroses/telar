@@ -159,6 +159,48 @@ const notifyDigestObserver = (bytes: number): void => {
   if (typeof obs === "function") Reflect.apply(obs, undefined, [bytes]);
 };
 
+export const measureStagedChunkBytes = (st: StagedChunk): number => {
+  let bytes = utf8ByteLen(st.curLine);
+  for (const r of st.rawLines) bytes += utf8ByteLen(r.text) + utf8ByteLen(r.replayKey);
+  if (st.parsed) {
+    for (const r of st.parsed) {
+      if (r.uuid !== undefined) bytes += utf8ByteLen(r.uuid);
+      if (r.primary !== undefined) bytes += utf8ByteLen(r.primary);
+      if (r.replayKey !== undefined) bytes += utf8ByteLen(r.replayKey);
+      for (const [, text] of r.blocks) bytes += utf8ByteLen(text);
+    }
+  }
+  for (const k of st.keysReplay) bytes += utf8ByteLen(k);
+  for (const k of st.keysAlias) bytes += utf8ByteLen(k);
+  for (const k of st.inSeen) bytes += utf8ByteLen(k);
+  for (const [k, v] of st.inAliases) bytes += utf8ByteLen(k) + utf8ByteLen(v);
+  for (const [k, v] of st.inItems) {
+    bytes += utf8ByteLen(k) + utf8ByteLen(v.owner) + utf8ByteLen(v.hash);
+  }
+  if (st.itemAnchors) {
+    for (const a of st.itemAnchors) {
+      if (a !== undefined) bytes += utf8ByteLen(a);
+    }
+  }
+  for (const k of st.emittedItemKeys) bytes += utf8ByteLen(k);
+  for (const [k, v] of st.bodyHashes) bytes += utf8ByteLen(k) + utf8ByteLen(v);
+  for (const k of st.pendingSeenDelta) bytes += utf8ByteLen(k);
+  for (const [k, v] of st.pendingAliasDelta) bytes += utf8ByteLen(k) + utf8ByteLen(v);
+  for (const a of st.reducedAnchors) bytes += utf8ByteLen(a);
+  for (const ref of st.reducedChanges) {
+    if (ref) bytes += utf8ByteLen(ref.owner) + utf8ByteLen(ref.hash) + utf8ByteLen(ref.text);
+  }
+  return bytes;
+};
+
+export const notifyStageRetainedObserver = (): void => {
+  const obs: unknown = Reflect.get(globalThis, "__telar_observe_stage_retained");
+  if (typeof obs !== "function") return;
+  let total = 0;
+  for (const st of STAGED_CHUNKS.values()) total += measureStagedChunkBytes(st);
+  Reflect.apply(obs, undefined, [total]);
+};
+
 export const updateDigest = (
   d: DigestState,
   s: string,

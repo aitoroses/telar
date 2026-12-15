@@ -227,6 +227,18 @@ impl NativeHistory {
     }
 
     #[cfg(test)]
+    pub(super) fn active_stage_ids_for_test(&self) -> Vec<String> {
+        self.stages.active_stage_ids()
+    }
+
+    #[cfg(test)]
+    pub(super) fn freeze_stamp_to_current_for_test(&mut self, binding: &Binding) {
+        if let Some(s) = self.streams.get_mut(&stream_key(binding)) {
+            s.freeze_stamp_to_current();
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn inject_dirty_for_test(&self, binding: &Binding) {
         if let Some(w) = self
             .streams

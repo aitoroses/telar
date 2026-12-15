@@ -1,4 +1,5 @@
 mod bounded_json;
+pub use self::bounded_json::BoundedProduction;
 
 use crate::config::ModuleSource;
 use core::error::Error as StdError;
@@ -300,6 +301,7 @@ pub struct JsPlugin {
     files_bridge: AssertUnwindSafe<SharedFilesBridge>,
     network_bridge: AssertUnwindSafe<SharedNetworkBridge>,
     read_bridge: AssertUnwindSafe<SharedReadBridge>,
+    last_production: BoundedProduction,
 }
 
 impl fmt::Debug for JsPlugin {
@@ -447,6 +449,7 @@ impl JsPlugin {
             files_bridge: AssertUnwindSafe(host.files_bridge),
             network_bridge: AssertUnwindSafe(host.network_bridge),
             read_bridge: AssertUnwindSafe(host.read_bridge),
+            last_production: BoundedProduction::default(),
         })
     }
 
@@ -543,14 +546,17 @@ impl JsPlugin {
         expired: impl FnMut() -> bool + Send + 'static,
     ) -> (usize, Result<String, JsError>) {
         let mut written = 0_usize;
+        let mut prod = BoundedProduction::default();
         let result = with_interrupt(&mut self.runtime, expired, |_| {
             let saved = self.host_context.with(|ctx| load_namespace(&ctx))?;
-            let (bytes, out) = self
+            let (bytes, p, out) = self
                 .context
                 .with(|ctx| invoke_call_bounded(&ctx, &saved, line, max_reply_bytes));
             written = bytes;
+            prod = p;
             out
         });
+        self.last_production = prod;
         match result {
             Ok(reply) => (written, Ok(reply)),
             Err(err) => {
@@ -561,6 +567,11 @@ impl JsPlugin {
                 (accounted, Err(err))
             }
         }
+    }
+
+    #[must_use]
+    pub const fn last_bounded_production(&self) -> BoundedProduction {
+        self.last_production
     }
 
     pub fn call_raw_str(
@@ -588,6 +599,20 @@ impl JsPlugin {
                 observer,
                 install_digest_observer,
                 &["__telar_observe_digest"],
+            )
+        })
+    }
+
+    pub fn set_stage_retained_observer(
+        &self,
+        observer: Option<JsDigestObserver>,
+    ) -> Result<(), JsError> {
+        self.context.with(|ctx| {
+            apply_bridge_global(
+                &ctx,
+                observer,
+                install_stage_retained_observer,
+                &["__telar_observe_stage_retained"],
             )
         })
     }
@@ -753,6 +778,21 @@ fn install_digest_observer(ctx: &Ctx<'_>, observer: JsDigestObserver) -> Result<
         .map_err(map_caught)
 }
 
+fn install_stage_retained_observer(
+    ctx: &Ctx<'_>,
+    observer: JsDigestObserver,
+) -> Result<(), JsError> {
+    let func = Function::new(ctx.clone(), move |bytes: u64| {
+        observer(usize::try_from(bytes).unwrap_or(usize::MAX));
+    })
+    .catch(ctx)
+    .map_err(map_caught)?;
+    ctx.globals()
+        .set("__telar_observe_stage_retained", func)
+        .catch(ctx)
+        .map_err(map_caught)
+}
+
 fn validate_declare_capabilities(
     json: &str,
     allowed: &BTreeSet<String>,
@@ -825,10 +865,12 @@ fn invoke_call_bounded(
     saved: &Persistent<Object<'static>>,
     line: &str,
     max_reply_bytes: usize,
-) -> (usize, Result<String, JsError>) {
+) -> bounded_json::BoundedOutcome {
+    let zero = BoundedProduction::default();
     let Ok(ns) = saved.clone().restore(ctx).catch(ctx).map_err(map_caught) else {
         return (
             0,
+            zero,
             Err(JsError::Runtime {
                 message: String::from("failed to restore module namespace"),
             }),
@@ -836,18 +878,30 @@ fn invoke_call_bounded(
     };
     let raw: Value<'_> = match ns.get("call").catch(ctx).map_err(map_caught) {
         Ok(v) => v,
-        Err(err) => return (0, Err(bounded_json::bound_js_error(err))),
+        Err(err) => {
+            let mut p = zero;
+            p.converted_err = err.to_string().len();
+            return (0, p, Err(bounded_json::bound_js_error(err)));
+        }
     };
     let Some(func) = raw.into_function() else {
-        return (0, Err(JsError::MissingExport { name: "call" }));
+        return (0, zero, Err(JsError::MissingExport { name: "call" }));
     };
     let arg = match ctx.json_parse(line).catch(ctx).map_err(map_caught) {
         Ok(v) => v,
-        Err(err) => return (0, Err(bounded_json::bound_js_error(err))),
+        Err(err) => {
+            let mut p = zero;
+            p.converted_err = err.to_string().len();
+            return (0, p, Err(bounded_json::bound_js_error(err)));
+        }
     };
     let reply: Value<'_> = match func.call((arg,)).catch(ctx).map_err(map_caught) {
         Ok(v) => v,
-        Err(err) => return (0, Err(bounded_json::bound_js_error(err))),
+        Err(err) => {
+            let mut p = zero;
+            p.converted_err = err.to_string().len();
+            return (0, p, Err(bounded_json::bound_js_error(err)));
+        }
     };
     bounded_json::encode_js_value_bounded(ctx, &reply, max_reply_bytes)
 }

@@ -137,6 +137,14 @@ pub(super) mod tests {
             self.io.set_nonblocking(true).unwrap();
         }
 
+        pub(in super::super) fn send_raw_nonblocking(&mut self, bytes: &[u8], off: &mut usize) {
+            match self.io.write(bytes) {
+                Ok(n) => *off = off.saturating_add(n),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => panic!("socket write error: {e}"),
+            }
+        }
+
         pub(in super::super) fn pull(&mut self) -> bool {
             let mut chunk = vec![0_u8; 65_536];
             loop {

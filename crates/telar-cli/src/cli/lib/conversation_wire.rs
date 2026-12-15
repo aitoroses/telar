@@ -31,7 +31,16 @@ impl Decoder {
 
     pub(super) fn decode(&mut self, line: &str, binding: &Binding) -> Result<Value, String> {
         let arg = json!({ "line": line, "binding": binding, "direction": "client-to-host" });
-        let reply = self.0.call_line(&arg.to_string(), || false);
+        let req = arg.to_string();
+        #[cfg(test)]
+        super::conversation_budget::observe::record_bridge_req(req.len());
+        let reply = self.0.call_line(&req, || false);
+        #[cfg(test)]
+        super::conversation_budget::observe::record_bridge_resp(
+            reply
+                .as_ref()
+                .map_or_else(|e| e.to_string().len(), String::len),
+        );
         let reply: Value = reply
             .ok()
             .and_then(|r| serde_json::from_str(&r).ok())
@@ -45,7 +54,17 @@ impl Decoder {
 
     pub(super) fn validate_outbound(&mut self, line: &str, binding: &Binding) -> bool {
         let meta = json!({ "binding": binding, "direction": "host-to-client" }).to_string();
+        #[cfg(test)]
+        super::conversation_budget::observe::record_bridge_req(
+            line.len().saturating_add(meta.len()),
+        );
         let reply = self.0.call_raw_str("validate", line, &meta, || false);
+        #[cfg(test)]
+        super::conversation_budget::observe::record_bridge_resp(
+            reply
+                .as_ref()
+                .map_or_else(|e| e.to_string().len(), String::len),
+        );
         let parsed: Value = reply
             .ok()
             .and_then(|r| serde_json::from_str(&r).ok())
@@ -60,6 +79,8 @@ impl Decoder {
         let obj = frame.as_object_mut()?;
         obj.extend(fields.map(|(k, v)| (k.clone(), v.clone())));
         let line = frame.to_string();
+        #[cfg(test)]
+        super::conversation_budget::observe::record_encode(line.len());
         self.validate_outbound(&line, binding).then_some(line)
     }
 }

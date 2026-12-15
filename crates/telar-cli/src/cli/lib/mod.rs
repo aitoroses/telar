@@ -31,6 +31,8 @@ mod conversation_bridge_capture_test;
 #[cfg(test)]
 mod conversation_bridge_progress_test;
 #[cfg(test)]
+mod conversation_bridge_r2_test;
+#[cfg(test)]
 mod conversation_bridge_wire_test;
 mod conversation_budget;
 mod conversation_delivery;

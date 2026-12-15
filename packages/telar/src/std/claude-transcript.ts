@@ -19,6 +19,7 @@ import {
   finishDigest,
   handlePullPhase,
   hasLoneSurrogate,
+  notifyStageRetainedObserver,
   stepStagedBodyHashes,
   takeItemKeysPage,
   takeKeysPage,
@@ -739,6 +740,24 @@ const runReduction = (
 };
 
 export function claudeConversationReducer(
+  text: string,
+  session: string,
+  cwd: string,
+  input: ClaudeReducerInput,
+): ClaudeReducerOutput | undefined {
+  const observeRetained =
+    input.phase === "drop" ||
+    input.phase === "stage" ||
+    input.phase === "pull" ||
+    input.stageId !== undefined;
+  try {
+    return runClaudeConversationReducer(text, session, cwd, input);
+  } finally {
+    if (observeRetained) notifyStageRetainedObserver();
+  }
+}
+
+function runClaudeConversationReducer(
   text: string,
   session: string,
   cwd: string,

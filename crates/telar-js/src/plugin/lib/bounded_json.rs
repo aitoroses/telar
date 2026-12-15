@@ -4,10 +4,33 @@ use rquickjs::{CatchResultExt, CaughtError, Ctx, Filter, Type, Value};
 const MAX_DEPTH: usize = 64;
 const MAX_ERR_BYTES: usize = 256;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BoundedProduction {
+    pub sink: usize,
+    pub converted_str: usize,
+    pub converted_key: usize,
+    pub converted_err: usize,
+    pub error_message: usize,
+}
+
+pub(super) type BoundedOutcome = (usize, BoundedProduction, Result<String, JsError>);
+
+impl BoundedProduction {
+    #[must_use]
+    pub const fn total_produced(self) -> usize {
+        self.sink
+            .saturating_add(self.converted_str)
+            .saturating_add(self.converted_key)
+            .saturating_add(self.converted_err)
+            .saturating_add(self.error_message)
+    }
+}
+
 struct CappedJsonSink {
     buf: Vec<u8>,
     cap: usize,
     reserved: usize,
+    prod: BoundedProduction,
 }
 
 impl CappedJsonSink {
@@ -16,6 +39,7 @@ impl CappedJsonSink {
             buf: Vec::with_capacity(cap.min(4_096)),
             cap,
             reserved: 0,
+            prod: BoundedProduction::default(),
         }
     }
 
@@ -201,6 +225,7 @@ fn encode_object<'js>(
     let props = obj.own_props::<String, Value<'js>>(Filter::new().string().enum_only());
     for entry in props {
         let (key, val) = entry.catch(ctx).map_err(map_bounded_caught)?;
+        sink.prod.converted_key = sink.prod.converted_key.saturating_add(key.len());
         if val.is_undefined() {
             continue;
         }
@@ -248,6 +273,7 @@ fn encode_string(value: &Value<'_>, sink: &mut CappedJsonSink) -> Result<(), JsE
     let text = js_str.to_string().map_err(|err| JsError::InvalidReply {
         message: truncate_utf8(&err.to_string(), MAX_ERR_BYTES),
     })?;
+    sink.prod.converted_str = sink.prod.converted_str.saturating_add(text.len());
     sink.write_json_str(&text)
 }
 
@@ -293,20 +319,24 @@ pub(super) fn encode_js_value_bounded<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
     max_bytes: usize,
-) -> (usize, Result<String, JsError>) {
+) -> BoundedOutcome {
     let mut sink = CappedJsonSink::new(max_bytes);
     match encode_value(ctx, value, &mut sink, 0) {
         Ok(()) => {
             let written = sink.written();
-            (written, sink.into_string())
+            let mut prod = sink.prod;
+            prod.sink = written;
+            (written, prod, sink.into_string())
         }
         Err(err) => {
             let written = sink.written();
+            let mut prod = sink.prod;
+            prod.sink = written;
             let err = bound_js_error(err);
-            let accounted = written
-                .max(err.to_string().len().min(max_bytes))
-                .min(max_bytes);
-            (accounted, Err(err))
+            let err_len = err.to_string().len();
+            prod.error_message = err_len;
+            let accounted = written.max(err_len.min(max_bytes)).min(max_bytes);
+            (accounted, prod, Err(err))
         }
     }
 }

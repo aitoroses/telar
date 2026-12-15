@@ -185,6 +185,12 @@ impl JsTransport {
                 super::conversation_budget::observe::record_js_source_digest,
             )))
             .map_err(startup_error)?;
+        #[cfg(test)]
+        plugin
+            .set_stage_retained_observer(Some(Arc::new(
+                super::conversation_budget::observe::record_stage_retained,
+            )))
+            .map_err(startup_error)?;
         Ok(Self {
             plugin,
             declaration,

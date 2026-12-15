@@ -460,6 +460,11 @@ impl StageTracker {
     }
 
     #[cfg(test)]
+    pub(super) fn active_stage_ids(&self) -> Vec<String> {
+        self.lock().active.keys().cloned().collect()
+    }
+
+    #[cfg(test)]
     pub(super) fn retained_js_bytes(&self) -> usize {
         let st = self.lock();
         let active: usize = st.active.values().map(|r| r.bytes).sum();
