@@ -23,9 +23,8 @@ use super::conversation_lifecycle::{
 use super::conversation_lifecycle::{DeliverySeamHook, DeliverySeamPoint, SeamKind};
 use super::conversation_wire::{
     Decoder, InboundStep, PreStepWire, ValidateStep, clear_peer_all_wire,
-    clear_peer_all_wire_and_step_drops, clear_peer_non_control_wire, queue_error_frame,
-    queue_initial_activity, queue_offer_frame, step_closing_peer, step_pending_control,
-    step_pending_inbound, step_wire_before_action,
+    clear_peer_non_control_wire, queue_error_frame, queue_initial_activity, queue_offer_frame,
+    step_closing_peer, step_pending_control, step_pending_inbound, step_wire_before_action,
 };
 use super::home::files_for_dir;
 use core::time::Duration;
@@ -443,7 +442,7 @@ impl ConversationEndpoint {
     }
 
     fn on_peer_eof(&mut self, id: u64, peer: &mut Peer) {
-        clear_peer_all_wire_and_step_drops(&mut self.decoder, peer);
+        clear_peer_all_wire(&mut self.decoder, peer);
         if let Stage::Operator(o) = &mut peer.stage {
             if let Some(w) = o.waiting.take() {
                 self.abort_client_focus(w.client, w.owner, &w.request);

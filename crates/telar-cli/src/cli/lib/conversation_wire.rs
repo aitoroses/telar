@@ -881,19 +881,6 @@ pub(super) fn queue_initial_activity(ep: &mut ConversationEndpoint, peer: &mut P
     queue_activity_frame(ep, peer, &binding, &shown, tag);
 }
 
-pub(super) fn clear_peer_all_wire_and_step_drops(decoder: &mut Decoder, peer: &mut Peer) {
-    clear_peer_all_wire(decoder, peer);
-    #[cfg(test)]
-    let seat = peer
-        .stage
-        .client()
-        .map(|c| c.binding.seat.as_str())
-        .or(peer.wire.closing_seat.as_deref());
-    #[cfg(test)]
-    let _obs = SeatGuard::enter(seat);
-    let _ = decoder.step_owner_drops(peer.wire.owner_id, &mut peer.budget);
-}
-
 pub(super) fn step_closing_peer(ep: &mut ConversationEndpoint, peer: &mut Peer) -> usize {
     let drop_work = ep
         .decoder
