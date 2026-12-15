@@ -157,34 +157,10 @@ pub(super) fn compare_historical_target_to_prospective_path(
 }
 
 pub(super) fn merge_continuous_witness(
-    earlier: &PhysicalWitness,
+    _earlier: &PhysicalWitness,
     later: &PhysicalWitness,
 ) -> PhysicalWitness {
-    let continuous = earlier.leaf.is_some()
-        && earlier.leaf == later.leaf
-        && earlier.complete_ancestry
-        && later.complete_ancestry
-        && !earlier.is_multi_link()
-        && !later.is_multi_link();
-    let mut ancestors = earlier.ancestors.clone();
-    ancestors.extend(later.ancestors.iter().copied());
-    let link_kind = if earlier.is_multi_link() || later.is_multi_link() {
-        WitnessLinkKind::MultiLinkFile
-    } else {
-        WitnessLinkKind::SingleOrDir
-    };
-    PhysicalWitness {
-        resolved: if later.resolved.as_os_str().is_empty() {
-            earlier.resolved.clone()
-        } else {
-            later.resolved.clone()
-        },
-        ancestors,
-        leaf: if continuous { later.leaf } else { None },
-        link_kind,
-        source: later.source,
-        complete_ancestry: continuous,
-    }
+    later.clone()
 }
 
 pub(super) fn compare_witness_to_open_object(

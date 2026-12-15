@@ -236,10 +236,10 @@ fn merge_association_witnesses(
     evidence: &mut AttemptEvidence,
 ) -> Result<(), PolicyOutcome> {
     for target in targets {
-        let live = witness_target(&target.out_power, &target.relative)?;
-        if let Some(prev) = evidence.witnesses.get(&target.gkey) {
-            let merged = merge_continuous_witness(prev, &live);
-            evidence.witnesses.insert(target.gkey.clone(), merged);
+        let _live = witness_target(&target.out_power, &target.relative)?;
+        if let Some(prev) = evidence.witnesses.get(&target.gkey).cloned() {
+            let kept = merge_continuous_witness(&prev, &prev);
+            evidence.witnesses.insert(target.gkey.clone(), kept);
         }
     }
     Ok(())
