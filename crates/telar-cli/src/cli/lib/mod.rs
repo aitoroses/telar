@@ -68,6 +68,8 @@ mod conversation_json_writer;
 mod conversation_lf_boundary_test;
 mod conversation_lifecycle;
 #[cfg(test)]
+mod conversation_live_ledger;
+#[cfg(test)]
 mod conversation_native_history_test;
 mod conversation_page_writer;
 #[cfg(test)]

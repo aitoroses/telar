@@ -9,9 +9,11 @@ use super::conversation_history_compact::{
     extend_str_pool, parse_pull_chunk_id, read_compact_item_deltas,
 };
 use super::conversation_history_index::{
-    AliasDelta, ChunkLines, CompactDeltaApply, HistoryIndex, HistoryMetrics, ItemDelta, json_u64,
-    read_alias_delta, read_item_delta, read_str_list,
+    AliasDelta, ChunkLines, CompactDeltaApply, HistoryIndex, HistoryMetrics, ItemDelta,
+    MAX_RECORD_BYTES, json_u64, read_alias_delta, read_item_delta, read_str_list,
 };
+#[cfg(test)]
+use super::conversation_live_ledger::live_ledger;
 use super::js_transport::JsTransport;
 use super::runner_impl::InstallationWorld;
 use serde_json::{Value, json};
@@ -120,11 +122,17 @@ pub(super) type CommittedChunk = (ChunkLines, Vec<CompactHistoryItem>);
 impl ReducedChunk {
     pub(super) fn commit_index(self, index: &mut HistoryIndex) -> Option<CommittedChunk> {
         #[cfg(test)]
-        if observe::tracking_rust_peaks() {
-            let mut before = ArcByteTracker::new();
-            before.add_index(index);
-            before.add_reduced_chunk(&self);
-            observe::record_rust_commit_peak(before.total());
+        {
+            live_ledger::set_stream_index(index);
+            live_ledger::set_stage_pools(&self);
+            live_ledger::set_pull_changes(&self.changes);
+            live_ledger::mark_commit_peak();
+            if observe::tracking_rust_peaks() {
+                let mut before = ArcByteTracker::new();
+                before.add_index(index);
+                before.add_reduced_chunk(&self);
+                observe::record_rust_commit_peak(before.total());
+            }
         }
         index.apply_compact_validated(
             (self.next_line, self.next_order),
@@ -137,16 +145,25 @@ impl ReducedChunk {
             },
         )?;
         #[cfg(test)]
-        if observe::tracking_rust_peaks() {
-            let mut after = ArcByteTracker::new();
-            after.add_index(index);
-            for item in &self.changes {
-                after.add_item(item);
-            }
-            observe::record_rust_commit_peak(after.total());
-        }
+        record_commit_peaks_after(index, &self.changes);
         Some((self.cl, self.changes))
     }
+}
+
+#[cfg(test)]
+fn record_commit_peaks_after(index: &HistoryIndex, changes: &[CompactHistoryItem]) {
+    live_ledger::set_stream_index(index);
+    live_ledger::clear_owner(live_ledger::OwnerTag::StagePools);
+    live_ledger::mark_commit_peak();
+    if !observe::tracking_rust_peaks() {
+        return;
+    }
+    let mut after = ArcByteTracker::new();
+    after.add_index(index);
+    for item in changes {
+        after.add_item(item);
+    }
+    observe::record_rust_commit_peak(after.total());
 }
 
 pub(super) enum ReduceStep {
@@ -746,29 +763,30 @@ pub(super) fn apply_pull_chunk(
     };
     let complete = obj.get("complete")?.as_bool()?;
     let slot = items.get_mut(idx)?;
-    match slot {
-        Some(existing) => {
-            if existing.complete
-                || existing.id != id
-                || existing.order != order
-                || existing.revision != revision
-                || existing.role != role
-            {
-                return None;
-            }
-            existing.text.push_str(&text);
-            existing.complete = complete;
+    if let Some(existing) = slot {
+        if existing.complete
+            || existing.id != id
+            || existing.order != order
+            || existing.revision != revision
+            || existing.role != role
+            || existing.text.len().saturating_add(text.len()) > MAX_RECORD_BYTES
+        {
+            return None;
         }
-        None => {
-            *slot = Some(PullItemBuilder {
-                id,
-                order,
-                revision,
-                role,
-                text,
-                complete,
-            });
+        existing.text.push_str(&text);
+        existing.complete = complete;
+    } else {
+        if text.len() > MAX_RECORD_BYTES {
+            return None;
         }
+        *slot = Some(PullItemBuilder {
+            id,
+            order,
+            revision,
+            role,
+            text,
+            complete,
+        });
     }
     Some(())
 }
@@ -791,12 +809,16 @@ pub(super) fn finalize_pulled_items(
         });
     }
     #[cfg(test)]
-    if observe::tracking_rust_peaks() {
-        let mut tracker = ArcByteTracker::new();
-        for item in &out {
-            tracker.add_item(item);
+    {
+        live_ledger::set_pull_changes(&out);
+        live_ledger::clear_owner(live_ledger::OwnerTag::PullAssembly);
+        if observe::tracking_rust_peaks() {
+            let mut tracker = ArcByteTracker::new();
+            for item in &out {
+                tracker.add_item(item);
+            }
+            observe::record_rust_pull_peak(tracker.total());
         }
-        observe::record_rust_pull_peak(tracker.total());
     }
     Some(out)
 }

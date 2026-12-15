@@ -24,6 +24,8 @@ use super::conversation_history_stage::{
     record_js_digest_metrics, split_caps,
 };
 pub(super) use super::conversation_history_stage::{ReduceStep, ReducedChunk};
+#[cfg(test)]
+use super::conversation_live_ledger::live_ledger;
 use super::runner_impl::InstallationWorld;
 use core::mem;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -918,11 +920,19 @@ impl ChunkReducerPass {
         else {
             return PullReplyStep::Tick(self.fail_and_close(world, (budget, metrics)));
         };
+        #[cfg(test)]
+        live_ledger::set_raw_reply_chunks(chunks);
         for raw in chunks.drain(..) {
             if apply_pull_chunk(items, raw, (str_pool, &self.pinned)).is_none() {
+                #[cfg(test)]
+                live_ledger::clear_owner(live_ledger::OwnerTag::RawReply);
                 return PullReplyStep::Tick(self.fail_and_close(world, (budget, metrics)));
             }
+            #[cfg(test)]
+            live_ledger::set_pull_assembly(str_pool, items);
         }
+        #[cfg(test)]
+        live_ledger::clear_owner(live_ledger::OwnerTag::RawReply);
         if !done {
             return PullReplyStep::Tick(StepTick::Continue);
         }

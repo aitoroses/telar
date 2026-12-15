@@ -26,6 +26,8 @@ use super::conversation_history_resume::{
 };
 use super::conversation_history_stage::StageTracker;
 use super::conversation_lifecycle::StreamOwner;
+#[cfg(test)]
+use super::conversation_live_ledger::live_ledger;
 use super::conversation_page_writer::{PageBuildStep, PageBuilder};
 use super::runner_impl::InstallationWorld;
 use core::mem;
@@ -303,6 +305,8 @@ impl Stream {
         if !self.items.is_empty() {
             self.items.clear();
             self.items.shrink_to_fit();
+            #[cfg(test)]
+            live_ledger::set_stream_items(&self.items, &self.item_ids);
         }
     }
 
@@ -316,7 +320,10 @@ impl Stream {
     }
 
     pub(super) fn pop_pending(&mut self) -> Upserts {
-        pop_bounded_pending(&mut self.pending, &self.epoch, UPSERT_TURN_ITEMS)
+        let out = pop_bounded_pending(&mut self.pending, &self.epoch, UPSERT_TURN_ITEMS);
+        #[cfg(test)]
+        live_ledger::set_stream_pending(&self.pending);
+        out
     }
 
     pub(super) fn detach(&mut self, touched: u64) {
@@ -505,6 +512,8 @@ impl Stream {
         });
         #[cfg(test)]
         {
+            live_ledger::set_stream_items(&self.items, &self.item_ids);
+            live_ledger::clear_owner(live_ledger::OwnerTag::PullChanges);
             self.batch_commits = self.batch_commits.saturating_add(1);
             if observe::tracking_rust_peaks() {
                 observe::record_rust_stream_peak(self.retained_bytes());
@@ -884,6 +893,8 @@ impl Stream {
             return None;
         }
         let (cl, changes) = red.commit_index(&mut self.index)?;
+        #[cfg(test)]
+        live_ledger::maybe_inject_transient_copy(&changes);
         for item in changes {
             let shared = item.re_intern_id(&mut self.index.interner);
             let id = shared.id.clone();
@@ -891,6 +902,13 @@ impl Stream {
             self.sent = self.sent.saturating_add(1);
             self.log.push_back((id, order));
             self.pending.push_back((self.sent, shared));
+        }
+        #[cfg(test)]
+        {
+            live_ledger::set_stream_items(&self.items, &self.item_ids);
+            live_ledger::set_stream_pending(&self.pending);
+            live_ledger::clear_owner(live_ledger::OwnerTag::PullChanges);
+            live_ledger::mark_commit_peak();
         }
         self.log.drain(..self.log.len().saturating_sub(MAX_LOG));
         self.prefix_hasher = cl.new_hasher;
