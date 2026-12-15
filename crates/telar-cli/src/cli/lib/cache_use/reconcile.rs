@@ -236,8 +236,13 @@ fn parse_consistent_evidence(
     }
     for row in rows {
         let gkey = generation_key(&row.path.root, &row.path.relative);
+        if evidence.attempt_id != row.attempt {
+            return Err(DeferReason::AmbiguousBinding(format!(
+                "attempt {} evidence names attempt {}",
+                row.attempt, evidence.attempt_id
+            )));
+        }
         if row.evidence != first.evidence
-            || evidence.attempt_id != row.attempt
             || row.seat != expected_subject
             || row.purpose != evidence.purpose
             || row.grant != first.grant

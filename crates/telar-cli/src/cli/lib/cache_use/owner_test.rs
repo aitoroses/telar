@@ -396,28 +396,37 @@ mod tests {
         assert!(!bad_called.load(Ordering::SeqCst));
     }
 
+    #[derive(Clone, Copy)]
+    enum EnrollFlip {
+        DirtyBaseline,
+        BumpRevision,
+    }
+
+    struct FlipEnrollObserver {
+        calls: AtomicUsize,
+        flip_at: usize,
+        flip: EnrollFlip,
+    }
+
+    impl PolicyObserver for FlipEnrollObserver {
+        fn snapshot(&self) -> Result<ObservedConsumers, DeferReason> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut c = clean_consumers();
+            if n < self.flip_at {
+                return Ok(c);
+            }
+            match self.flip {
+                EnrollFlip::DirtyBaseline => {
+                    c.baseline = Some(BaselineStatus::Unknown(String::from("raced")));
+                }
+                EnrollFlip::BumpRevision => c.revision = 1,
+            }
+            Ok(c)
+        }
+    }
+
     #[test]
     fn enroll_holds_and_revalidates_clean_baseline_under_seat_guards() {
-        struct FlipEnrollObserver {
-            calls: AtomicUsize,
-            flip_at: usize,
-            dirty_baseline: bool,
-        }
-        impl PolicyObserver for FlipEnrollObserver {
-            fn snapshot(&self) -> Result<ObservedConsumers, DeferReason> {
-                let n = self.calls.fetch_add(1, Ordering::SeqCst);
-                let mut c = clean_consumers();
-                if n >= self.flip_at {
-                    if self.dirty_baseline {
-                        c.baseline = Some(BaselineStatus::Unknown(String::from("raced")));
-                    } else {
-                        c.revision = 1;
-                    }
-                }
-                Ok(c)
-            }
-        }
-
         let fx_pre = Fixture::new(
             "cache-use-enroll-reval-pre",
             &[decl_ended("telar/cargo-{seat}")],
@@ -426,7 +435,7 @@ mod tests {
         let obs_pre = FlipEnrollObserver {
             calls: AtomicUsize::new(0),
             flip_at: 1,
-            dirty_baseline: true,
+            flip: EnrollFlip::DirtyBaseline,
         };
         assert!(matches!(
             fx_pre
@@ -444,7 +453,7 @@ mod tests {
         let obs_post = FlipEnrollObserver {
             calls: AtomicUsize::new(0),
             flip_at: 2,
-            dirty_baseline: false,
+            flip: EnrollFlip::BumpRevision,
         };
         assert!(matches!(
             fx_post

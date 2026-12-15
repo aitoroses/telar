@@ -1,8 +1,9 @@
 #[cfg(test)]
 mod tests {
-    use super::super::super::home::files_for_dir;
+    use super::super::super::home::{InstallationHome, files_for_dir};
     use super::super::super::seat_state::{guard_seat, guard_seat_in};
     use super::super::super::turn_pool::TurnPool;
+    use super::super::super::{default_evaluators, default_validators};
     use super::super::fixture_test::fixture::{
         Fixture, clean_consumers, decl_shared, expect_admitted, handoff_req, observe_count,
         shared_req, target,
@@ -17,7 +18,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
     use std::thread;
-    use telar_powers::files::{Attempt, Outcome, Reservations, Reserve};
+    use telar_core::case::Engine;
+    use telar_core::world::{ManualClock, TimestampMs};
+    use telar_powers::files::{Anchor, Attempt, Outcome, Reservations, Reserve};
+    use telar_store::sqlite::SqliteTrailStore;
+
+    type SyncBarriers = (Arc<Barrier>, Arc<Barrier>, Arc<Barrier>);
 
     #[test]
     fn seat_guard_ordering_and_out_of_order_or_under_path_refused() {
@@ -475,10 +481,11 @@ mod tests {
                 false
             }
         }
-        impl<T> NotSend for &T {}
+        impl<T> NotSend for &SendProbe<T> {}
         struct SendProbe<T>(PhantomData<T>);
         impl<T: Send> SendProbe<T> {
-            const fn is_send(&self) -> bool {
+            fn is_send(&self) -> bool {
+                let _ = self;
                 true
             }
         }
@@ -487,17 +494,18 @@ mod tests {
                 false
             }
         }
-        impl<T> NotSync for &T {}
+        impl<T> NotSync for &SyncProbe<T> {}
         struct SyncProbe<T>(PhantomData<T>);
         impl<T: Sync> SyncProbe<T> {
-            const fn is_sync(&self) -> bool {
+            fn is_sync(&self) -> bool {
+                let _ = self;
                 true
             }
         }
-        assert!((&SendProbe::<String>(PhantomData)).is_send());
+        assert!(SendProbe::<String>(PhantomData).is_send());
         assert!(!(&SendProbe::<ActivePathToken>(PhantomData)).is_send());
         assert!(!(&SendProbe::<SharedUsePermit>(PhantomData)).is_send());
-        assert!((&SyncProbe::<String>(PhantomData)).is_sync());
+        assert!(SyncProbe::<String>(PhantomData).is_sync());
         assert!(!(&SyncProbe::<ActivePathToken>(PhantomData)).is_sync());
         assert!(!(&SyncProbe::<SharedUsePermit>(PhantomData)).is_sync());
         assert_cross_thread_independent_release_and_reacquire();
@@ -554,34 +562,25 @@ mod tests {
         bg.join().unwrap();
     }
 
-    fn reopen_thread_b_engine(
-        home: &super::super::super::home::InstallationHome,
-    ) -> telar_core::case::Engine<
-        telar_store::sqlite::SqliteTrailStore,
-        telar_core::world::ManualClock,
-    > {
+    fn reopen_thread_b_engine(home: &InstallationHome) -> Engine<SqliteTrailStore, ManualClock> {
         let db = home
             .share_files()
             .unwrap()
             .open_existing_sqlite("trail.sqlite")
             .unwrap();
-        let store = telar_store::sqlite::SqliteTrailStore::open_granted(db).unwrap();
-        telar_core::case::Engine::open_existing(
+        let store = SqliteTrailStore::open_granted(db).unwrap();
+        Engine::open_existing(
             store,
-            telar_core::world::ManualClock::new(telar_core::world::TimestampMs::new(
-                1_797_069_600_000,
-            )),
-            super::super::super::default_validators(),
-            (Box::new(super::super::super::default_evaluators()), |_| {
-                Ok(None)
-            }),
+            ManualClock::new(TimestampMs::new(1_797_069_600_000)),
+            default_validators(),
+            (Box::new(default_evaluators()), |_| Ok(None)),
         )
         .unwrap()
     }
 
     fn spawn_thread_b_policy(
-        (fx, anchor, seat): (&Fixture, telar_powers::files::Anchor, String),
-        (b1, b2, b3): (Arc<Barrier>, Arc<Barrier>, Arc<Barrier>),
+        (fx, anchor, seat): (&Fixture, Anchor, String),
+        (b1, b2, b3): SyncBarriers,
     ) -> thread::JoinHandle<()> {
         let (home_b, roots_b) = (fx.home.clone(), fx.roots.clone());
         let (roster_b, seating_b) = (fx.roster.clone(), fx.seating.clone());
@@ -604,8 +603,8 @@ mod tests {
             };
             let obs = StaticObserver(clean_consumers());
             b1.wait();
-            let req_b = shared_req(vec![target("telar/other")], &seat, "att-ct-b", "l-ct-b");
-            let permit_b = expect_admitted(policy.try_shared_use(&req_b, &obs));
+            let other_req = shared_req(vec![target("telar/other")], &seat, "att-ct-b", "l-ct-b");
+            let permit_b = expect_admitted(policy.try_shared_use(&other_req, &obs));
             permit_b.finish(&res_b).unwrap();
             let hreq_other = handoff_req(vec![target("telar/other")], "op-ct-b-other");
             assert!(matches!(

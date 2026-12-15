@@ -4,21 +4,28 @@ use std::ffi::OsStr;
 use std::path::{Component, Path};
 use telar_powers::files::{FilesError, FilesPower};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetKind {
+    DirOnly,
+    AnyEntry,
+}
+
 pub(super) fn verify_target_physical_path(
     out_power: &FilesPower,
     relative: &str,
 ) -> Result<(), PolicyOutcome> {
-    if !out_power.probe_exists("").unwrap_or(false) {
+    if !root_exists(out_power) {
         return Ok(());
     }
-    verify_physical_prefix(out_power, relative, true)
+    verify_physical_prefix(out_power, relative, TargetKind::DirOnly)
 }
 
 pub(super) fn is_physically_contained(
     candidate: &Path,
     target: &ResolvedTarget,
+    declared_root_dir: &Path,
 ) -> Result<bool, PolicyOutcome> {
-    let Some(suffix) = exact_relative_under(candidate, target) else {
+    let Some(suffix) = exact_relative_under(candidate, target, declared_root_dir) else {
         return Ok(false);
     };
     let combined = if suffix.is_empty() {
@@ -26,20 +33,29 @@ pub(super) fn is_physically_contained(
     } else {
         format!("{}/{suffix}", target.relative)
     };
-    verify_physical_prefix(&target.out_power, &combined, false)?;
+    verify_physical_prefix(&target.out_power, &combined, TargetKind::AnyEntry)?;
     Ok(true)
 }
 
-fn exact_relative_under(candidate: &Path, target: &ResolvedTarget) -> Option<String> {
+fn root_exists(out_power: &FilesPower) -> bool {
+    out_power
+        .path_identities("")
+        .is_ok_and(|ids| !ids.is_empty())
+}
+
+fn exact_relative_under(
+    candidate: &Path,
+    target: &ResolvedTarget,
+    declared_root_dir: &Path,
+) -> Option<String> {
     let cand_parts = exact_absolute_components(candidate)?;
     let full_parts = exact_absolute_components(&target.full_path)?;
     if let Some(suffix) = strip_exact_prefix(&cand_parts, &full_parts) {
-        return suffix;
+        return Some(suffix);
     }
-    let real_root = target.out_power.real_path("").ok()?;
-    let real_target = real_root.join(&target.relative);
-    let real_parts = exact_absolute_components(&real_target)?;
-    strip_exact_prefix(&cand_parts, &real_parts)?
+    let declared_target = declared_root_dir.join(&target.relative);
+    let declared_parts = exact_absolute_components(&declared_target)?;
+    strip_exact_prefix(&cand_parts, &declared_parts)
 }
 
 fn exact_absolute_components(path: &Path) -> Option<Vec<&OsStr>> {
@@ -59,33 +75,34 @@ fn exact_absolute_components(path: &Path) -> Option<Vec<&OsStr>> {
     Some(parts)
 }
 
-fn strip_exact_prefix(cand: &[&OsStr], base: &[&OsStr]) -> Option<Option<String>> {
+fn strip_exact_prefix(cand: &[&OsStr], base: &[&OsStr]) -> Option<String> {
     if cand.len() < base.len() || cand.get(..base.len()) != Some(base) {
         return None;
     }
     let rest = cand.get(base.len()..)?;
     let mut out = Vec::with_capacity(rest.len());
     for part in rest {
-        let Some(text) = part.to_str() else {
-            return Some(None);
-        };
+        let text = part.to_str()?;
         if text.is_empty() {
-            return Some(None);
+            return None;
         }
         out.push(text);
     }
-    Some(Some(out.join("/")))
+    Some(out.join("/"))
 }
 
 fn verify_physical_prefix(
     out_power: &FilesPower,
     combined: &str,
-    dir_only: bool,
+    kind: TargetKind,
 ) -> Result<(), PolicyOutcome> {
     let deny = |msg: String| PolicyOutcome::Denied(DenyReason::UncoveredWorkerOutput(msg));
-    let real_root = out_power
-        .real_path("")
-        .map_err(|e| deny(format!("cannot verify existing parent root: {e}")))?;
+    if !root_exists(out_power) {
+        return Err(deny(format!(
+            "granted root {} does not exist for physical containment",
+            out_power.root().display()
+        )));
+    }
     out_power
         .check_contained_prefix("")
         .map_err(|e| deny(format!("root containment failed: {e}")))?;
@@ -94,7 +111,7 @@ fn verify_physical_prefix(
         Err(FilesError::SymlinkRejected { path }) => {
             return Err(deny(format!("symlink escape rejected at {path}")));
         }
-        Err(FilesError::Io { .. }) if !dir_only => {
+        Err(FilesError::Io { .. }) if kind == TargetKind::AnyEntry => {
             verify_leaf_parent_dir(out_power, combined)?;
         }
         Err(e) => {
@@ -103,7 +120,7 @@ fn verify_physical_prefix(
             )));
         }
     }
-    verify_existing_prefixes_exact(out_power, &real_root, combined)
+    verify_existing_prefixes_exact(out_power, combined)
 }
 
 fn verify_leaf_parent_dir(out_power: &FilesPower, combined: &str) -> Result<(), PolicyOutcome> {
@@ -116,10 +133,10 @@ fn verify_leaf_parent_dir(out_power: &FilesPower, combined: &str) -> Result<(), 
 
 fn verify_existing_prefixes_exact(
     out_power: &FilesPower,
-    real_root: &Path,
     combined: &str,
 ) -> Result<(), PolicyOutcome> {
     let deny = |msg: String| PolicyOutcome::Denied(DenyReason::UncoveredWorkerOutput(msg));
+    let real_root = out_power.root();
     let mut prefix = String::new();
     for segment in combined.split('/').filter(|s| !s.is_empty()) {
         if !prefix.is_empty() {

@@ -395,11 +395,7 @@ impl CachePolicy<'_> {
             .try_use(&reserves, &attempt)
             .map_err(map_acquire_error)?;
         let path_token = ActivePathToken::enter();
-        let expected_store_rev = seen_rec.revision().checked_add(2).ok_or_else(|| {
-            PolicyOutcome::Deferred(DeferReason::StaleObservation(String::from(
-                "reservation revision overflow",
-            )))
-        })?;
+        let expected_store_rev = next_two_revisions(seen_rec.revision())?;
         let check = SharedRecheck {
             plan: &prep.plan,
             req,
@@ -481,11 +477,7 @@ impl CachePolicy<'_> {
             .try_handoff(&reserves, &req.operation)
             .map_err(map_acquire_error)?;
         let path_token = ActivePathToken::enter();
-        let expected_store_rev = prep.seen.revision().checked_add(2).ok_or_else(|| {
-            PolicyOutcome::Deferred(DeferReason::StaleObservation(String::from(
-                "reservation revision overflow",
-            )))
-        })?;
+        let expected_store_rev = next_two_revisions(prep.seen.revision())?;
         let check = HandoffRecheck {
             plan: &prep.plan,
             req,
@@ -913,6 +905,14 @@ struct HandoffRecheck<'a> {
     reserves: &'a [Reserve],
     selections: &'a [RetireSelection],
     expected_obs_rev: u64,
+}
+
+fn next_two_revisions(base: u64) -> Result<u64, PolicyOutcome> {
+    base.checked_add(2).ok_or_else(|| {
+        PolicyOutcome::Deferred(DeferReason::StaleObservation(String::from(
+            "reservation revision overflow",
+        )))
+    })
 }
 
 fn check_shared_preconditions(

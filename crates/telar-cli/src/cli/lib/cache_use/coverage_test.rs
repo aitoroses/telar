@@ -467,26 +467,29 @@ mod tests {
         assert_symlink_swap_caught_under_protection(&fx, &res, &dir, &outside);
     }
 
+    struct SwapObserver {
+        calls: AtomicUsize,
+        link_path: PathBuf,
+        outside: PathBuf,
+    }
+
+    impl PolicyObserver for SwapObserver {
+        fn snapshot(&self) -> Result<ObservedConsumers, DeferReason> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 2 && !self.link_path.exists() {
+                symlink(&self.outside, &self.link_path)
+                    .map_err(|e| DeferReason::Io(e.to_string()))?;
+            }
+            Ok(clean_consumers())
+        }
+    }
+
     fn assert_symlink_swap_caught_under_protection(
         fx: &Fixture,
         res: &Reservations,
         dir: &Path,
         outside: &Path,
     ) {
-        struct SwapObserver {
-            calls: AtomicUsize,
-            link_path: PathBuf,
-            outside: PathBuf,
-        }
-        impl PolicyObserver for SwapObserver {
-            fn snapshot(&self) -> Result<ObservedConsumers, DeferReason> {
-                let n = self.calls.fetch_add(1, Ordering::SeqCst);
-                if n == 2 && !self.link_path.exists() {
-                    symlink(&self.outside, &self.link_path).unwrap();
-                }
-                Ok(clean_consumers())
-            }
-        }
         let link_path = dir.join("late-sub");
         let swap_obs = SwapObserver {
             calls: AtomicUsize::new(0),

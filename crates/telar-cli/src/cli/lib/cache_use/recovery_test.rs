@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use super::super::super::home::files_for_dir;
     use super::super::super::seat_state::write_seat_state;
     use super::super::fixture_test::fixture::{
         Fixture, clean_consumers, decl_shared, expect_admitted, handoff_req, shared_req, target,
@@ -11,8 +12,10 @@ mod tests {
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::PathBuf;
-    use telar_powers::files::{Anchor, Reservations};
+    use telar_powers::files::{Anchor, Attempt, Reservations, Reserve};
     use telar_std::host::{RunnerState, SeatRunnerState};
+
+    type PathSet = BTreeSet<(String, String)>;
 
     #[test]
     fn partial_proof_keeps_every_path_of_attempt_blocked_until_full_proof() {
@@ -303,7 +306,7 @@ mod tests {
         let root = fx.root_str("cache");
         let both = BTreeSet::from([
             (root.clone(), String::from("telar/a")),
-            (root.clone(), String::from("telar/b")),
+            (root, String::from("telar/b")),
         ]);
         let mut only_a = clean_consumers();
         only_a
@@ -348,13 +351,14 @@ mod tests {
         ));
         assert_eq!(res.observe().unwrap().uses().len(), 2);
 
-        assert_forged_evidence_row_and_final_clear(fx, res, (reused_ev, seat, &both), &hreq_both);
+        assert_own_b_clears(fx, res, &both, &hreq_both);
+        assert_forged_evidence_row_blocked(fx, res, reused_ev, seat, &both);
     }
 
-    fn assert_forged_evidence_row_and_final_clear(
+    fn assert_own_b_clears(
         fx: &Fixture,
         res: &Reservations,
-        (reused_ev, seat, both): (&str, &str, &BTreeSet<(String, String)>),
+        both: &PathSet,
         hreq_both: &HandoffRequest,
     ) {
         let mut own_b = clean_consumers();
@@ -374,10 +378,17 @@ mod tests {
             PolicyDecision::Admitted(())
         ));
         assert_eq!(res.observe().unwrap().uses(), []);
+    }
 
-        let out =
-            super::super::super::home::files_for_dir(&fx.roots.granted.join("cache")).unwrap();
-        let raw_items = vec![telar_powers::files::Reserve {
+    fn assert_forged_evidence_row_blocked(
+        fx: &Fixture,
+        res: &Reservations,
+        reused_ev: &str,
+        seat: &str,
+        both: &PathSet,
+    ) {
+        let out = files_for_dir(&fx.roots.granted.join("cache")).unwrap();
+        let raw_items = vec![Reserve {
             out,
             key: fx.declarations[0].key(),
             relative: String::from("telar/a"),
@@ -385,7 +396,7 @@ mod tests {
         let forged = res
             .try_use(
                 &raw_items,
-                &telar_powers::files::Attempt {
+                &Attempt {
                     seat: seat.to_owned(),
                     purpose: String::from("worker"),
                     id: String::from("att-forged"),

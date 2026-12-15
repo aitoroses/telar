@@ -105,7 +105,7 @@ pub(super) fn build_coverage(
     check_grant_and_plugin_overlaps(ctx, &targets)?;
     check_process_grants(ctx)?;
     check_publishers(ctx, &targets)?;
-    check_worker_outputs(&targets, worker_outputs)?;
+    check_worker_outputs(ctx.roots, &targets, worker_outputs)?;
     check_seating_config_paths(ctx, &targets)?;
     let (overlapping_uses, overlapping_pending) =
         join_durable_obligations(&targets, uses, pending)?;
@@ -382,6 +382,7 @@ fn verify_targets_physical(targets: &[ResolvedTarget]) -> Result<(), PolicyOutco
 }
 
 fn check_worker_outputs(
+    roots: &WorldRoots,
     targets: &[ResolvedTarget],
     worker_outputs: &[WorkerOutput],
 ) -> Result<(), PolicyOutcome> {
@@ -391,7 +392,7 @@ fn check_worker_outputs(
                 format!("worker output {} is not an absolute path", output.label),
             )));
         }
-        if !any_physically_contained(&output.path, targets)? {
+        if !any_physically_contained(roots, &output.path, targets)? {
             return Err(PolicyOutcome::Denied(DenyReason::UncoveredWorkerOutput(
                 format!(
                     "worker output {} ({}) lies outside physically proven coverage",
@@ -405,11 +406,13 @@ fn check_worker_outputs(
 }
 
 fn any_physically_contained(
+    roots: &WorldRoots,
     candidate: &Path,
     targets: &[ResolvedTarget],
 ) -> Result<bool, PolicyOutcome> {
     for target in targets {
-        if is_physically_contained(candidate, target)? {
+        let declared_root = granted_path(roots, &target.root_name);
+        if is_physically_contained(candidate, target, &declared_root)? {
             return Ok(true);
         }
     }
@@ -422,11 +425,12 @@ fn check_seating_config_paths(
 ) -> Result<(), PolicyOutcome> {
     for (role, role_cfg) in &ctx.seating.roles {
         for (key, val) in ctx.seating.effective_options(role) {
-            check_config_value_paths(role, &key, &val, targets)?;
+            check_config_value_paths(ctx.roots, (role, &key), &val, targets)?;
         }
         for profile in &role_cfg.profiles {
             for (key, val) in &profile.cfg {
-                check_config_value_paths(role, &format!("{}.{key}", profile.key()), val, targets)?;
+                let field = format!("{}.{key}", profile.key());
+                check_config_value_paths(ctx.roots, (role, &field), val, targets)?;
             }
         }
     }
@@ -434,8 +438,8 @@ fn check_seating_config_paths(
 }
 
 fn check_config_value_paths(
-    role: &str,
-    field: &str,
+    roots: &WorldRoots,
+    (role, field): (&str, &str),
     val: &ExactJson,
     targets: &[ResolvedTarget],
 ) -> Result<(), PolicyOutcome> {
@@ -449,7 +453,7 @@ fn check_config_value_paths(
         let touches = targets
             .iter()
             .any(|t| paths_overlap(&t.full_path, candidate));
-        if touches && !any_physically_contained(candidate, targets)? {
+        if touches && !any_physically_contained(roots, candidate, targets)? {
             return Err(PolicyOutcome::Denied(DenyReason::UncoveredWorkerOutput(
                 format!(
                     "role {role} config {field} points outside physically proven target {text}"
