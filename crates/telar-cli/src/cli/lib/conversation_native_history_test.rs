@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
-    use super::super::conversation_auth::Binding;
+    use super::super::conversation_auth::{
+        Binding, Credentials, Purpose, Transcript, hex as write_hex,
+    };
     use super::super::conversation_budget::TurnBudget;
     use super::super::conversation_delivery::WriteBlock;
     use super::super::conversation_endpoint::{
@@ -192,6 +194,33 @@ mod tests {
         snap
     }
 
+    fn write_prefix_at_least(
+        routes: &Routes,
+        dir: &Path,
+        name: &str,
+        min_bytes: usize,
+    ) -> (String, PathBuf) {
+        fs::create_dir_all(dir).unwrap();
+        let cwd = dir.canonicalize().unwrap().display().to_string();
+        let file = dir.join(name);
+        let mut body = String::new();
+        let mut idx = 0_usize;
+        while body.len() < min_bytes {
+            body.push_str(&user_line("sess-1", &cwd, &format!("u-{idx}"), "seed-row"));
+            body.push('\n');
+            idx = idx.saturating_add(1);
+        }
+        fs::write(&file, body).unwrap();
+        set_test_route(
+            routes,
+            SEAT1,
+            "gen-1",
+            "sess-1",
+            (&cwd, &cwd, &file.display().to_string()),
+        );
+        (cwd, file)
+    }
+
     fn write_prefix_file(
         routes: &Routes,
         dir: &Path,
@@ -371,6 +400,7 @@ mod tests {
         _sock_dir: Scratch,
         ep: ConversationEndpoint,
         clock: ManualClock,
+        creds: PathBuf,
         file: PathBuf,
         tmp: PathBuf,
         cwd: String,
@@ -404,7 +434,7 @@ mod tests {
     fn setup_paused_staged_resume(label: &str) -> PausedResumeFixture {
         let (root, sock_dir) = (scratch(label).unwrap(), socket_dir(label).unwrap());
         let (routes, creds) = install_acp_routes(&root);
-        let (cwd, file) = write_prefix_file(&routes, &root.join("tr"), "rep.jsonl", 1_400);
+        let (cwd, file) = write_prefix_at_least(&routes, &root.join("tr"), "rep.jsonl", 305_000);
         let hist = Arc::new(Mutex::new(NativeHistory::new(routes)));
         let pending_hits = Arc::new(Mutex::new(0_usize));
         let source = RecordingNativeSource {
@@ -436,6 +466,7 @@ mod tests {
             _sock_dir: sock_dir,
             ep,
             clock,
+            creds,
             file,
             tmp,
             cwd,
@@ -458,14 +489,22 @@ mod tests {
         frame["complete"] == json!(true)
     }
 
-    fn verify_order_1_release_then_replace(mut fx: PausedResumeFixture) {
+    fn drain_raw_output(ui: &mut ClientSock, raw_out: &mut Vec<u8>) -> Vec<Value> {
+        let (closed, frames) = ui.drain();
+        let _ = closed;
+        for f in &frames {
+            raw_out.extend_from_slice(serde_json::to_string(f).unwrap().as_bytes());
+            raw_out.push(b'\n');
+        }
+        frames
+    }
+
+    fn verify_order_1_release_then_replace(mut fx: PausedResumeFixture) -> Vec<u8> {
+        let mut raw_out = Vec::new();
         let mut old_snap = None;
         for _ in 0..128 {
             let _ = fx.ep.turn_clock(&fx.clock);
-            let found = fx
-                .ui
-                .drain()
-                .1
+            let found = drain_raw_output(&mut fx.ui, &mut raw_out)
                 .into_iter()
                 .find(|f| f["kind"] == json!("snapshot") && f["complete"] == json!(true));
             if let Some(s) = found {
@@ -494,13 +533,16 @@ mod tests {
         fs::rename(&fx.tmp, &fx.file).unwrap();
         assert!((0..32).any(|_| {
             let _ = fx.ep.turn_clock(&fx.clock);
-            fx.ui.drain().1.into_iter().any(|f| {
-                f["kind"] == json!("error") && f["code"] == json!("CAPABILITY_UNAVAILABLE")
-            })
+            drain_raw_output(&mut fx.ui, &mut raw_out)
+                .into_iter()
+                .any(|f| {
+                    f["kind"] == json!("error") && f["code"] == json!("CAPABILITY_UNAVAILABLE")
+                })
         }));
+        raw_out
     }
 
-    fn verify_order_2_replace_at_barrier(mut fx: PausedResumeFixture) {
+    fn verify_order_2_replace_at_barrier(mut fx: PausedResumeFixture) -> Vec<u8> {
         fs::write(
             &fx.tmp,
             format!(
@@ -511,18 +553,21 @@ mod tests {
         .unwrap();
         fs::rename(&fx.tmp, &fx.file).unwrap();
         let refused_before = fx.ep.counters().ack_refused;
+        let base_off: u64 = serde_json::from_value(fx.snap["cursor"]["offset"].clone()).unwrap();
+        let would_be_delta_cursor = json!({
+            "epoch": fx.snap["cursor"]["epoch"],
+            "offset": base_off.saturating_add(1),
+        });
         fx.ui.send(&fx.ui.frame(
             "ack",
-            &json!({ "requestId": "r-b", "cursor": fx.snap["cursor"] }),
+            &json!({ "requestId": "r-b", "cursor": would_be_delta_cursor }),
         ));
+        let mut raw_out = Vec::new();
         let mut fresh_snap = None;
         for _ in 0..128 {
             let _ = fx.ep.turn_clock(&fx.clock);
             let old_ep = &fx.snap["cursor"]["epoch"];
-            let found = fx
-                .ui
-                .drain()
-                .1
+            let found = drain_raw_output(&mut fx.ui, &mut raw_out)
                 .into_iter()
                 .find(|f| assert_fresh_snapshot_no_stale(f, old_ep));
             if let Some(s) = found {
@@ -531,6 +576,10 @@ mod tests {
             }
         }
         assert!(fx.ep.counters().ack_refused > refused_before);
+        assert!(
+            !String::from_utf8_lossy(&raw_out).contains("old-delta"),
+            "order 2 raw output leaked old-delta bytes"
+        );
         let fresh_snap = fresh_snap.expect("order 2: fresh epoch snapshot never arrived");
         assert_eq!(fresh_snap["items"][0]["text"], json!("fresh-epoch-row"));
         let acks_before = fx.ep.counters().ack_accepted;
@@ -540,11 +589,112 @@ mod tests {
         ));
         let _ = fx.ep.turn_clock(&fx.clock);
         assert_eq!(fx.ep.counters().ack_accepted, acks_before.saturating_add(1));
+        raw_out
+    }
+
+    fn operator_focus_result(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        creds: &Path,
+    ) -> Option<String> {
+        let mut op = ClientSock::connect(ep.socket());
+        let nonce = write_hex(&[13_u8; 32]);
+        op.send(
+            &json!({
+                "auth": "telar.conversation-auth/1",
+                "purpose": "operator",
+                "surface": CHAT,
+                "seat": SEAT1,
+                "nonce": nonce
+            })
+            .to_string(),
+        );
+        let _ = ep.turn_clock(clock);
+        let offer = op.drain().1.into_iter().next()?;
+        let binding: Binding = serde_json::from_value(offer["binding"].clone()).ok()?;
+        let t = Transcript {
+            purpose: Purpose::Operator,
+            binding: &binding,
+            epoch: offer["epoch"].as_str()?,
+            nonce: &nonce,
+            challenge: offer["challenge"].as_str()?,
+        };
+        let key = Credentials::open(creds)
+            .ok()?
+            .key("acme", Purpose::Operator, "")
+            .ok()?;
+        let proof = key.prove("peer", &t)?;
+        op.send(&json!({ "proof": proof }).to_string());
+        for _ in 0..8 {
+            let _ = ep.turn_clock(clock);
+            let found = op.drain().1.into_iter().find_map(|f| {
+                f.get("result")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
+    fn drain_complete_resume_snap(fx: &mut PausedResumeFixture) -> Value {
+        for _ in 0..128 {
+            let _ = fx.ep.turn_clock(&fx.clock);
+            let found = fx
+                .ui
+                .drain()
+                .1
+                .into_iter()
+                .find(|f| f["kind"] == json!("snapshot") && f["complete"] == json!(true));
+            if let Some(s) = found {
+                return s;
+            }
+        }
+        panic!("order 3: resume snapshot never arrived");
+    }
+
+    fn verify_order_3_lf_replace_then_matching_ack(mut fx: PausedResumeFixture) {
+        let old_snap = drain_complete_resume_snap(&mut fx);
+        fs::write(
+            &fx.tmp,
+            format!(
+                "{}\n",
+                user_line("sess-1", &fx.cwd, "u-new-3", "replaced-before-ack")
+            ),
+        )
+        .unwrap();
+        fs::rename(&fx.tmp, &fx.file).unwrap();
+
+        let acks_before = fx.ep.counters().ack_accepted;
+        fx.ui.send(&fx.ui.frame(
+            "ack",
+            &json!({ "requestId": "r-b", "cursor": old_snap["cursor"] }),
+        ));
+        let focus_res = operator_focus_result(&mut fx.ep, &fx.clock, &fx.creds);
+        let saw_gap = (0..32).any(|_| {
+            let hit = fx.ui.drain().1.into_iter().any(|f| {
+                f["kind"] == json!("error") && f["code"] == json!("CAPABILITY_UNAVAILABLE")
+            });
+            if !hit {
+                let _ = fx.ep.turn_clock(&fx.clock);
+            }
+            hit
+        });
+        assert_eq!(fx.ep.counters().ack_accepted, acks_before);
+        assert_eq!(focus_res.as_deref(), Some("NO_CLIENT"));
+        assert!(saw_gap);
     }
 
     #[test]
     fn proof_resume_revalidation_native_history_replacement_both_orders_at_endpoint() {
-        verify_order_1_release_then_replace(setup_paused_staged_resume("prf-f4-order-1"));
-        verify_order_2_replace_at_barrier(setup_paused_staged_resume("prf-f4-order-2"));
+        let out1 =
+            verify_order_1_release_then_replace(setup_paused_staged_resume("prf-f4-order-1"));
+        let out2 = verify_order_2_replace_at_barrier(setup_paused_staged_resume("prf-f4-order-2"));
+        assert!(String::from_utf8_lossy(&out1).contains("old-delta"));
+        assert!(!String::from_utf8_lossy(&out2).contains("old-delta"));
+        assert_ne!(out1, out2);
+        verify_order_3_lf_replace_then_matching_ack(setup_paused_staged_resume("prf-f4-order-3"));
     }
 }

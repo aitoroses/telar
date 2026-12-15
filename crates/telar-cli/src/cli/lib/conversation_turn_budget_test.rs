@@ -1,7 +1,7 @@
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::conversation_auth::Binding;
-    use super::super::conversation_budget::TurnBudget;
+    use super::super::conversation_budget::{TurnBudget, observe};
     use super::super::conversation_endpoint::{
         ConversationEndpoint, Paged, SnapshotSource, Upserts, WitnessStatus,
     };
@@ -224,14 +224,16 @@ pub(super) mod tests {
         let cwd = dir.canonicalize().unwrap().display().to_string();
         let (file1, file2) = (dir.join("s1.jsonl"), dir.join("s2.jsonl"));
         let mut body = String::new();
-        for i in 0..2_600_usize {
+        let mut idx = 0_usize;
+        while body.len() < 540_000 {
             body.push_str(&user_line(
                 "sess-1",
                 &cwd,
-                &format!("u-{i}"),
+                &format!("u-{idx}"),
                 "committed-prefix-row-body",
             ));
             body.push('\n');
+            idx = idx.saturating_add(1);
         }
         let committed_len = body.len();
         assert!(committed_len > 524_288);
@@ -291,14 +293,46 @@ pub(super) mod tests {
         s1
     }
 
+    fn assert_observed_turn_within_cap(step: usize) -> observe::ObservedTurnBytes {
+        let snap = observe::snapshot();
+        for (seat, obs) in &snap {
+            assert!(
+                obs.read <= TURN_CAP,
+                "turn {step}: {seat} observed read {} > {TURN_CAP}",
+                obs.read
+            );
+            assert!(
+                obs.total_hash() <= TURN_CAP,
+                "turn {step}: {seat} observed hash {} > {TURN_CAP}",
+                obs.total_hash()
+            );
+            assert!(
+                obs.total_encode() <= TURN_CAP,
+                "turn {step}: {seat} observed encode {} > {TURN_CAP}",
+                obs.total_encode()
+            );
+        }
+        observe::seat_bytes(SEAT1)
+    }
+
+    struct ResumeDriveOut {
+        completed: Value,
+        s1_totals: SeatTurnWork,
+        s1_obs: observe::ObservedTurnBytes,
+        s2_obs_encode: usize,
+        s2_before_done: Vec<String>,
+    }
+
     fn drive_resume_with_sibling(
         ep: &mut ConversationEndpoint,
         clock: &ManualClock,
         turn_work: &TurnWorkMap,
         (ui1, ui2): (&mut ClientSock, &mut ClientSock),
         (cwd, file2): (&str, &Path),
-    ) -> (Value, SeatTurnWork, Vec<String>) {
+    ) -> ResumeDriveOut {
         let mut s1_totals = SeatTurnWork::default();
+        let mut s1_obs = observe::ObservedTurnBytes::default();
+        let mut s2_obs_encode = 0_usize;
         let mut s2_before_done = Vec::new();
         let mut completed = None;
         for step in 0..128_usize {
@@ -308,8 +342,15 @@ pub(super) mod tests {
                 &user_line("sess-2", cwd, &format!("s2-live-{step}"), &text),
             );
             turn_work.lock().unwrap().clear();
+            observe::reset();
             let _ = ep.turn_clock(clock);
             let s1 = assert_turn_within_cap(turn_work, step);
+            let obs1 = assert_observed_turn_within_cap(step);
+            s2_obs_encode = s2_obs_encode.saturating_add(observe::seat_bytes(SEAT2).encode);
+            s1_obs.read = s1_obs.read.saturating_add(obs1.read);
+            s1_obs.hash = s1_obs.hash.saturating_add(obs1.hash);
+            s1_obs.bridge_req = s1_obs.bridge_req.saturating_add(obs1.bridge_req);
+            s1_obs.encode = s1_obs.encode.saturating_add(obs1.encode);
             s1_totals.read = s1_totals.read.saturating_add(s1.read);
             s1_totals.hash = s1_totals.hash.saturating_add(s1.hash);
             s1_totals.proj_calls = s1_totals.proj_calls.saturating_add(s1.proj_calls);
@@ -324,11 +365,13 @@ pub(super) mod tests {
                 break;
             }
         }
-        (
-            completed.expect("SEAT1 resume never completed"),
+        ResumeDriveOut {
+            completed: completed.expect("SEAT1 resume never completed"),
             s1_totals,
+            s1_obs,
+            s2_obs_encode,
             s2_before_done,
-        )
+        }
     }
 
     struct DetachedFixture {
@@ -397,27 +440,26 @@ pub(super) mod tests {
             "register",
             &json!({ "requestId": "r-res-1", "cursor": fx.snap1["cursor"] }),
         ));
-        let (resumed, totals, s2_before) = drive_resume_with_sibling(
+        let out = drive_resume_with_sibling(
             &mut fx.ep,
             &fx.clock,
             &fx.turn_work,
             (&mut ui1_b, &mut fx.ui2),
             (&fx.cwd, &fx.file2),
         );
-        assert_eq!(resumed["cursor"]["epoch"], fx.snap1["cursor"]["epoch"]);
-        assert_eq!(resumed["cursor"]["offset"], fx.snap1["cursor"]["offset"]);
-        assert_eq!(resumed["items"], json!([]));
-        assert_eq!(totals.read, fx.committed_len);
-        assert_eq!(totals.hash, fx.committed_len);
-        assert_eq!(totals.proj_calls, 0);
-        assert_ne!(
-            s2_before.len(),
-            0,
-            "sibling SEAT2 must receive output before SEAT1 completes"
-        );
+        assert_eq!(out.completed["cursor"], fx.snap1["cursor"]);
+        assert_eq!(out.completed["items"], json!([]));
+        assert_eq!(out.s1_totals.read, fx.committed_len);
+        assert_eq!(out.s1_totals.hash, fx.committed_len);
+        assert_eq!(out.s1_totals.proj_calls, 0);
+        assert_eq!(out.s1_obs.read, fx.committed_len);
+        assert_eq!(out.s1_obs.hash, fx.committed_len);
+        assert_eq!(out.s1_obs.bridge_req, 0);
+        assert!(out.s1_obs.encode > 0 && out.s2_obs_encode > 0);
+        assert_ne!(out.s2_before_done.len(), 0);
         ui1_b.send(&ui1_b.frame(
             "ack",
-            &json!({ "requestId": "r-res-1", "cursor": resumed["cursor"] }),
+            &json!({ "requestId": "r-res-1", "cursor": out.completed["cursor"] }),
         ));
         let _ = fx.ep.turn_clock(&fx.clock);
         assert_eq!(fx.ep.counters().ack_accepted, acks_before.saturating_add(1));

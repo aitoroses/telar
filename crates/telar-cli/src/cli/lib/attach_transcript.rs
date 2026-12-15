@@ -1,3 +1,5 @@
+#[cfg(test)]
+use super::conversation_budget::observe;
 use super::home::files_for_dir;
 use std::path::{Component, Path};
 use telar_powers::files::{EntryKind, FileDirty, FileIdentity, FileStamp, FilesError, FilesPower};
@@ -5,6 +7,12 @@ use telar_powers::files::{EntryKind, FileDirty, FileIdentity, FileStamp, FilesEr
 pub(super) struct StampedBytes {
     pub(super) stamp: FileStamp,
     pub(super) bytes: Vec<u8>,
+}
+
+pub(super) enum RangeRead {
+    Stable(StampedBytes),
+    Changed { read_bytes: usize, post: FileStamp },
+    Error { reserved: usize },
 }
 
 pub(super) struct Stable {
@@ -59,20 +67,42 @@ impl Transcript {
         self.files.regular_stamp(&self.rel).ok()
     }
 
-    pub(super) fn read_range(
+    pub(super) fn read_range_outcome(
         &self,
         offset: u64,
         max_len: usize,
         max_file: u64,
-    ) -> Option<StampedBytes> {
-        let range = self
+    ) -> RangeRead {
+        let Ok(range) = self
             .files
             .read_range_checked(&self.rel, offset, max_len, max_file)
-            .ok()?;
-        (range.pre == range.post).then_some(StampedBytes {
-            stamp: range.pre,
-            bytes: range.bytes,
-        })
+        else {
+            #[cfg(test)]
+            observe::record_read(max_len);
+            return RangeRead::Error { reserved: max_len };
+        };
+        let read_bytes = range.bytes.len();
+        #[cfg(test)]
+        observe::record_read(read_bytes);
+        #[cfg(test)]
+        let post = if observe::fire_post_read_hook() {
+            match self.stamp() {
+                Some(st) => st,
+                None => return RangeRead::Error { reserved: max_len },
+            }
+        } else {
+            range.post
+        };
+        #[cfg(not(test))]
+        let post = range.post;
+        if range.pre == post {
+            RangeRead::Stable(StampedBytes {
+                stamp: range.pre,
+                bytes: range.bytes,
+            })
+        } else {
+            RangeRead::Changed { read_bytes, post }
+        }
     }
 
     pub(super) fn read(&self, max: u64) -> Option<Stable> {
@@ -146,7 +176,9 @@ mod tests {
         let tr = Transcript::locate(&root_str, &file_str).unwrap();
         let s1 = tr.stamp().unwrap();
         assert_eq!(s1.size(), 14);
-        let r = tr.read_range(7, 7, 1024).unwrap();
+        let super::RangeRead::Stable(r) = tr.read_range_outcome(7, 7, 1024) else {
+            panic!("expected stable range read");
+        };
         assert_eq!(r.bytes, b"line-2\n");
         assert_eq!(r.stamp, s1);
 

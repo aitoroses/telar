@@ -4,10 +4,10 @@ use super::conversation_budget::TurnBudget;
 use super::conversation_endpoint::{Page, Paged, Upserts, WitnessStatus};
 use super::conversation_history::Route;
 use super::conversation_history_index::{
-    ChunkLines, ChunkStep, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, VerifyOutcome,
-    VerifyPass, digest_hex, fold_one_item, fold_snapshot_items, item_id_order, read_chunk_step,
-    reduce_chunk,
+    ChunkStep, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, VerifyOutcome, VerifyPass,
+    digest_hex, fold_one_item, fold_snapshot_items, item_id_order, read_chunk_step,
 };
+use super::conversation_history_reduce::{ChunkReducerPass, ReduceStep, ReducedChunk};
 use super::conversation_history_resume::{start_rebuild_for_tail, step_rebuild_for_tail};
 use super::conversation_json_writer::JsonWriter;
 use super::conversation_lifecycle::StreamOwner;
@@ -73,6 +73,7 @@ pub(super) struct OpenState {
     pub(super) request: String,
     pub(super) verify: Option<VerifyPass>,
     pub(super) spill: Option<LineSpill>,
+    pub(super) pending_reduce: Option<ChunkReducerPass>,
     pub(super) page_builder: Option<PageBuilder>,
 }
 
@@ -100,6 +101,7 @@ pub(super) struct ResumeState {
     pub(super) validated_stamp: FileStamp,
     pub(super) verify: Option<VerifyPass>,
     pub(super) spill: Option<LineSpill>,
+    pub(super) pending_reduce: Option<ChunkReducerPass>,
     pub(super) incomplete: Option<IncompleteWitness>,
 }
 
@@ -110,6 +112,7 @@ pub(super) struct RebuildState {
     pub(super) staged_index: HistoryIndex,
     pub(super) staged_items: Vec<Value>,
     pub(super) spill: Option<LineSpill>,
+    pub(super) pending_reduce: Option<ChunkReducerPass>,
 }
 
 pub(super) enum StreamPhase {
@@ -163,6 +166,7 @@ pub(super) struct Stream {
     pub(super) page_builder: Option<PageBuilder>,
     pub(super) prefix_verify: Option<VerifyPass>,
     pub(super) tail_spill: Option<LineSpill>,
+    pub(super) tail_reduce: Option<ChunkReducerPass>,
     pub(super) idle: u32,
     pub(super) touched: u64,
     pub(super) phase: StreamPhase,
@@ -207,6 +211,7 @@ impl Stream {
             page_builder: None,
             prefix_verify: None,
             tail_spill: None,
+            tail_reduce: None,
             idle: 0,
             touched,
             phase: StreamPhase::Opening(Box::new(OpenState {
@@ -215,6 +220,7 @@ impl Stream {
                 request,
                 verify: None,
                 spill: None,
+                pending_reduce: None,
                 page_builder: None,
             })),
         })
@@ -253,57 +259,11 @@ impl Stream {
         ) || !self.pending.is_empty()
             || self.prefix_verify.is_some()
             || self.tail_spill.is_some()
+            || self.tail_reduce.is_some()
             || self.recheck_incomplete == IncompleteRecheck::Pending
             || self.at.stamp().is_some_and(|st| {
                 st.size() > self.known_end() || self.incomplete.is_some_and(|w| st != w.stamp)
             })
-    }
-
-    #[cfg(test)]
-    pub(super) fn retained_bytes(&self) -> usize {
-        let items_b: usize = self.items.iter().map(|v| v.to_string().len()).sum();
-        let spill_b = self
-            .tail_spill
-            .as_ref()
-            .map_or(0, LineSpill::retained_bytes);
-        let page_b = self
-            .page_builder
-            .as_ref()
-            .map_or(0, PageBuilder::retained_bytes);
-        let phase_b = match &self.phase {
-            StreamPhase::Opening(o) => o
-                .spill
-                .as_ref()
-                .map_or(0, LineSpill::retained_bytes)
-                .saturating_add(
-                    o.page_builder
-                        .as_ref()
-                        .map_or(0, PageBuilder::retained_bytes),
-                ),
-            StreamPhase::Resuming(r) => {
-                let sp = r.spill.as_ref().map_or(0, LineSpill::retained_bytes);
-                let act = r
-                    .active_encode
-                    .as_ref()
-                    .map_or(0, |(_, w)| w.retained_bytes());
-                let env = r
-                    .env_builder
-                    .as_ref()
-                    .map_or(0, EnvelopeBuilder::retained_bytes)
-                    .saturating_add(r.env.as_ref().map_or(0, SnapshotEnvelope::retained_bytes));
-                sp.saturating_add(r.delta_total_bytes)
-                    .saturating_add(act)
-                    .saturating_add(env)
-            }
-            StreamPhase::Rebuilding(rb) => rb.spill.as_ref().map_or(0, LineSpill::retained_bytes),
-            StreamPhase::Live | StreamPhase::Detached => 0,
-        };
-        self.index
-            .meta_bytes
-            .saturating_add(items_b)
-            .saturating_add(spill_b)
-            .saturating_add(page_b)
-            .saturating_add(phase_b)
     }
 
     pub(super) fn pop_page(
@@ -380,6 +340,7 @@ impl Stream {
         self.page_builder = None;
         self.prefix_verify = None;
         self.tail_spill = None;
+        self.tail_reduce = None;
         self.pending.clear();
         self.index.clear_metadata();
         self.index_ready = false;
@@ -396,6 +357,9 @@ impl Stream {
         {
             self.tail_spill = None;
         }
+        if verified != self.validated_stamp {
+            self.tail_reduce = None;
+        }
         if verified.size() <= self.committed_end
             || self.incomplete.is_some_and(|w| w.stamp != verified)
         {
@@ -407,6 +371,9 @@ impl Stream {
             } else {
                 IncompleteRecheck::Idle
             };
+        }
+        if let Some(w) = &self.watch {
+            let _was_dirty = w.take();
         }
         self.validated_stamp = verified;
     }
@@ -423,7 +390,16 @@ impl Stream {
         }
         let mut pass = match self.prefix_verify.take() {
             Some(existing) if existing.matches(cur, self.committed_end) => existing,
-            Some(_) | None => {
+            Some(mut existing) => {
+                if let Some(w) = &self.watch {
+                    let _was_dirty = w.take();
+                }
+                if !existing.reset_for_stamp(cur, self.committed_end) {
+                    return VerifyOutcome::Failed;
+                }
+                existing
+            }
+            None => {
                 if let Some(w) = &self.watch {
                     let _was_dirty = w.take();
                 }
@@ -491,7 +467,7 @@ impl Stream {
             }
             StampCheck::Failed => return OpenStep::Failed,
         }
-        if o.read_offset < o.high_water {
+        if o.pending_reduce.is_some() || o.read_offset < o.high_water {
             match self.advance_open_chunk(world, &mut o, budget, metrics) {
                 Some(true) => {
                     self.phase = StreamPhase::Opening(o);
@@ -549,6 +525,7 @@ impl Stream {
             return StampCheck::Clean;
         }
         o.spill = None;
+        o.pending_reduce = None;
         if o.read_offset == 0 {
             self.validated_stamp = cur;
             o.high_water = o.high_water.min(cur.size());
@@ -560,6 +537,7 @@ impl Stream {
 
     fn handle_open_stamp_change(&mut self, o: &mut OpenState, stamp: FileStamp) -> Option<bool> {
         o.spill = None;
+        o.pending_reduce = None;
         if stamp.id() != self.file_id || stamp.size() < o.read_offset || stamp.size() > MAX_BYTES {
             return None;
         }
@@ -572,29 +550,8 @@ impl Stream {
         Some(true)
     }
 
-    fn apply_open_lines(
-        &mut self,
-        world: &mut InstallationWorld,
-        o: &mut OpenState,
-        cl: ChunkLines,
-        metrics: &mut HistoryMetrics,
-    ) -> Option<bool> {
-        if cl.stamp != self.validated_stamp {
-            return self.handle_open_stamp_change(o, cl.stamp);
-        }
-        let slice = cl.bytes.get(..cl.cut)?;
-        let route_meta = (
-            &self.route.profile,
-            self.route.session.as_str(),
-            self.route.cwd.as_str(),
-        );
-        let changes = reduce_chunk(
-            world,
-            route_meta,
-            (slice, cl.lines),
-            &mut self.index,
-            metrics,
-        )?;
+    fn commit_open_reduced(&mut self, o: &mut OpenState, red: ReducedChunk) -> Option<bool> {
+        let (cl, changes) = red.commit_index(&mut self.index)?;
         fold_snapshot_items(&mut self.items, changes)?;
         self.prefix_hasher = cl.new_hasher;
         o.read_offset = cl.new_end;
@@ -607,6 +564,28 @@ impl Stream {
         Some(cl.has_more_before_limit)
     }
 
+    fn step_open_reduce(
+        &mut self,
+        world: &mut InstallationWorld,
+        o: &mut OpenState,
+        mut pass: ChunkReducerPass,
+        (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+    ) -> Option<bool> {
+        let route_meta = (
+            &self.route.profile,
+            self.route.session.as_str(),
+            self.route.cwd.as_str(),
+        );
+        match pass.step(world, route_meta, &self.index, (budget, metrics)) {
+            ReduceStep::Pending => {
+                o.pending_reduce = Some(pass);
+                Some(true)
+            }
+            ReduceStep::Done(red) => self.commit_open_reduced(o, *red),
+            ReduceStep::Failed => None,
+        }
+    }
+
     fn advance_open_chunk(
         &mut self,
         world: &mut InstallationWorld,
@@ -614,6 +593,9 @@ impl Stream {
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
     ) -> Option<bool> {
+        if let Some(pass) = o.pending_reduce.take() {
+            return self.step_open_reduce(world, o, pass, (budget, metrics));
+        }
         match read_chunk_step(
             &self.at,
             (self.file_id, self.validated_stamp),
@@ -627,7 +609,13 @@ impl Stream {
                 self.incomplete = Some(IncompleteWitness { end, stamp });
                 Some(false)
             }
-            ChunkStep::Lines(cl) => self.apply_open_lines(world, o, cl, metrics),
+            ChunkStep::Lines(cl) => {
+                if cl.stamp != self.validated_stamp {
+                    return self.handle_open_stamp_change(o, cl.stamp);
+                }
+                let pass = ChunkReducerPass::new(cl, &self.index);
+                self.step_open_reduce(world, o, pass, (budget, metrics))
+            }
             ChunkStep::Invalid => None,
         }
     }
@@ -720,6 +708,9 @@ impl Stream {
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
     ) -> Option<Upserts> {
+        if let Some(w) = &self.watch {
+            let _was_dirty = w.take();
+        }
         let cur = self.at.stamp()?;
         if cur.id() != self.file_id || cur.size() < self.committed_end || cur.size() > MAX_BYTES {
             return None;
@@ -753,6 +744,31 @@ impl Stream {
         Some(self.pop_pending())
     }
 
+    fn tail_has_active_work(&self) -> bool {
+        !self.pending.is_empty()
+            || self.validated_stamp.size() > self.known_end()
+            || self.tail_spill.is_some()
+            || self.tail_reduce.is_some()
+            || self.recheck_incomplete == IncompleteRecheck::Pending
+    }
+
+    fn handle_tail_stamp_change(&mut self, stamp: FileStamp) -> Option<()> {
+        self.tail_spill = None;
+        self.tail_reduce = None;
+        if stamp.id() != self.file_id
+            || stamp.size() < self.committed_end
+            || stamp.size() > MAX_BYTES
+        {
+            return None;
+        }
+        if self.committed_end > 0 {
+            self.prefix_verify = Some(VerifyPass::new(stamp, self.committed_end));
+        } else {
+            self.adopt_verified_stamp(stamp);
+        }
+        Some(())
+    }
+
     pub(super) fn step_tail(
         &mut self,
         world: &mut InstallationWorld,
@@ -777,12 +793,18 @@ impl Stream {
             step_rebuild_for_tail(self, world, budget, metrics)?;
             return Some(self.pop_pending());
         }
+        if self.tail_reduce.is_some() {
+            self.resume_tail_reduce(world, budget, metrics)?;
+            return Some(self.pop_pending());
+        }
         if self.recheck_incomplete == IncompleteRecheck::Pending {
             return self.consume_verified_uncommitted(world, budget, metrics);
         }
         let woke = self.watch.as_ref().is_some_and(FileDirty::take);
         self.idle = self.idle.saturating_add(1);
-        let draining = self.validated_stamp.size() > self.known_end() || self.tail_spill.is_some();
+        let draining = self.validated_stamp.size() > self.known_end()
+            || self.tail_spill.is_some()
+            || self.tail_reduce.is_some();
         let stamp_moved = self.at.stamp().is_some_and(|st| {
             st != self.validated_stamp
                 && (st.size() > self.known_end() || self.incomplete.is_some_and(|w| st != w.stamp))
@@ -797,11 +819,7 @@ impl Stream {
             self.poll_tail_file(world, mode, budget, metrics)?;
         }
         let out = self.pop_pending();
-        if !self.pending.is_empty()
-            || self.validated_stamp.size() > self.known_end()
-            || self.tail_spill.is_some()
-            || self.recheck_incomplete == IncompleteRecheck::Pending
-        {
+        if self.tail_has_active_work() {
             self.idle = 0;
         }
         Some(out)
@@ -853,34 +871,56 @@ impl Stream {
         self.advance_tail_chunk(world, budget, metrics)
     }
 
-    fn apply_tail_lines(
+    fn resume_tail_reduce(
         &mut self,
         world: &mut InstallationWorld,
-        cl: ChunkLines,
+        budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
     ) -> Option<()> {
-        if cl.stamp != self.validated_stamp {
-            self.tail_spill = None;
-            if self.committed_end > 0 {
-                self.prefix_verify = Some(VerifyPass::new(cl.stamp, self.committed_end));
-            } else {
-                self.adopt_verified_stamp(cl.stamp);
-            }
-            return Some(());
+        if let Some(w) = &self.watch {
+            let _was_dirty = w.take();
         }
-        let slice = cl.bytes.get(..cl.cut)?;
+        let cur = self.at.stamp()?;
+        if cur.id() != self.file_id || cur.size() < self.committed_end || cur.size() > MAX_BYTES {
+            return None;
+        }
+        if cur != self.validated_stamp {
+            self.tail_reduce = None;
+            self.tail_spill = None;
+            return match self.verify_prefix_cut(cur, budget, metrics) {
+                VerifyOutcome::Pending | VerifyOutcome::Verified(_) => Some(()),
+                VerifyOutcome::Failed => None,
+            };
+        }
+        let Some(pass) = self.tail_reduce.take() else {
+            return Some(());
+        };
+        self.step_tail_reduce(world, pass, (budget, metrics))
+    }
+
+    fn step_tail_reduce(
+        &mut self,
+        world: &mut InstallationWorld,
+        mut pass: ChunkReducerPass,
+        (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+    ) -> Option<()> {
         let route_meta = (
             &self.route.profile,
             self.route.session.as_str(),
             self.route.cwd.as_str(),
         );
-        let changes = reduce_chunk(
-            world,
-            route_meta,
-            (slice, cl.lines),
-            &mut self.index,
-            metrics,
-        )?;
+        match pass.step(world, route_meta, &self.index, (budget, metrics)) {
+            ReduceStep::Pending => {
+                self.tail_reduce = Some(pass);
+                Some(())
+            }
+            ReduceStep::Done(red) => self.commit_tail_reduced(*red),
+            ReduceStep::Failed => None,
+        }
+    }
+
+    fn commit_tail_reduced(&mut self, red: ReducedChunk) -> Option<()> {
+        let (cl, changes) = red.commit_index(&mut self.index)?;
         for item in changes {
             let (id, order) = item_id_order(&item)?;
             fold_one_item(&mut self.items, &item, &id, order)?;
@@ -922,26 +962,18 @@ impl Stream {
                 Some(())
             }
             ChunkStep::Spilled => Some(()),
-            ChunkStep::StampChanged(stamp) => {
-                self.tail_spill = None;
-                if stamp.id() != self.file_id
-                    || stamp.size() < self.committed_end
-                    || stamp.size() > MAX_BYTES
-                {
-                    return None;
-                }
-                if self.committed_end > 0 {
-                    self.prefix_verify = Some(VerifyPass::new(stamp, self.committed_end));
-                } else {
-                    self.adopt_verified_stamp(stamp);
-                }
-                Some(())
-            }
+            ChunkStep::StampChanged(stamp) => self.handle_tail_stamp_change(stamp),
             ChunkStep::Incomplete { end, stamp } => {
                 self.incomplete = Some(IncompleteWitness { end, stamp });
                 Some(())
             }
-            ChunkStep::Lines(cl) => self.apply_tail_lines(world, cl, metrics),
+            ChunkStep::Lines(cl) => {
+                if cl.stamp != self.validated_stamp {
+                    return self.handle_tail_stamp_change(cl.stamp);
+                }
+                let pass = ChunkReducerPass::new(cl, &self.index);
+                self.step_tail_reduce(world, pass, (budget, metrics))
+            }
             ChunkStep::Invalid => None,
         }
     }

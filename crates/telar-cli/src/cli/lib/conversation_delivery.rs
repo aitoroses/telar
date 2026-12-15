@@ -1,7 +1,8 @@
 use super::conversation_auth::{Binding, PREFACE_BYTES, Purpose};
 use super::conversation_budget::TurnBudget;
 use super::conversation_endpoint::{ConversationEndpoint, WitnessStatus};
-use super::conversation_history_index::HistoryMetrics;
+use super::conversation_history_index::{HistoryMetrics, PAGE_BYTES};
+use super::conversation_history_state::UPSERT_TURN_ITEMS;
 #[cfg(test)]
 use super::conversation_lifecycle::DeliverySeamPoint;
 use super::conversation_lifecycle::{
@@ -838,6 +839,17 @@ pub(super) fn finish_aborted_operator(
     ep.peers.insert(op_id, op);
 }
 
+struct StreamDrainCap {
+    items_rem: usize,
+    bytes_rem: usize,
+}
+
+fn client_has_buffered(peer: &Peer) -> bool {
+    peer.stage.client().is_some_and(|c| {
+        c.ready_upsert.is_some() || c.upsert_encoder.is_some() || !c.pending_upserts.is_empty()
+    })
+}
+
 fn take_upsert_encoder(peer: &mut Peer, binding: &Binding) -> Option<UpsertEncoder> {
     let Stage::Client(c) = &mut peer.stage else {
         return None;
@@ -846,18 +858,70 @@ fn take_upsert_encoder(peer: &mut Peer, binding: &Binding) -> Option<UpsertEncod
         return Some(enc);
     }
     let (cur, item) = c.pending_upserts.pop_front()?;
-    Some(UpsertEncoder::new(binding, &cur, &item, MAX_LINE))
+    Some(UpsertEncoder::new(binding, &cur, &item, PAGE_BYTES))
+}
+
+enum QueueReady {
+    Queued,
+    Deferred,
+    Failed,
+}
+
+fn queue_ready_upsert(
+    ep: &mut ConversationEndpoint,
+    peer: &mut Peer,
+    (binding, request): (&Binding, &str),
+    line: String,
+    cap: &mut StreamDrainCap,
+) -> QueueReady {
+    if line.len() > cap.bytes_rem && cap.items_rem < UPSERT_TURN_ITEMS {
+        if let Stage::Client(c) = &mut peer.stage {
+            c.ready_upsert = Some(line);
+        }
+        return QueueReady::Deferred;
+    }
+    let fit = peer.out_len().saturating_add(line.len()) < OUT_BYTES;
+    if !fit || !ep.decoder.validate_outbound(&line, binding) {
+        ep.gap(peer, request);
+        return QueueReady::Failed;
+    }
+    let Some(tag) = peer.client_frame_tag(None, None, WitnessMode::Check) else {
+        return QueueReady::Deferred;
+    };
+    let len = line.len();
+    let _ = peer.queue_owned(&line, tag);
+    cap.items_rem = cap.items_rem.saturating_sub(1);
+    cap.bytes_rem = cap.bytes_rem.saturating_sub(len);
+    QueueReady::Queued
 }
 
 fn drain_pending_upserts(
     ep: &mut ConversationEndpoint,
     peer: &mut Peer,
-    binding: &Binding,
-    request: &str,
+    (binding, request): (&Binding, &str),
+    cap: &mut StreamDrainCap,
 ) -> usize {
     let mut count = 0_usize;
     let mut scratch_metrics = HistoryMetrics::default();
-    while peer.budget.encode_rem() > 0 && !peer.dead && peer.out_len() < OUT_BYTES / 2 {
+    if cap.items_rem > 0
+        && cap.bytes_rem > 0
+        && !peer.dead
+        && peer.out_len() < OUT_BYTES / 2
+        && let Stage::Client(c) = &mut peer.stage
+        && let Some(line) = c.ready_upsert.take()
+    {
+        match queue_ready_upsert(ep, peer, (binding, request), line, cap) {
+            QueueReady::Queued => count = count.saturating_add(1),
+            QueueReady::Deferred => return count,
+            QueueReady::Failed => return count.max(1),
+        }
+    }
+    while cap.items_rem > 0
+        && cap.bytes_rem > 0
+        && peer.budget.encode_rem() > 0
+        && !peer.dead
+        && peer.out_len() < OUT_BYTES / 2
+    {
         let Some(mut enc) = take_upsert_encoder(peer, binding) else {
             break;
         };
@@ -873,16 +937,11 @@ fn drain_pending_upserts(
                 return count.max(1);
             }
             UpsertEncodeStep::Ready(line) => {
-                let fit = peer.out_len().saturating_add(line.len()) < OUT_BYTES;
-                if !fit || !ep.decoder.validate_outbound(&line, binding) {
-                    ep.gap(peer, request);
-                    return count.max(1);
+                match queue_ready_upsert(ep, peer, (binding, request), line, cap) {
+                    QueueReady::Queued => count = count.saturating_add(1),
+                    QueueReady::Deferred => break,
+                    QueueReady::Failed => return count.max(1),
                 }
-                let Some(tag) = peer.client_frame_tag(None, None, WitnessMode::Check) else {
-                    break;
-                };
-                let _ = peer.queue_owned(&line, tag);
-                count = count.saturating_add(1);
             }
         }
     }
@@ -899,15 +958,15 @@ pub(super) fn stream_peer(
     if peer.out_len() >= OUT_BYTES / 2 {
         return 0;
     }
-    let mut work = drain_pending_upserts(ep, peer, binding, request);
+    let mut cap = StreamDrainCap {
+        items_rem: UPSERT_TURN_ITEMS,
+        bytes_rem: PAGE_BYTES,
+    };
+    let mut work = drain_pending_upserts(ep, peer, (binding, request), &mut cap);
     if peer.dead || matches!(peer.stage, Stage::Closing) {
         return work.max(1);
     }
-    let has_buffered = peer
-        .stage
-        .client()
-        .is_some_and(|c| c.upsert_encoder.is_some() || !c.pending_upserts.is_empty());
-    if has_buffered {
+    if cap.items_rem == 0 || cap.bytes_rem == 0 || client_has_buffered(peer) {
         return work.max(usize::from(peer.out_len() < OUT_BYTES / 2));
     }
     if peer.out_len() >= OUT_BYTES / 2 {
@@ -926,11 +985,13 @@ pub(super) fn stream_peer(
     if let Stage::Client(c) = &mut peer.stage {
         c.pending_upserts.extend(upserts);
     }
-    work = work.saturating_add(drain_pending_upserts(ep, peer, binding, request));
-    let still_buffered = peer
-        .stage
-        .client()
-        .is_some_and(|c| c.upsert_encoder.is_some() || !c.pending_upserts.is_empty());
+    work = work.saturating_add(drain_pending_upserts(
+        ep,
+        peer,
+        (binding, request),
+        &mut cap,
+    ));
+    let still_buffered = client_has_buffered(peer);
     work.max(usize::from(
         (still_buffered && peer.out_len() < OUT_BYTES / 2)
             || ep.source.has_pending_work(binding, owner),

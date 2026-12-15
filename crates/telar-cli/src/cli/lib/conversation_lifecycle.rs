@@ -418,6 +418,10 @@ pub(super) enum ClientPhase {
         cursor: Value,
         end: u64,
     },
+    VerifyingAck {
+        owner: StreamOwner,
+        request: String,
+    },
     Ready {
         owner: StreamOwner,
         request: String,
@@ -433,6 +437,7 @@ pub(super) struct Client {
     pub(super) activity: Option<Value>,
     pub(super) pending_upserts: VecDeque<(Value, Value)>,
     pub(super) upsert_encoder: Option<UpsertEncoder>,
+    pub(super) ready_upsert: Option<String>,
 }
 
 pub(super) type ActiveFocus<'a> = (StreamOwner, u64, &'a str);
@@ -445,6 +450,7 @@ impl Client {
             ClientPhase::PendingRoute { owner, .. }
             | ClientPhase::Paging { owner, .. }
             | ClientPhase::AwaitAck { owner, .. }
+            | ClientPhase::VerifyingAck { owner, .. }
             | ClientPhase::Ready { owner, .. } => Some(owner),
         }
     }
@@ -455,6 +461,7 @@ impl Client {
             ClientPhase::PendingRoute { request, .. }
             | ClientPhase::Paging { request, .. }
             | ClientPhase::AwaitAck { request, .. }
+            | ClientPhase::VerifyingAck { request, .. }
             | ClientPhase::Ready { request, .. } => Some(request.as_str()),
         }
     }
@@ -530,6 +537,11 @@ pub(super) type Scoped<'a> = (Purpose, &'a Binding, &'a Key, AuthorityStamp);
 
 pub(super) enum StepAction {
     PendingRoute,
+    RegisterAckVerify {
+        binding: Binding,
+        owner: StreamOwner,
+        request: String,
+    },
     FocusPending {
         binding: Binding,
         owner: StreamOwner,
@@ -607,6 +619,11 @@ pub(super) fn next_step_action(peer: &Peer) -> Option<StepAction> {
             kind: PageKind::Register,
             deadline: Some(*deadline),
         }),
+        ClientPhase::VerifyingAck { owner, request } => Some(StepAction::RegisterAckVerify {
+            binding: c.binding.clone(),
+            owner: *owner,
+            request: request.clone(),
+        }),
         ClientPhase::Ready {
             owner,
             request,
@@ -626,7 +643,11 @@ pub(super) fn next_step_action(peer: &Peer) -> Option<StepAction> {
 }
 
 pub(super) enum AckMatch {
-    Catchup(StreamOwner, String),
+    Catchup {
+        binding: Binding,
+        owner: StreamOwner,
+        request: String,
+    },
     Focus {
         binding: Binding,
         owner: StreamOwner,
@@ -651,9 +672,11 @@ pub(super) fn catchup_match(
             request: r,
             cursor: cur,
             end,
-        } if r == request && Some(cur) == cursor && *end <= seen => {
-            AckMatch::Catchup(*owner, r.clone())
-        }
+        } if r == request && Some(cur) == cursor && *end <= seen => AckMatch::Catchup {
+            binding: c.binding.clone(),
+            owner: *owner,
+            request: r.clone(),
+        },
         ClientPhase::Ready {
             owner,
             focus:
@@ -674,6 +697,7 @@ pub(super) fn catchup_match(
         | ClientPhase::PendingRoute { .. }
         | ClientPhase::Paging { .. }
         | ClientPhase::AwaitAck { .. }
+        | ClientPhase::VerifyingAck { .. }
         | ClientPhase::Ready { .. } => AckMatch::None,
     }
 }

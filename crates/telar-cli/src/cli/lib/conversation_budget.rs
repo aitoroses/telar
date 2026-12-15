@@ -88,3 +88,129 @@ impl TurnBudget {
         Self { read, hash, encode }
     }
 }
+
+#[cfg(test)]
+pub(super) mod observe {
+    use core::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(in super::super) struct ObservedTurnBytes {
+        pub(in super::super) read: usize,
+        pub(in super::super) hash: usize,
+        pub(in super::super) encode: usize,
+        pub(in super::super) bridge_req: usize,
+        pub(in super::super) bridge_resp: usize,
+        pub(in super::super) js_digest: usize,
+    }
+
+    impl ObservedTurnBytes {
+        pub(in super::super) const fn total_hash(self) -> usize {
+            self.hash.saturating_add(self.js_digest)
+        }
+
+        pub(in super::super) const fn total_encode(self) -> usize {
+            self.encode
+                .saturating_add(self.bridge_req)
+                .saturating_add(self.bridge_resp)
+        }
+    }
+
+    type PostReadHook = Box<dyn FnMut()>;
+
+    thread_local! {
+        static ACTIVE_SEAT: RefCell<Option<String>> = const { RefCell::new(None) };
+        static BY_SEAT: RefCell<BTreeMap<String, ObservedTurnBytes>> = const { RefCell::new(BTreeMap::new()) };
+        static POST_READ_HOOK: RefCell<Option<PostReadHook>> = const { RefCell::new(None) };
+    }
+
+    pub(in super::super) struct SeatGuard {
+        prev: Option<String>,
+    }
+
+    impl SeatGuard {
+        pub(in super::super) fn enter(seat: Option<&str>) -> Self {
+            let prev = ACTIVE_SEAT.with(|cell| cell.replace(seat.map(ToOwned::to_owned)));
+            Self { prev }
+        }
+    }
+
+    impl Drop for SeatGuard {
+        fn drop(&mut self) {
+            ACTIVE_SEAT.with(|cell| {
+                let _prev = cell.replace(self.prev.take());
+            });
+        }
+    }
+
+    pub(in super::super) fn reset() {
+        BY_SEAT.with(|cell| cell.borrow_mut().clear());
+    }
+
+    pub(in super::super) fn snapshot() -> BTreeMap<String, ObservedTurnBytes> {
+        BY_SEAT.with(|cell| cell.borrow().clone())
+    }
+
+    pub(in super::super) fn seat_bytes(seat: &str) -> ObservedTurnBytes {
+        BY_SEAT.with(|cell| cell.borrow().get(seat).copied().unwrap_or_default())
+    }
+
+    fn record(update: impl FnOnce(&mut ObservedTurnBytes)) {
+        let key = ACTIVE_SEAT.with(|cell| {
+            cell.borrow()
+                .clone()
+                .unwrap_or_else(|| String::from("_unscoped"))
+        });
+        BY_SEAT.with(|cell| {
+            let mut map = cell.borrow_mut();
+            update(map.entry(key).or_default());
+        });
+    }
+
+    pub(in super::super) fn record_read(bytes: usize) {
+        if bytes > 0 {
+            record(|o| o.read = o.read.saturating_add(bytes));
+        }
+    }
+
+    pub(in super::super) fn record_hash(bytes: usize) {
+        if bytes > 0 {
+            record(|o| o.hash = o.hash.saturating_add(bytes));
+        }
+    }
+
+    pub(in super::super) fn record_encode(bytes: usize) {
+        if bytes > 0 {
+            record(|o| o.encode = o.encode.saturating_add(bytes));
+        }
+    }
+
+    pub(in super::super) fn record_bridge(req: usize, resp: usize) {
+        if req > 0 || resp > 0 {
+            record(|o| {
+                o.bridge_req = o.bridge_req.saturating_add(req);
+                o.bridge_resp = o.bridge_resp.saturating_add(resp);
+            });
+        }
+    }
+
+    pub(in super::super) fn record_js_digest(bytes: usize) {
+        if bytes > 0 {
+            record(|o| o.js_digest = o.js_digest.saturating_add(bytes));
+        }
+    }
+
+    pub(in super::super) fn set_post_read_hook(hook: Option<PostReadHook>) {
+        POST_READ_HOOK.with(|cell| {
+            let _prev = cell.replace(hook);
+        });
+    }
+
+    pub(in super::super) fn fire_post_read_hook() -> bool {
+        let hook = POST_READ_HOOK.with(|cell| cell.borrow_mut().take());
+        hook.is_some_and(|mut f| {
+            f();
+            true
+        })
+    }
+}

@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use super::super::conversation_budget::observe;
     use super::super::conversation_delivery::WriteBlock;
     use super::super::conversation_endpoint::ConversationEndpoint;
     use super::super::conversation_history::{NativeHistory, Routes, set_test_route};
@@ -92,7 +93,29 @@ mod tests {
     }
 
     fn write_300k_prefix(routes: &Routes, dir: &Path, name: &str) -> (String, PathBuf) {
-        let (cwd, file) = write_prefix_rows(routes, dir, name, 1_350);
+        fs::create_dir_all(dir).unwrap();
+        let cwd = dir.canonicalize().unwrap().display().to_string();
+        let file = dir.join(name);
+        let mut content = String::new();
+        let mut idx = 0_usize;
+        while content.len() < 305_000 {
+            content.push_str(&user_line(
+                "sess-1",
+                &cwd,
+                &format!("p-{idx}"),
+                "prefix-row",
+            ));
+            content.push('\n');
+            idx = idx.saturating_add(1);
+        }
+        fs::write(&file, content).unwrap();
+        set_test_route(
+            routes,
+            SEAT1,
+            "gen-1",
+            "sess-1",
+            (&cwd, &cwd, &file.display().to_string()),
+        );
         assert!(fs::metadata(&file).unwrap().len() >= 300_222);
         (cwd, file)
     }
@@ -170,8 +193,10 @@ mod tests {
         let mut total_hash = 0_usize;
         let mut max_read = 0_usize;
         let mut max_hash = 0_usize;
+        let mut max_encode = 0_usize;
         for _ in 0..max_turns {
             turn_work.lock().unwrap().clear();
+            observe::reset();
             let _ = ep.turn_clock(clock);
             let w = turn_work
                 .lock()
@@ -179,14 +204,20 @@ mod tests {
                 .get(SEAT1)
                 .copied()
                 .unwrap_or_default();
-            max_read = max_read.max(w.read);
-            max_hash = max_hash.max(w.hash);
-            total_hash = total_hash.saturating_add(w.hash);
+            let obs = observe::seat_bytes(SEAT1);
+            max_read = max_read.max(w.read).max(obs.read);
+            max_hash = max_hash.max(w.hash).max(obs.total_hash());
+            max_encode = max_encode.max(obs.total_encode());
+            total_hash = total_hash.saturating_add(obs.hash);
             collect_upserts(ui, &mut texts);
             if texts.iter().any(|t| t.starts_with("NEW_REWRITTEN_TAIL_")) {
                 break;
             }
         }
+        assert!(
+            max_encode <= TURN_CAP,
+            "independent observed encode exceeded cap: {max_encode} > {TURN_CAP}"
+        );
         (texts, total_hash, max_read, max_hash)
     }
 
@@ -325,5 +356,77 @@ mod tests {
             committed_usize + tail_len
         );
         verify_append_and_corrupt_controls(&mut ep, &clock, &mut ui, (&cwd, &file));
+    }
+
+    fn drive_post_read_stamp_races(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        ui: &mut ClientSock,
+        (cwd, file): (&str, &Path),
+    ) -> (bool, bool) {
+        let (mut saw_gap, mut saw_discarded_read) = (false, false);
+        for step in 0..8_usize {
+            let (file_clone, cwd_clone) = (file.to_path_buf(), cwd.to_owned());
+            observe::set_post_read_hook(Some(Box::new(move || {
+                append_raw(
+                    &file_clone,
+                    &format!(
+                        "{}\n",
+                        user_line("sess-1", &cwd_clone, &format!("u-race-{step}"), "race")
+                    ),
+                );
+            })));
+            observe::reset();
+            let _ = ep.turn_clock(clock);
+            let obs = observe::seat_bytes(SEAT1);
+            assert!(
+                obs.read <= TURN_CAP,
+                "step {step}: read {} > {TURN_CAP}",
+                obs.read
+            );
+            if obs.read == TURN_CAP {
+                saw_discarded_read = true;
+            }
+            if ui.drain().1.into_iter().any(|f| {
+                f["kind"] == json!("error") && f["code"] == json!("CAPABILITY_UNAVAILABLE")
+            }) {
+                saw_gap = true;
+                break;
+            }
+        }
+        observe::set_post_read_hook(None);
+        (saw_discarded_read, saw_gap)
+    }
+
+    #[test]
+    fn proof_discarded_read_charged_and_verify_retries_preserved() {
+        let (root, sock_dir) = (
+            scratch("prf-r2-discarded-read").unwrap(),
+            socket_dir("prf-r2-discarded-read").unwrap(),
+        );
+        let (routes, creds) = install_acp_routes(&root);
+        let (cwd, file) = write_300k_prefix(&routes, &root.join("tr"), "verify.jsonl");
+        let hist = Arc::new(Mutex::new(NativeHistory::new(routes)));
+        let (source, _) = PeerMeteredSource::new(Arc::clone(&hist));
+        let mut ep = ConversationEndpoint::open(
+            &sock_dir,
+            &creds,
+            auth_seats(&[(SEAT1, "gen-1")]),
+            Box::new(source),
+        )
+        .unwrap();
+        let clock = ManualClock::new(TimestampMs::new(1_000));
+        let mut ui = ClientSock::connect(ep.socket());
+        handshake(&mut ep, &clock, &mut ui, ("surface", SEAT1), &creds);
+        drop(register_and_ack(&mut ep, &clock, &mut ui, "r-1", None));
+
+        append_raw(
+            &file,
+            &format!("{}\n", user_line("sess-1", &cwd, "u-trig-0", "t0")),
+        );
+        let (saw_discarded_read, saw_gap) =
+            drive_post_read_stamp_races(&mut ep, &clock, &mut ui, (&cwd, &file));
+        assert!(saw_discarded_read);
+        assert!(saw_gap);
     }
 }

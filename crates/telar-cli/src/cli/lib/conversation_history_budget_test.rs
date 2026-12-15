@@ -273,9 +273,16 @@ mod tests {
         let cwd = dir.canonicalize().unwrap().display().to_string();
         let file = dir.join("sess.jsonl");
         let mut content = String::new();
-        for i in 0..1_300_usize {
-            content.push_str(&user_line("sess-1", &cwd, &format!("p-{i}"), "prefix-row"));
+        let mut idx = 0_usize;
+        while content.len() < 305_000 {
+            content.push_str(&user_line(
+                "sess-1",
+                &cwd,
+                &format!("p-{idx}"),
+                "prefix-row",
+            ));
             content.push('\n');
+            idx = idx.saturating_add(1);
         }
         assert!(content.len() > 300_000);
         content.push_str(&user_line(
@@ -290,7 +297,7 @@ mod tests {
         let mut hist = NativeHistory::new(Arc::clone(&routes));
         let b = binding_for(SEAT1, "gen-1");
         let (_, items) = drive_open_all(&mut hist, &b, StreamOwner(1), "r-open", None);
-        assert_eq!(items.len(), 1_300);
+        assert_eq!(items.len(), idx);
         assert_idle_zero_io(&mut hist, &b, StreamOwner(1));
 
         let mut f = OpenOptions::new().write(true).open(&file).unwrap();

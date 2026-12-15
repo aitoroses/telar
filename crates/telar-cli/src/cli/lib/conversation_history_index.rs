@@ -1,8 +1,8 @@
-use super::attach_transcript::{StampedBytes, Transcript};
+use super::attach_transcript::{RangeRead, StampedBytes, Transcript};
 use super::conversation_auth::hex;
 use super::conversation_budget::TurnBudget;
-use super::js_transport::JsTransport;
-use super::runner_impl::InstallationWorld;
+#[cfg(test)]
+use super::conversation_budget::observe;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +18,12 @@ const VERIFY_RETRIES: usize = 3;
 const MAX_CHUNK_KEYS: usize = 512;
 const MAX_KEY_BYTES: usize = 4_096;
 const MAX_META_BYTES: usize = 16_777_216;
+
+pub(super) fn hash_update(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update(bytes);
+    #[cfg(test)]
+    observe::record_hash(bytes.len());
+}
 
 pub(super) fn digest_hex(hasher: &Sha256) -> String {
     hex(&hasher.clone().finalize())
@@ -100,6 +106,18 @@ impl VerifyPass {
         self.start_stamp == stamp && self.target_end == target_end
     }
 
+    pub(super) fn reset_for_stamp(&mut self, stamp: FileStamp, target_end: u64) -> bool {
+        if self.retries.saturating_add(1) >= VERIFY_RETRIES {
+            return false;
+        }
+        self.start_stamp = stamp;
+        self.target_end = target_end;
+        self.offset = 0;
+        self.hasher = Sha256::new();
+        self.retries = self.retries.saturating_add(1);
+        true
+    }
+
     pub(super) fn step(
         &mut self,
         at: &Transcript,
@@ -116,8 +134,18 @@ impl VerifyPass {
         if want == 0 {
             return VerifyOutcome::Pending;
         }
-        let Some(chunk) = at.read_range(self.offset, want, MAX_BYTES) else {
-            return self.restart_or_fail(at, file_id);
+        let chunk = match at.read_range_outcome(self.offset, want, MAX_BYTES) {
+            RangeRead::Stable(c) => c,
+            RangeRead::Changed { read_bytes, .. } => {
+                budget.charge_read(read_bytes);
+                metrics.read_bytes = metrics.read_bytes.saturating_add(read_bytes);
+                return self.restart_or_fail(at, file_id);
+            }
+            RangeRead::Error { reserved } => {
+                budget.charge_read(reserved);
+                metrics.read_bytes = metrics.read_bytes.saturating_add(reserved);
+                return self.restart_or_fail(at, file_id);
+            }
         };
         let got = chunk.bytes.len();
         budget.charge_read(got);
@@ -128,7 +156,7 @@ impl VerifyPass {
         }
         budget.charge_hash(got);
         metrics.hash_bytes = metrics.hash_bytes.saturating_add(got);
-        self.hasher.update(&chunk.bytes);
+        hash_update(&mut self.hasher, &chunk.bytes);
         self.offset = self
             .offset
             .saturating_add(u64::try_from(got).unwrap_or(u64::MAX));
@@ -222,7 +250,7 @@ fn finish_spilled_lf(
         return ChunkStep::Invalid;
     }
     sp.buf.extend_from_slice(seg);
-    sp.hasher.update(seg);
+    hash_update(&mut sp.hasher, seg);
     budget.charge_hash(seg.len());
     metrics.hash_bytes = metrics.hash_bytes.saturating_add(seg.len());
     let new_end = sp
@@ -258,12 +286,51 @@ fn finish_spilled_tail(
         return ChunkStep::Invalid;
     }
     sp.buf.extend_from_slice(&bytes);
-    sp.hasher.update(&bytes);
+    hash_update(&mut sp.hasher, &bytes);
     budget.charge_hash(bytes.len());
     metrics.hash_bytes = metrics.hash_bytes.saturating_add(bytes.len());
     sp.next = end;
     *spill = Some(sp);
     ChunkStep::Spilled
+}
+
+enum ReadChecked {
+    Ok(StampedBytes),
+    StampChanged(FileStamp),
+    Invalid,
+}
+
+fn read_chunk_checked(
+    at: &Transcript,
+    (file_id, expected_stamp, min_size): (FileIdentity, FileStamp, u64),
+    (read_at, want): (u64, usize),
+    (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+) -> ReadChecked {
+    let stamped = match at.read_range_outcome(read_at, want, MAX_BYTES) {
+        RangeRead::Stable(c) => c,
+        RangeRead::Changed { read_bytes, post } => {
+            budget.charge_read(read_bytes);
+            metrics.read_bytes = metrics.read_bytes.saturating_add(read_bytes);
+            if post.id() != file_id || post.size() < min_size {
+                return ReadChecked::Invalid;
+            }
+            return ReadChecked::StampChanged(post);
+        }
+        RangeRead::Error { reserved } => {
+            budget.charge_read(reserved);
+            metrics.read_bytes = metrics.read_bytes.saturating_add(reserved);
+            return ReadChecked::Invalid;
+        }
+    };
+    budget.charge_read(stamped.bytes.len());
+    metrics.read_bytes = metrics.read_bytes.saturating_add(stamped.bytes.len());
+    if stamped.stamp.id() != file_id || stamped.stamp.size() < min_size {
+        return ReadChecked::Invalid;
+    }
+    if stamped.stamp != expected_stamp {
+        return ReadChecked::StampChanged(stamped.stamp);
+    }
+    ReadChecked::Ok(stamped)
 }
 
 fn step_spilled_chunk(
@@ -294,17 +361,16 @@ fn step_spilled_chunk(
         *spill = Some(sp);
         return ChunkStep::BudgetExhausted;
     }
-    let Some(StampedBytes { stamp, bytes }) = at.read_range(sp.next, want, MAX_BYTES) else {
-        return ChunkStep::Invalid;
+    let StampedBytes { stamp, bytes } = match read_chunk_checked(
+        at,
+        (file_id, sp.stamp, offset),
+        (sp.next, want),
+        (budget, metrics),
+    ) {
+        ReadChecked::Ok(c) => c,
+        ReadChecked::StampChanged(st) => return ChunkStep::StampChanged(st),
+        ReadChecked::Invalid => return ChunkStep::Invalid,
     };
-    budget.charge_read(bytes.len());
-    metrics.read_bytes = metrics.read_bytes.saturating_add(bytes.len());
-    if stamp.id() != file_id || stamp.size() < offset {
-        return ChunkStep::Invalid;
-    }
-    if stamp != sp.stamp {
-        return ChunkStep::StampChanged(stamp);
-    }
     if let Some(pos) = bytes.iter().position(|b| *b == b'\n') {
         return finish_spilled_lf(
             sp,
@@ -332,7 +398,7 @@ fn finish_fresh_lines(
         return ChunkStep::Invalid;
     };
     let mut new_hasher = base_hasher.clone();
-    new_hasher.update(slice);
+    hash_update(&mut new_hasher, slice);
     budget.charge_hash(slice.len());
     metrics.hash_bytes = metrics.hash_bytes.saturating_add(slice.len());
     let new_end = offset.saturating_add(u64::try_from(cut).unwrap_or(u64::MAX));
@@ -363,17 +429,16 @@ fn step_fresh_chunk(
     if want == 0 {
         return ChunkStep::BudgetExhausted;
     }
-    let Some(stamped) = at.read_range(offset, want, MAX_BYTES) else {
-        return ChunkStep::Invalid;
+    let stamped = match read_chunk_checked(
+        at,
+        (file_id, expected_stamp, offset),
+        (offset, want),
+        (budget, metrics),
+    ) {
+        ReadChecked::Ok(c) => c,
+        ReadChecked::StampChanged(st) => return ChunkStep::StampChanged(st),
+        ReadChecked::Invalid => return ChunkStep::Invalid,
     };
-    budget.charge_read(stamped.bytes.len());
-    metrics.read_bytes = metrics.read_bytes.saturating_add(stamped.bytes.len());
-    if stamped.stamp.id() != file_id || stamped.stamp.size() < offset {
-        return ChunkStep::Invalid;
-    }
-    if stamped.stamp != expected_stamp {
-        return ChunkStep::StampChanged(stamped.stamp);
-    }
     let read_end = offset.saturating_add(u64::try_from(stamped.bytes.len()).unwrap_or(u64::MAX));
     let reached_end = read_end >= limit || stamped.bytes.len() < want;
     if let Some((cut, lines)) = complete_chunk_cut(&stamped.bytes) {
@@ -395,7 +460,7 @@ fn step_fresh_chunk(
         return ChunkStep::Invalid;
     }
     let mut hasher = base_hasher.clone();
-    hasher.update(&stamped.bytes);
+    hash_update(&mut hasher, &stamped.bytes);
     budget.charge_hash(stamped.bytes.len());
     metrics.hash_bytes = metrics.hash_bytes.saturating_add(stamped.bytes.len());
     let stamp = stamped.stamp;
@@ -442,11 +507,10 @@ pub(super) struct ItemMeta {
     pub(super) owner: String,
 }
 
-type AliasDelta = Vec<(String, String)>;
-type ItemDelta = Vec<(String, ItemMeta)>;
-type JsonMap = Map<String, Value>;
+pub(super) type AliasDelta = Vec<(String, String)>;
+pub(super) type ItemDelta = Vec<(String, ItemMeta)>;
 
-fn json_u64(v: &Value) -> Option<u64> {
+pub(super) fn json_u64(v: &Value) -> Option<u64> {
     serde_json::from_value(v.clone()).ok()
 }
 
@@ -535,7 +599,7 @@ impl HistoryIndex {
         out
     }
 
-    fn apply_validated(
+    pub(super) fn apply_validated(
         &mut self,
         (next_line, next_order): (u64, u64),
         seen_delta: Vec<String>,
@@ -650,7 +714,7 @@ pub(super) fn complete_chunk_cut(bytes: &[u8]) -> Option<(usize, u64)> {
     cut
 }
 
-fn read_str_list(v: &Value) -> Option<Vec<String>> {
+pub(super) fn read_str_list(v: &Value) -> Option<Vec<String>> {
     let arr = v.as_array()?;
     if arr.len() > MAX_CHUNK_KEYS {
         return None;
@@ -666,7 +730,7 @@ fn read_str_list(v: &Value) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn read_alias_delta(v: &Value) -> Option<AliasDelta> {
+pub(super) fn read_alias_delta(v: &Value) -> Option<AliasDelta> {
     let obj = v.as_object()?;
     if obj.len() > MAX_CHUNK_KEYS {
         return None;
@@ -682,7 +746,7 @@ fn read_alias_delta(v: &Value) -> Option<AliasDelta> {
     Some(out)
 }
 
-fn read_item_delta(v: &Value) -> Option<ItemDelta> {
+pub(super) fn read_item_delta(v: &Value) -> Option<ItemDelta> {
     let obj = v.as_object()?;
     if obj.len() > MAX_CHUNK_KEYS {
         return None;
@@ -695,152 +759,4 @@ fn read_item_delta(v: &Value) -> Option<ItemDelta> {
         out.push((k.clone(), ItemMeta::from_json(val)?));
     }
     Some(out)
-}
-
-fn call_reducer(
-    world: &mut InstallationWorld,
-    (profile, session, cwd): (&Value, &str, &str),
-    transcript: &str,
-    reducer: &Value,
-    metrics: &mut HistoryMetrics,
-) -> Option<(Value, usize)> {
-    let args = json!({
-        "runtime": profile.get("runtime"),
-        "profile": profile,
-        "session": session,
-        "context": { "cwd": cwd, "reducer": reducer },
-        "transcript": transcript
-    });
-    let res = world.exchange("runtime:history", args);
-    let (req_bytes, resp_bytes) = world
-        .transport
-        .as_ref()
-        .map_or((0, 0), JsTransport::last_wire_bytes);
-    let state_in = req_bytes.saturating_sub(transcript.len());
-    metrics.charge_exchange(req_bytes, resp_bytes, state_in.saturating_add(resp_bytes));
-    let out = res.ok()?;
-    Some((out, req_bytes.saturating_add(resp_bytes)))
-}
-
-struct KeysReply {
-    lines: u64,
-    has_visible: bool,
-    replay_keys: Vec<String>,
-    alias_keys: Vec<String>,
-}
-
-fn parse_keys_reply(out: &Value, expected_lines: u64) -> Option<KeysReply> {
-    if out.get("phase")?.as_str()? != "keys" {
-        return None;
-    }
-    let lines = json_u64(out.get("lines")?)?;
-    if lines != expected_lines {
-        return None;
-    }
-    let has_visible = out.get("hasVisible")?.as_bool()?;
-    let replay_keys = read_str_list(out.get("replayKeys")?)?;
-    let alias_keys = read_str_list(out.get("aliasKeys")?)?;
-    Some(KeysReply {
-        lines,
-        has_visible,
-        replay_keys,
-        alias_keys,
-    })
-}
-
-#[derive(Clone, Copy)]
-struct ItemsQuery<'a> {
-    line: u64,
-    seen: &'a [String],
-    aliases: &'a JsonMap,
-}
-
-fn fetch_touched_items(
-    world: &mut InstallationWorld,
-    (profile, session, cwd, transcript): (&Value, &str, &str, &str),
-    query: ItemsQuery<'_>,
-    index: &HistoryIndex,
-    metrics: &mut HistoryMetrics,
-) -> Option<JsonMap> {
-    let req = json!({
-        "phase": "items",
-        "line": query.line,
-        "seen": query.seen,
-        "aliases": query.aliases
-    });
-    let (items_out, _) = call_reducer(world, (profile, session, cwd), transcript, &req, metrics)?;
-    if items_out.get("phase")?.as_str()? != "items" {
-        return None;
-    }
-    let item_keys = read_str_list(items_out.get("itemKeys")?)?;
-    Some(index.lookup_items(&item_keys, metrics))
-}
-
-pub(super) fn reduce_chunk(
-    world: &mut InstallationWorld,
-    route_meta: (&Value, &str, &str),
-    (chunk, expected_lines): (&[u8], u64),
-    index: &mut HistoryIndex,
-    metrics: &mut HistoryMetrics,
-) -> Option<Vec<Value>> {
-    let transcript = str::from_utf8(chunk).ok()?;
-    metrics.proj_input_bytes = metrics.proj_input_bytes.saturating_add(chunk.len());
-    let keys_req = json!({ "phase": "keys", "line": index.line });
-    let (keys_out, _) = call_reducer(world, route_meta, transcript, &keys_req, metrics)?;
-    let keys = parse_keys_reply(&keys_out, expected_lines)?;
-    if !keys.has_visible && keys.alias_keys.is_empty() {
-        index.line = index.line.saturating_add(keys.lines);
-        return Some(Vec::new());
-    }
-    let seen = index.lookup_seen(&keys.replay_keys, metrics);
-    let aliases = index.lookup_aliases(&keys.alias_keys, metrics);
-    let items = if keys.has_visible {
-        fetch_touched_items(
-            world,
-            (route_meta.0, route_meta.1, route_meta.2, transcript),
-            ItemsQuery {
-                line: index.line,
-                seen: &seen,
-                aliases: &aliases,
-            },
-            index,
-            metrics,
-        )?
-    } else {
-        Map::new()
-    };
-    let req = json!({
-        "phase": "reduce",
-        "line": index.line,
-        "nextOrder": index.next_order,
-        "seen": seen,
-        "aliases": aliases,
-        "items": items
-    });
-    let (red_out, _) = call_reducer(world, route_meta, transcript, &req, metrics)?;
-    apply_reduce_reply(index, &red_out, expected_lines)
-}
-
-fn apply_reduce_reply(
-    index: &mut HistoryIndex,
-    out: &Value,
-    expected_lines: u64,
-) -> Option<Vec<Value>> {
-    if out.get("phase")?.as_str()? != "reduce" {
-        return None;
-    }
-    let next_line = json_u64(out.get("line")?)?;
-    if next_line != index.line.saturating_add(expected_lines) {
-        return None;
-    }
-    let next_order = json_u64(out.get("nextOrder")?)?;
-    if next_order < index.next_order {
-        return None;
-    }
-    let seen_delta = read_str_list(out.get("seenDelta")?)?;
-    let alias_delta = read_alias_delta(out.get("aliasDelta")?)?;
-    let item_delta = read_item_delta(out.get("itemDelta")?)?;
-    let changes = out.get("changes")?.as_array()?.clone();
-    index.apply_validated((next_line, next_order), seen_delta, alias_delta, item_delta)?;
-    Some(changes)
 }

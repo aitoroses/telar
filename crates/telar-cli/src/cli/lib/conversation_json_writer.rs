@@ -1,4 +1,6 @@
 use super::conversation_budget::TurnBudget;
+#[cfg(test)]
+use super::conversation_budget::observe;
 use super::conversation_history_index::HistoryMetrics;
 use core::mem;
 use serde_json::Value;
@@ -105,6 +107,8 @@ impl JsonWriter {
         let end = self.pending_pos.saturating_add(take);
         let slice = self.pending.get(self.pending_pos..end)?;
         self.out.extend_from_slice(slice);
+        #[cfg(test)]
+        observe::record_encode(slice.len());
         budget.charge_encode(take);
         metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(take);
         self.pending_pos = end;
@@ -127,6 +131,8 @@ impl JsonWriter {
         }
         let head = bytes.get(..take)?;
         self.out.extend_from_slice(head);
+        #[cfg(test)]
+        observe::record_encode(head.len());
         budget.charge_encode(take);
         metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(take);
         if self.out.len() > self.max_len {
@@ -163,6 +169,8 @@ impl JsonWriter {
         let end = pos.saturating_add(take);
         let slice = bytes.get(*pos..end)?;
         self.out.extend_from_slice(slice);
+        #[cfg(test)]
+        observe::record_encode(slice.len());
         budget.charge_encode(take);
         metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(take);
         *pos = end;
@@ -195,6 +203,8 @@ impl JsonWriter {
             let end = start.saturating_add(run);
             let slice = bytes.get(start..end)?;
             self.out.extend_from_slice(slice);
+            #[cfg(test)]
+            observe::record_encode(slice.len());
             budget.charge_encode(run);
             metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(run);
             *pos = end;

@@ -247,6 +247,8 @@ impl JsTransport {
                 })
             })?;
         self.last_wire_bytes.1 = reply.len();
+        #[cfg(test)]
+        super::conversation_budget::observe::record_bridge(line.len(), reply.len());
         decode_wire_frame(&reply)
     }
 }

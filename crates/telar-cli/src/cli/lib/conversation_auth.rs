@@ -326,6 +326,7 @@ pub(super) fn handle_prove(
         activity: None,
         pending_upserts: VecDeque::new(),
         upsert_encoder: None,
+        ready_upsert: None,
     };
     peer.stage = Stage::Client(Box::new(client));
 }

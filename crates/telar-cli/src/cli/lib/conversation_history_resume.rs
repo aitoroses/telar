@@ -1,18 +1,24 @@
+use super::attach_transcript::RangeRead;
 use super::conversation_auth::Binding;
 use super::conversation_budget::TurnBudget;
+#[cfg(test)]
+use super::conversation_budget::observe;
 use super::conversation_endpoint::Page;
 use super::conversation_history_index::{
-    ChunkLines, ChunkStep, HASH_CHUNK_BYTES, HistoryIndex, HistoryMetrics, MAX_BYTES, PAGE_BYTES,
-    PageEnd, VerifyOutcome, VerifyPass, digest_hex, fold_snapshot_items, item_id_order,
-    read_chunk_step, reduce_chunk,
+    ChunkStep, HASH_CHUNK_BYTES, HistoryIndex, HistoryMetrics, MAX_BYTES, PAGE_BYTES, PageEnd,
+    VerifyOutcome, VerifyPass, digest_hex, fold_snapshot_items, hash_update, item_id_order,
+    read_chunk_step,
 };
+use super::conversation_history_reduce::{ChunkReducerPass, ReduceStep, ReducedChunk};
 use super::conversation_history_state::{
     IncompleteRecheck, IncompleteWitness, MAX_LOG, PrefixCheck, RebuildMode, RebuildState,
     ResumeState, ResumeStep, SeedPhase, StampCheck, Stream, StreamPhase,
 };
 use super::conversation_json_writer::{JsonWriter, WriteStep};
 use super::conversation_lifecycle::StreamOwner;
-use super::conversation_page_writer::{EnvelopeBuilder, EnvelopeStep};
+use super::conversation_page_writer::{
+    EnvelopeBuilder, EnvelopeStep, EnvelopeUse, SnapshotEnvelope,
+};
 use super::runner_impl::InstallationWorld;
 use core::mem;
 use serde_json::Value;
@@ -89,6 +95,7 @@ fn build_resume_state(
         validated_stamp: stamp,
         verify: None,
         spill: None,
+        pending_reduce: None,
         incomplete: None,
     })
 }
@@ -151,7 +158,7 @@ pub(super) fn step_resume(
     if r.active_encode.is_some() || !r.suffix_encode_queue.is_empty() {
         return step_resume_suffix_encode_phase(s, r, (budget, metrics), touched);
     }
-    if r.scan_offset < r.high_water {
+    if r.pending_reduce.is_some() || r.scan_offset < r.high_water {
         return step_resume_suffix_phase(s, r, world, (budget, metrics), touched);
     }
     finish_resume(s, r, budget, metrics, touched)
@@ -282,6 +289,7 @@ fn reconcile_resume_stamp(
         return StampCheck::Clean;
     }
     r.spill = None;
+    r.pending_reduce = None;
     if r.scan_offset == 0 {
         r.validated_stamp = cur;
         r.high_water = r.high_water.min(cur.size());
@@ -315,7 +323,19 @@ fn step_resume_hash_chunk(
     if want == 0 {
         return Some(true);
     }
-    let chunk = s.at.read_range(r.scan_offset, want, MAX_BYTES)?;
+    let chunk = match s.at.read_range_outcome(r.scan_offset, want, MAX_BYTES) {
+        RangeRead::Stable(c) => c,
+        RangeRead::Changed { read_bytes, .. } => {
+            budget.charge_read(read_bytes);
+            metrics.read_bytes = metrics.read_bytes.saturating_add(read_bytes);
+            return None;
+        }
+        RangeRead::Error { reserved } => {
+            budget.charge_read(reserved);
+            metrics.read_bytes = metrics.read_bytes.saturating_add(reserved);
+            return None;
+        }
+    };
     let got = chunk.bytes.len();
     budget.charge_read(got);
     metrics.read_bytes = metrics.read_bytes.saturating_add(got);
@@ -325,11 +345,68 @@ fn step_resume_hash_chunk(
     }
     budget.charge_hash(got);
     metrics.hash_bytes = metrics.hash_bytes.saturating_add(got);
-    r.verify_hasher.update(&chunk.bytes);
+    hash_update(&mut r.verify_hasher, &chunk.bytes);
     r.scan_offset = r
         .scan_offset
         .saturating_add(u64::try_from(got).unwrap_or(u64::MAX));
     Some(false)
+}
+
+fn step_resume_prefix_reduce(
+    s: &Stream,
+    r: &mut ResumeState,
+    world: &mut InstallationWorld,
+    mut pass: ChunkReducerPass,
+    (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+) -> Option<bool> {
+    let route_meta = (
+        &s.route.profile,
+        s.route.session.as_str(),
+        s.route.cwd.as_str(),
+    );
+    match pass.step(world, route_meta, &r.staged_index, (budget, metrics)) {
+        ReduceStep::Pending => {
+            r.pending_reduce = Some(pass);
+            Some(true)
+        }
+        ReduceStep::Done(red) => {
+            let (cl, changes) = red.commit_index(&mut r.staged_index)?;
+            fold_snapshot_items(&mut r.staged_items, changes)?;
+            r.verify_hasher = cl.new_hasher;
+            r.scan_offset = cl.new_end;
+            Some(false)
+        }
+        ReduceStep::Failed => None,
+    }
+}
+
+fn read_resume_prefix_rebuild(
+    s: &Stream,
+    r: &mut ResumeState,
+    world: &mut InstallationWorld,
+    (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+) -> Option<bool> {
+    if let Some(pass) = r.pending_reduce.take() {
+        return step_resume_prefix_reduce(s, r, world, pass, (budget, metrics));
+    }
+    match read_chunk_step(
+        &s.at,
+        (s.file_id, r.validated_stamp),
+        (r.scan_offset, r.target_prefix),
+        (&mut r.spill, &r.verify_hasher),
+        (budget, metrics),
+    ) {
+        ChunkStep::BudgetExhausted | ChunkStep::Spilled => Some(true),
+        ChunkStep::StampChanged(stamp) => match handle_resume_stamp_change(s, r, stamp) {
+            SuffixStep::More => Some(true),
+            SuffixStep::Done | SuffixStep::Overflow | SuffixStep::Failed => None,
+        },
+        ChunkStep::Lines(cl) => {
+            let pass = ChunkReducerPass::new(cl, &r.staged_index);
+            step_resume_prefix_reduce(s, r, world, pass, (budget, metrics))
+        }
+        ChunkStep::Incomplete { .. } | ChunkStep::Invalid => None,
+    }
 }
 
 fn step_resume_prefix(
@@ -339,45 +416,12 @@ fn step_resume_prefix(
     budget: &mut TurnBudget,
     metrics: &mut HistoryMetrics,
 ) -> Option<bool> {
-    if r.rebuild == RebuildMode::RebuildIndex {
-        match read_chunk_step(
-            &s.at,
-            (s.file_id, r.validated_stamp),
-            (r.scan_offset, r.target_prefix),
-            (&mut r.spill, &r.verify_hasher),
-            (budget, metrics),
-        ) {
-            ChunkStep::BudgetExhausted | ChunkStep::Spilled => return Some(true),
-            ChunkStep::StampChanged(stamp) => {
-                return match handle_resume_stamp_change(s, r, stamp) {
-                    SuffixStep::More => Some(true),
-                    SuffixStep::Done | SuffixStep::Overflow | SuffixStep::Failed => None,
-                };
-            }
-            ChunkStep::Lines(cl) => {
-                let slice = cl.bytes.get(..cl.cut)?;
-                let route_meta = (
-                    &s.route.profile,
-                    s.route.session.as_str(),
-                    s.route.cwd.as_str(),
-                );
-                let changes = reduce_chunk(
-                    world,
-                    route_meta,
-                    (slice, cl.lines),
-                    &mut r.staged_index,
-                    metrics,
-                )?;
-                fold_snapshot_items(&mut r.staged_items, changes)?;
-                r.verify_hasher = cl.new_hasher;
-                r.scan_offset = cl.new_end;
-            }
-            ChunkStep::Incomplete { .. } | ChunkStep::Invalid => return None,
-        }
-    } else if step_resume_hash_chunk(s, r, budget, metrics)? {
-        return Some(true);
-    }
-    if r.scan_offset < r.target_prefix {
+    let pending = if r.rebuild == RebuildMode::RebuildIndex {
+        read_resume_prefix_rebuild(s, r, world, (budget, metrics))?
+    } else {
+        step_resume_hash_chunk(s, r, budget, metrics)?
+    };
+    if pending || r.scan_offset < r.target_prefix {
         return Some(true);
     }
     if digest_hex(&r.verify_hasher) != s.prefix_digest {
@@ -516,31 +560,12 @@ fn ingest_suffix_changes(r: &mut ResumeState, changes: Vec<Value>) -> Option<boo
     Some(true)
 }
 
-fn apply_resume_suffix_lines(
-    s: &Stream,
+fn commit_resume_suffix_reduced(
     r: &mut ResumeState,
-    world: &mut InstallationWorld,
-    cl: ChunkLines,
+    red: ReducedChunk,
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> SuffixStep {
-    if cl.stamp != r.validated_stamp {
-        return handle_resume_stamp_change(s, r, cl.stamp);
-    }
-    let Some(slice) = cl.bytes.get(..cl.cut) else {
-        return SuffixStep::Failed;
-    };
-    let route_meta = (
-        &s.route.profile,
-        s.route.session.as_str(),
-        s.route.cwd.as_str(),
-    );
-    let Some(changes) = reduce_chunk(
-        world,
-        route_meta,
-        (slice, cl.lines),
-        &mut r.staged_index,
-        metrics,
-    ) else {
+    let Some((cl, changes)) = red.commit_index(&mut r.staged_index) else {
         return SuffixStep::Failed;
     };
     match ingest_suffix_changes(r, changes) {
@@ -568,8 +593,31 @@ fn apply_resume_suffix_lines(
     }
 }
 
+fn step_resume_suffix_reduce(
+    s: &Stream,
+    r: &mut ResumeState,
+    world: &mut InstallationWorld,
+    mut pass: ChunkReducerPass,
+    (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+) -> SuffixStep {
+    let route_meta = (
+        &s.route.profile,
+        s.route.session.as_str(),
+        s.route.cwd.as_str(),
+    );
+    match pass.step(world, route_meta, &r.staged_index, (budget, metrics)) {
+        ReduceStep::Pending => {
+            r.pending_reduce = Some(pass);
+            SuffixStep::More
+        }
+        ReduceStep::Done(red) => commit_resume_suffix_reduced(r, *red, (budget, metrics)),
+        ReduceStep::Failed => SuffixStep::Failed,
+    }
+}
+
 fn handle_resume_stamp_change(s: &Stream, r: &mut ResumeState, stamp: FileStamp) -> SuffixStep {
     r.spill = None;
+    r.pending_reduce = None;
     if stamp.id() != s.file_id || stamp.size() < r.scan_offset || stamp.size() > MAX_BYTES {
         return SuffixStep::Failed;
     }
@@ -589,6 +637,9 @@ fn step_resume_suffix(
     budget: &mut TurnBudget,
     metrics: &mut HistoryMetrics,
 ) -> SuffixStep {
+    if let Some(pass) = r.pending_reduce.take() {
+        return step_resume_suffix_reduce(s, r, world, pass, (budget, metrics));
+    }
     match read_chunk_step(
         &s.at,
         (s.file_id, r.validated_stamp),
@@ -602,7 +653,13 @@ fn step_resume_suffix(
             r.incomplete = Some(IncompleteWitness { end, stamp });
             SuffixStep::Done
         }
-        ChunkStep::Lines(cl) => apply_resume_suffix_lines(s, r, world, cl, (budget, metrics)),
+        ChunkStep::Lines(cl) => {
+            if cl.stamp != r.validated_stamp {
+                return handle_resume_stamp_change(s, r, cl.stamp);
+            }
+            let pass = ChunkReducerPass::new(cl, &r.staged_index);
+            step_resume_suffix_reduce(s, r, world, pass, (budget, metrics))
+        }
         ChunkStep::Invalid => SuffixStep::Failed,
     }
 }
@@ -622,6 +679,17 @@ fn finish_resume(
         }
         StampCheck::Failed => return ResumeStep::YieldFallback,
     }
+    let need_finish = r
+        .delta_encoded
+        .len()
+        .saturating_sub(1)
+        .saturating_add(SnapshotEnvelope::var_len(r.staged_sent, PageEnd::Complete));
+    if budget.encode_rem() < need_finish {
+        s.phase = StreamPhase::Resuming(r);
+        return ResumeStep::Pending;
+    }
+    budget.charge_encode(need_finish);
+    metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(need_finish);
     let Some(page) = assemble_resume_page(s, &r) else {
         return ResumeStep::YieldFallback;
     };
@@ -658,11 +726,13 @@ fn assemble_resume_page(s: &Stream, r: &ResumeState) -> Option<Page> {
     for (&ord, bytes) in &r.delta_encoded {
         if !body.is_empty() {
             body.push(b',');
+            #[cfg(test)]
+            observe::record_encode(1);
         }
         body.extend_from_slice(bytes);
         items.push(r.staged_items.get(ord)?.clone());
     }
-    let line = env.assemble(r.staged_sent, PageEnd::Complete, &body)?;
+    let line = env.assemble(r.staged_sent, PageEnd::Complete, &body, EnvelopeUse::First)?;
     Some(Page {
         cursor,
         items,
@@ -683,7 +753,36 @@ pub(super) fn start_rebuild_for_tail(s: &mut Stream) {
         staged_index: HistoryIndex::default(),
         staged_items: Vec::new(),
         spill: None,
+        pending_reduce: None,
     }));
+}
+
+fn step_rebuild_reduce(
+    s: &Stream,
+    rb: &mut RebuildState,
+    world: &mut InstallationWorld,
+    mut pass: ChunkReducerPass,
+    (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+) -> Option<()> {
+    let route_meta = (
+        &s.route.profile,
+        s.route.session.as_str(),
+        s.route.cwd.as_str(),
+    );
+    match pass.step(world, route_meta, &rb.staged_index, (budget, metrics)) {
+        ReduceStep::Pending => {
+            rb.pending_reduce = Some(pass);
+            Some(())
+        }
+        ReduceStep::Done(red) => {
+            let (cl, changes) = red.commit_index(&mut rb.staged_index)?;
+            fold_snapshot_items(&mut rb.staged_items, changes)?;
+            rb.verify_hasher = cl.new_hasher;
+            rb.scan_offset = cl.new_end;
+            Some(())
+        }
+        ReduceStep::Failed => None,
+    }
 }
 
 fn apply_rebuild_chunk(
@@ -693,6 +792,9 @@ fn apply_rebuild_chunk(
     budget: &mut TurnBudget,
     metrics: &mut HistoryMetrics,
 ) -> Option<()> {
+    if let Some(pass) = rb.pending_reduce.take() {
+        return step_rebuild_reduce(s, rb, world, pass, (budget, metrics));
+    }
     match read_chunk_step(
         &s.at,
         (s.file_id, s.validated_stamp),
@@ -703,6 +805,7 @@ fn apply_rebuild_chunk(
         ChunkStep::BudgetExhausted | ChunkStep::Spilled => Some(()),
         ChunkStep::StampChanged(stamp) => {
             rb.spill = None;
+            rb.pending_reduce = None;
             if stamp.id() != s.file_id || stamp.size() < s.committed_end || stamp.size() > MAX_BYTES
             {
                 return None;
@@ -711,23 +814,8 @@ fn apply_rebuild_chunk(
             Some(())
         }
         ChunkStep::Lines(cl) => {
-            let slice = cl.bytes.get(..cl.cut)?;
-            let route_meta = (
-                &s.route.profile,
-                s.route.session.as_str(),
-                s.route.cwd.as_str(),
-            );
-            let changes = reduce_chunk(
-                world,
-                route_meta,
-                (slice, cl.lines),
-                &mut rb.staged_index,
-                metrics,
-            )?;
-            fold_snapshot_items(&mut rb.staged_items, changes)?;
-            rb.verify_hasher = cl.new_hasher;
-            rb.scan_offset = cl.new_end;
-            Some(())
+            let pass = ChunkReducerPass::new(cl, &rb.staged_index);
+            step_rebuild_reduce(s, rb, world, pass, (budget, metrics))
         }
         ChunkStep::Incomplete { .. } | ChunkStep::Invalid => None,
     }
@@ -748,6 +836,7 @@ pub(super) fn step_rebuild_for_tail(
     }
     if cur != s.validated_stamp && s.committed_end > 0 {
         rb.spill = None;
+        rb.pending_reduce = None;
         s.phase = StreamPhase::Rebuilding(rb);
         match s.verify_prefix_cut(cur, budget, metrics) {
             VerifyOutcome::Pending | VerifyOutcome::Verified(_) => return Some(()),

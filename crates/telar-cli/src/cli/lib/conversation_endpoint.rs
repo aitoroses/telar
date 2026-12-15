@@ -2,12 +2,16 @@ use super::conversation_auth::{
     Binding, Credentials, Key, KeyError, Purpose, SOCKET, handle_hello, handle_prove, nonce_hex,
 };
 #[cfg(test)]
+use super::conversation_budget::observe::SeatGuard;
+#[cfg(test)]
 use super::conversation_delivery::WriteBlock;
 use super::conversation_delivery::{
     ACCEPTS_PER_TURN, FOCUS_MS, FRAMES_PER_TURN, FlushOutcome, HANDSHAKE_MS, LINE_MS,
     MAX_HANDSHAKES, MAX_PEERS, Peer, WitnessMode, deliver_peer, stream_peer,
 };
-use super::conversation_focus::{run_ack, step_focus_ack_verify, step_focus_pending};
+use super::conversation_focus::{
+    run_ack, step_focus_ack_verify, step_focus_pending, step_register_ack_verify,
+};
 use super::conversation_host::{Authority, ConversationDriver};
 use super::conversation_lifecycle::{
     AuthorityUpdate, Client, ClientPhase, EndpointCounters, LivePermissions, PageKind, Permissions,
@@ -295,6 +299,7 @@ impl ConversationEndpoint {
         c.phase = ClientPhase::Unregistered;
         c.pending_upserts.clear();
         c.upsert_encoder = None;
+        c.ready_upsert = None;
         peer.discard_non_control_or_cut();
         self.source.release(&binding, owner);
     }
@@ -330,6 +335,8 @@ impl ConversationEndpoint {
             self.peers.insert(id, peer);
             return 0;
         }
+        #[cfg(test)]
+        let _obs = SeatGuard::enter(peer.stage.client().map(|c| c.binding.seat.as_str()));
         let mut work = read_peer(&mut peer, clock.now_utc_ms().as_i64());
         if peer.dead {
             self.on_peer_eof(id, &mut peer);
@@ -687,6 +694,8 @@ impl ConversationEndpoint {
                 self.peers.insert(*id, peer);
                 continue;
             }
+            #[cfg(test)]
+            let _obs = SeatGuard::enter(peer.stage.client().map(|c| c.binding.seat.as_str()));
             let stepped = self.step(*id, &mut peer, clock);
             let fl = if peer.dead {
                 FlushOutcome::default()
@@ -735,6 +744,11 @@ impl ConversationEndpoint {
         };
         match action {
             StepAction::PendingRoute => self.registering(peer, clock),
+            StepAction::RegisterAckVerify {
+                binding,
+                owner,
+                request,
+            } => step_register_ack_verify(self, id, peer, (&binding, owner, &request)),
             StepAction::FocusPending {
                 binding,
                 owner,

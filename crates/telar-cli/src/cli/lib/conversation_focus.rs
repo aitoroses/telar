@@ -2,6 +2,8 @@ use super::conversation_auth::{
     AUTH_FORMAT, Binding, Credentials, Hello, Offer, PREFACE_BYTES, Proof, Purpose, SOCKET,
     Transcript, nonce_hex,
 };
+#[cfg(test)]
+use super::conversation_budget::observe::SeatGuard;
 use super::conversation_delivery::{
     FOCUS_MS, KeyValidity, OperatorCheck, Peer, WitnessMode, check_operator_locked,
     finish_aborted_operator, peer_key_valid, peer_perms_valid,
@@ -173,6 +175,8 @@ pub(super) fn run_focus(
     let Some(mut peer) = ep.peers.remove(&client_id) else {
         return op.finish_operator("CAPACITY");
     };
+    #[cfg(test)]
+    let _obs = SeatGuard::enter(Some(binding.seat.as_str()));
     let res = ep.source.focus(&binding, owner, &request, &mut peer.budget);
     ep.peers.insert(client_id, peer);
     match res {
@@ -428,15 +432,18 @@ pub(super) fn run_ack(
         return;
     }
     match catchup_match(peer, request, cursor, seen) {
-        AckMatch::Catchup(owner, reg_req) => {
+        AckMatch::Catchup {
+            binding,
+            owner,
+            request: reg_req,
+        } => {
             if let Stage::Client(c) = &mut peer.stage {
-                c.phase = ClientPhase::Ready {
+                c.phase = ClientPhase::VerifyingAck {
                     owner,
-                    request: reg_req,
-                    focus: None,
+                    request: reg_req.clone(),
                 };
-                ep.counters.ack_accepted = ep.counters.ack_accepted.saturating_add(1);
             }
+            let _ = step_register_ack_verify(ep, id, peer, (&binding, owner, &reg_req));
         }
         AckMatch::Focus {
             binding,
@@ -451,6 +458,54 @@ pub(super) fn run_ack(
         AckMatch::None => {
             ep.counters.ack_refused = ep.counters.ack_refused.saturating_add(1);
             ep.reply_error(peer, request, "REFUSED");
+        }
+    }
+}
+
+pub(super) fn step_register_ack_verify(
+    ep: &mut ConversationEndpoint,
+    client_id: u64,
+    peer: &mut Peer,
+    (binding, owner, reg_req): (&Binding, StreamOwner, &str),
+) -> usize {
+    if !peer.budget.can_read_and_hash() {
+        return 1;
+    }
+    if peer.dead || !ep.peer_authorized(peer) || peer.io.has_hangup().unwrap_or(true) {
+        ep.invalidate_removed(client_id, peer);
+        return 1;
+    }
+    match ep
+        .source
+        .revalidate_before_send(binding, owner, None, &mut peer.budget)
+    {
+        WitnessStatus::Pending => 1,
+        WitnessStatus::Invalid => {
+            ep.gap(peer, reg_req);
+            1
+        }
+        WitnessStatus::Valid => {
+            let client_key = peer_key_valid(ep, peer);
+            let live = ep.live.clone();
+            let live_guard = live.as_ref().map(|l| lock_perms(l));
+            let perms = live_guard.as_deref();
+            let still_ok = !peer.dead
+                && peer_perms_valid(ep, perms, peer, client_key)
+                && !peer.io.has_hangup().unwrap_or(true);
+            drop(live_guard);
+            if !still_ok {
+                ep.invalidate_removed(client_id, peer);
+                return 1;
+            }
+            if let Stage::Client(c) = &mut peer.stage {
+                c.phase = ClientPhase::Ready {
+                    owner,
+                    request: reg_req.to_owned(),
+                    focus: None,
+                };
+                ep.counters.ack_accepted = ep.counters.ack_accepted.saturating_add(1);
+            }
+            1
         }
     }
 }
@@ -610,6 +665,7 @@ fn apply_focus_decision(
             if let Stage::Client(c) = &mut peer.stage {
                 c.pending_upserts.clear();
                 c.upsert_encoder = None;
+                c.ready_upsert = None;
             }
             ep.counters.ack_accepted = ep.counters.ack_accepted.saturating_add(1);
             ep.counters.focus_committed = ep.counters.focus_committed.saturating_add(1);

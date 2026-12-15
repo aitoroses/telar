@@ -381,4 +381,135 @@ describe("acpRuntime claude-project history", () => {
     expect(afterHidden.seenDelta).toEqual([]);
     expect(idxBatched.seen.size).toBe(seenBefore);
   });
+
+  it("stages fragments, hashes incrementally, and pulls bounded text chunks identically", () => {
+    const replay = said("a-1", "msg-1", text('Hello\t"world"\n🚀😀 end'), { apiBlockIndex: 0 });
+    const rows = [
+      user("u-1", "line-one\twith\ttabs 🚀"),
+      replay,
+      said("a-2", "msg-1", text("Updated 🚀".repeat(120)), { apiBlockIndex: 0 }),
+      replay,
+    ];
+    const raw = rows.map((r) => JSON.stringify(r)).join("\r\n") + "\r\n";
+    const stageId = "st-1";
+    let stageOut: unknown;
+    let stageHashed = 0;
+    const step = 37;
+    for (let pos = 0; pos < raw.length; pos += step) {
+      const end = Math.min(pos + step, raw.length);
+      stageOut = acpRuntime.dispatch("runtime:history", {
+        profile,
+        session: SESSION,
+        context: {
+          cwd: CWD,
+          reducer: {
+            phase: "stage",
+            stageId,
+            line: 0,
+            reset: pos === 0,
+            final: end === raw.length,
+          },
+        },
+        transcript: raw.slice(pos, end),
+      });
+      if (!isObj(stageOut)) throw new Error("expected stage output");
+      expect(stageOut["phase"]).toBe("stage");
+      stageHashed += Number(stageOut["hashedBytes"] ?? 0);
+    }
+    expect(stageHashed).toBeGreaterThan(0);
+    if (
+      !isObj(stageOut) ||
+      !isObj(stageOut["keys"]) ||
+      typeof stageOut["keys"]["lines"] !== "number" ||
+      stageOut["keys"]["hasVisible"] !== true
+    ) {
+      throw new Error("expected stage keys");
+    }
+    const itemsRes = acpRuntime.dispatch("runtime:history", {
+      profile,
+      session: SESSION,
+      context: {
+        cwd: CWD,
+        reducer: { phase: "items", stageId, line: 0, seen: [], aliases: {} },
+      },
+      transcript: "",
+    });
+    if (!isItemsOut(itemsRes)) throw new Error("expected items output");
+    let reduceOut: unknown;
+    let reduceSteps = 0;
+    let reduceHashed = 0;
+    while (true) {
+      reduceSteps += 1;
+      reduceOut = acpRuntime.dispatch("runtime:history", {
+        profile,
+        session: SESSION,
+        context: {
+          cwd: CWD,
+          reducer: {
+            phase: "reduce",
+            stageId,
+            line: 0,
+            nextOrder: 0,
+            seen: [],
+            aliases: {},
+            items: {},
+            hashCap: 64,
+          },
+        },
+        transcript: "",
+      });
+      if (!isObj(reduceOut)) throw new Error("expected reduce output");
+      reduceHashed += Number(reduceOut["hashedBytes"] ?? 0);
+      if (reduceOut["done"] !== false) break;
+    }
+    expect(reduceSteps).toBeGreaterThan(2);
+    expect(reduceHashed).toBeGreaterThan(0);
+    if (!isReduceOut(reduceOut)) throw new Error("expected final reduce output");
+    expect(reduceOut.changes).toEqual([]);
+    const rebuilt = new Map<
+      number,
+      { id: string; order: number; revision: number; role: string; text: string }
+    >();
+    let pullSteps = 0;
+    while (true) {
+      pullSteps += 1;
+      const pullOut = acpRuntime.dispatch("runtime:history", {
+        profile,
+        session: SESSION,
+        context: {
+          cwd: CWD,
+          reducer: { phase: "pull", stageId, line: 0, maxBytes: 512 },
+        },
+        transcript: "",
+      });
+      expect(Buffer.byteLength(JSON.stringify(pullOut))).toBeLessThanOrEqual(512);
+      if (!isObj(pullOut) || pullOut["phase"] !== "pull" || !Array.isArray(pullOut["chunks"])) {
+        throw new Error("expected pull output");
+      }
+      for (const ch of pullOut["chunks"]) {
+        if (!isObj(ch)) throw new Error("bad chunk");
+        const index = Number(ch["index"]);
+        const prev = rebuilt.get(index);
+        const textPart = String(ch["text"]);
+        if (prev) {
+          prev.text += textPart;
+        } else {
+          rebuilt.set(index, {
+            id: String(ch["id"]),
+            order: Number(ch["order"]),
+            revision: Number(ch["revision"]),
+            role: String(ch["role"]),
+            text: textPart,
+          });
+        }
+      }
+      if (pullOut["done"] === true) break;
+    }
+    expect(pullSteps).toBeGreaterThan(3);
+    const snapshot = new Map<string, unknown>();
+    for (const [, item] of [...rebuilt.entries()].toSorted((a, b) => a[0] - b[0])) {
+      snapshot.set(item.id, item);
+    }
+    expect(view([...snapshot.values()])).toEqual(view(history(rows)));
+  });
 });

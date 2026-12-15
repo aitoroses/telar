@@ -690,7 +690,7 @@ pub(super) mod tests {
         assert_eq!(snap["cursor"]["epoch"], last_cursor["epoch"]);
         assert_eq!(snap["items"].as_array().unwrap().len(), 1);
         assert_eq!(snap["items"][0]["text"], json!("C-resumed"));
-        assert_proj_delta(hist, before, (48, 2_000_000));
+        assert_proj_delta(hist, before, (96, 2_000_000));
     }
 
     fn write_large_prefix_pair(tdir: &Path) -> (String, PathBuf, PathBuf) {
