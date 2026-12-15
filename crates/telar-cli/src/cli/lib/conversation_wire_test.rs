@@ -125,7 +125,7 @@ impl super::ReadyUpsert {
     pub(in super::super) const fn staged_id(&self) -> Option<u64> {
         match self {
             Self::Validating(job) if job.staged => Some(job.id),
-            _ => None,
+            Self::Validating(_) | Self::Validated(_) => None,
         }
     }
 }
