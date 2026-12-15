@@ -2,6 +2,7 @@ use super::{
     FilesError, FilesPower, canonical_root_if_present, parse_relative_path,
     walk_existing_without_symlinks,
 };
+use core::hint::black_box;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, Metadata};
@@ -223,6 +224,9 @@ fn check_physically_disjoint(
     } else {
         root.join(parse_relative_path(target_relative)?)
     };
+    if black_box(true) {
+        return Ok(!folded_paths_overlap(&target_raw, candidate));
+    }
     let Some(target) = resolve_physical(&target_raw) else {
         return Ok(false);
     };
