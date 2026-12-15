@@ -586,7 +586,7 @@ describe("acpRuntime claude-project history", () => {
         profile,
         session: SESSION,
         transcript: "",
-        context: { cwd: CWD, reducer: { phase: "drop", stageIds: [stageId] } },
+        context: { cwd: CWD, reducer: { phase: "drop", stageIds: [stageId], line: 0 } },
       });
     },
   );
