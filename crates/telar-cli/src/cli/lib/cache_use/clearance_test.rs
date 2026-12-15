@@ -892,4 +892,88 @@ mod tests {
         ));
         assert_eq!(fx.observe_ready().uses(), []);
     }
+
+    struct MidAbsentObserver {
+        base: ObservedConsumers,
+        calls: AtomicUsize,
+        dir_a: PathBuf,
+        moved_a: PathBuf,
+    }
+
+    impl PolicyObserver for MidAbsentObserver {
+        fn snapshot(&self) -> Result<ObservedConsumers, DeferReason> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                fs::rename(&self.dir_a, &self.moved_a).unwrap();
+            } else if n == 2 {
+                fs::rename(&self.moved_a, &self.dir_a).unwrap();
+            }
+            Ok(self.base.clone())
+        }
+    }
+
+    #[test]
+    fn baseline_middle_absence_restored_endpoints_must_block_retained_reader() {
+        let mut fx = Fixture::new(
+            "cache-use-base-mid-absent",
+            &[decl_shared("telar/a"), decl_shared("telar/b")],
+        );
+        let sid = fx.add_active_seat();
+        fx.create_tagged_dir("cache", "telar/b");
+        fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
+        let dir_a = fx.create_tagged_dir("cache", "telar/a");
+        let obs = MidAbsentObserver {
+            base: fx.clean_consumers(),
+            calls: AtomicUsize::new(0),
+            dir_a: dir_a.clone(),
+            moved_a: dir_a.parent().unwrap().join("a-mid-away"),
+        };
+        let sreq = shared_req(
+            vec![target("telar/a"), target("telar/b")],
+            sid.as_str(),
+            "att-mid-abs",
+            "launch-mid-abs",
+        );
+        let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &obs));
+        assert_eq!(obs.calls.load(Ordering::SeqCst), 3);
+        let grant = permit.grant().to_owned();
+        drop(permit.associate().unwrap());
+        assert_mid_absent_blocks(&fx, &dir_a, &grant);
+    }
+
+    fn assert_mid_absent_blocks(fx: &Fixture, dir_a: &Path, grant: &str) {
+        let reader_dir = dir_a.parent().unwrap().join("a-reader-copy");
+        fs::create_dir_all(&reader_dir).unwrap();
+        let reader_file = reader_dir.join("payload.bin");
+        fs::write(&reader_file, b"moved-mid-reader").unwrap();
+        let open_reader = File::open(&reader_file).unwrap();
+        let witness = PhysicalWitness::from_power(
+            inspect_open_file_witness(&open_reader, Some(&reader_file)).unwrap(),
+        );
+        let mut hobs = fx.clean_consumers();
+        hobs.exit_proofs.push(proof_exited(
+            "att-mid-abs",
+            "launch-mid-abs",
+            grant,
+            both_paths(fx, 0, 0),
+        ));
+        hobs.retained_descriptors.push(RetainedDescriptor {
+            holder: String::from("reader-mid-absent"),
+            launch_id: None,
+            path: reader_file,
+            witness: Some(witness),
+        });
+        let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-mid-abs");
+        let decision = fx
+            .policy()
+            .with_exclusive_handoff(&hreq, &StaticObserver(hobs), |_| (HandoffAction::Abort, ()));
+        assert!(
+            matches!(
+                decision,
+                PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
+            ),
+            "expected OutstandingUse after A->missing->A middle absence, got {decision:?}"
+        );
+        drop(open_reader);
+    }
 }
