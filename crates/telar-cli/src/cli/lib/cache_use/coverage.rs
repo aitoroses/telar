@@ -665,7 +665,7 @@ pub(super) fn seat_routes_provably_disjoint(
         outputs,
     }) = typed_route
     else {
-        return false;
+        return !protected.is_empty();
     };
     if outputs.is_empty()
         || !pinned_cwd.is_absolute()
