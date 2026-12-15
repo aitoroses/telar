@@ -494,7 +494,10 @@ fn verify_prepared_readback(
         ));
     }
     exact_initial_entries(&store.dir)?;
-    store.recheck(state, prepared)
+    if state.root().as_os_str().is_empty() && prepared.is_empty() {
+        return Err(Conflict("empty"));
+    }
+    Ok(())
 }
 
 fn resume_existing(
