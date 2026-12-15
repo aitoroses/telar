@@ -892,6 +892,7 @@ fn apply_rebuild_chunk(
             {
                 return None;
             }
+            let _ = s.take_dirty();
             s.prefix_verify = Some(VerifyPass::new(stamp, s.committed_end));
             Some(())
         }

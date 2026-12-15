@@ -396,9 +396,13 @@ impl Stream {
                 if !existing.reset_for_stamp(cur, self.committed_end) {
                     return VerifyOutcome::Failed;
                 }
+                let _ = self.take_dirty();
                 existing
             }
-            None => VerifyPass::new(cur, self.committed_end),
+            None => {
+                let _ = self.take_dirty();
+                VerifyPass::new(cur, self.committed_end)
+            }
         };
         match pass.step(
             &self.at,
@@ -728,6 +732,7 @@ impl Stream {
             return None;
         }
         if self.committed_end > 0 {
+            let _ = self.take_dirty();
             self.prefix_verify = Some(VerifyPass::new(stamp, self.committed_end));
         } else {
             self.adopt_verified_stamp(stamp);
