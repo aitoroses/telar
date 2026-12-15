@@ -13,6 +13,7 @@ pub(super) mod tests {
     use serde_json::{Value, json};
     use std::fs::{self, OpenOptions};
     use std::io::Write;
+    use std::panic::catch_unwind;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use telar_core::world::{ManualClock, TimestampMs};
@@ -359,5 +360,63 @@ pub(super) mod tests {
         let (after, _) = hist.metrics_snapshot();
         assert_eq!(ups.len(), 0);
         assert!(after.read_bytes.saturating_sub(before.read_bytes) <= TURN_CAP);
+    }
+
+    type RedCase = (&'static str, fn());
+
+    fn run_red_case(name: &str, f: fn()) -> String {
+        match catch_unwind(f) {
+            Ok(()) => format!("PASS:{name}"),
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("panic");
+                format!("FAIL:{name}: {msg}")
+            }
+        }
+    }
+
+    #[test]
+    fn aaa_history_bridge_red_matrix() {
+        use super::super::conversation_bridge_progress_test::tests as prog;
+        use super::super::conversation_bridge_wire_test::tests as wire;
+        let cases: [RedCase; 8] = [
+            (
+                "wire",
+                wire::history_bridge_wire_lone_surrogates_and_escaping_stay_bounded,
+            ),
+            (
+                "final_more_864",
+                prog::history_bridge_final_more_864_interval_and_adjacent_lengths,
+            ),
+            (
+                "final_more_392k",
+                prog::history_bridge_final_more_392644_spilled_row_and_sibling_progress,
+            ),
+            (
+                "cleanup_513",
+                prog::history_bridge_cleanup_64_rejected_513_block_stages_and_live_peer,
+            ),
+            (
+                "digest_60k",
+                wire::history_bridge_digest_rejected_60000_byte_reduction_metered_at_source,
+            ),
+            (
+                "replacement_capture",
+                history_replacement_capture_registration_to_eof_fixture_derived,
+            ),
+            (
+                "idle_poll",
+                history_idle_poll_delayed_dirty_after_900k_tail_and_has_pending_work,
+            ),
+            (
+                "turn_budget_obs",
+                wire::history_bridge_turn_budget_observer_survives_failed_and_rejected_calls,
+            ),
+        ];
+        let lines: Vec<String> = cases.into_iter().map(|(n, f)| run_red_case(n, f)).collect();
+        panic!("RED_BASELINE_MATRIX:\n{}", lines.join("\n"));
     }
 }

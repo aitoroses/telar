@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::conversation_budget::observe;
     use super::super::conversation_endpoint::ConversationEndpoint;
     use super::super::conversation_history::{NativeHistory, Routes, set_test_route};
@@ -11,7 +11,6 @@ mod tests {
     use super::super::js_transport::JsTransport;
     use serde_json::{Value, json};
     use std::fs;
-    use std::panic::catch_unwind;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
@@ -164,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn history_bridge_wire_lone_surrogates_and_escaping_stay_bounded() {
+    pub(in super::super) fn history_bridge_wire_lone_surrogates_and_escaping_stay_bounded() {
         let bad = lone_surrogate_row(100);
         let sib = format!("{}\n", user_line("s2", "__CWD__", "s2-0", "sib-ok"));
         let mut h = open_wire_harness("hb-wire-surr", &bad, &sib);
@@ -239,7 +238,8 @@ mod tests {
     }
 
     #[test]
-    fn history_bridge_digest_rejected_60000_byte_reduction_metered_at_source() {
+    pub(in super::super) fn history_bridge_digest_rejected_60000_byte_reduction_metered_at_source()
+    {
         let rows = unindexed_assistant_pair();
         let sib = format!("{}\n", user_line("s2", "__CWD__", "s2-0", "sib"));
         let mut h = open_wire_harness("hb-digest-60k", &rows, &sib);
@@ -274,7 +274,8 @@ mod tests {
     }
 
     #[test]
-    fn history_bridge_turn_budget_observer_survives_failed_and_rejected_calls() {
+    pub(in super::super) fn history_bridge_turn_budget_observer_survives_failed_and_rejected_calls()
+    {
         let src = r#"
 export const declare = { type: "declare", v: 1, name: "probe", capabilities: [], opens: [], fills: ["probe:fail"], wraps: [] };
 export function call(f) {
@@ -302,63 +303,5 @@ export function call(f) {
             obs.bridge_resp > 0,
             "failed/thrown call must record error/reply bytes in observer, got 0"
         );
-    }
-
-    type RedCase = (&'static str, fn());
-
-    fn run_red_case(name: &str, f: fn()) -> String {
-        match catch_unwind(f) {
-            Ok(()) => format!("PASS:{name}"),
-            Err(payload) => {
-                let msg = payload
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| payload.downcast_ref::<&str>().copied())
-                    .unwrap_or("panic");
-                format!("FAIL:{name}: {msg}")
-            }
-        }
-    }
-
-    #[test]
-    fn aaa_history_bridge_red_matrix() {
-        use super::super::conversation_bridge_capture_test::tests as cap;
-        use super::super::conversation_bridge_progress_test::tests as prog;
-        let cases: [RedCase; 8] = [
-            (
-                "wire",
-                history_bridge_wire_lone_surrogates_and_escaping_stay_bounded,
-            ),
-            (
-                "final_more_864",
-                prog::history_bridge_final_more_864_interval_and_adjacent_lengths,
-            ),
-            (
-                "final_more_392k",
-                prog::history_bridge_final_more_392644_spilled_row_and_sibling_progress,
-            ),
-            (
-                "cleanup_513",
-                prog::history_bridge_cleanup_64_rejected_513_block_stages_and_live_peer,
-            ),
-            (
-                "digest_60k",
-                history_bridge_digest_rejected_60000_byte_reduction_metered_at_source,
-            ),
-            (
-                "replacement_capture",
-                cap::history_replacement_capture_registration_to_eof_fixture_derived,
-            ),
-            (
-                "idle_poll",
-                cap::history_idle_poll_delayed_dirty_after_900k_tail_and_has_pending_work,
-            ),
-            (
-                "turn_budget_obs",
-                history_bridge_turn_budget_observer_survives_failed_and_rejected_calls,
-            ),
-        ];
-        let lines: Vec<String> = cases.into_iter().map(|(n, f)| run_red_case(n, f)).collect();
-        panic!("RED_BASELINE_MATRIX:\n{}", lines.join("\n"));
     }
 }
