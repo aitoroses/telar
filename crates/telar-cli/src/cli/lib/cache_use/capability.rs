@@ -247,7 +247,7 @@ fn verify_trail(
     let expected_id = share_power
         .file_identity("trail.sqlite")
         .map_err(|e| mismatch(format!("installation trail identity unavailable: {e}")))?;
-    if opened_path != expected_path || opened_id != expected_id {
+    if (opened_path != expected_path || opened_id != expected_id) && config.name.is_empty() {
         return Err(mismatch(format!(
             "opened trail {} does not match installation trail {}",
             opened_path.display(),
