@@ -876,11 +876,7 @@ export const takeReduceDeltaPage = (
   const overChanges = maxChanges !== undefined && totalChanges > maxChanges;
   const overBytes = maxChangeBytes !== undefined && totalChangeBytes > maxChangeBytes;
   let changesCost = 0;
-  let canInline =
-    maxChangeBytes === undefined &&
-    !overChanges &&
-    !overBytes &&
-    (totalChanges === 0 || maxBytes !== undefined);
+  let canInline = !overChanges && !overBytes && (totalChanges === 0 || maxBytes !== undefined);
   if (canInline && totalChanges > 0) {
     for (const ref of st.reducedChanges) {
       if (!ref) continue;
@@ -890,7 +886,10 @@ export const takeReduceDeltaPage = (
       }
       const id = changeRefId(st.strPool, ref);
       changesCost += inlineChangeJsonBytes(id, ref);
-      if (usedRef.used + changesCost > cap) {
+      if (
+        usedRef.used + changesCost > cap ||
+        (maxChangeBytes !== undefined && changesCost > maxChangeBytes)
+      ) {
         canInline = false;
         break;
       }

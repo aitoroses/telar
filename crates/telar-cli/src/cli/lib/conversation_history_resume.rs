@@ -789,7 +789,11 @@ fn step_resume_suffix(
             let limits = ReduceLimits {
                 item_max_changes: None,
                 max_changes: MAX_LOG.saturating_sub(used_log),
-                max_change_bytes: PAGE_BYTES,
+                max_change_bytes: r.env.as_ref().map_or(0, |env| {
+                    env.max_body_len(u64::MAX, PageEnd::Complete)
+                        .saturating_sub(r.delta_total_bytes)
+                        .saturating_sub(r.delta_encoded.len())
+                }),
             };
             let pass = ChunkReducerPass::new(
                 *cl,
