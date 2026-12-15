@@ -16,6 +16,7 @@ use core::time::Duration;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -23,6 +24,7 @@ use telar_core::case::Engine;
 use telar_core::protocol::CaseId;
 use telar_core::seat::SeatId;
 use telar_core::world::ManualClock;
+use telar_powers::files::FileIdentity;
 use telar_powers::process::{
     CallDeadline, GroupExit, LiveGroup, Monotonic, StdioRequest, Stopwatch, is_pgid_gone,
 };
@@ -216,6 +218,13 @@ pub(super) enum NewTurns {
     Hold,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PoolOwner {
+    instance: String,
+    state_root: PathBuf,
+    state_ident: FileIdentity,
+}
+
 pub(super) struct TurnPool {
     turns: BTreeMap<String, InFlight>,
     idle: BTreeMap<String, IdleAdapter>,
@@ -227,6 +236,7 @@ pub(super) struct TurnPool {
     new_turns: NewTurns,
     mode: HostMode,
     time: Arc<dyn Monotonic>,
+    owner: Option<PoolOwner>,
 }
 
 impl Default for TurnPool {
@@ -243,11 +253,49 @@ impl Default for TurnPool {
             new_turns: NewTurns::Start,
             mode: HostMode::Loop,
             time: Arc::new(Stopwatch::start()),
+            owner: None,
         }
     }
 }
 
 impl TurnPool {
+    pub(super) fn for_home(home: &InstallationHome) -> Result<Self, String> {
+        let state_power = home.state_files()?;
+        let state_root = state_power
+            .real_path("")
+            .map_err(|e| format!("HOME_ERROR: {e}"))?;
+        let state_ident = state_power
+            .file_identity("")
+            .map_err(|e| format!("HOME_ERROR: {e}"))?;
+        Ok(Self {
+            owner: Some(PoolOwner {
+                instance: home.name.clone(),
+                state_root,
+                state_ident,
+            }),
+            ..Self::default()
+        })
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
+        )
+    )]
+    pub(super) fn matches_home(
+        &self,
+        instance: &str,
+        state_root: &Path,
+        state_ident: FileIdentity,
+    ) -> bool {
+        self.owner.as_ref().is_some_and(|owner| {
+            owner.instance == instance
+                && owner.state_root == state_root
+                && owner.state_ident == state_ident
+        })
+    }
     pub(super) fn start(
         &mut self,
         meta: TurnMeta,

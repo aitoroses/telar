@@ -5,18 +5,18 @@ mod tests {
     use super::super::super::turn_pool::TurnPool;
     use super::super::super::{default_evaluators, default_validators};
     use super::super::fixture_test::fixture::{
-        Fixture, clean_consumers, decl_shared, expect_admitted, handoff_req, observe_count,
-        shared_req, target,
+        Fixture, decl_shared, expect_admitted, handoff_req, observe_count, shared_req, target,
     };
     use super::super::guard::ActivePathToken;
     use super::super::{
-        CachePolicy, DeferReason, DenyReason, HandoffAction, ObservedConsumers, PendingResolution,
-        PolicyAnchor, PolicyContext, PolicyDecision, PolicyObserver, PolicyOutcome, PolicyStore,
-        SharedUsePermit, StaticObserver,
+        AssociatedUsePermit, CachePolicy, CheckedInstallation, DeferReason, DenyReason,
+        HandoffAction, ObservedConsumers, PendingResolution, PolicyDecision, PolicyObserver,
+        ReservedUsePermit, StaticObserver,
     };
     use core::marker::PhantomData;
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
     use std::thread;
     use telar_core::case::Engine;
@@ -25,6 +25,17 @@ mod tests {
     use telar_store::sqlite::SqliteTrailStore;
 
     type SyncBarriers = (Arc<Barrier>, Arc<Barrier>, Arc<Barrier>);
+
+    fn reopen_raw_reservations(fx: &Fixture) -> Reservations {
+        let excl = super::super::store::load_under_exclusion(
+            &CheckedInstallation::new(&fx.home, &fx.config, &fx.engine, &fx.pool).unwrap(),
+        )
+        .unwrap();
+        let (_, super::super::store::LoadedEnrollment::Ready(ready)) = excl.into_parts() else {
+            panic!("expected Ready store");
+        };
+        ready.reservations
+    }
 
     #[test]
     fn seat_guard_ordering_and_out_of_order_or_under_path_refused() {
@@ -36,32 +47,32 @@ mod tests {
         let s2 = fx.add_active_seat();
         fx.create_tagged_dir("cache", "telar/shared");
         fx.create_tagged_dir("cache", "telar/other");
-        let (res, _anchor) = fx.enroll_clean(&[target("telar/shared"), target("telar/other")]);
+        fx.enroll_clean(&[target("telar/shared"), target("telar/other")]);
 
-        let mut obs = clean_consumers();
+        let mut obs = fx.clean_consumers();
         obs.extra_route_seats.insert(s2.as_str().to_owned());
         obs.extra_route_seats.insert(s1.as_str().to_owned());
         let hreq = handoff_req(vec![target("telar/shared")], "op-order");
 
         let held_s2 = guard_seat(&fx.home, s2.as_str()).unwrap();
         assert!(matches!(
-            fx.policy(Some(&res)).with_exclusive_handoff(
-                &hreq,
-                &StaticObserver(obs.clone()),
-                |_| (HandoffAction::Abort, ())
-            ),
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &StaticObserver(obs.clone()), |_| (
+                    HandoffAction::Abort,
+                    ()
+                )),
             PolicyDecision::Denied(DenyReason::OutOfOrderSeatLock(_))
         ));
         drop(held_s2);
 
-        let nested = expect_admitted(fx.policy(Some(&res)).with_exclusive_handoff(
+        let nested = expect_admitted(fx.policy().with_exclusive_handoff(
             &hreq,
             &StaticObserver(obs),
             |_scope| {
                 let nreq = shared_req(vec![target("telar/other")], s1.as_str(), "att-n", "l-n");
                 let inner = fx
-                    .policy(Some(&res))
-                    .try_shared_use(&nreq, &StaticObserver(clean_consumers()));
+                    .policy()
+                    .try_shared_use(&nreq, &StaticObserver(fx.clean_consumers()));
                 (HandoffAction::Abort, inner)
             },
         ));
@@ -77,8 +88,8 @@ mod tests {
         let s1 = fx.add_active_seat();
         let s2 = fx.add_active_seat();
         fx.create_tagged_dir("cache", "telar/shared");
-        let (res, _anchor) = fx.enroll_clean(&[target("telar/shared")]);
-        let rev_before = res.reservations().observe().unwrap().revision();
+        fx.enroll_clean(&[target("telar/shared")]);
+        let rev_before = fx.observe_ready().revision();
 
         let state_dir = fx.home.state_dir.clone();
         let s2_name = s2.as_str().to_owned();
@@ -92,12 +103,12 @@ mod tests {
         });
         locked.wait();
 
-        let mut obs = clean_consumers();
+        let mut obs = fx.clean_consumers();
         obs.extra_route_seats.insert(s2.as_str().to_owned());
         obs.extra_route_seats.insert(s1.as_str().to_owned());
         let hreq = handoff_req(vec![target("telar/shared")], "op-seat-busy");
         assert!(matches!(
-            fx.policy(Some(&res)).with_exclusive_handoff(
+            fx.policy().with_exclusive_handoff(
                 &hreq,
                 &StaticObserver(obs),
                 |_| (HandoffAction::Abort, ())
@@ -108,7 +119,7 @@ mod tests {
             &fx.home.state_dir,
             s1.as_str()
         ));
-        assert_eq!(res.reservations().observe().unwrap().revision(), rev_before);
+        assert_eq!(fx.observe_ready().revision(), rev_before);
 
         release.wait();
         holder.join().unwrap();
@@ -119,13 +130,14 @@ mod tests {
         let mut fx = Fixture::new("cache-use-path-contention", &[decl_shared("telar/shared")]);
         let s1 = fx.add_active_seat();
         fx.create_tagged_dir("cache", "telar/shared");
-        let (res, _anchor) = fx.enroll_clean(&[target("telar/shared")]);
+        fx.enroll_clean(&[target("telar/shared")]);
+        let raw_res = reopen_raw_reservations(&fx);
 
         let (locked, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
         let holder = spawn_path_holder(
-            res.reservations().clone(),
-            fx.roots.granted.join("cache"),
-            fx.declarations[0].key(),
+            raw_res,
+            fx.granted_dir().join("cache"),
+            fx.config.disposable_caches[0].key(),
             s1.as_str().to_owned(),
             (Arc::clone(&locked), Arc::clone(&release)),
         );
@@ -133,9 +145,9 @@ mod tests {
 
         let hreq = handoff_req(vec![target("telar/shared")], "op-path-busy");
         assert!(matches!(
-            fx.policy(Some(&res)).with_exclusive_handoff(
+            fx.policy().with_exclusive_handoff(
                 &hreq,
-                &StaticObserver(clean_consumers()),
+                &StaticObserver(fx.clean_consumers()),
                 |_| (HandoffAction::Abort, ())
             ),
             PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
@@ -149,9 +161,9 @@ mod tests {
         holder.join().unwrap();
 
         assert!(matches!(
-            fx.policy(Some(&res)).with_exclusive_handoff(
+            fx.policy().with_exclusive_handoff(
                 &hreq,
-                &StaticObserver(clean_consumers()),
+                &StaticObserver(fx.clean_consumers()),
                 |_| (HandoffAction::Abort, ())
             ),
             PolicyDecision::Admitted(())
@@ -164,35 +176,36 @@ mod tests {
         let s1 = fx.add_active_seat();
         let s2 = fx.add_active_seat();
         fx.create_tagged_dir("cache", "telar/shared");
-        let (res, _anchor) = fx.enroll_clean(&[target("telar/shared")]);
+        fx.enroll_clean(&[target("telar/shared")]);
+        let base = fx.clean_consumers();
 
         let c_pre = AtomicUsize::new(0);
-        let obs_pre = observe_count(|| bump_on(&c_pre, 1, s1.as_str(), s2.as_str()));
+        let obs_pre = observe_count(|| bump_on(&base, &c_pre, 1, s1.as_str(), s2.as_str()));
         let sreq = shared_req(vec![target("telar/shared")], s1.as_str(), "att-nu-1", "l-1");
         assert!(matches!(
-            fx.policy(Some(&res)).try_shared_use(&sreq, &obs_pre),
+            fx.policy().try_shared_use(&sreq, &obs_pre),
             PolicyDecision::Deferred(DeferReason::MembershipChanged(_))
         ));
-        assert_eq!(res.reservations().observe().unwrap().uses(), []);
+        assert_eq!(fx.observe_ready().uses(), []);
 
         let c_post = AtomicUsize::new(0);
-        let obs_post = observe_count(|| bump_on(&c_post, 2, s1.as_str(), s2.as_str()));
+        let obs_post = observe_count(|| bump_on(&base, &c_post, 2, s1.as_str(), s2.as_str()));
         let sreq2 = shared_req(vec![target("telar/shared")], s1.as_str(), "att-nu-2", "l-2");
         assert!(matches!(
-            fx.policy(Some(&res)).try_shared_use(&sreq2, &obs_post),
+            fx.policy().try_shared_use(&sreq2, &obs_post),
             PolicyDecision::Deferred(DeferReason::MembershipChanged(_))
         ));
-        assert_eq!(res.reservations().observe().unwrap().uses(), []);
+        assert_eq!(fx.observe_ready().uses(), []);
 
         let c_hand = AtomicUsize::new(0);
-        let obs_hand = observe_count(|| bump_on(&c_hand, 2, s1.as_str(), s2.as_str()));
+        let obs_hand = observe_count(|| bump_on(&base, &c_hand, 2, s1.as_str(), s2.as_str()));
         let hreq = handoff_req(vec![target("telar/shared")], "op-handoff-nu");
         assert!(matches!(
-            fx.policy(Some(&res))
+            fx.policy()
                 .with_exclusive_handoff(&hreq, &obs_hand, |_| (HandoffAction::Transfer, ())),
             PolicyDecision::Deferred(DeferReason::MembershipChanged(_))
         ));
-        assert_eq!(res.reservations().observe().unwrap().pending(), []);
+        assert_eq!(fx.observe_ready().pending(), []);
     }
 
     #[test]
@@ -200,15 +213,15 @@ mod tests {
         let mut fx = Fixture::new("cache-use-ambiguous-bind", &[decl_shared("telar/shared")]);
         let s1 = fx.add_active_seat();
         fx.create_tagged_dir("cache", "telar/shared");
-        let (res, _anchor) = fx.enroll_clean(&[target("telar/shared")]);
-        let out = files_for_dir(&fx.roots.granted.join("cache")).unwrap();
+        fx.enroll_clean(&[target("telar/shared")]);
+        let res = reopen_raw_reservations(&fx);
+        let out = files_for_dir(&fx.granted_dir().join("cache")).unwrap();
         let set = vec![Reserve {
             out,
-            key: fx.declarations[0].key(),
+            key: fx.config.disposable_caches[0].key(),
             relative: String::from("telar/shared"),
         }];
         let unresolved = res
-            .reservations()
             .try_use(
                 &set,
                 &Attempt {
@@ -222,27 +235,26 @@ mod tests {
 
         let hreq = handoff_req(vec![target("telar/shared")], "op-unres");
         assert!(matches!(
-            fx.policy(Some(&res)).with_exclusive_handoff(
+            fx.policy().with_exclusive_handoff(
                 &hreq,
-                &StaticObserver(clean_consumers()),
+                &StaticObserver(fx.clean_consumers()),
                 |_| (HandoffAction::Abort, ())
             ),
             PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
         ));
-        let seen = res.reservations().observe().unwrap();
-        res.reservations().clear(&seen, "att-unresolved").unwrap();
+        let seen = res.observe().unwrap();
+        res.clear(&seen, "att-unresolved").unwrap();
         assert_ambiguous_binding_preserved(&fx, &res, &set, s1.as_str(), &hreq);
     }
 
     fn assert_ambiguous_binding_preserved(
         fx: &Fixture,
-        res: &PolicyStore,
+        res: &Reservations,
         items: &[Reserve],
         seat: &str,
         hreq: &super::super::HandoffRequest,
     ) {
         let ambig = res
-            .reservations()
             .try_use(
                 items,
                 &Attempt {
@@ -256,14 +268,14 @@ mod tests {
         drop(ambig);
 
         assert!(matches!(
-            fx.policy(Some(res)).with_exclusive_handoff(
-                hreq,
-                &StaticObserver(clean_consumers()),
-                |_| (HandoffAction::Abort, ())
-            ),
+            fx.policy()
+                .with_exclusive_handoff(hreq, &StaticObserver(fx.clean_consumers()), |_| (
+                    HandoffAction::Abort,
+                    ()
+                )),
             PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
         ));
-        assert_eq!(res.reservations().observe().unwrap().uses().len(), 1);
+        assert_eq!(fx.observe_ready().uses().len(), 1);
     }
 
     #[test]
@@ -271,48 +283,76 @@ mod tests {
         let mut fx = Fixture::new("cache-use-pending-handoff", &[decl_shared("telar/shared")]);
         let s1 = fx.add_active_seat();
         fx.create_tagged_dir("cache", "telar/shared");
-        let (res, _anchor) = fx.enroll_clean(&[target("telar/shared")]);
-        let obs = StaticObserver(clean_consumers());
+        fx.enroll_clean(&[target("telar/shared")]);
+        let obs = StaticObserver(fx.clean_consumers());
 
         let hreq = handoff_req(vec![target("telar/shared")], "op-pending-1");
         assert!(matches!(
-            fx.policy(Some(&res))
+            fx.policy()
                 .with_exclusive_handoff(&hreq, &obs, |_| (HandoffAction::LeavePending, ())),
             PolicyDecision::Admitted(())
         ));
-        let grant = res.reservations().observe().unwrap().pending()[0]
-            .grant
-            .clone();
+        let pending = fx.observe_ready().pending()[0].clone();
+        let grant = pending.grant.clone();
+        let gens: BTreeMap<(String, String), u64> = pending
+            .paths
+            .iter()
+            .map(|p| ((p.root.clone(), p.relative.clone()), p.generation))
+            .collect();
 
         let sreq = shared_req(vec![target("telar/shared")], s1.as_str(), "att-p", "l-p");
         assert!(matches!(
-            fx.policy(Some(&res)).try_shared_use(&sreq, &obs),
+            fx.policy().try_shared_use(&sreq, &obs),
             PolicyDecision::Deferred(DeferReason::PendingHandoff(_))
         ));
-        let kept = expect_admitted(fx.policy(Some(&res)).reconcile(&[], &obs));
+        let kept = expect_admitted(fx.policy().reconcile(&[], &obs));
         assert_eq!(kept.pending().len(), 1);
+        assert_pending_resolution_checks(&fx, &sreq, &grant, gens);
+    }
 
-        let mut wrong = clean_consumers();
-        wrong.pending_resolutions.push(PendingResolution {
+    fn assert_pending_resolution_checks(
+        fx: &Fixture,
+        sreq: &super::super::SharedUseRequest,
+        grant: &str,
+        gens: BTreeMap<(String, String), u64>,
+    ) {
+        let obs = StaticObserver(fx.clean_consumers());
+        let mut wrong_grant = fx.clean_consumers();
+        wrong_grant.pending_resolutions.push(PendingResolution {
             operation: String::from("op-pending-1"),
             grant: String::from("stale-grant"),
+            generations: gens.clone(),
             outcome: Outcome::Aborted,
         });
         assert!(matches!(
-            fx.policy(Some(&res)).reconcile(&[], &StaticObserver(wrong)),
+            fx.policy().reconcile(&[], &StaticObserver(wrong_grant)),
             PolicyDecision::Deferred(DeferReason::StaleObservation(_))
         ));
-
-        let mut exact = clean_consumers();
-        exact.pending_resolutions.push(PendingResolution {
+        let mut wrong_gen = fx.clean_consumers();
+        wrong_gen.pending_resolutions.push(PendingResolution {
             operation: String::from("op-pending-1"),
-            grant,
+            grant: grant.to_owned(),
+            generations: BTreeMap::from([(
+                (fx.root_str("cache"), String::from("telar/shared")),
+                99,
+            )]),
             outcome: Outcome::Aborted,
         });
-        let done = expect_admitted(fx.policy(Some(&res)).reconcile(&[], &StaticObserver(exact)));
+        assert!(matches!(
+            fx.policy().reconcile(&[], &StaticObserver(wrong_gen)),
+            PolicyDecision::Deferred(DeferReason::StaleObservation(_))
+        ));
+        let mut exact = fx.clean_consumers();
+        exact.pending_resolutions.push(PendingResolution {
+            operation: String::from("op-pending-1"),
+            grant: grant.to_owned(),
+            generations: gens,
+            outcome: Outcome::Aborted,
+        });
+        let done = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(exact)));
         assert_eq!(done.pending(), []);
-        expect_admitted(fx.policy(Some(&res)).try_shared_use(&sreq, &obs))
-            .finish(&res)
+        expect_admitted(fx.policy().try_shared_use(sreq, &obs))
+            .cancel_before_exposure()
             .unwrap();
     }
 
@@ -351,9 +391,15 @@ mod tests {
         })
     }
 
-    fn bump_on(counter: &AtomicUsize, at: usize, s1: &str, s2: &str) -> ObservedConsumers {
+    fn bump_on(
+        base: &ObservedConsumers,
+        counter: &AtomicUsize,
+        at: usize,
+        s1: &str,
+        s2: &str,
+    ) -> ObservedConsumers {
         let n = counter.fetch_add(1, Ordering::SeqCst);
-        let mut c = clean_consumers();
+        let mut c = base.clone();
         c.extra_route_seats.insert(s1.to_owned());
         if n >= at {
             c.revision = 1;
@@ -371,13 +417,14 @@ mod tests {
         let s1 = fx.add_active_seat();
         fx.create_tagged_dir("cache", "telar/shared");
         fx.create_tagged_dir("cache", "telar/other");
-        let (res, _anchor) = fx.enroll_clean(&[target("telar/shared"), target("telar/other")]);
-        let other_key = fx.declarations[1].key();
+        fx.enroll_clean(&[target("telar/shared"), target("telar/other")]);
+        let other_key = fx.config.disposable_caches[1].key();
+        let raw_res = reopen_raw_reservations(&fx);
 
         let obs_shared = make_intervening_observer(
-            res.reservations().clone(),
-            fx.roots.granted.join("cache"),
-            other_key,
+            fx.clean_consumers(),
+            raw_res,
+            (fx.granted_dir().join("cache"), other_key),
             2,
             "att-intervene-s",
         );
@@ -388,10 +435,10 @@ mod tests {
             "l-raced-s",
         );
         assert!(matches!(
-            fx.policy(Some(&res)).try_shared_use(&sreq, &obs_shared),
+            fx.policy().try_shared_use(&sreq, &obs_shared),
             PolicyDecision::Deferred(DeferReason::StaleObservation(_))
         ));
-        assert_eq!(res.reservations().observe().unwrap().uses(), []);
+        assert_eq!(fx.observe_ready().uses(), []);
     }
 
     #[test]
@@ -403,74 +450,28 @@ mod tests {
         let _s1 = fx.add_active_seat();
         fx.create_tagged_dir("cache", "telar/shared");
         fx.create_tagged_dir("cache", "telar/other");
-        let (res, _anchor) = fx.enroll_clean(&[target("telar/shared"), target("telar/other")]);
-        let other_key = fx.declarations[1].key();
+        fx.enroll_clean(&[target("telar/shared"), target("telar/other")]);
+        let other_key = fx.config.disposable_caches[1].key();
+        let raw_res = reopen_raw_reservations(&fx);
 
         let obs_handoff = make_intervening_observer(
-            res.reservations().clone(),
-            fx.roots.granted.join("cache"),
-            other_key,
+            fx.clean_consumers(),
+            raw_res,
+            (fx.granted_dir().join("cache"), other_key),
             2,
             "att-intervene-h",
         );
         let hreq = handoff_req(vec![target("telar/shared")], "op-raced-h");
         assert!(matches!(
-            fx.policy(Some(&res))
+            fx.policy()
                 .with_exclusive_handoff(&hreq, &obs_handoff, |_| (HandoffAction::Abort, ())),
             PolicyDecision::Deferred(DeferReason::StaleObservation(_))
         ));
-        assert_eq!(res.reservations().observe().unwrap().pending(), []);
-    }
-
-    #[test]
-    fn mismatched_installation_store_refused_at_policy_construction_before_callback() {
-        let mut fx_a = Fixture::new("cache-use-bound-store-a", &[decl_shared("telar/shared")]);
-        let fx_b = Fixture::new("cache-use-bound-store-b", &[decl_shared("telar/shared")]);
-        let sid_a = fx_a.add_active_seat();
-        fx_a.create_tagged_dir("cache", "telar/shared");
-        fx_b.create_tagged_dir("cache", "telar/shared");
-        let (store_a, _anchor_a) = fx_a.enroll_clean(&[target("telar/shared")]);
-        let (store_b, anchor_b) = fx_b.enroll_clean(&[target("telar/shared")]);
-        let obs = StaticObserver(clean_consumers());
-
-        let sreq = shared_req(
-            vec![target("telar/shared")],
-            sid_a.as_str(),
-            "att-live-a",
-            "l-live-a",
-        );
-        let permit_a = expect_admitted(fx_a.policy(Some(&store_a)).try_shared_use(&sreq, &obs));
-        permit_a.associate().unwrap();
-        drop(permit_a);
-
-        let rev_b_before = store_b.reservations().observe().unwrap().revision();
-        assert!(matches!(
-            fx_a.try_policy(Some(&store_b)),
-            Err(PolicyOutcome::Denied(DenyReason::StoreMismatch(_)))
-        ));
-        assert!(matches!(
-            fx_a.policy(None).reopen(&anchor_b),
-            Err(PolicyOutcome::Denied(DenyReason::StoreMismatch(_)))
-        ));
-        assert_eq!(
-            store_b.reservations().observe().unwrap().revision(),
-            rev_b_before
-        );
-
-        let called = AtomicBool::new(false);
-        let hreq = handoff_req(vec![target("telar/shared")], "op-a-still-blocked");
-        assert!(matches!(
-            fx_a.policy(Some(&store_a))
-                .with_exclusive_handoff(&hreq, &obs, |_| {
-                    called.store(true, Ordering::SeqCst);
-                    (HandoffAction::Abort, ())
-                }),
-            PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
-        ));
-        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(fx.observe_ready().pending(), []);
     }
 
     struct InterveningCommitObserver {
+        base: ObservedConsumers,
         calls: AtomicUsize,
         trigger_at: usize,
         res: Reservations,
@@ -490,18 +491,19 @@ mod tests {
                     self.attempt_id.clone(),
                 );
             }
-            Ok(clean_consumers())
+            Ok(self.base.clone())
         }
     }
 
     fn make_intervening_observer(
+        base: ObservedConsumers,
         res: Reservations,
-        cache_dir: PathBuf,
-        other_key: String,
+        (cache_dir, other_key): (PathBuf, String),
         trigger_at: usize,
         attempt_id: &str,
     ) -> InterveningCommitObserver {
         InterveningCommitObserver {
+            base,
             calls: AtomicUsize::new(0),
             trigger_at,
             res,
@@ -570,10 +572,12 @@ mod tests {
         }
         assert!(SendProbe::<String>(PhantomData).is_send());
         assert!(!(&SendProbe::<ActivePathToken>(PhantomData)).is_send());
-        assert!(!(&SendProbe::<SharedUsePermit>(PhantomData)).is_send());
+        assert!(!(&SendProbe::<ReservedUsePermit>(PhantomData)).is_send());
+        assert!(!(&SendProbe::<AssociatedUsePermit>(PhantomData)).is_send());
         assert!(SyncProbe::<String>(PhantomData).is_sync());
         assert!(!(&SyncProbe::<ActivePathToken>(PhantomData)).is_sync());
-        assert!(!(&SyncProbe::<SharedUsePermit>(PhantomData)).is_sync());
+        assert!(!(&SyncProbe::<ReservedUsePermit>(PhantomData)).is_sync());
+        assert!(!(&SyncProbe::<AssociatedUsePermit>(PhantomData)).is_sync());
         assert_cross_thread_independent_release_and_reacquire();
     }
 
@@ -586,8 +590,8 @@ mod tests {
         let s2 = fx.add_active_seat();
         fx.create_tagged_dir("cache", "telar/shared");
         fx.create_tagged_dir("cache", "telar/other");
-        let (res, anchor) = fx.enroll_clean(&[target("telar/shared"), target("telar/other")]);
-        let obs = StaticObserver(clean_consumers());
+        fx.enroll_clean(&[target("telar/shared"), target("telar/other")]);
+        let obs = StaticObserver(fx.clean_consumers());
 
         let (b1, b2, b3) = (
             Arc::new(Barrier::new(2)),
@@ -595,7 +599,7 @@ mod tests {
             Arc::new(Barrier::new(2)),
         );
         let bg = spawn_thread_b_policy(
-            (&fx, anchor, s2.as_str().to_owned()),
+            (&fx, s2.as_str().to_owned()),
             (Arc::clone(&b1), Arc::clone(&b2), Arc::clone(&b3)),
         );
 
@@ -605,7 +609,7 @@ mod tests {
             "att-ct-a",
             "l-ct-a",
         );
-        let permit_a = expect_admitted(fx.policy(Some(&res)).try_shared_use(&sreq, &obs));
+        let permit_a = expect_admitted(fx.policy().try_shared_use(&sreq, &obs));
         let nested_req = shared_req(
             vec![target("telar/other")],
             s2.as_str(),
@@ -613,15 +617,15 @@ mod tests {
             "l-ct-n",
         );
         assert!(matches!(
-            fx.policy(Some(&res)).try_shared_use(&nested_req, &obs),
+            fx.policy().try_shared_use(&nested_req, &obs),
             PolicyDecision::Denied(DenyReason::SeatUnderPathForbidden(_))
         ));
         b1.wait();
         b2.wait();
-        permit_a.finish(&res).unwrap();
+        permit_a.cancel_before_exposure().unwrap();
         let hreq_a = handoff_req(vec![target("telar/shared")], "op-ct-a-reacquire");
         assert!(matches!(
-            fx.policy(Some(&res))
+            fx.policy()
                 .with_exclusive_handoff(&hreq_a, &obs, |_| (HandoffAction::Abort, ())),
             PolicyDecision::Admitted(())
         ));
@@ -646,36 +650,22 @@ mod tests {
     }
 
     fn spawn_thread_b_policy(
-        (fx, anchor, seat): (&Fixture, PolicyAnchor, String),
+        (fx, seat): (&Fixture, String),
         (b1, b2, b3): SyncBarriers,
     ) -> thread::JoinHandle<()> {
-        let (home_b, roots_b) = (fx.home.clone(), fx.roots.clone());
-        let (roster_b, seating_b) = (fx.roster.clone(), fx.seating.clone());
-        let (shared_b, decls_b) = (fx.shared_caches.clone(), fx.declarations.clone());
+        let home_b = fx.home.clone();
+        let config_b = fx.config.clone();
+        let base_obs = fx.clean_consumers();
         thread::spawn(move || {
             b1.wait();
             let engine = reopen_thread_b_engine(&home_b);
-            let pool = TurnPool::default();
-            let ctx = PolicyContext {
-                instance: "demo",
-                roster: &roster_b,
-                seating: &seating_b,
-                shared_caches: &shared_b,
-                declarations: &decls_b,
-                roots: &roots_b,
-                engine: &engine,
-                home: &home_b,
-                pool: &pool,
-            };
-            let res_b = CachePolicy::new(ctx, None)
-                .unwrap()
-                .reopen(&anchor)
-                .unwrap();
-            let policy = CachePolicy::new(ctx, Some(&res_b)).unwrap();
-            let obs = StaticObserver(clean_consumers());
+            let pool = TurnPool::for_home(&home_b).unwrap();
+            let inst = CheckedInstallation::new(&home_b, &config_b, &engine, &pool).unwrap();
+            let policy = CachePolicy::new(inst);
+            let obs = StaticObserver(base_obs);
             let other_req = shared_req(vec![target("telar/other")], &seat, "att-ct-b", "l-ct-b");
             expect_admitted(policy.try_shared_use(&other_req, &obs))
-                .finish(&res_b)
+                .cancel_before_exposure()
                 .unwrap();
             let hreq_other = handoff_req(vec![target("telar/other")], "op-ct-b-other");
             assert!(matches!(

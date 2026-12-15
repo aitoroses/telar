@@ -1,5 +1,6 @@
 use super::super::seat_state::{SeatGuard, guard_seat_in, held_seats_in, is_seat_busy};
-use super::coverage::{CoveragePlan, ResolvedTarget, UserStatus, check_route_union_paths};
+use super::coverage::{CoveragePlan, ResolvedTarget, UserStatus};
+use super::physical::PhysicalWitness;
 use super::reconcile::{check_route_union, generation_key, map_retire_defer};
 use super::{
     AttemptEvidence, BaselineStatus, DeferReason, DenyReason, HandoffAction, ObservedConsumers,
@@ -223,17 +224,20 @@ pub(super) fn verify_handoff_delta(
     Ok(mine.paths.clone())
 }
 
-pub(super) fn collect_path_keys(targets: &[ResolvedTarget]) -> BTreeMap<String, String> {
+pub(super) type PathKeysAndWitnesses =
+    (BTreeMap<String, String>, BTreeMap<String, PhysicalWitness>);
+
+pub(super) fn collect_path_keys_and_witnesses(targets: &[ResolvedTarget]) -> PathKeysAndWitnesses {
     let mut keys = BTreeMap::new();
+    let mut witnesses = BTreeMap::new();
     for target in targets {
         if let Some(root_str) = target.out_power.root().to_str() {
-            keys.insert(
-                generation_key(root_str, &target.relative),
-                target.key.clone(),
-            );
+            let gkey = generation_key(root_str, &target.relative);
+            keys.insert(gkey.clone(), target.key.clone());
+            witnesses.insert(gkey, target.witness.clone());
         }
     }
-    keys
+    (keys, witnesses)
 }
 
 pub(super) fn require_clean_baseline(consumers: &ObservedConsumers) -> Result<(), DenyReason> {
@@ -427,6 +431,5 @@ pub(super) fn check_shared_preconditions(
             )));
         }
     }
-    let target_paths = check_route_union_paths(&plan.targets);
-    check_route_union(&req.subject, &target_paths, all_uses)
+    check_route_union(&req.subject, &plan.targets, all_uses)
 }

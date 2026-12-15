@@ -186,11 +186,11 @@ impl HostSession {
         Self {
             dir,
             loaded,
+            turns: TurnPool::for_home(&home).unwrap_or_default(),
             home,
             opened: None,
             reports: SourceReports::default(),
             last_watch: None,
-            turns: TurnPool::default(),
             conversation: ConversationLink::default(),
             _lock: lock,
         }

@@ -25,6 +25,11 @@ impl FileIdentity {
         }
     }
 
+    #[must_use]
+    pub const fn parts(self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) const fn from_dev_ino(dev: u64, ino: u64) -> Self {
         Self { dev, ino }
@@ -75,18 +80,26 @@ pub(super) fn entry_identity(
 }
 
 pub(super) fn file_identity(root: &Path, relative: &str) -> Result<FileIdentity, FilesError> {
-    let path = root.join(parse_relative_path(relative)?);
+    let path = if relative.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(parse_relative_path(relative)?)
+    };
     fs::metadata(&path)
         .map(|meta| FileIdentity::of(&meta))
         .map_err(|err| missing_or_io(&err, relative))
 }
 
 pub(super) fn real_path(root: &Path, relative: &str) -> Result<PathBuf, FilesError> {
-    let path = root.join(parse_relative_path(relative)?);
+    let path = if relative.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(parse_relative_path(relative)?)
+    };
     fs::canonicalize(&path).map_err(|err| missing_or_io(&err, relative))
 }
 
-fn missing_or_io(err: &io::Error, relative: &str) -> FilesError {
+pub(super) fn missing_or_io(err: &io::Error, relative: &str) -> FilesError {
     if err.kind() == ErrorKind::NotFound {
         FilesError::NotFound {
             path: relative.to_owned(),
@@ -204,6 +217,101 @@ pub fn is_physically_disjoint(
     candidate: &Path,
 ) -> Result<bool, FilesError> {
     check_physically_disjoint(&files.root, target_relative, candidate)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeafLinkState {
+    SingleOrDir,
+    MultiLinkFile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathWitness {
+    pub resolved: PathBuf,
+    pub ancestors: BTreeSet<(u64, u64)>,
+    pub leaf: Option<(u64, u64)>,
+    pub link_state: LeafLinkState,
+    pub complete_ancestry: bool,
+}
+
+pub fn inspect_path_witness(files: &FilesPower, relative: &str) -> Result<PathWitness, FilesError> {
+    let raw = if relative.is_empty() {
+        files.root.clone()
+    } else {
+        files.root.join(parse_relative_path(relative)?)
+    };
+    let Some(phys) = resolve_physical(&raw) else {
+        return Err(FilesError::Io {
+            message: format!("unable to resolve physical path {}", raw.display()),
+        });
+    };
+    Ok(physical_to_witness(phys))
+}
+
+#[must_use]
+pub fn inspect_absolute_witness(path: &Path) -> Option<PathWitness> {
+    if !path.is_absolute()
+        || path
+            .to_str()
+            .is_some_and(|s| s.is_empty() || s.chars().any(char::is_control))
+    {
+        return None;
+    }
+    resolve_physical(path).map(physical_to_witness)
+}
+
+pub fn inspect_open_file_witness(
+    file: &fs::File,
+    origin_path: Option<&Path>,
+) -> Result<PathWitness, FilesError> {
+    let meta = file.metadata().map_err(|err| io_err(&err))?;
+    let leaf = FileIdentity::of(&meta).parts();
+    let link_state = if meta.is_file() && meta.nlink() != 1 {
+        LeafLinkState::MultiLinkFile
+    } else {
+        LeafLinkState::SingleOrDir
+    };
+    let mut ancestors = BTreeSet::from([leaf]);
+    let mut resolved = PathBuf::new();
+    let complete_ancestry = if let Some(path) = origin_path
+        && let Some(phys) = resolve_physical(path)
+    {
+        ancestors.extend(phys.ids.iter().map(|id| id.parts()));
+        resolved = phys.resolved;
+        phys.self_id.map(FileIdentity::parts) == Some(leaf)
+    } else {
+        false
+    };
+    Ok(PathWitness {
+        resolved,
+        ancestors,
+        leaf: Some(leaf),
+        link_state,
+        complete_ancestry,
+    })
+}
+
+pub(super) fn sqlite_file_provenance(path: &Path) -> Result<(PathBuf, FileIdentity), FilesError> {
+    let canon = fs::canonicalize(path).map_err(|err| io_err(&err))?;
+    let meta = fs::metadata(&canon).map_err(|err| io_err(&err))?;
+    Ok((canon, FileIdentity::of(&meta)))
+}
+
+fn physical_to_witness(phys: PhysicalPath) -> PathWitness {
+    let ancestors = phys.ids.iter().map(|id| id.parts()).collect();
+    let leaf = phys.self_id.map(FileIdentity::parts);
+    let link_state = if phys.leaf_multi_link_file {
+        LeafLinkState::MultiLinkFile
+    } else {
+        LeafLinkState::SingleOrDir
+    };
+    PathWitness {
+        resolved: phys.resolved,
+        ancestors,
+        leaf,
+        link_state,
+        complete_ancestry: leaf.is_some(),
+    }
 }
 
 fn check_physically_disjoint(

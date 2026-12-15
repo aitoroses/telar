@@ -1,24 +1,29 @@
-use super::super::config::{SeatingConfig, SharedCacheConfig};
+use super::super::config::SeatingConfig;
 use super::super::disposable_caches::{DisposableCache, DisposableOwner};
 use super::super::files_bridge::{authorize_grantee_root, resolve_granted_root_readonly};
-use super::super::home::{InstallationHome, SEAT_ROOTS_DIR, SeatRunnerEntry};
-use super::contain::{
-    is_physically_contained, target_physically_disjoint, verify_target_physical_path,
+use super::super::home::{SEAT_ROOTS_DIR, SeatRunnerEntry};
+use super::capability::CheckedInstallation;
+use super::contain::{is_physically_contained, verify_target_physical_path};
+use super::physical::{
+    PhysicalWitness, compare_prospective_witnesses, compare_witness_to_open_object,
+    compare_witness_to_prospective_path, folded_path, witness_absolute, witness_target,
 };
+use super::reconcile::generation_key;
+use super::store::ENROLLMENT_DIR;
 use super::{
-    Confinement, DeferReason, DenyReason, Mediation, ObservedConsumers, PolicyOutcome,
-    PublisherParticipation, Subject, TargetSpec, WorkerOutput,
+    AttemptEvidence, Confinement, DeferReason, DenyReason, Mediation, ObservedConsumers,
+    PolicyOutcome, PublisherParticipation, PublisherState, RouteOutputSet, Subject, TargetSpec,
+    WorkerOutput,
 };
 use core::iter::once;
-use core::slice;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
-use telar_core::protocol::{ExactJson, FilesGrantMode, RosterSpec};
+use telar_core::protocol::{ExactJson, FilesGrantMode};
 use telar_core::seat::SeatId;
 use telar_powers::files::{Binding, FilesPower, Pending, Reserve, ReservedPath};
 use telar_std::host::WorldRoots;
 
-const RESERVED_STATE_DIRS: [&str; 7] = [
+const RESERVED_STATE_DIRS: [&str; 8] = [
     "reserve",
     "retire",
     "seats",
@@ -26,6 +31,7 @@ const RESERVED_STATE_DIRS: [&str; 7] = [
     "holds",
     "requests",
     "shared-caches",
+    ENROLLMENT_DIR,
 ];
 
 #[derive(Debug, Clone)]
@@ -38,6 +44,7 @@ pub(super) struct ResolvedTarget {
     pub owner_seat: Option<SeatId>,
     pub out_power: FilesPower,
     pub full_path: PathBuf,
+    pub witness: PhysicalWitness,
     pub expected_generation: Option<u64>,
 }
 
@@ -72,26 +79,17 @@ pub(super) struct CoveragePlan {
     pub seat_ids: BTreeSet<SeatId>,
     pub overlapping_uses: Vec<Binding>,
     pub overlapping_pending: Vec<Pending>,
-}
-
-pub(super) struct CoverageCtx<'a> {
-    pub roster: &'a RosterSpec,
-    pub seating: &'a SeatingConfig,
-    pub shared_caches: &'a BTreeMap<String, SharedCacheConfig>,
-    pub declarations: &'a [DisposableCache],
-    pub roots: &'a WorldRoots,
-    pub home: &'a InstallationHome,
-    pub consumers: &'a ObservedConsumers,
+    pub protected_witnesses: Vec<PhysicalWitness>,
 }
 
 pub(super) fn build_coverage(
-    ctx: &CoverageCtx<'_>,
+    inst: &CheckedInstallation<'_>,
+    consumers: &ObservedConsumers,
     specs: &[TargetSpec],
     worker_outputs: &[WorkerOutput],
-    uses: &[Binding],
-    pending: &[Pending],
+    (uses, pending): (&[Binding], &[Pending]),
 ) -> Result<CoveragePlan, PolicyOutcome> {
-    if let Some(reason) = &ctx.consumers.unknown_reach {
+    if let Some(reason) = &consumers.unknown_reach {
         return Err(PolicyOutcome::Denied(DenyReason::UnknownReach(
             reason.clone(),
         )));
@@ -101,35 +99,38 @@ pub(super) fn build_coverage(
             String::from("at least one concrete target path is required"),
         )));
     }
-    let targets = resolve_targets(ctx, specs)?;
-    check_host_overlaps(ctx, &targets)?;
+    let targets = resolve_targets(inst, specs)?;
+    check_host_overlaps(inst, &targets)?;
     verify_targets_physical(&targets)?;
-    check_grant_and_plugin_overlaps(ctx, &targets)?;
-    check_process_grants(ctx)?;
-    check_publishers(ctx, &targets)?;
-    check_worker_outputs(ctx.roots, &targets, worker_outputs)?;
-    check_seating_config_paths(ctx, &targets)?;
+    check_grant_and_plugin_overlaps(inst, consumers, &targets)?;
+    check_process_grants(inst, consumers)?;
+    check_publishers_denied(consumers, &targets)?;
+    check_worker_outputs(inst.roots(), &targets, worker_outputs)?;
+    check_seating_config_paths(inst, &targets)?;
     let (overlapping_uses, overlapping_pending) =
         join_durable_obligations(&targets, uses, pending)?;
+    let protected_witnesses =
+        collect_protected_witnesses(&targets, &overlapping_uses, &overlapping_pending);
     let mut plan = CoveragePlan {
         targets,
         consumers: Vec::new(),
         seat_ids: BTreeSet::new(),
         overlapping_uses,
         overlapping_pending,
+        protected_witnesses,
     };
-    collect_plan_seats_and_consumers(ctx, &mut plan)?;
+    collect_plan_seats_and_consumers(inst, consumers, &mut plan)?;
     Ok(plan)
 }
 
 fn resolve_targets(
-    ctx: &CoverageCtx<'_>,
+    inst: &CheckedInstallation<'_>,
     specs: &[TargetSpec],
 ) -> Result<Vec<ResolvedTarget>, PolicyOutcome> {
     let mut out = Vec::with_capacity(specs.len());
     let mut seen = BTreeSet::new();
     for spec in specs {
-        let resolved = resolve_one_target(ctx, spec)?;
+        let resolved = resolve_one_target(inst, spec)?;
         let folded = folded_path(&resolved.full_path);
         if !seen.insert(folded) {
             return Err(PolicyOutcome::Denied(DenyReason::InvalidTarget(format!(
@@ -141,7 +142,7 @@ fn resolve_targets(
     }
     for (i, a) in out.iter().enumerate() {
         for b in out.iter().skip(i.saturating_add(1)) {
-            if paths_overlap(&a.full_path, &b.full_path) {
+            if compare_prospective_witnesses(&a.witness, &b.witness).may_overlap() {
                 return Err(PolicyOutcome::Denied(DenyReason::InvalidTarget(format!(
                     "targets {} and {} overlap",
                     a.full_path.display(),
@@ -154,7 +155,7 @@ fn resolve_targets(
 }
 
 fn resolve_one_target(
-    ctx: &CoverageCtx<'_>,
+    inst: &CheckedInstallation<'_>,
     spec: &TargetSpec,
 ) -> Result<ResolvedTarget, PolicyOutcome> {
     if spec.root == "config" {
@@ -163,13 +164,13 @@ fn resolve_one_target(
         )));
     }
     let grant = authorize_grantee_root(
-        ctx.roster,
+        inst.roster(),
         &spec.grantee,
         &spec.root,
         FilesGrantMode::ReadWrite,
     )
     .map_err(|r| PolicyOutcome::Denied(DenyReason::UnauthorizedGrant(r.message().to_owned())))?;
-    let decl = match_declaration(ctx.declarations, spec)?;
+    let decl = match_declaration(inst.declarations(), spec)?;
     let owner_seat = match decl.owner() {
         DisposableOwner::Shared => None,
         DisposableOwner::EndedSeat => {
@@ -183,9 +184,10 @@ fn resolve_one_target(
             Some(seat)
         }
     };
-    let out_power = resolve_granted_root_readonly(ctx.roots, grant).map_err(|r| {
+    let out_power = resolve_granted_root_readonly(inst.roots(), grant).map_err(|r| {
         PolicyOutcome::Denied(DenyReason::UnauthorizedGrant(r.message().to_owned()))
     })?;
+    let witness = witness_target(&out_power, &spec.relative)?;
     let full_path = out_power.root().join(&spec.relative);
     Ok(ResolvedTarget {
         grantee: spec.grantee.clone(),
@@ -196,6 +198,7 @@ fn resolve_one_target(
         owner_seat,
         out_power,
         full_path,
+        witness,
         expected_generation: spec.expected_generation,
     })
 }
@@ -226,11 +229,11 @@ fn match_declaration<'a>(
     }) {
         return Ok(captured);
     }
-    let ended_decl = candidates
+    if let Some(decl) = candidates
         .iter()
         .copied()
-        .find(|d| d.owner() == DisposableOwner::EndedSeat);
-    if let Some(decl) = ended_decl {
+        .find(|d| d.owner() == DisposableOwner::EndedSeat)
+    {
         return Err(PolicyOutcome::Denied(DenyReason::InvalidSeatSpelling(
             format!(
                 "path {:?} does not match canonical seat template {:?}",
@@ -246,23 +249,23 @@ fn match_declaration<'a>(
 }
 
 fn check_host_overlaps(
-    ctx: &CoverageCtx<'_>,
+    inst: &CheckedInstallation<'_>,
     targets: &[ResolvedTarget],
 ) -> Result<(), PolicyOutcome> {
     let mut forbidden = vec![
-        ctx.roots.config.clone(),
-        ctx.roots.artifacts.clone(),
-        ctx.home.state_dir.join(SEAT_ROOTS_DIR),
+        inst.roots().config.clone(),
+        inst.roots().artifacts.clone(),
+        inst.home().state_dir.join(SEAT_ROOTS_DIR),
     ];
     for dir in RESERVED_STATE_DIRS {
-        forbidden.push(ctx.home.state_dir.join(dir));
+        forbidden.push(inst.home().state_dir.join(dir));
     }
-    for name in ctx.shared_caches.keys() {
-        forbidden.push(ctx.home.state_dir.join("shared-caches").join(name));
+    for name in inst.shared_caches().keys() {
+        forbidden.push(inst.home().state_dir.join("shared-caches").join(name));
     }
     for target in targets {
         for blocked in &forbidden {
-            if !target_physically_disjoint(target, blocked) {
+            if compare_witness_to_prospective_path(&target.witness, blocked).may_overlap() {
                 return Err(PolicyOutcome::Denied(DenyReason::UnmediatedHostOverlap(
                     format!(
                         "target {} overlaps protected host path {}",
@@ -277,20 +280,21 @@ fn check_host_overlaps(
 }
 
 fn check_grant_and_plugin_overlaps(
-    ctx: &CoverageCtx<'_>,
+    inst: &CheckedInstallation<'_>,
+    consumers: &ObservedConsumers,
     targets: &[ResolvedTarget],
 ) -> Result<(), PolicyOutcome> {
-    for (grantee, grants) in &ctx.roster.grants {
+    for (grantee, grants) in &inst.roster().grants {
         let roots = grants
             .files
             .iter()
             .map(|f| f.root.as_str())
             .chain(grants.roots.iter().map(|r| r.root.as_str()));
         for root in roots {
-            check_grant_root_overlap(ctx.roots, grantee, root, targets)?;
+            check_grant_root_overlap(inst.roots(), grantee, root, targets)?;
         }
     }
-    check_plugin_accesses(ctx, targets)
+    check_plugin_accesses(inst.roots(), consumers, targets)
 }
 
 fn check_grant_root_overlap(
@@ -302,7 +306,8 @@ fn check_grant_root_overlap(
     let root_path = granted_path(roots, root);
     let overlaps = targets.iter().any(|target| {
         let same_declaring = grantee == target.grantee && root == target.root_name;
-        !same_declaring && !target_physically_disjoint(target, &root_path)
+        !same_declaring
+            && compare_witness_to_prospective_path(&target.witness, &root_path).may_overlap()
     });
     if overlaps {
         return Err(PolicyOutcome::Denied(DenyReason::OverlappingFilesGrant {
@@ -314,16 +319,17 @@ fn check_grant_root_overlap(
 }
 
 fn check_plugin_accesses(
-    ctx: &CoverageCtx<'_>,
+    roots: &WorldRoots,
+    consumers: &ObservedConsumers,
     targets: &[ResolvedTarget],
 ) -> Result<(), PolicyOutcome> {
-    for plugin in &ctx.consumers.plugin_accesses {
+    for plugin in &consumers.plugin_accesses {
         if plugin.mediated == Mediation::Mediated {
             continue;
         }
-        let root_path = granted_path(ctx.roots, &plugin.root);
+        let root_path = granted_path(roots, &plugin.root);
         for target in targets {
-            if !target_physically_disjoint(target, &root_path) {
+            if compare_witness_to_prospective_path(&target.witness, &root_path).may_overlap() {
                 return Err(PolicyOutcome::Denied(DenyReason::OverlappingPluginAccess(
                     format!(
                         "unmediated plugin {} (grantee {}, root {}) overlaps {}",
@@ -339,11 +345,14 @@ fn check_plugin_accesses(
     Ok(())
 }
 
-fn check_process_grants(ctx: &CoverageCtx<'_>) -> Result<(), PolicyOutcome> {
-    if ctx.consumers.process_confinement == Confinement::ProvenConfined {
+fn check_process_grants(
+    inst: &CheckedInstallation<'_>,
+    consumers: &ObservedConsumers,
+) -> Result<(), PolicyOutcome> {
+    if consumers.process_confinement == Confinement::ProvenConfined {
         return Ok(());
     }
-    for (grantee, grants) in &ctx.roster.grants {
+    for (grantee, grants) in &inst.roster().grants {
         if let Some(proc) = grants.process.first() {
             return Err(PolicyOutcome::Denied(DenyReason::UnconfinedProcessAccess {
                 grantee: grantee.clone(),
@@ -354,19 +363,20 @@ fn check_process_grants(ctx: &CoverageCtx<'_>) -> Result<(), PolicyOutcome> {
     Ok(())
 }
 
-fn check_publishers(
-    ctx: &CoverageCtx<'_>,
+fn check_publishers_denied(
+    consumers: &ObservedConsumers,
     targets: &[ResolvedTarget],
 ) -> Result<(), PolicyOutcome> {
-    for pub_entry in &ctx.consumers.publishers {
+    for pub_entry in &consumers.publishers {
         if pub_entry.participation == PublisherParticipation::Participates {
             continue;
         }
         let touches = pub_entry.reachable_paths.is_empty()
-            || pub_entry
-                .reachable_paths
-                .iter()
-                .any(|p| targets.iter().any(|t| !target_physically_disjoint(t, p)));
+            || pub_entry.reachable_paths.iter().any(|p| {
+                targets
+                    .iter()
+                    .any(|t| compare_witness_to_prospective_path(&t.witness, p).may_overlap())
+            });
         if touches {
             return Err(PolicyOutcome::Denied(
                 DenyReason::NonParticipatingPublisher(pub_entry.id.clone()),
@@ -389,22 +399,41 @@ fn check_worker_outputs(
     worker_outputs: &[WorkerOutput],
 ) -> Result<(), PolicyOutcome> {
     for output in worker_outputs {
-        if !output.path.is_absolute() {
-            return Err(PolicyOutcome::Denied(DenyReason::UncoveredWorkerOutput(
-                format!("worker output {} is not an absolute path", output.label),
-            )));
-        }
-        if !any_physically_contained(roots, &output.path, targets)? {
+        let effective = resolve_worker_output_path(output, None).ok_or_else(|| {
+            PolicyOutcome::Denied(DenyReason::UncoveredWorkerOutput(format!(
+                "worker output {} has no authoritative absolute base",
+                output.label
+            )))
+        })?;
+        if !any_physically_contained(roots, &effective, targets)? {
             return Err(PolicyOutcome::Denied(DenyReason::UncoveredWorkerOutput(
                 format!(
                     "worker output {} ({}) lies outside physically proven coverage",
                     output.label,
-                    output.path.display()
+                    effective.display()
                 ),
             )));
         }
     }
     Ok(())
+}
+
+pub(super) fn resolve_worker_output_path(
+    output: &WorkerOutput,
+    fallback_base: Option<&Path>,
+) -> Option<PathBuf> {
+    if output.path.is_absolute() {
+        return (!has_parent_dir(&output.path)).then(|| output.path.clone());
+    }
+    let base = output.base.as_deref().or(fallback_base)?;
+    if !base.is_absolute() || has_parent_dir(base) || has_parent_dir(&output.path) {
+        return None;
+    }
+    Some(base.join(&output.path))
+}
+
+fn has_parent_dir(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
 fn any_physically_contained(
@@ -422,17 +451,17 @@ fn any_physically_contained(
 }
 
 fn check_seating_config_paths(
-    ctx: &CoverageCtx<'_>,
+    inst: &CheckedInstallation<'_>,
     targets: &[ResolvedTarget],
 ) -> Result<(), PolicyOutcome> {
-    for (role, role_cfg) in &ctx.seating.roles {
-        for (key, val) in ctx.seating.effective_options(role) {
-            check_config_value_paths(ctx.roots, (role, &key), &val, targets)?;
+    for (role, role_cfg) in &inst.seating().roles {
+        for (key, val) in inst.seating().effective_options(role) {
+            check_config_value_paths(inst.roots(), (role, &key), &val, targets)?;
         }
         for profile in &role_cfg.profiles {
             for (key, val) in &profile.cfg {
                 let field = format!("{}.{key}", profile.key());
-                check_config_value_paths(ctx.roots, (role, &field), val, targets)?;
+                check_config_value_paths(inst.roots(), (role, &field), val, targets)?;
             }
         }
     }
@@ -454,7 +483,7 @@ fn check_config_value_paths(
         }
         let touches = targets
             .iter()
-            .any(|t| !target_physically_disjoint(t, candidate));
+            .any(|t| compare_witness_to_prospective_path(&t.witness, candidate).may_overlap());
         if touches && !any_physically_contained(roots, candidate, targets)? {
             return Err(PolicyOutcome::Denied(DenyReason::UncoveredWorkerOutput(
                 format!(
@@ -508,8 +537,22 @@ fn check_binding_overlap(
     targets: &[ResolvedTarget],
     binding: &Binding,
 ) -> Result<bool, PolicyOutcome> {
-    let bpath = reserved_full_path(&binding.path);
-    let Some(target) = targets.iter().find(|t| paths_overlap(&t.full_path, &bpath)) else {
+    let witnesses = binding_witnesses(binding);
+    let mut matched_target: Option<&ResolvedTarget> = None;
+    for target in targets {
+        let overlaps = if witnesses.is_empty() {
+            true
+        } else {
+            witnesses
+                .iter()
+                .any(|w| compare_prospective_witnesses(&target.witness, w).may_overlap())
+        };
+        if overlaps {
+            matched_target = Some(target);
+            break;
+        }
+    }
+    let Some(target) = matched_target else {
         return Ok(false);
     };
     if let Some(expected) = target.expected_generation
@@ -524,15 +567,53 @@ fn check_binding_overlap(
     Ok(true)
 }
 
+pub(super) fn binding_witnesses(binding: &Binding) -> Vec<PhysicalWitness> {
+    let mut out = Vec::new();
+    let gkey = generation_key(&binding.path.root, &binding.path.relative);
+    if !binding.evidence.is_empty()
+        && let Ok(ev) = AttemptEvidence::decode(&binding.evidence)
+        && let Some(w) = ev.witnesses.get(&gkey)
+    {
+        out.push(w.clone());
+    }
+    let full = reserved_full_path(&binding.path);
+    if let Some(live) = witness_absolute(&full) {
+        out.push(live);
+    }
+    out
+}
+
 fn pending_overlaps_targets(targets: &[ResolvedTarget], op: &Pending) -> bool {
     op.paths.iter().any(|p| {
         let full = reserved_full_path(p);
-        targets.iter().any(|t| paths_overlap(&t.full_path, &full))
+        targets
+            .iter()
+            .any(|t| compare_witness_to_prospective_path(&t.witness, &full).may_overlap())
     })
 }
 
+fn collect_protected_witnesses(
+    targets: &[ResolvedTarget],
+    uses: &[Binding],
+    pending: &[Pending],
+) -> Vec<PhysicalWitness> {
+    let mut out: Vec<PhysicalWitness> = targets.iter().map(|t| t.witness.clone()).collect();
+    for b in uses {
+        out.extend(binding_witnesses(b));
+    }
+    for op in pending {
+        for p in &op.paths {
+            if let Some(w) = witness_absolute(&reserved_full_path(p)) {
+                out.push(w);
+            }
+        }
+    }
+    out
+}
+
 fn collect_plan_seats_and_consumers(
-    ctx: &CoverageCtx<'_>,
+    inst: &CheckedInstallation<'_>,
+    consumers: &ObservedConsumers,
     plan: &mut CoveragePlan,
 ) -> Result<(), PolicyOutcome> {
     for target in &plan.targets {
@@ -552,11 +633,11 @@ fn collect_plan_seats_and_consumers(
             )));
         }
     }
-    for raw in &ctx.consumers.extra_route_seats {
+    for raw in &consumers.extra_route_seats {
         let seat = require_canonical_route_seat(raw, "extra route")?;
         plan.seat_ids.insert(seat);
     }
-    collect_runtime_consumers(ctx, plan)?;
+    collect_runtime_consumers(inst, consumers, plan)?;
     Ok(())
 }
 
@@ -575,16 +656,43 @@ pub(super) fn seat_routes_provably_disjoint(
     seating: &SeatingConfig,
     role: &str,
     runner_entry: Option<&SeatRunnerEntry>,
-    targets: &[ResolvedTarget],
+    typed_route: Option<&RouteOutputSet>,
+    protected: &[PhysicalWitness],
 ) -> bool {
+    let Some(RouteOutputSet::Complete {
+        pinned_cwd,
+        confinement: Confinement::ProvenConfined,
+        outputs,
+    }) = typed_route
+    else {
+        return false;
+    };
+    if outputs.is_empty()
+        || !pinned_cwd.is_absolute()
+        || has_parent_dir(pinned_cwd)
+        || witness_absolute(pinned_cwd).is_none()
+    {
+        return false;
+    }
+    let outputs_disjoint = outputs.iter().all(|out| {
+        let Some(resolved) = resolve_worker_output_path(out, Some(pinned_cwd)) else {
+            return false;
+        };
+        protected
+            .iter()
+            .all(|w| compare_witness_to_prospective_path(w, &resolved).is_disjoint())
+    });
+    if !outputs_disjoint {
+        return false;
+    }
     let eff_ok = seating
         .effective_options(role)
         .iter()
-        .all(|(k, v)| option_disjoint(k, v, targets));
+        .all(|(k, v)| option_disjoint(k, v, protected));
     let profiles_ok = seating.roles.get(role).is_none_or(|cfg| {
         cfg.profiles
             .iter()
-            .all(|p| p.cfg.iter().all(|(k, v)| option_disjoint(k, v, targets)))
+            .all(|p| p.cfg.iter().all(|(k, v)| option_disjoint(k, v, protected)))
     });
     if !eff_ok || !profiles_ok {
         return false;
@@ -594,64 +702,43 @@ pub(super) fn seat_routes_provably_disjoint(
     };
     once(&entry.primary)
         .chain(&entry.pending_cleanup)
-        .all(|route| route_options_provably_disjoint(&route.options, targets))
+        .all(|route| {
+            route
+                .options
+                .iter()
+                .all(|(k, v)| option_disjoint(k, v, protected))
+        })
 }
 
-fn route_options_provably_disjoint(
-    options: &BTreeMap<String, ExactJson>,
-    targets: &[ResolvedTarget],
-) -> bool {
-    let mut proven_paths = 0usize;
-    for (key, val) in options {
-        let Some(count) = count_disjoint_option_paths(key, val, targets) else {
-            return false;
-        };
-        proven_paths = proven_paths.saturating_add(count);
-    }
-    proven_paths > 0
-}
-
-fn count_disjoint_option_paths(
-    key: &str,
-    val: &ExactJson,
-    targets: &[ResolvedTarget],
-) -> Option<usize> {
-    let mut strings = Vec::new();
-    collect_json_strings(val, &mut strings);
+fn option_disjoint(key: &str, val: &ExactJson, protected: &[PhysicalWitness]) -> bool {
     let path_key = key_implies_path(key);
-    if path_key && strings.is_empty() {
-        return None;
-    }
-    let mut count = 0usize;
-    for text in strings {
-        let p = Path::new(text);
-        if p.is_absolute() {
-            if !targets.iter().all(|t| target_physically_disjoint(t, p)) {
-                return None;
+    match val {
+        ExactJson::String(text) => {
+            let p = Path::new(text);
+            if p.is_absolute() {
+                protected
+                    .iter()
+                    .all(|w| compare_witness_to_prospective_path(w, p).is_disjoint())
+            } else {
+                !path_key
             }
-            count = count.saturating_add(1);
-        } else if path_key {
-            return None;
         }
-    }
-    Some(count)
-}
-
-fn option_disjoint(key: &str, val: &ExactJson, targets: &[ResolvedTarget]) -> bool {
-    let mut strings = Vec::new();
-    collect_json_strings(val, &mut strings);
-    let path_key = key_implies_path(key);
-    if path_key && strings.is_empty() {
-        return false;
-    }
-    strings.into_iter().all(|text| {
-        let p = Path::new(text);
-        if p.is_absolute() {
-            targets.iter().all(|t| target_physically_disjoint(t, p))
-        } else {
-            !path_key
+        ExactJson::Array(items) => {
+            if path_key && items.is_empty() {
+                return false;
+            }
+            items
+                .iter()
+                .all(|item| option_disjoint(key, item, protected))
         }
-    })
+        ExactJson::Object(map) => {
+            if path_key && map.is_empty() {
+                return false;
+            }
+            map.iter().all(|(k, v)| option_disjoint(k, v, protected))
+        }
+        ExactJson::Null | ExactJson::Bool(_) | ExactJson::Number(_) => !path_key,
+    }
 }
 
 fn key_implies_path(key: &str) -> bool {
@@ -665,16 +752,18 @@ fn key_implies_path(key: &str) -> bool {
 }
 
 fn collect_runtime_consumers(
-    ctx: &CoverageCtx<'_>,
+    inst: &CheckedInstallation<'_>,
+    consumers: &ObservedConsumers,
     plan: &mut CoveragePlan,
 ) -> Result<(), PolicyOutcome> {
     let target_paths: Vec<PathBuf> = plan.targets.iter().map(|t| t.full_path.clone()).collect();
-    if !ctx.consumers.pending_starts.is_empty() {
-        collect_pending_starts(ctx, plan)?;
+    collect_active_publishers(consumers, plan);
+    if !consumers.pending_starts.is_empty() {
+        collect_pending_starts(consumers, plan)?;
     }
-    collect_holds_and_descriptors(ctx, plan)?;
-    collect_surviving_children(ctx, plan)?;
-    for role in ctx.seating.roles.keys() {
+    collect_holds_and_descriptors(consumers, plan)?;
+    collect_surviving_children(consumers, plan)?;
+    for role in inst.seating().roles.keys() {
         plan.consumers.push(ConsumerRecord {
             actor: role.clone(),
             route: String::from("seating"),
@@ -685,12 +774,35 @@ fn collect_runtime_consumers(
     Ok(())
 }
 
+fn collect_active_publishers(consumers: &ObservedConsumers, plan: &mut CoveragePlan) {
+    for pub_entry in &consumers.publishers {
+        if pub_entry.state == PublisherState::Exited {
+            continue;
+        }
+        let touches = pub_entry.reachable_paths.is_empty()
+            || any_prospective_may_overlap(&plan.protected_witnesses, &pub_entry.reachable_paths);
+        if touches {
+            plan.consumers.push(ConsumerRecord {
+                actor: format!("publisher:{}", pub_entry.id),
+                route: String::from("publisher"),
+                paths: pub_entry.reachable_paths.clone(),
+                status: UserStatus::Outstanding(DeferReason::ActiveOwner(format!(
+                    "publisher:{}",
+                    pub_entry.id
+                ))),
+            });
+        }
+    }
+}
+
 fn collect_pending_starts(
-    ctx: &CoverageCtx<'_>,
+    consumers: &ObservedConsumers,
     plan: &mut CoveragePlan,
 ) -> Result<(), PolicyOutcome> {
-    for start in &ctx.consumers.pending_starts {
-        if start.paths.is_empty() || any_may_physically_overlap(&plan.targets, &start.paths) {
+    for start in &consumers.pending_starts {
+        if start.paths.is_empty()
+            || any_prospective_may_overlap(&plan.protected_witnesses, &start.paths)
+        {
             if let Subject::Seat(raw) = &start.subject {
                 plan.seat_ids
                     .insert(require_canonical_route_seat(raw, "pending start")?);
@@ -709,11 +821,13 @@ fn collect_pending_starts(
 }
 
 fn collect_holds_and_descriptors(
-    ctx: &CoverageCtx<'_>,
+    consumers: &ObservedConsumers,
     plan: &mut CoveragePlan,
 ) -> Result<(), PolicyOutcome> {
-    for hold in &ctx.consumers.terminal_holds {
-        if hold.paths.is_empty() || any_may_physically_overlap(&plan.targets, &hold.paths) {
+    for hold in &consumers.terminal_holds {
+        if hold.paths.is_empty()
+            || any_prospective_may_overlap(&plan.protected_witnesses, &hold.paths)
+        {
             plan.seat_ids
                 .insert(require_canonical_route_seat(&hold.seat, "terminal hold")?);
             plan.consumers.push(ConsumerRecord {
@@ -724,8 +838,11 @@ fn collect_holds_and_descriptors(
             });
         }
     }
-    for desc in &ctx.consumers.retained_descriptors {
-        if any_may_physically_overlap(&plan.targets, slice::from_ref(&desc.path)) {
+    for desc in &consumers.retained_descriptors {
+        let blocks = plan.protected_witnesses.iter().any(|w| {
+            compare_witness_to_open_object(w, desc.witness.as_ref(), &desc.path).may_overlap()
+        });
+        if blocks {
             plan.consumers.push(ConsumerRecord {
                 actor: desc.holder.clone(),
                 route: String::from("descriptor"),
@@ -741,11 +858,18 @@ fn collect_holds_and_descriptors(
 }
 
 fn collect_surviving_children(
-    ctx: &CoverageCtx<'_>,
+    consumers: &ObservedConsumers,
     plan: &mut CoveragePlan,
 ) -> Result<(), PolicyOutcome> {
-    for child in &ctx.consumers.surviving_children {
-        if child.paths.is_empty() || any_may_physically_overlap(&plan.targets, &child.paths) {
+    for child in &consumers.surviving_children {
+        let no_reach = child.paths.is_empty() && child.witnesses.is_empty();
+        let path_blocks = any_prospective_may_overlap(&plan.protected_witnesses, &child.paths);
+        let witness_blocks = child.witnesses.iter().any(|cw| {
+            plan.protected_witnesses
+                .iter()
+                .any(|w| compare_witness_to_open_object(w, Some(cw), Path::new("")).may_overlap())
+        });
+        if no_reach || path_blocks || witness_blocks {
             if let Some(raw) = &child.seat {
                 plan.seat_ids
                     .insert(require_canonical_route_seat(raw, "surviving child")?);
@@ -767,10 +891,6 @@ fn collect_surviving_children(
     Ok(())
 }
 
-pub(super) fn check_route_union_paths(targets: &[ResolvedTarget]) -> Vec<PathBuf> {
-    targets.iter().map(|t| t.full_path.clone()).collect()
-}
-
 pub(super) fn subject_label(subject: &Subject) -> String {
     match subject {
         Subject::Seat(seat) => seat.clone(),
@@ -790,38 +910,10 @@ fn granted_path(roots: &WorldRoots, root: &str) -> PathBuf {
     }
 }
 
-fn any_may_physically_overlap(targets: &[ResolvedTarget], others: &[PathBuf]) -> bool {
-    others
-        .iter()
-        .any(|p| targets.iter().any(|t| !target_physically_disjoint(t, p)))
-}
-
-pub(super) fn paths_overlap(a: &Path, b: &Path) -> bool {
-    let ca = folded_components(a);
-    let cb = folded_components(b);
-    !ca.is_empty() && !cb.is_empty() && ca.iter().zip(&cb).all(|(x, y)| x == y)
-}
-
-fn folded_path(path: &Path) -> String {
-    folded_components(path).join("/")
-}
-
-fn folded_components(path: &Path) -> Vec<String> {
-    let mut parts = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::RootDir => parts.push(String::from("/")),
-            Component::Normal(s) => parts.push(s.to_string_lossy().to_ascii_lowercase()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if parts.len() > 1 {
-                    drop(parts.pop());
-                }
-            }
-            Component::Prefix(p) => {
-                parts.push(p.as_os_str().to_string_lossy().to_ascii_lowercase());
-            }
-        }
-    }
-    parts
+fn any_prospective_may_overlap(protected: &[PhysicalWitness], others: &[PathBuf]) -> bool {
+    others.iter().any(|p| {
+        protected
+            .iter()
+            .any(|w| compare_witness_to_prospective_path(w, p).may_overlap())
+    })
 }

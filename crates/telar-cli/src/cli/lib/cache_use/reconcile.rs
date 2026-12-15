@@ -2,26 +2,31 @@ use super::super::disk::canonical_seat_id;
 use super::super::home::InstallationHome;
 use super::super::turn_pool::TurnPool;
 use super::clearance::{ClearanceMode, check_seat_cleared_readonly};
-use super::coverage::{paths_overlap, reserved_full_path, subject_label};
+use super::coverage::{ResolvedTarget, binding_witnesses, reserved_full_path, subject_label};
+use super::guard::PathKeysAndWitnesses;
+use super::physical::{
+    PhysicalWitness, compare_witness_to_open_object, compare_witness_to_prospective_path,
+    witness_absolute, witness_covers_prior,
+};
 use super::{
     AttemptEvidence, DeferReason, ExitProof, ObservedConsumers, PendingResolution, PolicyOutcome,
-    SharedUseRequest, Subject,
+    PublisherParticipation, PublisherState, SharedUseRequest, Subject,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::Path;
 use telar_core::case::Engine;
 use telar_core::seat::SeatId;
 use telar_core::world::ManualClock;
 use telar_powers::files::{Binding, Observed, Pending, Reservations, ReservedPath, RetireError};
 use telar_store::sqlite::SqliteTrailStore;
 
-pub(super) const EVIDENCE_FORMAT: &str = "telar.cache-use.evidence/1";
+pub(super) const EVIDENCE_FORMAT: &str = "telar.cache-use.evidence/2";
 
 impl AttemptEvidence {
     pub(super) fn for_request(
         req: &SharedUseRequest,
-        grant: String,
-        path_keys: &BTreeMap<String, String>,
+        (installation_generation, enrollment_digest, grant): (String, String, String),
+        (path_keys, witnesses): PathKeysAndWitnesses,
         paths: &[ReservedPath],
     ) -> Self {
         let mut generations = BTreeMap::new();
@@ -30,6 +35,8 @@ impl AttemptEvidence {
         }
         Self {
             format: String::from(EVIDENCE_FORMAT),
+            installation_generation,
+            enrollment_digest,
             attempt_id: req.attempt_id.clone(),
             grant,
             subject: req.subject.clone(),
@@ -37,8 +44,9 @@ impl AttemptEvidence {
             launch_id: req.launch_id.clone(),
             paid_ordinal: req.paid_ordinal,
             route: req.route.clone(),
-            keys: path_keys.clone(),
+            keys: path_keys,
             generations,
+            witnesses,
         }
     }
 
@@ -50,12 +58,17 @@ impl AttemptEvidence {
         let parsed: Self = serde_json::from_str(raw)
             .map_err(|e| DeferReason::AmbiguousBinding(format!("invalid binding evidence: {e}")))?;
         if parsed.format != EVIDENCE_FORMAT
+            || parsed.installation_generation.is_empty()
+            || parsed.enrollment_digest.is_empty()
             || parsed.attempt_id.is_empty()
             || parsed.launch_id.is_empty()
             || parsed.grant.is_empty()
+            || parsed.keys.is_empty()
+            || parsed.generations.is_empty()
+            || parsed.witnesses.is_empty()
         {
             return Err(DeferReason::AmbiguousBinding(String::from(
-                "binding evidence has wrong format or missing attempt_id/launch_id/grant",
+                "binding evidence has wrong format or missing required fields",
             )));
         }
         Ok(parsed)
@@ -68,7 +81,7 @@ pub(super) fn generation_key(root: &str, relative: &str) -> String {
 
 pub(super) fn check_route_union(
     subject: &Subject,
-    requested_paths: &[PathBuf],
+    requested_targets: &[ResolvedTarget],
     uses: &[Binding],
 ) -> Result<(), PolicyOutcome> {
     let label = subject_label(subject);
@@ -76,12 +89,25 @@ pub(super) fn check_route_union(
         if binding.seat != label {
             continue;
         }
-        let prior = reserved_full_path(&binding.path);
-        let covered = requested_paths.iter().any(|req| paths_overlap(req, &prior));
-        if !covered {
+        let priors = binding_witnesses(binding);
+        if priors.is_empty() {
             return Err(PolicyOutcome::Deferred(
                 DeferReason::IncompleteRouteCoverage(format!(
-                    "prior binding {} covers {} which is absent from the changed route",
+                    "prior binding {} lacks trustworthy physical witness for changed route",
+                    binding.attempt
+                )),
+            ));
+        }
+        let covered = priors.iter().all(|prior| {
+            requested_targets
+                .iter()
+                .any(|req| witness_covers_prior(&req.witness, prior))
+        });
+        if !covered {
+            let prior = reserved_full_path(&binding.path);
+            return Err(PolicyOutcome::Deferred(
+                DeferReason::IncompleteRouteCoverage(format!(
+                    "prior binding {} covers {} which is not covered by the changed route",
                     binding.attempt,
                     prior.display()
                 )),
@@ -97,6 +123,7 @@ pub(super) struct ReconcileCtx<'a> {
     pub pool: &'a TurnPool,
     pub consumers: &'a ObservedConsumers,
     pub guarded_seats: &'a BTreeSet<SeatId>,
+    pub enrollment_digest: &'a str,
 }
 
 pub(super) fn reconcile_attempts_under_guards(
@@ -118,15 +145,12 @@ pub(super) fn reconcile_attempts_under_guards(
         if verify_attempt_clearable(&rows, seen.uses(), ctx).is_err() {
             continue;
         }
-        let prev_rev = seen.revision();
-        match reservations.clear(&seen, &attempt) {
+        let prev = seen;
+        match reservations.clear(&prev, &attempt) {
             Ok(()) => {
-                seen = reservations.observe().map_err(map_retire_defer)?;
-                if Some(seen.revision()) != prev_rev.checked_add(1) {
-                    return Err(DeferReason::StaleObservation(String::from(
-                        "intervening reservation commit during attempt clearance",
-                    )));
-                }
+                let next = reservations.observe().map_err(map_retire_defer)?;
+                verify_clear_delta(&prev, &next, &attempt)?;
+                seen = next;
             }
             Err(RetireError::Conflict(msg)) => {
                 return Err(DeferReason::StaleObservation(msg.to_owned()));
@@ -150,21 +174,13 @@ pub(super) fn resolve_explicit_pending(
         else {
             continue;
         };
-        if existing.grant != resolution.grant {
-            return Err(DeferReason::StaleObservation(format!(
-                "pending handoff {} grant mismatch",
-                resolution.operation
-            )));
-        }
-        let prev_rev = seen.revision();
-        match reservations.resolve(&seen, &resolution.operation, resolution.outcome) {
+        verify_pending_resolution_match(existing, resolution)?;
+        let prev = seen;
+        match reservations.resolve(&prev, &resolution.operation, resolution.outcome) {
             Ok(()) => {
-                seen = reservations.observe().map_err(map_retire_defer)?;
-                if Some(seen.revision()) != prev_rev.checked_add(1) {
-                    return Err(DeferReason::StaleObservation(String::from(
-                        "intervening reservation commit during pending handoff resolution",
-                    )));
-                }
+                let next = reservations.observe().map_err(map_retire_defer)?;
+                verify_resolve_delta(&prev, &next, &resolution.operation)?;
+                seen = next;
             }
             Err(RetireError::Conflict(msg)) => {
                 return Err(DeferReason::StaleObservation(msg.to_owned()));
@@ -173,6 +189,92 @@ pub(super) fn resolve_explicit_pending(
         }
     }
     Ok(seen)
+}
+
+fn verify_clear_delta(
+    before: &Observed,
+    after: &Observed,
+    cleared_attempt: &str,
+) -> Result<(), DeferReason> {
+    if Some(after.revision()) != before.revision().checked_add(1) {
+        return Err(DeferReason::StaleObservation(String::from(
+            "intervening reservation commit during attempt clearance",
+        )));
+    }
+    if after.pending() != before.pending() {
+        return Err(DeferReason::StaleObservation(String::from(
+            "pending handoffs changed during attempt clearance",
+        )));
+    }
+    let expected: Vec<Binding> = before
+        .uses()
+        .iter()
+        .filter(|b| b.attempt != cleared_attempt)
+        .cloned()
+        .collect();
+    if after.uses() != expected.as_slice() {
+        return Err(DeferReason::StaleObservation(String::from(
+            "attempt clearance modified unexpected binding rows",
+        )));
+    }
+    Ok(())
+}
+
+fn verify_resolve_delta(
+    before: &Observed,
+    after: &Observed,
+    resolved_op: &str,
+) -> Result<(), DeferReason> {
+    if Some(after.revision()) != before.revision().checked_add(1) {
+        return Err(DeferReason::StaleObservation(String::from(
+            "intervening reservation commit during pending handoff resolution",
+        )));
+    }
+    if after.uses() != before.uses() {
+        return Err(DeferReason::StaleObservation(String::from(
+            "use bindings changed during pending handoff resolution",
+        )));
+    }
+    let expected: Vec<Pending> = before
+        .pending()
+        .iter()
+        .filter(|p| p.operation != resolved_op)
+        .cloned()
+        .collect();
+    if after.pending() != expected.as_slice() {
+        return Err(DeferReason::StaleObservation(String::from(
+            "pending resolution modified unexpected pending rows",
+        )));
+    }
+    Ok(())
+}
+
+fn verify_pending_resolution_match(
+    existing: &Pending,
+    resolution: &PendingResolution,
+) -> Result<(), DeferReason> {
+    if existing.grant != resolution.grant || resolution.grant.is_empty() {
+        return Err(DeferReason::StaleObservation(format!(
+            "pending handoff {} grant mismatch",
+            resolution.operation
+        )));
+    }
+    if resolution.generations.len() != existing.paths.len() {
+        return Err(DeferReason::StaleObservation(format!(
+            "pending handoff {} path generation count mismatch",
+            resolution.operation
+        )));
+    }
+    for path in &existing.paths {
+        let key = (path.root.clone(), path.relative.clone());
+        if resolution.generations.get(&key).copied() != Some(path.generation) {
+            return Err(DeferReason::StaleObservation(format!(
+                "pending handoff {} generation mismatch for {}",
+                resolution.operation, path.relative
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn unique_attempt_ids(uses: &[Binding]) -> Vec<String> {
@@ -191,7 +293,7 @@ fn verify_attempt_clearable(
     let first = rows
         .first()
         .ok_or_else(|| DeferReason::AmbiguousBinding(String::from("empty attempt")))?;
-    let evidence = parse_consistent_evidence(rows, first)?;
+    let evidence = parse_consistent_evidence(rows, first, ctx.enrollment_digest)?;
     verify_unique_launch_binding(&evidence, first, all_uses)?;
     verify_subject_cleared(&evidence, ctx)?;
     verify_no_surviving_or_retained(&evidence, rows, ctx.consumers)?;
@@ -222,6 +324,7 @@ fn verify_unique_launch_binding(
 fn parse_consistent_evidence(
     rows: &[Binding],
     first: &Binding,
+    expected_enrollment_digest: &str,
 ) -> Result<AttemptEvidence, DeferReason> {
     if first.evidence.is_empty() {
         return Err(DeferReason::OutstandingUse {
@@ -230,46 +333,66 @@ fn parse_consistent_evidence(
         });
     }
     let evidence = AttemptEvidence::decode(&first.evidence)?;
+    if evidence.enrollment_digest != expected_enrollment_digest {
+        return Err(DeferReason::AmbiguousBinding(format!(
+            "attempt {} evidence enrollment digest disagrees with active store",
+            first.attempt
+        )));
+    }
     let expected_subject = subject_label(&evidence.subject);
-    if evidence.keys.len() != rows.len() || evidence.generations.len() != rows.len() {
+    if evidence.keys.len() != rows.len()
+        || evidence.generations.len() != rows.len()
+        || evidence.witnesses.len() != rows.len()
+    {
         return Err(DeferReason::AmbiguousBinding(format!(
             "attempt {} evidence path count does not match bound rows",
             first.attempt
         )));
     }
     for row in rows {
-        let gkey = generation_key(&row.path.root, &row.path.relative);
-        if evidence.attempt_id != row.attempt {
-            return Err(DeferReason::AmbiguousBinding(format!(
-                "attempt {} evidence names attempt {}",
-                row.attempt, evidence.attempt_id
-            )));
-        }
-        if evidence.grant != row.grant || row.grant.is_empty() {
-            return Err(DeferReason::AmbiguousBinding(format!(
-                "attempt {} evidence grant {} disagrees with bound grant {}",
-                row.attempt, evidence.grant, row.grant
-            )));
-        }
-        if row.evidence != first.evidence
-            || row.seat != expected_subject
-            || row.purpose != evidence.purpose
-            || row.grant != first.grant
-            || evidence.keys.get(&gkey).map(String::as_str) != Some(row.key.as_str())
-        {
-            return Err(DeferReason::AmbiguousBinding(format!(
-                "attempt {} rows disagree with evidence",
-                first.attempt
-            )));
-        }
-        if evidence.generations.get(&gkey).copied() != Some(row.path.generation) {
-            return Err(DeferReason::AmbiguousBinding(format!(
-                "attempt {} generation mismatch for {}",
-                first.attempt, row.path.relative
-            )));
-        }
+        verify_row_matches_evidence(row, first, &evidence, &expected_subject)?;
     }
     Ok(evidence)
+}
+
+fn verify_row_matches_evidence(
+    row: &Binding,
+    first: &Binding,
+    evidence: &AttemptEvidence,
+    expected_subject: &str,
+) -> Result<(), DeferReason> {
+    let gkey = generation_key(&row.path.root, &row.path.relative);
+    if evidence.attempt_id != row.attempt {
+        return Err(DeferReason::AmbiguousBinding(format!(
+            "attempt {} evidence names attempt {}",
+            row.attempt, evidence.attempt_id
+        )));
+    }
+    if evidence.grant != row.grant || row.grant.is_empty() {
+        return Err(DeferReason::AmbiguousBinding(format!(
+            "attempt {} evidence grant {} disagrees with bound grant {}",
+            row.attempt, evidence.grant, row.grant
+        )));
+    }
+    if row.evidence != first.evidence
+        || row.seat != expected_subject
+        || row.purpose != evidence.purpose
+        || row.grant != first.grant
+        || evidence.keys.get(&gkey).map(String::as_str) != Some(row.key.as_str())
+        || !evidence.witnesses.contains_key(&gkey)
+    {
+        return Err(DeferReason::AmbiguousBinding(format!(
+            "attempt {} rows disagree with evidence",
+            first.attempt
+        )));
+    }
+    if evidence.generations.get(&gkey).copied() != Some(row.path.generation) {
+        return Err(DeferReason::AmbiguousBinding(format!(
+            "attempt {} generation mismatch for {}",
+            first.attempt, row.path.relative
+        )));
+    }
+    Ok(())
 }
 
 fn verify_subject_cleared(
@@ -294,7 +417,18 @@ fn verify_subject_cleared(
                 ClearanceMode::UserAttempt,
             )
         }
-        Subject::Publisher(_) => Ok(()),
+        Subject::Publisher(id) => {
+            let cleared = ctx.consumers.publishers.iter().any(|p| {
+                p.id == *id
+                    && p.participation == PublisherParticipation::Participates
+                    && p.state == PublisherState::Exited
+            });
+            if cleared {
+                Ok(())
+            } else {
+                Err(DeferReason::ActiveOwner(format!("publisher:{id}")))
+            }
+        }
     }
 }
 
@@ -303,15 +437,21 @@ fn verify_no_surviving_or_retained(
     rows: &[Binding],
     consumers: &ObservedConsumers,
 ) -> Result<(), DeferReason> {
-    let row_paths: Vec<PathBuf> = rows.iter().map(|r| reserved_full_path(&r.path)).collect();
+    let row_witnesses = collect_row_witnesses(evidence, rows)?;
     for child in &consumers.surviving_children {
         let same_launch = child.launch_id == evidence.launch_id;
-        let overlaps = child.paths.is_empty()
-            || child
-                .paths
+        let unknown_reach = child.paths.is_empty() && child.witnesses.is_empty();
+        let path_overlap = child.paths.iter().any(|p| {
+            row_witnesses
                 .iter()
-                .any(|p| row_paths.iter().any(|rp| paths_overlap(p, rp)));
-        if same_launch || overlaps {
+                .any(|rw| compare_witness_to_prospective_path(rw, p).may_overlap())
+        });
+        let witness_overlap = child.witnesses.iter().any(|cw| {
+            row_witnesses
+                .iter()
+                .any(|rw| compare_witness_to_open_object(rw, Some(cw), Path::new("")).may_overlap())
+        });
+        if same_launch || unknown_reach || path_overlap || witness_overlap {
             return Err(DeferReason::SurvivingChild {
                 launch_id: child.launch_id.clone(),
                 detail: String::from("surviving child blocks attempt clearance"),
@@ -320,7 +460,9 @@ fn verify_no_surviving_or_retained(
     }
     for desc in &consumers.retained_descriptors {
         let same_launch = desc.launch_id.as_deref() == Some(evidence.launch_id.as_str());
-        let overlaps = row_paths.iter().any(|rp| paths_overlap(&desc.path, rp));
+        let overlaps = row_witnesses.iter().any(|rw| {
+            compare_witness_to_open_object(rw, desc.witness.as_ref(), &desc.path).may_overlap()
+        });
         if same_launch || overlaps {
             return Err(DeferReason::RetainedDescriptor {
                 holder: desc.holder.clone(),
@@ -331,20 +473,41 @@ fn verify_no_surviving_or_retained(
     Ok(())
 }
 
+fn collect_row_witnesses(
+    evidence: &AttemptEvidence,
+    rows: &[Binding],
+) -> Result<Vec<PhysicalWitness>, DeferReason> {
+    let mut out = Vec::with_capacity(rows.len().saturating_mul(2));
+    for row in rows {
+        let gkey = generation_key(&row.path.root, &row.path.relative);
+        let Some(bound) = evidence.witnesses.get(&gkey) else {
+            return Err(DeferReason::AmbiguousBinding(format!(
+                "missing bound physical witness for {}",
+                row.path.relative
+            )));
+        };
+        out.push(bound.clone());
+        if let Some(live) = witness_absolute(&reserved_full_path(&row.path)) {
+            out.push(live);
+        }
+    }
+    Ok(out)
+}
+
 fn verify_positive_exit_proof(
     evidence: &AttemptEvidence,
     rows: &[Binding],
     consumers: &ObservedConsumers,
 ) -> Result<(), DeferReason> {
-    let mut proven_paths = BTreeSet::new();
+    let mut proven_paths = BTreeMap::new();
     for proof in &consumers.exit_proofs {
         check_proof_identity(evidence, proof, &mut proven_paths)?;
     }
-    let required: BTreeSet<(String, String)> = rows
-        .iter()
-        .map(|r| (r.path.root.clone(), r.path.relative.clone()))
-        .collect();
-    if required.is_subset(&proven_paths) {
+    let all_covered = rows.iter().all(|r| {
+        let key = (r.path.root.clone(), r.path.relative.clone());
+        proven_paths.get(&key).copied() == Some(r.path.generation)
+    });
+    if all_covered {
         Ok(())
     } else {
         Err(DeferReason::OutstandingUse {
@@ -354,12 +517,15 @@ fn verify_positive_exit_proof(
     }
 }
 
-fn check_proof_identity(
-    evidence: &AttemptEvidence,
-    proof: &ExitProof,
-    proven_paths: &mut BTreeSet<(String, String)>,
-) -> Result<(), DeferReason> {
-    let (att, launch, grant, positive_paths) = match proof {
+type ProofParts<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    Option<&'a BTreeMap<(String, String), u64>>,
+);
+
+const fn extract_proof_parts(proof: &ExitProof) -> ProofParts<'_> {
+    match proof {
         ExitProof::NoSpawnProven {
             attempt_id,
             launch_id,
@@ -388,7 +554,15 @@ fn check_proof_identity(
             grant.as_str(),
             None,
         ),
-    };
+    }
+}
+
+fn check_proof_identity(
+    evidence: &AttemptEvidence,
+    proof: &ExitProof,
+    proven_paths: &mut BTreeMap<(String, String), u64>,
+) -> Result<(), DeferReason> {
+    let (att, launch, grant, positive_paths) = extract_proof_parts(proof);
     let same_attempt = att == evidence.attempt_id;
     let same_launch = launch == evidence.launch_id;
     let same_grant = !grant.is_empty() && grant == evidence.grant;
@@ -403,7 +577,16 @@ fn check_proof_identity(
         && same_grant
         && let Some(paths) = positive_paths
     {
-        proven_paths.extend(paths.iter().cloned());
+        for (path, &generation) in paths {
+            let gkey = generation_key(&path.0, &path.1);
+            if evidence.generations.get(&gkey).copied() != Some(generation) {
+                return Err(DeferReason::AmbiguousBinding(format!(
+                    "exit proof generation {generation} disagrees with bound generation for {}",
+                    path.1
+                )));
+            }
+            proven_paths.insert(path.clone(), generation);
+        }
     }
     Ok(())
 }

@@ -6,9 +6,9 @@ mod tests {
     use super::super::super::release::CachePolicy as ReleaseCachePolicy;
     use super::super::super::seat_state::guard_seat_in;
     use super::super::fixture_test::fixture::{
-        Fixture, clean_consumers, handoff_req, observe_count, shared_req, target,
+        Fixture, handoff_req, observe_count, shared_req, target,
     };
-    use super::super::{EnrollOutcome, HandoffAction, PolicyDecision};
+    use super::super::{DeferReason, EnrollOutcome, HandoffAction, PolicyDecision};
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
@@ -29,40 +29,75 @@ mod tests {
         locked.wait();
 
         let calls = AtomicUsize::new(0);
+        let base_obs = fx.clean_consumers();
         let obs = observe_count(|| {
             calls.fetch_add(1, Ordering::SeqCst);
-            clean_consumers()
+            base_obs.clone()
         });
         let sreq = shared_req(vec![target("telar/shared")], sid.as_str(), "att-e", "l-e");
         let hreq = handoff_req(vec![target("telar/shared")], "op-empty");
         assert!(matches!(
-            fx.policy(None).enroll(&[], &[], &obs),
+            fx.policy().enroll(&[], &[], &obs),
             EnrollOutcome::EmptyPass
         ));
         assert!(matches!(
-            fx.policy(None).reconcile(&[], &obs),
+            fx.policy().reconcile(&[], &obs),
             PolicyDecision::EmptyPass
         ));
         assert!(matches!(
-            fx.policy(None).try_shared_use(&sreq, &obs),
+            fx.policy().try_shared_use(&sreq, &obs),
             PolicyDecision::EmptyPass
         ));
         assert!(matches!(
-            fx.policy(None)
+            fx.policy()
                 .with_exclusive_handoff(&hreq, &obs, |_| (HandoffAction::Abort, ())),
             PolicyDecision::EmptyPass
         ));
         assert!(matches!(
-            fx.policy(None).check_empty_transition(),
+            fx.policy().check_empty_transition(),
             PolicyDecision::EmptyPass
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(!fx.home.state_dir.join("reserve").exists());
         assert!(!fx.home.state_dir.join("retire").exists());
-        assert!(!fx.home.state_dir.join("cache-use-enrollment.json").exists());
+        assert!(!fx.home.state_dir.join("cache-use").exists());
+        assert!(!fx.home.state_dir.join("cache-use-enrollment.lock").exists());
 
         release.wait();
         holder.join().unwrap();
+    }
+
+    #[test]
+    fn empty_declaration_with_unknown_or_corrupt_metadata_never_returns_empty_pass() {
+        let fx = Fixture::new("cache-use-empty-unknown-meta", &[]);
+        let meta_dir = fx.home.state_dir.join("cache-use");
+        fs::create_dir_all(&meta_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&meta_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let meta_file = meta_dir.join("enrollment.json");
+        fs::write(&meta_file, b"{corrupt").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&meta_file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let obs = super::super::StaticObserver(fx.clean_consumers());
+        assert!(matches!(
+            fx.policy().check_empty_transition(),
+            PolicyDecision::Deferred(DeferReason::EnrolledStateChanged(_))
+        ));
+        assert!(matches!(
+            fx.policy().reconcile(&[], &obs),
+            PolicyDecision::Deferred(DeferReason::EnrolledStateChanged(_))
+        ));
+        assert!(matches!(
+            fx.policy().enroll(&[], &[], &obs),
+            EnrollOutcome::Deferred(DeferReason::EnrolledStateChanged(_))
+        ));
     }
 
     #[test]
@@ -104,6 +139,7 @@ mod tests {
         assert_eq!(err.code(), "DISPOSABLE_CACHES_INACTIVE");
         assert!(!dir.join("state/reserve").exists());
         assert!(!dir.join("state/retire").exists());
+        assert!(!dir.join("state/cache-use").exists());
         assert!(!cfg_dir.join("reserve").exists());
         assert!(!cfg_dir.join("retire").exists());
     }

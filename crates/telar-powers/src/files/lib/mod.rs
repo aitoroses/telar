@@ -27,7 +27,11 @@ pub use self::size::DirSize;
 mod socket;
 mod wal_snapshot;
 mod watch;
-pub use self::identity::{EntryKind, FileIdentity, check_contained_entry, is_physically_disjoint};
+pub use self::identity::{
+    EntryKind, FileIdentity, LeafLinkState, PathWitness, check_contained_entry,
+    inspect_absolute_witness, inspect_open_file_witness, inspect_path_witness,
+    is_physically_disjoint,
+};
 #[cfg(any(test, feature = "fixture"))]
 pub use self::private::{DurableFault, DurablePoint};
 pub use self::private::{
@@ -143,17 +147,8 @@ impl FilesPower {
             });
         };
         let candidate = walk_existing_without_symlinks(&canonical_root, &rel)?;
-        let canonical_target = fs::canonicalize(&candidate).map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                FilesError::NotFound {
-                    path: relative_path.to_owned(),
-                }
-            } else {
-                FilesError::Io {
-                    message: err.to_string(),
-                }
-            }
-        })?;
+        let canonical_target = fs::canonicalize(&candidate)
+            .map_err(|err| identity::missing_or_io(&err, relative_path))?;
         if !canonical_target.starts_with(&canonical_root) {
             return Err(FilesError::PathEscape {
                 path: relative_path.to_owned(),
@@ -562,55 +557,46 @@ impl FilesPower {
         let canonical_root = canonical_root_dir(&self.root)?;
         let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
         check_sqlite_and_sidecars(&target)?;
-        GrantedSqlite::hardened(open_guarded_rw_connection(&target)?)
+        let conn = open_guarded_rw_connection(&target)?;
+        let opened = identity::sqlite_file_provenance(&target)?;
+        GrantedSqlite::hardened(conn, Some(opened))
     }
 
     pub fn open_existing_sqlite(&self, relative_path: &str) -> Result<GrantedSqlite, FilesError> {
-        let candidate = self.validate_existing_sqlite_target(relative_path)?;
-        GrantedSqlite::hardened(open_guarded_ro_connection(&candidate)?)
+        self.open_existing_with(relative_path, open_guarded_ro_connection)
     }
 
     pub fn open_existing_sqlite_snapshot(
         &self,
         relative_path: &str,
     ) -> Result<GrantedSqlite, FilesError> {
-        let candidate = self.validate_existing_sqlite_target(relative_path)?;
-        GrantedSqlite::hardened(open_guarded_ro_snapshot_connection(&candidate)?)
+        self.open_existing_with(relative_path, open_guarded_ro_snapshot_connection)
     }
 
     pub fn open_existing_sqlite_rw(
         &self,
         relative_path: &str,
     ) -> Result<GrantedSqlite, FilesError> {
+        self.open_existing_with(relative_path, open_guarded_existing_rw_connection)
+    }
+
+    fn open_existing_with(
+        &self,
+        relative_path: &str,
+        open: SqliteOpener,
+    ) -> Result<GrantedSqlite, FilesError> {
         let candidate = self.validate_existing_sqlite_target(relative_path)?;
-        GrantedSqlite::hardened(open_guarded_existing_rw_connection(&candidate)?)
+        let opened = identity::sqlite_file_provenance(&candidate)?;
+        GrantedSqlite::hardened(open(&candidate)?, Some(opened))
     }
 
     fn validate_existing_sqlite_target(&self, relative_path: &str) -> Result<PathBuf, FilesError> {
         let rel = parse_relative_path(relative_path)?;
         let canonical_root = canonical_root_dir(&self.root)?;
         let candidate = walk_existing_without_symlinks(&canonical_root, &rel)?;
-        match fs::symlink_metadata(&candidate) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(FilesError::SymlinkRejected {
-                    path: candidate.display().to_string(),
-                });
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Err(FilesError::NotFound {
-                    path: relative_path.to_owned(),
-                });
-            }
-            Err(err) => {
-                return Err(FilesError::Io {
-                    message: err.to_string(),
-                });
-            }
-        }
-        let canonical_target = fs::canonicalize(&candidate).map_err(|err| FilesError::Io {
-            message: err.to_string(),
-        })?;
+        reject_if_symlink(&candidate)?;
+        let canonical_target = fs::canonicalize(&candidate)
+            .map_err(|err| identity::missing_or_io(&err, relative_path))?;
         if !canonical_target.starts_with(&canonical_root) {
             return Err(FilesError::PathEscape {
                 path: relative_path.to_owned(),
@@ -631,6 +617,7 @@ pub struct StatementAudit {
     pub non_read: bool,
 }
 
+type SqliteOpener = fn(&Path) -> Result<Connection, FilesError>;
 type Reads = Arc<Mutex<StatementAudit>>;
 
 pub struct GrantedSqlite {
@@ -639,6 +626,7 @@ pub struct GrantedSqlite {
     deny_main: Arc<AtomicBool>,
     last_stats: Cell<(i64, i64)>,
     queries: Cell<u64>,
+    opened: Option<(PathBuf, FileIdentity)>,
 }
 
 impl fmt::Debug for GrantedSqlite {
@@ -652,10 +640,13 @@ impl GrantedSqlite {
         let conn = Connection::open_in_memory().map_err(|err| sqlite_err(&err))?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;")
             .map_err(|err| sqlite_err(&err))?;
-        Self::hardened(conn)
+        Self::hardened(conn, None)
     }
 
-    fn hardened(mut conn: Connection) -> Result<Self, FilesError> {
+    fn hardened(
+        mut conn: Connection,
+        opened: Option<(PathBuf, FileIdentity)>,
+    ) -> Result<Self, FilesError> {
         let (deny_main, last_stats) = (Arc::new(AtomicBool::new(false)), Cell::new((0, 0)));
         let reads = harden_connection(&mut conn, &deny_main)?;
         Ok(Self {
@@ -664,7 +655,13 @@ impl GrantedSqlite {
             deny_main,
             last_stats,
             queries: Cell::new(0),
+            opened,
         })
+    }
+
+    #[must_use]
+    pub fn opened_file(&self) -> Option<(&Path, FileIdentity)> {
+        self.opened.as_ref().map(|(p, id)| (p.as_path(), *id))
     }
     pub fn with_main_denied<R>(&self, f: impl FnOnce() -> R) -> R {
         self.deny_main.store(true, Ordering::Relaxed);
@@ -1132,17 +1129,8 @@ fn resolve_entry_under_root(
     }
     let rel = parse_relative_path(relative_path)?;
     let candidate = walk_existing_without_symlinks(canonical_root, &rel)?;
-    let canonical_target = fs::canonicalize(&candidate).map_err(|err| {
-        if err.kind() == ErrorKind::NotFound {
-            FilesError::NotFound {
-                path: relative_path.to_owned(),
-            }
-        } else {
-            FilesError::Io {
-                message: err.to_string(),
-            }
-        }
-    })?;
+    let canonical_target =
+        fs::canonicalize(&candidate).map_err(|err| identity::missing_or_io(&err, relative_path))?;
     if !canonical_target.starts_with(canonical_root) {
         return Err(FilesError::PathEscape {
             path: relative_path.to_owned(),

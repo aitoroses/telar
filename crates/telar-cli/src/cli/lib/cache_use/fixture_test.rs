@@ -1,9 +1,7 @@
 #[cfg(test)]
 pub(super) mod fixture {
-    use super::super::super::config::{
-        ProfileConfig, RoleSeatingConfig, SeatingConfig, SharedCacheConfig,
-    };
-    use super::super::super::disposable_caches::{DisposableCache, check_disposable_caches};
+    use super::super::super::config::{HostConfig, parse_host_config_from_value};
+    use super::super::super::disposable_caches::check_disposable_caches;
     use super::super::super::home::InstallationHome;
     use super::super::super::seat_hold::SeatHoldFile;
     use super::super::super::seat_state::write_seat_state;
@@ -11,24 +9,26 @@ pub(super) mod fixture {
     use super::super::super::turn_pool::TurnPool;
     use super::super::super::{default_evaluators, default_validators};
     use super::super::{
-        BaselineStatus, CachePolicy, Confinement, DeferReason, EnrollOutcome, HandoffRequest,
-        ObservedConsumers, PolicyAnchor, PolicyContext, PolicyDecision, PolicyObserver,
-        PolicyOutcome, PolicyStore, SharedUseRequest, StaticObserver, Subject, TargetSpec,
+        BaselineStatus, CachePolicy, CheckedInstallation, Confinement, DeferReason, EnrollOutcome,
+        EnrollmentReceipt, ExitProof, HandoffRequest, ObservedConsumers, PolicyDecision,
+        PolicyObserver, PolicyOutcome, RouteOutputSet, SharedUseRequest, StaticObserver, Subject,
+        TargetSpec, WorkerOutput,
     };
     use core::fmt::Debug;
-    use serde_json::{Value, json};
+    use serde_json::{Map, Value, json};
     use std::collections::BTreeMap;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use telar_core::case::Engine;
     use telar_core::protocol::{
-        FieldName, FilesGrantDecl, FilesGrantMode, GranteeGrants, InstallationSpec, NonEmptyString,
-        ProcessGrantDecl, RoleName, RosterSpec, StoredInstallationSpec,
+        FieldName, FilesGrantMode, InstallationSpec, NonEmptyString, RoleName,
+        StoredInstallationSpec,
     };
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::world::{ManualClock, TimestampMs};
+    use telar_powers::files::Observed;
     use telar_scratch::{Scratch, scratch};
-    use telar_std::host::{RunnerState, SeatRunnerState, TurnPhase, TurnRecord, WorldRoots};
+    use telar_std::host::{RunnerState, SeatRunnerState, TurnPhase, TurnRecord};
     use telar_store::sqlite::SqliteTrailStore;
 
     pub(in super::super) const CACHEDIR_TAG_CONTENT: &str =
@@ -37,11 +37,10 @@ pub(super) mod fixture {
     pub(in super::super) struct Fixture {
         pub _dir: Scratch,
         pub home: InstallationHome,
-        pub roots: WorldRoots,
-        pub roster: RosterSpec,
-        pub seating: SeatingConfig,
-        pub shared_caches: BTreeMap<String, SharedCacheConfig>,
-        pub declarations: Vec<DisposableCache>,
+        pub checkout_dir: PathBuf,
+        pub config: HostConfig,
+        pub grants_json: Map<String, Value>,
+        pub decl_entries: Vec<Value>,
         pub engine: Engine<SqliteTrailStore, ManualClock>,
         pub pool: TurnPool,
         pub seat_seq: u64,
@@ -49,21 +48,23 @@ pub(super) mod fixture {
 
     impl Fixture {
         pub(in super::super) fn new(tag: &str, decl_entries: &[Value]) -> Self {
+            Self::named(tag, "demo", decl_entries)
+        }
+
+        pub(in super::super) fn named(tag: &str, instance: &str, decl_entries: &[Value]) -> Self {
             let dir = scratch(tag).unwrap();
+            let checkout_dir = dir.join("checkout");
             let home = InstallationHome {
-                name: String::from("demo"),
+                name: instance.to_owned(),
                 config_dir: dir.join("cfg"),
                 share_dir: dir.join("share"),
                 state_dir: dir.join("state"),
             };
-            let roots = init_dirs(&home);
-            let spec = default_spec();
-            let roster = spec.roster().clone();
-            let declarations = check_disposable_caches(
-                &json!({ "name": "demo", "disposableCaches": decl_entries }),
-                &roster.grants,
-            )
-            .unwrap();
+            init_dirs(&home, &checkout_dir);
+            drop(home.ensure_created(&checkout_dir).unwrap());
+            let grants_json = default_grants_map();
+            let spec = build_spec(instance, &grants_json);
+            let config = build_host_config(instance, spec.clone(), &checkout_dir, decl_entries);
             let db = home
                 .share_files()
                 .unwrap()
@@ -78,49 +79,48 @@ pub(super) mod fixture {
                 (Box::new(default_evaluators()), None),
             )
             .unwrap();
+            let pool = TurnPool::for_home(&home).unwrap();
             Self {
                 _dir: dir,
                 home,
-                roots,
-                roster,
-                seating: default_seating(),
-                shared_caches: BTreeMap::new(),
-                declarations,
+                checkout_dir,
+                config,
+                grants_json,
+                decl_entries: decl_entries.to_vec(),
                 engine,
-                pool: TurnPool::default(),
+                pool,
                 seat_seq: 0,
             }
         }
 
-        pub(in super::super) fn try_policy<'a>(
-            &'a self,
-            store: Option<&'a PolicyStore>,
-        ) -> Result<CachePolicy<'a>, PolicyOutcome> {
-            CachePolicy::new(
-                PolicyContext {
-                    instance: "demo",
-                    roster: &self.roster,
-                    seating: &self.seating,
-                    shared_caches: &self.shared_caches,
-                    declarations: &self.declarations,
-                    roots: &self.roots,
-                    engine: &self.engine,
-                    home: &self.home,
-                    pool: &self.pool,
-                },
-                store,
-            )
+        pub(in super::super) fn try_policy(&self) -> Result<CachePolicy<'_>, PolicyOutcome> {
+            CheckedInstallation::new(&self.home, &self.config, &self.engine, &self.pool)
+                .map(CachePolicy::new)
         }
 
-        pub(in super::super) fn policy<'a>(
-            &'a self,
-            store: Option<&'a PolicyStore>,
-        ) -> CachePolicy<'a> {
-            self.try_policy(store).unwrap()
+        pub(in super::super) fn policy(&self) -> CachePolicy<'_> {
+            self.try_policy().unwrap()
+        }
+
+        pub(in super::super) fn clean_consumers(&self) -> ObservedConsumers {
+            ObservedConsumers {
+                provenance: Some(self.policy().provenance().clone()),
+                baseline: Some(BaselineStatus::ProvenClean),
+                process_confinement: Confinement::Unconfined,
+                ..ObservedConsumers::default()
+            }
+        }
+
+        pub(in super::super) fn observe_ready(&self) -> Observed {
+            self.policy().observe_ready_store().unwrap()
+        }
+
+        pub(in super::super) fn granted_dir(&self) -> PathBuf {
+            self.home.state_dir.join("roots")
         }
 
         pub(in super::super) fn create_tagged_dir(&self, root: &str, relative: &str) -> PathBuf {
-            let dir = self.roots.granted.join(root).join(relative);
+            let dir = self.granted_dir().join(root).join(relative);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("CACHEDIR.TAG"), CACHEDIR_TAG_CONTENT).unwrap();
             fs::write(dir.join("payload.bin"), b"cache-data").unwrap();
@@ -128,8 +128,7 @@ pub(super) mod fixture {
         }
 
         pub(in super::super) fn root_str(&self, root: &str) -> String {
-            self.roots
-                .granted
+            self.granted_dir()
                 .join(root)
                 .canonicalize()
                 .unwrap()
@@ -158,17 +157,13 @@ pub(super) mod fixture {
             self.engine.close_seat(sid).unwrap();
         }
 
-        pub(in super::super) fn enroll_clean(
-            &self,
-            targets: &[TargetSpec],
-        ) -> (PolicyStore, PolicyAnchor) {
-            let observer = StaticObserver(clean_consumers());
-            let EnrollOutcome::Enrolled { store, anchor } =
-                self.policy(None).enroll(targets, &[], &observer)
+        pub(in super::super) fn enroll_clean(&self, targets: &[TargetSpec]) -> EnrollmentReceipt {
+            let observer = StaticObserver(self.clean_consumers());
+            let EnrollOutcome::Enrolled { receipt } = self.policy().enroll(targets, &[], &observer)
             else {
                 panic!("expected Enrolled");
             };
-            (store, anchor)
+            receipt
         }
 
         pub(in super::super) fn reopen_engine(&self) -> Engine<SqliteTrailStore, ManualClock> {
@@ -188,31 +183,73 @@ pub(super) mod fixture {
             .unwrap()
         }
 
+        pub(in super::super) fn reopen_pool(&self) -> TurnPool {
+            TurnPool::for_home(&self.home).unwrap()
+        }
+
+        pub(in super::super) fn set_declarations(&mut self, entries: &[Value]) {
+            self.decl_entries = entries.to_vec();
+            self.config.disposable_caches = check_disposable_caches(
+                &json!({ "name": self.home.name, "disposableCaches": entries }),
+                &self.config.spec.roster().grants,
+            )
+            .unwrap();
+        }
+
         pub(in super::super) fn add_other_grantee_files(
             &mut self,
             grantee: &str,
             root: &str,
             mode: FilesGrantMode,
         ) {
-            self.roster.grants.insert(
+            let mode_str = match mode {
+                FilesGrantMode::Read => "read",
+                FilesGrantMode::ReadWrite => "read-write",
+            };
+            self.grants_json.insert(
                 grantee.to_owned(),
-                GranteeGrants {
-                    files: vec![FilesGrantDecl {
-                        root: root.to_owned(),
-                        mode,
-                    }],
-                    ..GranteeGrants::default()
-                },
+                json!({
+                    "roots": [{ "root": root }],
+                    "files": [{ "root": root, "mode": mode_str }]
+                }),
             );
+            self.rebuild_spec();
         }
 
         pub(in super::super) fn add_process_grant(&mut self, grantee: &str, executable: &str) {
-            let entry = self.roster.grants.entry(grantee.to_owned()).or_default();
-            entry.process.push(ProcessGrantDecl {
-                executable: executable.to_owned(),
-                args: Vec::new(),
-                prefix: true,
-            });
+            let entry = self
+                .grants_json
+                .entry(grantee.to_owned())
+                .or_insert_with(|| json!({}));
+            let obj = entry.as_object_mut().unwrap();
+            let procs = obj
+                .entry("process")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .unwrap();
+            procs.push(json!({ "executable": executable, "args": [] }));
+            self.rebuild_spec();
+        }
+
+        pub(in super::super) fn revoke_guild_cache_grant(&mut self) {
+            self.grants_json.insert(
+                String::from("guild"),
+                json!({
+                    "files": [{ "root": "config", "mode": "read" }]
+                }),
+            );
+            self.decl_entries.clear();
+            self.rebuild_spec();
+        }
+
+        pub(in super::super) fn rebuild_spec(&mut self) {
+            let spec = build_spec(&self.home.name, &self.grants_json);
+            self.config.spec = spec;
+            self.config.disposable_caches = check_disposable_caches(
+                &json!({ "name": self.home.name, "disposableCaches": self.decl_entries }),
+                &self.config.spec.roster().grants,
+            )
+            .unwrap();
         }
 
         pub(in super::super) fn write_staged_ready(&self, seat: &str) {
@@ -253,32 +290,34 @@ pub(super) mod fixture {
         }
     }
 
-    fn init_dirs(home: &InstallationHome) -> WorldRoots {
+    fn init_dirs(home: &InstallationHome, checkout_dir: &Path) {
         fs::create_dir_all(&home.config_dir).unwrap();
         fs::create_dir_all(&home.share_dir).unwrap();
         fs::create_dir_all(&home.state_dir).unwrap();
-        let granted = home.state_dir.join("roots");
-        fs::create_dir_all(granted.join("cache")).unwrap();
-        WorldRoots {
-            config: home.config_dir.clone(),
-            granted,
-            artifacts: home.share_dir.join("artifacts"),
-        }
+        fs::create_dir_all(checkout_dir).unwrap();
+        fs::create_dir_all(home.state_dir.join("roots").join("cache")).unwrap();
     }
 
-    fn default_spec() -> InstallationSpec {
-        let grants = json!({
-            "guild": {
+    fn default_grants_map() -> Map<String, Value> {
+        let mut map = Map::new();
+        map.insert(
+            String::from("guild"),
+            json!({
                 "roots": [{ "root": "cache" }],
                 "files": [
                     { "root": "config", "mode": "read" },
                     { "root": "cache", "mode": "read-write" }
                 ]
-            }
-        });
+            }),
+        );
+        map
+    }
+
+    fn build_spec(instance: &str, grants_map: &Map<String, Value>) -> InstallationSpec {
+        let grants = Value::Object(grants_map.clone());
         let raw = format!(
             r#"{{
-              "format":"telar.spec/1","name":"demo",
+              "format":"telar.spec/1","name":{instance:?},
               "schemas":{{"empty":{{"kind":"struct","fields":{{}}}},"case-data":{{"kind":"struct","fields":{{"slot":{{"schema":{{"kind":"string","nonEmpty":true}}}}}}}}}},
               "classes":{{"ops":{{"authorizedRoles":["worker"],"requires":[],"admitsImpossible":false}}}},
               "roles":{{"worker":{{"view":"all"}}}},
@@ -293,21 +332,27 @@ pub(super) mod fixture {
             .unwrap()
     }
 
-    fn default_seating() -> SeatingConfig {
-        let mut seating = SeatingConfig::default();
-        seating.roles.insert(
-            String::from("worker"),
-            RoleSeatingConfig {
-                profiles: vec![ProfileConfig {
-                    runtime: String::from("telar.std/runtime/acp/1"),
-                    account: String::from("acct-a"),
-                    group: None,
-                    cfg: BTreeMap::new(),
-                }],
-                ..RoleSeatingConfig::default()
+    fn build_host_config(
+        instance: &str,
+        spec: InstallationSpec,
+        checkout_dir: &Path,
+        decl_entries: &[Value],
+    ) -> HostConfig {
+        let raw = json!({
+            "name": instance,
+            "seating": {
+                "roles": {
+                    "worker": {
+                        "profile": {
+                            "runtime": "telar.std/runtime/acp/1",
+                            "account": "acct-a"
+                        }
+                    }
+                }
             },
-        );
-        seating
+            "disposableCaches": decl_entries
+        });
+        parse_host_config_from_value(&raw, spec, checkout_dir.to_path_buf()).unwrap()
     }
 
     fn write_staged(home: &InstallationHome, seat: &str, staged: &Staged) {
@@ -375,14 +420,6 @@ pub(super) mod fixture {
         }
     }
 
-    pub(in super::super) fn clean_consumers() -> ObservedConsumers {
-        ObservedConsumers {
-            baseline: Some(BaselineStatus::ProvenClean),
-            process_confinement: Confinement::Unconfined,
-            ..ObservedConsumers::default()
-        }
-    }
-
     pub(in super::super) fn decl_shared(path: &str) -> Value {
         json!({ "grantee": "guild", "root": "cache", "path": path, "owner": "shared" })
     }
@@ -397,6 +434,55 @@ pub(super) mod fixture {
             root: String::from("cache"),
             relative: relative.to_owned(),
             expected_generation: None,
+        }
+    }
+
+    pub(in super::super) fn abs_output(label: &str, path: PathBuf) -> WorkerOutput {
+        WorkerOutput {
+            label: label.to_owned(),
+            path,
+            base: None,
+        }
+    }
+
+    pub(in super::super) fn confined_route(
+        cwd: PathBuf,
+        outputs: Vec<WorkerOutput>,
+    ) -> RouteOutputSet {
+        RouteOutputSet::Complete {
+            pinned_cwd: cwd,
+            confinement: Confinement::ProvenConfined,
+            outputs,
+        }
+    }
+
+    pub(in super::super) type ProofPathGen = ((String, String), u64);
+
+    pub(in super::super) fn proof_exited(
+        attempt_id: &str,
+        launch_id: &str,
+        grant: &str,
+        paths: Vec<ProofPathGen>,
+    ) -> ExitProof {
+        ExitProof::GroupAndDescriptorsExited {
+            attempt_id: attempt_id.to_owned(),
+            launch_id: launch_id.to_owned(),
+            grant: grant.to_owned(),
+            paths: paths.into_iter().collect(),
+        }
+    }
+
+    pub(in super::super) fn proof_nospawn(
+        attempt_id: &str,
+        launch_id: &str,
+        grant: &str,
+        paths: Vec<ProofPathGen>,
+    ) -> ExitProof {
+        ExitProof::NoSpawnProven {
+            attempt_id: attempt_id.to_owned(),
+            launch_id: launch_id.to_owned(),
+            grant: grant.to_owned(),
+            paths: paths.into_iter().collect(),
         }
     }
 

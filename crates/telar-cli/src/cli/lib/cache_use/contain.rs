@@ -2,7 +2,7 @@ use super::coverage::ResolvedTarget;
 use super::{DenyReason, PolicyOutcome};
 use std::ffi::OsStr;
 use std::path::{Component, Path};
-use telar_powers::files::{FilesError, FilesPower, check_contained_entry, is_physically_disjoint};
+use telar_powers::files::{FilesError, FilesPower, check_contained_entry};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TargetKind {
@@ -18,10 +18,6 @@ pub(super) fn verify_target_physical_path(
         return Ok(());
     }
     verify_physical_prefix(out_power, relative, TargetKind::DirOnly)
-}
-
-pub(super) fn target_physically_disjoint(target: &ResolvedTarget, candidate: &Path) -> bool {
-    is_physically_disjoint(&target.out_power, &target.relative, candidate).unwrap_or(false)
 }
 
 pub(super) fn is_physically_contained(

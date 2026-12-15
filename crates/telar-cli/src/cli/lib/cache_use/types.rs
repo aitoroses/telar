@@ -1,3 +1,5 @@
+use super::capability::InstallationProvenance;
+use super::physical::PhysicalWitness;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -104,6 +106,17 @@ pub(in super::super) enum Subject {
 pub(in super::super) struct WorkerOutput {
     pub label: String,
     pub path: PathBuf,
+    pub base: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in super::super) enum RouteOutputSet {
+    Unknown(String),
+    Complete {
+        pinned_cwd: PathBuf,
+        confinement: Confinement,
+        outputs: Vec<WorkerOutput>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +170,13 @@ pub(in super::super) enum PublisherParticipation {
     CannotParticipate,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in super::super) enum PublisherState {
+    #[default]
+    Active,
+    Exited,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in super::super) enum WeakExitSignal {
     ElapsedTime,
@@ -172,13 +192,13 @@ pub(in super::super) enum ExitProof {
         attempt_id: String,
         launch_id: String,
         grant: String,
-        paths: BTreeSet<(String, String)>,
+        paths: BTreeMap<(String, String), u64>,
     },
     GroupAndDescriptorsExited {
         attempt_id: String,
         launch_id: String,
         grant: String,
-        paths: BTreeSet<(String, String)>,
+        paths: BTreeMap<(String, String), u64>,
     },
     UnverifiedSignal {
         attempt_id: String,
@@ -192,6 +212,7 @@ pub(in super::super) enum ExitProof {
 pub(in super::super) struct PendingResolution {
     pub operation: String,
     pub grant: String,
+    pub generations: BTreeMap<(String, String), u64>,
     pub outcome: Outcome,
 }
 
@@ -207,6 +228,7 @@ pub(in super::super) struct PluginAccess {
 pub(in super::super) struct PublisherEntry {
     pub id: String,
     pub participation: PublisherParticipation,
+    pub state: PublisherState,
     pub reachable_paths: Vec<PathBuf>,
 }
 
@@ -229,6 +251,7 @@ pub(in super::super) struct RetainedDescriptor {
     pub holder: String,
     pub launch_id: Option<String>,
     pub path: PathBuf,
+    pub witness: Option<PhysicalWitness>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,10 +259,12 @@ pub(in super::super) struct SurvivingChild {
     pub launch_id: String,
     pub seat: Option<String>,
     pub paths: Vec<PathBuf>,
+    pub witnesses: Vec<PhysicalWitness>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(in super::super) struct ObservedConsumers {
+    pub provenance: Option<InstallationProvenance>,
     pub revision: u64,
     pub baseline: Option<BaselineStatus>,
     pub process_confinement: Confinement,
@@ -253,12 +278,15 @@ pub(in super::super) struct ObservedConsumers {
     pub exit_proofs: Vec<ExitProof>,
     pub pending_resolutions: Vec<PendingResolution>,
     pub extra_route_seats: BTreeSet<String>,
+    pub seat_routes: BTreeMap<String, RouteOutputSet>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(in super::super) struct AttemptEvidence {
     pub format: String,
+    pub installation_generation: String,
+    pub enrollment_digest: String,
     pub attempt_id: String,
     pub grant: String,
     pub subject: Subject,
@@ -268,6 +296,7 @@ pub(in super::super) struct AttemptEvidence {
     pub route: String,
     pub keys: BTreeMap<String, String>,
     pub generations: BTreeMap<String, u64>,
+    pub witnesses: BTreeMap<String, PhysicalWitness>,
 }
 
 pub(in super::super) trait PolicyObserver {

@@ -1,3 +1,5 @@
+use super::config::HostConfig;
+use super::home::InstallationHome;
 use super::refusal::cli_refusal;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -8,7 +10,7 @@ use telar_core::protocol::{FilesGrantDecl, FilesGrantMode, RosterSpec};
 use telar_core::world::{GrantIssuer, PowerKind};
 use telar_js::JsFilesBridge;
 use telar_powers::files::{FilesError, FilesPower};
-use telar_std::host::{GrantedBridge, PieceId, WorldRoots};
+use telar_std::host::{ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, GrantedBridge, PieceId, WorldRoots};
 
 #[derive(Clone, Copy)]
 enum RootAccess {
@@ -160,6 +162,14 @@ impl GrantedJsFilesBridge {
                 Ok(json!({ "ok": true }).to_string())
             }
         }
+    }
+}
+
+pub(super) fn world_roots_for(config: &HostConfig, home: &InstallationHome) -> WorldRoots {
+    WorldRoots {
+        config: config.checkout_dir.clone(),
+        granted: home.state_dir.join(GRANTED_ROOTS_DIR),
+        artifacts: home.share_dir.join(ARTIFACTS_ROOT),
     }
 }
 

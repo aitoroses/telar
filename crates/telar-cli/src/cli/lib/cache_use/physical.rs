@@ -1,0 +1,219 @@
+use super::{DeferReason, PolicyOutcome};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
+use telar_powers::files::{
+    FilesPower, LeafLinkState, PathWitness, inspect_absolute_witness, inspect_path_witness,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PhysicalRelation {
+    Overlap,
+    Disjoint,
+    Unknown,
+}
+
+impl PhysicalRelation {
+    pub(super) const fn is_disjoint(self) -> bool {
+        matches!(self, Self::Disjoint)
+    }
+
+    pub(super) const fn may_overlap(self) -> bool {
+        !self.is_disjoint()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(in super::super) enum WitnessLinkKind {
+    SingleOrDir,
+    MultiLinkFile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(in super::super) struct PhysicalWitness {
+    pub resolved: PathBuf,
+    pub ancestors: BTreeSet<(u64, u64)>,
+    pub leaf: Option<(u64, u64)>,
+    pub link_kind: WitnessLinkKind,
+    pub complete_ancestry: bool,
+}
+
+impl PhysicalWitness {
+    pub(super) fn from_power(w: PathWitness) -> Self {
+        let link_kind = match w.link_state {
+            LeafLinkState::SingleOrDir => WitnessLinkKind::SingleOrDir,
+            LeafLinkState::MultiLinkFile => WitnessLinkKind::MultiLinkFile,
+        };
+        Self {
+            resolved: w.resolved,
+            ancestors: w.ancestors,
+            leaf: w.leaf,
+            link_kind,
+            complete_ancestry: w.complete_ancestry,
+        }
+    }
+
+    const fn is_multi_link(&self) -> bool {
+        matches!(self.link_kind, WitnessLinkKind::MultiLinkFile)
+    }
+}
+
+pub(super) fn witness_target(
+    out_power: &FilesPower,
+    relative: &str,
+) -> Result<PhysicalWitness, PolicyOutcome> {
+    inspect_path_witness(out_power, relative)
+        .map(PhysicalWitness::from_power)
+        .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e.to_string())))
+}
+
+pub(super) fn witness_absolute(path: &Path) -> Option<PhysicalWitness> {
+    inspect_absolute_witness(path).map(PhysicalWitness::from_power)
+}
+
+pub(super) fn compare_prospective_witnesses(
+    a: &PhysicalWitness,
+    b: &PhysicalWitness,
+) -> PhysicalRelation {
+    if a.resolved.as_os_str().is_empty() || b.resolved.as_os_str().is_empty() {
+        return PhysicalRelation::Unknown;
+    }
+    if a.leaf.is_some_and(|id| b.ancestors.contains(&id))
+        || b.leaf.is_some_and(|id| a.ancestors.contains(&id))
+    {
+        return PhysicalRelation::Overlap;
+    }
+    if a.is_multi_link() || b.is_multi_link() {
+        return PhysicalRelation::Unknown;
+    }
+    if folded_paths_overlap(&a.resolved, &b.resolved) {
+        return PhysicalRelation::Overlap;
+    }
+    PhysicalRelation::Disjoint
+}
+
+pub(super) fn compare_witness_to_prospective_path(
+    target: &PhysicalWitness,
+    candidate: &Path,
+) -> PhysicalRelation {
+    if !candidate.is_absolute() {
+        return PhysicalRelation::Unknown;
+    }
+    let Some(cand) = witness_absolute(candidate) else {
+        return PhysicalRelation::Unknown;
+    };
+    if folded_paths_overlap(&target.resolved, candidate) {
+        return PhysicalRelation::Overlap;
+    }
+    compare_prospective_witnesses(target, &cand)
+}
+
+pub(super) fn compare_witness_to_open_object(
+    target: &PhysicalWitness,
+    open_witness: Option<&PhysicalWitness>,
+    open_path: &Path,
+) -> PhysicalRelation {
+    if let Some(live) = open_witness {
+        return compare_target_with_live_object(target, live);
+    }
+    if !open_path.is_absolute() {
+        return PhysicalRelation::Unknown;
+    }
+    let Some(live) = witness_absolute(open_path) else {
+        return PhysicalRelation::Unknown;
+    };
+    if live.leaf.is_none() || !live.complete_ancestry {
+        return PhysicalRelation::Unknown;
+    }
+    if folded_paths_overlap(&target.resolved, open_path) {
+        return PhysicalRelation::Overlap;
+    }
+    compare_target_with_live_object(target, &live)
+}
+
+fn compare_target_with_live_object(
+    target: &PhysicalWitness,
+    live: &PhysicalWitness,
+) -> PhysicalRelation {
+    if target.leaf.is_some_and(|id| live.ancestors.contains(&id))
+        || live.leaf.is_some_and(|id| target.ancestors.contains(&id))
+    {
+        return PhysicalRelation::Overlap;
+    }
+    if live.leaf.is_none() || !live.complete_ancestry || live.is_multi_link() {
+        return PhysicalRelation::Unknown;
+    }
+    if target.resolved.as_os_str().is_empty() || live.resolved.as_os_str().is_empty() {
+        return PhysicalRelation::Unknown;
+    }
+    if folded_paths_overlap(&target.resolved, &live.resolved) {
+        return PhysicalRelation::Overlap;
+    }
+    PhysicalRelation::Disjoint
+}
+
+pub(super) fn witness_covers_prior(requested: &PhysicalWitness, prior: &PhysicalWitness) -> bool {
+    if requested.resolved.as_os_str().is_empty() || prior.resolved.as_os_str().is_empty() {
+        return false;
+    }
+    if let Some(req_id) = requested.leaf
+        && !prior.ancestors.contains(&req_id)
+    {
+        return false;
+    }
+    let req_parts = exact_components(&requested.resolved);
+    let prior_parts = exact_components(&prior.resolved);
+    !req_parts.is_empty()
+        && prior_parts.len() >= req_parts.len()
+        && prior_parts.get(..req_parts.len()) == Some(req_parts.as_slice())
+}
+
+pub(super) fn folded_paths_overlap(a: &Path, b: &Path) -> bool {
+    let ca = folded_components(a);
+    let cb = folded_components(b);
+    !ca.is_empty() && !cb.is_empty() && ca.iter().zip(&cb).all(|(x, y)| x == y)
+}
+
+pub(super) fn folded_path(path: &Path) -> String {
+    folded_components(path).join("/")
+}
+
+pub(super) fn folded_components(path: &Path) -> Vec<String> {
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => parts.push(String::from("/")),
+            Component::Normal(s) => parts.push(s.to_string_lossy().to_ascii_lowercase()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.len() > 1 {
+                    drop(parts.pop());
+                }
+            }
+            Component::Prefix(p) => {
+                parts.push(p.as_os_str().to_string_lossy().to_ascii_lowercase());
+            }
+        }
+    }
+    parts
+}
+
+fn exact_components(path: &Path) -> Vec<String> {
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => parts.push(String::from("/")),
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.len() > 1 {
+                    drop(parts.pop());
+                }
+            }
+            Component::Prefix(p) => parts.push(p.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
+    parts
+}
