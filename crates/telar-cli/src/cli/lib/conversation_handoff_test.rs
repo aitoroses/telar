@@ -1,4 +1,5 @@
 use super::super::conversation_live_ledger::live_ledger::{self, OwnerTag};
+use super::super::conversation_wire_frame::WireFrame;
 use super::Peer;
 use std::cell::Cell;
 
@@ -45,40 +46,40 @@ impl Clone for FrameLease {
     }
 }
 impl FrameLease {
-    pub(in super::super) fn start(line: &str) -> Option<Self> {
+    pub(in super::super) fn start(frame: &WireFrame) -> Option<Self> {
         if !MEASURE.get() {
             return None;
         }
-        live_ledger::set_total(OwnerTag::Outbound, retained().saturating_add(line.len()));
+        live_ledger::set_total(OwnerTag::Outbound, retained().saturating_add(frame.len()));
         Some(Self {
-            addr: line.as_ptr().addr(),
-            len: line.len(),
+            addr: frame.primary_payload_ptr(),
+            len: frame.len(),
         })
     }
-    pub(in super::super) fn validating(&self, line: &str) {
-        assert_eq!(self.addr, line.as_ptr().addr());
-        assert_eq!(self.len, line.len());
+    pub(in super::super) fn validating(&self, frame: &WireFrame) {
+        assert!(frame.contains_ptr(self.addr));
+        assert_eq!(self.len, frame.len());
         update(|s| s.validated = s.validated.saturating_add(1));
     }
     pub(in super::super) fn queued(mut self, peer: &mut Peer) {
         let frame = peer.out.back_mut().unwrap();
-        let same = self.addr == frame.bytes.as_ptr().addr();
-        assert_eq!(frame.bytes.len(), self.len.saturating_add(1));
-        assert_eq!(frame.bytes.last(), Some(&b'\n'));
+        let same = frame.frame.contains_ptr(self.addr);
+        assert_eq!(frame.total_len, self.len.saturating_add(1));
+        assert!(frame.frame.ends_with_lf());
         if same {
             live_ledger::set_total(OwnerTag::Outbound, retained().saturating_add(1));
         } else {
             live_ledger::set_total(
                 OwnerTag::Outbound,
-                retained().saturating_add(frame.bytes.len()),
+                retained().saturating_add(frame.total_len),
             );
             live_ledger::set_total(
                 OwnerTag::Outbound,
                 retained().checked_sub(self.len).unwrap(),
             );
         }
-        self.addr = frame.bytes.as_ptr().addr();
-        self.len = frame.bytes.len();
+        self.addr = frame.frame.primary_payload_ptr();
+        self.len = frame.total_len;
         update(|s| {
             s.queued = s.queued.saturating_add(1);
             s.moved = s.moved.saturating_add(usize::from(!same));
@@ -86,9 +87,8 @@ impl FrameLease {
         });
         frame.lease = Some(self);
     }
-    pub(in super::super) fn written(&self, bytes: &[u8], n: usize) {
-        assert_eq!(self.addr, bytes.as_ptr().addr());
-        assert_eq!(self.len, bytes.len());
+    pub(in super::super) fn written(&self, total_len: usize, n: usize) {
+        assert_eq!(self.len, total_len);
         update(|s| s.written = s.written.saturating_add(n));
     }
 }

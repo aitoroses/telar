@@ -232,7 +232,7 @@ mod tests {
             prev = end;
         }
         ChunkLines {
-            bytes,
+            bytes: super::super::conversation_wire_frame::ChunkBuf::from_vec(bytes),
             cut,
             lines: u64::try_from(line_ends.len()).unwrap(),
             stamp,

@@ -335,7 +335,7 @@ export function call(frame) {
             assert!(
                 call_staged_bounded(
                     world,
-                    ((&json!({}), "s1", "/cwd"), "", &json!({})),
+                    ((&json!({}), "s1", "/cwd"), String::new(), &json!({})),
                     (1024, remaining.checked_sub(1024).unwrap()),
                     (budget, metrics)
                 )

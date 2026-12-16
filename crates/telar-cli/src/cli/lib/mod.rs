@@ -25,6 +25,8 @@ mod config_update;
 mod configuration;
 mod context;
 mod conversation_admit;
+#[cfg(test)]
+mod conversation_alloc_proof_test;
 mod conversation_auth;
 #[cfg(test)]
 mod conversation_batch_split_test;
@@ -83,6 +85,7 @@ mod conversation_stage_proof_test;
 #[cfg(test)]
 mod conversation_turn_budget_test;
 mod conversation_wire;
+mod conversation_wire_frame;
 #[cfg(test)]
 mod crash_seam_test;
 mod disk;
@@ -173,7 +176,7 @@ use self::context::{
 pub use self::conversation_auth::Binding;
 pub use self::conversation_budget::TurnBudget;
 pub use self::conversation_endpoint::{
-    ConversationEndpoint, Page, Paged, SnapshotSource, WitnessStatus,
+    ConversationEndpoint, Page, Paged, SnapshotSource, WireFrame, WitnessStatus,
 };
 pub use self::conversation_focus::{FocusEnv, FocusTarget, request_focus};
 pub use self::conversation_host::{Authority, ConversationDriver, ConversationService};

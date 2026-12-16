@@ -7,23 +7,23 @@ use super::conversation_history_compact::{
     pack_compact_item_meta_batch, stage_pools_bytes,
 };
 use super::conversation_history_index::{
-    AliasDelta, ChunkLines, ChunkStep, HistoryIndex, HistoryMetrics, IncompleteRecheck, LineSpill,
-    MAX_BYTES, MAX_CHUNK_KEYS, MAX_KEY_BYTES, PAGE_BYTES, PageEnd, StampCheck, VerifyOutcome,
-    VerifyPass, json_u64, read_chunk_step,
+    AliasDelta, CHUNK_BYTES, ChunkLines, ChunkStep, HistoryIndex, HistoryMetrics,
+    IncompleteRecheck, LineSpill, MAX_BYTES, MAX_CHUNK_KEYS, MAX_KEY_BYTES, PAGE_BYTES, PageEnd,
+    StampCheck, VerifyOutcome, VerifyPass, json_u64, read_chunk_step_capped,
 };
 use super::conversation_history_reduce::ChunkReducerPass;
 use super::conversation_history_resume::ResumeState;
 use super::conversation_history_stage::{
     AccumDelta, InputEdge, ItemsBatch, ItemsPick, MIN_LARGE_KEY_ROOM, MIN_PAGE_ROOM,
-    RESP_WIRE_OVERHEAD, ReduceBatch, ReduceDelta, ReduceLimits, ReducePick, RouteMeta, StagePick,
-    base_req_bytes, call_staged_bounded, clamp_req_max_bytes, exact_req_cap, json_str_utf8_bytes,
-    json_value_utf8_bytes, pack_str_batch, pick_stage_span_from_rest, record_js_digest_metrics,
-    split_caps,
+    RESP_WIRE_OVERHEAD, ReduceBatch, ReduceDelta, ReduceLimits, ReducePick, RouteMeta,
+    call_staged_bounded, clamp_req_max_bytes, exact_req_cap, json_str_utf8_bytes,
+    json_value_utf8_bytes, pack_str_batch, record_js_digest_metrics, split_caps,
 };
 use super::conversation_history_state::{MAX_LOG, Stream};
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
 use super::conversation_page_writer::{FrameSink, PageBuilder, SnapshotEnvelope};
+use super::conversation_wire_frame::{ChunkBuf, WireFrame};
 use super::runner_impl::InstallationWorld;
 use core::mem;
 use core::task::Poll;
@@ -72,7 +72,7 @@ pub(super) fn reply_limits(
 }
 
 pub(super) struct ResumeWindow<'a> {
-    pub(super) previous: &'a BTreeMap<usize, Vec<u8>>,
+    pub(super) previous: &'a BTreeMap<usize, WireFrame>,
     pub(super) sent: u64,
     pub(super) frame: &'a SnapshotEnvelope,
 }
@@ -274,7 +274,7 @@ impl DeferredSuffix {
             .base_offset
             .saturating_add(u64::try_from(cut).unwrap_or(u64::MAX));
         Some(ChunkLines {
-            bytes: self.bytes,
+            bytes: ChunkBuf::from_vec(self.bytes),
             cut,
             lines,
             stamp: self.stamp,
@@ -305,7 +305,6 @@ pub(super) fn seal_chunk_prefix(cl: &mut ChunkLines, admitted_lines: u64) -> Opt
     }
     if keep == cl.line_ends.len() {
         cl.bytes.clear();
-        cl.bytes.shrink_to_fit();
         cl.deferred = None;
         return Some(());
     }
@@ -314,7 +313,7 @@ pub(super) fn seal_chunk_prefix(cl: &mut ChunkLines, admitted_lines: u64) -> Opt
     let commit_end = cl
         .base_offset
         .saturating_add(u64::try_from(commit_cut).unwrap_or(u64::MAX));
-    let suffix_bytes = cl.bytes.get(commit_cut..cl.cut)?.to_vec();
+    let suffix_bytes = cl.bytes.split_suffix(commit_cut, cl.cut)?;
     let mut suffix_ends = Vec::with_capacity(cl.line_ends.len().saturating_sub(keep));
     for &end in cl.line_ends.get(keep..)? {
         suffix_ends.push(end.checked_sub(commit_cut)?);
@@ -330,7 +329,6 @@ pub(super) fn seal_chunk_prefix(cl: &mut ChunkLines, admitted_lines: u64) -> Opt
         trailing_incomplete: cl.trailing_incomplete,
     }));
     cl.bytes.clear();
-    cl.bytes.shrink_to_fit();
     cl.cut = commit_cut;
     cl.lines = admitted_lines;
     cl.new_end = commit_end;
@@ -712,38 +710,13 @@ pub(super) fn exchange_max_bytes(
         return ExchangeStep::Pending;
     };
     clamp_req_max_bytes(&mut req, caps.1);
-    call_staged_bounded(world, (route_meta, "", &req), caps, (budget, metrics))
-        .map_or(ExchangeStep::Failed, ExchangeStep::Ok)
-}
-
-pub(super) fn pick_stage_span_for_chunk(
-    cl: Option<&ChunkLines>,
-    (stage_id, pos): (&str, usize),
-    route_meta: RouteMeta<'_>,
-    budget: &TurnBudget,
-) -> StagePick {
-    let Some(cl) = cl else {
-        return StagePick::Failed;
-    };
-    let Some(raw) = cl.bytes.get(..cl.cut) else {
-        return StagePick::Failed;
-    };
-    let Ok(transcript) = str::from_utf8(raw) else {
-        return StagePick::Failed;
-    };
-    let Some(rest) = transcript.get(pos..) else {
-        return StagePick::Failed;
-    };
-    let req_fixed = base_req_bytes(route_meta)
-        .saturating_add(224)
-        .saturating_add(json_str_utf8_bytes(stage_id));
-    let avail = budget.encode_rem().saturating_sub(req_fixed);
-    let max_hash = budget.hash_rem().saturating_sub(1);
-    pick_stage_span_from_rest(
-        (pos, transcript.len(), raw.len()),
-        rest,
-        (req_fixed, avail, max_hash),
+    call_staged_bounded(
+        world,
+        (route_meta, String::new(), &req),
+        caps,
+        (budget, metrics),
     )
+    .map_or(ExchangeStep::Failed, ExchangeStep::Ok)
 }
 
 pub(super) struct OpenState {
@@ -875,10 +848,10 @@ impl OpenState {
     }
 }
 
-pub(super) fn read_or_take_deferred(
+pub(super) fn read_or_take_deferred_capped(
     at: &Transcript,
     (file_id, validated_stamp): (FileIdentity, FileStamp),
-    (offset, limit): (u64, u64),
+    (offset, limit, max_chunk): (u64, u64, usize),
     (deferred, spill, prefix_hasher): ChunkReadState<'_>,
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> ChunkStep {
@@ -888,11 +861,27 @@ pub(super) fn read_or_take_deferred(
     {
         return ChunkStep::Lines(Box::new(cl));
     }
-    read_chunk_step(
+    read_chunk_step_capped(
         at,
         (file_id, validated_stamp),
-        (offset, limit),
+        (offset, limit, max_chunk),
         (spill, prefix_hasher),
+        (budget, metrics),
+    )
+}
+
+pub(super) fn read_or_take_deferred(
+    at: &Transcript,
+    (file_id, validated_stamp): (FileIdentity, FileStamp),
+    (offset, limit): (u64, u64),
+    (deferred, spill, prefix_hasher): ChunkReadState<'_>,
+    (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+) -> ChunkStep {
+    read_or_take_deferred_capped(
+        at,
+        (file_id, validated_stamp),
+        (offset, limit, CHUNK_BYTES),
+        (deferred, spill, prefix_hasher),
         (budget, metrics),
     )
 }
@@ -988,7 +977,7 @@ pub(super) fn assemble_resume_page(
     }
     let sink = r.frame_sink.as_mut()?;
     #[cfg(test)]
-    return sink.step(env, budget, metrics, env.retained_bytes());
+    return Some(sink.step(env, budget, metrics, env.retained_bytes()));
     #[cfg(not(test))]
-    sink.step(env, budget, metrics, 0)
+    Some(sink.step(env, budget, metrics, 0))
 }

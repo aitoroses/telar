@@ -246,13 +246,10 @@ impl FilesPower {
                 message: format!("{path} changed while opening"),
             });
         }
-        let mut bytes = Vec::new();
-        if offset < pre.size() && max_len > 0 {
-            let cap = u64::try_from(max_len).unwrap_or(u64::MAX);
-            file.seek(SeekFrom::Start(offset))
-                .and_then(|_| file.take(cap).read_to_end(&mut bytes))
-                .map_err(|e| socket::io_err(&e))?;
-        }
+        let want = usize::try_from(pre.size().saturating_sub(offset))
+            .unwrap_or(max_len)
+            .min(max_len);
+        let bytes = read_exact_up_to(&mut file, offset, want)?;
         let (_, post) = identity::regular_stamp(&self.root, path)?;
         Ok(CheckedRange { pre, bytes, post })
     }
@@ -260,6 +257,26 @@ impl FilesPower {
     pub fn watch_dirty(&self, relative_path: &str) -> Result<FileDirty, FilesError> {
         FileDirty::for_file(&self.root, relative_path)
     }
+}
+
+fn read_exact_up_to(file: &mut File, offset: u64, want: usize) -> Result<Vec<u8>, FilesError> {
+    let mut bytes = vec![0_u8; want];
+    if want == 0 {
+        return Ok(bytes);
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| socket::io_err(&e))?;
+    let mut filled = 0_usize;
+    while let Some(dst) = bytes.get_mut(filled..)
+        && !dst.is_empty()
+    {
+        match file.read(dst).map_err(|e| socket::io_err(&e))? {
+            0 => break,
+            n => filled = filled.saturating_add(n),
+        }
+    }
+    bytes.truncate(filled);
+    Ok(bytes)
 }
 
 #[cfg(test)]

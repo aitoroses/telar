@@ -38,6 +38,7 @@ use telar_powers::files::{UnixEndpoint, UnixPeer};
 
 pub(super) use super::conversation_lifecycle::Upserts;
 pub use super::conversation_lifecycle::{Page, Paged, SnapshotSource, WitnessStatus};
+pub use super::conversation_wire_frame::WireFrame;
 
 type PageStepTarget<'a> = (
     &'a Binding,
@@ -555,11 +556,12 @@ impl ConversationEndpoint {
         let Stage::Client(c) = &peer.stage else {
             return;
         };
-        let binding = c.binding.clone();
-        match self.decoder.start_inbound(peer, binding, line) {
+        match self.decoder.start_inbound(peer, c.binding.clone(), line) {
             ValidateStep::Pending => {}
             ValidateStep::Err(code) => self.malformed(id, peer, code),
-            ValidateStep::Ok(valid) => self.dispatch_validated_client((id, clock), peer, &valid),
+            ValidateStep::Ok(v) => {
+                self.dispatch_validated_client((id, clock), peer, &v.into_single_string());
+            }
         }
     }
 
@@ -954,11 +956,12 @@ impl ConversationDriver for ConversationEndpoint {
             peer.budget.reset();
         }
         self.invalidate_stale_peers();
+        let owner_id = |p: &Peer| p.stage.client().and_then(Client::owner).map(|o| o.0);
         let mut active: BTreeSet<u64> = self
             .peers
             .values()
             .filter(|p| !p.dead)
-            .filter_map(|p| p.stage.client().and_then(Client::owner).map(|o| o.0))
+            .filter_map(owner_id)
             .collect();
         let mut work = self.accept(clock);
         self.expire(clock);
@@ -966,17 +969,13 @@ impl ConversationDriver for ConversationEndpoint {
         for id in ids {
             work = work.saturating_add(self.service(id, clock));
         }
-        active.extend(
-            self.peers
-                .values()
-                .filter_map(|p| p.stage.client().and_then(Client::owner).map(|o| o.0)),
-        );
-        work = work.saturating_add(self.pump(clock));
+        active.extend(self.peers.values().filter_map(owner_id));
+        work = work
+            .saturating_add(self.pump(clock))
+            .saturating_add(drop_work)
+            .saturating_add(usize::from(self.decoder.has_any_pending_drops()));
         self.reap();
-        let pending_drops = usize::from(self.decoder.has_any_pending_drops());
-        work.saturating_add(drop_work)
-            .saturating_add(pending_drops)
-            .saturating_add(self.source.service_cleanup(&active))
+        work.saturating_add(self.source.service_cleanup(&active))
     }
 }
 

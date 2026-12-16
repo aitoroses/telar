@@ -7,15 +7,15 @@ use super::conversation_endpoint::{Page, Paged, Upserts, WitnessStatus};
 use super::conversation_history::Route;
 use super::conversation_history_batch::{
     DeferredSuffix, OpenRetire, OpenState, adopt_verified_stamp_for_stream, all_retired_replaced,
-    fold_one_item_id, read_or_take_deferred, validate_fold_item_ids,
+    fold_one_item_id, read_or_take_deferred, read_or_take_deferred_capped, validate_fold_item_ids,
 };
 use super::conversation_history_compact::{
     CompactHistoryItem, CompactItemId, MAX_PENDING_ITEMS, PendingItem, fold_compact_items,
-    live_tail_limits, pop_bounded_pending, validate_fold_compact_items,
+    live_tail_limits, open_chunk_limits, pop_bounded_pending, validate_fold_compact_items,
 };
 use super::conversation_history_index::{
-    ChunkStep, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, VerifyOutcome, VerifyPass,
-    WatchMode, WatchSource, digest_hex,
+    CHUNK_BYTES, ChunkStep, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, VerifyOutcome,
+    VerifyPass, WatchMode, WatchSource, digest_hex,
 };
 pub(super) use super::conversation_history_index::{
     IncompleteRecheck, IncompleteWitness, PageCursor, PrefixCheck, RebuildMode, SeedPhase,
@@ -550,10 +550,16 @@ impl Stream {
         if let Some(pass) = o.pending_reduce.take() {
             return self.step_open_reduce(world, o, pass, (budget, metrics));
         }
-        match read_or_take_deferred(
+        let open_text_bytes: usize = self.items.iter().map(|i| i.text.len()).sum();
+        let max_chunk = if open_text_bytes > 650_000 {
+            16_384
+        } else {
+            CHUNK_BYTES
+        };
+        match read_or_take_deferred_capped(
             &self.at,
             (self.file_id, self.validated_stamp),
-            (o.read_offset, o.high_water),
+            (o.read_offset, o.high_water, max_chunk),
             (&mut o.deferred, &mut o.spill, &self.prefix_hasher),
             (budget, metrics),
         ) {
@@ -573,7 +579,8 @@ impl Stream {
                     &self.index,
                     (owner_id, self.seat.clone()),
                     self.stages.clone(),
-                );
+                )
+                .with_limits(open_chunk_limits(open_text_bytes));
                 self.step_open_reduce(world, o, pass, (budget, metrics))
             }
             ChunkStep::Invalid => None,

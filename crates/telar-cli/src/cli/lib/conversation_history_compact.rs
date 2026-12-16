@@ -18,7 +18,7 @@ use std::sync::Arc;
 pub(super) const MAX_POOL_STRINGS: usize = 1_024;
 pub(super) const MAX_PENDING_ITEMS: usize = 1_024;
 pub(super) const LIVE_SIMULTANEOUS_BUDGET: usize = 1_400_000;
-pub(super) const PULL_RAW_REPLY_RESERVE: usize = 245_760;
+pub(super) const PULL_RAW_REPLY_RESERVE: usize = 32_768;
 pub(super) const PULL_GROWTH_RESERVE: usize = 16_384;
 pub(super) const MIN_LIVE_INCOMING_ROOM: usize = 65_536;
 pub(super) type PendingItem = (u64, Arc<CompactHistoryItem>);
@@ -108,33 +108,9 @@ pub(super) fn live_tail_limits(pending: &VecDeque<PendingItem>) -> Option<Reduce
     })
 }
 
-pub(super) fn parse_inline_changes_bounded(
-    raw_inline: &[Value],
-    max_bytes: usize,
-) -> Result<Vec<CompactHistoryItem>, DoneHeaderCheck> {
-    let mut bytes = 0_usize;
-    for entry in raw_inline {
-        let text = entry
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or(DoneHeaderCheck::Invalid)?;
-        bytes = bytes.saturating_add(text.len());
-        if bytes > max_bytes {
-            return Err(DoneHeaderCheck::CapacityExceeded);
-        }
-    }
-    if !raw_inline.is_empty() && bytes != max_bytes {
-        return Err(DoneHeaderCheck::Invalid);
-    }
-    let mut interner = StringInterner::default();
-    let mut inline_changes = Vec::with_capacity(raw_inline.len());
-    for entry in raw_inline {
-        inline_changes.push(
-            CompactHistoryItem::from_value(entry, &mut interner).ok_or(DoneHeaderCheck::Invalid)?,
-        );
-    }
-    Ok(inline_changes)
-}
+#[cfg(test)]
+pub(super) use super::conversation_history_pull::parse_inline_changes_bounded;
+pub(super) use super::conversation_history_pull::{open_chunk_limits, parse_inline_changes_moving};
 
 pub(super) fn pop_bounded_pending(
     pending: &mut VecDeque<PendingItem>,
@@ -443,6 +419,7 @@ impl CompactHistoryItem {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn from_value(v: &Value, interner: &mut StringInterner) -> Option<Self> {
         let obj = v.as_object()?;
         let id = CompactItemId::parse_interned(obj.get("id")?.as_str()?, interner);
@@ -450,6 +427,24 @@ impl CompactHistoryItem {
         let revision = json_u64(obj.get("revision")?)?;
         let role = CompactRole::from_name(obj.get("role")?.as_str()?)?;
         let text = obj.get("text")?.as_str()?.to_owned();
+        Some(Self {
+            id,
+            order,
+            revision,
+            role,
+            text,
+        })
+    }
+
+    pub(super) fn take_from_value(v: &mut Value, interner: &mut StringInterner) -> Option<Self> {
+        let obj = v.as_object_mut()?;
+        let id = CompactItemId::parse_interned(obj.get("id")?.as_str()?, interner);
+        let order = json_u64(obj.get("order")?)?;
+        let revision = json_u64(obj.get("revision")?)?;
+        let role = CompactRole::from_name(obj.get("role")?.as_str()?)?;
+        let Value::String(text) = obj.remove("text")? else {
+            return None;
+        };
         Some(Self {
             id,
             order,

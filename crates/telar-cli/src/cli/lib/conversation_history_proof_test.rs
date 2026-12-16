@@ -451,7 +451,7 @@ mod tests {
         assert!(!page1.complete);
         let (after_p1, _) = hist.metrics_snapshot();
         assert!(after_p1.page_encode_bytes <= 524_288);
-        let wire = page1.encoded_line.as_ref().unwrap().len();
+        let wire = page1.encoded_len().unwrap();
         assert_eq!(after_p1.page_assembly_bytes, wire);
         assert!(wire <= 524_288);
         let mut cur_page = drain_next_page(hist, b1, StreamOwner(1), &page1.cursor);

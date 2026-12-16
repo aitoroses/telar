@@ -18,13 +18,13 @@ use super::conversation_history_state::{
     IncompleteRecheck, IncompleteWitness, MAX_LOG, PrefixCheck, RebuildMode, ResumeStep, SeedPhase,
     StampCheck, Stream, StreamPhase,
 };
-use super::conversation_json_writer::{JsonWriter, WriteStep};
 use super::conversation_lifecycle::StreamOwner;
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
 use super::conversation_page_writer::{
-    EnvelopeBuilder, EnvelopeStep, FrameSink, SnapshotEnvelope, encode_delta, take_item,
+    EnvelopeBuilder, EnvelopeStep, FrameSink, SnapshotEnvelope, encode_delta, take_item_encoder,
 };
+use super::conversation_wire_frame::{ItemEncodeStep, ItemFrameEncoder, WireFrame};
 use super::runner_impl::InstallationWorld;
 use core::mem;
 use core::task::Poll;
@@ -49,12 +49,12 @@ pub(super) struct ResumeState {
     pub(super) retired_orders: BTreeSet<usize>,
     pub(super) staged_log: VecDeque<(CompactItemId, usize)>,
     pub(super) staged_sent: u64,
-    pub(super) delta_encoded: BTreeMap<usize, Vec<u8>>,
+    pub(super) delta_encoded: BTreeMap<usize, WireFrame>,
     pub(super) delta_total_bytes: usize,
     pub(super) env_builder: Option<EnvelopeBuilder>,
     pub(super) env: Option<SnapshotEnvelope>,
     pub(super) frame_sink: Option<FrameSink>,
-    pub(super) active_encode: Option<(usize, JsonWriter)>,
+    pub(super) active_encode: Option<(usize, ItemFrameEncoder)>,
     pub(super) seed_queue: VecDeque<usize>,
     pub(super) suffix_encode_queue: VecDeque<usize>,
     pub(super) seed_phase: SeedPhase,
@@ -518,7 +518,7 @@ fn step_resume_prefix(
     Some(false)
 }
 
-fn record_delta_bytes(r: &mut ResumeState, order: usize, encoded: Vec<u8>) -> bool {
+fn record_delta_bytes(r: &mut ResumeState, order: usize, encoded: WireFrame) -> bool {
     let item_len = encoded.len();
     let prev = r
         .delta_encoded
@@ -544,7 +544,7 @@ fn max_item_room(r: &ResumeState, order: usize) -> usize {
     let Some(env) = r.env.as_ref() else {
         return 0;
     };
-    let prev = r.delta_encoded.get(&order).map_or(0, Vec::len);
+    let prev = r.delta_encoded.get(&order).map_or(0, WireFrame::len);
     let next_count = if r.delta_encoded.contains_key(&order) {
         r.delta_encoded.len()
     } else {
@@ -590,22 +590,22 @@ fn step_encode_queue(
             let Some(ord) = next_ord else {
                 return SeedStep::Done;
             };
-            let Some(item) = take_item(&mut r.staged_items, ord) else {
+            let max_len = max_item_room(r, ord);
+            let Some(encoder) = take_item_encoder(&mut r.staged_items, ord, max_len, None) else {
                 return SeedStep::Failed;
             };
-            let max_len = max_item_room(r, ord);
-            r.active_encode = Some((ord, JsonWriter::new_value(item, max_len)));
+            r.active_encode = Some((ord, encoder));
         }
         let Some((ord, mut writer)) = r.active_encode.take() else {
             return SeedStep::Failed;
         };
         match encode_delta(&mut writer, r.delta_total_bytes, budget, metrics) {
-            WriteStep::Pending => {
+            ItemEncodeStep::Pending => {
                 r.active_encode = Some((ord, writer));
                 return SeedStep::More;
             }
-            WriteStep::Overflow | WriteStep::SoftLimit => return SeedStep::Overflow,
-            WriteStep::Done(encoded) => {
+            ItemEncodeStep::Overflow | ItemEncodeStep::SoftLimit => return SeedStep::Overflow,
+            ItemEncodeStep::Done(encoded) => {
                 if !record_delta_bytes(r, ord, encoded) {
                     return SeedStep::Overflow;
                 }

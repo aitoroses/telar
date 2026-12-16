@@ -4,9 +4,11 @@ use super::conversation_budget::{SettleMode, TURN_ENCODE_CAP, TURN_HASH_CAP, Tur
 use super::conversation_history_batch::{PinnedPool, PoolMut, read_compact_alias_deltas};
 #[cfg(test)]
 use super::conversation_history_compact::ArcByteTracker;
+#[cfg(test)]
+use super::conversation_history_compact::parse_inline_changes_bounded;
 use super::conversation_history_compact::{
     CompactHistoryItem, CompactItemDelta, CompactItemId, CompactRole, check_done_byte_limits,
-    extend_str_pool, parse_inline_changes_bounded, read_compact_item_deltas,
+    extend_str_pool, parse_inline_changes_moving, read_compact_item_deltas,
 };
 use super::conversation_history_index::{
     AliasDelta, ChunkLines, CompactDeltaApply, HistoryIndex, HistoryMetrics, ItemDelta, json_u64,
@@ -30,6 +32,7 @@ pub(super) const MIN_STAGE_ROOM: usize = 512;
 pub(super) const MIN_PAGE_ROOM: usize = 1_024;
 pub(super) const MIN_LARGE_KEY_ROOM: usize = 65_536;
 pub(super) const STAGE_FRAG_CAP: usize = 262_144;
+pub(super) const STAGE_FRAG_TIGHT: usize = 16_384;
 pub(super) const MAX_TRACKED_STAGES: usize = 64;
 
 pub(super) type RouteMeta<'a> = (&'a Value, &'a str, &'a str);
@@ -254,7 +257,7 @@ fn fits_single_fresh_stage(rest: &str, req_fixed: usize) -> bool {
 }
 
 fn pick_more_stage_span(
-    (pos, raw_len): (usize, usize),
+    (pos, raw_len, frag_cap): (usize, usize, usize),
     rest: &str,
     (req_fixed, avail, max_hash): (usize, usize, usize),
 ) -> StagePick {
@@ -269,7 +272,7 @@ fn pick_more_stage_span(
     let max_json_more = avail
         .saturating_sub(STAGE_ACK_RESP)
         .saturating_sub(RESP_WIRE_OVERHEAD)
-        .min(STAGE_FRAG_CAP);
+        .min(frag_cap);
     if max_json_more < MIN_STAGE_ROOM || max_hash < 4 {
         return StagePick::Pending;
     }
@@ -290,8 +293,21 @@ fn pick_more_stage_span(
     })
 }
 
+#[cfg(test)]
 pub(super) fn pick_stage_span_from_rest(
     (pos, total_len, raw_len): (usize, usize, usize),
+    rest: &str,
+    (req_fixed, avail, max_hash): (usize, usize, usize),
+) -> StagePick {
+    pick_stage_span_from_window(
+        (pos, total_len, raw_len, true, STAGE_FRAG_CAP),
+        rest,
+        (req_fixed, avail, max_hash),
+    )
+}
+
+pub(super) fn pick_stage_span_from_window(
+    (pos, total_len, raw_len, is_tail, frag_cap): (usize, usize, usize, bool, usize),
     rest: &str,
     (req_fixed, avail, max_hash): (usize, usize, usize),
 ) -> StagePick {
@@ -308,25 +324,27 @@ pub(super) fn pick_stage_span_from_rest(
             max_bytes: Some(avail.saturating_sub(RESP_WIRE_OVERHEAD)),
         });
     }
-    let max_json_final = avail
-        .saturating_sub(FINAL_MIN_RESP)
-        .saturating_sub(RESP_WIRE_OVERHEAD)
-        .min(STAGE_FRAG_CAP);
-    let (f_end, f_json) = slice_stage_fragment(rest, max_hash, max_json_final);
-    if f_end == rest.len() && max_hash >= rest.len() {
-        return StagePick::Ready(StageSpan {
-            start: pos,
-            end: total_len,
-            edge: StageEdge::Final,
-            raw_len,
-            max_bytes: Some(
-                avail
-                    .saturating_sub(f_json)
-                    .saturating_sub(RESP_WIRE_OVERHEAD),
-            ),
-        });
+    if is_tail {
+        let max_json_final = avail
+            .saturating_sub(FINAL_MIN_RESP)
+            .saturating_sub(RESP_WIRE_OVERHEAD)
+            .min(frag_cap);
+        let (f_end, f_json) = slice_stage_fragment(rest, max_hash, max_json_final);
+        if f_end == rest.len() && max_hash >= rest.len() {
+            return StagePick::Ready(StageSpan {
+                start: pos,
+                end: total_len,
+                edge: StageEdge::Final,
+                raw_len,
+                max_bytes: Some(
+                    avail
+                        .saturating_sub(f_json)
+                        .saturating_sub(RESP_WIRE_OVERHEAD),
+                ),
+            });
+        }
     }
-    pick_more_stage_span((pos, raw_len), rest, (req_fixed, avail, max_hash))
+    pick_more_stage_span((pos, raw_len, frag_cap), rest, (req_fixed, avail, max_hash))
 }
 
 pub(super) fn exact_req_cap(route_meta: RouteMeta<'_>, transcript: &str, req: &Value) -> usize {
@@ -353,6 +371,7 @@ pub(super) fn clamp_req_max_bytes(req: &mut Value, resp_cap: usize) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn parse_done_header(
     out: &Value,
     (base_line, base_order, expected_lines): (u64, u64, u64),
@@ -382,6 +401,49 @@ pub(super) fn parse_done_header(
         Err(fail) => return fail,
     };
     match parse_inline_changes_bounded(raw_inline, incoming_bytes) {
+        Ok(inline_changes) => DoneHeaderCheck::Ok(DoneHeader {
+            next_line,
+            next_order,
+            inline_changes,
+            change_count,
+            incoming_bytes,
+        }),
+        Err(fail) => fail,
+    }
+}
+
+pub(super) fn parse_done_header_mut(
+    out: &mut Value,
+    (base_line, base_order, expected_lines): (u64, u64, u64),
+    limits: ReduceLimits,
+) -> DoneHeaderCheck {
+    let (Some(next_line), Some(next_order), Some(inline_len)) = (
+        out.get("line").and_then(json_u64),
+        out.get("nextOrder").and_then(json_u64),
+        out.get("changes").and_then(Value::as_array).map(Vec::len),
+    ) else {
+        return DoneHeaderCheck::Invalid;
+    };
+    let Some(change_count) = out.get("changeCount").map_or_else(
+        || Some(inline_len),
+        |v| json_u64(v).and_then(|n| usize::try_from(n).ok()),
+    ) else {
+        return DoneHeaderCheck::Invalid;
+    };
+    if next_line != base_line.saturating_add(expected_lines)
+        || next_order < base_order
+        || (inline_len != 0 && inline_len != change_count)
+    {
+        return DoneHeaderCheck::Invalid;
+    }
+    let incoming_bytes = match check_done_byte_limits(out, change_count, limits) {
+        Ok(n) => n,
+        Err(fail) => return fail,
+    };
+    let Some(raw_inline) = out.get_mut("changes").and_then(Value::as_array_mut) else {
+        return DoneHeaderCheck::Invalid;
+    };
+    match parse_inline_changes_moving(raw_inline, incoming_bytes) {
         Ok(inline_changes) => DoneHeaderCheck::Ok(DoneHeader {
             next_line,
             next_order,
@@ -557,7 +619,7 @@ pub(super) fn drop_one_budgeted(
     let req = json!({ "phase": "drop", "stageIds": [rec.stage_id], "line": 0 });
     let out = call_staged_bounded(
         world,
-        (route_meta, "", &req),
+        (route_meta, String::new(), &req),
         (req_cap, resp_cap),
         (budget, metrics),
     );
@@ -720,27 +782,34 @@ pub(super) fn slice_stage_fragment(rest: &str, max_hash: usize, max_json: usize)
 
 fn build_history_args(
     (profile, session, cwd): (&Value, &str, &str),
-    transcript: &str,
+    transcript: String,
     reducer: &Value,
 ) -> Value {
-    json!({
-        "runtime": profile.get("runtime"),
-        "profile": profile,
-        "session": session,
-        "context": { "cwd": cwd, "reducer": reducer },
-        "transcript": transcript
-    })
+    let mut map = serde_json::Map::with_capacity(5);
+    map.insert(
+        String::from("runtime"),
+        profile.get("runtime").cloned().unwrap_or(Value::Null),
+    );
+    map.insert(String::from("profile"), profile.clone());
+    map.insert(String::from("session"), Value::String(session.to_owned()));
+    map.insert(
+        String::from("context"),
+        json!({ "cwd": cwd, "reducer": reducer }),
+    );
+    map.insert(String::from("transcript"), Value::String(transcript));
+    Value::Object(map)
 }
 
 pub(super) fn call_staged_bounded(
     world: &mut InstallationWorld,
-    (route_meta, transcript, reducer): (RouteMeta<'_>, &str, &Value),
+    (route_meta, transcript, reducer): (RouteMeta<'_>, String, &Value),
     (req_cap, resp_cap): (usize, usize),
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> Option<Value> {
+    let tlen = transcript.len();
     exchange_with_credit(
         world,
-        ("runtime:history", transcript.len(), || {
+        ("runtime:history", tlen, move || {
             build_history_args(route_meta, transcript, reducer)
         }),
         (req_cap, resp_cap),

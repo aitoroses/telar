@@ -439,8 +439,15 @@ fn encode_wire_frame_bounded(
             );
         }
     };
+    let est = 64_usize
+        .saturating_add(wire.id.len())
+        .saturating_add(wire.point.len())
+        .saturating_add(
+            wire.args
+                .map_or(0, super::conversation_history_stage::json_value_utf8_bytes),
+        );
     let mut sink = CappedWrite {
-        buf: Vec::with_capacity(max_bytes.min(4_096)),
+        buf: Vec::with_capacity(est.min(max_bytes)),
         cap: max_bytes,
     };
     match serde_json::to_writer(&mut sink, &wire) {

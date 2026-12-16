@@ -7,6 +7,7 @@ use super::conversation_page_writer::UpsertEncoder;
 use super::conversation_wire::{
     Decoder, ReadyUpsert, clear_peer_all_wire, clear_peer_focus_wire, queue_activity_frame,
 };
+use super::conversation_wire_frame::WireFrame;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,15 +17,20 @@ pub struct Page {
     pub cursor: Value,
     pub items: Vec<Value>,
     pub complete: bool,
-    pub encoded_line: Option<String>,
+    pub encoded_line: Option<Box<WireFrame>>,
     #[cfg(test)]
     pub lease: Option<super::conversation_delivery::handoff::FrameLease>,
 }
 
 #[cfg(test)]
 impl Page {
+    pub(super) fn encoded_len(&self) -> Option<usize> {
+        self.encoded_line.as_deref().map(WireFrame::len)
+    }
+
     pub(super) fn decoded_items(&self) -> Vec<Value> {
-        let mut frame: Value = serde_json::from_str(self.encoded_line.as_deref().unwrap()).unwrap();
+        let rendered = self.encoded_line.as_deref().unwrap().to_string_for_test();
+        let mut frame: Value = serde_json::from_str(&rendered).unwrap();
         let Value::Array(items) = frame["items"].take() else {
             panic!("missing snapshot items")
         };

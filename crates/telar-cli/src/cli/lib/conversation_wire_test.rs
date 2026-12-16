@@ -159,10 +159,12 @@ impl Decoder {
 }
 
 impl super::ReadyUpsert {
-    pub(in super::super) fn staged_prefix(&self) -> Option<(u64, &str)> {
+    pub(in super::super) fn staged_prefix(&self) -> Option<(u64, String)> {
         match self {
             Self::Validating(job) if job.staged => {
-                Some((job.id, job.line.get(..job.pos).unwrap_or_default()))
+                let rendered = job.frame.to_string_for_test();
+                let end = job.cursor.emitted_len().min(rendered.len());
+                Some((job.id, rendered.get(..end).unwrap_or_default().to_owned()))
             }
             Self::Validating(_) | Self::Validated(_) => None,
         }
@@ -178,8 +180,10 @@ fn focus_ack_prefix_credit_boundary_11_vs_12_and_completion_first() {
         decoder.step_validate(7, &mut job, &mut first),
         ValidateStep::Pending
     ));
-    assert!(job.staged && job.pos > 0);
-    let expected = job.line.get(..job.pos).unwrap().to_owned();
+    let pos = job.cursor.emitted_len();
+    assert!(job.staged && pos > 0);
+    let rendered = job.frame.to_string_for_test();
+    let expected = rendered.get(..pos).unwrap().to_owned();
     assert_eq!(
         decoder.prefix_len(1),
         i32::try_from(expected.len()).unwrap()
@@ -240,7 +244,11 @@ fn focus_ack_prefix_lost_push_and_drop_before_and_after_delete() {
         after_del.step_validate(55, &mut job2, &mut TurnBudget::fresh()),
         ValidateStep::Pending
     ));
-    let expected = job2.line.get(..job2.pos).unwrap().to_owned();
+    let rendered = job2.frame.to_string_for_test();
+    let expected = rendered
+        .get(..job2.cursor.emitted_len())
+        .unwrap()
+        .to_owned();
     assert!(after_del.prefix_matches(2, &expected));
     after_del.retire_job(55, "s-000001", &mut job2);
     assert_eq!(after_del.step_owner_drops(55, &mut TurnBudget::fresh()), 1);

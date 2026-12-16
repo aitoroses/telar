@@ -427,7 +427,7 @@ export function call() { throw new Error("z".repeat(300000)); }
             observe::reset();
             let answer = call_staged_bounded(
                 &mut world,
-                ((&json!({}), "s1", "/cwd"), "", &json!({})),
+                ((&json!({}), "s1", "/cwd"), String::new(), &json!({})),
                 (1024, cap),
                 (&mut budget, &mut metrics),
             );

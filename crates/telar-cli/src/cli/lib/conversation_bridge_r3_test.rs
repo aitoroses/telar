@@ -564,7 +564,7 @@ mod tests {
             {
                 assert_eq!(*owner, p.wire.owner_id);
                 assert_ne!(prefix, "");
-                return (*owner, id, prefix.to_owned());
+                return (*owner, id, prefix);
             }
         }
         panic!("no staged upsert before focus promotion");

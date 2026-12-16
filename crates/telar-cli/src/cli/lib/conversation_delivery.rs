@@ -13,6 +13,7 @@ use super::conversation_wire::{
     MAX_LINE, PeerWireState, ReadyUpsert, UpsertQueueOutcome, WireDirection, WireValidateJob,
     step_ready_upsert_wire,
 };
+use super::conversation_wire_frame::{WireFrame, WriteCursor};
 use serde_json::json;
 use std::collections::VecDeque;
 use telar_core::world::Clock;
@@ -83,7 +84,9 @@ pub(super) mod handoff;
 struct OutFrame {
     #[cfg(test)]
     lease: Option<handoff::FrameLease>,
-    bytes: Vec<u8>,
+    frame: WireFrame,
+    cursor: WriteCursor,
+    total_len: usize,
     sent: usize,
     owner: FrameOwner,
     gate: DeliveryGate,
@@ -91,16 +94,11 @@ struct OutFrame {
 
 impl OutFrame {
     const fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.sent)
+        self.total_len.saturating_sub(self.sent)
     }
 
     fn is_focus(&self, owner: StreamOwner, request: &str) -> bool {
-        match &self.owner {
-            FrameOwner::Owned(tag) => {
-                tag.owner == owner && tag.focus.as_ref().is_some_and(|(_, req)| req == request)
-            }
-            FrameOwner::Control => false,
-        }
+        matches!(&self.owner, FrameOwner::Owned(t) if t.owner == owner && t.focus.as_ref().is_some_and(|(_, r)| r == request))
     }
 }
 
@@ -208,34 +206,44 @@ impl Peer {
     }
 
     pub(super) fn queue_control(&mut self, line: String) -> bool {
-        self.push_frame(line, FrameOwner::Control, DeliveryGate::Plain)
-    }
-
-    pub(super) fn queue_owned(&mut self, line: String, tag: OwnedFrameTag) -> bool {
-        self.push_frame(line, FrameOwner::Owned(Box::new(tag)), DeliveryGate::Plain)
-    }
-
-    pub(super) fn queue_boundary_owned(&mut self, line: String, tag: OwnedFrameTag) -> Option<u64> {
         self.push_frame(
-            line,
+            WireFrame::from_string(line),
+            FrameOwner::Control,
+            DeliveryGate::Plain,
+        )
+    }
+
+    pub(super) fn queue_owned(&mut self, frame: WireFrame, tag: OwnedFrameTag) -> bool {
+        self.push_frame(frame, FrameOwner::Owned(Box::new(tag)), DeliveryGate::Plain)
+    }
+
+    pub(super) fn queue_boundary_owned(
+        &mut self,
+        frame: WireFrame,
+        tag: OwnedFrameTag,
+    ) -> Option<u64> {
+        self.push_frame(
+            frame,
             FrameOwner::Owned(Box::new(tag)),
             DeliveryGate::Boundary,
         )
         .then_some(self.queued)
     }
 
-    fn push_frame(&mut self, line: String, owner: FrameOwner, gate: DeliveryGate) -> bool {
-        let len = line.len().saturating_add(1);
-        if self.out_bytes.saturating_add(line.len()) >= OUT_BYTES {
+    fn push_frame(&mut self, mut frame: WireFrame, owner: FrameOwner, gate: DeliveryGate) -> bool {
+        let raw_len = frame.len();
+        let len = raw_len.saturating_add(1);
+        if self.out_bytes.saturating_add(raw_len) >= OUT_BYTES {
             self.dead = true;
             return false;
         }
-        let mut bytes = line.into_bytes();
-        bytes.push(b'\n');
+        frame.push_lf();
         self.out.push_back(OutFrame {
             #[cfg(test)]
             lease: None,
-            bytes,
+            frame,
+            cursor: WriteCursor::new(),
+            total_len: len,
             sent: 0,
             owner,
             gate,
@@ -257,11 +265,10 @@ impl Peer {
             self.dead = true;
             return true;
         }
-        let mut kept = VecDeque::with_capacity(self.out.len());
-        let mut dropped = 0_usize;
+        let (mut kept, mut dropped) = (VecDeque::with_capacity(self.out.len()), 0_usize);
         while let Some(f) = self.out.pop_front() {
             if f.is_focus(owner, request) && f.sent == 0 {
-                dropped = dropped.saturating_add(f.bytes.len());
+                dropped = dropped.saturating_add(f.total_len);
                 continue;
             }
             kept.push_back(f);
@@ -386,24 +393,25 @@ impl Peer {
         let Some(front) = self.out.front_mut() else {
             return WriteAttempt::Pending;
         };
-        let end = front.sent.saturating_add(max_len).min(front.bytes.len());
-        let slice = front.bytes.get(front.sent..end).unwrap_or_default();
+        let slice = front.cursor.peek_slice(&mut front.frame, max_len);
         if slice.is_empty() {
             return WriteAttempt::Pending;
         }
+        let slice_len = slice.len();
         match self.io.write_some(slice) {
             Ok(PeerWrite::Written(n)) => {
-                let take = n.min(slice.len());
+                let take = n.min(slice_len);
+                front.cursor.advance(&mut front.frame, take);
                 #[cfg(test)]
                 if let Some(lease) = &front.lease {
-                    lease.written(&front.bytes, take);
+                    lease.written(front.total_len, take);
                 }
                 front.sent = front.sent.saturating_add(take);
                 self.out_bytes = self.out_bytes.saturating_sub(take);
                 self.written = self
                     .written
                     .saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
-                if front.sent >= front.bytes.len() {
+                if front.sent >= front.total_len {
                     self.out.pop_front();
                 }
                 WriteAttempt::Wrote(take)

@@ -178,7 +178,7 @@ fn phase_retained_bytes(phase: &StreamPhase) -> usize {
             let act = r
                 .active_encode
                 .as_ref()
-                .map_or(0, |(_, w)| w.retained_bytes());
+                .map_or(0, |(_, w)| w.payload_bytes());
             let env = r
                 .env_builder
                 .as_ref()
@@ -346,7 +346,7 @@ fn multi_row_chunk_for_test(
     }
     let cut = bytes.len();
     super::conversation_history_index::ChunkLines {
-        bytes,
+        bytes: super::conversation_wire_frame::ChunkBuf::from_vec(bytes),
         cut,
         lines: u64::try_from(rows.len()).unwrap(),
         stamp,

@@ -696,7 +696,7 @@ pub(super) mod tests {
         let mut h = Sha256::new();
         h.update(&bytes);
         ChunkLines {
-            bytes,
+            bytes: super::super::conversation_wire_frame::ChunkBuf::from_vec(bytes),
             cut,
             lines: 1,
             stamp,

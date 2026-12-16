@@ -14,6 +14,7 @@ mod tests {
         EnvelopeBuilder, EnvelopeStep, FrameSink, PageBuildStep, PageBuilder,
     };
     use super::super::conversation_turn_budget_test::tests::{PeerMeteredSource, TurnWorkMap};
+    use super::super::conversation_wire_frame::WireFrame;
     use core::task::Poll;
     use serde_json::{Value, json};
     use std::fs::{self, OpenOptions};
@@ -485,14 +486,16 @@ mod tests {
             panic!("envelope")
         };
         let values = [json!({"text":"🌿".repeat(130_000)}), json!({"text":"end"})];
-        let parts = values.iter().map(|item| serde_json::to_vec(item).unwrap());
+        let parts = values
+            .iter()
+            .map(|item| WireFrame::from_raw(serde_json::to_vec(item).unwrap()));
         let mut sink = FrameSink::new(&env, 2, PageEnd::Complete, parts).unwrap();
         let mut written = 0_usize;
         for (turn, cap) in [191_011, TURN_CAP, TURN_CAP].into_iter().enumerate() {
             observe::reset();
             let mut budget = TurnBudget::with_caps(0, 0, cap);
             let mut metrics = HistoryMetrics::default();
-            let result = sink.step(&env, &mut budget, &mut metrics, 0).unwrap();
+            let result = sink.step(&env, &mut budget, &mut metrics, 0);
             let observed = observe::seat_bytes("_unscoped").encode;
             assert_eq!(observed, cap.checked_sub(budget.encode_rem()).unwrap());
             assert_eq!(observed, metrics.page_assembly_bytes);
@@ -500,7 +503,7 @@ mod tests {
             written = written.saturating_add(observed);
             if let Poll::Ready(page) = result {
                 assert_eq!(turn, 2);
-                assert_eq!(page.encoded_line.as_ref().unwrap().len(), written);
+                assert_eq!(page.encoded_len().unwrap(), written);
                 assert_eq!(page.decoded_items(), values);
                 return;
             }

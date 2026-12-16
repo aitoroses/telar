@@ -7,6 +7,7 @@ use super::conversation_endpoint::{ConversationEndpoint, Page};
 use super::conversation_history_index::HistoryMetrics;
 use super::conversation_json_writer::{JsonWriter, WriteStep};
 use super::conversation_lifecycle::{PageKind, Stage, apply_offered_page};
+use super::conversation_wire_frame::{ValidateCursor, WireFrame};
 use super::sdk::sdk_js_modules;
 use core::mem;
 use serde_json::{Value, json};
@@ -73,24 +74,28 @@ impl WireDirection {
 
 pub(super) struct WireValidateJob {
     id: u64,
-    line: String,
-    pos: usize,
+    frame: WireFrame,
+    cursor: ValidateCursor,
     binding: Binding,
     direction: WireDirection,
     staged: bool,
 }
 
 impl WireValidateJob {
-    pub(super) const fn new(
+    pub(super) fn new(id: u64, line: String, binding: Binding, direction: WireDirection) -> Self {
+        Self::from_frame(id, WireFrame::from_string(line), binding, direction)
+    }
+
+    pub(super) const fn from_frame(
         id: u64,
-        line: String,
+        frame: WireFrame,
         binding: Binding,
         direction: WireDirection,
     ) -> Self {
         Self {
             id,
-            line,
-            pos: 0,
+            frame,
+            cursor: ValidateCursor::new(),
             binding,
             direction,
             staged: false,
@@ -98,13 +103,13 @@ impl WireValidateJob {
     }
 
     pub(super) const fn line_len(&self) -> usize {
-        self.line.len()
+        self.frame.len()
     }
 }
 
 pub(super) enum ValidateStep {
     Pending,
-    Ok(String),
+    Ok(WireFrame),
     Err(&'static str),
 }
 
@@ -131,10 +136,10 @@ impl FrameEncodeJob {
         })
     }
 
-    pub(super) const fn from_pre_encoded(id: u64, binding: Binding, line: String) -> Self {
-        Self::Validating(WireValidateJob::new(
+    pub(super) const fn from_pre_encoded(id: u64, binding: Binding, frame: WireFrame) -> Self {
+        Self::Validating(WireValidateJob::from_frame(
             id,
-            line,
+            frame,
             binding,
             WireDirection::HostToClient,
         ))
@@ -382,14 +387,10 @@ impl Decoder {
         let dir = job.direction.as_str();
         let fixed = status_overhead(b, dir);
         let room = budget.encode_rem().saturating_sub(fixed);
-        let rem = job.line.get(job.pos..).unwrap_or_default();
-        let take = rem.floor_char_boundary(room);
-        if room == 0 || (take == 0 && !rem.is_empty()) {
+        let Some((chunk, done)) = job.cursor.next_chunk(&job.frame, room) else {
             return ValidateStep::Pending;
-        }
-        let end = job.pos.saturating_add(take);
-        let done = end >= job.line.len();
-        let chunk = rem.get(..take).unwrap_or_default();
+        };
+        let take = chunk.len();
         let fields = [
             chunk,
             &b.instance,
@@ -403,10 +404,9 @@ impl Decoder {
         let reply = self
             .plugin
             .call_status("push", job.id, &fields, observe_transport);
-        job.pos = end;
         job.staged = !done;
         match reply {
-            Some(0) if done => ValidateStep::Ok(mem::take(&mut job.line)),
+            Some(0) if done => ValidateStep::Ok(mem::take(&mut job.frame)),
             Some(0) => ValidateStep::Pending,
             Some(code @ 1..=4) => {
                 job.staged = false;
@@ -476,7 +476,7 @@ impl Decoder {
         for _ in 0..32 {
             let mut budget = TurnBudget::fresh();
             match self.step_encode(0, &mut job, &mut budget) {
-                ValidateStep::Ok(line) => return Some(line),
+                ValidateStep::Ok(frame) => return Some(frame.into_single_string()),
                 ValidateStep::Err(_) => return None,
                 ValidateStep::Pending => {}
             }
@@ -571,8 +571,8 @@ pub(super) fn step_pending_control(ep: &mut ConversationEndpoint, peer: &mut Pee
                 peer.wire.control.push_front(job);
                 break;
             }
-            ValidateStep::Ok(line) => {
-                let _ = peer.queue_control(line);
+            ValidateStep::Ok(frame) => {
+                let _ = peer.queue_control(frame.into_single_string());
             }
             ValidateStep::Err(_) => {}
         }
@@ -647,7 +647,7 @@ pub(super) fn queue_offer_frame(
     let id = ep.decoder.next_id();
     peer.wire.drain_before_next = page.encoded_line.is_some() && !page.complete;
     let job = if let Some(pre) = page.encoded_line {
-        FrameEncodeJob::from_pre_encoded(id, binding, pre)
+        FrameEncodeJob::from_pre_encoded(id, binding, *pre)
     } else {
         let body = json!({
             "requestId": request,
@@ -695,7 +695,7 @@ pub(super) fn step_pending_offer(
     }
     #[cfg(test)]
     if let (Some(lease), FrameEncodeJob::Validating(job)) = (&offer.lease, &offer.job) {
-        lease.validating(&job.line);
+        lease.validating(&job.frame);
     }
     match ep
         .decoder
@@ -722,7 +722,7 @@ fn finish_validated_offer(
     ep: &mut ConversationEndpoint,
     peer: &mut Peer,
     offer: &mut PendingOffer,
-    line: String,
+    frame: WireFrame,
 ) {
     if !ep.peer_authorized(peer) {
         peer.clear_out();
@@ -736,12 +736,12 @@ fn finish_validated_offer(
         return;
     };
     let end = if offer.complete {
-        let Some(end) = peer.queue_boundary_owned(line, tag) else {
+        let Some(end) = peer.queue_boundary_owned(frame, tag) else {
             return;
         };
         Some(end)
     } else {
-        if !peer.queue_owned(line, tag) {
+        if !peer.queue_owned(frame, tag) {
             return;
         }
         None
@@ -783,7 +783,7 @@ pub(super) fn queue_focus_lead_frame(
 
 pub(super) enum ReadyUpsert {
     Validating(WireValidateJob),
-    Validated(String),
+    Validated(WireFrame),
 }
 
 pub(super) enum UpsertQueueOutcome {
@@ -870,9 +870,9 @@ pub(super) fn step_pending_inbound(decoder: &mut Decoder, peer: &mut Peer) -> In
             seen: pending.seen,
             code,
         },
-        ValidateStep::Ok(line) => InboundStep::Ready {
+        ValidateStep::Ok(frame) => InboundStep::Ready {
             seen: pending.seen,
-            line,
+            line: frame.into_single_string(),
         },
     }
 }

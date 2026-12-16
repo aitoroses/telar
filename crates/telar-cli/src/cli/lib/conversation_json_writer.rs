@@ -1,6 +1,6 @@
+use super::conversation_budget::TurnBudget;
 #[cfg(test)]
 use super::conversation_budget::observe;
-use super::conversation_budget::{TURN_ENCODE_CAP, TurnBudget};
 use super::conversation_history_index::HistoryMetrics;
 use core::mem;
 use core::str;
@@ -68,19 +68,6 @@ pub(super) struct JsonWriter {
     overflowed: bool,
 }
 
-#[cfg(test)]
-fn value_bytes(v: &Value) -> usize {
-    match v {
-        Value::String(s) => s.len(),
-        Value::Array(items) => items.iter().map(value_bytes).sum(),
-        Value::Object(entries) => entries
-            .iter()
-            .map(|(k, v)| k.len().saturating_add(value_bytes(v)))
-            .sum(),
-        Value::Bool(_) | Value::Null | Value::Number(_) => 0,
-    }
-}
-
 impl JsonWriter {
     pub(super) fn new_value(value: Value, max_len: usize) -> Self {
         Self {
@@ -112,72 +99,6 @@ impl JsonWriter {
         }
     }
 
-    fn release_read_prefix(
-        &mut self,
-        budget: &mut TurnBudget,
-        metrics: &mut HistoryMetrics,
-    ) -> bool {
-        let Some(Frame::Str { text, pos, .. }) = self.stack.last_mut() else {
-            return true;
-        };
-        let moved = text.len().saturating_sub(*pos);
-        if *pos < TURN_ENCODE_CAP / 2
-            || text.len() <= TURN_ENCODE_CAP
-            || moved > TURN_ENCODE_CAP
-            || !text.is_char_boundary(*pos)
-        {
-            return true;
-        }
-        if moved > budget.encode_rem() {
-            return false;
-        }
-        budget.charge_encode(moved);
-        drop(text.drain(..*pos));
-        *pos = 0;
-        metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(moved);
-        #[cfg(test)]
-        observe::record_encode(text.len());
-        true
-    }
-
-    pub(super) fn step_paged(
-        &mut self,
-        segments: &mut Vec<Vec<u8>>,
-        budget: &mut TurnBudget,
-        metrics: &mut HistoryMetrics,
-    ) -> WriteStep {
-        const SEGMENT: usize = TURN_ENCODE_CAP / 4;
-        let _ = self.release_read_prefix(budget, metrics);
-        while self.max_len > SEGMENT && self.soft_limit.is_none_or(|n| n > SEGMENT) {
-            let limit = self.soft_limit.replace(SEGMENT);
-            let result = self.step(budget, metrics);
-            self.soft_limit = limit;
-            if !matches!(result, WriteStep::SoftLimit) {
-                return result;
-            }
-            let end = match str::from_utf8(&self.out) {
-                Ok(_) => self.out.len(),
-                Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                Err(_) => return WriteStep::Overflow,
-            };
-            if end == 0 {
-                return WriteStep::Overflow;
-            }
-            let tail = self.out.split_off(end);
-            segments.push(mem::replace(&mut self.out, tail));
-            self.max_len = self.max_len.saturating_sub(end);
-            self.soft_limit = limit.map(|n| n.saturating_sub(end));
-            if !self.release_read_prefix(budget, metrics) {
-                return WriteStep::Pending;
-            }
-        }
-        self.step(budget, metrics)
-    }
-
-    pub(super) const fn set_soft_limit(&mut self, limit: Option<usize>) {
-        self.soft_limit = limit;
-    }
-
     fn soft_room(&self) -> Option<usize> {
         self.soft_limit
             .map(|limit| limit.saturating_sub(self.out.len()))
@@ -186,30 +107,6 @@ impl JsonWriter {
     #[cfg(test)]
     pub(super) const fn retained_bytes(&self) -> usize {
         self.out.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn payload_bytes(&self) -> usize {
-        let mut len = self.out.len();
-        for f in &self.stack {
-            let held = match f {
-                Frame::Literal { bytes, .. } => bytes.len(),
-                Frame::Str { text, .. } => text.len(),
-                Frame::Value(value) => value_bytes(value),
-                Frame::Array { items, .. } => items.iter().map(value_bytes).sum(),
-                Frame::Object {
-                    entries,
-                    pending_val,
-                    ..
-                } => entries
-                    .iter()
-                    .map(|(k, v)| k.len().saturating_add(value_bytes(v)))
-                    .sum::<usize>()
-                    .saturating_add(pending_val.as_ref().map_or(0, value_bytes)),
-            };
-            len = len.saturating_add(held);
-        }
-        len
     }
 
     fn flush_pending(&mut self, budget: &mut TurnBudget, metrics: &mut HistoryMetrics) -> Emit {
@@ -703,45 +600,6 @@ fn encode_json_char(ch: char, buf: &mut [u8; 6]) -> &[u8] {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn paged_writer_preserves_utf8_and_escapes_across_carry_and_segment_edges() {
-        let sample = json!({"text":"🌿中\n\"\\a".repeat(34_000)});
-        let expected = serde_json::to_vec(&sample).unwrap();
-        let mut writer = JsonWriter::new_value(sample, expected.len());
-        writer.set_soft_limit(Some(150_001));
-        let mut parts = Vec::new();
-        let mut carried = 0_usize;
-        for cap in [1, 2, 65_534, TURN_ENCODE_CAP].into_iter().cycle().take(40) {
-            let mut budget = TurnBudget::with_caps(0, 0, cap);
-            let mut metrics = HistoryMetrics::default();
-            observe::reset();
-            let step = writer.step_paged(&mut parts, &mut budget, &mut metrics);
-            let spent = cap.checked_sub(budget.encode_rem()).unwrap();
-            assert_eq!(spent, metrics.page_encode_bytes);
-            assert_eq!(observe::seat_bytes("_unscoped").encode, spent);
-            match step {
-                WriteStep::Pending => {}
-                WriteStep::SoftLimit => {
-                    carried = carried.saturating_add(1);
-                    writer.set_soft_limit(None);
-                }
-                WriteStep::Done(last) => {
-                    parts.push(last);
-                    assert_eq!(carried, 1);
-                    assert!(
-                        parts
-                            .iter()
-                            .all(|p| p.len() <= TURN_ENCODE_CAP / 4 && str::from_utf8(p).is_ok())
-                    );
-                    assert_eq!(parts.concat(), expected);
-                    return;
-                }
-                WriteStep::Overflow => panic!("exact wire size must fit"),
-            }
-        }
-        panic!("writer did not drain");
-    }
 
     fn encode_with_cap(sample: &Value, max_len: usize, cap: usize) -> (String, usize) {
         let mut writer = JsonWriter::new_value(sample.clone(), max_len);

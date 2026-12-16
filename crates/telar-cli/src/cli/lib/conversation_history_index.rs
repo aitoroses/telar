@@ -5,6 +5,7 @@ use super::conversation_budget::TurnBudget;
 use super::conversation_budget::observe;
 use super::conversation_history_batch::{DeferredSuffix, PoolRef};
 use super::conversation_history_compact::{CompactItemDelta, CompactItemId, StringInterner};
+use super::conversation_wire_frame::ChunkBuf;
 #[cfg(test)]
 use core::sync::atomic::{AtomicBool, Ordering};
 use serde_json::Value;
@@ -169,7 +170,8 @@ pub(super) struct LineSpill {
     pub(super) stamp: FileStamp,
     pub(super) base: u64,
     pub(super) next: u64,
-    pub(super) buf: Vec<u8>,
+    pub(super) chunks: Vec<Vec<u8>>,
+    pub(super) len: usize,
     pub(super) hasher: Sha256,
 }
 
@@ -180,12 +182,12 @@ impl LineSpill {
 
     #[cfg(test)]
     pub(super) const fn retained_bytes(&self) -> usize {
-        self.buf.len()
+        self.len
     }
 }
 
 pub(super) struct ChunkLines {
-    pub(super) bytes: Vec<u8>,
+    pub(super) bytes: ChunkBuf,
     pub(super) cut: usize,
     pub(super) lines: u64,
     pub(super) stamp: FileStamp,
@@ -208,17 +210,16 @@ pub(super) enum ChunkStep {
     Invalid,
 }
 
-#[derive(Clone, Copy)]
-struct SpillFinish<'a> {
+struct SpillFinish {
     stamp: FileStamp,
-    bytes: &'a [u8],
+    bytes: Vec<u8>,
     pos: usize,
     limit: u64,
 }
 
 fn finish_spilled_lf(
     mut sp: LineSpill,
-    fin: SpillFinish<'_>,
+    mut fin: SpillFinish,
     budget: &mut TurnBudget,
     metrics: &mut HistoryMetrics,
 ) -> ChunkStep {
@@ -226,20 +227,27 @@ fn finish_spilled_lf(
     let Some(seg) = fin.bytes.get(..take) else {
         return ChunkStep::Invalid;
     };
-    if sp.buf.len().saturating_add(seg.len()) > MAX_RECORD_BYTES {
+    if sp.len.saturating_add(seg.len()) > MAX_RECORD_BYTES {
         return ChunkStep::Invalid;
     }
-    sp.buf.extend_from_slice(seg);
     hash_update(&mut sp.hasher, seg);
     budget.charge_hash(seg.len());
     metrics.hash_bytes = metrics.hash_bytes.saturating_add(seg.len());
+    let tail = if take.saturating_mul(2) < fin.bytes.capacity() {
+        seg.to_vec()
+    } else {
+        fin.bytes.truncate(take);
+        fin.bytes
+    };
+    sp.len = sp.len.saturating_add(take);
+    sp.chunks.push(tail);
     let new_end = sp
         .next
         .saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
-    let cut = sp.buf.len();
+    let cut = sp.len;
     let has_more = new_end < fin.limit;
     ChunkStep::Lines(Box::new(ChunkLines {
-        bytes: sp.buf,
+        bytes: ChunkBuf::from_chunks(sp.chunks, cut),
         cut,
         lines: 1,
         stamp: fin.stamp,
@@ -267,13 +275,14 @@ fn finish_spilled_tail(
     if end >= limit || bytes.len() < want {
         return ChunkStep::Incomplete { end, stamp };
     }
-    if sp.buf.len().saturating_add(bytes.len()) >= MAX_RECORD_BYTES {
+    if sp.len.saturating_add(bytes.len()) >= MAX_RECORD_BYTES {
         return ChunkStep::Invalid;
     }
-    sp.buf.extend_from_slice(&bytes);
     hash_update(&mut sp.hasher, &bytes);
     budget.charge_hash(bytes.len());
     metrics.hash_bytes = metrics.hash_bytes.saturating_add(bytes.len());
+    sp.len = sp.len.saturating_add(bytes.len());
+    sp.chunks.push(bytes);
     sp.next = end;
     *spill = Some(sp);
     ChunkStep::Spilled
@@ -320,7 +329,7 @@ fn read_chunk_checked(
 
 fn step_spilled_chunk(
     at: &Transcript,
-    (file_id, expected_stamp, offset, limit): (FileIdentity, FileStamp, u64, u64),
+    (file_id, expected_stamp, offset, limit, max_chunk): (FileIdentity, FileStamp, u64, u64, usize),
     sp: LineSpill,
     spill: &mut Option<LineSpill>,
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
@@ -328,7 +337,7 @@ fn step_spilled_chunk(
     if !sp.matches(expected_stamp, offset) {
         return ChunkStep::StampChanged(expected_stamp);
     }
-    let rem = usize::try_from(limit.saturating_sub(sp.next)).unwrap_or(CHUNK_BYTES);
+    let rem = usize::try_from(limit.saturating_sub(sp.next)).unwrap_or(max_chunk);
     if rem == 0 {
         let Some(stamp) = at.stamp().filter(|st| st.id() == file_id) else {
             return ChunkStep::Invalid;
@@ -341,7 +350,7 @@ fn step_spilled_chunk(
             stamp,
         };
     }
-    let want = budget.max_read_hash(rem.min(CHUNK_BYTES));
+    let want = budget.max_read_hash(rem.min(max_chunk));
     if want == 0 {
         *spill = Some(sp);
         return ChunkStep::BudgetExhausted;
@@ -361,7 +370,7 @@ fn step_spilled_chunk(
             sp,
             SpillFinish {
                 stamp,
-                bytes: &bytes,
+                bytes,
                 pos,
                 limit,
             },
@@ -402,7 +411,7 @@ fn finish_fresh_lines(
     let trailing_incomplete = (!tail_has_nl && reached_end && !tail.is_empty()).then_some(read_end);
     let has_more = new_end < limit && (tail_has_nl || !reached_end);
     ChunkStep::Lines(Box::new(ChunkLines {
-        bytes,
+        bytes: ChunkBuf::from_vec(bytes),
         cut,
         lines,
         stamp,
@@ -420,12 +429,12 @@ fn finish_fresh_lines(
 fn step_fresh_chunk(
     at: &Transcript,
     (file_id, expected_stamp): (FileIdentity, FileStamp),
-    (offset, limit): (u64, u64),
+    (offset, limit, max_chunk): (u64, u64, usize),
     (spill, base_hasher): (&mut Option<LineSpill>, &Sha256),
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> ChunkStep {
-    let rem = usize::try_from(limit.saturating_sub(offset)).unwrap_or(CHUNK_BYTES);
-    let want = budget.max_read_hash(rem.min(CHUNK_BYTES));
+    let rem = usize::try_from(limit.saturating_sub(offset)).unwrap_or(max_chunk);
+    let want = budget.max_read_hash(rem.min(max_chunk));
     if want == 0 {
         return ChunkStep::BudgetExhausted;
     }
@@ -461,31 +470,33 @@ fn step_fresh_chunk(
         return ChunkStep::Invalid;
     }
     let mut hasher = base_hasher.clone();
+    let len = stamped.bytes.len();
     hash_update(&mut hasher, &stamped.bytes);
-    budget.charge_hash(stamped.bytes.len());
-    metrics.hash_bytes = metrics.hash_bytes.saturating_add(stamped.bytes.len());
-    let stamp = stamped.stamp;
+    budget.charge_hash(len);
+    metrics.hash_bytes = metrics.hash_bytes.saturating_add(len);
     *spill = Some(LineSpill {
-        stamp,
+        stamp: stamped.stamp,
         base: offset,
         next: read_end,
-        buf: stamped.bytes,
+        chunks: vec![stamped.bytes],
+        len,
         hasher,
     });
     ChunkStep::Spilled
 }
 
-pub(super) fn read_chunk_step(
+pub(super) fn read_chunk_step_capped(
     at: &Transcript,
     (file_id, expected_stamp): (FileIdentity, FileStamp),
-    (offset, limit): (u64, u64),
+    (offset, limit, max_chunk): (u64, u64, usize),
     (spill, base_hasher): (&mut Option<LineSpill>, &Sha256),
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> ChunkStep {
+    let cap = max_chunk.clamp(1, CHUNK_BYTES);
     if let Some(sp) = spill.take() {
         step_spilled_chunk(
             at,
-            (file_id, expected_stamp, offset, limit),
+            (file_id, expected_stamp, offset, limit, cap),
             sp,
             spill,
             (budget, metrics),
@@ -494,7 +505,7 @@ pub(super) fn read_chunk_step(
         step_fresh_chunk(
             at,
             (file_id, expected_stamp),
-            (offset, limit),
+            (offset, limit, cap),
             (spill, base_hasher),
             (budget, metrics),
         )
