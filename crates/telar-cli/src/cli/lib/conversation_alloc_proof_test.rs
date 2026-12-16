@@ -776,6 +776,29 @@ mod tests {
         assert_report_bounded("live-repeated-slow-client", &report);
     }
 
+    #[test]
+    fn live_peak_ledger_alloc_open_two_uniform_revisions() {
+        let mut fx = open_warm_endpoint("alloc-open-two-rev", "");
+        let anchor = anchor_3k();
+        let body = uniform_500_row(&fx.cwd, &anchor, "a") + &uniform_500_row(&fx.cwd, &anchor, "b");
+        fs::write(&fx.f1, body).unwrap();
+        let mut ui = ClientSock::connect(fx.ep.socket());
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui,
+            ("surface", SEAT1),
+            &fx.creds,
+        );
+        let (items, _, report) =
+            drive_open_measured(&mut fx, &mut ui, None, ("r-open", None), (1_013_000, 3000));
+        assert_eq!(items.len(), 500);
+        for (i, item) in items.iter().enumerate() {
+            assert_eq!(item["text"], format!("b-{i:03}-{}", "x".repeat(2020)));
+        }
+        assert_report_bounded("open-two-uniform", &report);
+    }
+
     fn run_ledger_open_check(label: &str, build: impl FnOnce(&str) -> String, expect_items: usize) {
         let mut fx = open_warm_endpoint(label, "");
         fs::write(&fx.f1, build(&fx.cwd)).unwrap();
