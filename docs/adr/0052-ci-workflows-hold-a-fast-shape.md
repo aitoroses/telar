@@ -26,3 +26,21 @@ Some CI waste is visible in a workflow file without measuring a run: a push run 
 ## Amended
 
 [ADR 0070](0070-gates-fail-to-a-named-seat-and-prove-on-real-work-before-blocking.md) adds bounded-red inner step timeouts strictly below the job `timeout-minutes` on per-PR compatibility and integration jobs, enforced by `scripts/ci-lint.sh`.
+
+## Feedback on slow checks
+
+2026-12-16. The same [runner](../../scripts/check.ts) times the complete local
+`just check` and each CI recipe, including its flags. At 60 seconds it names the
+active recipe and the cost of waiting on every edit. The final line reports
+elapsed time by recipe even on failure. CI jobs run in parallel, so compare
+their durations separately. Runner setup and queueing are outside this timer.
+
+Treat a notice as optimization work. Check the selected scope, profile the
+longest step and remove repeated work before changing scheduling. Compare
+the same selection and cache state. Keep every proof and its timeout.
+Under [ADR 0070](0070-gates-fail-to-a-named-seat-and-prove-on-real-work-before-blocking.md),
+this signal is advisory during rollout. It preserves the recipe exit code.
+
+On macOS, tests that depend on native filesystem notifications run before
+bulk writes. Script proofs can run alongside SDK and example checks after
+Rust tests finish. Script-only edits still run just the affected scripts.

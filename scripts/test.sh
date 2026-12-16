@@ -115,30 +115,11 @@ plan() {
       end' <<<"$metadata"
 }
 
-run_scripts_parallel() {
-  local scripts=("$@")
-  [ "${#scripts[@]}" -gt 0 ] || return 0
-  local tmp pids=() s i=0 failed=0
-  tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' RETURN
-  for s in "${scripts[@]}"; do
-    i=$((i + 1))
-    "$s" >"$tmp/$i.out" 2>"$tmp/$i.err" &
-    pids+=("$!:$i:$s")
+start_scripts() {
+  local s
+  for s in ${selected_scripts[@]+"${selected_scripts[@]}"}; do
+    run_bg "$s" "$s"
   done
-  for entry in "${pids[@]}"; do
-    local pid="${entry%%:*}" rest="${entry#*:}"
-    local idx="${rest%%:*}" name="${rest#*:}"
-    if ! wait "$pid"; then
-      echo "test: $name failed:" >&2
-      cat "$tmp/$idx.out" >&2
-      cat "$tmp/$idx.err" >&2
-      failed=1
-    else
-      cat "$tmp/$idx.out"
-    fi
-  done
-  return "$failed"
 }
 
 files="$(changed_files | sed '/^$/d')"
@@ -180,17 +161,15 @@ case "$selected" in
     ;;
   scripts\ *)
     echo "test: ${selected}"
-    run_scripts_parallel "${selected_scripts[@]}"
+    source scripts/parallel.sh
+    start_scripts
+    wait_all
     exit 0
     ;;
   all) packages="" ;;
   affected\ *) packages="${selected#affected }" ;;
 esac
 echo "test: ${selected}"
-
-if [ "${#selected_scripts[@]}" -gt 0 ]; then
-  run_scripts_parallel "${selected_scripts[@]}"
-fi
 
 filter=()
 if [ -n "$packages" ]; then
@@ -202,13 +181,9 @@ if [ -n "$packages" ]; then
 fi
 
 if [ -n "${TELAR_SEAT:-}" ]; then scripts/check-cargo-output.sh 'just test' >/dev/null; fi
-test_cache="$(mktemp -d)"
-cleanup_dirs=("$test_cache")
-cleanup() {
-  rm -rf "${cleanup_dirs[@]}"
-}
-trap cleanup EXIT
-export TELAR_TEST_CACHE_DIR="$test_cache"
+source scripts/parallel.sh
+export TELAR_TEST_CACHE_DIR="$tmp/cache"
+mkdir "$TELAR_TEST_CACHE_DIR"
 
 lock=()
 if [ -z "$packages" ] || [[ " $packages " == *" telar-core "* ]]; then
@@ -216,33 +191,12 @@ if [ -z "$packages" ] || [[ " $packages " == *" telar-core "* ]]; then
 fi
 ${lock[@]+"${lock[@]}"} cargo nextest run --workspace --locked ${filter[@]+"${filter[@]}"}
 
+start_scripts
 if [ -z "$packages" ] || [[ " $packages " == *" telar-cli "* ]]; then
   load_metadata
   TELAR="$(jq -r .target_directory <<<"$metadata")/debug/telar"
   export TELAR
-  tmp="$(mktemp -d)"
-  cleanup_dirs+=("$tmp")
-  pnpm --dir packages/telar test >"$tmp/ts.out" 2>"$tmp/ts.err" &
-  ts_pid=$!
-  (
-    examples/score/check.sh
-    scripts/outside.sh
-  ) >"$tmp/cli.out" 2>"$tmp/cli.err" &
-  cli_pid=$!
-  failed=0
-  if ! wait "$ts_pid"; then
-    cat "$tmp/ts.out" >&2
-    cat "$tmp/ts.err" >&2
-    failed=1
-  else
-    cat "$tmp/ts.out"
-  fi
-  if ! wait "$cli_pid"; then
-    cat "$tmp/cli.out" >&2
-    cat "$tmp/cli.err" >&2
-    failed=1
-  else
-    cat "$tmp/cli.out"
-  fi
-  exit "$failed"
+  run_bg sdk pnpm --dir packages/telar test
+  run_bg examples bash -euo pipefail -c 'examples/score/check.sh && scripts/outside.sh'
 fi
+wait_all

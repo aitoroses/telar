@@ -11,6 +11,12 @@ threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
 platform = 'cfg(target_os = "macos")'
+filter = 'test(watch_links_completion::tests::watch_status_) | test(watch_binary_emits_first_frame) | test(acp_live::tests::live_mode_attach_) | test(the_first_pass_after_a_config_save) | test(proof_delivery_ack_and_focus_aborted_retention)'
+priority = 100
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
 filter = 'test(watch_links_completion::) | test(recovery_r2::real_start::) | test(host_loop_exposes_refusal_report)'
 priority = 99
 
