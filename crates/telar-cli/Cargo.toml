@@ -47,6 +47,7 @@ sha2.workspace = true
 telar-powers = { workspace = true, features = ["fixture"] }
 telar-scenario = { workspace = true, features = ["fixture"] }
 telar-scratch.workspace = true
+tracking-allocator.workspace = true
 
 [lints]
 workspace = true

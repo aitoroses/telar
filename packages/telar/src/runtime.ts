@@ -3,6 +3,7 @@ import { RunnerError, readDebts, readSeatRef, validateStandard } from "./runner.
 import type { RunnerDebt, RunnerOptionValidation, RunnerSeatRef } from "./runner.js";
 import type { StandardSchema } from "./standard-schema.js";
 import { readConversationItems, type ConversationItem } from "./conversation.js";
+import { readReducerInput, readReducerOutput } from "./runtime-history.js";
 
 export type RuntimeId = `${string}/runtime/${string}/${number}`;
 export type SessionRef = string;
@@ -148,7 +149,209 @@ export interface RuntimePlugin<
     readonly session: SessionRef;
     readonly cwd: string;
     readonly transcript: string;
-  }) => readonly ConversationItem[];
+    readonly reducer?:
+      | {
+          readonly phase: "stage";
+          readonly stageId: string;
+          readonly line: number;
+          readonly reset: boolean;
+          readonly final: boolean;
+          readonly baseOffset?: number | undefined;
+          readonly hashCap?: number | undefined;
+          readonly maxBytes?: number | undefined;
+        }
+      | {
+          readonly phase: "keys";
+          readonly stageId?: string | undefined;
+          readonly line: number;
+          readonly maxBytes?: number | undefined;
+        }
+      | {
+          readonly phase: "items";
+          readonly stageId?: string | undefined;
+          readonly line: number;
+          readonly seen: readonly string[];
+          readonly aliases: Readonly<Record<string, string>>;
+          readonly aliasHandles?:
+            | readonly (readonly [number, string, number, number])[]
+            | undefined;
+          readonly localExtLinks?: readonly (readonly [number, number])[] | undefined;
+          readonly moreInputs?: boolean | undefined;
+          readonly maxBytes?: number | undefined;
+          readonly maxChanges?: number | undefined;
+          readonly maxIncomingBytes?: number | undefined;
+        }
+      | {
+          readonly phase: "reduce";
+          readonly stageId?: string | undefined;
+          readonly hashCap?: number | undefined;
+          readonly line: number;
+          readonly nextOrder: number;
+          readonly seen: readonly string[];
+          readonly aliases: Readonly<Record<string, string>>;
+          readonly aliasHandles?:
+            | readonly (readonly [number, string, number, number])[]
+            | undefined;
+          readonly localExtLinks?: readonly (readonly [number, number])[] | undefined;
+          readonly items: Readonly<
+            Record<
+              string,
+              { readonly order: number; readonly hash: string; readonly owner: string }
+            >
+          >;
+          readonly ownerPool?: readonly string[] | undefined;
+          readonly itemMeta?:
+            | readonly (readonly [string, string, number, number, number, string, number])[]
+            | undefined;
+          readonly moreInputs?: boolean | undefined;
+          readonly maxBytes?: number | undefined;
+          readonly maxChanges?: number | undefined;
+          readonly maxChangeBytes?: number | undefined;
+          readonly maxIncomingBytes?: number | undefined;
+          readonly inlineChanges?: boolean | undefined;
+        }
+      | {
+          readonly phase: "pull";
+          readonly stageId: string;
+          readonly line: number;
+          readonly maxBytes: number;
+        }
+      | {
+          readonly phase: "drop";
+          readonly stageIds: readonly string[];
+          readonly line: number;
+        }
+      | undefined;
+  }) =>
+    | readonly ConversationItem[]
+    | {
+        readonly phase: "stage";
+        readonly accepted: true;
+        readonly hashedBytes: number;
+        readonly keys?:
+          | {
+              readonly lines: number;
+              readonly hasVisible: boolean;
+              readonly replayKeys: readonly string[];
+              readonly aliasKeys: readonly string[];
+              readonly done?: boolean | undefined;
+            }
+          | undefined;
+      }
+    | {
+        readonly phase: "keys";
+        readonly lines: number;
+        readonly hasVisible: boolean;
+        readonly replayKeys: readonly string[];
+        readonly aliasKeys: readonly string[];
+        readonly done?: boolean | undefined;
+      }
+    | {
+        readonly phase: "items";
+        readonly itemKeys: readonly string[];
+        readonly itemPool?: readonly string[] | undefined;
+        readonly itemPoolPos?: readonly number[] | undefined;
+        readonly itemRefs?: readonly (readonly [string, string, number, number])[] | undefined;
+        readonly admittedLines?: number | undefined;
+        readonly done?: boolean | undefined;
+      }
+    | {
+        readonly phase: "reduce";
+        readonly done: false;
+        readonly hashedBytes: number;
+        readonly seenDelta?: readonly string[] | undefined;
+        readonly aliasDelta?: Readonly<Record<string, string>> | undefined;
+        readonly aliasDeltaCompact?:
+          | readonly (readonly [string, number, string, number])[]
+          | undefined;
+        readonly itemDelta?:
+          | Readonly<
+              Record<
+                string,
+                { readonly order: number; readonly hash: string; readonly owner: string }
+              >
+            >
+          | undefined;
+        readonly deltaPool?: readonly string[] | undefined;
+        readonly deltaPoolPos?: readonly number[] | undefined;
+        readonly itemDeltaCompact?:
+          | readonly (readonly [string, string, number, number, number, string, number])[]
+          | undefined;
+        readonly changeRefs?:
+          | readonly (readonly [
+              number,
+              number,
+              string,
+              string,
+              number,
+              number,
+              number,
+              number,
+              number,
+              number,
+            ])[]
+          | undefined;
+      }
+    | {
+        readonly phase: "reduce";
+        readonly done?: true | undefined;
+        readonly hashedBytes?: number | undefined;
+        readonly line: number;
+        readonly nextOrder: number;
+        readonly seenDelta: readonly string[];
+        readonly aliasDelta: Readonly<Record<string, string>>;
+        readonly aliasDeltaCompact?:
+          | readonly (readonly [string, number, string, number])[]
+          | undefined;
+        readonly itemDelta: Readonly<
+          Record<string, { readonly order: number; readonly hash: string; readonly owner: string }>
+        >;
+        readonly deltaPool?: readonly string[] | undefined;
+        readonly deltaPoolPos?: readonly number[] | undefined;
+        readonly itemDeltaCompact?:
+          | readonly (readonly [string, string, number, number, number, string, number])[]
+          | undefined;
+        readonly changes: readonly ConversationItem[];
+        readonly changeRefs?:
+          | readonly (readonly [
+              number,
+              number,
+              string,
+              string,
+              number,
+              number,
+              number,
+              number,
+              number,
+              number,
+            ])[]
+          | undefined;
+        readonly changeCount?: number | undefined;
+        readonly changeBytes?: number | undefined;
+        readonly incomingBytes?: number | undefined;
+      }
+    | {
+        readonly phase: "pull";
+        readonly done: boolean;
+        readonly chunks: readonly {
+          readonly index: number;
+          readonly id: string;
+          readonly anchorPrefix?: string | undefined;
+          readonly anchorIdx?: number | undefined;
+          readonly slot?: number | undefined;
+          readonly order: number;
+          readonly revision: number;
+          readonly role: ConversationItem["role"];
+          readonly text: string;
+          readonly textBytes?: number | undefined;
+          readonly complete: boolean;
+        }[];
+      }
+    | {
+        readonly phase: "drop";
+        readonly dropped: number;
+        readonly confirmed?: readonly string[] | undefined;
+      };
   readonly admitCfg: (raw: unknown) => RunnerOptionValidation<C>;
   readonly dispatch: (point: RtPt, args: unknown, powers?: WorldPowers) => unknown;
 }
@@ -192,17 +395,27 @@ const projectHistory = <C>(
   input: Pick<RuntimePlugin<RuntimeId, C>, "id" | "history">,
   session: SessionRef,
   a: Readonly<Record<string, unknown>>,
-): readonly ConversationItem[] => {
+): unknown => {
   if (!input.history)
     throw new RuntimeError("HISTORY_UNSUPPORTED", `${input.id} has no runtime:history`);
-  const { cwd } = readCwd("runtime:history", a["context"]);
+  const ctx = a["context"];
+  const { cwd } = readCwd("runtime:history", ctx);
   const transcript = a["transcript"];
   if (!isPhysical(cwd) || !session.trim() || typeof transcript !== "string")
     return badContext("runtime:history");
-  const out: unknown = input.history(Object.freeze({ session, cwd, transcript }));
-  const items = readConversationItems(out);
-  if (!items) throw new RuntimeError("INVALID_HISTORY", `${input.id} history items are invalid`);
-  return items;
+  if (!isRec(ctx) || !Object.hasOwn(ctx, "reducer") || ctx["reducer"] === undefined) {
+    const out: unknown = input.history(Object.freeze({ session, cwd, transcript }));
+    const items = readConversationItems(out);
+    if (!items) throw new RuntimeError("INVALID_HISTORY", `${input.id} history items are invalid`);
+    return items;
+  }
+  const reducer = readReducerInput(ctx["reducer"]);
+  if (!reducer) return badContext("runtime:history");
+  const out: unknown = input.history(Object.freeze({ session, cwd, transcript, reducer }));
+  const checked = readReducerOutput(reducer.phase, out);
+  if (!checked)
+    throw new RuntimeError("INVALID_HISTORY", `${input.id} history reducer output is invalid`);
+  return checked;
 };
 const startDebts = (raw: unknown): readonly RunnerDebt[] => {
   try {

@@ -25,12 +25,82 @@ mod config_update;
 mod configuration;
 mod context;
 mod conversation_admit;
+#[cfg(test)]
+mod conversation_alloc_proof_test;
+#[cfg(test)]
+mod conversation_allocation_test;
 mod conversation_auth;
+#[cfg(test)]
+mod conversation_batch_split_test;
+#[cfg(test)]
+mod conversation_bridge_capture_test;
+#[cfg(test)]
+mod conversation_bridge_progress_test;
+#[cfg(test)]
+mod conversation_bridge_r2_test;
+#[cfg(test)]
+mod conversation_bridge_r3_test;
+#[cfg(test)]
+mod conversation_bridge_wire_test;
+mod conversation_budget;
+mod conversation_delivery;
+#[cfg(test)]
+mod conversation_delivery_test;
+#[cfg(test)]
+mod conversation_encoding_test;
 mod conversation_endpoint;
 mod conversation_focus;
+mod conversation_history;
+mod conversation_history_avl;
+mod conversation_history_batch;
+#[cfg(test)]
+mod conversation_history_budget_test;
+mod conversation_history_compact;
+mod conversation_history_index;
+mod conversation_history_packed;
+#[cfg(test)]
+mod conversation_history_proof_test;
+#[cfg(test)]
+mod conversation_history_pull;
+mod conversation_history_resume;
+#[cfg(test)]
+mod conversation_history_retain_test;
+mod conversation_history_stage;
+mod conversation_history_state;
+#[cfg(test)]
+mod conversation_history_test;
 mod conversation_host;
+mod conversation_inbound_frame;
+mod conversation_item_encoder;
+mod conversation_json_writer;
+#[cfg(test)]
+mod conversation_lf_boundary_test;
+mod conversation_lifecycle;
+#[cfg(test)]
+mod conversation_live_ledger;
+#[cfg(test)]
+mod conversation_native_history_test;
+#[cfg(test)]
+mod conversation_packed_layout_test;
+mod conversation_page_writer;
+#[cfg(test)]
+mod conversation_partial_test;
+mod conversation_range_delta;
+mod conversation_range_reduce;
+#[cfg(test)]
+mod conversation_reopen_r1_test;
 mod conversation_requests;
+#[cfg(test)]
+mod conversation_reserve_test;
+mod conversation_source_view;
+#[cfg(test)]
+mod conversation_stage_proof_test;
+mod conversation_stream_reader;
+#[cfg(test)]
+mod conversation_turn_budget_test;
+mod conversation_upsert_encoder;
 mod conversation_wire;
+mod conversation_wire_frame;
 #[cfg(test)]
 mod crash_seam_test;
 mod disk;
@@ -119,9 +189,16 @@ use self::context::{
     use_instance,
 };
 pub use self::conversation_auth::Binding;
-pub use self::conversation_endpoint::{ConversationEndpoint, NoHistory, Page, SnapshotSource};
+pub use self::conversation_budget::TurnBudget;
+pub use self::conversation_endpoint::{
+    ConversationEndpoint, Page, Paged, SnapshotSource, UpsertItem, Upserts, WireFrame,
+    WitnessStatus,
+};
 pub use self::conversation_focus::{FocusEnv, FocusTarget, request_focus};
 pub use self::conversation_host::{Authority, ConversationDriver, ConversationService};
+pub use self::conversation_lifecycle::{
+    ActivityEvent, AuthorityUpdate, EndpointCounters, LivePermissions, Permissions, StreamOwner,
+};
 pub use self::conversation_requests::{Candidate, ConversationRequests, Reason, Receipt, Target};
 pub use self::disk::{
     MeasuredDisk, ReclaimCandidate, ReclaimClass, ReclaimPlan, ReclaimRefusal, plan_reclaim,

@@ -6,8 +6,11 @@ use crate::process::Monotonic;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags, open};
 use rustix::io::{Errno, FdFlags, fcntl_setfd, ioctl_fionbio};
-use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
+use rustix::net::{
+    AddressFamily, RecvFlags, SocketAddrUnix, SocketFlags, SocketType, connect, recv, socket_with,
+};
 use rustix::process::geteuid;
+use std::collections::VecDeque;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
@@ -28,42 +31,146 @@ pub enum LineError {
     InvalidUtf8,
 }
 
+const LINE_CHUNK_CAP: usize = 8_192;
+pub type LineChunks = Vec<Vec<u8>>;
+
 #[derive(Debug, Default)]
 pub struct Lines {
-    buf: Vec<u8>,
+    chunks: VecDeque<Vec<u8>>,
+    buffered: usize,
     since_ms: Option<i64>,
+}
+
+fn valid_chunked_utf8(chunks: &[Vec<u8>]) -> bool {
+    let mut carry = [0_u8; 4];
+    let mut carry_len = 0_usize;
+    for chunk in chunks {
+        let mut slice = chunk.as_slice();
+        while carry_len > 0 && !slice.is_empty() {
+            let Some((&first, rest)) = slice.split_first() else {
+                break;
+            };
+            if let Some(slot) = carry.get_mut(carry_len) {
+                *slot = first;
+            }
+            carry_len = carry_len.saturating_add(1);
+            slice = rest;
+            match str::from_utf8(carry.get(..carry_len).unwrap_or_default()) {
+                Ok(_) => carry_len = 0,
+                Err(e) if e.error_len().is_none() && carry_len < 4 => {}
+                Err(_) => return false,
+            }
+        }
+        if slice.is_empty() {
+            continue;
+        }
+        match str::from_utf8(slice) {
+            Ok(_) => {}
+            Err(e) if e.error_len().is_none() => {
+                let tail = slice.get(e.valid_up_to()..).unwrap_or_default();
+                if tail.len() >= 4 {
+                    return false;
+                }
+                if let Some(dst) = carry.get_mut(..tail.len()) {
+                    dst.copy_from_slice(tail);
+                }
+                carry_len = tail.len();
+            }
+            Err(_) => return false,
+        }
+    }
+    carry_len == 0
 }
 
 impl Lines {
     pub fn feed(&mut self, bytes: &[u8], now_ms: i64) {
-        if self.buf.is_empty() && !bytes.is_empty() {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.buffered == 0 {
             self.since_ms = Some(now_ms);
         }
-        self.buf.extend_from_slice(bytes);
+        self.buffered = self.buffered.saturating_add(bytes.len());
+        for part in bytes.chunks(LINE_CHUNK_CAP) {
+            self.chunks.push_back(part.to_vec());
+        }
+    }
+
+    fn find_lf(&self) -> Option<(usize, usize, usize)> {
+        let mut total = 0_usize;
+        for (ci, chunk) in self.chunks.iter().enumerate() {
+            if let Some(pos) = chunk.iter().position(|b| *b == b'\n') {
+                return Some((ci, pos, total.saturating_add(pos)));
+            }
+            total = total.saturating_add(chunk.len());
+        }
+        None
+    }
+
+    pub fn next_line_chunks(
+        &mut self,
+        max: usize,
+        now_ms: i64,
+    ) -> Option<Result<LineChunks, LineError>> {
+        let Some((ci, local_pos, at)) = self.find_lf() else {
+            return (self.buffered > max).then_some(Err(LineError::Oversized));
+        };
+        if at > max {
+            return Some(Err(LineError::Oversized));
+        }
+        let mut out = Vec::with_capacity(ci.saturating_add(1));
+        for _ in 0..ci {
+            if let Some(chunk) = self.chunks.pop_front()
+                && !chunk.is_empty()
+            {
+                out.push(chunk);
+            }
+        }
+        if let Some(mut chunk) = self.chunks.pop_front() {
+            let after = local_pos.saturating_add(1);
+            if after < chunk.len() {
+                let tail = chunk.split_off(after);
+                self.chunks.push_front(tail);
+            }
+            chunk.truncate(local_pos);
+            if !chunk.is_empty() {
+                out.push(chunk);
+            }
+        }
+        self.buffered = self.buffered.saturating_sub(at.saturating_add(1));
+        self.since_ms = (self.buffered > 0).then_some(now_ms);
+        if !valid_chunked_utf8(&out) {
+            return Some(Err(LineError::InvalidUtf8));
+        }
+        Some(Ok(out))
     }
 
     pub fn next_line(&mut self, max: usize, now_ms: i64) -> Option<Result<String, LineError>> {
-        match self.buf.iter().position(|b| *b == b'\n') {
-            Some(at) if at > max => Some(Err(LineError::Oversized)),
-            Some(at) => {
-                let mut line: Vec<u8> = self.buf.drain(..=at).collect();
-                line.pop();
-                self.since_ms = (!self.buf.is_empty()).then_some(now_ms);
-                Some(String::from_utf8(line).ok().ok_or(LineError::InvalidUtf8))
-            }
-            None if self.buf.len() > max => Some(Err(LineError::Oversized)),
-            None => None,
+        let chunks = match self.next_line_chunks(max, now_ms)? {
+            Ok(c) => c,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut iter = chunks.into_iter();
+        if iter.len() <= 1 {
+            let bytes = iter.next().unwrap_or_default();
+            return Some(String::from_utf8(bytes).ok().ok_or(LineError::InvalidUtf8));
         }
+        let total: usize = iter.as_slice().iter().map(Vec::len).sum();
+        let mut flat = Vec::with_capacity(total);
+        for chunk in iter {
+            flat.extend_from_slice(&chunk);
+        }
+        Some(String::from_utf8(flat).ok().ok_or(LineError::InvalidUtf8))
     }
 
     #[must_use]
     pub const fn buffered(&self) -> usize {
-        self.buf.len()
+        self.buffered
     }
 
     #[must_use]
     pub fn has_line(&self) -> bool {
-        self.buf.contains(&b'\n')
+        self.chunks.iter().any(|c| c.contains(&b'\n'))
     }
 
     #[must_use]
@@ -92,6 +199,21 @@ pub struct UnixPeer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerRead {
     Data(usize),
+    Pending,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerProbe {
+    Empty,
+    Data,
+    Interrupted,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerWrite {
+    Written(usize),
     Pending,
     Closed,
 }
@@ -272,6 +394,21 @@ impl Drop for UnixEndpoint {
 }
 
 impl UnixPeer {
+    #[cfg(feature = "fixture")]
+    pub fn set_fixture_send_capacity(&self, bytes: usize) -> io::Result<()> {
+        use rustix::net::sockopt::set_socket_send_buffer_size;
+        set_socket_send_buffer_size(&self.stream, bytes).map_err(Into::into)
+    }
+
+    #[cfg(feature = "fixture")]
+    pub fn reserve_fixture_send(stream: &UnixStream, bytes: usize) -> io::Result<()> {
+        use rustix::net::sockopt::{set_socket_send_buffer_size, socket_send_buffer_size};
+        if socket_send_buffer_size(stream)? < bytes {
+            set_socket_send_buffer_size(stream, bytes)?;
+        }
+        Ok(())
+    }
+
     fn new(stream: UnixStream, deadline: Deadline) -> Self {
         Self {
             stream,
@@ -309,10 +446,51 @@ impl UnixPeer {
         }
     }
 
-    pub fn write_some(&mut self, buf: &[u8]) -> Result<usize, FilesError> {
+    pub fn probe_input(&self) -> Result<PeerProbe, FilesError> {
+        let mut byte = [0_u8; 1];
+        match recv(
+            &self.stream,
+            &mut byte,
+            RecvFlags::PEEK | RecvFlags::DONTWAIT,
+        ) {
+            Ok((0, _)) => Ok(PeerProbe::Closed),
+            Ok(_) => Ok(PeerProbe::Data),
+            Err(e) if e == Errno::AGAIN || e == Errno::WOULDBLOCK => Ok(PeerProbe::Empty),
+            Err(Errno::INTR) => Ok(PeerProbe::Interrupted),
+            Err(e) if e == Errno::CONNRESET || e == Errno::PIPE => Ok(PeerProbe::Closed),
+            Err(e) => Err(io_err(&e.into())),
+        }
+    }
+
+    pub fn has_hangup(&self) -> Result<bool, FilesError> {
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut fds = [PollFd::new(&self.stream, PollFlags::IN)];
+        let hangup = PollFlags::HUP | PollFlags::ERR;
+        for _ in 0..4 {
+            match poll(&mut fds, Some(&zero)) {
+                Ok(_) => return Ok(fds.first().is_some_and(|f| f.revents().intersects(hangup))),
+                Err(Errno::INTR) => {}
+                Err(e) => return Err(io_err(&e.into())),
+            }
+        }
+        Err(FilesError::Io {
+            message: String::from("poll interrupted"),
+        })
+    }
+
+    pub fn write_some(&mut self, buf: &[u8]) -> Result<PeerWrite, FilesError> {
+        if buf.is_empty() {
+            return Ok(PeerWrite::Written(0));
+        }
         match self.stream.write(buf) {
-            Ok(n) => Ok(n),
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(0),
+            Ok(0) => Ok(PeerWrite::Closed),
+            Ok(n) => Ok(PeerWrite::Written(n)),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                Ok(PeerWrite::Pending)
+            }
             Err(e) => Err(io_err(&e)),
         }
     }
@@ -427,4 +605,38 @@ pub fn fresh_nonce() -> Result<[u8; 32], FilesError> {
         .and_then(|mut f| f.read_exact(&mut nonce))
         .map_err(|e| io_err(&e))?;
     Ok(nonce)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PeerProbe, PeerRead, UnixPeer};
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn unix_peer_probe_peeks_without_consuming_and_detects_hangup_with_queued_bytes() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        let mut peer = UnixPeer::new(a, None);
+        assert_eq!(peer.probe_input().unwrap(), PeerProbe::Empty);
+        assert!(!peer.has_hangup().unwrap());
+
+        b.write_all(b"x").unwrap();
+        assert_eq!(peer.probe_input().unwrap(), PeerProbe::Data);
+        assert!(!peer.has_hangup().unwrap());
+
+        let mut buf = [0_u8; 4];
+        assert_eq!(peer.read_some(&mut buf).unwrap(), PeerRead::Data(1));
+        assert_eq!(buf[0], b'x');
+        assert_eq!(peer.probe_input().unwrap(), PeerProbe::Empty);
+
+        b.write_all(b"queued").unwrap();
+        drop(b);
+        assert_eq!(peer.probe_input().unwrap(), PeerProbe::Data);
+        assert!(peer.has_hangup().unwrap());
+
+        let mut drain = [0_u8; 8];
+        assert_eq!(peer.read_some(&mut drain).unwrap(), PeerRead::Data(6));
+        assert_eq!(peer.probe_input().unwrap(), PeerProbe::Closed);
+    }
 }

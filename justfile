@@ -88,6 +88,68 @@ formal:
     check_violation formal/host-nudge/HostNudgeWithCaseState.cfg "Error: Invariant NoRepeat is violated."
     check_violation formal/host-nudge/HostNudgeWithNonWaiting.cfg "Error: Invariant NoWakeWithoutWork is violated."
     check_violation formal/host-nudge/HostNudgeSkipTwoMover.cfg "Error: Invariant ActedWithinOnePass is violated."
+    cb_pass=0
+    cb_fail=0
+    batch_pass=0
+    batch_fail=0
+    for cfg in formal/conversation-bridge/*.cfg; do
+        name="$(basename "$cfg")"
+        if grep -q '^INIT Initial$' "$cfg"; then
+            spec="formal/conversation-bridge/Batch.tla"
+            is_batch=1
+        elif grep -q '^INIT Begin$' "$cfg"; then
+            spec="formal/conversation-bridge/Bridge.tla"
+            is_batch=0
+        elif grep -q '^INIT Start$' "$cfg"; then
+            spec="formal/conversation-bridge/Turn.tla"
+            is_batch=0
+        else
+            spec="formal/conversation-bridge/Delivery.tla"
+            is_batch=0
+        fi
+        inv="$(awk '/^INVARIANT /{print $2}' "$cfg")"
+        out="$(pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/cb-$name" -config "$cfg" "$spec" 2>&1)" && status=0 || status=$?
+        if [ "$status" -eq 0 ]; then
+            if [ "$is_batch" -eq 1 ]; then
+                grep -qF "213 states generated, 157 distinct states found, 0 states left on queue." <<<"$out" || { echo "unexpected Batch counts for $name"; echo "$out"; exit 1; }
+                batch_pass=$((batch_pass + 1))
+            else
+                cb_pass=$((cb_pass + 1))
+            fi
+        elif [ "$status" -eq 12 ]; then
+            grep -qF "Error: Invariant $inv is violated." <<<"$out" || { echo "unexpected violation for $name (wanted $inv)"; echo "$out"; exit 1; }
+            if [ "$is_batch" -eq 1 ]; then
+                batch_fail=$((batch_fail + 1))
+            else
+                cb_fail=$((cb_fail + 1))
+            fi
+        else
+            echo "unexpected exit $status for $name"
+            echo "$out"
+            exit 1
+        fi
+    done
+    [ "$batch_pass" -eq 1 ] && [ "$batch_fail" -eq 13 ] && [ "$cb_pass" -eq 8 ] && [ "$cb_fail" -eq 30 ] || { echo "unexpected conversation-bridge counts: batch=$batch_pass/$batch_fail earlier=$cb_pass/$cb_fail"; exit 1; }
+    for spec_name in Storage Layout; do
+        spec="formal/conversation-bridge/$spec_name.tla"
+        for bug in fixed direct spill copy move prefix stale starve; do
+            cfg="$meta/$spec_name-$bug.cfg"
+            printf 'CONSTANT Bug = "%s"\nINIT Init\nNEXT Next\nINVARIANT Safe\n' "$bug" > "$cfg"
+            out="$(pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/m-$spec_name-$bug" -config "$cfg" "$spec" 2>&1)" && status=0 || status=$?
+            if [ "$bug" = "fixed" ]; then
+                [ "$status" -eq 0 ] || { echo "$spec_name fixed exited $status"; echo "$out"; exit 1; }
+            else
+                [ "$status" -eq 12 ] && grep -qF "Error: Invariant Safe is violated" <<<"$out" || { echo "$spec_name $bug exited $status"; echo "$out"; exit 1; }
+            fi
+        done
+        for inv in NoDrain NoCut NoDiscard; do
+            cfg="$meta/$spec_name-$inv.cfg"
+            printf 'CONSTANT Bug = "fixed"\nINIT Init\nNEXT Next\nINVARIANT %s\n' "$inv" > "$cfg"
+            out="$(pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/m-$spec_name-$inv" -config "$cfg" "$spec" 2>&1)" && status=0 || status=$?
+            [ "$status" -eq 12 ] && grep -qF "Error: Invariant $inv is violated" <<<"$out" || { echo "$spec_name $inv exited $status"; echo "$out"; exit 1; }
+        done
+    done
+    echo "conversation-bridge: 52 original configs verified (Batch: $batch_pass pass [213 generated, 157 distinct], $batch_fail exit 12; earlier 38: $cb_pass pass, $cb_fail exit 12); Storage and Layout fixed exit 0, 7 mutants + 3 witnesses exit 12 each."
 
 # Mutant runs use TELAR_EXPLORE_WORKERS and hold ${TMPDIR:-/tmp}/telar-explore.lock.
 formal-mutants *patches:
