@@ -2,8 +2,11 @@ use super::network_bridge::GrantedJsNetworkBridge;
 use super::process_stub::StubProcess;
 use super::read_bridge::GrantedReadBridge;
 use super::sdk::sdk_js_modules;
+#[cfg(test)]
+use core::cell::Cell;
 use core::fmt;
 use std::collections::BTreeSet;
+use std::io::{self, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -129,6 +132,33 @@ pub(super) struct JsTransport {
     refused_by: Option<&'static str>,
     reuses: u32,
     tainted: bool,
+    last_wire_bytes: (usize, usize),
+}
+
+#[cfg(test)]
+thread_local! {
+    static DROP_REPLY_FAULTS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn fail_next_drop_replies_for_test(count: usize) {
+    DROP_REPLY_FAULTS.with(|c| c.set(count));
+}
+
+#[cfg(test)]
+fn take_drop_reply_fault(line: &str) -> bool {
+    if !line.contains("\"phase\":\"drop\"") {
+        return false;
+    }
+    DROP_REPLY_FAULTS.with(|c| {
+        let n = c.get();
+        if n > 0 {
+            c.set(n.saturating_sub(1));
+            true
+        } else {
+            false
+        }
+    })
 }
 
 impl JsTransport {
@@ -177,6 +207,18 @@ impl JsTransport {
             })
             .map_err(startup_error)?;
         let declaration = decode_wire_frame(&plugin.declare_line().map_err(startup_error)?)?;
+        #[cfg(test)]
+        plugin
+            .set_digest_observer(Some(Arc::new(
+                super::conversation_budget::observe::record_js_source_digest,
+            )))
+            .map_err(startup_error)?;
+        #[cfg(test)]
+        plugin
+            .set_stage_retained_observer(Some(Arc::new(
+                super::conversation_budget::observe::record_stage_retained,
+            )))
+            .map_err(startup_error)?;
         Ok(Self {
             plugin,
             declaration,
@@ -184,6 +226,7 @@ impl JsTransport {
             refused_by: None,
             reuses: 0,
             tainted: false,
+            last_wire_bytes: (0, 0),
         })
     }
 
@@ -197,6 +240,18 @@ impl JsTransport {
 
     pub(super) fn memory_usage_bytes(&self) -> usize {
         self.plugin.memory_usage_bytes()
+    }
+
+    pub(super) const fn last_wire_bytes(&self) -> (usize, usize) {
+        self.last_wire_bytes
+    }
+
+    pub(super) const fn is_tainted(&self) -> bool {
+        self.tainted
+    }
+
+    pub(super) const fn mark_tainted(&mut self) {
+        self.tainted = true;
     }
 
     pub(super) fn rebind_powers(&mut self, bridges: HostBridges) -> Result<(), PluginError> {
@@ -228,17 +283,187 @@ impl JsTransport {
         call: &StdioFrame,
         deadline: CallDeadline,
     ) -> Result<StdioFrame, PluginError> {
+        self.last_wire_bytes = (0, 0);
         let line = encode_wire_frame(call)?;
+        self.last_wire_bytes.0 = line.len();
+        #[cfg(test)]
+        super::conversation_budget::observe::record_bridge_req(line.len());
         let reply = self
             .plugin
             .call_line(&line, move || deadline.is_expired())
             .map_err(|err| {
                 self.tainted = true;
+                let err_bytes = err.to_string().len().max(1);
+                self.last_wire_bytes.1 = err_bytes;
+                #[cfg(test)]
+                super::conversation_budget::observe::record_bridge_resp(err_bytes);
                 js_error(&err, deadline, |message| PluginError::InvalidAnswer {
                     message,
                 })
             })?;
+        self.last_wire_bytes.1 = reply.len();
+        #[cfg(test)]
+        super::conversation_budget::observe::record_bridge_resp(reply.len());
         decode_wire_frame(&reply)
+    }
+
+    pub(super) fn exchange_bounded(
+        &mut self,
+        call: &StdioFrame,
+        (max_req, max_resp): (usize, usize),
+        deadline: CallDeadline,
+    ) -> Result<StdioFrame, PluginError> {
+        self.refused_by = None;
+        self.last_wire_bytes = (0, 0);
+        if taints_transport(call) {
+            self.tainted = true;
+        }
+        let (req_bytes, encoded) = encode_wire_frame_bounded(call, max_req);
+        self.last_wire_bytes.0 = req_bytes;
+        #[cfg(test)]
+        super::conversation_budget::observe::record_bridge_req(req_bytes);
+        let line = encoded?;
+        let (resp_bytes, raw) = self
+            .plugin
+            .call_line_bounded(&line, max_resp, move || deadline.is_expired());
+        self.last_wire_bytes.1 = resp_bytes;
+        #[cfg(test)]
+        {
+            let prod = self.plugin.last_bounded_production();
+            super::conversation_budget::observe::record_bridge_resp(
+                resp_bytes.max(prod.total_produced()),
+            );
+        }
+        let convert = || {
+            raw.map_err(|err| {
+                self.tainted = true;
+                bounded_failure(err, deadline)
+            })
+        };
+        #[cfg(test)]
+        let reply = super::conversation_reserve_test::measure_conversion(
+            &line,
+            self.plugin.last_bounded_production(),
+            convert,
+        )?;
+        #[cfg(not(test))]
+        let reply = convert()?;
+        #[cfg(test)]
+        if take_drop_reply_fault(&line) {
+            return Err(PluginError::InvalidAnswer {
+                message: String::from("simulated lost drop acknowledgement"),
+            });
+        }
+        decode_wire_frame(&reply)
+    }
+}
+
+struct CappedWrite {
+    buf: Vec<u8>,
+    cap: usize,
+}
+
+impl Write for CappedWrite {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let rem = self.cap.saturating_sub(self.buf.len());
+        if buf.len() > rem {
+            if let Some(head) = buf.get(..rem) {
+                self.buf.extend_from_slice(head);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "request exceeded bounded byte limit",
+            ));
+        }
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(serde::Serialize)]
+struct CallWire<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: &'a str,
+    point: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    args: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wrap: Option<bool>,
+}
+
+fn bounded_failure(err: JsError, deadline: CallDeadline) -> PluginError {
+    #[cfg(test)]
+    super::conversation_reserve_test::discard_if_injected(&err);
+    match err {
+        JsError::TimedOut => timeout(deadline),
+        JsError::Runtime { message }
+        | JsError::InvalidReply { message }
+        | JsError::InvalidDeclare { message }
+        | JsError::InvalidUtf8 { message } => PluginError::InvalidAnswer { message },
+        JsError::HashMismatch { .. } | JsError::MissingExport { .. } => {
+            PluginError::InvalidAnswer {
+                message: String::new(),
+            }
+        }
+    }
+}
+
+fn encode_wire_frame_bounded(
+    frame: &StdioFrame,
+    max_bytes: usize,
+) -> (usize, Result<String, PluginError>) {
+    let wire = match frame {
+        StdioFrame::Call {
+            id,
+            point,
+            args,
+            wrap,
+        } => CallWire {
+            kind: "call",
+            id: id.as_str(),
+            point: point.as_str(),
+            args: args.as_ref(),
+            wrap: *wrap,
+        },
+        StdioFrame::Declare { .. } | StdioFrame::Answer { .. } | StdioFrame::Error { .. } => {
+            return (
+                0,
+                Err(PluginError::InvalidAnswer {
+                    message: String::from("bounded encode only accepts call frames"),
+                }),
+            );
+        }
+    };
+    let est = 64_usize
+        .saturating_add(wire.id.len())
+        .saturating_add(wire.point.len())
+        .saturating_add(
+            wire.args
+                .map_or(0, super::conversation_history_stage::json_value_utf8_bytes),
+        );
+    let mut sink = CappedWrite {
+        buf: Vec::with_capacity(est.min(max_bytes)),
+        cap: max_bytes,
+    };
+    match serde_json::to_writer(&mut sink, &wire) {
+        Ok(()) => {
+            let written = sink.buf.len();
+            let line = String::from_utf8(sink.buf).map_err(|err| PluginError::InvalidAnswer {
+                message: err.to_string(),
+            });
+            (written, line)
+        }
+        Err(_) => (
+            sink.buf.len(),
+            Err(PluginError::InvalidAnswer {
+                message: String::new(),
+            }),
+        ),
     }
 }
 

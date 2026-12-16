@@ -38,6 +38,7 @@ tsrs_core.workspace = true
 tsrs_vfs.workspace = true
 
 [dev-dependencies]
+allocation-counter.workspace = true
 assert_cmd.workspace = true
 hmac.workspace = true
 predicates.workspace = true

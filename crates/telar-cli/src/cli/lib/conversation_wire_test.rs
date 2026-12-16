@@ -1,0 +1,311 @@
+use super::super::conversation_budget::observe;
+use super::{Binding, Decoder, ENTRY, TurnBudget, ValidateStep, WireDirection, WireValidateJob};
+use serde_json::json;
+
+#[test]
+fn wire_write_continues_at_every_byte_of_a_multibyte_scalar() {
+    use super::super::conversation_wire_frame::{WireFrame, WriteCursor};
+    use std::sync::Arc;
+    for shared in [false, true] {
+        let text = "字😀\nend";
+        let expected = "字😀\\nend".as_bytes();
+        let mut frame = WireFrame::default();
+        if shared {
+            frame.push_json_arc(Arc::from(text), expected.len());
+        } else {
+            frame.push_json_str(text.to_owned(), expected.len());
+        }
+        let mut budget = TurnBudget::fresh();
+        let mut cursor = WriteCursor::new();
+        for byte in expected {
+            let slice = cursor.peek_slice(&mut frame, expected.len(), &mut budget);
+            assert_eq!(slice.first(), Some(byte));
+            cursor.advance(&mut frame, 1);
+        }
+        assert_eq!(
+            cursor.peek_slice(&mut frame, expected.len(), &mut budget),
+            b""
+        );
+    }
+}
+
+#[test]
+fn wire_escape_reservation_survives_short_writes_and_stalls() {
+    use super::super::conversation_wire_frame::{WireFrame, WriteCursor};
+    let mut frame = WireFrame::default();
+    frame.push_json_str(String::from("\u{1}"), 6);
+    frame.push_raw(b"12345678".to_vec());
+    let mut cursor = WriteCursor::new();
+    observe::reset();
+    let _guard = observe::SeatGuard::enter(Some("s-000001"));
+    let mut budget = TurnBudget::with_caps(0, 0, 5);
+    assert_eq!(cursor.peek_slice(&mut frame, 1, &mut budget), b"");
+    assert_eq!(budget.encode_rem(), 5);
+    let mut budget = TurnBudget::with_caps(0, 0, 6);
+    for _ in 0..2 {
+        assert_eq!(cursor.peek_slice(&mut frame, 1, &mut budget), b"\\");
+        assert_eq!(budget.encode_rem(), 0);
+    }
+    cursor.advance(&mut frame, 1);
+    assert_eq!(cursor.peek_slice(&mut frame, 5, &mut budget), b"u0001");
+    cursor.advance(&mut frame, 5);
+    assert_eq!(cursor.peek_slice(&mut frame, 8, &mut budget), b"12345678");
+    assert_eq!(observe::seat_bytes("s-000001").encode, 6);
+}
+
+fn register(id: u64, n: usize) -> WireValidateJob {
+    let binding = Binding {
+        instance: "acme".to_owned(),
+        surface: "acme/surface/chat/1".to_owned(),
+        seat: "s-000001".to_owned(),
+        generation: "gen-1".to_owned(),
+    };
+    let frame = json!({
+        "kind": "register", "format": "telar.conversation/1",
+        "seat": binding.seat, "instance": binding.instance, "generation": binding.generation,
+        "surface": binding.surface, "requestId": "x".repeat(n)
+    });
+    WireValidateJob::new(id, frame.to_string(), binding, WireDirection::ClientToHost)
+}
+
+#[test]
+fn lost_push_and_drop_replies_keep_ownership_until_confirmed() {
+    let entry = ENTRY.replace(
+        "BUFS.set(id, next);",
+        "BUFS.set(id, next); throw new Error('x'.repeat(100000));",
+    );
+    let entry = entry.replace("const BUFS", "let missed = false; const BUFS")
+        .replace("export const dropBuf = id => {", "export const dropBuf = id => { if (!missed) { missed=true; BUFS.delete(id); throw Error('lost'); } missed=false;");
+    let mut decoder = Decoder::load_entry(&entry).unwrap();
+    for cycle in 1..=66 {
+        let mut job = register(cycle, 300_000);
+        let mut turn = TurnBudget::fresh();
+        observe::reset();
+        let reply = decoder.step_validate(7, &mut job, &mut turn);
+        assert!(matches!(reply, ValidateStep::Err(_)));
+        assert_eq!(decoder.pending_drops.len(), 1, "lost ownership at {cycle}");
+        assert_eq!(turn.encode_rem(), 0);
+        assert_eq!(observe::seat_bytes("_unscoped").encode, 262_144 - 4);
+        assert_eq!(decoder.step_owner_drops(7, &mut turn), 0);
+        assert_eq!(decoder.step_owner_drops(9, &mut TurnBudget::fresh()), 0);
+        assert_eq!(decoder.step_owner_drops(7, &mut TurnBudget::fresh()), 1);
+        assert_eq!(decoder.pending_drops.len(), 1);
+        assert_eq!(decoder.step_owner_drops(7, &mut TurnBudget::fresh()), 1);
+        assert!(decoder.pending_drops.is_empty());
+    }
+    let mut fresh = register(67, 16);
+    assert!(matches!(
+        decoder.step_validate(7, &mut fresh, &mut TurnBudget::fresh()),
+        ValidateStep::Ok(_)
+    ));
+}
+
+#[test]
+fn unknown_final_status_retires_the_existing_prefix_without_recharging() {
+    let entry = ENTRY.replace(
+        "  BUFS.delete(id);\n  const binding",
+        "  if (id === 1n) return 'x'.repeat(100000); BUFS.delete(id);\n  const binding",
+    );
+    let mut decoder = Decoder::load_entry(&entry).unwrap();
+    let mut job = register(1, 300_000);
+    let mut first = TurnBudget::fresh();
+    assert!(matches!(
+        decoder.step_validate(7, &mut job, &mut first),
+        ValidateStep::Pending
+    ));
+    assert_eq!(first.encode_rem(), 0);
+    observe::reset();
+    let mut second = TurnBudget::fresh();
+    assert!(matches!(
+        decoder.step_validate(7, &mut job, &mut second),
+        ValidateStep::Err("INVALID_FRAME")
+    ));
+    assert_eq!(decoder.pending_drops.len(), 1);
+    let measured = observe::seat_bytes("_unscoped").encode;
+    assert_eq!(
+        measured
+            .saturating_add(4)
+            .saturating_add(second.encode_rem()),
+        262_144
+    );
+    assert_eq!(decoder.step_owner_drops(7, &mut second), 1);
+    assert!(decoder.pending_drops.is_empty());
+    assert_eq!(
+        observe::seat_bytes("_unscoped").encode,
+        measured.saturating_add(12)
+    );
+}
+
+impl Decoder {
+    pub(in super::super) fn with_lost_drop_before_delete() -> Self {
+        let entry = ENTRY.replace(
+            "export const dropBuf = id => {",
+            r#"
+          const missed = new Set();
+          const enabled = new Set();
+          export const allowRetry = id => enabled.add(id) && 0;
+          export const inspect = id => BUFS.has(id) ? (missed.has(id) ? 2 : 1) : 0;
+          export const prefixLen = id => { const s = BUFS.get(id); return typeof s === "string" ? s.length : -1; };
+          export const prefixMatches = (id, expected) => BUFS.get(id) === expected ? 1 : 0;
+          export const bufCount = () => BUFS.size;
+          export const dropBuf = id => {
+            if (!enabled.delete(id)) { missed.add(id); throw Error("not delivered"); }
+            missed.delete(id);
+        "#,
+        );
+        Self::load_entry(&entry).unwrap()
+    }
+
+    pub(in super::super) fn with_lost_drop_after_delete() -> Self {
+        let entry = ENTRY.replace(
+            "export const dropBuf = id => {",
+            r#"
+          const enabled = new Set();
+          export const allowRetry = id => enabled.add(id) && 0;
+          export const inspect = id => BUFS.has(id) ? 1 : 0;
+          export const prefixLen = id => { const s = BUFS.get(id); return typeof s === "string" ? s.length : -1; };
+          export const prefixMatches = (id, expected) => BUFS.get(id) === expected ? 1 : 0;
+          export const bufCount = () => BUFS.size;
+          export const dropBuf = id => {
+            BUFS.delete(id);
+            if (!enabled.delete(id)) throw Error("lost ack after delete");
+        "#,
+        );
+        Self::load_entry(&entry).unwrap()
+    }
+
+    pub(in super::super) fn inspect_prefix(&mut self, id: u64) -> i32 {
+        self.plugin.call_status("inspect", id, &[], |_| {}).unwrap()
+    }
+
+    pub(in super::super) fn prefix_len(&mut self, id: u64) -> i32 {
+        self.plugin
+            .call_status("prefixLen", id, &[], |_| {})
+            .unwrap()
+    }
+
+    pub(in super::super) fn prefix_matches(&mut self, id: u64, expected: &str) -> bool {
+        self.plugin
+            .call_status("prefixMatches", id, &[expected], |_| {})
+            == Some(1)
+    }
+
+    pub(in super::super) fn buf_count(&mut self) -> i32 {
+        self.plugin.call_status("bufCount", 0, &[], |_| {}).unwrap()
+    }
+
+    pub(in super::super) fn allow_retry(&mut self, id: u64) {
+        assert_eq!(
+            self.plugin.call_status("allowRetry", id, &[], |_| {}),
+            Some(0)
+        );
+    }
+
+    pub(in super::super) fn pending_owner(&self, id: u64) -> Option<(u64, &str)> {
+        self.pending_drops
+            .iter()
+            .find(|ob| ob.buf_id == id)
+            .map(|ob| (ob.owner_id, ob.seat.as_str()))
+    }
+}
+
+impl super::ReadyUpsert {
+    pub(in super::super) fn staged_prefix(&self) -> Option<(u64, String)> {
+        match self {
+            Self::Validating(job) if job.staged => {
+                let rendered = job.frame.to_string_for_test();
+                let end = job.cursor.emitted_len().min(rendered.len());
+                Some((job.id, rendered.get(..end).unwrap_or_default().to_owned()))
+            }
+            Self::Validating(_) | Self::Validated(_) => None,
+        }
+    }
+}
+
+#[test]
+fn focus_ack_prefix_credit_boundary_11_vs_12_and_completion_first() {
+    let mut decoder = Decoder::with_lost_drop_before_delete();
+    let mut job = register(1, 300_000);
+    let mut first = TurnBudget::fresh();
+    assert!(matches!(
+        decoder.step_validate(7, &mut job, &mut first),
+        ValidateStep::Pending
+    ));
+    let pos = job.cursor.emitted_len();
+    assert!(job.staged && pos > 0);
+    let rendered = job.frame.to_string_for_test();
+    let expected = rendered.get(..pos).unwrap().to_owned();
+    assert_eq!(
+        decoder.prefix_len(1),
+        i32::try_from(expected.len()).unwrap()
+    );
+    assert!(decoder.prefix_matches(1, &expected));
+
+    decoder.retire_job(7, "s-000001", &mut job);
+    assert_eq!(decoder.pending_owner(1), Some((7, "s-000001")));
+    decoder.allow_retry(1);
+
+    observe::reset();
+    let mut eleven = TurnBudget::with_caps(0, 0, 11);
+    assert_eq!(decoder.step_owner_drops(7, &mut eleven), 0);
+    assert_eq!(eleven.encode_rem(), 11);
+    assert_eq!(observe::seat_bytes("_unscoped").encode, 0);
+    assert_eq!(decoder.inspect_prefix(1), 1);
+
+    observe::reset();
+    let mut twelve = TurnBudget::with_caps(0, 0, 12);
+    assert_eq!(decoder.step_owner_drops(7, &mut twelve), 1);
+    assert_eq!(twelve.encode_rem(), 0);
+    assert_eq!(observe::seat_bytes("_unscoped").encode, 12);
+    assert_eq!(decoder.inspect_prefix(1), 0);
+    assert_eq!(decoder.buf_count(), 0);
+
+    let mut clean = register(2, 16);
+    assert!(matches!(
+        decoder.step_validate(7, &mut clean, &mut TurnBudget::fresh()),
+        ValidateStep::Ok(_)
+    ));
+    assert!(!clean.staged);
+    decoder.retire_job(7, "s-000001", &mut clean);
+    assert!(!decoder.has_any_pending_drops());
+    assert_eq!(decoder.buf_count(), 0);
+}
+
+#[test]
+fn focus_ack_prefix_lost_push_and_drop_before_and_after_delete() {
+    let entry = ENTRY.replace(
+        "BUFS.set(id, next);",
+        "BUFS.set(id, next); throw new Error('lost after store');",
+    );
+    let mut lost_push = Decoder::load_entry(&entry).unwrap();
+    let mut job = register(1, 300_000);
+    let mut budget = TurnBudget::fresh();
+    assert!(matches!(
+        lost_push.step_validate(42, &mut job, &mut budget),
+        ValidateStep::Err(_)
+    ));
+    assert_eq!(lost_push.pending_owner(1), Some((42, "s-000001")));
+    assert_eq!(lost_push.step_owner_drops(99, &mut TurnBudget::fresh()), 0);
+    assert_eq!(lost_push.step_owner_drops(42, &mut TurnBudget::fresh()), 1);
+    assert!(!lost_push.has_any_pending_drops());
+
+    let mut after_del = Decoder::with_lost_drop_after_delete();
+    let mut job2 = register(2, 300_000);
+    assert!(matches!(
+        after_del.step_validate(55, &mut job2, &mut TurnBudget::fresh()),
+        ValidateStep::Pending
+    ));
+    let rendered = job2.frame.to_string_for_test();
+    let expected = rendered
+        .get(..job2.cursor.emitted_len())
+        .unwrap()
+        .to_owned();
+    assert!(after_del.prefix_matches(2, &expected));
+    after_del.retire_job(55, "s-000001", &mut job2);
+    assert_eq!(after_del.step_owner_drops(55, &mut TurnBudget::fresh()), 1);
+    assert_eq!(after_del.inspect_prefix(2), 0);
+    assert_eq!(after_del.pending_owner(2), Some((55, "s-000001")));
+    after_del.allow_retry(2);
+    assert_eq!(after_del.step_owner_drops(55, &mut TurnBudget::fresh()), 1);
+    assert!(!after_del.has_any_pending_drops());
+}
