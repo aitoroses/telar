@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. 2026-12-14, outcome c-000734 (F2.1) of c-000730 (F2). Builds on [ADR 0013](0013-plugins-get-the-four-powers-only-through-grants.md) (grants), [ADR 0040](0040-a-change-deletes-what-it-replaces-and-a-second-way-is-a-defect.md) (one way to do one thing), [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md) (who owns a runtime and its seat), [ADR 0078](0078-a-host-pass-never-waits-on-a-running-turn.md) (a pass never waits) and [ADR 0080](0080-a-paid-acp-turn-is-identified-by-seat-and-ordinal-and-recovered-exactly-once.md) (settlement and a proven exit). The capability is inactive.
+Amended. 2026-12-14, outcome c-000734 (F2.1) of c-000730 (F2); amended 2026-12-16 by [ADR 0093](0093-cache-clearance-and-transfer-require-positive-evidence.md). Builds on [ADR 0013](0013-plugins-get-the-four-powers-only-through-grants.md) (grants), [ADR 0040](0040-a-change-deletes-what-it-replaces-and-a-second-way-is-a-defect.md) (one way to do one thing), [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md) (who owns a runtime and its seat), [ADR 0078](0078-a-host-pass-never-waits-on-a-running-turn.md) (a pass never waits) and [ADR 0080](0080-a-paid-acp-turn-is-identified-by-seat-and-ordinal-and-recovered-exactly-once.md) (settlement and a proven exit). The capability is inactive.
 
 ## Context
 
@@ -23,3 +23,7 @@ Accepted. 2026-12-14, outcome c-000734 (F2.1) of c-000730 (F2). Builds on [ADR 0
 - An operator can write and check a declaration today and sees exactly why it is not yet active.
 - Manual sweeps of build output are replaced once F2.5 ships. No new budget, CLI flag, ledger, mandatory shared target or build serialization is added.
 - `sharedCaches` keeps its own per-cache cap. This decision does not replace it.
+
+## Amended
+
+2026-12-16, [ADR 0093](0093-cache-clearance-and-transfer-require-positive-evidence.md) amends point 7 and the conditional downstream forecast ("once F2.5 ships"): the F2.2-B approach stopped before implementation of its files prerequisite, so U2 and U3 did not ship. The budget, declaration, admission, measurement, planning, inactivity rules, and wider disk-budget objective remain intact.
