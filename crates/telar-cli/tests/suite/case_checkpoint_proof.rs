@@ -587,7 +587,7 @@ const any = {{ "~standard": {{ version: 1, vendor: "test", validate: (v) => ({{ 
 const ne = {{ "~standard": {{ version: 1, vendor: "test", validate: (v) => (typeof v === "string" && v.length > 0 ? {{ value: v }} : {{ issues: [{{ message: "required" }}] }}) }} }};
 const views = [
   defineView({{ name: "consult-decisions", summary: "Decisions via CTE+json_each", args: {{ case: {{ schema: ne }} }}, sql: "WITH recs AS (SELECT seq, kind, payload FROM facts WHERE case_id = :case) SELECT r.seq, e.key AS k, e.value AS v FROM recs r, json_each(r.payload) e WHERE e.key = 'protocol' ORDER BY r.seq, e.key", row: any, columns: {{ seq: "count", k: "id", v: "text" }}, show: ["seq", "k", "v"] }}),
-  defineView({{ name: "consult-tags", summary: "Read-model json_each", args: {{ case: {{ schema: ne }} }}, sql: "SELECT c.id, e.key AS k, e.value AS v FROM cases c, json_each('[\"ok\"]') e WHERE c.id = :case", row: any, columns: {{ id: "id", k: "count", v: "text" }}, show: ["id", "k", "v"] }})
+  defineView({{ name: "consult-tags", summary: "Read-model json_each", args: {{ case: {{ schema: ne }} }}, sql: "SELECT c.id, e.key AS k, e.value AS v FROM cases c, json_each('[\"ok\"]') e WHERE c.id = :case OR json_extract(c.data, '$.title') = 'prior' ORDER BY c.id", row: any, columns: {{ id: "id", k: "count", v: "text" }}, show: ["id", "k", "v"] }})
 ];
 export const fixture = defineInstallation({{ name: "fixture", spec: () => ({CONSULT_SHOW_SPEC}), views }});
 export const declare = fixture.declare;
@@ -615,10 +615,15 @@ export const call = fixture.call;
             .as_object()
             .unwrap()
             .clone();
-        let cid = eng
-            .open_case(&ProtocolName::new("consult").unwrap(), data)
-            .unwrap()
-            .case_id;
+        let consult = ProtocolName::new("consult").unwrap();
+        let cid = eng.open_case(&consult, data.clone()).unwrap().case_id;
+        let mut past_data = data;
+        past_data.insert(
+            String::from("title"),
+            parse_exact_json(r#""prior""#).unwrap(),
+        );
+        let prior = eng.open_case(&consult, past_data).unwrap().case_id;
+        eng.cancel_case(&prior, String::from("superseded")).unwrap();
         let arch = eng
             .bind_seat(RoleName::new("architect").unwrap(), SeatKey::All)
             .unwrap()
@@ -634,5 +639,7 @@ export const call = fixture.call;
         assert_eq!(secs.len(), 2);
         assert_eq!(secs[0]["rows"][0]["v"], json!("consult"));
         assert_eq!(secs[1]["rows"][0]["v"], json!("ok"));
+        assert_eq!(secs[1]["rows"][0]["id"], json!(cid.as_str()));
+        assert_eq!(secs[1]["rows"][1]["id"], json!(prior.as_str()));
     }
 }
