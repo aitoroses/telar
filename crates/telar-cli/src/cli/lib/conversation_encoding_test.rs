@@ -857,6 +857,7 @@ mod tests {
         let mut all_texts = Vec::new();
         let (mut hit_item_cap, mut hit_byte_defer, mut s2_hits) = (false, false, 0_usize);
         let mut previous_large_frame = false;
+        let mut trace = Vec::new();
         for step in 0..128_usize {
             append_line(
                 &h.f2,
@@ -870,6 +871,13 @@ mod tests {
             observe::reset();
             let _ = h.ep.turn_clock(&h.clock);
             let obs = assert_obs_all_seats("live-caps", step);
+            trace.push((
+                step,
+                obs.upserts_queued,
+                obs.upsert_bytes_queued,
+                obs.encode,
+                obs.total_encode(),
+            ));
             assert!(obs.upserts_queued <= 16 && obs.upsert_bytes_queued <= 524_288);
             hit_item_cap |= obs.upserts_queued == 16;
             if previous_large_frame
@@ -888,6 +896,7 @@ mod tests {
                 break;
             }
         }
+        assert!(hit_byte_defer, "turns {trace:?}");
         (all_texts, hit_item_cap, hit_byte_defer, s2_hits)
     }
 
