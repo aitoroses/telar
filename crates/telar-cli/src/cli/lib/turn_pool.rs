@@ -165,6 +165,7 @@ impl IdleAdapter {
 }
 
 struct InFlight {
+    attempt: u64,
     job: Job,
     cancel: Cancel,
     group: Arc<OnceLock<LiveGroup>>,
@@ -227,6 +228,7 @@ pub(super) struct TurnPool {
     new_turns: NewTurns,
     mode: HostMode,
     time: Arc<dyn Monotonic>,
+    launches: u64,
 }
 
 impl Default for TurnPool {
@@ -243,6 +245,7 @@ impl Default for TurnPool {
             new_turns: NewTurns::Start,
             mode: HostMode::Loop,
             time: Arc::new(Stopwatch::start()),
+            launches: 0,
         }
     }
 }
@@ -295,7 +298,9 @@ impl TurnPool {
                 hooks.finish(out, pv)
             })
             .map_err(|e| format!("HOST_ERROR: cannot start the turn of {seat}: {e}"))?;
+        self.launches = self.launches.wrapping_add(1);
         let entry = InFlight {
+            attempt: self.launches,
             job,
             cancel,
             group,
@@ -469,6 +474,13 @@ impl TurnPool {
                 Job::Open(_) => None,
             })
             .collect()
+    }
+
+    pub(super) fn attempts(&self) -> Vec<(String, u64)> {
+        let turn = |(s, t): (&String, &InFlight)| {
+            matches!(t.job, Job::Turn(_)).then(|| (s.clone(), t.attempt))
+        };
+        self.turns.iter().filter_map(turn).collect()
     }
 
     pub(super) fn leases_mut(&mut self) -> impl Iterator<Item = (&str, &mut ActiveLease)> {

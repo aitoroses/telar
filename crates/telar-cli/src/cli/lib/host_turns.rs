@@ -100,7 +100,7 @@ impl HostSession {
         let stats = self.run_loaded_pass_with_clock(clock, err)?;
         if let Some(opened) = self.opened.as_ref() {
             let cx = (&self.loaded.config, &self.home, opened);
-            self.conversation.refresh(cx, err);
+            self.conversation.refresh(cx, &self.turns.attempts(), err);
         }
         if let Some(t) = self.opened.as_mut() {
             let keys = self.conversation.keys();
