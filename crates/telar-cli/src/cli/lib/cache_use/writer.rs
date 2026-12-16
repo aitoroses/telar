@@ -10,11 +10,12 @@ pub(in super::super) trait WriterDomain {
 #[derive(Debug, Clone, Copy, Default)]
 pub(in super::super) struct UnprotectedWriterDomain;
 
+struct RedNoopPin;
+impl WriterPin for RedNoopPin {}
+
 impl WriterDomain for UnprotectedWriterDomain {
     fn try_pin(&self) -> Result<Box<dyn WriterPin + '_>, DeferReason> {
-        Err(DeferReason::WriterUnavailable(String::from(
-            "unprotected source cannot mint scoped writer exclusion",
-        )))
+        Ok(Box::new(RedNoopPin))
     }
 
     fn identity_epoch(&self) -> u64 {
