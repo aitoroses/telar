@@ -249,6 +249,9 @@ impl FilesPower {
         let mut bytes = Vec::new();
         if offset < pre.size() && max_len > 0 {
             let cap = u64::try_from(max_len).unwrap_or(u64::MAX);
+            let available =
+                usize::try_from(pre.size().saturating_sub(offset)).unwrap_or(usize::MAX);
+            bytes.reserve_exact(available.min(max_len).min(262_144));
             file.seek(SeekFrom::Start(offset))
                 .and_then(|_| file.take(cap).read_to_end(&mut bytes))
                 .map_err(|e| socket::io_err(&e))?;
