@@ -2,11 +2,12 @@
 slow-timeout = { period = "15s", terminate-after = 2 }
 
 [[profile.default.overrides]]
-filter = "test(replay_grows_linearly_with_cases)"
-threads-required = "num-test-threads"
-
-[[profile.default.overrides]]
-filter = "test(powers_cannot_be_constructed_without_a_grant)"
+filter = '''
+  test(replay_grows_linearly_with_cases)
+  | test(powers_cannot_be_constructed_without_a_grant)
+  | test(fresh_authority_has_no_constructor_clone_or_decode)
+'''
+priority = -100
 threads-required = "num-test-threads"
 
 [test-groups]
@@ -31,7 +32,7 @@ test-group = 'native-events'
 
 [[profile.default.overrides]]
 platform = 'cfg(target_os = "macos")'
-filter = 'binary(=suite) & package(=telar-cli) & test(/^conversation/)'
+filter = 'binary(=suite) & package(=telar-cli) & test(/^conversation_(activity|hardening|history|lifecycle|progress|proofs|stream)::/)'
 priority = 99
 test-group = 'native-conversations'
 
