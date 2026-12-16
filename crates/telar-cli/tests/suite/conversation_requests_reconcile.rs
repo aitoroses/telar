@@ -1,25 +1,23 @@
 #[cfg(test)]
 mod tests {
     use crate::acp_runtime::tests::run_session_pass;
-    use crate::attach::tests::{combined_out, hold_file_path};
+    use crate::attach::tests::{combined_out, hold_file_path, mkfifo};
     use crate::attach_conversation::tests::{CHAT, TERMINAL, methods};
     use crate::conversation_kit::{Keys, key_path, write_key};
     use crate::conversation_requests_host::tests::{
         Rig, SEAT, SESSION, TEXT, binding, machine_case_count, prefer_profile_b, rig,
-        rig_with_prompt_gate, setup_machine_policy_world, setup_two_seat_host,
-        setup_two_seat_host_with_turns,
+        setup_machine_policy_world, setup_two_seat_host, setup_two_seat_host_with_turns,
     };
     use crate::host_runners::tests::World;
     use crate::support::{TemporaryMode, telar_process};
     use serde_json::json;
     use std::fs::{self, File, Permissions};
+    use std::io::{BufRead, BufReader};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Stdio};
     use telar_cli::cli::{Binding, ConversationRequests, HostSession, Reason, Receipt};
     use telar_core::world::{ManualClock, TimestampMs};
-    use telar_scratch::socket_dir;
 
     const REVOKED_NOTE: &str =
         "seat s-000001: its conversation request is refused: its surface authority was revoked";
@@ -162,10 +160,7 @@ mod tests {
     }
 
     fn run_loop_refusal(tag: &str, mode: LoopMode) {
-        let sockets = socket_dir("refusal").unwrap();
-        let gate = sockets.join("next.sock");
-        let listener = UnixListener::bind(&gate).unwrap();
-        let mut rig = rig_with_prompt_gate(tag, Some(&gate));
+        let mut rig = rig(tag);
         if matches!(mode, LoopMode::All) {
             rig.w.telar().args(["resume", "acme"]).assert().code(0);
         }
@@ -178,12 +173,19 @@ mod tests {
         }
         rig.host = None;
         let err_path = rig.w.dir.join("loop.stderr");
+        assert_eq!(rig.prompts(), 1);
+        let log = rig.w.dir.join("acp.jsonl");
+        fs::remove_file(&log).unwrap();
+        mkfifo(&log);
+        let events = File::options().read(true).write(true).open(log).unwrap();
         let mut host = spawn_loop_host(&rig, mode, &err_path);
-        let (prompted, _) = listener.accept().unwrap();
+        let prompted = BufReader::new(events).lines().any(|line| {
+            let frame: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+            frame["method"] == "session/prompt"
+        });
         host.kill().unwrap();
-        drop(prompted);
-        assert_eq!(rig.prompts(), 2);
         host.wait().unwrap();
+        assert!(prompted);
         assert_eq!(rig.status("r1"), Some(Receipt::Refused(Reason::Revoked)));
         assert_eq!(
             report_names(&rig.state()),
