@@ -379,6 +379,7 @@ pub(super) struct PageBuilder {
     env_builder: Option<EnvelopeBuilder>,
     env: Option<SnapshotEnvelope>,
     cur_index: usize,
+    remaining: usize,
     body: PageParts,
     active: Option<ItemFrameEncoder>,
     pending_finish: Option<FrameSink>,
@@ -386,18 +387,19 @@ pub(super) struct PageBuilder {
     carry_writer: Option<(usize, ItemFrameEncoder)>,
 }
 
-fn remaining_text_bytes(items: &[Arc<CompactHistoryItem>], from: usize) -> usize {
-    items
-        .get(from..)
-        .map_or(0, |tail| tail.iter().map(|i| i.text.len()).sum())
-}
-
 impl PageBuilder {
-    pub(super) fn new(binding: &Binding, request: &str, epoch: &str, start_index: usize) -> Self {
+    pub(super) fn new(
+        binding: &Binding,
+        request: &str,
+        epoch: &str,
+        start_index: usize,
+        remaining: usize,
+    ) -> Self {
         Self {
             env_builder: Some(EnvelopeBuilder::new(binding, request, epoch)),
             env: None,
             cur_index: start_index,
+            remaining,
             body: PageParts::default(),
             active: None,
             pending_finish: None,
@@ -542,9 +544,31 @@ impl PageBuilder {
         self.retained_bytes()
     }
 
-    fn page_cap_for_multi(items: &[Arc<CompactHistoryItem>], next_idx: usize) -> usize {
-        let rem = remaining_text_bytes(items, next_idx);
-        PAGE_BYTES.min(PAGE_SIMULTANEOUS_BUDGET.saturating_sub(rem))
+    const fn page_cap_for_multi(rem: usize) -> usize {
+        let slack = PAGE_SIMULTANEOUS_BUDGET.saturating_sub(rem);
+        if PAGE_BYTES < slack {
+            PAGE_BYTES
+        } else {
+            slack
+        }
+    }
+
+    const fn item_soft_limit(
+        &self,
+        env: &SnapshotEnvelope,
+        next_u64: u64,
+        end: PageEnd,
+        rem: usize,
+    ) -> Result<Option<usize>, ()> {
+        if self.body.is_empty() {
+            return Ok(None);
+        }
+        let cap = Self::page_cap_for_multi(rem);
+        let used = env.frame_len(next_u64, end, self.body.len().saturating_add(1));
+        if used >= cap {
+            return Err(());
+        }
+        Ok(Some(cap.saturating_sub(used)))
     }
 
     fn accept_encoded_item(
@@ -576,7 +600,7 @@ impl PageBuilder {
             .len()
             .saturating_add(sep)
             .saturating_add(encoded.len());
-        let cap = Self::page_cap_for_multi(items, next_idx);
+        let cap = Self::page_cap_for_multi(self.remaining);
         if !self.body.is_empty() && env.frame_len(next_u64, end, next_body) > cap {
             self.carry = Some((self.cur_index, encoded));
             return AcceptItem::PageReady(self.begin_finish_page(total_items, budget, metrics));
@@ -619,20 +643,20 @@ impl PageBuilder {
         let Some(env) = self.env.as_ref() else {
             return AcceptItem::Impossible;
         };
-        let soft_limit = if self.body.is_empty() {
-            None
-        } else {
-            let cap = Self::page_cap_for_multi(items, next_idx);
-            let used = env.frame_len(next_u64, end, self.body.len().saturating_add(1));
-            if used >= cap {
-                return AcceptItem::PageReady(self.begin_finish_page(items.len(), budget, metrics));
-            }
-            Some(cap.saturating_sub(used))
+        let Some(rem) = items
+            .get(self.cur_index)
+            .and_then(|item| self.remaining.checked_sub(item.text.len()))
+        else {
+            return AcceptItem::Impossible;
+        };
+        let Ok(soft_limit) = self.item_soft_limit(env, next_u64, end, rem) else {
+            return AcceptItem::PageReady(self.begin_finish_page(items.len(), budget, metrics));
         };
         let max_item = env.max_body_len(next_u64, end);
         let Some(writer) = take_item_encoder(items, self.cur_index, max_item, soft_limit) else {
             return AcceptItem::Impossible;
         };
+        self.remaining = rem;
         self.active = Some(writer);
         AcceptItem::Added
     }

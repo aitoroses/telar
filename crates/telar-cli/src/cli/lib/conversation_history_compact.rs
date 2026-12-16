@@ -762,8 +762,12 @@ pub(super) fn fold_compact_items(
     items: &mut Vec<Arc<CompactHistoryItem>>,
     changes: Vec<CompactHistoryItem>,
     interner: &mut StringInterner,
+    text_bytes: &mut usize,
 ) -> Option<()> {
     for item in changes {
+        let order = usize::try_from(item.order).ok()?;
+        let old = items.get(order).map_or(0, |previous| previous.text.len());
+        *text_bytes = text_bytes.checked_sub(old)?.checked_add(item.text.len())?;
         let shared = item.re_intern_id(interner);
         let _ = fold_one_compact_item(items, shared)?;
     }

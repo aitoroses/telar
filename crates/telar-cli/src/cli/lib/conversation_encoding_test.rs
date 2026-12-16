@@ -574,7 +574,8 @@ mod tests {
             .iter()
             .map(|v| Arc::new(CompactHistoryItem::from_value(v, &mut interner).unwrap()))
             .collect();
-        let mut pb = PageBuilder::new(binding, "r-exact", "e-1", start_idx);
+        let remaining = items.iter().skip(start_idx).map(|i| i.text.len()).sum();
+        let mut pb = PageBuilder::new(binding, "r-exact", "e-1", start_idx, remaining);
         let (mut turns, mut page) = (0_usize, None);
         for _ in 0..8 {
             turns = turns.saturating_add(1);

@@ -424,6 +424,7 @@ fn step_resume_prefix_reduce(
         s.route.cwd.as_str(),
     );
     let open_retire = OpenRetire {
+        text_bytes: None,
         window: None,
         items: &mut r.staged_items,
         retired: &mut r.retired_orders,
@@ -723,6 +724,7 @@ fn step_resume_suffix_reduce(
         return SuffixStep::Failed;
     };
     let open_retire = OpenRetire {
+        text_bytes: None,
         window: Some(ResumeWindow {
             previous: &r.delta_encoded,
             sent: r.staged_sent,

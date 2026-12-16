@@ -2,6 +2,30 @@ use super::super::conversation_budget::observe;
 use super::{Binding, Decoder, ENTRY, TurnBudget, ValidateStep, WireDirection, WireValidateJob};
 use serde_json::json;
 
+#[test]
+fn wire_escape_reservation_survives_short_writes_and_stalls() {
+    use super::super::conversation_wire_frame::{WireFrame, WriteCursor};
+    let mut frame = WireFrame::default();
+    frame.push_json_str(String::from("\u{1}"), 6);
+    frame.push_raw(b"12345678".to_vec());
+    let mut cursor = WriteCursor::new();
+    observe::reset();
+    let _guard = observe::SeatGuard::enter(Some("s-000001"));
+    let mut budget = TurnBudget::with_caps(0, 0, 5);
+    assert_eq!(cursor.peek_slice(&mut frame, 1, &mut budget), b"");
+    assert_eq!(budget.encode_rem(), 5);
+    let mut budget = TurnBudget::with_caps(0, 0, 6);
+    for _ in 0..2 {
+        assert_eq!(cursor.peek_slice(&mut frame, 1, &mut budget), b"\\");
+        assert_eq!(budget.encode_rem(), 0);
+    }
+    cursor.advance(&mut frame, 1);
+    assert_eq!(cursor.peek_slice(&mut frame, 5, &mut budget), b"u0001");
+    cursor.advance(&mut frame, 5);
+    assert_eq!(cursor.peek_slice(&mut frame, 8, &mut budget), b"12345678");
+    assert_eq!(observe::seat_bytes("s-000001").encode, 6);
+}
+
 fn register(id: u64, n: usize) -> WireValidateJob {
     let binding = Binding {
         instance: "acme".to_owned(),

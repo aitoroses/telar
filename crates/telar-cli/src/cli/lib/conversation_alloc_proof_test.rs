@@ -822,4 +822,54 @@ mod tests {
             501,
         );
     }
+
+    #[test]
+    fn live_peak_ledger_long_list_page_builder_linear_work() {
+        use super::super::conversation_history_compact::{CompactHistoryItem, StringInterner};
+        use super::super::conversation_history_index::HistoryMetrics;
+        use super::super::conversation_page_writer::{PageBuildStep, PageBuilder};
+        let mut interner = StringInterner::default();
+        let mut items = Vec::with_capacity(4_000);
+        let mut total_text = 0_usize;
+        for i in 0_u64..4_000 {
+            let v = json!({
+                "id": format!("i-{i}"),
+                "order": i,
+                "revision": 1,
+                "role": "assistant",
+                "text": "abcdefghij"
+            });
+            let c = CompactHistoryItem::from_value(&v, &mut interner).unwrap();
+            total_text = total_text.saturating_add(c.text.len());
+            items.push(Arc::new(c));
+        }
+        let b = Binding {
+            instance: String::from("acme"),
+            surface: String::from("acme/surface/chat/1"),
+            seat: String::from(SEAT1),
+            generation: String::from("gen-1"),
+        };
+        let mut pb = PageBuilder::new(&b, "r-long", "e-1", 0, total_text);
+        let mut metrics = HistoryMetrics::default();
+        let (mut turns, mut pages, mut total_items) = (0_usize, 0_usize, 0_usize);
+        let mut done = false;
+        while turns < 100 && !done {
+            let mut budget = super::super::conversation_budget::TurnBudget::default();
+            turns = turns.saturating_add(1);
+            match pb.step(&mut items, &mut budget, &mut metrics) {
+                PageBuildStep::Pending => {}
+                PageBuildStep::Ready { page, next_index } => {
+                    pages = pages.saturating_add(1);
+                    total_items = next_index;
+                    done = page.complete;
+                }
+                PageBuildStep::Impossible => panic!("long list page build impossible"),
+            }
+        }
+        assert!(done);
+        assert_eq!(total_items, 4_000);
+        assert!((1..=2).contains(&pages), "unexpected page count {pages}");
+        assert!(turns <= 16, "long list took too many turns: {turns}");
+        assert!(metrics.page_encode_bytes <= 600_000);
+    }
 }

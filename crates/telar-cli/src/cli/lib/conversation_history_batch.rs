@@ -106,6 +106,7 @@ impl ResumeWindow<'_> {
 }
 
 pub(super) struct OpenRetire<'a> {
+    pub(super) text_bytes: Option<&'a mut usize>,
     pub(super) window: Option<ResumeWindow<'a>>,
     pub(super) items: &'a mut [Arc<CompactHistoryItem>],
     pub(super) retired: &'a mut BTreeSet<usize>,
@@ -141,6 +142,9 @@ pub(super) fn retire_replaced_open_items(
         if let Some(slot) = open.items.get_mut(ord)
             && !slot.text.is_empty()
         {
+            if let Some(total) = open.text_bytes.as_deref_mut() {
+                *total = total.checked_sub(slot.text.len())?;
+            }
             *slot = Arc::new(slot.without_text());
             open.retired.insert(ord);
             changed = true;
@@ -720,6 +724,7 @@ pub(super) fn exchange_max_bytes(
 }
 
 pub(super) struct OpenState {
+    pub(super) text_bytes: usize,
     pub(super) high_water: u64,
     pub(super) read_offset: u64,
     pub(super) request: String,
@@ -735,6 +740,7 @@ pub(super) struct OpenState {
 impl OpenState {
     pub(super) const fn new(high_water: u64, request: String) -> Self {
         Self {
+            text_bytes: 0,
             high_water,
             read_offset: 0,
             request,

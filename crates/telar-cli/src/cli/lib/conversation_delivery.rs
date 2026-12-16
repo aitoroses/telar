@@ -393,14 +393,15 @@ impl Peer {
         let Some(front) = self.out.front_mut() else {
             return WriteAttempt::Pending;
         };
-        let slice = front.cursor.peek_slice(&mut front.frame, max_len);
+        let slice = front
+            .cursor
+            .peek_slice(&mut front.frame, max_len, &mut self.budget);
         if slice.is_empty() {
             return WriteAttempt::Pending;
         }
-        let slice_len = slice.len();
         match self.io.write_some(slice) {
             Ok(PeerWrite::Written(n)) => {
-                let take = n.min(slice_len);
+                let take = n.min(slice.len());
                 front.cursor.advance(&mut front.frame, take);
                 #[cfg(test)]
                 if let Some(lease) = &front.lease {
@@ -408,9 +409,8 @@ impl Peer {
                 }
                 front.sent = front.sent.saturating_add(take);
                 self.out_bytes = self.out_bytes.saturating_sub(take);
-                self.written = self
-                    .written
-                    .saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
+                let written = u64::try_from(take).unwrap_or(u64::MAX);
+                self.written = self.written.saturating_add(written);
                 if front.sent >= front.total_len {
                     self.out.pop_front();
                 }

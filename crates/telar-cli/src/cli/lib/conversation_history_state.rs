@@ -471,22 +471,24 @@ impl Stream {
         )
     }
 
-    fn handle_open_stamp_change(&mut self, o: &mut OpenState, stamp: FileStamp) -> Option<bool> {
-        o.handle_stamp_change(self.file_id, &mut self.validated_stamp, stamp)
-    }
-
     fn commit_open_reduced(&mut self, o: &mut OpenState, red: ReducedChunk) -> Option<bool> {
         if !all_retired_replaced(&o.retired_orders, &red.changes) {
             return None;
         }
         validate_fold_compact_items(&self.items, &red.changes)?;
         let (cl, changes) = red.commit_index(&mut self.index)?;
+        let fold = || {
+            fold_compact_items(
+                &mut self.items,
+                changes,
+                &mut self.index.interner,
+                &mut o.text_bytes,
+            )
+        };
         #[cfg(test)]
-        live_ledger::measure_loop_alloc(|| {
-            fold_compact_items(&mut self.items, changes, &mut self.index.interner)
-        })?;
+        live_ledger::measure_loop_alloc(fold)?;
         #[cfg(not(test))]
-        fold_compact_items(&mut self.items, changes, &mut self.index.interner)?;
+        fold()?;
         o.retired_orders.clear();
         self.prefix_hasher = cl.new_hasher;
         o.read_offset = cl.new_end;
@@ -515,22 +517,18 @@ impl Stream {
         mut pass: ChunkReducerPass,
         (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     ) -> Option<bool> {
-        let route_meta = (
+        let route = (
             &self.route.profile,
             self.route.session.as_str(),
             self.route.cwd.as_str(),
         );
-        let open_retire = OpenRetire {
+        let retire = OpenRetire {
+            text_bytes: Some(&mut o.text_bytes),
             window: None,
             items: &mut self.items,
             retired: &mut o.retired_orders,
         };
-        match pass.step_open(
-            world,
-            route_meta,
-            (&self.index, open_retire),
-            (budget, metrics),
-        ) {
+        match pass.step_open(world, route, (&self.index, retire), (budget, metrics)) {
             ReduceStep::Pending => {
                 o.pending_reduce = Some(pass);
                 Some(true)
@@ -550,8 +548,7 @@ impl Stream {
         if let Some(pass) = o.pending_reduce.take() {
             return self.step_open_reduce(world, o, pass, (budget, metrics));
         }
-        let open_text_bytes: usize = self.items.iter().map(|i| i.text.len()).sum();
-        let max_chunk = if open_text_bytes > 650_000 {
+        let cap = if o.text_bytes > 650_000 {
             16_384
         } else {
             CHUNK_BYTES
@@ -559,19 +556,22 @@ impl Stream {
         match read_or_take_deferred_capped(
             &self.at,
             (self.file_id, self.validated_stamp),
-            (o.read_offset, o.high_water, max_chunk),
+            (o.read_offset, o.high_water, cap),
             (&mut o.deferred, &mut o.spill, &self.prefix_hasher),
             (budget, metrics),
         ) {
             ChunkStep::BudgetExhausted | ChunkStep::Spilled => Some(true),
-            ChunkStep::StampChanged(stamp) => self.handle_open_stamp_change(o, stamp),
+            ChunkStep::StampChanged(stamp) => {
+                o.handle_stamp_change(self.file_id, &mut self.validated_stamp, stamp)
+            }
             ChunkStep::Incomplete { end, stamp } => {
                 self.incomplete = Some(IncompleteWitness { end, stamp });
                 Some(false)
             }
             ChunkStep::Lines(cl) => {
                 if cl.stamp != self.validated_stamp {
-                    return self.handle_open_stamp_change(o, cl.stamp);
+                    let s = &mut self.validated_stamp;
+                    return o.handle_stamp_change(self.file_id, s, cl.stamp);
                 }
                 let owner_id = self.owner.map_or(0, |id| id.0);
                 let pass = ChunkReducerPass::new(
@@ -580,7 +580,7 @@ impl Stream {
                     (owner_id, self.seat.clone()),
                     self.stages.clone(),
                 )
-                .with_limits(open_chunk_limits(open_text_bytes));
+                .with_limits(open_chunk_limits(o.text_bytes));
                 self.step_open_reduce(world, o, pass, (budget, metrics))
             }
             ChunkStep::Invalid => None,
@@ -605,9 +605,9 @@ impl Stream {
         if !o.retired_orders.is_empty() || o.force_verify {
             return OpenStep::Failed;
         }
-        let builder = o
-            .page_builder
-            .get_or_insert_with(|| PageBuilder::new(binding, &o.request, &self.epoch, 0));
+        let builder = o.page_builder.get_or_insert_with(|| {
+            PageBuilder::new(binding, &o.request, &self.epoch, 0, o.text_bytes)
+        });
         match builder.step(&mut self.items, budget, metrics) {
             PageBuildStep::Pending => {
                 self.phase = StreamPhase::Opening(o);
