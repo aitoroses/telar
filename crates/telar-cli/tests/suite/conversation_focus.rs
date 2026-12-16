@@ -272,6 +272,7 @@ mod endpoint {
     use std::sync::{Arc, Mutex};
     use telar_cli::cli::{
         Binding, ConversationEndpoint, Page, Paged, SnapshotSource, StreamOwner, TurnBudget,
+        Upserts,
     };
     use telar_scratch::socket_dir;
 
@@ -565,12 +566,7 @@ mod endpoint {
                 *n = n.saturating_add(1);
             }
         }
-        fn changes(
-            &mut self,
-            _: &Binding,
-            _: StreamOwner,
-            _: &mut TurnBudget,
-        ) -> Option<Vec<(Value, Value)>> {
+        fn changes(&mut self, _: &Binding, _: StreamOwner, _: &mut TurnBudget) -> Option<Upserts> {
             let mut emit = self.emit.lock().unwrap();
             if !*emit {
                 return Some(Vec::new());
@@ -579,7 +575,8 @@ mod endpoint {
             drop(emit);
             Some(vec![(
                 json!({ "epoch": self.active, "offset": 2 }),
-                json!({ "id": "m1", "order": 1, "revision": 1, "role": "user", "text": "next" }),
+                json!({ "id": "m1", "order": 1, "revision": 1, "role": "user", "text": "next" })
+                    .into(),
             )])
         }
     }

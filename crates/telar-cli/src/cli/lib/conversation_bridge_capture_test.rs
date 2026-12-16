@@ -571,7 +571,7 @@ mod tests {
             }
         }
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].1["text"], json!("same-len-row"));
+        assert_eq!(got[0].1.to_value_for_test()["text"], json!("same-len-row"));
     }
 
     #[test]
@@ -655,7 +655,7 @@ mod tests {
             }
         }
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].1["text"], json!("real-watch-ok"));
+        assert_eq!(got[0].1.to_value_for_test()["text"], json!("real-watch-ok"));
     }
 
     fn establish_cut_seed_epoch(fx: &mut CaptureFixture) -> String {

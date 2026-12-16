@@ -350,17 +350,6 @@ pub(super) mod observe {
         });
     }
 
-    pub(in super::super) fn record_rust_commit_peak(bytes: usize) {
-        RUST_HISTORY_PEAKS.with(|cell| {
-            let mut st = cell.borrow_mut();
-            st.0 = st.0.max(bytes);
-        });
-        RUST_ALLOC_PEAKS.with(|cell| {
-            let mut st = cell.borrow_mut();
-            st.1 = st.1.max(bytes);
-        });
-    }
-
     pub(in super::super) fn record_rust_pull_peak(bytes: usize) {
         RUST_ALLOC_PEAKS.with(|cell| {
             let mut st = cell.borrow_mut();

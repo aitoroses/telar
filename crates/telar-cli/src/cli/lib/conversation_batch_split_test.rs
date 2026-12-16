@@ -7,13 +7,13 @@ pub(super) mod tests {
     use super::super::conversation_history::{
         NativeHistory, Routes, StreamStateSnapshot, set_test_route,
     };
-    use super::super::conversation_history_index::{
-        ChunkLines, HistoryIndex, HistoryMetrics, PAGE_BYTES,
-    };
-    use super::super::conversation_history_reduce::{ChunkReducerPass, ReduceStep};
+    use super::super::conversation_history_index::{HistoryIndex, HistoryMetrics, PAGE_BYTES};
     use super::super::conversation_history_stage::{ReduceLimits, StageTracker};
     use super::super::conversation_history_test::tests::install_acp_routes;
     use super::super::conversation_lifecycle::StreamOwner;
+    use super::super::conversation_range_reduce::{RangeReduceStep, RangeReducerPass};
+    use super::super::conversation_source_view::{SourceCache, SourceView};
+    use super::super::conversation_stream_reader::StreamFileCursor;
     use super::super::runner_impl::ExchangeReply;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -22,7 +22,6 @@ pub(super) mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use telar_core::protocol::sha256_bytes_hex;
-    use telar_powers::files::FileStamp;
     use telar_scratch::scratch;
 
     type SnapshotResult = Result<(Vec<Value>, Value), &'static str>;
@@ -336,7 +335,7 @@ pub(super) mod tests {
         for _ in 0..4_096 {
             let mut tb = TurnBudget::fresh();
             let batch = hist.changes(b, owner, &mut tb).expect("live tail failed");
-            out.extend(batch.into_iter().map(|(_, item)| item));
+            out.extend(batch.into_iter().map(|(_, item)| item.to_value_for_test()));
             if out.len() >= expected {
                 break;
             }
@@ -690,27 +689,6 @@ pub(super) mod tests {
         assert!(got.len() <= 257);
     }
 
-    fn single_row_chunk(raw: &str, stamp: FileStamp) -> ChunkLines {
-        let bytes = raw.as_bytes().to_vec();
-        let cut = bytes.len();
-        let mut h = Sha256::new();
-        h.update(&bytes);
-        ChunkLines {
-            bytes: super::super::conversation_wire_frame::ChunkBuf::from_vec(bytes),
-            cut,
-            lines: 1,
-            stamp,
-            base_offset: 0,
-            new_end: u64::try_from(cut).unwrap(),
-            new_hasher: h.clone(),
-            line_ends: vec![cut],
-            line_hashers: vec![h],
-            has_more_before_limit: false,
-            trailing_incomplete: None,
-            deferred: None,
-        }
-    }
-
     #[test]
     fn history_batch_reference_split_grouped_live_revisions_3x500_match_split_and_direct() {
         let root = scratch("batch-split-3x500").unwrap();
@@ -767,67 +745,81 @@ pub(super) mod tests {
     fn drive_seed_row(
         world: &mut super::super::runner_impl::InstallationWorld,
         (profile, cwd, r0): (&Value, &str, &str),
-        stamp: FileStamp,
         (idx, tracker): (&mut HistoryIndex, &StageTracker),
     ) {
-        let mut pass0 = ChunkReducerPass::new(
-            single_row_chunk(r0, stamp),
-            idx,
-            (1, String::from("s")),
-            tracker.clone(),
-        );
+        let p = Path::new(cwd).join("seed-row.jsonl");
+        fs::write(&p, r0).unwrap();
+        let at = Transcript::locate(cwd, &p.display().to_string()).unwrap();
+        let stamp = at.stamp().unwrap();
+        let cursor = StreamFileCursor::new(stamp.id(), stamp, (0, stamp.size()), &Sha256::new());
+        let mut pass0 = RangeReducerPass::new(cursor, idx, (1, String::from("s")), tracker.clone());
+        let mut cache = SourceCache::new(4);
         let mut m0 = HistoryMetrics::default();
         for _ in 0..512 {
             let mut tb = TurnBudget::fresh();
-            if let ReduceStep::Done(red) =
-                pass0.step(world, (profile, SESS, cwd), idx, (&mut tb, &mut m0))
-            {
-                drop(red.commit_index(idx).unwrap());
+            if let RangeReduceStep::Done(red) = pass0.step(
+                world,
+                (profile, SESS, cwd),
+                (&at, &mut cache, idx),
+                (&mut tb, &mut m0),
+            ) {
+                let mut view = SourceView::file(&at, stamp, &mut cache, &mut tb, &mut m0);
+                drop(red.commit_index(idx, &mut view).unwrap());
                 return;
             }
         }
         panic!("seed row reduction did not finish");
     }
 
+    use telar_powers::files::FileStamp;
+    fn revision_cursor(stamp: FileStamp, start: u64) -> StreamFileCursor {
+        StreamFileCursor::new(stamp.id(), stamp, (start, stamp.size()), &Sha256::new())
+    }
     fn assert_pre_materialization_cap_exceeded(
         hist: &mut NativeHistory,
-        (cwd, path): (&str, &Path),
+        (cwd, _path): (&str, &Path),
         (r0, r1): (&str, &str),
     ) {
         let world = hist.world_for_test_mut().unwrap();
         let profile = test_profile();
-        let stamp = Transcript::locate(cwd, &path.display().to_string())
-            .unwrap()
-            .stamp()
-            .unwrap();
         let mut idx = HistoryIndex::default();
         let tracker = StageTracker::new();
-        drive_seed_row(world, (&profile, cwd, r0), stamp, (&mut idx, &tracker));
-        let mut pass1 = ChunkReducerPass::new(
-            single_row_chunk(r1, stamp),
-            &idx,
-            (1, String::from("s")),
-            tracker,
-        )
-        .with_limits(ReduceLimits {
-            item_max_changes: None,
-            item_max_incoming_bytes: Some(PAGE_BYTES),
-            max_changes: 256,
-            max_change_bytes: Some(PAGE_BYTES),
-            max_incoming_bytes: PAGE_BYTES,
-            inline_changes: false,
-        });
+        drive_seed_row(world, (&profile, cwd, r0), (&mut idx, &tracker));
+        let p1 = Path::new(cwd).join("seed-row.jsonl");
+        let base_off = u64::try_from(r0.len()).unwrap();
+        fs::write(&p1, format!("{r0}{r1}")).unwrap();
+        let at1 = Transcript::locate(cwd, &p1.display().to_string()).unwrap();
+        let stamp1 = at1.stamp().unwrap();
+        let cursor1 = revision_cursor(stamp1, base_off);
+        let mut pass1 = RangeReducerPass::new(cursor1, &idx, (1, String::from("s")), tracker)
+            .with_limits(ReduceLimits {
+                item_max_changes: None,
+                item_max_incoming_bytes: Some(PAGE_BYTES),
+                max_changes: 256,
+                max_change_bytes: Some(PAGE_BYTES),
+                max_incoming_bytes: PAGE_BYTES,
+                inline_changes: false,
+            });
+        let mut cache = SourceCache::new(4);
         let mut m1 = HistoryMetrics::default();
         let mut saw_cap = false;
         for _ in 0..512 {
             let mut tb = TurnBudget::fresh();
-            match pass1.step(world, (&profile, SESS, cwd), &idx, (&mut tb, &mut m1)) {
-                ReduceStep::Pending => {}
-                ReduceStep::CapacityExceeded => {
+            match pass1.step(
+                world,
+                (&profile, SESS, cwd),
+                (&at1, &mut cache, &idx),
+                (&mut tb, &mut m1),
+            ) {
+                RangeReduceStep::Pending => {}
+                RangeReduceStep::CapacityExceeded => {
                     saw_cap = true;
                     break;
                 }
-                ReduceStep::Done(_) | ReduceStep::Failed => {
+                RangeReduceStep::Done(_)
+                | RangeReduceStep::StampChanged(_)
+                | RangeReduceStep::Incomplete { .. }
+                | RangeReduceStep::Failed => {
                     panic!("500-block revision over 256-log cap must exceed capacity before pull")
                 }
             }
@@ -924,7 +916,8 @@ pub(super) mod tests {
         let b = binding("s-index", "g1");
         route(&routes, (&b.seat, "g1"), (&cwd, &path));
         let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
-        let (items, cursor) = collect_snapshot(&mut hist, &b, StreamOwner(1), "start").unwrap();
+        let (items, cursor) = collect_snapshot(&mut hist, &b, StreamOwner(1), "start")
+            .unwrap_or_else(|e| panic!("{e} metrics={:?}", hist.metrics_snapshot()));
         assert_eq!(items.len(), 420);
         assert_eq!(cursor["offset"], 420);
         append_str(&path, &blocks_row(&cwd, "small", None, 1, "last"));

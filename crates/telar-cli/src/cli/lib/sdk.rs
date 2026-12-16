@@ -82,6 +82,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/runtime.ts"),
     ),
     (
+        "runtime-history.ts",
+        include_str!("../../../../../packages/telar/src/runtime-history.ts"),
+    ),
+    (
         "scenario.ts",
         include_str!("../../../../../packages/telar/src/scenario.ts"),
     ),
@@ -158,8 +162,20 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/std/claude-transcript.ts"),
     ),
     (
+        "std/claude-transcript-delta.ts",
+        include_str!("../../../../../packages/telar/src/std/claude-transcript-delta.ts"),
+    ),
+    (
         "std/claude-transcript-reduce.ts",
         include_str!("../../../../../packages/telar/src/std/claude-transcript-reduce.ts"),
+    ),
+    (
+        "std/claude-transcript-fields.ts",
+        include_str!("../../../../../packages/telar/src/std/claude-transcript-fields.ts"),
+    ),
+    (
+        "std/claude-transcript-scan.ts",
+        include_str!("../../../../../packages/telar/src/std/claude-transcript-scan.ts"),
     ),
     (
         "std/claude-transcript-stage.ts",

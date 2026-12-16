@@ -1,12 +1,16 @@
 #[cfg(test)]
+#[path = "conversation_alloc_proof_rows.rs"]
+mod rows;
+#[cfg(test)]
 mod tests {
+    use super::super::conversation_allocation_test as allocation_counter;
     use super::super::conversation_auth::Binding;
     use super::super::conversation_budget::{TURN_ENCODE_CAP, TURN_HASH_CAP, observe};
     use super::super::conversation_delivery::Peer;
     use super::super::conversation_endpoint::ConversationEndpoint;
     use super::super::conversation_history::{NativeHistory, set_test_route};
     use super::super::conversation_history_stage::{
-        DoneHeaderCheck, ReduceLimits, parse_done_header,
+        DoneHeaderCheck, ReduceLimits, parse_done_header, parse_done_header_mut,
     };
     use super::super::conversation_history_test::tests::{
         ClientSock, SharedHistory, auth_seats, handshake, install_acp_routes, user_line,
@@ -15,8 +19,8 @@ mod tests {
     use super::super::conversation_live_ledger::live_ledger::{self, CopyMode};
     use core::slice;
     use serde_json::{Value, json};
-    use std::fs::{self, OpenOptions};
-    use std::io::Write;
+    use std::fs;
+    use std::io::{self, Write};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use telar_core::world::{ManualClock, TimestampMs};
@@ -24,8 +28,12 @@ mod tests {
 
     const SEAT1: &str = "s-000001";
     const SEAT2: &str = "s-000002";
-    const WARMUP_SEAT: &str = "s-warmup";
+    use super::rows::{
+        WARMUP_SEAT, anchor_3k, append_str, blocks_row, large_first_500_row, run_warmup_seat,
+        small_first_500_row, uniform_500_row,
+    };
     const ALLOC_CEILING: usize = 1_400_000;
+    const INDEX_CONTROL_CEILING: usize = 100_000;
     const JS_STAGE_CEILING: usize = 1_048_576;
 
     #[derive(Debug)]
@@ -34,7 +42,7 @@ mod tests {
         payload_bytes: usize,
         shared_anchor_bytes: usize,
         alloc_peak_bytes: usize,
-        alloc_net_bytes: i64,
+        peak: allocation_counter::Peak,
         js_stage_peak: usize,
         turn_encode_max: usize,
         turn_hash_max: usize,
@@ -59,105 +67,6 @@ mod tests {
         sib_done: bool,
         turn_encode_max: usize,
         turn_hash_max: usize,
-    }
-
-    fn append_str(path: &Path, data: &str) {
-        let mut f = OpenOptions::new().append(true).open(path).unwrap();
-        f.write_all(data.as_bytes()).unwrap();
-        f.flush().unwrap();
-    }
-
-    fn blocks_row(
-        cwd: &str,
-        sess: &str,
-        uuid: &str,
-        msg_id: Option<&str>,
-        texts: &[String],
-    ) -> String {
-        let blocks: Vec<Value> = texts
-            .iter()
-            .map(|t| json!({ "type": "text", "text": t }))
-            .collect();
-        let mut msg = json!({
-            "role": "assistant",
-            "model": "claude-opus-4-5",
-            "content": blocks,
-        });
-        if let (Some(id), Some(obj)) = (msg_id, msg.as_object_mut()) {
-            obj.insert(String::from("id"), json!(id));
-        }
-        format!(
-            "{}\n",
-            json!({
-                "type": "assistant",
-                "uuid": uuid,
-                "sessionId": sess,
-                "cwd": cwd,
-                "timestamp": "2026-12-14T10:00:00.000Z",
-                "message": msg,
-            })
-        )
-    }
-
-    fn anchor_3k() -> String {
-        "字".repeat(1_000)
-    }
-
-    fn small_first_500_row(cwd: &str, uuid: &str, tag: &str) -> String {
-        let texts: Vec<String> = (0..500_usize)
-            .map(|i| {
-                let n = if i < 170 { 10 } else { 3_040 };
-                format!("{tag}-{i:03}-{}", "x".repeat(n))
-            })
-            .collect();
-        blocks_row(cwd, "s1", uuid, None, &texts)
-    }
-
-    fn uniform_500_row(cwd: &str, uuid: &str, tag: &str) -> String {
-        let texts: Vec<String> = (0..500_usize)
-            .map(|i| format!("{tag}-{i:03}-{}", "x".repeat(2_020)))
-            .collect();
-        blocks_row(cwd, "s1", uuid, None, &texts)
-    }
-
-    fn large_first_500_row(cwd: &str, uuid: &str, tag: &str) -> String {
-        let texts: Vec<String> = (0..500_usize)
-            .map(|i| {
-                let n = if i == 0 { 450_000 } else { 1_122 };
-                format!("{tag}-{i:03}-{}", "x".repeat(n))
-            })
-            .collect();
-        blocks_row(cwd, "s1", uuid, None, &texts)
-    }
-
-    fn client_got_complete(sock: &mut ClientSock) -> bool {
-        let mut done = false;
-        allocation_counter::opt_out(|| {
-            done = sock
-                .drain()
-                .1
-                .iter()
-                .any(|f| f["kind"] == json!("snapshot") && f["complete"] == json!(true));
-        });
-        done
-    }
-
-    fn run_warmup_seat(ep: &mut ConversationEndpoint, clock: &ManualClock, creds: &Path) -> usize {
-        let mut warm = ClientSock::connect(ep.socket());
-        handshake(ep, clock, &mut warm, ("surface", WARMUP_SEAT), creds);
-        let init_info = allocation_counter::measure(|| {
-            allocation_counter::opt_out(|| {
-                warm.send(&warm.frame("register", &json!({ "requestId": "r-w" })));
-            });
-            let mut n = 0_usize;
-            while n < 64 && !client_got_complete(&mut warm) {
-                let _ = ep.turn_clock(clock);
-                n = n.saturating_add(1);
-            }
-            drop(warm);
-            let _ = ep.turn_clock(clock);
-        });
-        usize::try_from(init_info.bytes_max).unwrap_or(usize::MAX)
     }
 
     fn setup_seat_files(dir: &Path, s1_body: &str) -> (String, PathBuf, PathBuf, PathBuf) {
@@ -304,7 +213,7 @@ mod tests {
             turn_encode_max: 0,
             turn_hash_max: 0,
         };
-        let info = allocation_counter::measure(|| {
+        let info = allocation_counter::measure_storage(|| {
             send_register_opt_out(ui1, ui2.as_deref_mut(), req_from);
             let mut n = 0_usize;
             while n < 1_200 && !(acc.cursor.is_some() && acc.sib_done) {
@@ -324,7 +233,7 @@ mod tests {
             payload_bytes,
             shared_anchor_bytes,
             alloc_peak_bytes: usize::try_from(info.bytes_max).unwrap_or(usize::MAX),
-            alloc_net_bytes: info.bytes_current,
+            peak: info.peak,
             js_stage_peak: observe::stage_retained_snapshot().1,
             turn_encode_max: acc.turn_encode_max,
             turn_hash_max: acc.turn_hash_max,
@@ -334,6 +243,21 @@ mod tests {
     }
 
     fn assert_report_bounded(tag: &str, r: &AllocReport) {
+        drop(writeln!(
+            io::stdout(),
+            "alloc_proof flow={tag} peak={} working={} unique={} shared={} capacity={} scratch={} overhead={} index_max={} reducer={} turn_encode={} turn_hash={}",
+            r.peak.total_max,
+            r.peak.working,
+            r.peak.unique_payload,
+            r.peak.shared_index,
+            r.peak.capacity,
+            r.peak.scratch,
+            r.peak.overhead,
+            r.peak.index_max,
+            r.js_stage_peak,
+            r.turn_encode_max,
+            r.turn_hash_max
+        ));
         assert!(r.runtime_init_bytes > 0, "{tag}: warmup init not measured");
         assert!(r.sibling_delivered, "{tag}: ready sibling did not progress");
         assert!(r.turn_encode_max <= TURN_ENCODE_CAP);
@@ -344,20 +268,83 @@ mod tests {
             "{tag}: js_stage_peak {} > {JS_STAGE_CEILING} ({r:?})",
             r.js_stage_peak
         );
-        let cap_overhead = r.alloc_peak_bytes.saturating_sub(r.payload_bytes);
         assert!(
-            r.alloc_peak_bytes <= ALLOC_CEILING,
-            "{tag}: global alloc peak {} > {ALLOC_CEILING} (payload={}, shared_anchor={}, cap_and_overhead={}, net={}, init={}, js={}, enc_max={}, hash_max={})",
+            r.peak.index_max <= INDEX_CONTROL_CEILING,
+            "{tag}: index_max {} > {INDEX_CONTROL_CEILING} ({r:?})",
+            r.peak.index_max
+        );
+        assert!(
+            r.peak.total_max <= ALLOC_CEILING && r.alloc_peak_bytes <= ALLOC_CEILING,
+            "{tag}: global alloc peak {} / {} > {ALLOC_CEILING} (working={}, unique={}, shared={}, capacity={}, scratch={}, overhead={}, payload={}, init={}, js={}, enc_max={}, hash_max={})",
+            r.peak.total_max,
             r.alloc_peak_bytes,
+            r.peak.working,
+            r.peak.unique_payload,
+            r.peak.shared_index,
+            r.peak.capacity,
+            r.peak.scratch,
+            r.peak.overhead,
             r.payload_bytes,
-            r.shared_anchor_bytes,
-            cap_overhead,
-            r.alloc_net_bytes,
             r.runtime_init_bytes,
             r.js_stage_peak,
             r.turn_encode_max,
             r.turn_hash_max
         );
+    }
+
+    #[test]
+    fn alloc_open_cold_alias_comparisons_resume_across_pages() {
+        check_cold(64);
+    }
+
+    #[test]
+    fn alloc_open_cold_alias_128() {
+        check_cold(128);
+    }
+
+    #[test]
+    fn alloc_open_cold_alias_256() {
+        check_cold(256);
+    }
+
+    fn check_cold(count: usize) {
+        let mut fx = open_warm_endpoint("cold-alias-merge", "");
+        let mut rows = String::new();
+        for n in 0..count {
+            let slot = u8::try_from(n)
+                .unwrap()
+                .reverse_bits()
+                .checked_shr(8_u32.checked_sub(count.ilog2()).unwrap())
+                .unwrap();
+            let source = blocks_row(
+                &fx.cwd,
+                "s1",
+                &format!("u{slot:03}"),
+                None,
+                &[format!("body-{n:03}")],
+            );
+            let mut row: Value = serde_json::from_str(&source).unwrap();
+            let extra = 32_768_usize.checked_sub(source.len()).unwrap();
+            let pad = extra.checked_sub(r#","padding":"""#.len()).unwrap();
+            row["padding"] = json!("x".repeat(pad));
+            let complete = format!("{row}\n");
+            assert_eq!(complete.len(), 32_768);
+            rows.push_str(&complete);
+        }
+        fs::write(&fx.f1, rows).unwrap();
+        let mut ui = ClientSock::connect(fx.ep.socket());
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui,
+            ("surface", SEAT1),
+            &fx.creds,
+        );
+        let (items, _, _) = drive_open_measured(&mut fx, &mut ui, None, ("r-cold", None), (512, 0));
+        assert_eq!(items.len(), count);
+        for (i, item) in items.iter().enumerate() {
+            assert_eq!(item["text"], format!("body-{i:03}"));
+        }
     }
 
     #[test]
@@ -424,30 +411,44 @@ mod tests {
         }
     }
 
-    fn assert_attributed_transient_bounded(tag: &str, r: &AllocReport, max_transient: usize) {
-        assert!(r.runtime_init_bytes > 0, "{tag}: warmup init not measured");
-        assert!(r.sibling_delivered, "{tag}: ready sibling did not progress");
-        assert!(r.turn_encode_max <= TURN_ENCODE_CAP);
-        assert!(r.turn_hash_max <= TURN_HASH_CAP);
-        assert!(r.shared_anchor_bytes <= 3_000);
-        assert!(
-            r.js_stage_peak <= JS_STAGE_CEILING,
-            "{tag}: js_stage_peak {} > {JS_STAGE_CEILING} ({r:?})",
-            r.js_stage_peak
+    #[test]
+    fn live_peak_ledger_alloc_open_two_uniform_revisions() {
+        let anchor = anchor_3k();
+        let mut fx = open_warm_endpoint("alloc-open-two-uniform", "");
+        let two_rows = format!(
+            "{}{}",
+            uniform_500_row(&fx.cwd, &anchor, "a"),
+            uniform_500_row(&fx.cwd, &anchor, "b")
         );
-        let resident_net = usize::try_from(r.alloc_net_bytes.max(0)).unwrap_or(0);
-        let resident_floor = r.payload_bytes.saturating_add(resident_net);
-        let transient = r.alloc_peak_bytes.saturating_sub(resident_floor);
-        assert!(
-            transient <= max_transient,
-            "{tag}: transient alloc above payload+index {transient} > {max_transient} (peak={}, payload={}, net_index={}, shared_anchor={}, init={}, js={})",
-            r.alloc_peak_bytes,
-            r.payload_bytes,
-            resident_net,
-            r.shared_anchor_bytes,
-            r.runtime_init_bytes,
-            r.js_stage_peak
+        fs::write(&fx.f1, &two_rows).unwrap();
+        let mut ui1 = ClientSock::connect(fx.ep.socket());
+        let mut ui2 = ClientSock::connect(fx.ep.socket());
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui1,
+            ("surface", SEAT1),
+            &fx.creds,
         );
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui2,
+            ("surface", SEAT2),
+            &fx.creds,
+        );
+        fx.ep.set_client_write_cap(Some(16_384));
+        let (items, _, report) = drive_open_measured(
+            &mut fx,
+            &mut ui1,
+            Some(&mut ui2),
+            ("r-open-two", None),
+            (1_013_000, 3_000),
+        );
+        assert_eq!(items.len(), 500);
+        assert!(items[0]["text"].as_str().unwrap().starts_with("b-000-"));
+        assert!(items[499]["text"].as_str().unwrap().starts_with("b-499-"));
+        assert_report_bounded("open-two-uniform", &report);
     }
 
     fn open_inline_repeated_rows(
@@ -524,7 +525,7 @@ mod tests {
         );
         assert_eq!(items.len(), 501);
         assert_eq!(items[500]["text"].as_str().unwrap().len(), 15_003);
-        assert_attributed_transient_bounded("open-inline-repeated-1.31m", &report, 200_000);
+        assert_report_bounded("open-inline-repeated-1.31m", &report);
     }
 
     #[test]
@@ -575,7 +576,7 @@ mod tests {
     }
 
     fn assert_underreported_inline_zero_copy() {
-        let fake_done = json!({
+        let mut fake_done = json!({
             "phase": "reduce", "done": true, "line": 1, "nextOrder": 1,
             "seenDelta": [], "aliasDelta": {}, "itemDelta": {},
             "changeCount": 1, "incomingBytes": 1, "changeBytes": 1,
@@ -589,11 +590,79 @@ mod tests {
                 parse_done_header(&fake_done, (0, 0, 1), ReduceLimits::bounded(256, 1_024)),
                 DoneHeaderCheck::CapacityExceeded
             ));
+            assert!(matches!(
+                parse_done_header_mut(&mut fake_done, (0, 0, 1), ReduceLimits::bounded(256, 1_024)),
+                DoneHeaderCheck::CapacityExceeded
+            ));
         });
         assert!(
             info.bytes_max < 4_096,
             "underreported inline reply allocated {} bytes before refusal",
             info.bytes_max
+        );
+        let mut ok_done = json!({
+            "phase": "reduce", "done": true, "line": 1, "nextOrder": 1,
+            "seenDelta": [], "aliasDelta": {}, "itemDelta": {},
+            "changeCount": 1, "incomingBytes": 2, "changeBytes": 128,
+            "changes": [{
+                "id": "user:u:u-ok:0", "order": 0, "revision": 0,
+                "role": "user", "text": "ok"
+            }]
+        });
+        match parse_done_header_mut(&mut ok_done, (0, 0, 1), ReduceLimits::bounded(256, 1_024)) {
+            DoneHeaderCheck::Ok(h) => {
+                assert_eq!(h.next_line, 1);
+                assert_eq!(h.next_order, 1);
+                assert_eq!(h.change_count, 1);
+                assert_eq!(h.incoming_bytes, 2);
+                assert_eq!(h.inline_changes.len(), 1);
+            }
+            DoneHeaderCheck::CapacityExceeded | DoneHeaderCheck::Invalid => {
+                panic!("valid small done header rejected");
+            }
+        }
+    }
+
+    #[test]
+    fn live_peak_ledger_alloc_parse_done_header_understated_refused() {
+        assert_underreported_inline_zero_copy();
+    }
+
+    #[test]
+    fn live_peak_ledger_alloc_inline_duplicate_is_charged() {
+        assert_transient_duplicate_control_breaches();
+    }
+
+    #[test]
+    fn live_peak_ledger_alloc_forced_move_preserves_borrowed_fragment() {
+        let moved_info = allocation_counter::measure(|| {
+            let old = "a".repeat(520_000);
+            let frag = old.get(..260_000).unwrap();
+            let mut replacement = String::with_capacity(1_040_000);
+            replacement.push_str(frag);
+            replacement.push_str(&"b".repeat(520_000));
+            assert_eq!(replacement.len(), 780_000);
+            assert!(old.as_ptr() != replacement.as_ptr());
+        });
+        assert!(
+            moved_info.bytes_max >= 1_500_000,
+            "forced move must observe old + replacement simultaneously: {}",
+            moved_info.bytes_max
+        );
+        let chunk_x = "x".repeat(260_000);
+        let chunk_y = "y".repeat(260_000);
+        let stable_info = allocation_counter::measure(|| {
+            let mut buf = String::with_capacity(520_000);
+            let addr = buf.as_ptr();
+            buf.push_str(&chunk_x);
+            buf.push_str(&chunk_y);
+            assert_eq!(buf.as_ptr(), addr);
+            assert_eq!(buf.len(), 520_000);
+        });
+        assert!(
+            stable_info.bytes_max < 600_000,
+            "stable pre-reserved slot moved unexpectedly: {}",
+            stable_info.bytes_max
         );
     }
 
@@ -688,7 +757,7 @@ mod tests {
             turn_encode_max: 0,
             turn_hash_max: 0,
         };
-        let info = allocation_counter::measure(|| {
+        let info = allocation_counter::measure_storage(|| {
             allocation_counter::opt_out(|| {
                 ui2.send(&ui2.frame("register", &json!({ "requestId": "r-sib-live" })));
             });
@@ -705,7 +774,7 @@ mod tests {
             payload_bytes,
             shared_anchor_bytes: 0,
             alloc_peak_bytes: usize::try_from(info.bytes_max).unwrap_or(usize::MAX),
-            alloc_net_bytes: info.bytes_current,
+            peak: info.peak,
             js_stage_peak: observe::stage_retained_snapshot().1,
             turn_encode_max: acc.turn_encode_max,
             turn_hash_max: acc.turn_hash_max,
@@ -914,7 +983,9 @@ mod tests {
                     total_items = next_index;
                     done = page.complete;
                 }
-                PageBuildStep::Impossible => panic!("long list page build impossible"),
+                PageBuildStep::Impossible | PageBuildStep::StampChanged(_) => {
+                    panic!("long list page build impossible")
+                }
             }
         }
         assert!(done);

@@ -900,7 +900,7 @@ impl SnapshotSource for NativeHistory {
             if stages.has_closing_for_owner(owner.0)
                 && !drain_owner_closing(w, owner.0, &stages, (budget, &mut metrics))
             {
-                return Some(s.pop_pending());
+                return s.pop_pending(budget, &mut metrics);
             }
             s.step_tail(w, budget, &mut metrics)
         });

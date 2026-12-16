@@ -14,7 +14,7 @@ mod stream_and_focus_traces {
     use std::sync::{Arc, Mutex, mpsc};
     use telar_cli::cli::{
         Binding, ConversationDriver, ConversationEndpoint, ConversationService, Page, Paged,
-        SnapshotSource, StreamOwner, TurnBudget,
+        SnapshotSource, StreamOwner, TurnBudget, Upserts,
     };
     use telar_core::world::{Clock, ManualClock, TimestampMs};
     use telar_scratch::socket_dir;
@@ -271,13 +271,16 @@ mod stream_and_focus_traces {
             }
         }
 
-        fn changes(
-            &mut self,
-            _: &Binding,
-            _: StreamOwner,
-            _: &mut TurnBudget,
-        ) -> Option<Vec<(Value, Value)>> {
-            Some(self.0.lock().unwrap().pending_upserts.drain(..).collect())
+        fn changes(&mut self, _: &Binding, _: StreamOwner, _: &mut TurnBudget) -> Option<Upserts> {
+            Some(
+                self.0
+                    .lock()
+                    .unwrap()
+                    .pending_upserts
+                    .drain(..)
+                    .map(|(c, v)| (c, v.into()))
+                    .collect(),
+            )
         }
     }
 

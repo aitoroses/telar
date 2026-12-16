@@ -19,7 +19,7 @@ mod proof_suite {
     use std::sync::{Arc, Mutex};
     use telar_cli::cli::{
         Binding, ConversationDriver, ConversationEndpoint, FocusEnv, FocusTarget, Page, Paged,
-        SnapshotSource, StreamOwner, TurnBudget, request_focus,
+        SnapshotSource, StreamOwner, TurnBudget, Upserts, request_focus,
     };
     use telar_core::world::{Clock, ManualClock, TimestampMs};
     use telar_scratch::socket_dir;
@@ -80,14 +80,14 @@ mod proof_suite {
             }
         }
 
-        fn changes(
-            &mut self,
-            _: &Binding,
-            _: StreamOwner,
-            _: &mut TurnBudget,
-        ) -> Option<Vec<(Value, Value)>> {
+        fn changes(&mut self, _: &Binding, _: StreamOwner, _: &mut TurnBudget) -> Option<Upserts> {
             let mut s = self.0.lock().unwrap();
-            Some(s.pending_upserts.drain(..).collect())
+            Some(
+                s.pending_upserts
+                    .drain(..)
+                    .map(|(c, v)| (c, v.into()))
+                    .collect(),
+            )
         }
     }
 

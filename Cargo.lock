@@ -18,12 +18,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "allocation-counter"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "beb9e990c0a33699f1984d85a6abead615ccc72dd8130bf3e15dcabe2ca149c9"
-
-[[package]]
 name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1998,7 +1992,6 @@ checksum = "876fef147edbcbddc8ac5cbbba92c7b86519e314e86638596c09673b2ed01e7f"
 name = "telar-cli"
 version = "6.52.0"
 dependencies = [
- "allocation-counter",
  "anstream",
  "anstyle",
  "assert_cmd",
@@ -2023,6 +2016,7 @@ dependencies = [
  "telar-store",
  "telar-view",
  "terminal_size",
+ "tracking-allocator",
  "tsrs_compiler",
  "tsrs_core",
  "tsrs_vfs",
@@ -2250,6 +2244,12 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
+name = "tracking-allocator"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b61e0cb3385e17df7db29c565b40fd0350dfe8a076c7eea83d416e30cfd0581"
 
 [[package]]
 name = "trybuild"

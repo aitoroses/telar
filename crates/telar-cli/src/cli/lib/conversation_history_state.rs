@@ -1,3 +1,5 @@
+#[path = "conversation_history_open.rs"]
+mod opening;
 use super::attach_transcript::Transcript;
 use super::conversation_auth::Binding;
 use super::conversation_budget::TurnBudget;
@@ -5,32 +7,31 @@ use super::conversation_budget::TurnBudget;
 use super::conversation_budget::observe;
 use super::conversation_endpoint::{Page, Paged, Upserts, WitnessStatus};
 use super::conversation_history::Route;
-use super::conversation_history_batch::{
-    DeferredSuffix, OpenRetire, OpenState, adopt_verified_stamp_for_stream, all_retired_replaced,
-    fold_one_item_id, read_or_take_deferred, read_or_take_deferred_capped, validate_fold_item_ids,
-};
-use super::conversation_history_compact::{
-    CompactHistoryItem, CompactItemId, MAX_PENDING_ITEMS, PendingItem, fold_compact_items,
-    live_tail_limits, open_chunk_limits, pop_bounded_pending, validate_fold_compact_items,
-};
+use super::conversation_history_batch::{OpenState, adopt_verified_stamp_for_stream};
 use super::conversation_history_index::{
-    CHUNK_BYTES, ChunkStep, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, VerifyOutcome,
-    VerifyPass, WatchMode, WatchSource, digest_hex,
+    HistoryIndex, HistoryMetrics, MAX_BYTES, VerifyOutcome, VerifyPass, WatchMode, WatchSource,
+    digest_hex,
 };
 pub(super) use super::conversation_history_index::{
     IncompleteRecheck, IncompleteWitness, PageCursor, PrefixCheck, RebuildMode, SeedPhase,
     StampCheck,
 };
-use super::conversation_history_reduce::{ChunkReducerPass, ReduceStep, ReducedChunk};
 use super::conversation_history_resume::{
     RebuildState, ResumeState, start_rebuild_for_tail, step_rebuild_for_tail,
 };
-use super::conversation_history_stage::StageTracker;
+use super::conversation_history_stage::{ReduceLimits, StageTracker};
 use super::conversation_lifecycle::StreamOwner;
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
 use super::conversation_page_writer::{PageBuildStep, PageBuilder};
+use super::conversation_range_delta::{PendingRevision, ReducedRangeChunk};
+use super::conversation_range_reduce::{RangeReduceStep, RangeReducerPass};
+use super::conversation_source_view::{SourceCache, SourceErr, SourceView};
+use super::conversation_stream_reader::{DeferredRangeSuffix, StreamFileCursor};
+use super::conversation_upsert_encoder::{RangeUpsertItem, UpsertItem};
 use super::runner_impl::InstallationWorld;
+#[cfg(test)]
+use core::hint::black_box;
 use core::mem;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -41,6 +42,8 @@ use telar_powers::files::{FileIdentity, FileStamp};
 pub(super) const MAX_LOG: usize = 256;
 pub(super) const POLL: u32 = 50;
 pub(super) const UPSERT_TURN_ITEMS: usize = 16;
+const MAX_PENDING_REVISIONS: usize = 1_024;
+const STREAM_SOURCE_CACHE_PAGES: usize = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TailCheckMode {
@@ -82,7 +85,7 @@ pub(super) struct Stream {
     pub(super) route: Route,
     pub(super) version: u64,
     pub(super) epoch: String,
-    pub(super) at: Transcript,
+    pub(super) at: Arc<Transcript>,
     pub(super) watch: Option<WatchSource>,
     pub(super) watch_mode: WatchMode,
     pub(super) file_id: FileIdentity,
@@ -94,17 +97,15 @@ pub(super) struct Stream {
     pub(super) prefix_digest: String,
     pub(super) index: HistoryIndex,
     pub(super) index_ready: bool,
-    pub(super) items: Vec<Arc<CompactHistoryItem>>,
-    pub(super) item_ids: Vec<CompactItemId>,
-    pub(super) pending: VecDeque<PendingItem>,
+    pub(super) source_cache: SourceCache,
+    pub(super) pending: VecDeque<PendingRevision>,
     pub(super) sent: u64,
-    pub(super) log: VecDeque<(CompactItemId, usize)>,
+    pub(super) log: VecDeque<u32>,
     pub(super) page_cursor: Option<PageCursor>,
     pub(super) page_builder: Option<PageBuilder>,
     pub(super) prefix_verify: Option<VerifyPass>,
-    pub(super) tail_spill: Option<LineSpill>,
-    pub(super) tail_deferred: Option<Box<DeferredSuffix>>,
-    pub(super) tail_reduce: Option<ChunkReducerPass>,
+    pub(super) tail_deferred: Option<Box<DeferredRangeSuffix>>,
+    pub(super) tail_reduce: Option<RangeReducerPass>,
     pub(super) stages: StageTracker,
     pub(super) idle: u32,
     #[cfg(test)]
@@ -135,7 +136,7 @@ impl Stream {
         (epoch, request): (String, String),
         (stages, watch_mode): (StageTracker, WatchMode),
     ) -> Option<Self> {
-        let at = Transcript::locate(&route.root, &route.path)?;
+        let at = Arc::new(Transcript::locate(&route.root, &route.path)?);
         let watch = Self::open_watch_for_mode(&at, watch_mode)?;
         let stamp = at.stamp()?;
         if stamp.size() > MAX_BYTES {
@@ -162,15 +163,13 @@ impl Stream {
             prefix_digest: empty_digest,
             index: HistoryIndex::default(),
             index_ready: false,
-            items: Vec::new(),
-            item_ids: Vec::new(),
+            source_cache: SourceCache::new(STREAM_SOURCE_CACHE_PAGES),
             pending: VecDeque::new(),
             sent: 0,
             log: VecDeque::new(),
             page_cursor: None,
             page_builder: None,
             prefix_verify: None,
-            tail_spill: None,
             tail_deferred: None,
             tail_reduce: None,
             stages,
@@ -243,7 +242,6 @@ impl Stream {
             StreamPhase::Opening(_) | StreamPhase::Resuming(_) | StreamPhase::Rebuilding(_)
         ) || !self.pending.is_empty()
             || self.prefix_verify.is_some()
-            || self.tail_spill.is_some()
             || self.tail_deferred.is_some()
             || self.tail_reduce.is_some()
             || self.recheck_incomplete == IncompleteRecheck::Pending
@@ -273,41 +271,79 @@ impl Stream {
         if !ok {
             return Paged::Unavailable;
         }
-        let Some(builder) = self.page_builder.as_mut() else {
+        if self.prefix_verify.is_some() {
+            let Some(cur) = self.at.stamp() else {
+                return Paged::Unavailable;
+            };
+            if cur.id() != self.file_id || cur.size() < self.committed_end || cur.size() > MAX_BYTES
+            {
+                return Paged::Unavailable;
+            }
+            match self.verify_prefix_cut(cur, budget, metrics) {
+                VerifyOutcome::Pending => return Paged::Pending,
+                VerifyOutcome::Verified(_) => {}
+                VerifyOutcome::Failed => return Paged::Unavailable,
+            }
+        }
+        let Some(mut builder) = self.page_builder.take() else {
             return Paged::Unavailable;
         };
-        let step = builder.step(&mut self.items, budget, metrics);
-        self.apply_next_page_step(step)
+        let mut view = SourceView::file(
+            &self.at,
+            self.validated_stamp,
+            &mut self.source_cache,
+            budget,
+            metrics,
+        );
+        let step = builder.step_from_index(&self.index, &mut view);
+        self.page_builder = Some(builder);
+        self.apply_next_page_step(step, budget, metrics)
     }
 
-    fn apply_next_page_step(&mut self, step: PageBuildStep) -> Paged {
+    fn apply_next_page_step(
+        &mut self,
+        step: PageBuildStep,
+        budget: &mut TurnBudget,
+        metrics: &mut HistoryMetrics,
+    ) -> Paged {
         match step {
             PageBuildStep::Pending => Paged::Pending,
+            PageBuildStep::StampChanged(cur) => {
+                if cur.id() != self.file_id
+                    || cur.size() < self.committed_end
+                    || cur.size() > MAX_BYTES
+                {
+                    self.page_cursor = None;
+                    self.page_builder = None;
+                    self.source_cache.clear();
+                    return Paged::Unavailable;
+                }
+                match self.verify_prefix_cut(cur, budget, metrics) {
+                    VerifyOutcome::Pending | VerifyOutcome::Verified(_) => Paged::Pending,
+                    VerifyOutcome::Failed => {
+                        self.page_cursor = None;
+                        self.page_builder = None;
+                        self.source_cache.clear();
+                        Paged::Unavailable
+                    }
+                }
+            }
             PageBuildStep::Impossible => {
                 self.page_cursor = None;
                 self.page_builder = None;
-                self.release_snapshot_bodies();
+                self.source_cache.clear();
                 Paged::Unavailable
             }
             PageBuildStep::Ready { page, next_index } => {
+                self.source_cache.clear();
                 if page.complete {
                     self.page_cursor = None;
                     self.page_builder = None;
-                    self.release_snapshot_bodies();
                 } else {
                     self.advance_next_page_cursor(next_index, &page.cursor);
                 }
                 Paged::Ready(page)
             }
-        }
-    }
-
-    pub(super) fn release_snapshot_bodies(&mut self) {
-        if !self.items.is_empty() {
-            self.items.clear();
-            self.items.shrink_to_fit();
-            #[cfg(test)]
-            live_ledger::set_stream_items(&self.items, &self.item_ids);
         }
     }
 
@@ -320,27 +356,66 @@ impl Stream {
         });
     }
 
-    pub(super) fn pop_pending(&mut self) -> Upserts {
-        let out = pop_bounded_pending(&mut self.pending, &self.epoch, UPSERT_TURN_ITEMS);
+    pub(super) fn pop_pending(
+        &mut self,
+        budget: &mut TurnBudget,
+        metrics: &mut HistoryMetrics,
+    ) -> Option<Upserts> {
+        let mut out = Vec::new();
+        while out.len() < UPSERT_TURN_ITEMS {
+            let Some(&rev) = self.pending.front() else {
+                break;
+            };
+            let Ok(ord) = usize::try_from(rev.order) else {
+                return None;
+            };
+            let mut view = SourceView::file(
+                &self.at,
+                self.validated_stamp,
+                &mut self.source_cache,
+                budget,
+                metrics,
+            );
+            let (mut meta, _, _) = match self.index.item_descriptor(&mut view, ord) {
+                Ok(Some(d)) => d,
+                Ok(None) | Err(SourceErr::Invalid) => return None,
+                Err(SourceErr::Budget) => break,
+                Err(SourceErr::StampChanged(cur)) => {
+                    self.recheck_pending(cur)?;
+                    break;
+                }
+            };
+            let _ = self.pending.pop_front();
+            meta.revision = u64::from(rev.revision);
+            let item = UpsertItem::from_range(RangeUpsertItem {
+                meta,
+                raw_start: rev.raw_start,
+                raw_len: rev.raw_len(),
+                at: Arc::clone(&self.at),
+                stamp: self.validated_stamp,
+            });
+            out.push((self.cursor(rev.offset), item));
+        }
+        if !out.is_empty() {
+            self.source_cache.clear();
+        }
         #[cfg(test)]
-        live_ledger::set_stream_pending(&self.pending);
-        out
+        live_ledger::set_stream_pending_revisions(&self.pending);
+        Some(out)
     }
 
     pub(super) fn detach(&mut self, touched: u64) {
         self.owner = None;
         self.watch = None;
         self.touched = touched;
-        self.release_snapshot_bodies();
-        self.item_ids.clear();
-        self.item_ids.shrink_to_fit();
         self.page_cursor = None;
         self.page_builder = None;
         self.prefix_verify = None;
-        self.tail_spill = None;
         self.tail_deferred = None;
         self.tail_reduce = None;
         self.pending.clear();
+        self.pending.shrink_to_fit();
+        self.source_cache.clear();
         self.index.clear_metadata();
         self.index_ready = false;
         self.incomplete = None;
@@ -436,7 +511,7 @@ impl Stream {
         else {
             return OpenStep::Failed;
         };
-        match self.reconcile_open_stamp(&mut o, budget, metrics) {
+        match opening::reconcile_open_stamp(self, &mut o, budget, metrics) {
             StampCheck::Clean => {}
             StampCheck::Pending => {
                 self.phase = StreamPhase::Opening(o);
@@ -445,7 +520,7 @@ impl Stream {
             StampCheck::Failed => return OpenStep::Failed,
         }
         if o.pending_reduce.is_some() || o.deferred.is_some() || o.read_offset < o.high_water {
-            match self.advance_open_chunk(world, &mut o, budget, metrics) {
+            match opening::advance_open_chunk(self, world, &mut o, budget, metrics) {
                 Some(true) => {
                     self.phase = StreamPhase::Opening(o);
                     return OpenStep::Pending;
@@ -457,136 +532,34 @@ impl Stream {
         self.finish_open(binding, o, budget, metrics)
     }
 
-    fn reconcile_open_stamp(
-        &mut self,
-        o: &mut OpenState,
-        budget: &mut TurnBudget,
-        metrics: &mut HistoryMetrics,
-    ) -> StampCheck {
-        o.reconcile_stamp(
-            &self.at,
-            (self.file_id, &self.prefix_digest),
-            &mut self.validated_stamp,
-            (budget, metrics),
-        )
-    }
-
-    fn commit_open_reduced(&mut self, o: &mut OpenState, red: ReducedChunk) -> Option<bool> {
-        if !all_retired_replaced(&o.retired_orders, &red.changes) {
+    fn recheck_pending(&mut self, cur: FileStamp) -> Option<()> {
+        if cur.id() != self.file_id || cur.size() < self.committed_end || cur.size() > MAX_BYTES {
             return None;
         }
-        validate_fold_compact_items(&self.items, &red.changes)?;
-        let (cl, changes) = red.commit_index(&mut self.index)?;
-        let fold = || {
-            fold_compact_items(
-                &mut self.items,
-                changes,
-                &mut self.index.interner,
-                &mut o.text_bytes,
-            )
-        };
-        #[cfg(test)]
-        live_ledger::measure_loop_alloc(fold)?;
-        #[cfg(not(test))]
-        fold()?;
-        o.retired_orders.clear();
-        self.prefix_hasher = cl.new_hasher;
-        o.read_offset = cl.new_end;
-        o.deferred = cl.deferred;
-        self.committed_end = cl.new_end;
-        self.prefix_digest = digest_hex(&self.prefix_hasher);
-        self.incomplete = cl.trailing_incomplete.map(|end| IncompleteWitness {
-            end,
-            stamp: cl.stamp,
-        });
-        #[cfg(test)]
-        {
-            live_ledger::finish_commit_items(&self.items, &self.item_ids);
-            self.batch_commits = self.batch_commits.saturating_add(1);
-            if observe::tracking_rust_peaks() {
-                observe::record_rust_stream_peak(self.retained_bytes());
-            }
-        }
-        Some(cl.has_more_before_limit || o.deferred.is_some() || o.force_verify)
+        self.prefix_verify = Some(VerifyPass::new(cur, self.committed_end));
+        Some(())
     }
-
-    fn step_open_reduce(
+    fn publish_first_page(
         &mut self,
-        world: &mut InstallationWorld,
-        o: &mut OpenState,
-        mut pass: ChunkReducerPass,
-        (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
-    ) -> Option<bool> {
-        let route = (
-            &self.route.profile,
-            self.route.session.as_str(),
-            self.route.cwd.as_str(),
-        );
-        let retire = OpenRetire {
-            text_bytes: Some(&mut o.text_bytes),
-            window: None,
-            items: &mut self.items,
-            retired: &mut o.retired_orders,
+        mut o: Box<OpenState>,
+        first: Page,
+        next_index: usize,
+    ) -> OpenStep {
+        let Ok(sent) = u64::try_from(self.index.item_count()) else {
+            return OpenStep::Failed;
         };
-        match pass.step_open(world, route, (&self.index, retire), (budget, metrics)) {
-            ReduceStep::Pending => {
-                o.pending_reduce = Some(pass);
-                Some(true)
-            }
-            ReduceStep::Done(red) => self.commit_open_reduced(o, *red),
-            ReduceStep::CapacityExceeded | ReduceStep::Failed => None,
-        }
-    }
-
-    fn advance_open_chunk(
-        &mut self,
-        world: &mut InstallationWorld,
-        o: &mut OpenState,
-        budget: &mut TurnBudget,
-        metrics: &mut HistoryMetrics,
-    ) -> Option<bool> {
-        if let Some(pass) = o.pending_reduce.take() {
-            return self.step_open_reduce(world, o, pass, (budget, metrics));
-        }
-        let cap = if o.text_bytes > 650_000 {
-            16_384
+        self.sent = sent;
+        self.index_ready = true;
+        self.source_cache.clear();
+        if first.complete {
+            self.page_cursor = None;
+            self.page_builder = None;
         } else {
-            CHUNK_BYTES
-        };
-        match read_or_take_deferred_capped(
-            &self.at,
-            (self.file_id, self.validated_stamp),
-            (o.read_offset, o.high_water, cap),
-            (&mut o.deferred, &mut o.spill, &self.prefix_hasher),
-            (budget, metrics),
-        ) {
-            ChunkStep::BudgetExhausted | ChunkStep::Spilled => Some(true),
-            ChunkStep::StampChanged(stamp) => {
-                o.handle_stamp_change(self.file_id, &mut self.validated_stamp, stamp)
-            }
-            ChunkStep::Incomplete { end, stamp } => {
-                self.incomplete = Some(IncompleteWitness { end, stamp });
-                Some(false)
-            }
-            ChunkStep::Lines(cl) => {
-                if cl.stamp != self.validated_stamp {
-                    let s = &mut self.validated_stamp;
-                    return o.handle_stamp_change(self.file_id, s, cl.stamp);
-                }
-                let owner_id = self.owner.map_or(0, |id| id.0);
-                let pass = ChunkReducerPass::new(
-                    *cl,
-                    &self.index,
-                    (owner_id, self.seat.clone()),
-                    self.stages.clone(),
-                )
-                .with_limits(open_chunk_limits(o.text_bytes));
-                self.step_open_reduce(world, o, pass, (budget, metrics))
-            }
-            ChunkStep::Invalid => None,
+            self.install_open_page_builder(o.page_builder.take(), next_index, &first.cursor);
         }
+        self.phase = StreamPhase::Live;
+        OpenStep::Ready(first)
     }
-
     fn finish_open(
         &mut self,
         binding: &Binding,
@@ -594,7 +567,7 @@ impl Stream {
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
     ) -> OpenStep {
-        match self.reconcile_open_stamp(&mut o, budget, metrics) {
+        match opening::reconcile_open_stamp(self, &mut o, budget, metrics) {
             StampCheck::Clean => {}
             StampCheck::Pending => {
                 self.phase = StreamPhase::Opening(o);
@@ -602,42 +575,36 @@ impl Stream {
             }
             StampCheck::Failed => return OpenStep::Failed,
         }
-        if !o.retired_orders.is_empty() || o.force_verify {
-            return OpenStep::Failed;
-        }
-        let builder = o.page_builder.get_or_insert_with(|| {
-            PageBuilder::new(binding, &o.request, &self.epoch, 0, o.text_bytes)
-        });
-        match builder.step(&mut self.items, budget, metrics) {
+        let builder = o
+            .page_builder
+            .get_or_insert_with(|| PageBuilder::new(binding, &o.request, &self.epoch, 0, 0));
+        let mut view = SourceView::file(
+            &self.at,
+            self.validated_stamp,
+            &mut self.source_cache,
+            budget,
+            metrics,
+        );
+        match builder.step_from_index(&self.index, &mut view) {
             PageBuildStep::Pending => {
                 self.phase = StreamPhase::Opening(o);
                 OpenStep::Pending
+            }
+            PageBuildStep::StampChanged(stamp) => {
+                if o.handle_stamp_change(self.file_id, &mut self.validated_stamp, stamp)
+                    .is_some()
+                {
+                    self.phase = StreamPhase::Opening(o);
+                    OpenStep::Pending
+                } else {
+                    OpenStep::Failed
+                }
             }
             PageBuildStep::Impossible => OpenStep::Failed,
             PageBuildStep::Ready {
                 page: first,
                 next_index,
-            } => {
-                let Ok(sent) = u64::try_from(self.items.len()) else {
-                    return OpenStep::Failed;
-                };
-                self.sent = sent;
-                self.index_ready = true;
-                self.item_ids = self.items.iter().map(|i| i.id.clone()).collect();
-                if first.complete {
-                    self.page_cursor = None;
-                    self.page_builder = None;
-                    self.release_snapshot_bodies();
-                } else {
-                    self.install_open_page_builder(
-                        o.page_builder.take(),
-                        next_index,
-                        &first.cursor,
-                    );
-                }
-                self.phase = StreamPhase::Live;
-                OpenStep::Ready(first)
-            }
+            } => self.publish_first_page(o, first, next_index),
         }
     }
 
@@ -688,7 +655,7 @@ impl Stream {
         self.idle = 0;
         if cur != self.validated_stamp || (woke && self.committed_end > 0) {
             match self.verify_prefix_cut(cur, budget, metrics) {
-                VerifyOutcome::Pending => return Some(self.pop_pending()),
+                VerifyOutcome::Pending => return self.pop_pending(budget, metrics),
                 VerifyOutcome::Verified(_) => {}
                 VerifyOutcome::Failed => return None,
             }
@@ -696,37 +663,36 @@ impl Stream {
         if self.validated_stamp.size() <= self.committed_end {
             self.incomplete = None;
             self.recheck_incomplete = IncompleteRecheck::Idle;
-            return Some(self.pop_pending());
+            return self.pop_pending(budget, metrics);
         }
         if !budget.can_read_and_hash() {
-            return Some(self.pop_pending());
+            return self.pop_pending(budget, metrics);
         }
         if !self.index_ready && self.committed_end > 0 {
             self.recheck_incomplete = IncompleteRecheck::Idle;
             start_rebuild_for_tail(self);
             step_rebuild_for_tail(self, world, budget, metrics)?;
-            return Some(self.pop_pending());
+            return self.pop_pending(budget, metrics);
         }
         self.index_ready = true;
         self.incomplete = None;
         self.recheck_incomplete = IncompleteRecheck::Idle;
         self.advance_tail_chunk(world, budget, metrics)?;
-        Some(self.pop_pending())
+        self.pop_pending(budget, metrics)
     }
 
     fn tail_has_active_work(&self) -> bool {
         !self.pending.is_empty()
             || self.validated_stamp.size() > self.known_end()
-            || self.tail_spill.is_some()
             || self.tail_deferred.is_some()
             || self.tail_reduce.is_some()
             || self.recheck_incomplete == IncompleteRecheck::Pending
     }
 
     fn handle_tail_stamp_change(&mut self, stamp: FileStamp) -> Option<()> {
-        self.tail_spill = None;
         self.tail_deferred = None;
         self.tail_reduce = None;
+        self.source_cache.reset_for_stamp(stamp);
         if stamp.id() != self.file_id
             || stamp.size() < self.committed_end
             || stamp.size() > MAX_BYTES
@@ -754,7 +720,6 @@ impl Stream {
     ) -> Option<Upserts> {
         self.page_cursor = None;
         self.page_builder = None;
-        self.release_snapshot_bodies();
         if self.prefix_verify.is_some() {
             let cur = self.at.stamp()?;
             if cur.id() != self.file_id || cur.size() < self.committed_end || cur.size() > MAX_BYTES
@@ -762,25 +727,24 @@ impl Stream {
                 return None;
             }
             match self.verify_prefix_cut(cur, budget, metrics) {
-                VerifyOutcome::Pending => return Some(self.pop_pending()),
+                VerifyOutcome::Pending => return self.pop_pending(budget, metrics),
                 VerifyOutcome::Verified(_) => {}
                 VerifyOutcome::Failed => return None,
             }
         }
         if matches!(self.phase, StreamPhase::Rebuilding(_)) {
             step_rebuild_for_tail(self, world, budget, metrics)?;
-            return Some(self.pop_pending());
+            return self.pop_pending(budget, metrics);
         }
         if self.tail_reduce.is_some() {
             self.resume_tail_reduce(world, budget, metrics)?;
-            return Some(self.pop_pending());
+            return self.pop_pending(budget, metrics);
         }
         if self.recheck_incomplete == IncompleteRecheck::Pending {
             return self.consume_verified_uncommitted(world, budget, metrics);
         }
         let woke = self.take_dirty();
         let draining = self.validated_stamp.size() > self.known_end()
-            || self.tail_spill.is_some()
             || self.tail_deferred.is_some()
             || self.tail_reduce.is_some();
         let stamp_moved = self.at.stamp().is_none_or(|st| st != self.validated_stamp);
@@ -794,7 +758,7 @@ impl Stream {
             };
             self.poll_tail_file(world, mode, budget, metrics)?;
         }
-        let out = self.pop_pending();
+        let out = self.pop_pending(budget, metrics)?;
         if self.tail_has_active_work() {
             self.idle = 0;
         }
@@ -828,7 +792,6 @@ impl Stream {
                 self.adopt_verified_stamp(cur);
             }
             let need_tail = self.validated_stamp.size() > self.known_end()
-                || self.tail_spill.is_some()
                 || self.tail_deferred.is_some()
                 || self.recheck_incomplete == IncompleteRecheck::Pending
                 || (self.incomplete.is_some()
@@ -860,7 +823,6 @@ impl Stream {
         }
         if cur != self.validated_stamp {
             self.tail_reduce = None;
-            self.tail_spill = None;
             self.tail_deferred = None;
             return match self.verify_prefix_cut(cur, budget, metrics) {
                 VerifyOutcome::Pending | VerifyOutcome::Verified(_) => Some(()),
@@ -876,7 +838,7 @@ impl Stream {
     fn step_tail_reduce(
         &mut self,
         world: &mut InstallationWorld,
-        mut pass: ChunkReducerPass,
+        mut pass: RangeReducerPass,
         (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     ) -> Option<()> {
         let route_meta = (
@@ -884,62 +846,85 @@ impl Stream {
             self.route.session.as_str(),
             self.route.cwd.as_str(),
         );
-        match pass.step(world, route_meta, &self.index, (budget, metrics)) {
-            ReduceStep::Pending => {
+        match pass.step(
+            world,
+            route_meta,
+            (&self.at, &mut self.source_cache, &self.index),
+            (budget, metrics),
+        ) {
+            RangeReduceStep::Pending => {
                 self.tail_reduce = Some(pass);
                 Some(())
             }
-            ReduceStep::Done(red) => self.commit_tail_reduced(*red),
-            ReduceStep::CapacityExceeded if !self.pending.is_empty() => Some(()),
-            ReduceStep::CapacityExceeded | ReduceStep::Failed => None,
+            RangeReduceStep::Done(red) => self.commit_tail_reduced(*red, pass, (budget, metrics)),
+            RangeReduceStep::StampChanged(stamp) => self.handle_tail_stamp_change(stamp),
+            RangeReduceStep::Incomplete { end, stamp } => {
+                self.incomplete = Some(IncompleteWitness { end, stamp });
+                Some(())
+            }
+            RangeReduceStep::CapacityExceeded if !self.pending.is_empty() => Some(()),
+            RangeReduceStep::CapacityExceeded | RangeReduceStep::Failed => None,
         }
     }
 
-    fn commit_tail_reduced(&mut self, red: ReducedChunk) -> Option<()> {
-        validate_fold_item_ids(&self.item_ids, &red.changes)?;
-        if self.pending.len().saturating_add(red.changes.len()) > MAX_PENDING_ITEMS {
+    #[cfg(test)]
+    fn observe_tail(&mut self, count: usize) {
+        if count == 500 && live_ledger::unannounced_pull_clone_enabled() {
+            live_ledger::measure_loop_alloc(|| {
+                let dup = vec![0_u8; 1_450_000];
+                black_box(&dup);
+            });
+        }
+        live_ledger::set_stream_pending_revisions(&self.pending);
+        live_ledger::mark_commit_peak();
+        self.batch_commits = self.batch_commits.saturating_add(1);
+        if observe::tracking_rust_peaks() {
+            observe::record_rust_queue_peak(self.pending_retained_bytes());
+            observe::record_rust_stream_peak(self.retained_bytes());
+        }
+    }
+    fn commit_tail_reduced(
+        &mut self,
+        red: ReducedRangeChunk,
+        mut pass: RangeReducerPass,
+        (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+    ) -> Option<()> {
+        if self.pending.len().saturating_add(red.change_refs.len()) > MAX_PENDING_REVISIONS {
             return None;
         }
-        let (cl, changes) = red.commit_index(&mut self.index)?;
-        let fold = || -> Option<()> {
-            for item in changes {
-                let shared = item.re_intern_id(&mut self.index.interner);
-                let id = shared.id.clone();
-                let order = fold_one_item_id(&mut self.item_ids, id.clone(), shared.order)?;
-                self.sent = self.sent.saturating_add(1);
-                self.log.push_back((id, order));
-                self.pending.push_back((self.sent, shared));
+        let mut view = SourceView::file(
+            &self.at,
+            self.validated_stamp,
+            &mut self.source_cache,
+            budget,
+            metrics,
+        );
+        let (meta, changes) = match red.resume_index(&mut self.index, &mut view, Some(&mut pass)) {
+            Ok(pair) => pair,
+            Err(SourceErr::StampChanged(stamp)) => return self.handle_tail_stamp_change(stamp),
+            Err(SourceErr::Budget) => {
+                self.tail_reduce = Some(pass);
+                return Some(());
             }
-            Some(())
+            Err(SourceErr::Invalid) => return None,
         };
-        #[cfg(test)]
-        live_ledger::measure_loop_alloc(fold)?;
-        #[cfg(not(test))]
-        fold()?;
-        #[cfg(test)]
-        {
-            live_ledger::set_stream_items(&self.items, &self.item_ids);
-            live_ledger::set_stream_pending(&self.pending);
-            live_ledger::clear_owner(live_ledger::OwnerTag::PullChanges);
-            live_ledger::mark_commit_peak();
+        for ch in &changes {
+            self.sent = self.sent.saturating_add(1);
+            let rev = PendingRevision::from_change(self.sent, ch)?;
+            self.log.push_back(rev.order);
+            self.pending.push_back(rev);
         }
         self.log.drain(..self.log.len().saturating_sub(MAX_LOG));
-        self.prefix_hasher = cl.new_hasher;
-        self.committed_end = cl.new_end;
-        self.tail_deferred = cl.deferred;
+        self.prefix_hasher = meta.new_hasher;
+        self.committed_end = meta.new_end;
+        self.tail_deferred = meta.deferred;
         self.prefix_digest = digest_hex(&self.prefix_hasher);
-        self.incomplete = cl.trailing_incomplete.map(|end| IncompleteWitness {
+        self.incomplete = meta.trailing_incomplete.map(|end| IncompleteWitness {
             end,
-            stamp: cl.stamp,
+            stamp: meta.stamp,
         });
         #[cfg(test)]
-        {
-            self.batch_commits = self.batch_commits.saturating_add(1);
-            if observe::tracking_rust_peaks() {
-                observe::record_rust_queue_peak(self.pending_retained_bytes());
-                observe::record_rust_stream_peak(self.retained_bytes());
-            }
-        }
+        self.observe_tail(changes.len());
         Some(())
     }
 
@@ -954,45 +939,34 @@ impl Stream {
             self.incomplete = None;
             return Some(());
         }
-        let Some(limits) = live_tail_limits(&self.pending) else {
+        let room = MAX_PENDING_REVISIONS.saturating_sub(self.pending.len());
+        if room == 0 {
             return Some(());
-        };
-        match read_or_take_deferred(
-            &self.at,
-            (self.file_id, self.validated_stamp),
-            (self.committed_end, limit),
-            (
-                &mut self.tail_deferred,
-                &mut self.tail_spill,
-                &self.prefix_hasher,
-            ),
-            (budget, metrics),
-        ) {
-            ChunkStep::BudgetExhausted => {
-                self.recheck_incomplete = IncompleteRecheck::Pending;
-                Some(())
-            }
-            ChunkStep::Spilled => Some(()),
-            ChunkStep::StampChanged(stamp) => self.handle_tail_stamp_change(stamp),
-            ChunkStep::Incomplete { end, stamp } => {
-                self.incomplete = Some(IncompleteWitness { end, stamp });
-                Some(())
-            }
-            ChunkStep::Lines(cl) => {
-                if cl.stamp != self.validated_stamp {
-                    return self.handle_tail_stamp_change(cl.stamp);
-                }
-                let owner_id = self.owner.map_or(0, |id| id.0);
-                let pass = ChunkReducerPass::new(
-                    *cl,
-                    &self.index,
-                    (owner_id, self.seat.clone()),
-                    self.stages.clone(),
-                )
-                .with_limits(limits);
-                self.step_tail_reduce(world, pass, (budget, metrics))
-            }
-            ChunkStep::Invalid => None,
         }
+        let cursor = if let Some(def) = self.tail_deferred.take()
+            && def.matches(self.validated_stamp, self.committed_end)
+        {
+            StreamFileCursor::from_deferred(self.file_id, def)
+        } else {
+            StreamFileCursor::new(
+                self.file_id,
+                self.validated_stamp,
+                (self.committed_end, limit),
+                &self.prefix_hasher,
+            )
+        };
+        let owner_id = self.owner.map_or(0, |id| id.0);
+        let limits = ReduceLimits {
+            inline_changes: false,
+            ..ReduceLimits::bounded(room, usize::MAX)
+        };
+        let pass = RangeReducerPass::new(
+            cursor,
+            &self.index,
+            (owner_id, self.seat.clone()),
+            self.stages.clone(),
+        )
+        .with_limits(limits);
+        self.step_tail_reduce(world, pass, (budget, metrics))
     }
 }

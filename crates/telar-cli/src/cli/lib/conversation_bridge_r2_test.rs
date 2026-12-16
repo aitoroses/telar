@@ -914,7 +914,7 @@ export function call(frame) {
             );
         }
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].1["text"], json!("same-len-row"));
+        assert_eq!(got[0].1.to_value_for_test()["text"], json!("same-len-row"));
     }
 
     fn verify_disabled_periodic_negative_control(

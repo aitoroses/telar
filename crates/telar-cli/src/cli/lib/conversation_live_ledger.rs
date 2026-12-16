@@ -1,13 +1,9 @@
 #[cfg(test)]
 pub(super) mod live_ledger {
-    use super::super::conversation_history_batch::PinnedPool;
-    use super::super::conversation_history_compact::{
-        CompactHistoryItem, CompactItemId, PendingItem,
-    };
+    use super::super::conversation_history_compact::{CompactHistoryItem, CompactItemId};
     use super::super::conversation_history_index::HistoryIndex;
-    use super::super::conversation_history_stage::{PullItemBuilder, ReduceDelta, ReducedChunk};
+    use super::super::conversation_range_delta::PendingRevision;
     use core::cell::{Cell, RefCell};
-    use serde_json::Value;
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::Arc;
 
@@ -193,7 +189,7 @@ pub(super) mod live_ledger {
             return f();
         }
         let mut out = None;
-        let info = allocation_counter::measure(|| out = Some(f()));
+        let info = super::super::conversation_allocation_test::measure(|| out = Some(f()));
         let peak_bytes = usize::try_from(info.bytes_max).unwrap_or(usize::MAX);
         if peak_bytes > 0 {
             LEDGER.with(|l| {
@@ -235,19 +231,6 @@ pub(super) mod live_ledger {
         *fixed = fixed.saturating_add(32);
     }
 
-    pub(in super::super) fn set_raw_reply_chunks(chunks: &[Value]) {
-        if !is_active() {
-            return;
-        }
-        let mut map = BTreeMap::new();
-        for raw in chunks {
-            if let Some(s) = raw.get("text").and_then(Value::as_str) {
-                record_str(&mut map, s);
-            }
-        }
-        LEDGER.with(|l| l.borrow_mut().replace_owner(OwnerTag::RawReply, map, 0));
-    }
-
     pub(in super::super) fn clear_owner(tag: OwnerTag) {
         if !is_active() {
             return;
@@ -265,37 +248,6 @@ pub(super) mod live_ledger {
         clear_owner(OwnerTag::PageWriter);
     }
 
-    pub(in super::super) fn finish_commit_items(
-        items: &[Arc<CompactHistoryItem>],
-        item_ids: &[CompactItemId],
-    ) {
-        set_stream_items(items, item_ids);
-        clear_owner(OwnerTag::PullChanges);
-    }
-
-    pub(in super::super) fn set_pull_assembly(
-        str_pool: &[Arc<str>],
-        items: &[Option<PullItemBuilder>],
-    ) {
-        if !is_active() {
-            return;
-        }
-        let mut map = BTreeMap::new();
-        let mut fixed = 0_usize;
-        for s in str_pool {
-            record_str(&mut map, s);
-        }
-        for b in items.iter().flatten() {
-            record_str(&mut map, b.id.anchor_arc());
-            map.insert(b.text.as_ptr().addr(), b.text_bytes);
-            fixed = fixed.saturating_add(32);
-        }
-        LEDGER.with(|l| {
-            l.borrow_mut()
-                .replace_owner(OwnerTag::PullAssembly, map, fixed);
-        });
-    }
-
     pub(in super::super) fn set_pull_changes(changes: &[CompactHistoryItem]) {
         if !is_active() {
             return;
@@ -311,89 +263,15 @@ pub(super) mod live_ledger {
         });
     }
 
-    pub(in super::super) fn set_stage_pools_live(
-        str_pool: &[Arc<str>],
-        pinned: &PinnedPool,
-        delta: Option<&ReduceDelta>,
-    ) {
-        if !is_active() {
-            return;
-        }
-        let mut map = BTreeMap::new();
-        let mut fixed = 0_usize;
-        for s in str_pool {
-            record_str(&mut map, s);
-        }
-        for s in pinned.strings() {
-            record_str(&mut map, s);
-        }
-        if let Some(d) = delta {
-            for s in &d.seen_delta {
-                fixed = fixed.saturating_add(s.len());
-            }
-            for (k, v) in &d.alias_delta {
-                fixed = fixed.saturating_add(k.len().saturating_add(v.len()));
-            }
-            for item in &d.item_delta_compact {
-                fixed = fixed.saturating_add(item.hash.len().saturating_add(16));
-            }
-        }
-        LEDGER.with(|l| {
-            l.borrow_mut()
-                .replace_owner(OwnerTag::StagePools, map, fixed);
-        });
-    }
-
-    pub(in super::super) fn set_stage_pools(red: &ReducedChunk) {
-        if !is_active() {
-            return;
-        }
-        let mut map = BTreeMap::new();
-        let mut fixed = 0_usize;
-        for s in &red.str_pool {
-            record_str(&mut map, s);
-        }
-        for s in red.pinned.strings() {
-            record_str(&mut map, s);
-        }
-        for s in &red.seen_delta {
-            fixed = fixed.saturating_add(s.len());
-        }
-        for (k, v) in &red.alias_delta {
-            fixed = fixed.saturating_add(k.len().saturating_add(v.len()));
-        }
-        for d in &red.item_delta_compact {
-            fixed = fixed.saturating_add(d.hash.len().saturating_add(16));
-        }
-        LEDGER.with(|l| {
-            l.borrow_mut()
-                .replace_owner(OwnerTag::StagePools, map, fixed);
-        });
-    }
-
     pub(in super::super) fn set_stream_index(index: &HistoryIndex) {
+        super::super::conversation_allocation_test::identify_index(index);
         if !is_active() {
             return;
         }
-        let mut map = BTreeMap::new();
-        let mut fixed = 0_usize;
-        for s in index.interner.iter() {
-            record_str(&mut map, s);
-        }
-        for s in &index.seen {
-            fixed = fixed.saturating_add(s.len());
-        }
-        for (k, v) in &index.aliases {
-            fixed = fixed.saturating_add(k.len().saturating_add(v.len()));
-        }
-        for (k, m) in &index.items {
-            record_str(&mut map, k.anchor_arc());
-            record_str(&mut map, &m.owner);
-            fixed = fixed.saturating_add(m.hash.len().saturating_add(16));
-        }
+        let fixed = index.allocated_bytes();
         LEDGER.with(|l| {
             l.borrow_mut()
-                .replace_owner(OwnerTag::StreamIndex, map, fixed);
+                .replace_owner(OwnerTag::StreamIndex, BTreeMap::new(), fixed);
         });
     }
 
@@ -419,19 +297,14 @@ pub(super) mod live_ledger {
         });
     }
 
-    pub(in super::super) fn set_stream_pending(pending: &VecDeque<PendingItem>) {
+    pub(in super::super) fn set_stream_pending_revisions(pending: &VecDeque<PendingRevision>) {
         if !is_active() {
             return;
         }
-        let mut map = BTreeMap::new();
-        let mut fixed = 0_usize;
-        for (_, item) in pending {
-            record_item(&mut map, &mut fixed, item);
-            fixed = fixed.saturating_add(16);
-        }
+        let fixed = pending.len().saturating_mul(size_of::<PendingRevision>());
         LEDGER.with(|l| {
             l.borrow_mut()
-                .replace_owner(OwnerTag::StreamPending, map, fixed);
+                .replace_owner(OwnerTag::StreamPending, BTreeMap::new(), fixed);
         });
     }
 
@@ -543,7 +416,7 @@ pub(super) mod tests {
             let mut tb = TurnBudget::fresh();
             let batch = hist.changes(b, owner, &mut tb).expect("tail failed");
             peak_rust_reducer = peak_rust_reducer.max(hist.reducer_retained_bytes_for_test());
-            items.extend(batch.into_iter().map(|(_, item)| item));
+            items.extend(batch.into_iter().map(|(_, item)| item.to_value_for_test()));
             if items.len() >= want {
                 return (items, peak_rust_reducer);
             }
@@ -884,22 +757,20 @@ pub(super) mod tests {
     }
 
     fn step_until_second_batch_pull(hist: &mut NativeHistory, b: &Binding, owner: StreamOwner) {
-        let mut saw_first_commit = false;
         for _ in 0..2_048 {
             let mut tb = TurnBudget::fresh();
             assert!(matches!(
                 hist.page(b, owner, ("r-open", None), &mut tb),
                 Paged::Pending
             ));
-            let cur_items = live_ledger::current_owner_bytes(live_ledger::OwnerTag::StreamItems);
-            let cur_pull = live_ledger::current_owner_bytes(live_ledger::OwnerTag::PullAssembly);
-            if !saw_first_commit && cur_items > 1_000_000 {
-                saw_first_commit = true;
-            } else if saw_first_commit && cur_items < 100_000 && cur_pull > 100_000 {
+            if hist
+                .stream_state_for_test(b)
+                .is_some_and(|st| st.batch_commits >= 1)
+            {
                 return;
             }
         }
-        panic!("never reached second-batch open pull after retirement");
+        panic!("never reached mid-projection barrier after first batch commit");
     }
 
     fn run_mid_pull_append_control(routes: &Routes, cwd: &str, path: &Path, initial: &str) {

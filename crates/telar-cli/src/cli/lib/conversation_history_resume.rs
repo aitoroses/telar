@@ -1,38 +1,34 @@
+#[path = "conversation_history_rebuild.rs"]
+mod rebuild;
 use super::attach_transcript::RangeRead;
 use super::conversation_auth::Binding;
 use super::conversation_budget::TurnBudget;
-use super::conversation_history_batch::{
-    DeferredSuffix, OpenRetire, ResumeWindow, all_retired_replaced, assemble_resume_page,
-    compute_seed_orders, fold_compact_items_filtered, fold_item_ids, read_or_take_deferred,
-    resume_suffix_limits, validate_fold_item_ids,
-};
-use super::conversation_history_compact::{
-    CompactHistoryItem, CompactItemId, fold_one_compact_item, validate_fold_compact_items,
-};
+use super::conversation_history_batch::{assemble_resume_page, resume_suffix_limits};
 use super::conversation_history_index::{
-    ChunkStep, HASH_CHUNK_BYTES, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, PAGE_BYTES,
-    PageEnd, VerifyOutcome, VerifyPass, digest_hex, hash_update,
+    HASH_CHUNK_BYTES, HistoryMetrics, MAX_BYTES, PAGE_BYTES, PageEnd, VerifyOutcome, VerifyPass,
+    digest_hex, hash_update,
 };
-use super::conversation_history_reduce::{ChunkReducerPass, ReduceStep, ReducedChunk};
 use super::conversation_history_state::{
     IncompleteRecheck, IncompleteWitness, MAX_LOG, PrefixCheck, RebuildMode, ResumeStep, SeedPhase,
     StampCheck, Stream, StreamPhase,
 };
 use super::conversation_item_encoder::{ItemEncodeStep, ItemFrameEncoder};
 use super::conversation_lifecycle::StreamOwner;
-#[cfg(test)]
-use super::conversation_live_ledger::live_ledger;
 use super::conversation_page_writer::{
-    EnvelopeBuilder, EnvelopeStep, FrameSink, SnapshotEnvelope, encode_delta, take_item_encoder,
+    EnvelopeBuilder, EnvelopeStep, FrameSink, SnapshotEnvelope, encode_delta_from_source,
 };
+use super::conversation_range_delta::{ChangeRef, ReducedRangeChunk};
+use super::conversation_range_reduce::{RangeReduceStep, RangeReducerPass};
+use super::conversation_source_view::{SourceErr, SourceView};
+use super::conversation_stream_reader::{DeferredRangeSuffix, StreamFileCursor};
 use super::conversation_wire_frame::WireFrame;
 use super::runner_impl::InstallationWorld;
 use core::mem;
 use core::task::Poll;
+pub(super) use rebuild::{start_rebuild_for_tail, step_rebuild_for_tail};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 use telar_powers::files::FileStamp;
 
 pub(super) struct ResumeState {
@@ -44,11 +40,7 @@ pub(super) struct ResumeState {
     pub(super) rebuild: RebuildMode,
     pub(super) prefix: PrefixCheck,
     pub(super) verify_hasher: Sha256,
-    pub(super) staged_index: HistoryIndex,
-    pub(super) staged_items: Vec<Arc<CompactHistoryItem>>,
-    pub(super) seed_orders: BTreeSet<usize>,
-    pub(super) retired_orders: BTreeSet<usize>,
-    pub(super) staged_log: VecDeque<(CompactItemId, usize)>,
+    pub(super) staged_log: VecDeque<u32>,
     pub(super) staged_sent: u64,
     pub(super) delta_encoded: BTreeMap<usize, WireFrame>,
     pub(super) delta_total_bytes: usize,
@@ -61,9 +53,8 @@ pub(super) struct ResumeState {
     pub(super) seed_phase: SeedPhase,
     pub(super) validated_stamp: FileStamp,
     pub(super) verify: Option<VerifyPass>,
-    pub(super) spill: Option<LineSpill>,
-    pub(super) deferred: Option<Box<DeferredSuffix>>,
-    pub(super) pending_reduce: Option<ChunkReducerPass>,
+    pub(super) deferred: Option<Box<DeferredRangeSuffix>>,
+    pub(super) pending_reduce: Option<RangeReducerPass>,
     pub(super) incomplete: Option<IncompleteWitness>,
 }
 
@@ -71,11 +62,8 @@ pub(super) struct RebuildState {
     pub(super) scan_offset: u64,
     pub(super) target_prefix: u64,
     pub(super) verify_hasher: Sha256,
-    pub(super) staged_index: HistoryIndex,
-    pub(super) staged_item_ids: Vec<CompactItemId>,
-    pub(super) spill: Option<LineSpill>,
-    pub(super) deferred: Option<Box<DeferredSuffix>>,
-    pub(super) pending_reduce: Option<ChunkReducerPass>,
+    pub(super) deferred: Option<Box<DeferredRangeSuffix>>,
+    pub(super) pending_reduce: Option<RangeReducerPass>,
 }
 
 pub(super) fn begin_resume(
@@ -96,6 +84,8 @@ pub(super) fn begin_resume(
         return false;
     }
     let env_builder = EnvelopeBuilder::new(binding, request, &s.epoch);
+    s.index.clear_metadata();
+    s.source_cache.clear();
     s.watch = Some(watch);
     s.phase = StreamPhase::Resuming(build_resume_state(s, owner, from_off, stamp, env_builder));
     true
@@ -132,10 +122,6 @@ fn build_resume_state(
         rebuild,
         prefix,
         verify_hasher: Sha256::new(),
-        staged_index: HistoryIndex::default(),
-        staged_items: Vec::new(),
-        seed_orders: compute_seed_orders(&s.log, s.sent, from_off),
-        retired_orders: BTreeSet::new(),
         staged_log: s.log.clone(),
         staged_sent: s.sent,
         delta_encoded: BTreeMap::new(),
@@ -149,7 +135,6 @@ fn build_resume_state(
         seed_phase,
         validated_stamp: stamp,
         verify: None,
-        spill: None,
         deferred: None,
         pending_reduce: None,
         incomplete: None,
@@ -243,7 +228,7 @@ fn step_resume_seed_phase(
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     touched: u64,
 ) -> ResumeStep {
-    match step_seed_prior_delta(&mut r, budget, metrics) {
+    match step_seed_prior_delta(s, &mut r, budget, metrics) {
         SeedStep::More => {
             s.phase = StreamPhase::Resuming(r);
             ResumeStep::Pending
@@ -263,7 +248,7 @@ fn step_resume_suffix_encode_phase(
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     touched: u64,
 ) -> ResumeStep {
-    match step_encode_queue(&mut r, QueueKind::Suffix, budget, metrics) {
+    match step_encode_queue(s, &mut r, QueueKind::Suffix, budget, metrics) {
         SeedStep::More => {
             s.phase = StreamPhase::Resuming(r);
             ResumeStep::Pending
@@ -315,7 +300,7 @@ enum QueueKind {
 }
 
 fn reconcile_resume_stamp(
-    s: &Stream,
+    s: &mut Stream,
     r: &mut ResumeState,
     budget: &mut TurnBudget,
     metrics: &mut HistoryMetrics,
@@ -329,6 +314,7 @@ fn reconcile_resume_stamp(
             }
             VerifyOutcome::Verified(ok) => {
                 r.validated_stamp = ok;
+                s.source_cache.reset_for_stamp(ok);
                 r.high_water = r.high_water.min(ok.size());
                 StampCheck::Pending
             }
@@ -344,14 +330,11 @@ fn reconcile_resume_stamp(
     if cur == r.validated_stamp {
         return StampCheck::Clean;
     }
-    if !r.retired_orders.is_empty() {
-        return StampCheck::Failed;
-    }
-    r.spill = None;
     r.deferred = None;
     r.pending_reduce = None;
     if r.scan_offset == 0 {
         r.validated_stamp = cur;
+        s.source_cache.reset_for_stamp(cur);
         r.high_water = r.high_water.min(cur.size());
         return StampCheck::Clean;
     }
@@ -364,6 +347,7 @@ fn reconcile_resume_stamp(
         }
         VerifyOutcome::Verified(ok) => {
             r.validated_stamp = ok;
+            s.source_cache.reset_for_stamp(ok);
             r.high_water = r.high_water.min(ok.size());
             StampCheck::Pending
         }
@@ -413,10 +397,10 @@ fn step_resume_hash_chunk(
 }
 
 fn step_resume_prefix_reduce(
-    s: &Stream,
+    s: &mut Stream,
     r: &mut ResumeState,
     world: &mut InstallationWorld,
-    mut pass: ChunkReducerPass,
+    mut pass: RangeReducerPass,
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> Option<bool> {
     let route_meta = (
@@ -424,48 +408,55 @@ fn step_resume_prefix_reduce(
         s.route.session.as_str(),
         s.route.cwd.as_str(),
     );
-    let open_retire = OpenRetire {
-        text_bytes: None,
-        window: None,
-        items: &mut r.staged_items,
-        retired: &mut r.retired_orders,
-    };
-    match pass.step_open(
+    match pass.step(
         world,
         route_meta,
-        (&r.staged_index, open_retire),
+        (&s.at, &mut s.source_cache, &s.index),
         (budget, metrics),
     ) {
-        ReduceStep::Pending => {
+        RangeReduceStep::Pending => {
             r.pending_reduce = Some(pass);
             Some(true)
         }
-        ReduceStep::Done(red) => {
-            if !all_retired_replaced(&r.retired_orders, &red.changes) {
-                return None;
-            }
-            validate_fold_compact_items(&r.staged_items, &red.changes)?;
-            let (cl, changes) = red.commit_index(&mut r.staged_index)?;
-            fold_compact_items_filtered(
-                &mut r.staged_items,
-                changes,
-                &r.seed_orders,
-                &mut r.staged_index.interner,
-            )?;
-            r.retired_orders.clear();
-            #[cfg(test)]
-            live_ledger::finish_commit_items(&r.staged_items, &[]);
-            r.verify_hasher = cl.new_hasher;
-            r.scan_offset = cl.new_end;
-            r.deferred = cl.deferred;
+        RangeReduceStep::StampChanged(stamp) => match handle_resume_stamp_change(s, r, stamp) {
+            SuffixStep::More => Some(true),
+            SuffixStep::Done | SuffixStep::Overflow | SuffixStep::Failed => None,
+        },
+        RangeReduceStep::Done(red) => {
+            let mut view = SourceView::file(
+                &s.at,
+                r.validated_stamp,
+                &mut s.source_cache,
+                budget,
+                metrics,
+            );
+            let (meta, _) = match red.resume_index(&mut s.index, &mut view, Some(&mut pass)) {
+                Ok(pair) => pair,
+                Err(SourceErr::StampChanged(stamp)) => {
+                    return match handle_resume_stamp_change(s, r, stamp) {
+                        SuffixStep::More => Some(true),
+                        SuffixStep::Done | SuffixStep::Overflow | SuffixStep::Failed => None,
+                    };
+                }
+                Err(SourceErr::Budget) => {
+                    r.pending_reduce = Some(pass);
+                    return Some(true);
+                }
+                Err(SourceErr::Invalid) => return None,
+            };
+            r.verify_hasher = meta.new_hasher;
+            r.scan_offset = meta.new_end;
+            r.deferred = meta.deferred;
             Some(r.deferred.is_some())
         }
-        ReduceStep::CapacityExceeded | ReduceStep::Failed => None,
+        RangeReduceStep::Incomplete { .. }
+        | RangeReduceStep::CapacityExceeded
+        | RangeReduceStep::Failed => None,
     }
 }
 
 fn read_resume_prefix_rebuild(
-    s: &Stream,
+    s: &mut Stream,
     r: &mut ResumeState,
     world: &mut InstallationWorld,
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
@@ -473,33 +464,29 @@ fn read_resume_prefix_rebuild(
     if let Some(pass) = r.pending_reduce.take() {
         return step_resume_prefix_reduce(s, r, world, pass, (budget, metrics));
     }
-    match read_or_take_deferred(
-        &s.at,
-        (s.file_id, r.validated_stamp),
-        (r.scan_offset, r.target_prefix),
-        (&mut r.deferred, &mut r.spill, &r.verify_hasher),
-        (budget, metrics),
-    ) {
-        ChunkStep::BudgetExhausted | ChunkStep::Spilled => Some(true),
-        ChunkStep::StampChanged(stamp) => match handle_resume_stamp_change(s, r, stamp) {
-            SuffixStep::More => Some(true),
-            SuffixStep::Done | SuffixStep::Overflow | SuffixStep::Failed => None,
-        },
-        ChunkStep::Lines(cl) => {
-            let pass = ChunkReducerPass::new(
-                *cl,
-                &r.staged_index,
-                (r.owner.0, s.seat.clone()),
-                s.stages.clone(),
-            );
-            step_resume_prefix_reduce(s, r, world, pass, (budget, metrics))
-        }
-        ChunkStep::Incomplete { .. } | ChunkStep::Invalid => None,
-    }
+    let cursor = if let Some(def) = r.deferred.take()
+        && def.matches(r.validated_stamp, r.scan_offset)
+    {
+        StreamFileCursor::from_deferred(s.file_id, def)
+    } else {
+        StreamFileCursor::new(
+            s.file_id,
+            r.validated_stamp,
+            (r.scan_offset, r.target_prefix),
+            &r.verify_hasher,
+        )
+    };
+    let pass = RangeReducerPass::new(
+        cursor,
+        &s.index,
+        (r.owner.0, s.seat.clone()),
+        s.stages.clone(),
+    );
+    step_resume_prefix_reduce(s, r, world, pass, (budget, metrics))
 }
 
 fn step_resume_prefix(
-    s: &Stream,
+    s: &mut Stream,
     r: &mut ResumeState,
     world: &mut InstallationWorld,
     budget: &mut TurnBudget,
@@ -570,14 +557,67 @@ fn prepare_seed_queue(r: &mut ResumeState) -> bool {
         .staged_log
         .iter()
         .skip(skip)
-        .map(|(_, ord)| *ord)
+        .filter_map(|&ord| usize::try_from(ord).ok())
         .collect();
     r.seed_queue = orders.into_iter().collect();
     r.seed_phase = SeedPhase::Draining;
     true
 }
 
+fn resume_changed(s: &mut Stream, r: &mut ResumeState, stamp: FileStamp) -> SeedStep {
+    match handle_resume_stamp_change(s, r, stamp) {
+        SuffixStep::More => SeedStep::More,
+        SuffixStep::Done | SuffixStep::Overflow | SuffixStep::Failed => SeedStep::Failed,
+    }
+}
+fn next_encoder(
+    s: &mut Stream,
+    r: &mut ResumeState,
+    kind: QueueKind,
+    (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
+) -> Result<(usize, ItemFrameEncoder), SeedStep> {
+    let next_ord = match kind {
+        QueueKind::Seed => r.seed_queue.pop_front(),
+        QueueKind::Suffix => r.suffix_encode_queue.pop_front(),
+    };
+    let Some(ord) = next_ord else {
+        return Err(SeedStep::Done);
+    };
+    let max_len = max_item_room(r, ord);
+    let mut view = SourceView::file(
+        &s.at,
+        r.validated_stamp,
+        &mut s.source_cache,
+        budget,
+        metrics,
+    );
+    let (meta, raw_start, raw_len) = match s.index.item_descriptor(&mut view, ord) {
+        Ok(Some(d)) => d,
+        Ok(None) | Err(SourceErr::Invalid) => return Err(SeedStep::Failed),
+        Err(SourceErr::Budget) => {
+            match kind {
+                QueueKind::Seed => r.seed_queue.push_front(ord),
+                QueueKind::Suffix => r.suffix_encode_queue.push_front(ord),
+            }
+            return Err(SeedStep::More);
+        }
+        Err(SourceErr::StampChanged(stamp)) => {
+            match kind {
+                QueueKind::Seed => r.seed_queue.push_front(ord),
+                QueueKind::Suffix => r.suffix_encode_queue.push_front(ord),
+            }
+            return Err(resume_changed(s, r, stamp));
+        }
+    };
+    #[cfg(test)]
+    if matches!(kind, QueueKind::Suffix) {
+        metrics.suffix_pulls = metrics.suffix_pulls.saturating_add(1);
+    }
+    let encoder = ItemFrameEncoder::new_from_range(&meta, (raw_start, raw_len), max_len, None);
+    Ok((ord, encoder))
+}
 fn step_encode_queue(
+    s: &mut Stream,
     r: &mut ResumeState,
     kind: QueueKind,
     budget: &mut TurnBudget,
@@ -585,26 +625,29 @@ fn step_encode_queue(
 ) -> SeedStep {
     loop {
         if r.active_encode.is_none() {
-            let next_ord = match kind {
-                QueueKind::Seed => r.seed_queue.pop_front(),
-                QueueKind::Suffix => r.suffix_encode_queue.pop_front(),
-            };
-            let Some(ord) = next_ord else {
-                return SeedStep::Done;
-            };
-            let max_len = max_item_room(r, ord);
-            let Some(encoder) = take_item_encoder(&mut r.staged_items, ord, max_len, None) else {
-                return SeedStep::Failed;
-            };
-            r.active_encode = Some((ord, encoder));
+            match next_encoder(s, r, kind, (budget, metrics)) {
+                Ok(pair) => r.active_encode = Some(pair),
+                Err(step) => return step,
+            }
         }
         let Some((ord, mut writer)) = r.active_encode.take() else {
             return SeedStep::Failed;
         };
-        match encode_delta(&mut writer, r.delta_total_bytes, budget, metrics) {
+        let mut view = SourceView::file(
+            &s.at,
+            r.validated_stamp,
+            &mut s.source_cache,
+            budget,
+            metrics,
+        );
+        match encode_delta_from_source(&mut writer, r.delta_total_bytes, &mut view) {
             ItemEncodeStep::Pending => {
                 r.active_encode = Some((ord, writer));
                 return SeedStep::More;
+            }
+            ItemEncodeStep::StampChanged(stamp) => {
+                r.active_encode = Some((ord, writer));
+                return resume_changed(s, r, stamp);
             }
             ItemEncodeStep::Overflow | ItemEncodeStep::SoftLimit => return SeedStep::Overflow,
             ItemEncodeStep::Done(encoded) => {
@@ -617,6 +660,7 @@ fn step_encode_queue(
 }
 
 fn step_seed_prior_delta(
+    s: &mut Stream,
     r: &mut ResumeState,
     budget: &mut TurnBudget,
     metrics: &mut HistoryMetrics,
@@ -624,24 +668,23 @@ fn step_seed_prior_delta(
     if r.seed_phase == SeedPhase::Pending && !prepare_seed_queue(r) {
         return SeedStep::Failed;
     }
-    let step = step_encode_queue(r, QueueKind::Seed, budget, metrics);
+    let step = step_encode_queue(s, r, QueueKind::Seed, budget, metrics);
     if matches!(step, SeedStep::Done) {
         r.seed_phase = SeedPhase::Done;
     }
     step
 }
 
-fn ingest_suffix_changes(r: &mut ResumeState, changes: Vec<CompactHistoryItem>) -> Option<bool> {
+fn ingest_suffix_changes(r: &mut ResumeState, changes: &[ChangeRef]) -> Option<bool> {
     let max_log_u64 = u64::try_from(MAX_LOG).unwrap_or(u64::MAX);
     let mut replaced = BTreeSet::new();
-    for item in changes {
-        let shared = item.re_intern_id(&mut r.staged_index.interner);
-        let id = shared.id.clone();
-        let order = fold_one_compact_item(&mut r.staged_items, shared)?;
+    for ch in changes {
+        let ord_u32 = u32::try_from(ch.order).ok()?;
+        let order = usize::try_from(ch.order).ok()?;
         r.staged_sent = r.staged_sent.saturating_add(1);
-        r.staged_log.push_back((id, order));
+        r.staged_log.push_back(ord_u32);
         if r.staged_log.len() > MAX_LOG {
-            drop(r.staged_log.pop_front());
+            let _ = r.staged_log.pop_front();
         }
         if r.staged_sent.saturating_sub(r.from_off) > max_log_u64 {
             return Some(false);
@@ -656,51 +699,51 @@ fn ingest_suffix_changes(r: &mut ResumeState, changes: Vec<CompactHistoryItem>) 
 }
 
 fn commit_resume_suffix_reduced(
+    s: &mut Stream,
     r: &mut ResumeState,
-    red: ReducedChunk,
+    red: ReducedRangeChunk,
+    mut pass: RangeReducerPass,
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> SuffixStep {
-    if !all_retired_replaced(&r.retired_orders, &red.changes)
-        || validate_fold_compact_items(&r.staged_items, &red.changes).is_none()
-    {
-        #[cfg(test)]
-        live_ledger::clear_owner(live_ledger::OwnerTag::PullChanges);
-        return SuffixStep::Failed;
-    }
     let max_log_u64 = u64::try_from(MAX_LOG).unwrap_or(u64::MAX);
-    let add = u64::try_from(red.changes.len()).unwrap_or(u64::MAX);
+    let add = u64::try_from(red.change_refs.len()).unwrap_or(u64::MAX);
     if r.staged_sent.saturating_add(add).saturating_sub(r.from_off) > max_log_u64 {
-        #[cfg(test)]
-        live_ledger::clear_owner(live_ledger::OwnerTag::PullChanges);
         return SuffixStep::Overflow;
     }
-    let Some((cl, changes)) = red.commit_index(&mut r.staged_index) else {
-        #[cfg(test)]
-        live_ledger::clear_owner(live_ledger::OwnerTag::PullChanges);
-        return SuffixStep::Failed;
+    let mut view = SourceView::file(
+        &s.at,
+        r.validated_stamp,
+        &mut s.source_cache,
+        budget,
+        metrics,
+    );
+    let (meta, changes) = match red.resume_index(&mut s.index, &mut view, Some(&mut pass)) {
+        Ok(pair) => pair,
+        Err(SourceErr::StampChanged(stamp)) => return handle_resume_stamp_change(s, r, stamp),
+        Err(SourceErr::Budget) => {
+            r.pending_reduce = Some(pass);
+            return SuffixStep::More;
+        }
+        Err(SourceErr::Invalid) => return SuffixStep::Failed,
     };
-    let ingested = ingest_suffix_changes(r, changes);
-    #[cfg(test)]
-    live_ledger::finish_commit_items(&r.staged_items, &[]);
-    match ingested {
+    match ingest_suffix_changes(r, &changes) {
         Some(true) => {}
         Some(false) => return SuffixStep::Overflow,
         None => return SuffixStep::Failed,
     }
-    r.retired_orders.clear();
-    r.verify_hasher = cl.new_hasher;
-    r.scan_offset = cl.new_end;
-    r.deferred = cl.deferred;
-    r.incomplete = cl.trailing_incomplete.map(|end| IncompleteWitness {
+    r.verify_hasher = meta.new_hasher;
+    r.scan_offset = meta.new_end;
+    r.deferred = meta.deferred;
+    r.incomplete = meta.trailing_incomplete.map(|end| IncompleteWitness {
         end,
-        stamp: cl.stamp,
+        stamp: meta.stamp,
     });
-    match step_encode_queue(r, QueueKind::Suffix, budget, metrics) {
+    match step_encode_queue(s, r, QueueKind::Suffix, budget, metrics) {
         SeedStep::More => SuffixStep::More,
         SeedStep::Overflow => SuffixStep::Overflow,
         SeedStep::Failed => SuffixStep::Failed,
         SeedStep::Done => {
-            if cl.has_more_before_limit || r.deferred.is_some() {
+            if meta.has_more_before_limit || r.deferred.is_some() {
                 SuffixStep::More
             } else {
                 SuffixStep::Done
@@ -710,10 +753,10 @@ fn commit_resume_suffix_reduced(
 }
 
 fn step_resume_suffix_reduce(
-    s: &Stream,
+    s: &mut Stream,
     r: &mut ResumeState,
     world: &mut InstallationWorld,
-    mut pass: ChunkReducerPass,
+    mut pass: RangeReducerPass,
     (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
 ) -> SuffixStep {
     let route_meta = (
@@ -721,49 +764,30 @@ fn step_resume_suffix_reduce(
         s.route.session.as_str(),
         s.route.cwd.as_str(),
     );
-    let Some(frame) = r.env.as_ref() else {
-        return SuffixStep::Failed;
-    };
-    let open_retire = OpenRetire {
-        text_bytes: None,
-        window: Some(ResumeWindow {
-            previous: &r.delta_encoded,
-            sent: r.staged_sent,
-            frame,
-        }),
-        items: &mut r.staged_items,
-        retired: &mut r.retired_orders,
-    };
-    #[cfg(test)]
-    let before = metrics.pull_calls;
-    let step = pass.step_open(
+    match pass.step(
         world,
         route_meta,
-        (&r.staged_index, open_retire),
+        (&s.at, &mut s.source_cache, &s.index),
         (budget, metrics),
-    );
-    #[cfg(test)]
-    {
-        metrics.suffix_pulls = metrics
-            .suffix_pulls
-            .saturating_add(metrics.pull_calls.saturating_sub(before));
-    }
-    match step {
-        ReduceStep::Pending => {
+    ) {
+        RangeReduceStep::Pending => {
             r.pending_reduce = Some(pass);
             SuffixStep::More
         }
-        ReduceStep::Done(red) => commit_resume_suffix_reduced(r, *red, (budget, metrics)),
-        ReduceStep::CapacityExceeded => SuffixStep::Overflow,
-        ReduceStep::Failed => SuffixStep::Failed,
+        RangeReduceStep::Done(red) => {
+            commit_resume_suffix_reduced(s, r, *red, pass, (budget, metrics))
+        }
+        RangeReduceStep::StampChanged(stamp) => handle_resume_stamp_change(s, r, stamp),
+        RangeReduceStep::Incomplete { end, stamp } => {
+            r.incomplete = Some(IncompleteWitness { end, stamp });
+            SuffixStep::Done
+        }
+        RangeReduceStep::CapacityExceeded => SuffixStep::Overflow,
+        RangeReduceStep::Failed => SuffixStep::Failed,
     }
 }
 
-fn handle_resume_stamp_change(s: &Stream, r: &mut ResumeState, stamp: FileStamp) -> SuffixStep {
-    if !r.retired_orders.is_empty() {
-        return SuffixStep::Failed;
-    }
-    r.spill = None;
+fn handle_resume_stamp_change(s: &mut Stream, r: &mut ResumeState, stamp: FileStamp) -> SuffixStep {
     r.deferred = None;
     r.pending_reduce = None;
     if stamp.id() != s.file_id || stamp.size() < r.scan_offset || stamp.size() > MAX_BYTES {
@@ -773,13 +797,14 @@ fn handle_resume_stamp_change(s: &Stream, r: &mut ResumeState, stamp: FileStamp)
         r.verify = Some(VerifyPass::new(stamp, r.scan_offset));
     } else {
         r.validated_stamp = stamp;
+        s.source_cache.reset_for_stamp(stamp);
         r.high_water = r.high_water.min(stamp.size());
     }
     SuffixStep::More
 }
 
 fn step_resume_suffix(
-    s: &Stream,
+    s: &mut Stream,
     r: &mut ResumeState,
     world: &mut InstallationWorld,
     budget: &mut TurnBudget,
@@ -788,34 +813,26 @@ fn step_resume_suffix(
     if let Some(pass) = r.pending_reduce.take() {
         return step_resume_suffix_reduce(s, r, world, pass, (budget, metrics));
     }
-    match read_or_take_deferred(
-        &s.at,
-        (s.file_id, r.validated_stamp),
-        (r.scan_offset, r.high_water),
-        (&mut r.deferred, &mut r.spill, &r.verify_hasher),
-        (budget, metrics),
-    ) {
-        ChunkStep::BudgetExhausted | ChunkStep::Spilled => SuffixStep::More,
-        ChunkStep::StampChanged(stamp) => handle_resume_stamp_change(s, r, stamp),
-        ChunkStep::Incomplete { end, stamp } => {
-            r.incomplete = Some(IncompleteWitness { end, stamp });
-            SuffixStep::Done
-        }
-        ChunkStep::Lines(cl) => {
-            if cl.stamp != r.validated_stamp {
-                return handle_resume_stamp_change(s, r, cl.stamp);
-            }
-            let pass = ChunkReducerPass::new(
-                *cl,
-                &r.staged_index,
-                (r.owner.0, s.seat.clone()),
-                s.stages.clone(),
-            )
-            .with_limits(resume_suffix_limits(r));
-            step_resume_suffix_reduce(s, r, world, pass, (budget, metrics))
-        }
-        ChunkStep::Invalid => SuffixStep::Failed,
-    }
+    let cursor = if let Some(def) = r.deferred.take()
+        && def.matches(r.validated_stamp, r.scan_offset)
+    {
+        StreamFileCursor::from_deferred(s.file_id, def)
+    } else {
+        StreamFileCursor::new(
+            s.file_id,
+            r.validated_stamp,
+            (r.scan_offset, r.high_water),
+            &r.verify_hasher,
+        )
+    };
+    let pass = RangeReducerPass::new(
+        cursor,
+        &s.index,
+        (r.owner.0, s.seat.clone()),
+        s.stages.clone(),
+    )
+    .with_limits(resume_suffix_limits(r));
+    step_resume_suffix_reduce(s, r, world, pass, (budget, metrics))
 }
 
 fn finish_resume(
@@ -841,10 +858,8 @@ fn finish_resume(
         }
         Some(Poll::Ready(page)) => page,
     };
-    s.index = r.staged_index;
     s.index_ready = r.rebuild == RebuildMode::RebuildIndex;
-    s.item_ids = r.staged_items.iter().map(|i| i.id.clone()).collect();
-    s.release_snapshot_bodies();
+    s.source_cache.clear();
     s.tail_deferred = None;
     s.log = r.staged_log;
     s.sent = r.staged_sent;
@@ -859,140 +874,4 @@ fn finish_resume(
     s.touched = touched;
     s.phase = StreamPhase::Live;
     ResumeStep::Ready(page)
-}
-
-pub(super) fn start_rebuild_for_tail(s: &mut Stream) {
-    if s.committed_end == 0 {
-        s.index_ready = true;
-        return;
-    }
-    s.phase = StreamPhase::Rebuilding(Box::new(RebuildState {
-        scan_offset: 0,
-        target_prefix: s.committed_end,
-        verify_hasher: Sha256::new(),
-        staged_index: HistoryIndex::default(),
-        staged_item_ids: Vec::new(),
-        spill: None,
-        deferred: None,
-        pending_reduce: None,
-    }));
-}
-
-fn step_rebuild_reduce(
-    s: &Stream,
-    rb: &mut RebuildState,
-    world: &mut InstallationWorld,
-    mut pass: ChunkReducerPass,
-    (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
-) -> Option<()> {
-    let route_meta = (
-        &s.route.profile,
-        s.route.session.as_str(),
-        s.route.cwd.as_str(),
-    );
-    match pass.step(world, route_meta, &rb.staged_index, (budget, metrics)) {
-        ReduceStep::Pending => {
-            rb.pending_reduce = Some(pass);
-            Some(())
-        }
-        ReduceStep::Done(red) => {
-            validate_fold_item_ids(&rb.staged_item_ids, &red.changes)?;
-            let (cl, changes) = red.commit_index(&mut rb.staged_index)?;
-            fold_item_ids(
-                &mut rb.staged_item_ids,
-                changes,
-                &mut rb.staged_index.interner,
-            )?;
-            #[cfg(test)]
-            live_ledger::finish_commit_items(&[], &rb.staged_item_ids);
-            rb.verify_hasher = cl.new_hasher;
-            rb.scan_offset = cl.new_end;
-            rb.deferred = cl.deferred;
-            Some(())
-        }
-        ReduceStep::CapacityExceeded | ReduceStep::Failed => None,
-    }
-}
-
-fn apply_rebuild_chunk(
-    s: &mut Stream,
-    rb: &mut RebuildState,
-    world: &mut InstallationWorld,
-    budget: &mut TurnBudget,
-    metrics: &mut HistoryMetrics,
-) -> Option<()> {
-    if let Some(pass) = rb.pending_reduce.take() {
-        return step_rebuild_reduce(s, rb, world, pass, (budget, metrics));
-    }
-    match read_or_take_deferred(
-        &s.at,
-        (s.file_id, s.validated_stamp),
-        (rb.scan_offset, rb.target_prefix),
-        (&mut rb.deferred, &mut rb.spill, &rb.verify_hasher),
-        (budget, metrics),
-    ) {
-        ChunkStep::BudgetExhausted | ChunkStep::Spilled => Some(()),
-        ChunkStep::StampChanged(stamp) => {
-            rb.spill = None;
-            rb.deferred = None;
-            rb.pending_reduce = None;
-            if stamp.id() != s.file_id || stamp.size() < s.committed_end || stamp.size() > MAX_BYTES
-            {
-                return None;
-            }
-            let _ = s.take_dirty();
-            s.prefix_verify = Some(VerifyPass::new(stamp, s.committed_end));
-            Some(())
-        }
-        ChunkStep::Lines(cl) => {
-            let owner_id = s.owner.map_or(0, |id| id.0);
-            let pass = ChunkReducerPass::new(
-                *cl,
-                &rb.staged_index,
-                (owner_id, s.seat.clone()),
-                s.stages.clone(),
-            );
-            step_rebuild_reduce(s, rb, world, pass, (budget, metrics))
-        }
-        ChunkStep::Incomplete { .. } | ChunkStep::Invalid => None,
-    }
-}
-
-pub(super) fn step_rebuild_for_tail(
-    s: &mut Stream,
-    world: &mut InstallationWorld,
-    budget: &mut TurnBudget,
-    metrics: &mut HistoryMetrics,
-) -> Option<()> {
-    let StreamPhase::Rebuilding(mut rb) = mem::replace(&mut s.phase, StreamPhase::Live) else {
-        return Some(());
-    };
-    let cur = s.at.stamp()?;
-    if cur.id() != s.file_id || cur.size() < s.committed_end || cur.size() > MAX_BYTES {
-        return None;
-    }
-    if cur != s.validated_stamp && s.committed_end > 0 {
-        rb.spill = None;
-        rb.deferred = None;
-        rb.pending_reduce = None;
-        s.phase = StreamPhase::Rebuilding(rb);
-        match s.verify_prefix_cut(cur, budget, metrics) {
-            VerifyOutcome::Pending | VerifyOutcome::Verified(_) => return Some(()),
-            VerifyOutcome::Failed => return None,
-        }
-    }
-    apply_rebuild_chunk(s, &mut rb, world, budget, metrics)?;
-    if rb.deferred.is_some() || rb.scan_offset < rb.target_prefix {
-        s.phase = StreamPhase::Rebuilding(rb);
-        return Some(());
-    }
-    if digest_hex(&rb.verify_hasher) != s.prefix_digest {
-        return None;
-    }
-    s.index = rb.staged_index;
-    s.item_ids = rb.staged_item_ids;
-    s.release_snapshot_bodies();
-    s.index_ready = true;
-    s.phase = StreamPhase::Live;
-    Some(())
 }

@@ -1,16 +1,13 @@
-use super::conversation_history_batch::{DeferredSuffix, PinnedPool, StageInputs};
-use super::conversation_history_compact::{CompactHistoryItem, CompactItemDelta, CompactItemRef};
-use super::conversation_history_index::{HistoryIndex, ItemDelta, LineSpill};
-use super::conversation_history_reduce::ChunkReducerPass;
-use super::conversation_history_stage::{
-    AccumDelta, PullItemBuilder, ReduceDelta, ReducedChunk, json_value_utf8_bytes,
-};
+use super::conversation_history_batch::PinnedPool;
+use super::conversation_history_compact::CompactHistoryItem;
+use super::conversation_history_index::HistoryIndex;
 use super::conversation_history_state::{Stream, StreamPhase};
 use super::conversation_page_writer::{EnvelopeBuilder, FrameSink, PageBuilder, SnapshotEnvelope};
+use super::conversation_range_delta::PendingRevision;
+use super::conversation_range_reduce::RangeReducerPass;
+use super::conversation_stream_reader::DeferredRangeSuffix;
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::sync::Arc;
-use telar_powers::files::FileStamp;
 
 pub(super) struct ArcByteTracker {
     seen: BTreeSet<usize>,
@@ -43,38 +40,7 @@ impl ArcByteTracker {
     }
 
     pub(super) fn add_index(&mut self, index: &HistoryIndex) {
-        for s in index.interner.iter() {
-            self.add_str(s);
-        }
-        for s in &index.seen {
-            self.add_raw(s.len());
-        }
-        for (k, v) in &index.aliases {
-            self.add_raw(k.len().saturating_add(v.len()));
-        }
-        for (k, m) in &index.items {
-            self.add_str(k.anchor_arc());
-            self.add_str(&m.owner);
-            self.add_raw(m.hash.len().saturating_add(16));
-        }
-    }
-
-    pub(super) fn add_reduced_chunk(&mut self, red: &ReducedChunk) {
-        for s in &red.str_pool {
-            self.add_str(s);
-        }
-        for s in red.pinned.strings() {
-            self.add_str(s);
-        }
-        self.add_raw(delta_retained_bytes(
-            &red.seen_delta,
-            &red.alias_delta,
-            &red.item_delta_compact,
-            &red.item_delta,
-        ));
-        for item in &red.changes {
-            self.add_item(item);
-        }
+        self.add_raw(index.allocated_bytes());
     }
 
     pub(super) const fn total(&self) -> usize {
@@ -82,99 +48,26 @@ impl ArcByteTracker {
     }
 }
 
-pub(super) fn str_slice_bytes(list: &[String]) -> usize {
-    list.iter().map(String::len).sum()
-}
-
-pub(super) fn arc_pool_bytes(list: &[Arc<str>]) -> usize {
-    let mut t = ArcByteTracker::new();
-    for s in list {
-        t.add_str(s);
-    }
-    t.total()
-}
-
-fn value_slice_bytes(list: &[Value]) -> usize {
-    list.iter().map(json_value_utf8_bytes).sum()
-}
-
-pub(super) const fn compact_refs_bytes(refs: &[CompactItemRef]) -> usize {
-    refs.len().saturating_mul(size_of::<CompactItemRef>())
-}
-
-pub(super) fn delta_retained_bytes(
-    seen: &[String],
-    aliases: &[(String, String)],
-    compact: &[CompactItemDelta],
-    legacy: &ItemDelta,
-) -> usize {
-    let seen_b = str_slice_bytes(seen);
-    let alias_b: usize = aliases
-        .iter()
-        .map(|(k, v)| k.len().saturating_add(v.len()))
-        .sum();
-    let compact_b: usize = compact
-        .iter()
-        .map(|d| d.hash.len().saturating_add(16))
-        .sum();
-    let legacy_b: usize = legacy
-        .iter()
-        .map(|(k, m)| {
-            k.len()
-                .saturating_add(m.hash.len())
-                .saturating_add(m.owner.len())
-        })
-        .sum();
-    seen_b
-        .saturating_add(alias_b)
-        .saturating_add(compact_b)
-        .saturating_add(legacy_b)
-}
-
-pub(super) fn pull_items_retained_bytes(
-    str_pool: &[Arc<str>],
-    items: &[Option<PullItemBuilder>],
-) -> usize {
-    let mut t = ArcByteTracker::new();
-    for s in str_pool {
-        t.add_str(s);
-    }
-    for b in items.iter().flatten() {
-        t.add_str(b.id.anchor_arc());
-        t.add_raw(b.text_bytes.saturating_add(32));
-    }
-    t.total()
-}
-
 fn spill_and_reduce_bytes(
-    spill: Option<&LineSpill>,
-    deferred: Option<&DeferredSuffix>,
-    reduce: Option<&ChunkReducerPass>,
+    deferred: Option<&DeferredRangeSuffix>,
+    reduce: Option<&RangeReducerPass>,
 ) -> usize {
-    spill
-        .map_or(0, LineSpill::retained_bytes)
-        .saturating_add(deferred.map_or(0, DeferredSuffix::retained_bytes))
-        .saturating_add(reduce.map_or(0, ChunkReducerPass::retained_bytes))
+    deferred
+        .map_or(0, DeferredRangeSuffix::retained_bytes)
+        .saturating_add(reduce.map_or(0, RangeReducerPass::retained_bytes))
 }
 
 fn phase_retained_bytes(phase: &StreamPhase) -> usize {
     match phase {
-        StreamPhase::Opening(o) => spill_and_reduce_bytes(
-            o.spill.as_ref(),
-            o.deferred.as_deref(),
-            o.pending_reduce.as_ref(),
-        )
-        .saturating_add(
-            o.page_builder
-                .as_ref()
-                .map_or(0, PageBuilder::retained_bytes),
-        ),
+        StreamPhase::Opening(o) => {
+            spill_and_reduce_bytes(o.deferred.as_deref(), o.pending_reduce.as_ref()).saturating_add(
+                o.page_builder
+                    .as_ref()
+                    .map_or(0, PageBuilder::retained_bytes),
+            )
+        }
         StreamPhase::Resuming(r) => {
-            let sp = spill_and_reduce_bytes(
-                r.spill.as_ref(),
-                r.deferred.as_deref(),
-                r.pending_reduce.as_ref(),
-            );
+            let sp = spill_and_reduce_bytes(r.deferred.as_deref(), r.pending_reduce.as_ref());
             let act = r
                 .active_encode
                 .as_ref()
@@ -189,53 +82,11 @@ fn phase_retained_bytes(phase: &StreamPhase) -> usize {
                 .saturating_add(act)
                 .saturating_add(env)
         }
-        StreamPhase::Rebuilding(rb) => spill_and_reduce_bytes(
-            rb.spill.as_ref(),
-            rb.deferred.as_deref(),
-            rb.pending_reduce.as_ref(),
-        ),
+        StreamPhase::Rebuilding(rb) => {
+            spill_and_reduce_bytes(rb.deferred.as_deref(), rb.pending_reduce.as_ref())
+        }
         StreamPhase::Live | StreamPhase::Detached => 0,
     }
-}
-
-pub(super) fn need_items_retained_bytes(
-    inputs: &StageInputs,
-    str_pool: &[Arc<str>],
-    item_refs: &[CompactItemRef],
-) -> usize {
-    str_slice_bytes(&inputs.seen)
-        .saturating_add(value_slice_bytes(&inputs.alias_handles))
-        .saturating_add(value_slice_bytes(&inputs.local_links))
-        .saturating_add(arc_pool_bytes(str_pool))
-        .saturating_add(compact_refs_bytes(item_refs))
-}
-
-pub(super) fn reducing_retained_bytes(
-    inputs: &StageInputs,
-    str_pool: &[Arc<str>],
-    item_refs: &[CompactItemRef],
-    delta: &AccumDelta,
-) -> usize {
-    need_items_retained_bytes(inputs, str_pool, item_refs).saturating_add(delta_retained_bytes(
-        &delta.seen_delta,
-        &delta.alias_delta,
-        &delta.item_delta_compact,
-        &delta.item_delta,
-    ))
-}
-
-pub(super) fn pulling_retained_bytes(
-    delta: &ReduceDelta,
-    str_pool: &[Arc<str>],
-    items: &[Option<PullItemBuilder>],
-) -> usize {
-    delta_retained_bytes(
-        &delta.seen_delta,
-        &delta.alias_delta,
-        &delta.item_delta_compact,
-        &delta.item_delta,
-    )
-    .saturating_add(pull_items_retained_bytes(str_pool, items))
 }
 
 impl Stream {
@@ -244,56 +95,38 @@ impl Stream {
             StreamPhase::Opening(o) => o
                 .pending_reduce
                 .as_ref()
-                .map_or(0, ChunkReducerPass::retained_bytes),
+                .map_or(0, RangeReducerPass::retained_bytes),
             StreamPhase::Resuming(r) => r
                 .pending_reduce
                 .as_ref()
-                .map_or(0, ChunkReducerPass::retained_bytes),
+                .map_or(0, RangeReducerPass::retained_bytes),
             StreamPhase::Rebuilding(rb) => rb
                 .pending_reduce
                 .as_ref()
-                .map_or(0, ChunkReducerPass::retained_bytes),
+                .map_or(0, RangeReducerPass::retained_bytes),
             StreamPhase::Live | StreamPhase::Detached => 0,
         };
         phase_r.saturating_add(
             self.tail_reduce
                 .as_ref()
-                .map_or(0, ChunkReducerPass::retained_bytes),
+                .map_or(0, RangeReducerPass::retained_bytes),
         )
     }
 
     pub(super) fn pending_retained_bytes(&self) -> usize {
-        let mut tracker = ArcByteTracker::new();
-        for (_, item) in &self.pending {
-            tracker.add_item(item);
-            tracker.add_raw(16);
-        }
-        tracker.total()
+        self.pending
+            .len()
+            .saturating_mul(size_of::<PendingRevision>())
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
         let mut tracker = ArcByteTracker::new();
         tracker.add_index(&self.index);
-        for item in &self.items {
-            tracker.add_item(item);
-        }
-        for id in &self.item_ids {
-            tracker.add_str(id.anchor_arc());
-            tracker.add_raw(16);
-        }
-        for (id, _) in &self.log {
-            tracker.add_str(id.anchor_arc());
-            tracker.add_raw(16);
-        }
-        for (_, item) in &self.pending {
-            tracker.add_item(item);
-            tracker.add_raw(16);
-        }
-        let spill_b = spill_and_reduce_bytes(
-            self.tail_spill.as_ref(),
-            self.tail_deferred.as_deref(),
-            self.tail_reduce.as_ref(),
-        );
+        tracker.add_raw(self.log.len().saturating_mul(size_of::<u32>()));
+        tracker.add_raw(self.pending_retained_bytes());
+        tracker.add_raw(self.source_cache.allocated_bytes());
+        let spill_b =
+            spill_and_reduce_bytes(self.tail_deferred.as_deref(), self.tail_reduce.as_ref());
         let page_b = self
             .page_builder
             .as_ref()
@@ -329,108 +162,99 @@ fn live_peak_ledger_transfers_pull_text_to_the_final_item() {
     );
 }
 
-fn multi_row_chunk_for_test(
-    rows: &[String],
-    stamp: FileStamp,
-) -> super::conversation_history_index::ChunkLines {
-    use sha2::{Digest, Sha256};
-    let mut bytes = Vec::new();
-    let mut line_ends = Vec::with_capacity(rows.len());
-    let mut line_hashers = Vec::with_capacity(rows.len());
-    let mut hasher = Sha256::new();
-    for row in rows {
-        bytes.extend_from_slice(row.as_bytes());
-        hasher.update(row.as_bytes());
-        line_ends.push(bytes.len());
-        line_hashers.push(hasher.clone());
-    }
-    let cut = bytes.len();
-    super::conversation_history_index::ChunkLines {
-        bytes: super::conversation_wire_frame::ChunkBuf::from_vec(bytes),
-        cut,
-        lines: u64::try_from(rows.len()).unwrap(),
-        stamp,
-        base_offset: 0,
-        new_end: u64::try_from(cut).unwrap(),
-        new_hasher: hasher,
-        line_ends,
-        line_hashers,
-        has_more_before_limit: false,
-        trailing_incomplete: None,
-        deferred: None,
-    }
-}
+#[cfg(test)]
+mod reject_helper {
+    use super::super::attach_transcript::Transcript;
+    use super::super::conversation_batch_split_test::tests::test_profile;
+    use super::super::conversation_budget::TurnBudget;
+    use super::super::conversation_history::NativeHistory;
+    use super::super::conversation_history_index::{HistoryIndex, HistoryMetrics};
+    use super::super::conversation_history_stage::{ReduceLimits, StageTracker};
+    use super::super::conversation_range_reduce::{RangeReduceStep, RangeReducerPass};
+    use super::super::conversation_source_view::SourceCache;
+    use super::super::conversation_stream_reader::{DeferredRangeSuffix, StreamFileCursor};
+    use std::{fs, path::Path};
+    use telar_powers::files::FileStamp;
 
-fn assert_repeated_order_header_and_fragment_enforcement() {
-    use super::conversation_history_stage::{
-        DoneHeaderCheck, PullItemBuilder, ReduceLimits, apply_pull_chunk, parse_done_header,
-    };
-    use serde_json::json;
-    let missing = json!({
-        "phase": "reduce", "done": true, "line": 1, "nextOrder": 1,
-        "seenDelta": [], "aliasDelta": {}, "itemDelta": {},
-        "changes": [], "changeCount": 1
-    });
-    assert!(matches!(
-        parse_done_header(&missing, (0, 0, 1), ReduceLimits::bounded(256, 120_000)),
-        DoneHeaderCheck::Invalid
-    ));
-    let mut slots: Vec<Option<PullItemBuilder>> = vec![None, None];
-    let mut pulled = 0_usize;
-    let pinned = PinnedPool::default();
-    let c0 = json!({"index":0,"id":"user:u-0:0","order":0,"revision":0,"role":"user","text":"a".repeat(70_000),"complete":true});
-    let c1 = json!({"index":1,"id":"user:u-1:0","order":1,"revision":1,"role":"user","text":"b".repeat(70_000),"complete":true});
-    assert!(apply_pull_chunk(&mut slots, c0, (&[], &pinned), (&mut pulled, 120_000)).is_some());
-    assert!(apply_pull_chunk(&mut slots, c1, (&[], &pinned), (&mut pulled, 120_000)).is_none());
-}
-
-fn assert_repeated_order_pre_pull_reject(
-    hist: &mut super::conversation_history::NativeHistory,
-    cwd: &str,
-    rows: &[String],
-    stamp: FileStamp,
-) {
-    use super::conversation_batch_split_test::tests::test_profile;
-    use super::conversation_budget::TurnBudget;
-    use super::conversation_history_index::{HistoryIndex, HistoryMetrics};
-    use super::conversation_history_reduce::{ChunkReducerPass, ReduceStep};
-    use super::conversation_history_stage::{ReduceLimits, StageTracker};
-    let world = hist.world_for_test_mut().unwrap();
-    let profile = test_profile();
-    let idx = HistoryIndex::default();
-    let mut pass = ChunkReducerPass::new(
-        multi_row_chunk_for_test(rows, stamp),
-        &idx,
-        (9, String::from("s-inc")),
-        StageTracker::new(),
-    )
-    .with_limits(ReduceLimits {
-        item_max_incoming_bytes: None,
-        ..ReduceLimits::bounded(256, 120_000)
-    });
-    let mut metrics = HistoryMetrics::default();
-    let mut exceeded = false;
-    for _ in 0..512 {
-        let mut tb = TurnBudget::fresh();
-        match pass.step(
-            world,
-            (&profile, "s-batch", cwd),
-            &idx,
-            (&mut tb, &mut metrics),
-        ) {
-            ReduceStep::Pending => {}
-            ReduceStep::CapacityExceeded => {
-                exceeded = true;
-                break;
-            }
-            ReduceStep::Done(_) | ReduceStep::Failed => {
-                panic!("200000 aggregate incoming bytes over 120000 limit must exceed before pull")
-            }
+    fn repeated_suffix(stamp: FileStamp, rows: &[String]) -> DeferredRangeSuffix {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        let mut end = 0_usize;
+        let mut line_ends = Vec::new();
+        let mut line_hashers = Vec::new();
+        for row in rows {
+            end = end.checked_add(row.len()).unwrap();
+            digest.update(row.as_bytes());
+            line_ends.push(end);
+            line_hashers.push(digest.clone());
+        }
+        assert_eq!(u64::try_from(end).unwrap(), stamp.size());
+        DeferredRangeSuffix {
+            stamp,
+            base_offset: 0,
+            end_offset: stamp.size(),
+            line_ends,
+            line_hashers,
+            has_more_before_limit: false,
+            trailing_incomplete: None,
         }
     }
-    assert!(exceeded);
-    assert_eq!(metrics.pull_calls, 0);
+    pub(super) fn assert_repeated_order_pre_pull_reject(
+        hist: &mut NativeHistory,
+        cwd: &str,
+        rows: &[String],
+    ) {
+        let path = Path::new(cwd).join("rep-reject.jsonl");
+        fs::write(&path, rows.concat()).unwrap();
+        let at = Transcript::locate(cwd, &path.display().to_string()).unwrap();
+        let stamp = at.stamp().unwrap();
+        let world = hist.world_for_test_mut().unwrap();
+        let profile = test_profile();
+        let idx = HistoryIndex::default();
+        let suffix = repeated_suffix(stamp, rows);
+        let cursor = StreamFileCursor::from_deferred(stamp.id(), Box::new(suffix));
+        let mut pass = RangeReducerPass::new(
+            cursor,
+            &idx,
+            (9, String::from("s-inc")),
+            StageTracker::new(),
+        )
+        .with_limits(ReduceLimits {
+            item_max_incoming_bytes: None,
+            ..ReduceLimits::bounded(256, 120_000)
+        });
+        let mut cache = SourceCache::new(4);
+        let mut metrics = HistoryMetrics::default();
+        let mut exceeded = false;
+        for _ in 0..512 {
+            let mut tb = TurnBudget::fresh();
+            match pass.step(
+                world,
+                (&profile, "s-batch", cwd),
+                (&at, &mut cache, &idx),
+                (&mut tb, &mut metrics),
+            ) {
+                RangeReduceStep::Pending => {}
+                RangeReduceStep::CapacityExceeded => {
+                    exceeded = true;
+                    break;
+                }
+                RangeReduceStep::Done(_)
+                | RangeReduceStep::StampChanged(_)
+                | RangeReduceStep::Incomplete { .. }
+                | RangeReduceStep::Failed => {
+                    panic!(
+                        "200000 aggregate incoming bytes over 120000 limit must exceed before pull"
+                    )
+                }
+            }
+        }
+        assert!(exceeded);
+        assert_eq!(metrics.pull_calls, 0);
+    }
 }
+#[cfg(test)]
+use reject_helper::assert_repeated_order_pre_pull_reject;
 
 fn heavy_tail_row_for_test(cwd: &str) -> String {
     use serde_json::{Value, json};
@@ -471,7 +295,7 @@ fn drain_live_until_committed(
         let mut tb = TurnBudget::fresh();
         let batch = hist.changes(b, owner, &mut tb).expect("live tail failed");
         let got = !batch.is_empty();
-        out.extend(batch.into_iter().map(|(_, item)| item));
+        out.extend(batch.into_iter().map(|(_, item)| item.to_value_for_test()));
         if !got && hist.stream_state_for_test(b).unwrap().committed_end >= target_end {
             break;
         }
@@ -490,7 +314,10 @@ fn take_first_live_batch(
         let mut tb = TurnBudget::fresh();
         let got = hist.changes(b, owner, &mut tb).unwrap();
         if !got.is_empty() {
-            return got.into_iter().map(|(_, item)| item).collect();
+            return got
+                .into_iter()
+                .map(|(_, item)| item.to_value_for_test())
+                .collect();
         }
     }
     Vec::new()
@@ -515,7 +342,6 @@ fn repeated_order_rows_for_test(cwd: &str) -> (Vec<String>, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::attach_transcript::Transcript;
     use super::super::conversation_auth::Binding;
     use super::super::conversation_batch_split_test::tests::{
         append_str, binding, blocks_row, collect_snapshot, direct_project, fold_by_order, route,
@@ -525,7 +351,6 @@ mod tests {
     use super::super::conversation_lifecycle::StreamOwner;
     use super::super::conversation_live_ledger::live_ledger;
     use super::{
-        assert_repeated_order_header_and_fragment_enforcement,
         assert_repeated_order_pre_pull_reject, drain_live_until_committed, heavy_tail_row_for_test,
         repeated_order_rows_for_test, take_first_live_batch,
     };
@@ -609,12 +434,7 @@ mod tests {
             fold_by_order(&fx.open_items, &streamed),
             direct_project(&mut fx.hist, &fx.cwd, &full)
         );
-        let stamp = Transcript::locate(&fx.cwd, &fx.path.display().to_string())
-            .unwrap()
-            .stamp()
-            .unwrap();
-        assert_repeated_order_header_and_fragment_enforcement();
-        assert_repeated_order_pre_pull_reject(&mut fx.hist, &fx.cwd, &repeats[..4], stamp);
+        assert_repeated_order_pre_pull_reject(&mut fx.hist, &fx.cwd, &repeats[..4]);
     }
 }
 
@@ -626,7 +446,7 @@ fn live_peak_ledger_inline_understatement_copies_nothing() {
         json!({"id":"user:u:first:0","role":"user","order":0,"revision":0,"text":"a".repeat(90_000)}),
         json!({"id":"user:u:second:0","role":"user","order":1,"revision":1,"text":"b".repeat(120_000)}),
     ];
-    let info = allocation_counter::measure(|| {
+    let info = super::conversation_allocation_test::measure(|| {
         assert!(parse_inline_changes_bounded(&input, 209_999).is_err());
     });
     assert_eq!(info.bytes_total, 0);

@@ -928,11 +928,7 @@ mod tests {
     fn check_live_caps(block: WriteBlock) {
         let mut h = open_enc_harness("prf-r3-live-caps", "live");
         let mut want_texts: Vec<String> = (0..16_usize).map(|i| format!("s-{i}")).collect();
-        want_texts.extend([
-            "a".repeat(100_000),
-            "\"".repeat(225_000),
-            "c".repeat(90_000),
-        ]);
+        want_texts.extend(["a".repeat(7_000), "\"".repeat(246_000), "c".repeat(90_000)]);
         append_line(
             &h.f1,
             &multi_block_user_row("s1", &h.cwd, "u-live-19", &want_texts),

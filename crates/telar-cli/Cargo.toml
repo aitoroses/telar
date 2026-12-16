@@ -38,7 +38,6 @@ tsrs_core.workspace = true
 tsrs_vfs.workspace = true
 
 [dev-dependencies]
-allocation-counter.workspace = true
 assert_cmd.workspace = true
 hmac.workspace = true
 predicates.workspace = true
@@ -48,6 +47,7 @@ sha2.workspace = true
 telar-powers = { workspace = true, features = ["fixture"] }
 telar-scenario = { workspace = true, features = ["fixture"] }
 telar-scratch.workspace = true
+tracking-allocator.workspace = true
 
 [lints]
 workspace = true

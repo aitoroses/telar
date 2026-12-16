@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use super::super::conversation_allocation_test::{measure_storage, opt_out};
     use super::super::conversation_auth::Binding;
     use super::super::conversation_budget::{TURN_ENCODE_CAP, TURN_HASH_CAP, TurnBudget, observe};
     use super::super::conversation_endpoint::{ConversationEndpoint, Paged, SnapshotSource};
@@ -177,7 +178,7 @@ mod tests {
             let _ = fx.ep.turn_clock(&fx.clock);
             assert_seats_bounded(tag, step);
             peak_rust = peak_rust.max(fx.hist.lock().unwrap().reducer_retained_bytes_for_test());
-            if let Some(cur) = drain_snapshot_step(ui, &mut items) {
+            if let Some(cur) = opt_out(|| drain_snapshot_step(ui, &mut items)) {
                 return (items, cur, peak_rust);
             }
         }
@@ -209,7 +210,7 @@ mod tests {
             let _ = fx.ep.turn_clock(&fx.clock);
             assert_seats_bounded(tag, step);
             peak_rust = peak_rust.max(fx.hist.lock().unwrap().reducer_retained_bytes_for_test());
-            drain_upsert_frames(ui, &mut out, tag);
+            opt_out(|| drain_upsert_frames(ui, &mut out, tag));
             if out.len() >= want {
                 return (out, peak_rust);
             }
@@ -291,7 +292,8 @@ mod tests {
             &fx.creds,
         );
         ui2.send(&ui2.frame("register", &json!({ "requestId": "r-reconn" })));
-        let (reconn, _, _) = collect_snapshot_tracked(fx, &mut ui2, "r3-f1-reconn");
+        let (reconn, _, _) =
+            assert_range_storage(|| collect_snapshot_tracked(fx, &mut ui2, "r3-f1-reconn"));
         assert_500_near_limit(&reconn, uuid, "b", 1);
     }
 
@@ -324,7 +326,7 @@ mod tests {
         );
         ui1.send(&ui1.frame("register", &json!({ "requestId": "r-open" })));
         let (open_items, cur, peak_rust_open) =
-            collect_snapshot_tracked(&mut fx, &mut ui1, "r3-f1-open");
+            assert_range_storage(|| collect_snapshot_tracked(&mut fx, &mut ui1, "r3-f1-open"));
         assert_500_near_limit(&open_items, &uuid, "a", 0);
         assert_stage_and_rust_peaks("r3-f1-open", peak_rust_open);
         assert_stream_retained_bounded(&fx, "r3-f1-open");
@@ -335,7 +337,7 @@ mod tests {
         observe::reset_rust_history_peaks();
         append_raw(&fx.f1, &near_limit_500_row(&fx.cwd, &uuid, "b"));
         let (rev_items, peak_rust_rev) =
-            collect_upserts_tracked(&mut fx, &mut ui1, 500, "r3-f1-rev");
+            assert_range_storage(|| collect_upserts_tracked(&mut fx, &mut ui1, 500, "r3-f1-rev"));
         assert_500_near_limit(&rev_items, &uuid, "b", 1);
         assert_stage_and_rust_peaks("r3-f1-rev", peak_rust_rev);
         assert_stream_retained_bounded(&fx, "r3-f1-rev");
@@ -473,13 +475,20 @@ mod tests {
             binding: &Binding,
             _: StreamOwner,
             _: &mut TurnBudget,
-        ) -> Option<Vec<(Value, Value)>> {
+        ) -> Option<super::super::conversation_endpoint::Upserts> {
             let slot = if binding.seat == SEAT1 {
                 &self.s1_pending
             } else {
                 &self.s2_pending
             };
-            Some(slot.lock().unwrap().take().into_iter().collect())
+            Some(
+                slot.lock()
+                    .unwrap()
+                    .take()
+                    .into_iter()
+                    .map(|(c, v)| (c, v.into()))
+                    .collect(),
+            )
         }
 
         fn has_pending_work(&self, binding: &Binding, _: StreamOwner) -> bool {
@@ -867,15 +876,21 @@ mod tests {
             .proj_state_bytes
     }
 
+    fn assert_range_storage<T>(flow: impl FnOnce() -> T) -> T {
+        let mut result = None;
+        let report = measure_storage(|| result = Some(flow()));
+        let peak = report.peak;
+        assert!(peak.working > 0 && peak.working <= 1_400_000, "{peak:?}");
+        assert!(peak.index_max <= 100_000, "{peak:?}");
+        result.unwrap()
+    }
     fn assert_allocation_sites_compact() {
         let (pull, commit, queue) = observe::rust_alloc_peaks();
-        for (site, peak) in [("pull", pull), ("commit", commit), ("queue", queue)] {
-            assert!(peak > 1_000_000, "missing {site} observation: {peak}");
-            assert!(
-                peak <= 1_400_000,
-                "{site} held {peak} payload bytes at allocation"
-            );
-        }
+        assert_eq!((pull, commit), (0, 0));
+        assert!(
+            queue > 0 && queue <= 1_400_000,
+            "range queue held {queue} bytes"
+        );
     }
 
     #[test]

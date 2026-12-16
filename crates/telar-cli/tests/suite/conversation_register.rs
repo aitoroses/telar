@@ -6,7 +6,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use telar_cli::cli::{
         Binding, ConversationDriver, ConversationEndpoint, Page, Paged, SnapshotSource,
-        StreamOwner, TurnBudget,
+        StreamOwner, TurnBudget, Upserts,
     };
     use telar_scratch::socket_dir;
 
@@ -208,12 +208,7 @@ mod tests {
         fn next(&mut self, _: &Binding, _: StreamOwner, _: &Value, _: &mut TurnBudget) -> Paged {
             self.pages.pop().map_or(Paged::Unavailable, Paged::Ready)
         }
-        fn changes(
-            &mut self,
-            _: &Binding,
-            _: StreamOwner,
-            _: &mut TurnBudget,
-        ) -> Option<Vec<(Value, Value)>> {
+        fn changes(&mut self, _: &Binding, _: StreamOwner, _: &mut TurnBudget) -> Option<Upserts> {
             let mut n = self.polled.lock().unwrap();
             *n = n.saturating_add(1);
             drop(n);
@@ -431,12 +426,7 @@ mod tests {
                 encoded_line: None,
             })
         }
-        fn changes(
-            &mut self,
-            _: &Binding,
-            _: StreamOwner,
-            _: &mut TurnBudget,
-        ) -> Option<Vec<(Value, Value)>> {
+        fn changes(&mut self, _: &Binding, _: StreamOwner, _: &mut TurnBudget) -> Option<Upserts> {
             let mut p = self.polled.lock().unwrap();
             *p = p.saturating_add(1);
             drop(p);

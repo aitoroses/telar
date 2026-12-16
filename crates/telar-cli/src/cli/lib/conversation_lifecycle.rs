@@ -3,7 +3,7 @@ use super::conversation_budget::TurnBudget;
 use super::conversation_delivery::{Peer, WitnessMode};
 use super::conversation_endpoint::ConversationEndpoint;
 use super::conversation_host::Authority;
-use super::conversation_upsert_encoder::UpsertEncoder;
+use super::conversation_upsert_encoder::{UpsertEncoder, UpsertItem};
 use super::conversation_wire::{
     Decoder, ReadyUpsert, clear_peer_all_wire, clear_peer_focus_wire, queue_activity_frame,
 };
@@ -52,7 +52,7 @@ pub enum WitnessStatus {
     Invalid,
 }
 
-pub(super) type Upserts = Vec<(Value, Value)>;
+pub type Upserts = Vec<(Value, UpsertItem)>;
 
 pub trait SnapshotSource: Send {
     fn page(
@@ -464,7 +464,7 @@ pub(super) struct Client {
     pub(super) stamp: AuthorityStamp,
     pub(super) phase: ClientPhase,
     pub(super) activity: Option<Value>,
-    pub(super) pending_upserts: VecDeque<(Value, Value)>,
+    pub(super) pending_upserts: VecDeque<(Value, UpsertItem)>,
     pub(super) upsert_encoder: Option<UpsertEncoder>,
     pub(super) ready_upsert: Option<ReadyUpsert>,
 }

@@ -1,65 +1,11 @@
-use super::conversation_budget::TurnBudget;
 use super::conversation_history_batch::PoolRef;
 use super::conversation_history_compact::{
-    CompactHistoryItem, CompactRole, StringInterner, incoming_room_for_budget, parse_pull_chunk_id,
+    CompactHistoryItem, CompactRole, StringInterner, parse_pull_chunk_id,
 };
-use super::conversation_history_index::{ChunkLines, MAX_RECORD_BYTES, json_u64};
-use super::conversation_history_stage::{
-    DoneHeaderCheck, PullItemBuilder, ReduceLimits, RouteMeta, StagePick, base_req_bytes,
-    json_str_utf8_bytes, pick_stage_span_from_window,
-};
-#[cfg(test)]
+use super::conversation_history_index::{MAX_RECORD_BYTES, json_u64};
+use super::conversation_history_stage::{DoneHeaderCheck, PullItemBuilder};
 use super::conversation_live_ledger::live_ledger;
 use serde_json::Value;
-
-pub(super) fn pick_stage_span_for_chunk(
-    cl: Option<&ChunkLines>,
-    (stage_id, pos, frag_cap): (&str, usize, usize),
-    route_meta: RouteMeta<'_>,
-    budget: &TurnBudget,
-) -> (StagePick, Option<String>) {
-    let Some(cl) = cl else {
-        return (StagePick::Failed, None);
-    };
-    if pos == 0 && !cl.bytes.validate_utf8_prefix(cl.cut) {
-        return (StagePick::Failed, None);
-    }
-    let Some(window) = cl.bytes.extract_utf8_span(pos, cl.cut, frag_cap) else {
-        return (StagePick::Failed, None);
-    };
-    let is_tail = pos.saturating_add(window.len()) == cl.cut;
-    let req_fixed = base_req_bytes(route_meta)
-        .saturating_add(224)
-        .saturating_add(json_str_utf8_bytes(stage_id));
-    let avail = budget.encode_rem().saturating_sub(req_fixed);
-    let max_hash = budget.hash_rem().saturating_sub(1);
-    let pick = pick_stage_span_from_window(
-        (pos, cl.cut, cl.cut, is_tail, frag_cap),
-        &window,
-        (req_fixed, avail, max_hash),
-    );
-    match pick {
-        StagePick::Ready(span) => {
-            let take = span.end.saturating_sub(span.start);
-            let mut frag = window;
-            frag.truncate(take);
-            (StagePick::Ready(span), Some(frag))
-        }
-        other @ (StagePick::Pending | StagePick::Failed) => (other, None),
-    }
-}
-
-pub(super) fn open_chunk_limits(open_text_bytes: usize) -> ReduceLimits {
-    let base = ReduceLimits::bounded(16_384, incoming_room_for_budget(0));
-    if open_text_bytes == 0 {
-        return base;
-    }
-    let room = incoming_room_for_budget(open_text_bytes).max(1);
-    ReduceLimits {
-        item_max_incoming_bytes: Some(room),
-        ..base
-    }
-}
 
 fn preflight_inline_changes(raw_inline: &[Value], max_bytes: usize) -> Result<(), DoneHeaderCheck> {
     let mut bytes = 0_usize;

@@ -16,6 +16,7 @@ mod hardening_traces {
     use telar_cli::cli::{
         Authority, AuthorityUpdate, Binding, ConversationDriver, ConversationEndpoint,
         ConversationService, LivePermissions, Page, Paged, SnapshotSource, StreamOwner, TurnBudget,
+        Upserts,
     };
     use telar_core::world::{Clock, ManualClock, TimestampMs};
     use telar_scratch::{Scratch, socket_dir};
@@ -151,14 +152,13 @@ mod hardening_traces {
             }
         }
 
-        fn changes(
-            &mut self,
-            _: &Binding,
-            _: StreamOwner,
-            _: &mut TurnBudget,
-        ) -> Option<Vec<(Value, Value)>> {
+        fn changes(&mut self, _: &Binding, _: StreamOwner, _: &mut TurnBudget) -> Option<Upserts> {
             let mut s = self.0.lock().unwrap();
-            let out: Vec<_> = s.pending_upserts.drain(..).collect();
+            let out: Upserts = s
+                .pending_upserts
+                .drain(..)
+                .map(|(c, v)| (c, v.into()))
+                .collect();
             drop(s);
             Some(out)
         }

@@ -329,7 +329,7 @@ mod tests {
 
         fn changes(&mut self, _: &Binding, _: StreamOwner, _: &mut TurnBudget) -> Option<Upserts> {
             let mut s = self.0.lock().unwrap();
-            Some(s.upserts.drain(..).collect())
+            Some(s.upserts.drain(..).map(|(c, v)| (c, v.into())).collect())
         }
 
         fn release(&mut self, _: &Binding, _: StreamOwner) {

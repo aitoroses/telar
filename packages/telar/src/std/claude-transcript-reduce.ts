@@ -338,19 +338,24 @@ export const stepStagedReduce = (
       staged.bodyDigest = newDigest();
       continue;
     }
-    const [slot, body, bodyBytes] = blk;
-    if (staged.hashPos < body.length) {
-      if (allow.remaining === 0) return { status: "pending", hashed: allow.used };
-      const end = sliceUtf8Bounded(body, staged.hashPos, allow.remaining);
-      if (end === staged.hashPos) return { status: "pending", hashed: allow.used };
-      const doneBytes = updateDigestBounded(staged.bodyDigest, body, staged.hashPos, end, allow);
-      if (doneBytes === undefined) return { status: "pending", hashed: allow.used };
-      staged.hashPos = end;
-      if (staged.hashPos < body.length) return { status: "pending", hashed: allow.used };
+    const [slot, body, bodyBytes, bodySpan] = blk;
+    let hash: DigestWords;
+    if (bodySpan !== undefined) {
+      hash = bodySpan.digest;
+    } else {
+      if (staged.hashPos < body.length) {
+        if (allow.remaining === 0) return { status: "pending", hashed: allow.used };
+        const end = sliceUtf8Bounded(body, staged.hashPos, allow.remaining);
+        if (end === staged.hashPos) return { status: "pending", hashed: allow.used };
+        const doneBytes = updateDigestBounded(staged.bodyDigest, body, staged.hashPos, end, allow);
+        if (doneBytes === undefined) return { status: "pending", hashed: allow.used };
+        staged.hashPos = end;
+        if (staged.hashPos < body.length) return { status: "pending", hashed: allow.used };
+      }
+      hash = finishDigestWords(staged.bodyDigest);
+      staged.bodyDigest = newDigest();
+      staged.hashPos = 0;
     }
-    const hash = finishDigestWords(staged.bodyDigest);
-    staged.bodyDigest = newDigest();
-    staged.hashPos = 0;
     const anchor = staged.reduceRowAnchor;
     if (!anchor) return { status: "failed", hashed: allow.used };
     const [anchorPrefix, anchorIdx] = anchor;
@@ -396,6 +401,13 @@ export const stepStagedReduce = (
         ownerId: staged.reduceRowOwnerId,
         text: body,
         textBytes: bodyBytes,
+        ...(bodySpan !== undefined
+          ? {
+              rawStart: bodySpan.rawStart,
+              rawLen: bodySpan.rawLen,
+              escapedBytes: bodySpan.escapedBytes,
+            }
+          : {}),
       });
       if (!withinStagedBudget(staged)) return { status: "failed", hashed: allow.used };
     }
@@ -542,6 +554,7 @@ export const takeItemKeysPage = (
   | {
       readonly itemKeys: readonly string[];
       readonly itemPool: readonly string[];
+      readonly itemPoolPos?: readonly number[] | undefined;
       readonly itemRefs: readonly CompactItemRefTuple[];
       readonly admittedLines: number;
       readonly done: boolean;
@@ -560,8 +573,9 @@ export const takeItemKeysPage = (
   const usedRef = { used: 0 };
   const poolOut = flushNewPoolEntries(st, cap, usedRef);
   const itemRefs: CompactItemRefTuple[] = [];
+  const refCap = st.rangeMode && maxBytes !== undefined ? 128 : Number.MAX_SAFE_INTEGER;
   if (poolOut.done) {
-    while (st.itemRowPos < rows.length) {
+    while (st.itemRowPos < rows.length && itemRefs.length < refCap) {
       const r = rows[st.itemRowPos];
       const anchor = anchors[st.itemRowPos];
       if (!r || !anchor) {
@@ -612,6 +626,7 @@ export const takeItemKeysPage = (
   return {
     itemKeys: [],
     itemPool: poolOut.entries,
+    ...(st.rangeMode ? { itemPoolPos: poolOut.pos } : {}),
     itemRefs,
     admittedLines: st.admittedLines,
     done,

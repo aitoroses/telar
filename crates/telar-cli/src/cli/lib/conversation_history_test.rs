@@ -384,7 +384,7 @@ pub(super) mod tests {
             binding: &Binding,
             owner: StreamOwner,
             budget: &mut TurnBudget,
-        ) -> Option<Vec<(Value, Value)>> {
+        ) -> Option<super::super::conversation_endpoint::Upserts> {
             self.inner.lock().unwrap().changes(binding, owner, budget)
         }
 

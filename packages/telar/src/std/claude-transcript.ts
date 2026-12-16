@@ -12,7 +12,14 @@ import {
   takeItemKeysPage,
 } from "./claude-transcript-reduce.js";
 import {
+  feedScannedFragment,
+  finishScannedLine,
+  takeReduceDeltaPage,
+} from "./claude-transcript-delta.js";
+import { LineScanner } from "./claude-transcript-scan.js";
+import {
   type AliasHandleTuple,
+  type ChangeRefTuple,
   type ClaudeChangeChunk,
   type ClaudeItemMeta,
   type ClaudeKeysResult,
@@ -36,7 +43,6 @@ import {
   internStagedStr,
   notifyStageRetainedObserver,
   takeKeysPage,
-  takeReduceDeltaPage,
   updateDigestBounded,
   utf8ByteLen,
   withinStagedBudget,
@@ -277,6 +283,7 @@ export type ClaudeReducerInput =
       readonly line: number;
       readonly reset: boolean;
       readonly final: boolean;
+      readonly baseOffset?: number | undefined;
       readonly hashCap?: number | undefined;
       readonly maxBytes?: number | undefined;
     }
@@ -342,6 +349,7 @@ export type ClaudeReducerOutput =
       readonly phase: "items";
       readonly itemKeys: readonly string[];
       readonly itemPool?: readonly string[] | undefined;
+      readonly itemPoolPos?: readonly number[] | undefined;
       readonly itemRefs?: readonly CompactItemRefTuple[] | undefined;
       readonly admittedLines?: number | undefined;
       readonly done?: boolean | undefined;
@@ -355,7 +363,9 @@ export type ClaudeReducerOutput =
       readonly aliasDeltaCompact?: readonly CompactAliasDeltaTuple[] | undefined;
       readonly itemDelta?: Readonly<Record<string, ClaudeItemMeta>> | undefined;
       readonly deltaPool?: readonly string[] | undefined;
+      readonly deltaPoolPos?: readonly number[] | undefined;
       readonly itemDeltaCompact?: readonly CompactItemMetaTuple[] | undefined;
+      readonly changeRefs?: readonly ChangeRefTuple[] | undefined;
     }
   | {
       readonly phase: "reduce";
@@ -368,8 +378,10 @@ export type ClaudeReducerOutput =
       readonly aliasDeltaCompact?: readonly CompactAliasDeltaTuple[] | undefined;
       readonly itemDelta: Readonly<Record<string, ClaudeItemMeta>>;
       readonly deltaPool?: readonly string[] | undefined;
+      readonly deltaPoolPos?: readonly number[] | undefined;
       readonly itemDeltaCompact?: readonly CompactItemMetaTuple[] | undefined;
       readonly changes: readonly ConversationItem[];
+      readonly changeRefs?: readonly ChangeRefTuple[] | undefined;
       readonly changeCount?: number | undefined;
       readonly changeBytes?: number | undefined;
       readonly incomingBytes?: number | undefined;
@@ -496,6 +508,11 @@ const handleStagePhase = (
   if (input.reset) {
     st = createStagedChunk(input.stageId, session, cwd, input.line);
     if (!st) return undefined;
+    if (input.baseOffset !== undefined) {
+      st.rangeMode = true;
+      st.useCompactAliases = true;
+      st.scanner = new LineScanner(session, cwd, input.baseOffset);
+    }
   } else {
     st = STAGED_CHUNKS.get(input.stageId);
     if (
@@ -510,7 +527,9 @@ const handleStagePhase = (
       return undefined;
     }
   }
-  const hashed = feedStagedFragment(st, text, finishStagedLine, input.hashCap);
+  const hashed = st.rangeMode
+    ? feedScannedFragment(st, text, input.hashCap)
+    : feedStagedFragment(st, text, finishStagedLine, input.hashCap);
   if (hashed === undefined) {
     STAGED_CHUNKS.delete(input.stageId);
     return undefined;
@@ -528,12 +547,24 @@ const handleStagePhase = (
       STAGED_CHUNKS.delete(input.stageId);
       return undefined;
     }
-    st.curLine += "\r";
-    st.curLineBytes += crBytes;
+    if (st.rangeMode) {
+      if (!st.scanner?.feed("\r", crAllow)) {
+        STAGED_CHUNKS.delete(input.stageId);
+        return undefined;
+      }
+    } else {
+      st.curLine += "\r";
+      st.curLineBytes += crBytes;
+    }
     totalHashed += crBytes;
     st.pendingCr = false;
   }
-  if (st.curLine.length > 0 && !finishStagedLine(st)) {
+  if (st.rangeMode) {
+    if (st.scanner?.hasContent() && !finishScannedLine(st, st.scanner.currentBytePos())) {
+      STAGED_CHUNKS.delete(input.stageId);
+      return undefined;
+    }
+  } else if (st.curLine.length > 0 && !finishStagedLine(st)) {
     STAGED_CHUNKS.delete(input.stageId);
     return undefined;
   }

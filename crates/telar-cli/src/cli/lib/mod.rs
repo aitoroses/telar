@@ -27,6 +27,8 @@ mod context;
 mod conversation_admit;
 #[cfg(test)]
 mod conversation_alloc_proof_test;
+#[cfg(test)]
+mod conversation_allocation_test;
 mod conversation_auth;
 #[cfg(test)]
 mod conversation_batch_split_test;
@@ -49,15 +51,17 @@ mod conversation_encoding_test;
 mod conversation_endpoint;
 mod conversation_focus;
 mod conversation_history;
+mod conversation_history_avl;
 mod conversation_history_batch;
 #[cfg(test)]
 mod conversation_history_budget_test;
 mod conversation_history_compact;
 mod conversation_history_index;
+mod conversation_history_packed;
 #[cfg(test)]
 mod conversation_history_proof_test;
+#[cfg(test)]
 mod conversation_history_pull;
-mod conversation_history_reduce;
 mod conversation_history_resume;
 #[cfg(test)]
 mod conversation_history_retain_test;
@@ -75,14 +79,20 @@ mod conversation_lifecycle;
 mod conversation_live_ledger;
 #[cfg(test)]
 mod conversation_native_history_test;
+#[cfg(test)]
+mod conversation_packed_layout_test;
 mod conversation_page_writer;
 #[cfg(test)]
 mod conversation_partial_test;
+mod conversation_range_delta;
+mod conversation_range_reduce;
 mod conversation_requests;
 #[cfg(test)]
 mod conversation_reserve_test;
+mod conversation_source_view;
 #[cfg(test)]
 mod conversation_stage_proof_test;
+mod conversation_stream_reader;
 #[cfg(test)]
 mod conversation_turn_budget_test;
 mod conversation_upsert_encoder;
@@ -178,7 +188,8 @@ use self::context::{
 pub use self::conversation_auth::Binding;
 pub use self::conversation_budget::TurnBudget;
 pub use self::conversation_endpoint::{
-    ConversationEndpoint, Page, Paged, SnapshotSource, WireFrame, WitnessStatus,
+    ConversationEndpoint, Page, Paged, SnapshotSource, UpsertItem, Upserts, WireFrame,
+    WitnessStatus,
 };
 pub use self::conversation_focus::{FocusEnv, FocusTarget, request_focus};
 pub use self::conversation_host::{Authority, ConversationDriver, ConversationService};

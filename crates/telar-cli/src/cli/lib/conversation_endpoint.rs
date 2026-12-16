@@ -36,8 +36,8 @@ use std::sync::Arc;
 use telar_core::world::{Clock, ManualClock, TimestampMs};
 use telar_powers::files::{UnixEndpoint, UnixPeer};
 
-pub(super) use super::conversation_lifecycle::Upserts;
-pub use super::conversation_lifecycle::{Page, Paged, SnapshotSource, WitnessStatus};
+pub use super::conversation_lifecycle::{Page, Paged, SnapshotSource, Upserts, WitnessStatus};
+pub use super::conversation_upsert_encoder::UpsertItem;
 pub use super::conversation_wire_frame::WireFrame;
 
 type PageStepTarget<'a> = (

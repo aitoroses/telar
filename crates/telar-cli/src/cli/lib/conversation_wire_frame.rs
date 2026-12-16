@@ -1,200 +1,11 @@
 #[cfg(test)]
 use super::conversation_budget::observe;
 use super::conversation_budget::{SettleMode, TurnBudget};
-use core::str;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 const ESC_VALIDATE_CAP: usize = 16_384;
 const ESC_WRITE_CAP: usize = 16_384;
-
-#[derive(Debug, Default, Clone)]
-pub(super) struct ChunkBuf {
-    chunks: VecDeque<Vec<u8>>,
-    base: usize,
-    total_len: usize,
-}
-
-impl ChunkBuf {
-    pub(super) fn from_vec(bytes: Vec<u8>) -> Self {
-        let total_len = bytes.len();
-        let mut chunks = VecDeque::new();
-        if !bytes.is_empty() {
-            chunks.push_back(bytes);
-        }
-        Self {
-            chunks,
-            base: 0,
-            total_len,
-        }
-    }
-
-    pub(super) fn from_chunks(chunks: Vec<Vec<u8>>, total_len: usize) -> Self {
-        let mut out = VecDeque::with_capacity(chunks.len());
-        for c in chunks {
-            if !c.is_empty() {
-                out.push_back(c);
-            }
-        }
-        Self {
-            chunks: out,
-            base: 0,
-            total_len,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn retained_bytes(&self) -> usize {
-        self.chunks.iter().map(Vec::len).sum()
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.chunks.clear();
-        self.chunks.shrink_to_fit();
-        self.base = self.total_len;
-    }
-
-    pub(super) fn release_prefix(&mut self, pos: usize) {
-        while let Some(front) = self.chunks.front() {
-            let end = self.base.saturating_add(front.len());
-            if end <= pos {
-                self.base = end;
-                drop(self.chunks.pop_front());
-            } else {
-                break;
-            }
-        }
-    }
-
-    pub(super) fn split_suffix(&self, commit_cut: usize, cut: usize) -> Option<Vec<u8>> {
-        if self.base > commit_cut || commit_cut > cut || cut > self.total_len {
-            return None;
-        }
-        let mut out = Vec::with_capacity(cut.saturating_sub(commit_cut));
-        let mut cursor = self.base;
-        for chunk in &self.chunks {
-            let end = cursor.saturating_add(chunk.len());
-            if end > commit_cut && cursor < cut {
-                let lo = commit_cut.saturating_sub(cursor);
-                let hi = cut.min(end).saturating_sub(cursor);
-                out.extend_from_slice(chunk.get(lo..hi)?);
-            }
-            cursor = end;
-            if cursor >= cut {
-                break;
-            }
-        }
-        Some(out)
-    }
-
-    pub(super) fn validate_utf8_prefix(&self, cut: usize) -> bool {
-        if self.base > 0 || cut > self.total_len {
-            return false;
-        }
-        let mut carry = [0_u8; 4];
-        let mut carry_len = 0_usize;
-        let mut seen = 0_usize;
-        for chunk in &self.chunks {
-            if seen >= cut {
-                break;
-            }
-            let take = chunk.len().min(cut.saturating_sub(seen));
-            let Some(mut slice) = chunk.get(..take) else {
-                return false;
-            };
-            seen = seen.saturating_add(take);
-            if !consume_utf8_carry(&mut carry, &mut carry_len, &mut slice) {
-                return false;
-            }
-            if !validate_utf8_tail(slice, &mut carry, &mut carry_len) {
-                return false;
-            }
-        }
-        carry_len == 0 && seen == cut
-    }
-
-    pub(super) fn extract_utf8_span(
-        &self,
-        pos: usize,
-        cut: usize,
-        max_bytes: usize,
-    ) -> Option<String> {
-        if pos < self.base || pos > cut || cut > self.total_len {
-            return None;
-        }
-        let want = cut.saturating_sub(pos).min(max_bytes);
-        if want == 0 {
-            return Some(String::new());
-        }
-        let mut raw = Vec::with_capacity(want);
-        let mut cursor = self.base;
-        let end_limit = pos.saturating_add(want);
-        for chunk in &self.chunks {
-            let end = cursor.saturating_add(chunk.len());
-            if end > pos && cursor < end_limit {
-                let lo = pos.saturating_sub(cursor);
-                let hi = end_limit.min(end).saturating_sub(cursor);
-                raw.extend_from_slice(chunk.get(lo..hi)?);
-            }
-            cursor = end;
-            if cursor >= end_limit {
-                break;
-            }
-        }
-        let valid_end = match str::from_utf8(&raw) {
-            Ok(_) => raw.len(),
-            Err(err) if err.error_len().is_none() => err.valid_up_to(),
-            Err(_) => return None,
-        };
-        raw.truncate(valid_end);
-        String::from_utf8(raw).ok()
-    }
-}
-
-fn consume_utf8_carry(carry: &mut [u8; 4], carry_len: &mut usize, slice: &mut &[u8]) -> bool {
-    if *carry_len == 0 {
-        return true;
-    }
-    while *carry_len < 4 && !slice.is_empty() {
-        let Some((&b, rest)) = slice.split_first() else {
-            break;
-        };
-        if let Some(slot) = carry.get_mut(*carry_len) {
-            *slot = b;
-        }
-        *carry_len = carry_len.saturating_add(1);
-        *slice = rest;
-        match str::from_utf8(carry.get(..*carry_len).unwrap_or_default()) {
-            Ok(_) => {
-                *carry_len = 0;
-                return true;
-            }
-            Err(err) if err.error_len().is_none() => {}
-            Err(_) => return false,
-        }
-    }
-    *carry_len == 0 || slice.is_empty()
-}
-
-fn validate_utf8_tail(slice: &[u8], carry: &mut [u8; 4], carry_len: &mut usize) -> bool {
-    match str::from_utf8(slice) {
-        Ok(_) => true,
-        Err(err) if err.error_len().is_none() => {
-            let Some(tail) = slice.get(err.valid_up_to()..) else {
-                return false;
-            };
-            if tail.len() >= 4 {
-                return false;
-            }
-            if let Some(dst) = carry.get_mut(..tail.len()) {
-                dst.copy_from_slice(tail);
-            }
-            *carry_len = tail.len();
-            true
-        }
-        Err(_) => false,
-    }
-}
 
 pub(super) const fn json_byte_escaped_len(b: u8) -> usize {
     match b {
@@ -346,6 +157,8 @@ impl WireFrame {
         let total_len = bytes.len();
         let mut chunks = VecDeque::new();
         if !bytes.is_empty() {
+            #[cfg(test)]
+            super::conversation_allocation_test::identify_payload_slice(&bytes);
             chunks.push_back(FrameChunk::Raw(bytes));
         }
         Self { chunks, total_len }
@@ -359,6 +172,8 @@ impl WireFrame {
         if bytes.is_empty() {
             return;
         }
+        #[cfg(test)]
+        super::conversation_allocation_test::identify_payload_slice(&bytes);
         self.total_len = self.total_len.saturating_add(bytes.len());
         self.chunks.push_back(FrameChunk::Raw(bytes));
     }
@@ -389,6 +204,8 @@ impl WireFrame {
         if bytes.is_empty() {
             return;
         }
+        #[cfg(test)]
+        super::conversation_allocation_test::identify_payload_slice(&bytes);
         self.total_len = self.total_len.saturating_add(bytes.len());
         self.chunks.push_front(FrameChunk::Raw(bytes));
     }
@@ -554,8 +371,14 @@ impl ValidateCursor {
             };
             let room = cap.saturating_sub(self.esc_buf.len());
             let before = self.esc_buf.len();
+            if before > 0
+                && self.byte_pos == 0
+                && matches!(chunk, FrameChunk::Raw(bytes) if bytes.len()>=ESC_VALIDATE_CAP)
+            {
+                break;
+            }
             if let FrameChunk::Raw(bytes) = chunk {
-                self.copy_raw_into_buf(bytes, room)?;
+                self.copy_raw_into_buf(frame, bytes, room)?;
             } else if let Some(text) = chunk.as_text() {
                 self.copy_escaped_into_buf(text, room);
             }
@@ -573,7 +396,36 @@ impl ValidateCursor {
         Some((s, self.emitted >= frame.len()))
     }
 
-    fn copy_raw_into_buf(&mut self, bytes: &[u8], room: usize) -> Option<()> {
+    fn copy_split_scalar(&mut self, frame: &WireFrame, room: usize) -> Option<()> {
+        let mut buf = [0_u8; 4];
+        let mut segment = self.seg_idx;
+        let mut offset = self.byte_pos;
+        for len in 1..=4_usize.min(room) {
+            let FrameChunk::Raw(bytes) = frame.chunks.get(segment)? else {
+                return None;
+            };
+            *buf.get_mut(len.saturating_sub(1))? = *bytes.get(offset)?;
+            offset = offset.saturating_add(1);
+            if offset == bytes.len() {
+                segment = segment.saturating_add(1);
+                offset = 0;
+            }
+            let scalar = buf.get(..len)?;
+            match str::from_utf8(scalar) {
+                Ok(_) => {
+                    self.esc_buf.extend_from_slice(scalar);
+                    self.seg_idx = segment;
+                    self.byte_pos = offset;
+                    return Some(());
+                }
+                Err(err) if err.error_len().is_none() => {}
+                Err(_) => return None,
+            }
+        }
+        Some(())
+    }
+
+    fn copy_raw_into_buf(&mut self, frame: &WireFrame, bytes: &[u8], room: usize) -> Option<()> {
         let rem = bytes.get(self.byte_pos..)?;
         let slice = rem.get(..rem.len().min(room))?;
         let valid_len = match str::from_utf8(slice) {
@@ -581,6 +433,9 @@ impl ValidateCursor {
             Err(err) if err.error_len().is_none() => err.valid_up_to(),
             Err(_) => return None,
         };
+        if valid_len == 0 && rem.len() < room {
+            return self.copy_split_scalar(frame, room);
+        }
         self.esc_buf.extend_from_slice(slice.get(..valid_len)?);
         self.byte_pos = self.byte_pos.saturating_add(valid_len);
         if self.byte_pos >= bytes.len() {

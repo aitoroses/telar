@@ -3,6 +3,32 @@ use super::{Binding, Decoder, ENTRY, TurnBudget, ValidateStep, WireDirection, Wi
 use serde_json::json;
 
 #[test]
+fn wire_validate_joins_raw_chunks_only_at_scalar_boundaries() {
+    use super::super::conversation_wire_frame::{ValidateCursor, WireFrame};
+    let text = "abé字😀end";
+    for cap in [8, 10, 16, 512] {
+        let mut frame = WireFrame::default();
+        for byte in text.bytes() {
+            frame.push_raw(vec![byte]);
+        }
+        let mut cursor = ValidateCursor::new();
+        let mut budget = TurnBudget::fresh();
+        let mut out = String::new();
+        for _ in 0..text.len() {
+            let (piece, done) = cursor.next_chunk(&frame, cap, &mut budget).unwrap();
+            assert_ne!(piece, "");
+            assert!(piece.len() <= cap);
+            out.push_str(piece);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(out, text);
+        assert_eq!(cursor.emitted_len(), text.len());
+    }
+}
+
+#[test]
 fn wire_write_continues_at_every_byte_of_a_multibyte_scalar() {
     use super::super::conversation_wire_frame::{WireFrame, WriteCursor};
     use std::sync::Arc;

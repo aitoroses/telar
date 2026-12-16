@@ -400,7 +400,7 @@ pub(super) mod tests {
             }
         }
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].1["text"], json!(body));
+        assert_eq!(got[0].1.to_value_for_test()["text"], json!(body));
     }
 
     #[test]

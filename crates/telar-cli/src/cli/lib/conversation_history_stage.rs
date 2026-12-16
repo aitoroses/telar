@@ -1,19 +1,14 @@
 #[cfg(test)]
 use super::conversation_budget::observe;
-use super::conversation_budget::{SettleMode, TURN_ENCODE_CAP, TURN_HASH_CAP, TurnBudget};
-use super::conversation_history_batch::{PinnedPool, PoolMut, read_compact_alias_deltas};
+use super::conversation_budget::{SettleMode, TurnBudget};
 #[cfg(test)]
-use super::conversation_history_compact::ArcByteTracker;
+use super::conversation_budget::{TURN_ENCODE_CAP, TURN_HASH_CAP};
 #[cfg(test)]
-use super::conversation_history_compact::parse_inline_changes_bounded;
 use super::conversation_history_compact::{
-    CompactHistoryItem, CompactItemDelta, CompactItemId, CompactRole, check_done_byte_limits,
-    extend_str_pool, parse_inline_changes_moving, read_compact_item_deltas,
+    ArcByteTracker, CompactHistoryItem, CompactItemId, CompactRole, check_done_byte_limits,
+    parse_inline_changes_bounded, parse_inline_changes_moving,
 };
-use super::conversation_history_index::{
-    AliasDelta, ChunkLines, CompactDeltaApply, HistoryIndex, HistoryMetrics, ItemDelta, json_u64,
-    read_alias_delta, read_item_delta, read_str_list,
-};
+use super::conversation_history_index::{HistoryMetrics, json_u64, read_str_list};
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
 use super::js_transport::JsTransport;
@@ -27,12 +22,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 pub(super) const REQ_WIRE_OVERHEAD: usize = 192;
 pub(super) const RESP_WIRE_OVERHEAD: usize = 96;
 pub(super) const STAGE_ACK_RESP: usize = 160;
+#[cfg(test)]
 pub(super) const FINAL_MIN_RESP: usize = 1_024;
+#[cfg(test)]
 pub(super) const MIN_STAGE_ROOM: usize = 512;
 pub(super) const MIN_PAGE_ROOM: usize = 1_024;
 pub(super) const MIN_LARGE_KEY_ROOM: usize = 65_536;
 pub(super) const STAGE_FRAG_CAP: usize = 262_144;
-pub(super) const STAGE_FRAG_TIGHT: usize = 16_384;
 pub(super) const MAX_TRACKED_STAGES: usize = 64;
 
 pub(super) type RouteMeta<'a> = (&'a Value, &'a str, &'a str);
@@ -49,14 +45,14 @@ pub(super) enum InputEdge {
     Done,
 }
 
+#[cfg(test)]
 pub(super) struct StageSpan {
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) edge: StageEdge,
-    pub(super) raw_len: usize,
-    pub(super) max_bytes: Option<usize>,
 }
 
+#[cfg(test)]
 pub(super) enum StagePick {
     Ready(StageSpan),
     Pending,
@@ -72,17 +68,8 @@ pub(super) struct ReduceBatch {
     pub(super) next_seen: usize,
     pub(super) next_alias: usize,
     pub(super) next_link: usize,
-    pub(super) next_item_ref: usize,
     pub(super) input_edge: InputEdge,
-    pub(super) hashing_done: bool,
-    pub(super) hash_cap: usize,
     pub(super) max_bytes: usize,
-}
-
-pub(super) enum ReducePick {
-    Ready(ReduceBatch),
-    Pending,
-    Failed,
 }
 
 pub(super) struct ItemsBatch {
@@ -113,6 +100,17 @@ pub(super) struct ReduceLimits {
 }
 
 impl ReduceLimits {
+    pub(super) const fn unbounded() -> Self {
+        Self {
+            item_max_changes: None,
+            item_max_incoming_bytes: None,
+            max_changes: usize::MAX,
+            max_change_bytes: None,
+            max_incoming_bytes: usize::MAX,
+            inline_changes: false,
+        }
+    }
+
     pub(super) const fn bounded(max_changes: usize, max_incoming_bytes: usize) -> Self {
         Self {
             item_max_changes: None,
@@ -125,96 +123,20 @@ impl ReduceLimits {
     }
 }
 
+#[cfg(test)]
 pub(super) enum DoneHeaderCheck {
     Ok(DoneHeader),
     CapacityExceeded,
     Invalid,
 }
 
+#[cfg(test)]
 pub(super) struct DoneHeader {
     pub(super) next_line: u64,
     pub(super) next_order: u64,
     pub(super) inline_changes: Vec<CompactHistoryItem>,
     pub(super) change_count: usize,
     pub(super) incoming_bytes: usize,
-}
-
-pub(super) struct ReducedChunk {
-    pub(super) cl: ChunkLines,
-    pub(super) next_line: u64,
-    pub(super) next_order: u64,
-    pub(super) str_pool: Vec<Arc<str>>,
-    pub(super) pinned: PinnedPool,
-    pub(super) seen_delta: Vec<String>,
-    pub(super) alias_delta: AliasDelta,
-    pub(super) item_delta: ItemDelta,
-    pub(super) item_delta_compact: Vec<CompactItemDelta>,
-    pub(super) changes: Vec<CompactHistoryItem>,
-}
-
-pub(super) type CommittedChunk = (ChunkLines, Vec<CompactHistoryItem>);
-
-impl ReducedChunk {
-    pub(super) fn commit_index(self, index: &mut HistoryIndex) -> Option<CommittedChunk> {
-        #[cfg(test)]
-        {
-            live_ledger::set_stream_index(index);
-            live_ledger::set_stage_pools(&self);
-            live_ledger::set_pull_changes(&self.changes);
-            live_ledger::mark_commit_peak();
-            if observe::tracking_rust_peaks() {
-                let mut before = ArcByteTracker::new();
-                before.add_index(index);
-                before.add_reduced_chunk(&self);
-                observe::record_rust_commit_peak(before.total());
-            }
-        }
-        index.apply_compact_validated(
-            (self.next_line, self.next_order),
-            (&self.str_pool, &self.pinned),
-            CompactDeltaApply {
-                seen_delta: self.seen_delta,
-                alias_delta: self.alias_delta,
-                compact: self.item_delta_compact,
-                legacy: self.item_delta,
-            },
-        )?;
-        #[cfg(test)]
-        record_commit_peaks_after(index, &self.changes);
-        Some((self.cl, self.changes))
-    }
-}
-
-#[cfg(test)]
-fn record_commit_peaks_after(index: &HistoryIndex, changes: &[CompactHistoryItem]) {
-    live_ledger::set_stream_index(index);
-    live_ledger::clear_owner(live_ledger::OwnerTag::StagePools);
-    live_ledger::mark_commit_peak();
-    if !observe::tracking_rust_peaks() {
-        return;
-    }
-    let mut after = ArcByteTracker::new();
-    after.add_index(index);
-    for item in changes {
-        after.add_item(item);
-    }
-    observe::record_rust_commit_peak(after.total());
-}
-
-pub(super) enum ReduceStep {
-    Pending,
-    Done(Box<ReducedChunk>),
-    CapacityExceeded,
-    Failed,
-}
-
-pub(super) struct ReduceDelta {
-    pub(super) next_line: u64,
-    pub(super) next_order: u64,
-    pub(super) seen_delta: Vec<String>,
-    pub(super) alias_delta: AliasDelta,
-    pub(super) item_delta: ItemDelta,
-    pub(super) item_delta_compact: Vec<CompactItemDelta>,
 }
 
 #[derive(Clone)]
@@ -243,6 +165,7 @@ pub(super) enum DropOutcome {
     Failed,
 }
 
+#[cfg(test)]
 fn fits_single_fresh_stage(rest: &str, req_fixed: usize) -> bool {
     let fresh_hash = TURN_HASH_CAP.saturating_sub(1);
     if rest.len() > fresh_hash {
@@ -256,6 +179,7 @@ fn fits_single_fresh_stage(rest: &str, req_fixed: usize) -> bool {
     slice_stage_fragment(rest, fresh_hash, fresh_json).0 == rest.len()
 }
 
+#[cfg(test)]
 fn pick_more_stage_span(
     (pos, raw_len, frag_cap): (usize, usize, usize),
     rest: &str,
@@ -284,12 +208,11 @@ fn pick_more_stage_span(
             StagePick::Pending
         };
     }
+    let _ = raw_len;
     StagePick::Ready(StageSpan {
         start: pos,
         end: pos.saturating_add(frag_len),
         edge: StageEdge::More,
-        raw_len,
-        max_bytes: None,
     })
 }
 
@@ -306,6 +229,7 @@ pub(super) fn pick_stage_span_from_rest(
     )
 }
 
+#[cfg(test)]
 pub(super) fn pick_stage_span_from_window(
     (pos, total_len, raw_len, is_tail, frag_cap): (usize, usize, usize, bool, usize),
     rest: &str,
@@ -320,8 +244,6 @@ pub(super) fn pick_stage_span_from_window(
             start: total_len,
             end: total_len,
             edge: StageEdge::Final,
-            raw_len,
-            max_bytes: Some(avail.saturating_sub(RESP_WIRE_OVERHEAD)),
         });
     }
     if is_tail {
@@ -329,18 +251,12 @@ pub(super) fn pick_stage_span_from_window(
             .saturating_sub(FINAL_MIN_RESP)
             .saturating_sub(RESP_WIRE_OVERHEAD)
             .min(frag_cap);
-        let (f_end, f_json) = slice_stage_fragment(rest, max_hash, max_json_final);
+        let (f_end, _f_json) = slice_stage_fragment(rest, max_hash, max_json_final);
         if f_end == rest.len() && max_hash >= rest.len() {
             return StagePick::Ready(StageSpan {
                 start: pos,
                 end: total_len,
                 edge: StageEdge::Final,
-                raw_len,
-                max_bytes: Some(
-                    avail
-                        .saturating_sub(f_json)
-                        .saturating_sub(RESP_WIRE_OVERHEAD),
-                ),
             });
         }
     }
@@ -412,6 +328,7 @@ pub(super) fn parse_done_header(
     }
 }
 
+#[cfg(test)]
 pub(super) fn parse_done_header_mut(
     out: &mut Value,
     (base_line, base_order, expected_lines): (u64, u64, u64),
@@ -655,16 +572,9 @@ pub(super) fn drain_owner_closing(
     true
 }
 
-#[derive(Default)]
-pub(super) struct AccumDelta {
-    pub(super) seen_delta: Vec<String>,
-    pub(super) alias_delta: AliasDelta,
-    pub(super) item_delta: ItemDelta,
-    pub(super) item_delta_compact: Vec<CompactItemDelta>,
-    pub(super) hashing_done: bool,
-}
-
+#[cfg(test)]
 pub(super) use super::conversation_history_pull::apply_pull_chunk;
+#[cfg(test)]
 pub(super) struct PullItemBuilder {
     pub(super) text_bytes: usize,
     pub(super) id: CompactItemId,
@@ -689,6 +599,7 @@ pub(super) struct KeysPage {
     pub(super) done: KeysDone,
 }
 
+#[cfg(test)]
 fn json_char_escaped_len(ch: char) -> usize {
     match ch {
         '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
@@ -750,6 +661,7 @@ pub(super) fn base_req_bytes((profile, session, cwd): (&Value, &str, &str)) -> u
         .saturating_add(json_str_utf8_bytes(cwd))
 }
 
+#[cfg(test)]
 pub(super) fn slice_stage_fragment(rest: &str, max_hash: usize, max_json: usize) -> (usize, usize) {
     let cap = rest.len().min(max_hash).min(max_json);
     let prefix = rest.as_bytes().get(..cap).unwrap_or_default();
@@ -897,28 +809,24 @@ pub(super) fn pack_str_batch(
     (out, idx, used)
 }
 
+#[cfg(test)]
 pub(super) fn finalize_pulled_items(
     items: Vec<Option<PullItemBuilder>>,
 ) -> Option<Vec<CompactHistoryItem>> {
-    #[cfg(test)]
     let out = live_ledger::measure_loop_alloc(|| finalize_pulled_items_inner(items))?;
-    #[cfg(not(test))]
-    let out = finalize_pulled_items_inner(items)?;
-    #[cfg(test)]
-    {
-        live_ledger::set_pull_changes(&out);
-        live_ledger::clear_owner(live_ledger::OwnerTag::PullAssembly);
-        if observe::tracking_rust_peaks() {
-            let mut tracker = ArcByteTracker::new();
-            for item in &out {
-                tracker.add_item(item);
-            }
-            observe::record_rust_pull_peak(tracker.total());
+    live_ledger::set_pull_changes(&out);
+    live_ledger::clear_owner(live_ledger::OwnerTag::PullAssembly);
+    if observe::tracking_rust_peaks() {
+        let mut tracker = ArcByteTracker::new();
+        for item in &out {
+            tracker.add_item(item);
         }
+        observe::record_rust_pull_peak(tracker.total());
     }
     Some(out)
 }
 
+#[cfg(test)]
 fn finalize_pulled_items_inner(
     items: Vec<Option<PullItemBuilder>>,
 ) -> Option<Vec<CompactHistoryItem>> {
@@ -943,50 +851,4 @@ fn finalize_pulled_items_inner(
         }
     }
     Some(out)
-}
-
-pub(super) fn merge_delta_fields(
-    out: &Value,
-    (str_pool, pinned): PoolMut<'_>,
-    delta: &mut AccumDelta,
-) -> Option<usize> {
-    let mut added = 0_usize;
-    if let Some(v) = out.get("deltaPool") {
-        let n = extend_str_pool(str_pool, v)?;
-        added = added.saturating_add(n);
-        if n > 0 {
-            delta.hashing_done = true;
-        }
-    }
-    if let Some(v) = out.get("seenDelta") {
-        let list = read_str_list(v)?;
-        added = added.saturating_add(list.len());
-        delta.seen_delta.extend(list);
-        delta.hashing_done = true;
-    }
-    if let Some(v) = out.get("aliasDeltaCompact") {
-        let list = read_compact_alias_deltas(v, str_pool, pinned)?;
-        added = added.saturating_add(list.len());
-        delta.alias_delta.extend(list);
-        delta.hashing_done = true;
-    }
-    if let Some(v) = out.get("aliasDelta") {
-        let list = read_alias_delta(v)?;
-        added = added.saturating_add(list.len());
-        delta.alias_delta.extend(list);
-        delta.hashing_done = true;
-    }
-    if let Some(v) = out.get("itemDeltaCompact") {
-        let list = read_compact_item_deltas(v, str_pool.len(), pinned.len())?;
-        added = added.saturating_add(list.len());
-        delta.item_delta_compact.extend(list);
-        delta.hashing_done = true;
-    }
-    if let Some(v) = out.get("itemDelta") {
-        let list = read_item_delta(v)?;
-        added = added.saturating_add(list.len());
-        delta.item_delta.extend(list);
-        delta.hashing_done = true;
-    }
-    Some(added)
 }

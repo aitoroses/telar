@@ -1,17 +1,20 @@
 #[cfg(test)]
 mod tests {
+    use super::super::attach_transcript::Transcript;
     use super::super::conversation_auth::Binding;
     use super::super::conversation_budget::TurnBudget;
     use super::super::conversation_endpoint::{Page, Paged, SnapshotSource};
     use super::super::conversation_history::{NativeHistory, Routes, set_test_route};
-    use super::super::conversation_history_compact::CompactHistoryItem;
     use super::super::conversation_history_index::{
-        ChunkLines, HistoryIndex, HistoryMetrics, complete_chunk_line_ends, hash_update,
+        HistoryIndex, HistoryMetrics, MAX_RECORD_BYTES,
     };
-    use super::super::conversation_history_reduce::{ChunkReducerPass, ReduceStep};
     use super::super::conversation_history_stage::StageTracker;
     use super::super::conversation_history_test::tests::install_acp_routes;
+    use super::super::conversation_item_encoder::{ItemEncodeStep, ItemFrameEncoder};
     use super::super::conversation_lifecycle::StreamOwner;
+    use super::super::conversation_range_reduce::{RangeReduceStep, RangeReducerPass};
+    use super::super::conversation_source_view::{SourceCache, SourceView};
+    use super::super::conversation_stream_reader::StreamFileCursor;
     use super::super::runner_impl::{ExchangeReply, InstallationWorld};
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -101,7 +104,7 @@ mod tests {
             let batch = hist
                 .changes(b, owner, &mut tb)
                 .expect("unexpected tail failure");
-            out.extend(batch.into_iter().map(|(_, item)| item));
+            out.extend(batch.into_iter().map(|(_, item)| item.to_value_for_test()));
             if out.len() >= want {
                 break;
             }
@@ -219,63 +222,89 @@ mod tests {
         )
     }
 
-    fn chunk_lines_for(raw: &str, stamp: FileStamp) -> ChunkLines {
-        let bytes = raw.as_bytes().to_vec();
-        let line_ends = complete_chunk_line_ends(&bytes);
-        let cut = *line_ends.last().expect("expected LF");
-        let mut hasher = Sha256::new();
-        let mut line_hashers = Vec::with_capacity(line_ends.len());
-        let mut prev = 0_usize;
-        for &end in &line_ends {
-            hash_update(&mut hasher, &bytes[prev..end]);
-            line_hashers.push(hasher.clone());
-            prev = end;
+    fn render_item(
+        mut enc: ItemFrameEncoder,
+        (at, stamp): (&Transcript, FileStamp),
+        cache: &mut SourceCache,
+        metrics: &mut HistoryMetrics,
+    ) -> Value {
+        for _ in 0..512 {
+            let mut tb4 = TurnBudget::fresh();
+            let mut v2 = SourceView::file(at, stamp, cache, &mut tb4, metrics);
+            match enc.step_from_source(&mut v2) {
+                ItemEncodeStep::Pending => {}
+                ItemEncodeStep::Done(frame) => {
+                    return serde_json::from_str(&frame.to_string_for_test()).unwrap();
+                }
+                other @ (ItemEncodeStep::Overflow
+                | ItemEncodeStep::SoftLimit
+                | ItemEncodeStep::StampChanged(_)) => panic!("lf encode failed: {other:?}"),
+            }
         }
-        ChunkLines {
-            bytes: super::super::conversation_wire_frame::ChunkBuf::from_vec(bytes),
-            cut,
-            lines: u64::try_from(line_ends.len()).unwrap(),
-            stamp,
-            base_offset: 0,
-            new_end: u64::try_from(cut).unwrap(),
-            new_hasher: hasher,
-            line_ends,
-            line_hashers,
-            has_more_before_limit: false,
-            trailing_incomplete: None,
-            deferred: None,
-        }
+        panic!("encoder did not finish");
     }
+    fn render_changes(
+        index: &HistoryIndex,
+        changes: Vec<super::super::conversation_range_delta::ChangeRef>,
+        (at, stamp): (&Transcript, FileStamp),
+        cache: &mut SourceCache,
+        metrics: &mut HistoryMetrics,
+    ) -> Vec<Value> {
+        let mut out = Vec::with_capacity(changes.len());
+        for ch in changes {
+            let ord = usize::try_from(ch.order).unwrap();
+            let mut tb3 = TurnBudget::fresh();
+            let mut v = SourceView::file(at, stamp, cache, &mut tb3, metrics);
+            let (mut meta, _, _) = index.item_descriptor(&mut v, ord).unwrap().unwrap();
+            meta.revision = ch.revision;
+            let enc = ItemFrameEncoder::new_from_range(
+                &meta,
+                (ch.raw_start, ch.raw_len),
+                MAX_RECORD_BYTES,
+                None,
+            );
+            out.push(render_item(enc, (at, stamp), cache, metrics));
+        }
 
+        out
+    }
     fn run_reducer_pass(
         world: &mut InstallationWorld,
         profile: &Value,
         cwd: &str,
         raw: &str,
-        stamp: FileStamp,
+        _stamp: FileStamp,
     ) -> Vec<Value> {
-        let index = HistoryIndex::default();
+        let p = Path::new(cwd).join("lf-pass.jsonl");
+        fs::write(&p, raw).unwrap();
+        let at = Transcript::locate(cwd, &p.display().to_string()).unwrap();
+        let stamp = at.stamp().unwrap();
+        let mut index = HistoryIndex::default();
         let tracker = StageTracker::new();
-        let mut pass = ChunkReducerPass::new(
-            chunk_lines_for(raw, stamp),
-            &index,
-            (1, String::from("s-red")),
-            tracker,
-        );
+        let cursor = StreamFileCursor::new(stamp.id(), stamp, (0, stamp.size()), &Sha256::new());
+        let mut pass = RangeReducerPass::new(cursor, &index, (1, String::from("s-red")), tracker);
+        let mut cache = SourceCache::new(4);
         let mut metrics = HistoryMetrics::default();
         let route_meta = (profile, SESS, cwd);
         for _ in 0..512 {
             let mut tb = TurnBudget::fresh();
-            match pass.step(world, route_meta, &index, (&mut tb, &mut metrics)) {
-                ReduceStep::Pending => {}
-                ReduceStep::Done(red) => {
-                    return red
-                        .changes
-                        .iter()
-                        .map(CompactHistoryItem::to_value)
-                        .collect();
+            match pass.step(
+                world,
+                route_meta,
+                (&at, &mut cache, &index),
+                (&mut tb, &mut metrics),
+            ) {
+                RangeReduceStep::Pending => {}
+                RangeReduceStep::Done(red) => {
+                    let mut tb2 = TurnBudget::fresh();
+                    let mut view = SourceView::file(&at, stamp, &mut cache, &mut tb2, &mut metrics);
+                    let (_, changes) = red.commit_index(&mut index, &mut view).unwrap();
+                    return render_changes(&index, changes, (&at, stamp), &mut cache, &mut metrics);
                 }
-                ReduceStep::CapacityExceeded | ReduceStep::Failed => {
+                RangeReduceStep::StampChanged(_)
+                | RangeReduceStep::Incomplete { .. }
+                | RangeReduceStep::CapacityExceeded
+                | RangeReduceStep::Failed => {
                     panic!("reducer pass failed for len {}", raw.len())
                 }
             }
@@ -636,11 +665,10 @@ mod tests {
         let cwd = tdir.display().to_string();
         let probe = tdir.join("probe.jsonl");
         fs::write(&probe, "").unwrap();
-        let stamp =
-            super::super::attach_transcript::Transcript::locate(&cwd, &probe.display().to_string())
-                .unwrap()
-                .stamp()
-                .unwrap();
+        let stamp = Transcript::locate(&cwd, &probe.display().to_string())
+            .unwrap()
+            .stamp()
+            .unwrap();
         let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
         let b_init = binding("s-init", "g1");
         route(&routes, ("s-init", "g1"), (&cwd, &probe));

@@ -1,19 +1,28 @@
+#[cfg(test)]
+#[path = "conversation_item_credit_test.rs"]
+mod item_credit;
 use super::conversation_auth::Binding;
 use super::conversation_budget::TurnBudget;
 #[cfg(test)]
 use super::conversation_budget::observe;
 use super::conversation_endpoint::Page;
+#[cfg(test)]
 use super::conversation_history_compact::CompactHistoryItem;
-use super::conversation_history_index::{HistoryMetrics, PAGE_BYTES, PageEnd, u64_decimal_len};
+use super::conversation_history_index::{
+    HistoryIndex, HistoryMetrics, PAGE_BYTES, PageEnd, u64_decimal_len,
+};
 use super::conversation_item_encoder::{ItemEncodeStep, ItemFrameEncoder};
 use super::conversation_json_writer::{JsonWriter, WriteStep};
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
+use super::conversation_source_view::{SourceErr, SourceView};
 use super::conversation_wire_frame::WireFrame;
 use core::mem;
 use core::task::Poll;
 use serde_json::{Value, json};
+#[cfg(test)]
 use std::sync::Arc;
+use telar_powers::files::FileStamp;
 
 const PAGE_SIMULTANEOUS_BUDGET: usize = 1_325_000;
 
@@ -244,6 +253,7 @@ pub(super) enum PageBuildStep {
     Pending,
     Ready { page: Page, next_index: usize },
     Impossible,
+    StampChanged(FileStamp),
 }
 
 type CarryItem = (usize, WireFrame);
@@ -575,14 +585,13 @@ impl PageBuilder {
     fn accept_encoded_item(
         &mut self,
         encoded: WireFrame,
-        items: &[Arc<CompactHistoryItem>],
+        total_items: usize,
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
     ) -> AcceptItem {
         let Some(env) = self.env.as_ref() else {
             return AcceptItem::Impossible;
         };
-        let total_items = items.len();
         let next_idx = self.cur_index.saturating_add(1);
         let Ok(next_u64) = u64::try_from(next_idx) else {
             return AcceptItem::Impossible;
@@ -613,6 +622,7 @@ impl PageBuilder {
         AcceptItem::Added
     }
 
+    #[cfg(test)]
     fn prepare_active_item(
         &mut self,
         items: &mut [Arc<CompactHistoryItem>],
@@ -665,6 +675,7 @@ impl PageBuilder {
         AcceptItem::Added
     }
 
+    #[cfg(test)]
     fn step_one_active(
         &mut self,
         items: &[Arc<CompactHistoryItem>],
@@ -686,12 +697,150 @@ impl PageBuilder {
                 AcceptItem::PageReady(self.begin_finish_page(items.len(), budget, metrics))
             }
             ItemEncodeStep::Overflow => AcceptItem::Impossible,
+            ItemEncodeStep::StampChanged(s) => {
+                AcceptItem::PageReady(PageBuildStep::StampChanged(s))
+            }
             ItemEncodeStep::Done(encoded) => {
-                self.accept_encoded_item(encoded, items, budget, metrics)
+                self.accept_encoded_item(encoded, items.len(), budget, metrics)
             }
         }
     }
 
+    fn resume_writer(&mut self) -> bool {
+        if self.active.is_some() {
+            return true;
+        }
+        if let Some((ord, mut act)) = self.carry_writer.take()
+            && ord == self.cur_index
+        {
+            act.set_soft_limit(None);
+            self.active = Some(act);
+            return true;
+        }
+        false
+    }
+    fn prepare_active_from_index(
+        &mut self,
+        index: &HistoryIndex,
+        view: &mut SourceView<'_>,
+    ) -> AcceptItem {
+        if self.resume_writer() {
+            return AcceptItem::Added;
+        }
+        let total_items = index.item_count();
+        if self.cur_index >= total_items {
+            return AcceptItem::PageReady(self.begin_finish_page(
+                total_items,
+                view.budget,
+                view.metrics,
+            ));
+        }
+        let next_idx = self.cur_index.saturating_add(1);
+        let Ok(next_u64) = u64::try_from(next_idx) else {
+            return AcceptItem::Impossible;
+        };
+        let end = if next_idx >= total_items {
+            PageEnd::Complete
+        } else {
+            PageEnd::Partial
+        };
+        let Some(env) = self.env.as_ref() else {
+            return AcceptItem::Impossible;
+        };
+        let Ok(soft_limit) = self.item_soft_limit(env, next_u64, end, 0) else {
+            return AcceptItem::PageReady(self.begin_finish_page(
+                total_items,
+                view.budget,
+                view.metrics,
+            ));
+        };
+        let max_item = env.max_body_len(next_u64, end);
+        if view.budget.encode_rem() == 0 {
+            return AcceptItem::PageReady(PageBuildStep::Pending);
+        }
+        let (meta, raw_start, raw_len) = match index.item_descriptor(view, self.cur_index) {
+            Ok(Some(d)) => d,
+            Ok(None) | Err(SourceErr::Invalid) => return AcceptItem::Impossible,
+            Err(SourceErr::Budget) => return AcceptItem::PageReady(PageBuildStep::Pending),
+            Err(SourceErr::StampChanged(s)) => {
+                return AcceptItem::PageReady(PageBuildStep::StampChanged(s));
+            }
+        };
+        let writer =
+            ItemFrameEncoder::new_from_range(&meta, (raw_start, raw_len), max_item, soft_limit);
+        self.active = Some(writer);
+        AcceptItem::Added
+    }
+
+    fn step_one_active_from_source(
+        &mut self,
+        total_items: usize,
+        view: &mut SourceView<'_>,
+    ) -> AcceptItem {
+        #[cfg(test)]
+        live_ledger::set_page_writer_bytes(self.writer_live_bytes());
+        let Some(mut active) = self.active.take() else {
+            return AcceptItem::Impossible;
+        };
+        match active.step_from_source(view) {
+            ItemEncodeStep::Pending => {
+                self.active = Some(active);
+                AcceptItem::PageReady(PageBuildStep::Pending)
+            }
+            ItemEncodeStep::SoftLimit => {
+                self.carry_writer = Some((self.cur_index, active));
+                AcceptItem::PageReady(self.begin_finish_page(
+                    total_items,
+                    view.budget,
+                    view.metrics,
+                ))
+            }
+            ItemEncodeStep::Overflow => AcceptItem::Impossible,
+            ItemEncodeStep::StampChanged(s) => {
+                self.active = Some(active);
+                AcceptItem::PageReady(PageBuildStep::StampChanged(s))
+            }
+            ItemEncodeStep::Done(encoded) => {
+                self.accept_encoded_item(encoded, total_items, view.budget, view.metrics)
+            }
+        }
+    }
+
+    pub(super) fn step_from_index(
+        &mut self,
+        index: &HistoryIndex,
+        view: &mut SourceView<'_>,
+    ) -> PageBuildStep {
+        match self.ensure_envelope(view.budget, view.metrics) {
+            None => return PageBuildStep::Impossible,
+            Some(false) => return PageBuildStep::Pending,
+            Some(true) => {}
+        }
+        if self.pending_finish.is_some() {
+            return self.step_pending_finish(view.budget, view.metrics);
+        }
+        let total_items = index.item_count();
+        if total_items == 0 && self.cur_index == 0 {
+            return self.begin_finish_page(0, view.budget, view.metrics);
+        }
+        if self.seed_from_carry(total_items).is_none() {
+            return PageBuildStep::Impossible;
+        }
+        loop {
+            match self.prepare_active_from_index(index, view) {
+                AcceptItem::Impossible => return PageBuildStep::Impossible,
+                AcceptItem::PageReady(done) => return done,
+                AcceptItem::Added => {}
+            }
+            match self.step_one_active_from_source(total_items, view) {
+                AcceptItem::Impossible => return PageBuildStep::Impossible,
+                AcceptItem::PageReady(done) => return done,
+                AcceptItem::Added => {}
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn step(
         &mut self,
         items: &mut [Arc<CompactHistoryItem>],
@@ -727,6 +876,7 @@ impl PageBuilder {
     }
 }
 
+#[cfg(test)]
 pub(super) fn take_item_encoder(
     items: &mut [Arc<CompactHistoryItem>],
     ord: usize,
@@ -746,109 +896,26 @@ pub(super) fn take_item_encoder(
     Some(ItemFrameEncoder::new(&meta, text, max_len, soft_limit))
 }
 
-pub(super) fn encode_delta(
+pub(super) fn encode_delta_from_source(
     writer: &mut ItemFrameEncoder,
     previous: usize,
-    budget: &mut TurnBudget,
-    metrics: &mut HistoryMetrics,
+    view: &mut SourceView<'_>,
 ) -> ItemEncodeStep {
     #[cfg(test)]
     live_ledger::set_page_writer_bytes(previous.saturating_add(writer.payload_bytes()));
-    let step = writer.step(budget, metrics);
+    let step = writer.step_from_source(view);
     #[cfg(test)]
     {
         let held = match &step {
             ItemEncodeStep::Done(frame) => frame.retained_bytes(),
-            ItemEncodeStep::Overflow | ItemEncodeStep::Pending | ItemEncodeStep::SoftLimit => {
-                writer.payload_bytes()
-            }
+            ItemEncodeStep::Overflow
+            | ItemEncodeStep::Pending
+            | ItemEncodeStep::SoftLimit
+            | ItemEncodeStep::StampChanged(_) => writer.payload_bytes(),
         };
         live_ledger::set_page_writer_bytes(previous.saturating_add(held));
     }
     #[cfg(not(test))]
     let _ = previous;
     step
-}
-
-#[cfg(test)]
-mod item_credit {
-    use super::super::conversation_history_compact::{
-        CompactHistoryItem, CompactItemId, CompactRole,
-    };
-    use super::{
-        Binding, HistoryMetrics, ItemEncodeStep, ItemFrameEncoder, PageBuildStep, PageBuilder,
-        TurnBudget, observe,
-    };
-    use std::sync::Arc;
-
-    fn item(n: u64) -> CompactHistoryItem {
-        CompactHistoryItem {
-            id: CompactItemId::Full(Arc::from("a\nb")),
-            order: n,
-            revision: u64::MAX,
-            role: CompactRole::User,
-            text: String::from("a\"🐱"),
-        }
-    }
-
-    #[test]
-    fn item_credit_exact_first_stops_before_second_prefix() {
-        let binding = Binding {
-            instance: "inst".into(),
-            surface: "surface".into(),
-            seat: "s-000001".into(),
-            generation: "one".into(),
-        };
-        let mut items = [Arc::new(item(0)), Arc::new(item(1))];
-        let expected = items.iter().map(|i| i.to_value()).collect::<Vec<_>>();
-        let cap = serde_json::to_vec(&expected[0]).unwrap().len();
-        let mut builder = PageBuilder::new(
-            &binding,
-            "req",
-            "epoch",
-            0,
-            items.iter().map(|i| i.text.len()).sum(),
-        );
-        let mut m = HistoryMetrics::default();
-        assert_eq!(
-            builder.ensure_envelope(&mut TurnBudget::fresh(), &mut m),
-            Some(true)
-        );
-        observe::reset();
-        let mut b = TurnBudget::with_caps(0, 0, cap);
-        assert!(matches!(
-            builder.step(&mut items, &mut b, &mut m),
-            PageBuildStep::Pending
-        ));
-        assert_eq!(builder.cur_index, 1);
-        assert_eq!(b.encode_rem(), 0);
-        assert_eq!(builder.body.len(), cap);
-        assert_eq!(observe::seat_bytes("_unscoped").encode, cap);
-        assert_eq!(items[1].text, expected[1]["text"]);
-        assert!(builder.active.is_none());
-        let PageBuildStep::Ready { page, .. } =
-            builder.step(&mut items, &mut TurnBudget::fresh(), &mut m)
-        else {
-            panic!("unfinished page")
-        };
-        assert_eq!(page.decoded_items(), expected);
-    }
-
-    #[test]
-    fn item_credit_rejects_prefix_without_emitting_or_allocating() {
-        let meta = item(0).without_text();
-        let mut m = HistoryMetrics::default();
-        let mut b = TurnBudget::with_caps(0, 0, 256);
-        observe::reset();
-        let info = allocation_counter::measure(|| {
-            let mut writer = ItemFrameEncoder::new(&meta, String::new(), 1, None);
-            assert!(matches!(
-                writer.step(&mut b, &mut m),
-                ItemEncodeStep::Overflow
-            ));
-        });
-        assert_eq!(info.bytes_max, 0);
-        assert_eq!(b.encode_rem(), 256);
-        assert_eq!(observe::seat_bytes("_unscoped").encode, 0);
-    }
 }

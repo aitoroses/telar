@@ -1,4 +1,7 @@
 #[cfg(test)]
+#[path = "conversation_history_proof_rows.rs"]
+mod rows;
+#[cfg(test)]
 mod tests {
     use super::super::conversation_auth::Binding;
     use super::super::conversation_budget::TurnBudget;
@@ -9,10 +12,10 @@ mod tests {
         install_acp_routes as install_acp_with_creds, user_line as user_row,
     };
     use super::super::conversation_lifecycle::StreamOwner;
+    use super::rows::{append_str, hidden_row};
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
-    use std::fs::{self, OpenOptions};
-    use std::io::Write;
+    use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use telar_scratch::scratch;
@@ -27,29 +30,6 @@ mod tests {
 
     const fn tb() -> TurnBudget {
         TurnBudget::fresh()
-    }
-
-    fn hidden_row(session: &str, cwd: &str, idx: usize) -> String {
-        json!({
-            "type": "assistant",
-            "uuid": format!("h-{idx}"),
-            "sessionId": session,
-            "cwd": cwd,
-            "timestamp": "2026-12-14T10:00:00.000Z",
-            "message": {
-                "id": format!("mh-{idx}"),
-                "role": "assistant",
-                "model": "claude-opus-4-5",
-                "content": [{ "type": "thinking", "thinking": format!("secret-{idx}") }]
-            }
-        })
-        .to_string()
-    }
-
-    fn append_str(path: &Path, data: &str) {
-        let mut f = OpenOptions::new().append(true).open(path).unwrap();
-        f.write_all(data.as_bytes()).unwrap();
-        f.flush().unwrap();
     }
 
     fn route_seat(
@@ -170,7 +150,7 @@ mod tests {
             }
         }
         assert_eq!(live.len(), 1);
-        assert_eq!(live[0].1["text"], json!("cli-after"));
+        assert_eq!(live[0].1.to_value_for_test()["text"], json!("cli-after"));
         live[0].0.clone()
     }
 
@@ -470,7 +450,10 @@ mod tests {
         for _ in 0..64 {
             let got = hist.changes(b2, StreamOwner(2), &mut tb()).unwrap();
             if !got.is_empty() {
-                assert_eq!(got[0].1["text"], json!("s2-during-verify"));
+                assert_eq!(
+                    got[0].1.to_value_for_test()["text"],
+                    json!("s2-during-verify")
+                );
                 return true;
             }
         }
@@ -484,7 +467,12 @@ mod tests {
     ) -> Vec<(Value, Value)> {
         let mut out = Vec::new();
         for _ in 0..64 {
-            out.extend(hist.changes(b, owner, &mut tb()).unwrap());
+            out.extend(
+                hist.changes(b, owner, &mut tb())
+                    .unwrap()
+                    .into_iter()
+                    .map(|(c, it)| (c, it.to_value_for_test())),
+            );
             if !out.is_empty() {
                 break;
             }
@@ -534,7 +522,10 @@ mod tests {
         }
         assert!(seat2_progressed);
         assert_eq!(delivered.len(), 1);
-        assert_eq!(delivered[0].1["text"], json!("after-4096"));
+        assert_eq!(
+            delivered[0].1.to_value_for_test()["text"],
+            json!("after-4096")
+        );
     }
 
     #[test]
@@ -562,9 +553,10 @@ mod tests {
         assert!(!hist.has_pending_work(&b, StreamOwner(1)));
         let (before, _) = hist.metrics_snapshot();
         for i in 0..100_usize {
-            assert_eq!(
-                hist.changes(&b, StreamOwner(1), &mut tb()).unwrap(),
-                Vec::new()
+            assert!(
+                hist.changes(&b, StreamOwner(1), &mut tb())
+                    .unwrap()
+                    .is_empty()
             );
             assert_eq!(
                 hist.has_pending_work(&b, StreamOwner(1)),
@@ -579,9 +571,10 @@ mod tests {
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].1["text"], json!("completed-after-lf"));
         assert!(!hist.has_pending_work(&b, StreamOwner(1)));
-        assert_eq!(
-            hist.changes(&b, StreamOwner(1), &mut tb()).unwrap(),
-            Vec::new()
+        assert!(
+            hist.changes(&b, StreamOwner(1), &mut tb())
+                .unwrap()
+                .is_empty()
         );
     }
 
@@ -987,12 +980,16 @@ mod tests {
             }
         }
         assert_eq!(delivered.len(), 1);
-        assert_eq!(delivered[0].1["text"], json!("same-len-fourth"));
+        assert_eq!(
+            delivered[0].1.to_value_for_test()["text"],
+            json!("same-len-fourth")
+        );
         assert!(!hist.has_pending_work(&b, StreamOwner(1)));
         for _ in 0..200 {
-            assert_eq!(
-                hist.changes(&b, StreamOwner(1), &mut tb()).unwrap(),
-                Vec::new()
+            assert!(
+                hist.changes(&b, StreamOwner(1), &mut tb())
+                    .unwrap()
+                    .is_empty()
             );
         }
         verify_incompatible_same_length_rewrite(&routes, &mut hist, (&tdir, &cwd));

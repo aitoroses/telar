@@ -10,6 +10,7 @@ mod lifecycle_traces {
     use telar_cli::cli::{
         Authority, AuthorityUpdate, Binding, ConversationDriver, ConversationEndpoint,
         ConversationService, LivePermissions, Page, Paged, SnapshotSource, StreamOwner, TurnBudget,
+        Upserts,
     };
     use telar_core::world::{Clock, ManualClock, TimestampMs};
     use telar_scratch::{Scratch, socket_dir};
@@ -174,12 +175,7 @@ mod lifecycle_traces {
             }
         }
 
-        fn changes(
-            &mut self,
-            _: &Binding,
-            _: StreamOwner,
-            _: &mut TurnBudget,
-        ) -> Option<Vec<(Value, Value)>> {
+        fn changes(&mut self, _: &Binding, _: StreamOwner, _: &mut TurnBudget) -> Option<Upserts> {
             let mut emit = self.emit.lock().unwrap();
             if !*emit {
                 return Some(Vec::new());
@@ -188,7 +184,8 @@ mod lifecycle_traces {
             drop(emit);
             Some(vec![(
                 json!({ "epoch": self.active, "offset": 2 }),
-                json!({ "id": "m1", "order": 1, "revision": 1, "role": "user", "text": "after" }),
+                json!({ "id": "m1", "order": 1, "revision": 1, "role": "user", "text": "after" })
+                    .into(),
             )])
         }
     }
@@ -682,7 +679,7 @@ mod lifecycle_traces {
             binding: &Binding,
             owner: StreamOwner,
             _: &mut TurnBudget,
-        ) -> Option<Vec<(Value, Value)>> {
+        ) -> Option<Upserts> {
             if self.owner.as_ref() != Some(&(owner, binding.generation.clone())) {
                 return None;
             }
@@ -699,7 +696,7 @@ mod lifecycle_traces {
                 .push(SourceOp::Changes(owner, binding.generation.clone()));
             Some(vec![(
                 json!({ "epoch": self.epoch, "offset": self.offset }),
-                json!({ "id": format!("m{}", self.offset), "order": self.offset, "revision": self.offset, "role": "assistant", "text": "live" }),
+                json!({ "id": format!("m{}", self.offset), "order": self.offset, "revision": self.offset, "role": "assistant", "text": "live" }).into(),
             )])
         }
 

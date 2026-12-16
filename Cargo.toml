@@ -17,7 +17,6 @@ debug = "line-tables-only"
 opt-level = 1
 
 [workspace.dependencies]
-allocation-counter = "0.8.1"
 anstream = "1.0.1"
 anstyle = "1.0.15"
 assert_cmd = "2.2.2"
@@ -52,6 +51,7 @@ telar-view = { path = "crates/telar-view" }
 tempfile = "3.27.0"
 terminal_size = "0.4.3"
 thiserror = "2.0.21"
+tracking-allocator = { version = "0.4.0", default-features = false }
 trybuild = "1.0"
 tsrs_compiler = "=7.1.0-beta.tsrs6"
 tsrs_core = "=7.1.0-beta.tsrs6"
@@ -118,7 +118,7 @@ normal = [
   "tsrs_core",
   "tsrs_vfs",
 ]
-dev = ["allocation-counter", "assert_cmd", "hmac", "predicates", "rusqlite", "serde_json", "sha2", "telar-powers", "telar-scenario", "telar-scratch"]
+dev = ["assert_cmd", "hmac", "predicates", "rusqlite", "serde_json", "sha2", "telar-powers", "telar-scenario", "telar-scratch", "tracking-allocator"]
 
 [workspace.metadata.dependencies.telar-scratch]
 normal = ["tempfile"]

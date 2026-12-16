@@ -202,7 +202,7 @@ mod tests {
             let (after, _) = hist.metrics_snapshot();
             assert!(after.read_bytes.saturating_sub(before.read_bytes) <= CHUNK_CAP);
             assert!(after.hash_bytes.saturating_sub(before.hash_bytes) <= CHUNK_CAP);
-            got.extend(ups.into_iter().map(|(_, item)| item));
+            got.extend(ups.into_iter().map(|(_, item)| item.to_value_for_test()));
             if !hist.has_pending_work(binding, owner) {
                 break;
             }
@@ -641,7 +641,7 @@ mod tests {
             let rd = after.read_bytes.saturating_sub(before.read_bytes);
             let hs = after.hash_bytes.saturating_sub(before.hash_bytes);
             assert!(enc <= CHUNK_CAP && rd <= CHUNK_CAP && hs <= CHUNK_CAP);
-            if enc > 0 && rd == 0 {
+            if enc > 0 && hs == 0 {
                 seed_turns = seed_turns.saturating_add(1);
                 probe_seed_sibling(hist, (b2, o2, r2), &mut s2_during_seed);
             }

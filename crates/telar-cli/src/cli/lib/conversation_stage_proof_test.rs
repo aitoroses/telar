@@ -151,6 +151,7 @@ mod tests {
 
     fn consume_snapshot_frames(frames: Vec<Value>, items: &mut Vec<Value>) -> Option<Value> {
         for f in frames {
+            assert_ne!(f["kind"], json!("error"), "unexpected error frame: {f}");
             if f["kind"] != json!("snapshot") {
                 continue;
             }
@@ -183,7 +184,10 @@ mod tests {
                 return (items, cur, tot, digest_turns);
             }
         }
-        panic!("{tag}: snapshot did not complete");
+        panic!(
+            "{tag}: snapshot did not complete (items={} tot={tot:?} digest_turns={digest_turns})",
+            items.len()
+        );
     }
 
     fn write_two_routes(r: &RouteScratch, b1: &str, b2: &str) {

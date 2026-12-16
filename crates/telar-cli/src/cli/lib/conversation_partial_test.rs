@@ -155,19 +155,25 @@ mod tests {
             }
         }
         let committed = fs::metadata(file).unwrap().len();
-        let (_, retained_before) = hist.lock().unwrap().metrics_snapshot();
+        let (before, _) = hist.lock().unwrap().metrics_snapshot();
         let old_text = format!("OLD_STALE_SPILL_{}", "x".repeat(550_000));
         append_raw(file, &user_line("sess-1", cwd, "u-partial", &old_text));
         let mut spilled = false;
         for _ in 0..16 {
             let _ = ep.turn_clock(clock);
-            let (_, retained_now) = hist.lock().unwrap().metrics_snapshot();
-            if retained_now >= retained_before.saturating_add(TURN_CAP) {
+            let history = hist.lock().unwrap();
+            let (now, _) = history.metrics_snapshot();
+            if now.read_bytes >= before.read_bytes.saturating_add(TURN_CAP)
+                && history.retained_js_bytes() > 0
+            {
                 spilled = true;
                 break;
             }
         }
-        assert!(spilled, "unfinished >256 KiB record must spill first chunk");
+        assert!(
+            spilled,
+            "unfinished record must have a live stage after 256 KiB of input"
+        );
         let new_text = rewrite_unfinished_in_place(cwd, file, committed);
         (committed, new_text)
     }

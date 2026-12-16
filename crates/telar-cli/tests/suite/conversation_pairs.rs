@@ -8,7 +8,7 @@ mod ordered_pairs {
     use std::sync::{Arc, Mutex};
     use telar_cli::cli::{
         Binding, ConversationDriver, ConversationEndpoint, Page, Paged, SnapshotSource,
-        StreamOwner, TurnBudget,
+        StreamOwner, TurnBudget, Upserts,
     };
     use telar_scratch::{Scratch, socket_dir};
 
@@ -224,7 +224,7 @@ mod ordered_pairs {
             _: &Binding,
             owner: StreamOwner,
             _: &mut TurnBudget,
-        ) -> Option<Vec<(Value, Value)>> {
+        ) -> Option<Upserts> {
             let mut s = self.0.lock().unwrap();
             let bad = s.owner != Some(owner) || s.staged_focus.is_some();
             if bad {
