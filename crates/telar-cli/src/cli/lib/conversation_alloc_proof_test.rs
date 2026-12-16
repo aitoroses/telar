@@ -728,6 +728,60 @@ mod tests {
     }
 
     #[test]
+    fn live_peak_ledger_alloc_live_large_first_slow_client() {
+        let mut fx = open_warm_endpoint("alloc-live-large", "");
+        let seed = blocks_row(
+            &fx.cwd,
+            "s1",
+            "u-seed",
+            Some("m-seed"),
+            &[String::from("seed")],
+        );
+        fs::write(&fx.f1, &seed).unwrap();
+        let (mut ui1, mut ui2) = (
+            ClientSock::connect(fx.ep.socket()),
+            ClientSock::connect(fx.ep.socket()),
+        );
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui1,
+            ("surface", SEAT1),
+            &fx.creds,
+        );
+        handshake(
+            &mut fx.ep,
+            &fx.clock,
+            &mut ui2,
+            ("surface", SEAT2),
+            &fx.creds,
+        );
+        let (open_items, open_cur, _) =
+            drive_open_measured(&mut fx, &mut ui1, None, ("r-open", None), (4, 0));
+        assert_eq!(open_items.len(), 1);
+        ui1.send(&ui1.frame("ack", &json!({ "requestId": "r-open", "cursor": open_cur })));
+        let _ = fx.ep.turn_clock(&fx.clock);
+        fx.ep.set_client_write_cap(Some(16_384));
+        append_str(&fx.f1, &large_first_500_row(&fx.cwd, &anchor_3k(), "a"));
+        let b1 = Binding {
+            instance: String::from("acme"),
+            surface: String::from("acme/surface/chat/1"),
+            seat: String::from(SEAT1),
+            generation: String::from("gen-1"),
+        };
+        fx.hist.lock().unwrap().inject_dirty_for_test(&b1);
+        let (upserts, report) =
+            drive_live_upserts_measured(&mut fx, &mut ui1, &mut ui2, 500, 1_012_878);
+        assert_eq!(upserts.len(), 500);
+        for (i, item) in upserts.iter().enumerate() {
+            let n = if i == 0 { 450_000 } else { 1122 };
+            assert_eq!(item["text"], format!("a-{i:03}-{}", "x".repeat(n)));
+        }
+        assert!(fx.ep.peers.values().all(|p| p.out_empty()));
+        assert_report_bounded("live-large-first", &report);
+    }
+
+    #[test]
     fn live_peak_ledger_alloc_live_repeated_revisions_and_slow_client() {
         let mut fx = open_warm_endpoint("alloc-live-rep", "");
         let seed = blocks_row(
@@ -771,8 +825,12 @@ mod tests {
         };
         fx.hist.lock().unwrap().inject_dirty_for_test(&b1);
         let (upserts, report) =
-            drive_live_upserts_measured(&mut fx, &mut ui1, &mut ui2, 1, 250_000);
-        assert_ne!(upserts.len(), 0);
+            drive_live_upserts_measured(&mut fx, &mut ui1, &mut ui2, 5, 250_000);
+        assert_eq!(upserts.len(), 5);
+        for (i, item) in upserts.iter().enumerate() {
+            assert_eq!(item["text"], format!("v{i}-{}", "R".repeat(49_900)));
+        }
+        assert!(fx.ep.peers.values().all(|p| p.out_empty()));
         assert_report_bounded("live-repeated-slow-client", &report);
     }
 
