@@ -4,7 +4,7 @@ use super::acp_client::{AcpRunOut, AcpTurnHooks, OpenAdapter};
 use super::config::{ProfileConfig, SeatingConfig};
 #[cfg(test)]
 use super::crash_seam_test::crash_seam::drive_with_crash_plan as drive_runtime_turn;
-use super::home::InstallationHome;
+use super::home::{InstallationHome, files_for_dir};
 use super::host::HostMode;
 use super::host_runner::{ActiveSeatInfo, TurnGuard};
 use super::seat_state::{is_seat_local, write_seat_state, write_seat_state_while};
@@ -16,6 +16,7 @@ use core::time::Duration;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -23,6 +24,7 @@ use telar_core::case::Engine;
 use telar_core::protocol::CaseId;
 use telar_core::seat::SeatId;
 use telar_core::world::ManualClock;
+use telar_powers::files::{FileIdentity, FilesPower};
 use telar_powers::process::{
     CallDeadline, GroupExit, LiveGroup, Monotonic, StdioRequest, Stopwatch, is_pgid_gone,
 };
@@ -70,6 +72,22 @@ pub(super) struct WorkerDone {
     pub cancelled: Option<CancelReason>,
     pub adapter: Option<IdleAdapter>,
     pub refused: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
+    )
+)]
+pub(super) struct PoolSnapshot {
+    pub turns: BTreeSet<String>,
+    pub idle: BTreeSet<String>,
+    pub detached: BTreeSet<String>,
+    pub recovery_pending: BTreeSet<String>,
+    pub holding: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +234,17 @@ pub(super) enum NewTurns {
     Hold,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PoolOwner {
+    instance: String,
+    state_root: PathBuf,
+    state_ident: FileIdentity,
+    share_root: PathBuf,
+    share_ident: FileIdentity,
+    config_root: PathBuf,
+    config_ident: FileIdentity,
+}
+
 pub(super) struct TurnPool {
     turns: BTreeMap<String, InFlight>,
     idle: BTreeMap<String, IdleAdapter>,
@@ -227,6 +256,7 @@ pub(super) struct TurnPool {
     new_turns: NewTurns,
     mode: HostMode,
     time: Arc<dyn Monotonic>,
+    owner: Option<PoolOwner>,
 }
 
 impl Default for TurnPool {
@@ -243,11 +273,53 @@ impl Default for TurnPool {
             new_turns: NewTurns::Start,
             mode: HostMode::Loop,
             time: Arc::new(Stopwatch::start()),
+            owner: None,
         }
     }
 }
 
 impl TurnPool {
+    pub(super) fn for_home(home: &InstallationHome) -> Result<Self, String> {
+        let (state_root, state_ident) = root_ident(&home.state_files()?)?;
+        let (share_root, share_ident) = root_ident(&home.share_files()?)?;
+        let (config_root, config_ident) = root_ident(&files_for_dir(&home.config_dir)?)?;
+        Ok(Self {
+            owner: Some(PoolOwner {
+                instance: home.name.clone(),
+                state_root,
+                state_ident,
+                share_root,
+                share_ident,
+                config_root,
+                config_ident,
+            }),
+            ..Self::default()
+        })
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
+        )
+    )]
+    pub(super) fn matches_home(&self, instance: &str, roots: [(&Path, FileIdentity); 3]) -> bool {
+        let [
+            (state_root, state_ident),
+            (share_root, share_ident),
+            (config_root, config_ident),
+        ] = roots;
+        self.owner.as_ref().is_some_and(|owner| {
+            owner.instance == instance
+                && owner.state_root == state_root
+                && owner.state_ident == state_ident
+                && owner.share_root == share_root
+                && owner.share_ident == share_ident
+                && owner.config_root == config_root
+                && owner.config_ident == config_ident
+        })
+    }
     pub(super) fn start(
         &mut self,
         meta: TurnMeta,
@@ -387,6 +459,34 @@ impl TurnPool {
 
     pub(super) fn contains(&self, seat: &str) -> bool {
         self.turns.contains_key(seat) || self.detached.contains(seat)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
+        )
+    )]
+    pub(super) fn has_live_or_pending(&self, seat: &str) -> bool {
+        self.contains(seat) || self.idle.contains_key(seat) || self.recovery_pending.contains(seat)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
+        )
+    )]
+    pub(super) fn snapshot(&self) -> PoolSnapshot {
+        PoolSnapshot {
+            turns: self.turns.keys().cloned().collect(),
+            idle: self.idle.keys().cloned().collect(),
+            detached: self.detached.clone(),
+            recovery_pending: self.recovery_pending.clone(),
+            holding: self.is_holding(),
+        }
     }
 
     pub(super) fn admits(&self, seat: &str) -> bool {
@@ -651,4 +751,14 @@ impl AcpTurnHooks for WorkerHooks {
         self.kept = Some(open);
         None
     }
+}
+
+fn root_ident(power: &FilesPower) -> Result<(PathBuf, FileIdentity), String> {
+    let real = power
+        .real_path("")
+        .map_err(|e| format!("HOME_ERROR: {e}"))?;
+    let ident = power
+        .file_identity("")
+        .map_err(|e| format!("HOME_ERROR: {e}"))?;
+    Ok((real, ident))
 }

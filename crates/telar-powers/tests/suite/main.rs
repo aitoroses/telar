@@ -5,6 +5,7 @@ mod files_reserve_enroll;
 mod files_reserve_enroll_bind;
 mod files_retire;
 mod files_scope;
+mod files_sqlite_lock;
 mod files_watch_scope;
 mod grants;
 mod live_group;

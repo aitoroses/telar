@@ -48,6 +48,25 @@ pub(super) fn guard_seat(home: &InstallationHome, seat: &str) -> Result<SeatGuar
     guard_seat_in(&home.state_dir, seat)
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
+    )
+)]
+pub(super) fn held_seats_in(state_dir: &Path) -> BTreeSet<String> {
+    let prefix = state_dir.join("seats");
+    HELD.with_borrow(|held| {
+        held.iter()
+            .filter_map(|path| path.strip_prefix(&prefix).ok())
+            .filter_map(|rel| rel.to_str())
+            .filter_map(|name| name.strip_suffix(".lock"))
+            .map(ToOwned::to_owned)
+            .collect()
+    })
+}
+
 pub(super) fn guard_seat_in(state_dir: &Path, seat: &str) -> Result<SeatGuard, String> {
     let (lock, state) = (format!("seats/{seat}.lock"), files_for_dir(state_dir)?);
     let key = state_dir.join(&lock);

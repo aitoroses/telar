@@ -2,7 +2,7 @@ use self::surface_check::validate_surfaces;
 use super::config::{
     HostConfig, ProfileConfig, RoleSeatingConfig, SeatingConfig, SeatingMode, parse_seating,
 };
-use super::files_bridge::GrantedJsFilesBridge;
+use super::files_bridge::{GrantedJsFilesBridge, world_roots_for};
 use super::home::{InstallationHome, files_for_dir};
 use super::host_runner::{EndRequest, PollRequest, WakeRequest};
 use super::installation::verified_installation_in;
@@ -37,9 +37,9 @@ use telar_scenario::plugin::{DeclaredPlugin, PluginError, PluginTransport, Stdio
 #[path = "surface_check.rs"]
 mod surface_check;
 use telar_std::host::{
-    ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, Granted, GrantedProcess, GrantedRequest, NamedBridge,
-    ProcessExecutor, ProcessFailure, ProcessRequest, ProcessRun, RunnerReport, Turn, WorldProcess,
-    WorldRoots, exchange_granted, format_utc_iso, grant_refused, parse_runner_report,
+    Granted, GrantedProcess, GrantedRequest, NamedBridge, ProcessExecutor, ProcessFailure,
+    ProcessRequest, ProcessRun, RunnerReport, Turn, WorldProcess, exchange_granted, format_utc_iso,
+    grant_refused, parse_runner_report,
 };
 
 pub(super) struct RunnerRegistry<'a> {
@@ -797,13 +797,8 @@ fn acquire_world_transport(
 
 impl InstallationWorld {
     pub(super) fn open(config: &HostConfig, home: &InstallationHome) -> Result<Self, String> {
-        let granted = home.state_dir.join(GRANTED_ROOTS_DIR);
-        create_granted_roots(config, &granted)?;
-        let roots = WorldRoots {
-            config: config.checkout_dir.clone(),
-            granted,
-            artifacts: home.share_dir.join(ARTIFACTS_ROOT),
-        };
+        let roots = world_roots_for(config, home);
+        create_granted_roots(config, &roots.granted)?;
         let roster = config.spec.roster().clone();
         let bridge = Arc::new(GrantedProcess::new(
             roster.clone(),

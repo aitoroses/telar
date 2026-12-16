@@ -7,6 +7,14 @@ mod attach;
 mod attach_clock_test;
 mod attach_transcript;
 mod build;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "dormant U2 cache_use policy; U3 and U4 wire live consumers"
+    )
+)]
+mod cache_use;
 mod case_moves;
 mod case_view;
 #[cfg(test)]
