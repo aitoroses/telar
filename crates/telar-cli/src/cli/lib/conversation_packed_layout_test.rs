@@ -360,4 +360,44 @@ mod tests {
             metrics.read_bytes
         );
     }
+    #[test]
+    fn cold_escape_resumes_on_every_read_boundary() {
+        use super::super::attach_transcript::Transcript;
+        use super::super::conversation_source_view::{
+            JsonTokenCursor, SOURCE_PAGE_BYTES, SourceCache,
+        };
+        use std::{fs, iter};
+        use telar_scratch::scratch;
+        let root = scratch("escape-resume").unwrap();
+        let file = root.join("tokens.jsonl");
+        for (escaped, expected) in [(r"\n", "\n"), (r"\u0061", "a"), (r"\ud834\udd1e", "𝄞")] {
+            for split in 1..escaped.len() {
+                let start = SOURCE_PAGE_BYTES
+                    .checked_sub(split)
+                    .unwrap()
+                    .checked_sub(1)
+                    .unwrap();
+                fs::write(&file, format!("{}\"{escaped}!\"\n", " ".repeat(start))).unwrap();
+                let at =
+                    Transcript::locate(root.to_str().unwrap(), file.to_str().unwrap()).unwrap();
+                let stamp = at.stamp().unwrap();
+                let mut metrics = HistoryMetrics::default();
+                let mut cache = SourceCache::new(1);
+                let mut tb = TurnBudget::with_caps(SOURCE_PAGE_BYTES, 0, 0);
+                let mut view = SourceView::file(&at, stamp, &mut cache, &mut tb, &mut metrics);
+                let _ = view.read_chunk(0).unwrap();
+                let mut token =
+                    JsonTokenCursor::open(&mut view, u32::try_from(start).unwrap()).unwrap();
+                assert!(matches!(token.next_byte(&mut view), Err(SourceErr::Budget)));
+                let mut tb = TurnBudget::fresh();
+                let mut view = SourceView::file(&at, stamp, &mut cache, &mut tb, &mut metrics);
+                let out: Vec<_> = iter::from_fn(|| token.next_byte(&mut view).unwrap()).collect();
+                assert_eq!(
+                    out,
+                    format!("{expected}!").as_bytes(),
+                    "{escaped} at {split}"
+                );
+            }
+        }
+    }
 }

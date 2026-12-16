@@ -217,6 +217,12 @@ enum ItemWrite {
     Owner,
     Body,
 }
+#[cfg(test)]
+use core::cell::Cell;
+#[cfg(test)]
+thread_local! {
+    pub(super) static FORCE_COMMIT_YIELD: Cell<Option<usize>> = const { Cell::new(None) };
+}
 #[derive(Default)]
 pub(super) struct CommitCursor {
     preflight: Preflight,
@@ -578,6 +584,38 @@ impl HistoryIndex {
         Ok(())
     }
 
+    fn build_packed_item(
+        d: &CompactItemDelta,
+        delta: &PackedDeltaApply,
+        anchor_pos: u32,
+        owner: &str,
+        owner_pos: u32,
+    ) -> Result<PackedItem, SourceErr> {
+        let digest = parse_digest_hex_16(&d.hash).ok_or(SourceErr::Invalid)?;
+        let (revision, raw_start, raw_len) = delta
+            .body_ranges
+            .get(&d.order)
+            .copied()
+            .ok_or(SourceErr::Invalid)?;
+        let raw_len_minus_1 = raw_len.checked_sub(1).ok_or(SourceErr::Invalid)?;
+        Ok(PackedItem {
+            digest,
+            slot: d.item_ref.slot,
+            left: ITEM_NONE,
+            right: ITEM_NONE,
+            balance: 0,
+            revision,
+            role: role_to_u8(d.item_ref.role),
+            anchor_prefix: prefix_to_u8(d.item_ref.prefix),
+            raw_start,
+            raw_len_minus_1,
+            owner_absent: u8::from(owner.is_empty()),
+            sort_hint: 0,
+            anchor_pos,
+            owner_pos: if owner.is_empty() { 0 } else { owner_pos },
+        })
+    }
+
     fn commit_packed_items(
         &mut self,
         view: &mut SourceView<'_>,
@@ -600,33 +638,16 @@ impl HistoryIndex {
                 return Err(SourceErr::Invalid);
             }
             self.commit_strings(view, (anchor, anchor_pos), (owner, owner_pos), cursor)?;
-            let digest = parse_digest_hex_16(&d.hash).ok_or(SourceErr::Invalid)?;
-            let (revision, raw_start, raw_len) = delta
-                .body_ranges
-                .get(&d.order)
-                .copied()
-                .ok_or(SourceErr::Invalid)?;
-            let raw_len_minus_1 = raw_len.checked_sub(1).ok_or(SourceErr::Invalid)?;
             let prev_len = self.packed.items.len();
-            let item = PackedItem {
-                digest,
-                slot: d.item_ref.slot,
-                left: ITEM_NONE,
-                right: ITEM_NONE,
-                balance: 0,
-                revision,
-                role: role_to_u8(d.item_ref.role),
-                anchor_prefix: prefix_to_u8(d.item_ref.prefix),
-                raw_start,
-                raw_len_minus_1,
-                owner_absent: u8::from(owner.is_empty()),
-                sort_hint: 0,
-                anchor_pos,
-                owner_pos: if owner.is_empty() { 0 } else { owner_pos },
-            };
+            let item = Self::build_packed_item(d, delta, anchor_pos, owner, owner_pos)?;
             let _ = self.packed.upsert_item(view, anchor, item)?;
             cursor.write = ItemWrite::Anchor;
             cursor.item = cursor.item.saturating_add(1);
+            #[cfg(test)]
+            if FORCE_COMMIT_YIELD.get() == Some(self.packed.items.len()) {
+                FORCE_COMMIT_YIELD.set(None);
+                return Err(SourceErr::Budget);
+            }
             if self.packed.items.len() > prev_len {
                 self.meta_bytes = self
                     .meta_bytes
