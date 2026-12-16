@@ -76,7 +76,13 @@ pub(super) enum WriteAttempt {
     Closed,
 }
 
+#[cfg(test)]
+#[path = "conversation_handoff_test.rs"]
+pub(super) mod handoff;
+
 struct OutFrame {
+    #[cfg(test)]
+    lease: Option<handoff::FrameLease>,
     bytes: Vec<u8>,
     sent: usize,
     owner: FrameOwner,
@@ -158,16 +164,6 @@ impl Peer {
         }
     }
 
-    #[cfg(test)]
-    pub(super) const fn set_write_cap(&mut self, cap: Option<usize>) {
-        self.write_cap = cap;
-    }
-
-    #[cfg(test)]
-    pub(super) const fn set_write_block(&mut self, block: WriteBlock) {
-        self.write_block = block;
-    }
-
     pub(super) const fn out_len(&self) -> usize {
         self.out_bytes
     }
@@ -238,6 +234,8 @@ impl Peer {
         bytes.extend_from_slice(line.as_bytes());
         bytes.push(b'\n');
         self.out.push_back(OutFrame {
+            #[cfg(test)]
+            lease: None,
             bytes,
             sent: 0,
             owner,
@@ -397,6 +395,10 @@ impl Peer {
         match self.io.write_some(slice) {
             Ok(PeerWrite::Written(n)) => {
                 let take = n.min(slice.len());
+                #[cfg(test)]
+                if let Some(lease) = &front.lease {
+                    lease.written(&front.bytes, take);
+                }
                 front.sent = front.sent.saturating_add(take);
                 self.out_bytes = self.out_bytes.saturating_sub(take);
                 self.written = self

@@ -147,6 +147,8 @@ pub(super) struct PendingInbound {
 }
 
 pub(super) struct PendingOffer {
+    #[cfg(test)]
+    lease: Option<super::conversation_delivery::handoff::FrameLease>,
     pub(super) job: FrameEncodeJob,
     pub(super) op_id: u64,
     pub(super) request: String,
@@ -658,6 +660,8 @@ pub(super) fn queue_offer_frame(
         job
     };
     peer.wire.offer = Some(Box::new(PendingOffer {
+        #[cfg(test)]
+        lease: page.lease,
         job,
         op_id,
         request: request.to_owned(),
@@ -687,6 +691,10 @@ pub(super) fn step_pending_offer(
         ep.gap(peer, &offer.request);
         return 1;
     }
+    #[cfg(test)]
+    if let (Some(lease), FrameEncodeJob::Validating(job)) = (&offer.lease, &offer.job) {
+        lease.validating(&job.line);
+    }
     match ep
         .decoder
         .step_encode(peer.wire.owner_id, &mut offer.job, &mut peer.budget)
@@ -698,7 +706,7 @@ pub(super) fn step_pending_offer(
             ep.gap(peer, &offer.request);
         }
         ValidateStep::Ok(line) => {
-            finish_validated_offer(ep, peer, &offer, &line);
+            finish_validated_offer(ep, peer, &mut offer, &line);
         }
     }
     1
@@ -707,7 +715,7 @@ pub(super) fn step_pending_offer(
 fn finish_validated_offer(
     ep: &mut ConversationEndpoint,
     peer: &mut Peer,
-    offer: &PendingOffer,
+    offer: &mut PendingOffer,
     line: &str,
 ) {
     if !ep.peer_authorized(peer) {
@@ -732,6 +740,10 @@ fn finish_validated_offer(
         }
         None
     };
+    #[cfg(test)]
+    if let Some(lease) = offer.lease.take() {
+        lease.queued(peer);
+    }
     apply_offered_page(
         peer,
         (offer.op_id, &offer.request, offer.kind),

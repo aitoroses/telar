@@ -17,6 +17,8 @@ pub struct Page {
     pub items: Vec<Value>,
     pub complete: bool,
     pub encoded_line: Option<String>,
+    #[cfg(test)]
+    pub(super) lease: Option<super::conversation_delivery::handoff::FrameLease>,
 }
 
 #[cfg(test)]

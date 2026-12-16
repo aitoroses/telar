@@ -464,6 +464,7 @@ mod tests {
                 cursor: json!({ "epoch": "ep-focus", "offset": 1 }),
                 complete: true,
                 encoded_line: None,
+                lease: None,
             })
         }
 

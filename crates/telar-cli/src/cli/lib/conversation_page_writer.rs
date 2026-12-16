@@ -441,6 +441,8 @@ impl FrameSink {
             cursor: env.cursor(self.offset),
             items: Vec::new(),
             complete: self.end == PageEnd::Complete,
+            #[cfg(test)]
+            lease: super::conversation_delivery::handoff::FrameLease::start(&line),
             encoded_line: Some(line),
         }))
     }
