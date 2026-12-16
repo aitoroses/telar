@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.54.1](https://github.com/aitoroses/telar/compare/v6.54.0...v6.54.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **cli:** use the same visible history for compact and full brief sections ([#766](https://github.com/aitoroses/telar/issues/766)) ([234a2df](https://github.com/aitoroses/telar/commit/234a2dfc45adaec121865e5de75eed157df2dadd))
+
 ## [6.54.0](https://github.com/aitoroses/telar/compare/v6.53.0...v6.54.0) (2026-12-16)
 
 
