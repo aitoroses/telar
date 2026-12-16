@@ -388,6 +388,9 @@ pub(super) fn open_sqlite_with_provenance(
         },
     };
     let open_path = before.as_ref().map_or(target, |(canon, _)| canon.as_path());
+    if matches!(mode, SqliteOpenMode::Existing) {
+        let _drop_lock = File::open(open_path).map_err(|err| io_err(&err))?;
+    }
     let conn = open_conn(open_path)?;
     conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
         .map_err(|err| FilesError::Sqlite {
