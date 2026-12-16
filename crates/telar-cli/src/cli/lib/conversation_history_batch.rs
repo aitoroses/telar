@@ -48,10 +48,14 @@ pub(super) fn resume_suffix_limits(r: &ResumeState) -> ReduceLimits {
     let res = r
         .delta_total_bytes
         .saturating_add(r.staged_index.meta_bytes);
+    let _ = (used, max_changes, empty_prev, wire, res);
     ReduceLimits {
-        max_change_bytes: Some(wire),
-        inline_changes: empty_prev,
-        ..ReduceLimits::bounded(max_changes, incoming_room_for_budget(res))
+        item_max_changes: None,
+        item_max_incoming_bytes: None,
+        max_changes: usize::MAX,
+        max_change_bytes: None,
+        max_incoming_bytes: MAX_BYTES,
+        inline_changes: false,
     }
 }
 
