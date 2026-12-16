@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use telar_core::case::Engine;
 use telar_core::protocol::{ExactJson, RosterSpec, is_valid_instance_name, sha256_bytes_hex};
 use telar_core::world::ManualClock;
-use telar_powers::files::{FileIdentity, FilesError, FilesPower};
+use telar_powers::files::{FileIdentity, FilesError, FilesPower, OpenExclusion};
 use telar_std::host::{GRANTED_ROOTS_DIR, WorldRoots};
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -47,6 +47,7 @@ pub(in super::super) struct CheckedInstallation<'a> {
     writers: &'a dyn WriterDomain,
     roots: WorldRoots,
     provenance: InstallationProvenance,
+    trail_provenance_protected: bool,
 }
 
 impl<'a> CheckedInstallation<'a> {
@@ -57,7 +58,8 @@ impl<'a> CheckedInstallation<'a> {
         pool: &'a TurnPool,
         writers: &'a dyn WriterDomain,
     ) -> Result<Self, PolicyOutcome> {
-        let (roots, provenance) = validate_provenance(home, config, engine, pool)?;
+        let (roots, provenance) = validate_provenance(home, config, engine, pool, None)?;
+        let trail_provenance_protected = engine.store().is_provenance_protected();
         Ok(Self {
             home,
             config,
@@ -66,6 +68,7 @@ impl<'a> CheckedInstallation<'a> {
             writers,
             roots,
             provenance,
+            trail_provenance_protected,
         })
     }
 
@@ -110,6 +113,11 @@ impl<'a> CheckedInstallation<'a> {
     }
 
     pub(super) fn try_pin_writers(&self) -> Result<Box<dyn WriterPin + 'a>, PolicyOutcome> {
+        if !self.trail_provenance_protected {
+            return Err(PolicyOutcome::Deferred(DeferReason::WriterUnavailable(
+                String::from("installation trail was opened without replacement exclusion"),
+            )));
+        }
         let binding = self.writers.binding().map_err(PolicyOutcome::Deferred)?;
         if !binding_matches_provenance(&binding, &self.provenance) {
             return Err(PolicyOutcome::Deferred(DeferReason::WriterUnavailable(
@@ -136,6 +144,14 @@ impl<'a> CheckedInstallation<'a> {
         self.writers.continuity_epoch()
     }
 
+    pub(super) fn note_identity_loss(&self, attempt: &str, gkey: &str) {
+        self.writers.note_identity_loss(attempt, gkey);
+    }
+
+    pub(super) fn is_identity_lost(&self, attempt: &str, gkey: &str) -> bool {
+        self.writers.is_identity_lost(attempt, gkey)
+    }
+
     pub(super) fn continuity_token(&self) -> Option<ContinuityToken> {
         self.writers
             .continuity_epoch()
@@ -150,7 +166,22 @@ impl<'a> CheckedInstallation<'a> {
     }
 
     pub(super) fn recheck_provenance(&self) -> Result<InstallationProvenance, PolicyOutcome> {
-        let (_, current) = validate_provenance(self.home, self.config, self.engine, self.pool)?;
+        self.recheck_provenance_with(None)
+    }
+
+    pub(super) fn recheck_provenance_under(
+        &self,
+        exclusion: &dyn OpenExclusion,
+    ) -> Result<InstallationProvenance, PolicyOutcome> {
+        self.recheck_provenance_with(Some(exclusion))
+    }
+
+    fn recheck_provenance_with(
+        &self,
+        exclusion: Option<&dyn OpenExclusion>,
+    ) -> Result<InstallationProvenance, PolicyOutcome> {
+        let (_, current) =
+            validate_provenance(self.home, self.config, self.engine, self.pool, exclusion)?;
         if current.trail_seq != self.provenance.trail_seq {
             return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
                 format!(
@@ -198,6 +229,7 @@ fn validate_provenance(
     config: &HostConfig,
     engine: &Engine<SqliteTrailStore, ManualClock>,
     pool: &TurnPool,
+    exclusion: Option<&dyn OpenExclusion>,
 ) -> Result<(WorldRoots, InstallationProvenance), PolicyOutcome> {
     if !is_valid_instance_name(&home.name) || config.name != home.name {
         return Err(mismatch(format!(
@@ -209,7 +241,7 @@ fn validate_provenance(
     let share_power = home.share_files().map_err(mismatch)?;
     let dirs = read_home_dirs(&state_power, &share_power, home, config)?;
     verify_host_meta(home, &dirs.3.0, dirs.3.1)?;
-    let trail = verify_trail(&share_power, engine, config)?;
+    let trail = verify_trail(&share_power, engine, config, exclusion)?;
     verify_pool_binding(
         pool,
         &home.name,
@@ -354,6 +386,7 @@ fn verify_trail(
     share_power: &FilesPower,
     engine: &Engine<SqliteTrailStore, ManualClock>,
     config: &HostConfig,
+    exclusion: Option<&dyn OpenExclusion>,
 ) -> Result<TrailInfo, PolicyOutcome> {
     let Some((opened_path, opened_id)) = engine.store().file_provenance() else {
         return Err(mismatch(String::from(
@@ -381,7 +414,7 @@ fn verify_trail(
         )));
     }
     let (durable_seq, durable_digest) =
-        read_live_durable_head(share_power, &expected_path, expected_id)?;
+        read_live_durable_head(share_power, &expected_path, expected_id, exclusion)?;
     let (engine_seq, engine_digest) = engine
         .store()
         .durable_head_digest()
@@ -404,20 +437,21 @@ fn read_live_durable_head(
     share_power: &FilesPower,
     expected_path: &Path,
     expected_id: FileIdentity,
+    exclusion: Option<&dyn OpenExclusion>,
 ) -> Result<(u64, String), PolicyOutcome> {
-    let live_db = share_power
-        .open_existing_sqlite("trail.sqlite")
-        .map_err(|e| match e {
-            FilesError::SymlinkRejected { .. } | FilesError::PathEscape { .. } => {
-                mismatch(format!("installation trail containment failed: {e}"))
-            }
-            other @ (FilesError::InvalidRoot { .. }
-            | FilesError::NotFound { .. }
-            | FilesError::Io { .. }
-            | FilesError::Sqlite { .. }) => {
-                PolicyOutcome::Deferred(DeferReason::Io(other.to_string()))
-            }
-        })?;
+    let opened = exclusion.map_or_else(
+        || share_power.open_existing_sqlite("trail.sqlite"),
+        |ex| share_power.open_existing_sqlite_under_exclusion("trail.sqlite", ex),
+    );
+    let live_db = opened.map_err(|e| match e {
+        FilesError::SymlinkRejected { .. } | FilesError::PathEscape { .. } => {
+            mismatch(format!("installation trail containment failed: {e}"))
+        }
+        other @ (FilesError::InvalidRoot { .. }
+        | FilesError::NotFound { .. }
+        | FilesError::Io { .. }
+        | FilesError::Sqlite { .. }) => PolicyOutcome::Deferred(DeferReason::Io(other.to_string())),
+    })?;
     if live_db.opened_file() != Some((expected_path, expected_id)) {
         return Err(mismatch(format!(
             "live trail handle does not match installation trail {}",

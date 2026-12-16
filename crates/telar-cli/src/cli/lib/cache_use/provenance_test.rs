@@ -4,19 +4,20 @@ mod tests {
     use super::super::super::home::InstallationHome;
     use super::super::super::turn_pool::TurnPool;
     use super::super::fixture_test::fixture::{
-        Fixture, abs_output, confined_route, decl_shared, expect_admitted, handoff_req,
-        open_rw_engine_at, open_snapshot_engine_at, proof_exited, shared_req, target,
+        ControlledObserver, Fixture, abs_output, confined_route, decl_shared, expect_admitted,
+        handoff_req, open_rw_engine_at, open_snapshot_engine_at, proof_exited, shared_req, target,
     };
     use super::super::{
         CachePolicy, CheckedInstallation, DeferReason, DenyReason, EnrollOutcome,
         EnrollmentStageKind, HandoffAction, ObservedConsumers, PolicyDecision, PolicyObserver,
-        PolicyOutcome, StaticObserver,
+        PolicyOutcome,
     };
     use serde_json::json;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::fs::symlink;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use telar_core::case::Engine;
     use telar_core::protocol::{FieldName, InstallationSpec, NonEmptyString, RoleName};
@@ -33,7 +34,7 @@ mod tests {
         fx_b.create_tagged_dir("cache", "telar/shared");
         fx_a.enroll_clean(&[target("telar/shared")]);
         fx_b.enroll_clean(&[target("telar/shared")]);
-        let obs_a = StaticObserver(fx_a.clean_consumers());
+        let obs_a = fx_a.clean_observer();
         let sreq = shared_req(
             vec![target("telar/shared")],
             sid_a.as_str(),
@@ -82,14 +83,11 @@ mod tests {
         let called = AtomicBool::new(false);
         let hreq = handoff_req(vec![target("telar/shared")], "op-mix-store");
         assert!(matches!(
-            fx_b.policy().with_exclusive_handoff(
-                &hreq,
-                &StaticObserver(fx_b.clean_consumers()),
-                |_| {
+            fx_b.policy()
+                .with_exclusive_handoff(&hreq, &fx_b.clean_observer(), |_| {
                     called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
-                }
-            ),
+                }),
             PolicyDecision::Denied(DenyReason::StoreMismatch(_))
         ));
         assert!(!called.load(Ordering::SeqCst));
@@ -158,7 +156,7 @@ mod tests {
         assert!(matches!(
             fx_b.policy().with_exclusive_handoff(
                 &hreq,
-                &StaticObserver(fx_a.clean_consumers()),
+                &fx_b.observer(fx_a.clean_consumers()),
                 |_| {
                     called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
@@ -181,14 +179,11 @@ mod tests {
         let hreq_b = handoff_req(vec![target("telar/shared")], "op-b-only-control");
         let b_called = AtomicBool::new(false);
         assert!(matches!(
-            fx_b.policy().with_exclusive_handoff(
-                &hreq_b,
-                &StaticObserver(fx_b.clean_consumers()),
-                |_| {
+            fx_b.policy()
+                .with_exclusive_handoff(&hreq_b, &fx_b.clean_observer(), |_| {
                     b_called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
-                }
-            ),
+                }),
             PolicyDecision::Admitted(())
         ));
         assert!(b_called.load(Ordering::SeqCst));
@@ -208,11 +203,10 @@ mod tests {
         let same_home = CachePolicy::new(inst);
         let hreq_same = handoff_req(vec![target("telar/shared")], "op-same-home-control");
         assert!(matches!(
-            same_home.with_exclusive_handoff(
-                &hreq_same,
-                &StaticObserver(fx_b.clean_consumers()),
-                |_| (HandoffAction::Abort, ())
-            ),
+            same_home.with_exclusive_handoff(&hreq_same, &fx_b.clean_observer(), |_| (
+                HandoffAction::Abort,
+                ()
+            )),
             PolicyDecision::Admitted(())
         ));
     }
@@ -264,7 +258,7 @@ mod tests {
         let called = AtomicBool::new(false);
         let hreq = handoff_req(vec![target("telar/shared")], op);
         assert!(matches!(
-            policy.with_exclusive_handoff(&hreq, &StaticObserver(obs), |_| {
+            policy.with_exclusive_handoff(&hreq, &state_fx.observer(obs), |_| {
                 called.store(true, Ordering::SeqCst);
                 (HandoffAction::Abort, ())
             }),
@@ -302,7 +296,7 @@ mod tests {
         let called = AtomicBool::new(false);
         let hreq = handoff_req(vec![target("telar/shared")], "op-stale-trail");
         assert!(matches!(
-            policy_pinned.with_exclusive_handoff(&hreq, &StaticObserver(obs_pinned), |_| {
+            policy_pinned.with_exclusive_handoff(&hreq, &fx.observer(obs_pinned), |_| {
                 called.store(true, Ordering::SeqCst);
                 (HandoffAction::Abort, ())
             }),
@@ -351,7 +345,7 @@ mod tests {
         let hreq = handoff_req(vec![target("telar/shared")], "op-stale-profile-obs");
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(old_obs), |_| {
+                .with_exclusive_handoff(&hreq, &fx.observer(old_obs), |_| {
                     called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
                 }),
@@ -382,7 +376,7 @@ mod tests {
     );
 
     struct LateSeatOnSnapshotObserver {
-        base: ObservedConsumers,
+        handle: ControlledObserver,
         calls: AtomicUsize,
         trigger_at: usize,
         writer: RefCell<Option<LateSeatWriter>>,
@@ -390,14 +384,14 @@ mod tests {
 
     impl LateSeatOnSnapshotObserver {
         fn new(
-            base: ObservedConsumers,
+            handle: ControlledObserver,
             trigger_at: usize,
             writer: Engine<SqliteTrailStore, ManualClock>,
             spec: InstallationSpec,
             slot: &str,
         ) -> Self {
             Self {
-                base,
+                handle,
                 calls: AtomicUsize::new(0),
                 trigger_at,
                 writer: RefCell::new(Some((writer, spec, slot.to_owned()))),
@@ -413,7 +407,11 @@ mod tests {
             {
                 append_late_seat(&mut engine, &spec, &slot);
             }
-            Ok(self.base.clone())
+            self.handle.snapshot()
+        }
+
+        fn controlled_handle_id(&self) -> Option<u64> {
+            self.handle.controlled_handle_id()
         }
     }
 
@@ -468,7 +466,7 @@ mod tests {
             CheckedInstallation::new(&home, &config, &snap_engine, &pool, &writers),
             Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(_)))
         ));
-        assert_pinned_policy_defers(&snap_policy, snap_obs, "op-pinned-snap");
+        assert_pinned_policy_defers(&snap_policy, &writers.observer(snap_obs), "op-pinned-snap");
         assert_outer_read_tx_defers((&home, &config, &pool, &writers), &base_obs, &mut writer);
         assert_eq!(
             ready_revision_at((&home, &config, &pool, &writers), &writer),
@@ -505,18 +503,22 @@ mod tests {
                         CheckedInstallation::new(home, config, &tx_engine, pool, writers),
                         Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(_)))
                     ));
-                    assert_pinned_policy_defers(&tx_policy, tx_obs.clone(), "op-pinned-wal-tx");
+                    assert_pinned_policy_defers(
+                        &tx_policy,
+                        &writers.observer(tx_obs.clone()),
+                        "op-pinned-wal-tx",
+                    );
                     Ok(())
                 },
             )
             .unwrap();
     }
 
-    fn assert_pinned_policy_defers(policy: &CachePolicy<'_>, obs: ObservedConsumers, op: &str) {
+    fn assert_pinned_policy_defers(policy: &CachePolicy<'_>, obs: &dyn PolicyObserver, op: &str) {
         let called = AtomicBool::new(false);
         let hreq = handoff_req(vec![target("telar/shared")], op);
         assert!(matches!(
-            policy.with_exclusive_handoff(&hreq, &StaticObserver(obs), |_| {
+            policy.with_exclusive_handoff(&hreq, obs, |_| {
                 called.store(true, Ordering::SeqCst);
                 (HandoffAction::Abort, ())
             }),
@@ -535,7 +537,7 @@ mod tests {
         fx.enroll_clean(&[target("telar/shared")]);
 
         let obs = LateSeatOnSnapshotObserver::new(
-            fx.clean_consumers(),
+            fx.clean_observer(),
             4,
             fx.reopen_engine(),
             fx.config.spec.clone(),
@@ -575,7 +577,7 @@ mod tests {
             "att-late-rec",
             "launch-late-rec",
         );
-        let clean_obs = StaticObserver(fx.clean_consumers());
+        let clean_obs = fx.clean_observer();
         let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &clean_obs));
         let grant = permit.grant().to_owned();
         drop(permit.associate().unwrap());
@@ -593,7 +595,7 @@ mod tests {
             ],
         ));
         let obs = LateSeatOnSnapshotObserver::new(
-            base,
+            fx.observer(base),
             1,
             fx.reopen_engine(),
             fx.config.spec.clone(),
@@ -617,7 +619,7 @@ mod tests {
         let fx = Fixture::new("cache-use-late-enroll-snap", &[decl_shared("telar/shared")]);
         fx.create_tagged_dir("cache", "telar/shared");
         let obs = LateSeatOnSnapshotObserver::new(
-            fx.clean_consumers(),
+            fx.clean_observer(),
             4,
             fx.reopen_engine(),
             fx.config.spec.clone(),
@@ -672,7 +674,7 @@ mod tests {
         let hreq = handoff_req(vec![target("telar/shared")], "op-profile-collide");
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(old_obs), |_| {
+                .with_exclusive_handoff(&hreq, &fx.observer(old_obs), |_| {
                     called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
                 }),
@@ -685,7 +687,7 @@ mod tests {
         fresh_obs.seat_routes.insert(sid.as_str().to_owned(), route);
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(fresh_obs), |_| (
+                .with_exclusive_handoff(&hreq, &fx.observer(fresh_obs), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -744,5 +746,83 @@ mod tests {
         ));
         fs::rename(&backup_a, &trail_a).unwrap();
         assert_eq!(fx_a.observe_ready().revision(), rev_before);
+    }
+
+    #[test]
+    fn unprotected_sqlite_open_and_aba_swap_defer_while_protected_open_excludes_swap() {
+        let fx_a = Fixture::new("cache-use-prov-aba-a", &[decl_shared("telar/a")]);
+        let fx_b = Fixture::new("cache-use-prov-aba-b", &[decl_shared("telar/a")]);
+        fx_a.create_tagged_dir("cache", "telar/a");
+        fx_a.enroll_clean(&[target("telar/a")]);
+        let rev_before = fx_a.observe_ready().revision();
+
+        let trail_a = fx_a.home.share_dir.join("trail.sqlite");
+        let trail_b = fx_b.home.share_dir.join("trail.sqlite");
+        let backup_a = fx_a.home.share_dir.join("trail.sqlite.aba-bak");
+        let (src_a, dst_b, bak_a) = (trail_a, trail_b, backup_a);
+        let _aba_hook = SqliteOpenHook::arm_once(move || {
+            let staged = src_a.with_extension("aba-swap");
+            fs::copy(&dst_b, &staged).unwrap();
+            fs::rename(&src_a, &bak_a).unwrap();
+            fs::rename(&staged, &src_a).unwrap();
+            fs::rename(&bak_a, &src_a).unwrap();
+        });
+        let unprot_engine = open_rw_engine_at(&fx_a.home);
+        assert!(!unprot_engine.store().is_provenance_protected());
+        let unprot_inst = CheckedInstallation::new(
+            &fx_a.home,
+            &fx_a.config,
+            &unprot_engine,
+            &fx_a.pool,
+            &fx_a.writers,
+        )
+        .unwrap();
+        let called = AtomicBool::new(false);
+        let hreq = handoff_req(vec![target("telar/a")], "op-unprot-aba");
+        assert!(matches!(
+            CachePolicy::new(unprot_inst).with_exclusive_handoff(
+                &hreq,
+                &fx_a.clean_observer(),
+                |_| {
+                    called.store(true, Ordering::SeqCst);
+                    (HandoffAction::Abort, ())
+                }
+            ),
+            PolicyDecision::Deferred(DeferReason::WriterUnavailable(_))
+        ));
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(fx_a.observe_ready().revision(), rev_before);
+        assert_protected_open_excludes_swap_and_admits(&fx_a, &hreq);
+    }
+
+    fn assert_protected_open_excludes_swap_and_admits(
+        fx_a: &Fixture,
+        hreq: &super::super::HandoffRequest,
+    ) {
+        let excluded = Arc::new(AtomicBool::new(false));
+        let (writers_c, excluded_c) = (fx_a.writers.clone(), Arc::clone(&excluded));
+        let _prot_hook = SqliteOpenHook::arm_once(move || {
+            assert!(writers_c.try_write_identity(|| ()).is_err());
+            excluded_c.store(true, Ordering::SeqCst);
+        });
+        let prot_engine = fx_a.reopen_engine();
+        assert!(excluded.load(Ordering::SeqCst));
+        assert!(prot_engine.store().is_provenance_protected());
+        let prot_inst = CheckedInstallation::new(
+            &fx_a.home,
+            &fx_a.config,
+            &prot_engine,
+            &fx_a.pool,
+            &fx_a.writers,
+        )
+        .unwrap();
+        assert!(matches!(
+            CachePolicy::new(prot_inst).with_exclusive_handoff(
+                hreq,
+                &fx_a.clean_observer(),
+                |_| (HandoffAction::Abort, ())
+            ),
+            PolicyDecision::Admitted(())
+        ));
     }
 }

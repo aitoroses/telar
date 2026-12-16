@@ -160,6 +160,11 @@ impl SqliteTrailStore {
         self.db.opened_file()
     }
 
+    #[must_use]
+    pub fn is_provenance_protected(&self) -> bool {
+        self.db.is_provenance_protected()
+    }
+
     pub fn durable_head_digest(&self) -> Result<(u64, String), StoreError> {
         sqlite_facts_digest(&self.db)
     }

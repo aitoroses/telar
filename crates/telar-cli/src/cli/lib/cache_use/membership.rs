@@ -6,7 +6,7 @@ use super::super::seat_state::read_seat_state_opt;
 use super::super::turn_pool::PoolSnapshot;
 use super::capability::{CheckedInstallation, InstallationProvenance};
 use super::coverage::{CoveragePlan, require_canonical_route_seat, seat_routes_provably_disjoint};
-use super::writer::runner_map_digest;
+use super::writer::{completions_digest, runner_map_digest};
 use super::{DeferReason, DenyReason, ObservedConsumers, PolicyOutcome, RouteOutputSet, Subject};
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::seat::SeatId;
@@ -71,6 +71,7 @@ pub(super) struct Membership {
     pub pool: PoolSnapshot,
     pub observer: ObservedConsumers,
     pub runners_digest: String,
+    pub completions_digest: String,
     pub seats: BTreeMap<SeatId, SeatEntry>,
     pub dispositions: BTreeMap<SeatId, SeatDisposition>,
     pub guarded_seats: BTreeSet<SeatId>,
@@ -91,6 +92,8 @@ impl Membership {
             .read_seat_runners()
             .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e)))?;
         let runners_digest = runner_map_digest(&runners);
+        let completions_digest =
+            completions_digest(inst.home()).map_err(PolicyOutcome::Deferred)?;
         let pool = inst.pool().snapshot();
         let subject_seat = parse_subject_seat(subject)?;
         let candidates = collect_candidate_seats(
@@ -122,6 +125,7 @@ impl Membership {
             pool,
             observer,
             runners_digest,
+            completions_digest,
             seats,
             dispositions: BTreeMap::new(),
             guarded_seats: BTreeSet::new(),
@@ -179,6 +183,11 @@ impl Membership {
                 String::from("seat runner map changed under policy protection"),
             )));
         }
+        if current.completions_digest != self.completions_digest {
+            return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
+                String::from("staged completions changed under policy protection"),
+            )));
+        }
         verify_seats_match_both_ways(&self.seats, &current.seats)
     }
 
@@ -198,6 +207,7 @@ impl Membership {
             || current.pool != self.pool
             || current.observer != self.observer
             || current.runners_digest != self.runners_digest
+            || current.completions_digest != self.completions_digest
         {
             return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
                 String::from("membership authority changed during owner discovery"),

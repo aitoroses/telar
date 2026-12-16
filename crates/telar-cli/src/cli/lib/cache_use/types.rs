@@ -273,7 +273,6 @@ pub(in super::super) struct SurvivingChild {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in super::super) struct ObservedConsumers {
     pub provenance: Option<InstallationProvenance>,
-    pub writer_domain_id: Option<String>,
     pub revision: u64,
     pub baseline: Option<BaselineStatus>,
     pub process_confinement: Confinement,
@@ -319,6 +318,10 @@ pub(in super::super) struct AttemptEvidence {
 
 pub(in super::super) trait PolicyObserver {
     fn snapshot(&self) -> Result<ObservedConsumers, DeferReason>;
+
+    fn controlled_handle_id(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]

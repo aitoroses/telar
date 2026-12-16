@@ -2,7 +2,7 @@ use super::super::disposable_caches::DisposableOwner;
 use super::capability::CheckedInstallation;
 use super::clearance::{ClearanceMode, check_seat_cleared_readonly};
 use super::coverage::{CoveragePlan, ResolvedTarget, build_coverage};
-use super::decision::{CurrentContext, Decision};
+use super::decision::{CurrentContext, Decision, TargetStateMap};
 #[cfg(test)]
 use super::guard::hook::{HookPoint, fire};
 use super::guard::{
@@ -226,14 +226,16 @@ fn verify_post_handoff_acquire(
     Ok((seen_post, paths))
 }
 
+type PostCallbackState = (u64, TargetStateMap);
+type HandoffCallbackResult<T> = (HandoffAction, T, PostCallbackState);
+
 fn run_handoff_callback_and_finish<T>(
     (ready, prep): (&ReadyStore, &mut HandoffPrep<'_>),
     (handoff, path_token, paths): (Handoff, ActivePathToken, Vec<ReservedPath>),
     req: &HandoffRequest,
     body: impl FnOnce(&ExclusiveScope) -> (HandoffAction, T),
 ) -> Result<T, PolicyOutcome> {
-    let pre_ok = precheck_handoff_snap3(&prep.decision, req, prep.seat_guards.seats());
-    if let Err(outcome) = pre_ok {
+    if let Err(outcome) = precheck_handoff_snap3(&prep.decision, req, prep.seat_guards.seats()) {
         unwind_handoff_checked(
             prep.decision.inst(),
             &ready.reservations,
@@ -245,22 +247,8 @@ fn run_handoff_callback_and_finish<T>(
     }
     #[cfg(test)]
     fire(HookPoint::FinalHandoffPlan);
-    let selections = RefCell::new(mem::take(&mut prep.selections));
-    let cb_res = prep.decision.with_current(
-        Some(&ready.reservations),
-        |ctx| {
-            recheck_selections(&selections.borrow())?;
-            verify_final_handoff_plan(&prep.decision, ctx, req, prep.seat_guards.seats())
-        },
-        |_| {
-            let owned = mem::take(&mut *selections.borrow_mut());
-            let scope = ExclusiveScope::new(req.operation.clone(), owned, paths);
-            let out = body(&scope);
-            drop(scope);
-            Ok(out)
-        },
-    );
-    let (action, result) = match cb_res {
+    let cb_res = invoke_handoff_callback(ready, prep, paths, req, body);
+    let (action, result, post_state) = match cb_res {
         Ok(out) => out,
         Err(outcome) => {
             unwind_handoff_checked(
@@ -279,9 +267,37 @@ fn run_handoff_callback_and_finish<T>(
         &prep.decision,
         &ready.reservations,
         (handoff, path_token),
-        (&req.operation, action),
+        (&req.operation, action, &post_state),
     )?;
     Ok(result)
+}
+
+fn invoke_handoff_callback<T>(
+    ready: &ReadyStore,
+    prep: &mut HandoffPrep<'_>,
+    paths: Vec<ReservedPath>,
+    req: &HandoffRequest,
+    body: impl FnOnce(&ExclusiveScope) -> (HandoffAction, T),
+) -> Result<HandoffCallbackResult<T>, PolicyOutcome> {
+    let selections = RefCell::new(mem::take(&mut prep.selections));
+    prep.decision.with_current(
+        Some(&ready.reservations),
+        |ctx| {
+            recheck_selections(&selections.borrow())?;
+            verify_final_handoff_plan(&prep.decision, ctx, req, prep.seat_guards.seats())
+        },
+        |_| {
+            let owned = mem::take(&mut *selections.borrow_mut());
+            let scope = ExclusiveScope::new(req.operation.clone(), owned, paths);
+            let (action, result) = body(&scope);
+            drop(scope);
+            let post_state = (
+                prep.decision.inst().identity_epoch(),
+                prep.decision.capture_target_states()?,
+            );
+            Ok((action, result, post_state))
+        },
+    )
 }
 
 fn precheck_handoff_snap3(
@@ -362,7 +378,7 @@ fn finish_handoff_pinned(
     decision: &Decision<'_>,
     reservations: &Reservations,
     (handoff, path_token): (Handoff, ActivePathToken),
-    (operation, action): (&str, HandoffAction),
+    (operation, action, (post_epoch, post_targets)): (&str, HandoffAction, &PostCallbackState),
 ) -> Result<(), PolicyOutcome> {
     let outcome = match action {
         HandoffAction::Abort => Outcome::Aborted,
@@ -375,7 +391,14 @@ fn finish_handoff_pinned(
     };
     let res = decision.with_current(
         Some(reservations),
-        |_| Ok(()),
+        |ctx| {
+            if ctx.identity_epoch != *post_epoch {
+                return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+                    String::from("target identity epoch changed after handoff callback"),
+                )));
+            }
+            decision.verify_target_states_match(post_targets)
+        },
         |ctx| {
             let Some(seen_live) = ctx.observed else {
                 return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(

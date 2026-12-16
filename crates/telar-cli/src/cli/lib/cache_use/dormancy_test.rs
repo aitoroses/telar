@@ -11,7 +11,7 @@ mod tests {
     use super::super::{
         CachePolicy, CheckedInstallation, ControlledSources, DeferReason, DenyReason,
         EnrollOutcome, HandoffAction, ObservedConsumers, PolicyDecision, PolicyObserver,
-        StaticObserver, UnprotectedWriterDomain, WriterBinding, WriterDomain, WriterPin,
+        UnprotectedWriterDomain, WriterBinding, WriterDomain, WriterPin,
     };
     use std::fs;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -89,7 +89,7 @@ mod tests {
             fs::set_permissions(&meta_file, fs::Permissions::from_mode(0o600)).unwrap();
         }
 
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
         assert!(matches!(
             fx.policy().check_empty_transition(),
             PolicyDecision::Deferred(DeferReason::EnrolledStateChanged(_))
@@ -115,7 +115,7 @@ mod tests {
         fs::remove_dir_all(fx.home.state_dir.join("cache-use")).unwrap();
         fx.set_declarations(&[]);
 
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
         assert!(matches!(
             fx.policy().check_empty_transition(),
             PolicyDecision::Deferred(DeferReason::EnrolledStateChanged(_))
@@ -214,14 +214,14 @@ mod tests {
             "att-subst-state",
             "launch-subst-state",
         );
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
         let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &obs));
         drop(permit.associate().unwrap());
         let rev_before = fx.observe_ready().revision();
 
         fx.set_declarations(&[]);
         let pinned_policy = fx.policy();
-        let pinned_obs = StaticObserver(fx.clean_consumers());
+        let pinned_obs = fx.observer(fx.clean_consumers());
 
         let moved_state = fx.home.state_dir.parent().unwrap().join("state-orig");
         fs::rename(&fx.home.state_dir, &moved_state).unwrap();
@@ -277,6 +277,12 @@ mod tests {
 
         fn continuity_epoch(&self) -> Option<(String, u64)> {
             None
+        }
+
+        fn note_identity_loss(&self, _attempt: &str, _gkey: &str) {}
+
+        fn is_identity_lost(&self, _attempt: &str, _gkey: &str) -> bool {
+            true
         }
     }
 

@@ -40,6 +40,8 @@ mod provenance_test;
 mod recovery_test;
 #[cfg(test)]
 mod restart_test;
+#[cfg(test)]
+mod writer_fixture_test;
 
 pub(super) use self::capability::{CheckedInstallation, InstallationProvenance};
 use self::coverage::{
@@ -85,7 +87,7 @@ use self::types::{
 #[cfg(test)]
 pub(super) use self::writer::{
     ControlledSources, UnprotectedWriterDomain, WriterBinding, WriterDomain, WriterPin,
-    runner_map_digest,
+    completions_digest, runner_map_digest,
 };
 use std::collections::BTreeSet;
 use telar_core::seat::SeatId;

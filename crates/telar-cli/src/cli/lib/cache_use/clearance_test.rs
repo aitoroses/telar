@@ -1,14 +1,13 @@
 #[cfg(test)]
 mod tests {
     use super::super::fixture_test::fixture::{
-        Fixture, ProofPathGen, decl_shared, expect_admitted, handoff_req, proof_exited,
-        proof_nospawn, shared_paid_req, shared_req, target,
+        ControlledObserver, Fixture, ProofPathGen, decl_shared, expect_admitted, handoff_req,
+        proof_exited, proof_nospawn, shared_paid_req, shared_req, target,
     };
     use super::super::{
         ChildRetainedObjects, DeferReason, ExitProof, HandoffAction, ObservedConsumers,
         PhysicalWitness, PolicyDecision, PolicyObserver, PublisherEntry, PublisherParticipation,
-        PublisherState, RetainedDescriptor, SharedUseRequest, StaticObserver, Subject,
-        SurvivingChild,
+        PublisherState, RetainedDescriptor, SharedUseRequest, Subject, SurvivingChild,
     };
     use std::cell::RefCell;
     use std::fs::{self, File};
@@ -89,7 +88,7 @@ mod tests {
         assert!(matches!(
             fx.policy().with_exclusive_handoff(
                 &hreq,
-                &StaticObserver(make_replaced_obs(fx.clean_consumers())),
+                &fx.observer(make_replaced_obs(fx.clean_consumers())),
                 |_| {
                     called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
@@ -101,10 +100,10 @@ mod tests {
         assert_eq!(fx.observe_ready().uses().len(), 2);
 
         fx.set_declarations(&[]);
-        let seen = expect_admitted(fx.policy().reconcile(
-            &[],
-            &StaticObserver(make_replaced_obs(fx.clean_consumers())),
-        ));
+        let seen = expect_admitted(
+            fx.policy()
+                .reconcile(&[], &fx.observer(make_replaced_obs(fx.clean_consumers()))),
+        );
         assert_eq!(seen.uses().len(), 2);
         drop(open_reader_on_a);
         assert_open_disjoint_reader_clears(fx, grant, alias_path, paths);
@@ -133,7 +132,7 @@ mod tests {
             path: alias_path.to_path_buf(),
             witness: Some(disjoint_witness),
         });
-        let cleared = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(ok_obs)));
+        let cleared = expect_admitted(fx.policy().reconcile(&[], &fx.observer(ok_obs)));
         assert_eq!(cleared.uses(), []);
         drop(open_disjoint);
     }
@@ -184,7 +183,7 @@ mod tests {
         let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-child-unk");
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(obs.clone()), |_| (
+                .with_exclusive_handoff(&hreq, &fx.observer(obs.clone()), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -193,7 +192,7 @@ mod tests {
         assert_eq!(fx.observe_ready().uses().len(), 2);
         fx.set_declarations(&[]);
         obs.provenance = Some(fx.policy().provenance().clone());
-        let seen = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(obs)));
+        let seen = expect_admitted(fx.policy().reconcile(&[], &fx.observer(obs)));
         assert_eq!(seen.uses().len(), 2);
     }
 
@@ -238,7 +237,7 @@ mod tests {
         };
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(make_proof_obs(fx)), |_| (
+                .with_exclusive_handoff(&hreq, &fx.observer(make_proof_obs(fx)), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -249,7 +248,7 @@ mod tests {
         fx.record_settled_paid_turn(sid, 2);
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(make_proof_obs(fx)), |_| (
+                .with_exclusive_handoff(&hreq, &fx.observer(make_proof_obs(fx)), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -260,7 +259,7 @@ mod tests {
         fx.record_settled_paid_turn(sid, 1);
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(make_proof_obs(fx)), |_| (
+                .with_exclusive_handoff(&hreq, &fx.observer(make_proof_obs(fx)), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -299,10 +298,7 @@ mod tests {
         let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-paid-ns");
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(obs), |_| (
-                    HandoffAction::Abort,
-                    ()
-                )),
+                .with_exclusive_handoff(&hreq, &fx.observer(obs), |_| (HandoffAction::Abort, ())),
             PolicyDecision::Admitted(())
         ));
         assert_eq!(fx.observe_ready().uses(), []);
@@ -372,7 +368,7 @@ mod tests {
         let called = AtomicBool::new(false);
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(make_obs(fx, true)), |_| {
+                .with_exclusive_handoff(&hreq, &fx.observer(make_obs(fx, true)), |_| {
                     called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
                 }),
@@ -383,17 +379,14 @@ mod tests {
         assert_eq!(fx.observe_ready().revision(), rev_before);
 
         fx.set_declarations(&[]);
-        let seen = expect_admitted(
-            fx.policy()
-                .reconcile(&[], &StaticObserver(make_obs(fx, true))),
-        );
+        let seen = expect_admitted(fx.policy().reconcile(&[], &fx.observer(make_obs(fx, true))));
         assert_eq!(seen.uses().len(), 2);
         assert_eq!(seen.revision(), rev_before);
 
         drop(open_reader);
         let cleared = expect_admitted(
             fx.policy()
-                .reconcile(&[], &StaticObserver(make_obs(fx, false))),
+                .reconcile(&[], &fx.observer(make_obs(fx, false))),
         );
         assert_eq!(cleared.uses(), []);
     }
@@ -452,7 +445,7 @@ mod tests {
             assert_publisher_pair_blocked(fx, grant, pair, rev_before);
         }
         let clean = make_pub_obs(fx, grant, vec![exited]);
-        let cleared = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(clean)));
+        let cleared = expect_admitted(fx.policy().reconcile(&[], &fx.observer(clean)));
         assert_eq!(cleared.uses(), []);
     }
 
@@ -479,7 +472,7 @@ mod tests {
         assert!(matches!(
             fx.policy().with_exclusive_handoff(
                 &hreq,
-                &StaticObserver(make_pub_obs(fx, grant, pair.clone())),
+                &fx.observer(make_pub_obs(fx, grant, pair.clone())),
                 |_| {
                     called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
@@ -494,7 +487,7 @@ mod tests {
         fx.set_declarations(&[]);
         let seen = expect_admitted(
             fx.policy()
-                .reconcile(&[], &StaticObserver(make_pub_obs(fx, grant, pair))),
+                .reconcile(&[], &fx.observer(make_pub_obs(fx, grant, pair))),
         );
         assert_eq!(seen.uses().len(), 2);
         assert_eq!(seen.revision(), rev_before);
@@ -540,7 +533,7 @@ mod tests {
 
         let mut consistent_ran = fx.clean_consumers();
         consistent_ran.exit_proofs = vec![ex_a, ex_b];
-        let cleared = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(consistent_ran)));
+        let cleared = expect_admitted(fx.policy().reconcile(&[], &fx.observer(consistent_ran)));
         assert_eq!(cleared.uses(), []);
 
         let sreq2 = shared_req(
@@ -565,7 +558,7 @@ mod tests {
                 vec![((fx.root_str("cache"), String::from("telar/b")), 0)],
             ),
         ];
-        let cleared2 = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(consistent_ns)));
+        let cleared2 = expect_admitted(fx.policy().reconcile(&[], &fx.observer(consistent_ns)));
         assert_eq!(cleared2.uses(), []);
     }
 
@@ -576,7 +569,7 @@ mod tests {
         let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-mix-1");
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(obs), |_| {
+                .with_exclusive_handoff(&hreq, &fx.observer(obs), |_| {
                     called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
                 }),
@@ -589,14 +582,14 @@ mod tests {
         fx.set_declarations(&[]);
         let mut empty_obs = fx.clean_consumers();
         empty_obs.exit_proofs = proofs;
-        let seen = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(empty_obs)));
+        let seen = expect_admitted(fx.policy().reconcile(&[], &fx.observer(empty_obs)));
         assert_eq!(seen.uses().len(), 2);
         assert_eq!(seen.revision(), rev_before);
         fx.set_declarations(&[decl_shared("telar/a"), decl_shared("telar/b")]);
     }
 
     struct CreateOnSnapshotObserver {
-        base: ObservedConsumers,
+        handle: ControlledObserver,
         calls: AtomicUsize,
         trigger_at: usize,
         dir_to_create: RefCell<Option<PathBuf>>,
@@ -612,7 +605,11 @@ mod tests {
                 fs::write(dir.join("payload.bin"), b"transient-leaf")
                     .map_err(|e| DeferReason::Io(e.to_string()))?;
             }
-            Ok(self.base.clone())
+            self.handle.snapshot()
+        }
+
+        fn controlled_handle_id(&self) -> Option<u64> {
+            self.handle.controlled_handle_id()
         }
     }
 
@@ -629,9 +626,9 @@ mod tests {
 
         let dir_a = fx.granted_dir().join("cache").join("telar/a");
         let obs = CreateOnSnapshotObserver {
-            base: fx.clean_consumers(),
+            handle: fx.clean_observer(),
             calls: AtomicUsize::new(0),
-            trigger_at: 4,
+            trigger_at: 6,
             dir_to_create: RefCell::new(Some(dir_a.clone())),
         };
         let sreq = shared_req(
@@ -641,7 +638,7 @@ mod tests {
             "launch-transient-a",
         );
         let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &obs));
-        assert!(obs.calls.load(Ordering::SeqCst) >= 5);
+        assert!(obs.calls.load(Ordering::SeqCst) >= 7);
         let grant = permit.grant().to_owned();
 
         let temp_moved = dir_a.parent().unwrap().join("a-temp-moved");
@@ -694,7 +691,7 @@ mod tests {
         let called = AtomicBool::new(false);
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(make_obs(fx, true)), |_| {
+                .with_exclusive_handoff(&hreq, &fx.observer(make_obs(fx, true)), |_| {
                     called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
                 }),
@@ -705,17 +702,14 @@ mod tests {
         assert_eq!(fx.observe_ready().revision(), rev_before);
 
         fx.set_declarations(&[]);
-        let seen = expect_admitted(
-            fx.policy()
-                .reconcile(&[], &StaticObserver(make_obs(fx, true))),
-        );
+        let seen = expect_admitted(fx.policy().reconcile(&[], &fx.observer(make_obs(fx, true))));
         assert_eq!(seen.uses().len(), 2);
         assert_eq!(seen.revision(), rev_before);
 
         drop(open_reader);
         let cleared = expect_admitted(
             fx.policy()
-                .reconcile(&[], &StaticObserver(make_obs(fx, false))),
+                .reconcile(&[], &fx.observer(make_obs(fx, false))),
         );
         assert_eq!(cleared.uses(), []);
     }
@@ -782,7 +776,7 @@ mod tests {
         let obs_h = make_child_prosp_obs(fx, grant, Some(moved_payload));
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(obs_h), |_| {
+                .with_exclusive_handoff(&hreq, &fx.observer(obs_h), |_| {
                     called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
                 }),
@@ -794,12 +788,12 @@ mod tests {
 
         fx.set_declarations(&[]);
         let obs_r = make_child_prosp_obs(fx, grant, Some(moved_payload));
-        let seen = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(obs_r)));
+        let seen = expect_admitted(fx.policy().reconcile(&[], &fx.observer(obs_r)));
         assert_eq!(seen.uses().len(), 2);
         assert_eq!(seen.revision(), rev_before);
 
         let obs_c = make_child_prosp_obs(fx, grant, None);
-        let cleared = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(obs_c)));
+        let cleared = expect_admitted(fx.policy().reconcile(&[], &fx.observer(obs_c)));
         assert_eq!(cleared.uses(), []);
         assert_established_disjoint_child_clears(fx, sid);
     }
@@ -834,10 +828,7 @@ mod tests {
         let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-ch-est");
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(obs), |_| (
-                    HandoffAction::Abort,
-                    ()
-                )),
+                .with_exclusive_handoff(&hreq, &fx.observer(obs), |_| (HandoffAction::Abort, ())),
             PolicyDecision::Admitted(())
         ));
         assert_eq!(fx.observe_ready().uses(), []);

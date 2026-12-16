@@ -6,21 +6,23 @@ use super::guard::hook::{HookPoint, fire};
 use super::guard::{OrderedSeatGuards, PathKeysAndWitnesses, observe_store};
 use super::membership::Membership;
 use super::physical::{
-    EpochContinuity, PhysicalWitness, TargetHistory, fold_witness_across_epoch,
-    merge_continuous_witness, read_root_ident, witness_absolute,
+    EpochContinuity, PhysicalWitness, RootIdent, TargetHistory, fold_witness_across_epoch,
+    merge_continuous_witness, read_root_ident, witness_absolute, witness_target,
 };
 use super::reconcile::generation_key;
 use super::store::{EnrollmentReceipt, verify_ready_receipt_readonly};
-use super::writer::{ControlledSources, runner_map_digest};
+use super::writer::{ControlledSources, completions_digest, runner_map_digest};
 use super::{
     AttemptEvidence, ContinuityToken, DeferReason, ObservedConsumers, PolicyObserver,
     PolicyOutcome, Subject, TargetSpec, WorkerOutput,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use telar_core::seat::SeatId;
-use telar_powers::files::{Binding, Observed, Pending, Reservations, ReservedPath};
+use telar_powers::files::{Binding, Observed, OpenExclusion, Pending, Reservations, ReservedPath};
 
 pub(super) type RowKey = (String, String, String);
+pub(super) type TargetStateMap = BTreeMap<String, (RootIdent, Option<(u64, u64)>, PathBuf)>;
 
 pub(super) struct CurrentContext<'c> {
     pub membership: &'c Membership,
@@ -230,7 +232,7 @@ impl<'a> Decision<'a> {
         action: impl FnOnce(&CurrentContext<'_>) -> Result<R, PolicyOutcome>,
     ) -> Result<R, PolicyOutcome> {
         let pin = self.inst.try_pin_writers()?;
-        self.inst.recheck()?;
+        self.inst.recheck_provenance_under(&*pin)?;
         if let Some(rcpt) = &self.receipt {
             verify_ready_receipt_readonly(&self.inst, rcpt)?;
         }
@@ -246,7 +248,7 @@ impl<'a> Decision<'a> {
             uses,
         )?;
         self.baseline.verify_matches(&current)?;
-        verify_pinned_sources(&self.inst, &current, live_seen.as_ref())?;
+        verify_pinned_sources(&self.inst, self.observer, &current, live_seen.as_ref())?;
         let ctx = CurrentContext {
             membership: &current,
             observed: live_seen.as_ref(),
@@ -255,7 +257,10 @@ impl<'a> Decision<'a> {
         verify_step(&ctx)?;
         #[cfg(test)]
         fire(HookPoint::InsidePin);
-        verify_sources_after_pin_hook(&self.inst, &current, live_seen.as_ref())?;
+        verify_sources_after_pin_hook(
+            (&self.inst, self.observer, &*pin),
+            (&current, reservations, live_seen.as_ref()),
+        )?;
         let result = action(&ctx)?;
         drop(pin);
         Ok(result)
@@ -393,6 +398,29 @@ impl<'a> Decision<'a> {
         (keys, witnesses)
     }
 
+    pub(super) fn capture_target_states(&self) -> Result<TargetStateMap, PolicyOutcome> {
+        let mut out = BTreeMap::new();
+        for (gkey, hist) in &self.target_history {
+            let root_ident = read_root_ident(&hist.out_power)?;
+            let live = witness_target(&hist.out_power, &hist.relative)?;
+            out.insert(gkey.clone(), (root_ident, live.leaf, live.resolved));
+        }
+        Ok(out)
+    }
+
+    pub(super) fn verify_target_states_match(
+        &self,
+        expected: &TargetStateMap,
+    ) -> Result<(), PolicyOutcome> {
+        let live = self.capture_target_states()?;
+        if &live != expected {
+            return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+                String::from("target physical state changed after handoff callback"),
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn verify_target_identities_unchanged(&self) -> Result<(), PolicyOutcome> {
         for hist in self.target_history.values() {
             let root_ident = read_root_ident(&hist.out_power)?;
@@ -401,7 +429,7 @@ impl<'a> Decision<'a> {
                     format!("root identity changed for {}", hist.relative),
                 )));
             }
-            let live = super::physical::witness_target(&hist.out_power, &hist.relative)?;
+            let live = witness_target(&hist.out_power, &hist.relative)?;
             if live.leaf != hist.witness.leaf || live.resolved != hist.witness.resolved {
                 return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
                     format!("target physical identity changed for {}", hist.relative),
@@ -412,26 +440,17 @@ impl<'a> Decision<'a> {
     }
 
     pub(super) fn fold_live_rows(&mut self, uses: &[Binding]) {
-        let live_cont = self.inst.continuity_epoch();
         for row in uses {
             let rk = (
                 row.attempt.clone(),
                 row.path.root.clone(),
                 row.path.relative.clone(),
             );
+            let gkey = generation_key(&row.path.root, &row.path.relative);
             let live = witness_absolute(&reserved_full_path(&row.path));
             let next = self.row_history.get(&rk).map_or_else(
-                || initial_row_witness(row, live.clone(), live_cont.as_ref()),
-                |prev| {
-                    live.as_ref().map_or_else(
-                        || PhysicalWitness {
-                            leaf: None,
-                            complete_ancestry: false,
-                            ..prev.clone()
-                        },
-                        |l| merge_continuous_witness(prev, l),
-                    )
-                },
+                || initial_row_witness(&self.inst, row, live.clone()),
+                |prev| fold_subsequent_row(&self.inst, &row.attempt, &gkey, prev, live.as_ref()),
             );
             self.row_history.insert(rk, next);
         }
@@ -494,10 +513,16 @@ impl<'a> Decision<'a> {
 }
 
 pub(super) fn continuity_between(
+    inst: &CheckedInstallation<'_>,
+    attempt: &str,
+    gkey: &str,
     stored: Option<&ContinuityToken>,
-    live: Option<&(String, u64)>,
 ) -> EpochContinuity {
-    match (stored, live) {
+    if inst.is_identity_lost(attempt, gkey) {
+        return EpochContinuity::Changed;
+    }
+    let live = inst.continuity_epoch();
+    match (stored, live.as_ref()) {
         (Some(tok), Some((domain_id, epoch)))
             if tok.domain_id == *domain_id && tok.identity_epoch == *epoch =>
         {
@@ -507,40 +532,90 @@ pub(super) fn continuity_between(
     }
 }
 
+pub(super) fn note_if_row_drifted(
+    inst: &CheckedInstallation<'_>,
+    attempt: &str,
+    gkey: &str,
+    expected: &PhysicalWitness,
+    live: Option<&PhysicalWitness>,
+) {
+    let intact = live.is_some_and(|l| {
+        expected.leaf.is_some()
+            && l.leaf == expected.leaf
+            && l.resolved == expected.resolved
+            && l.complete_ancestry
+            && expected.complete_ancestry
+    });
+    if !intact {
+        inst.note_identity_loss(attempt, gkey);
+    }
+}
+
 fn verify_pinned_sources(
     inst: &CheckedInstallation<'_>,
+    observer: &dyn PolicyObserver,
     current: &Membership,
     live_seen: Option<&Observed>,
 ) -> Result<(), PolicyOutcome> {
     let sources = ControlledSources {
         runner_map_digest: &current.runners_digest,
+        completions_digest: &current.completions_digest,
         trail_digest: &current.provenance.trail_digest,
-        observer_domain_id: current.observer.writer_domain_id.as_deref(),
+        observer_handle_id: observer.controlled_handle_id(),
+        observer: &current.observer,
         reservation_rev: live_seen.map(Observed::revision),
     };
     inst.verify_controlled_sources(&sources)
 }
 
+type HookCheckAuth<'a> = (
+    &'a CheckedInstallation<'a>,
+    &'a dyn PolicyObserver,
+    &'a dyn OpenExclusion,
+);
+type HookCheckTargets<'a> = (
+    &'a Membership,
+    Option<&'a Reservations>,
+    Option<&'a Observed>,
+);
+
 fn verify_sources_after_pin_hook(
-    inst: &CheckedInstallation<'_>,
-    current: &Membership,
-    live_seen: Option<&Observed>,
+    (inst, observer, exclusion): HookCheckAuth<'_>,
+    (current, reservations, live_seen): HookCheckTargets<'_>,
 ) -> Result<(), PolicyOutcome> {
     let runners = inst
         .home()
         .read_seat_runners()
         .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e)))?;
     let post_runners = runner_map_digest(&runners);
-    let post_prov = inst.recheck_provenance()?;
+    let post_completions = completions_digest(inst.home()).map_err(PolicyOutcome::Deferred)?;
+    let post_prov = inst.recheck_provenance_under(exclusion)?;
+    let post_obs = observer.snapshot().map_err(PolicyOutcome::Deferred)?;
+    inst.verify_observer(&post_obs)?;
+    let post_seen = reservations.map(observe_store).transpose()?;
     let sources = ControlledSources {
         runner_map_digest: &post_runners,
+        completions_digest: &post_completions,
         trail_digest: &post_prov.trail_digest,
-        observer_domain_id: current.observer.writer_domain_id.as_deref(),
-        reservation_rev: live_seen.map(Observed::revision),
+        observer_handle_id: observer.controlled_handle_id(),
+        observer: &post_obs,
+        reservation_rev: post_seen.as_ref().map(Observed::revision),
     };
     inst.verify_controlled_sources(&sources)?;
+    let res_changed = match (live_seen, post_seen.as_ref()) {
+        (Some(before), Some(after)) => {
+            before.revision() != after.revision()
+                || before.uses() != after.uses()
+                || before.pending() != after.pending()
+        }
+        (None, None) => false,
+        _ => true,
+    };
     if post_runners != current.runners_digest
+        || post_completions != current.completions_digest
         || post_prov.trail_digest != current.provenance.trail_digest
+        || post_obs != current.observer
+        || res_changed
     {
         return Err(PolicyOutcome::Deferred(DeferReason::WriterUnavailable(
             String::from("untracked write changed controlled sources during writer pin"),
@@ -553,17 +628,45 @@ fn observed_slices(obs: Option<&Observed>) -> (&[Binding], &[Pending]) {
     obs.map_or((&[], &[]), |o| (o.uses(), o.pending()))
 }
 
+fn fold_subsequent_row(
+    inst: &CheckedInstallation<'_>,
+    attempt: &str,
+    gkey: &str,
+    prev: &PhysicalWitness,
+    live: Option<&PhysicalWitness>,
+) -> PhysicalWitness {
+    note_if_row_drifted(inst, attempt, gkey, prev, live);
+    live.map_or_else(
+        || PhysicalWitness {
+            leaf: None,
+            complete_ancestry: false,
+            ..prev.clone()
+        },
+        |l| merge_continuous_witness(prev, l),
+    )
+}
+
 fn initial_row_witness(
+    inst: &CheckedInstallation<'_>,
     row: &Binding,
     live: Option<PhysicalWitness>,
-    live_cont: Option<&(String, u64)>,
 ) -> PhysicalWitness {
     let gkey = generation_key(&row.path.root, &row.path.relative);
     let ev = (!row.evidence.is_empty())
         .then(|| AttemptEvidence::decode(&row.evidence).ok())
         .flatten();
-    let cont = continuity_between(ev.as_ref().and_then(|e| e.continuity.as_ref()), live_cont);
-    let bound = ev.and_then(|e| e.witnesses.get(&gkey).cloned());
+    let bound = ev.as_ref().and_then(|e| e.witnesses.get(&gkey).cloned());
+    if let Some(ref b) = bound {
+        note_if_row_drifted(inst, &row.attempt, &gkey, b, live.as_ref());
+    } else {
+        inst.note_identity_loss(&row.attempt, &gkey);
+    }
+    let cont = continuity_between(
+        inst,
+        &row.attempt,
+        &gkey,
+        ev.as_ref().and_then(|e| e.continuity.as_ref()),
+    );
     match (bound, live) {
         (Some(b), Some(l)) => fold_witness_across_epoch(&b, &l, cont),
         (Some(b), None) => PhysicalWitness {

@@ -32,7 +32,7 @@
   "crates/telar-core/tests/suite/spec_adoption.rs": 2253,
   "crates/telar-core/tests/suite/t9a_2b.rs": 2073,
   "crates/telar-core/tests/suite/wait_withdraw.rs": 1200,
-  "crates/telar-powers/src/files/lib/mod.rs": 1178,
+  "crates/telar-powers/src/files/lib/mod.rs": 1162,
   "crates/telar-scenario/src/loader/lib/steps.rs": 1182,
   "crates/telar-scenario/src/runner/lib/exec.rs": 1256,
   "crates/telar-std/src/host/lib/runner.rs": 1192,

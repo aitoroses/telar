@@ -4,7 +4,7 @@ use core::{fmt, mem};
 use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, Error as RusqliteError, OpenFlags, Row, ToSql, TransactionBehavior};
+use rusqlite::{Connection, Error as RusqliteError, Row, ToSql, TransactionBehavior};
 use rusqlite::{Statement, StatementStatus};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
@@ -30,8 +30,12 @@ mod watch;
 #[cfg(any(test, feature = "fixture"))]
 pub use self::identity::SqliteOpenHook;
 pub use self::identity::{
-    EntryKind, FileIdentity, LeafLinkState, PathWitness, WitnessOrigin, check_contained_entry,
-    inspect_absolute_witness, inspect_open_file_witness, inspect_path_witness,
+    EntryKind, FileIdentity, LeafLinkState, OpenExclusion, PathWitness, WitnessOrigin,
+    check_contained_entry, inspect_absolute_witness, inspect_open_file_witness,
+    inspect_path_witness,
+};
+use self::identity::{
+    check_sqlite_and_sidecars, open_guarded_ro_connection, prepare_sqlite_target,
 };
 #[cfg(any(test, feature = "fixture"))]
 pub use self::private::{DurableFault, DurablePoint};
@@ -554,50 +558,93 @@ impl FilesPower {
     }
 
     pub fn open_sqlite(&self, relative_path: &str) -> Result<GrantedSqlite, FilesError> {
+        self.open_sqlite_with_state(relative_path, identity::SqliteProvenanceState::Unprotected)
+    }
+
+    pub fn open_sqlite_under_exclusion(
+        &self,
+        relative_path: &str,
+        _exclusion: &dyn OpenExclusion,
+    ) -> Result<GrantedSqlite, FilesError> {
+        self.open_sqlite_with_state(relative_path, identity::SqliteProvenanceState::Protected)
+    }
+
+    fn open_sqlite_with_state(
+        &self,
+        relative_path: &str,
+        state: identity::SqliteProvenanceState,
+    ) -> Result<GrantedSqlite, FilesError> {
         let target = prepare_sqlite_target(
             &canonical_root_dir(&self.root)?,
             &parse_relative_path(relative_path)?,
             relative_path,
         )?;
         check_sqlite_and_sidecars(&target)?;
-        let (conn, opened) = identity::open_sqlite_with_provenance(
+        let (conn, opened, st) = identity::open_sqlite_with_provenance(
             &target,
             identity::SqliteOpenMode::CreateOrOpen,
-            open_guarded_rw_connection,
+            state,
+            identity::open_guarded_rw_connection,
         )?;
-        GrantedSqlite::hardened(conn, Some(opened))
+        GrantedSqlite::hardened(conn, Some(Box::new((opened, st))))
     }
 
     pub fn open_existing_sqlite(&self, relative_path: &str) -> Result<GrantedSqlite, FilesError> {
-        self.open_existing_with(relative_path, open_guarded_ro_connection)
+        self.open_existing_with(
+            relative_path,
+            open_guarded_ro_connection,
+            identity::SqliteProvenanceState::Unprotected,
+        )
+    }
+
+    pub fn open_existing_sqlite_under_exclusion(
+        &self,
+        relative_path: &str,
+        _exclusion: &dyn OpenExclusion,
+    ) -> Result<GrantedSqlite, FilesError> {
+        self.open_existing_with(
+            relative_path,
+            open_guarded_ro_connection,
+            identity::SqliteProvenanceState::Protected,
+        )
     }
 
     pub fn open_existing_sqlite_snapshot(
         &self,
         relative_path: &str,
     ) -> Result<GrantedSqlite, FilesError> {
-        self.open_existing_with(relative_path, open_guarded_ro_snapshot_connection)
+        self.open_existing_with(
+            relative_path,
+            open_guarded_ro_snapshot_connection,
+            identity::SqliteProvenanceState::Unprotected,
+        )
     }
 
     pub fn open_existing_sqlite_rw(
         &self,
         relative_path: &str,
     ) -> Result<GrantedSqlite, FilesError> {
-        self.open_existing_with(relative_path, open_guarded_existing_rw_connection)
+        self.open_existing_with(
+            relative_path,
+            identity::open_guarded_existing_rw_connection,
+            identity::SqliteProvenanceState::Unprotected,
+        )
     }
 
     fn open_existing_with(
         &self,
         relative_path: &str,
         open: SqliteOpener,
+        state: identity::SqliteProvenanceState,
     ) -> Result<GrantedSqlite, FilesError> {
         let candidate = identity::validate_existing_sqlite_target(&self.root, relative_path)?;
-        let (conn, opened) = identity::open_sqlite_with_provenance(
+        let (conn, opened, st) = identity::open_sqlite_with_provenance(
             &candidate,
             identity::SqliteOpenMode::Existing,
+            state,
             open,
         )?;
-        GrantedSqlite::hardened(conn, Some(opened))
+        GrantedSqlite::hardened(conn, Some(Box::new((opened, st))))
     }
 }
 
@@ -612,6 +659,7 @@ pub struct StatementAudit {
 }
 
 type SqliteOpener = fn(&Path) -> Result<Connection, FilesError>;
+type SqliteProvenance = ((PathBuf, FileIdentity), identity::SqliteProvenanceState);
 type Reads = Arc<Mutex<StatementAudit>>;
 
 pub struct GrantedSqlite {
@@ -620,7 +668,7 @@ pub struct GrantedSqlite {
     deny_main: Arc<AtomicBool>,
     last_stats: Cell<(i64, i64)>,
     queries: Cell<u64>,
-    opened: Option<(PathBuf, FileIdentity)>,
+    opened: Option<Box<SqliteProvenance>>,
 }
 
 impl fmt::Debug for GrantedSqlite {
@@ -639,7 +687,7 @@ impl GrantedSqlite {
 
     fn hardened(
         mut conn: Connection,
-        opened: Option<(PathBuf, FileIdentity)>,
+        opened: Option<Box<SqliteProvenance>>,
     ) -> Result<Self, FilesError> {
         let (deny_main, last_stats) = (Arc::new(AtomicBool::new(false)), Cell::new((0, 0)));
         let reads = harden_connection(&mut conn, &deny_main)?;
@@ -655,7 +703,17 @@ impl GrantedSqlite {
 
     #[must_use]
     pub fn opened_file(&self) -> Option<(&Path, FileIdentity)> {
-        self.opened.as_ref().map(|(p, id)| (p.as_path(), *id))
+        self.opened
+            .as_deref()
+            .map(|((p, id), _)| (p.as_path(), *id))
+    }
+
+    #[must_use]
+    pub fn is_provenance_protected(&self) -> bool {
+        matches!(
+            self.opened.as_deref(),
+            Some((_, identity::SqliteProvenanceState::Protected))
+        )
     }
     pub fn with_main_denied<R>(&self, f: impl FnOnce() -> R) -> R {
         self.deny_main.store(true, Ordering::Relaxed);
@@ -992,80 +1050,6 @@ fn walk_existing_without_symlinks(root: &Path, rel: &Path) -> Result<PathBuf, Fi
         reject_if_symlink(&current)?;
     }
     Ok(current)
-}
-
-fn prepare_sqlite_target(
-    canonical_root: &Path,
-    rel: &Path,
-    raw_display: &str,
-) -> Result<PathBuf, FilesError> {
-    let candidate = walk_existing_without_symlinks(canonical_root, rel)?;
-    if let Some(parent) = candidate.parent() {
-        fs::create_dir_all(parent).map_err(|err| FilesError::Io {
-            message: err.to_string(),
-        })?;
-        let canonical_parent = fs::canonicalize(parent).map_err(|err| FilesError::Io {
-            message: err.to_string(),
-        })?;
-        if !canonical_parent.starts_with(canonical_root) {
-            return Err(FilesError::PathEscape {
-                path: raw_display.to_owned(),
-            });
-        }
-        walk_existing_without_symlinks(canonical_root, rel)?;
-    }
-    Ok(candidate)
-}
-
-fn check_sqlite_and_sidecars(target: &Path) -> Result<(), FilesError> {
-    reject_if_symlink(target)?;
-    let base = target.as_os_str().to_os_string();
-    for suffix in SQLITE_SIDECARS {
-        let mut sidecar = base.clone();
-        sidecar.push(suffix);
-        reject_if_symlink(Path::new(&sidecar))?;
-    }
-    Ok(())
-}
-
-fn open_guarded_rw_connection(target: &Path) -> Result<Connection, FilesError> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_CREATE
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
-    conn.busy_timeout(WRITE_WAIT)
-        .map_err(|err| sqlite_err(&err))?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = FULL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA recursive_triggers = ON;",
-    )
-    .map_err(|err| sqlite_err(&err))?;
-    Ok(conn)
-}
-
-fn open_guarded_ro_connection(target: &Path) -> Result<Connection, FilesError> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
-    conn.busy_timeout(WRITE_WAIT)
-        .map_err(|err| sqlite_err(&err))?;
-    Ok(conn)
-}
-
-fn open_guarded_existing_rw_connection(target: &Path) -> Result<Connection, FilesError> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
-    conn.busy_timeout(WRITE_WAIT)
-        .map_err(|err| sqlite_err(&err))?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = FULL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA recursive_triggers = ON;",
-    )
-    .map_err(|err| sqlite_err(&err))?;
-    Ok(conn)
 }
 
 fn harden_connection(conn: &mut Connection, deny: &Arc<AtomicBool>) -> Result<Reads, FilesError> {

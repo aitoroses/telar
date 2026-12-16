@@ -11,7 +11,7 @@ mod tests {
         BaselineStatus, DeferReason, DenyReason, EnrollOutcome, HandoffAction, ObservedConsumers,
         PendingStart, PhysicalWitness, PolicyDecision, PolicyObserver, PublisherEntry,
         PublisherParticipation, PublisherState, RetainedDescriptor, RouteOutputSet,
-        SharedUseRequest, StaticObserver, Subject, TerminalHold,
+        SharedUseRequest, Subject, TerminalHold,
     };
     use serde_json::{Value, json};
     use std::fs::{self, File};
@@ -34,7 +34,7 @@ mod tests {
         fx.create_tagged_dir("cache", &active_rel);
         fx.create_tagged_dir("cache", missing_rel);
         fx.enroll_clean(&[target(&active_rel), target(missing_rel)]);
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
 
         let miss_req = handoff_req(vec![target(missing_rel)], "op-missing");
         assert!(matches!(
@@ -55,7 +55,7 @@ mod tests {
         permit.cancel_before_exposure().unwrap();
 
         fx.end_seat(&sid);
-        let obs_ended = StaticObserver(fx.clean_consumers());
+        let obs_ended = fx.observer(fx.clean_consumers());
         let control = fx
             .policy()
             .with_exclusive_handoff(&live_req, &obs_ended, |scope| {
@@ -79,7 +79,7 @@ mod tests {
         let canonical_rel = format!("telar/cargo-{}", sid.as_str());
         fx.create_tagged_dir("cache", &canonical_rel);
         fx.enroll_clean(&[target(&canonical_rel)]);
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
 
         for bad in [
             "telar/cargo-s-1",
@@ -119,7 +119,7 @@ mod tests {
         let rel = format!("telar/cargo-{}", sid.as_str());
         fx.create_tagged_dir("cache", &rel);
         fx.enroll_clean(&[target(&rel)]);
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
         let hreq = handoff_req(vec![target(&rel)], "op-gate-a");
 
         fx.write_staged_ready(sid.as_str());
@@ -140,7 +140,9 @@ mod tests {
             .join("completions")
             .join(format!("{}.json", sid.as_str()));
         assert!(comp.exists());
-        fs::remove_file(&comp).unwrap();
+        fx.writers
+            .remove_completion(&fx.home, sid.as_str())
+            .unwrap();
 
         assert_dirty_state_defers(&fx, sid.as_str(), &hreq);
         assert!(matches!(
@@ -151,7 +153,7 @@ mod tests {
     }
 
     fn assert_dirty_state_defers(fx: &Fixture, seat: &str, hreq: &super::super::HandoffRequest) {
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
         let mut dirty = SeatRunnerState {
             last_state: RunnerState::Idle,
             completion_conflict: Some(String::from("COMPLETION_CONFLICT: prior")),
@@ -214,7 +216,7 @@ mod tests {
         let rel = format!("telar/cargo-{}", sid.as_str());
         let dir = fx.create_tagged_dir("cache", &rel);
         fx.enroll_clean(&[target(&rel)]);
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
         let hreq = handoff_req(vec![target(&rel)], "op-gate-b");
 
         fx.write_hold_file(sid.as_str());
@@ -273,7 +275,7 @@ mod tests {
         });
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(hreq, &StaticObserver(with_start), |_| (
+                .with_exclusive_handoff(hreq, &fx.observer(with_start), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -287,7 +289,7 @@ mod tests {
         });
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(hreq, &StaticObserver(with_term), |_| (
+                .with_exclusive_handoff(hreq, &fx.observer(with_term), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -337,7 +339,7 @@ mod tests {
         );
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(disjoint_obs), |_| (
+                .with_exclusive_handoff(&hreq, &fx.observer(disjoint_obs), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -440,7 +442,7 @@ mod tests {
         );
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(valid_disjoint), |_| (
+                .with_exclusive_handoff(&hreq, &fx.observer(valid_disjoint), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -474,7 +476,7 @@ mod tests {
         );
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(disjoint), |_| (
+                .with_exclusive_handoff(&hreq, &fx.observer(disjoint), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -519,7 +521,7 @@ mod tests {
         ));
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(active_pub), |_| (
+                .with_exclusive_handoff(&hreq, &fx.observer(active_pub), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -540,7 +542,7 @@ mod tests {
         ));
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(exited_pub), |_| (
+                .with_exclusive_handoff(&hreq, &fx.observer(exited_pub), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -565,7 +567,7 @@ mod tests {
         let bad_called = AtomicBool::new(false);
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(bad_route), |_| {
+                .with_exclusive_handoff(&hreq, &fx.observer(bad_route), |_| {
                     bad_called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
                 }),
@@ -628,7 +630,7 @@ mod tests {
         let prof_called = AtomicBool::new(false);
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(hreq, &StaticObserver(fx.clean_consumers()), |_| {
+                .with_exclusive_handoff(hreq, &fx.observer(fx.clean_consumers()), |_| {
                     prof_called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
                 }),
@@ -664,7 +666,7 @@ mod tests {
         let desc_called = AtomicBool::new(false);
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(hreq, &StaticObserver(alias_desc), |_| {
+                .with_exclusive_handoff(hreq, &fx.observer(alias_desc), |_| {
                     desc_called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
                 }),
@@ -692,7 +694,7 @@ mod tests {
         });
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(hreq, &StaticObserver(disjoint_desc), |_| (
+                .with_exclusive_handoff(hreq, &fx.observer(disjoint_desc), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -748,7 +750,7 @@ mod tests {
         assert!(matches!(
             fx.policy().with_exclusive_handoff(
                 hreq,
-                &StaticObserver(obs.clone()),
+                &fx.observer(obs.clone()),
                 |_| {
                     called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
@@ -841,25 +843,22 @@ mod tests {
         let hreq = handoff_req(vec![target("telar/shared")], "op-bad-state");
         let called = AtomicBool::new(false);
         assert!(matches!(
-            fx.policy().with_exclusive_handoff(
-                &hreq,
-                &StaticObserver(fx.clean_consumers()),
-                |_| {
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &fx.observer(fx.clean_consumers()), |_| {
                     called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
-                }
-            ),
+                }),
             PolicyDecision::Deferred(DeferReason::Io(_))
         ));
         assert!(!called.load(Ordering::SeqCst));
 
         fs::remove_file(&state_file).unwrap();
         assert!(matches!(
-            fx.policy().with_exclusive_handoff(
-                &hreq,
-                &StaticObserver(fx.clean_consumers()),
-                |_| (HandoffAction::Abort, ())
-            ),
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &fx.observer(fx.clean_consumers()), |_| (
+                    HandoffAction::Abort,
+                    ()
+                )),
             PolicyDecision::Admitted(())
         ));
     }
@@ -885,25 +884,22 @@ mod tests {
         let hreq = handoff_req(vec![target("telar/shared")], "op-bad-hold");
         let called = AtomicBool::new(false);
         assert!(matches!(
-            fx.policy().with_exclusive_handoff(
-                &hreq,
-                &StaticObserver(fx.clean_consumers()),
-                |_| {
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &fx.observer(fx.clean_consumers()), |_| {
                     called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
-                }
-            ),
+                }),
             PolicyDecision::Deferred(DeferReason::Io(_))
         ));
         assert!(!called.load(Ordering::SeqCst));
 
         fs::remove_file(&hold_file).unwrap();
         assert!(matches!(
-            fx.policy().with_exclusive_handoff(
-                &hreq,
-                &StaticObserver(fx.clean_consumers()),
-                |_| (HandoffAction::Abort, ())
-            ),
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &fx.observer(fx.clean_consumers()), |_| (
+                    HandoffAction::Abort,
+                    ()
+                )),
             PolicyDecision::Admitted(())
         ));
     }

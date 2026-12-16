@@ -1,17 +1,18 @@
 #[cfg(test)]
 mod tests {
     use super::super::fixture_test::fixture::{
-        Fixture, decl_shared, expect_admitted, handoff_req, proof_exited, shared_req, target,
+        ControlledObserver, Fixture, decl_shared, expect_admitted, handoff_req, proof_exited,
+        shared_req, target,
     };
     use super::super::{
         ArmedStageFault, CachePolicy, CheckedInstallation, DeferReason, EnrollOutcome,
         EnrollmentStageKind, HandoffAction, ObservedConsumers, PolicyDecision, PolicyObserver,
-        StageFault, StaticObserver,
+        StageFault,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct FlipRevObserver {
-        base: ObservedConsumers,
+        handle: ControlledObserver,
         calls: AtomicUsize,
         flip_at: usize,
     }
@@ -19,11 +20,15 @@ mod tests {
     impl PolicyObserver for FlipRevObserver {
         fn snapshot(&self) -> Result<ObservedConsumers, DeferReason> {
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
-            let mut c = self.base.clone();
+            let mut c = self.handle.snapshot()?;
             if n >= self.flip_at {
                 c.revision = 1;
             }
             Ok(c)
+        }
+
+        fn controlled_handle_id(&self) -> Option<u64> {
+            self.handle.controlled_handle_id()
         }
     }
 
@@ -31,7 +36,7 @@ mod tests {
     fn restart_boundary_fail_creating_confirm_leaves_store_unmutated() {
         let fx = Fixture::new("cache-use-rst-confirm", &[decl_shared("telar/a")]);
         fx.create_tagged_dir("cache", "telar/a");
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
 
         let _fault = ArmedStageFault::arm(StageFault::CreatingConfirm);
         assert!(matches!(
@@ -63,7 +68,7 @@ mod tests {
         );
         fx.create_tagged_dir("cache", "telar/a");
         fx.create_tagged_dir("cache", "telar/b");
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
 
         let _fault = ArmedStageFault::arm(StageFault::FirstPendingWrite);
         assert!(matches!(
@@ -113,7 +118,7 @@ mod tests {
     fn restart_boundary_lost_pending_ack_recovers_same_enrollment_without_callback() {
         let fx = Fixture::new("cache-use-rst-lost-ack", &[decl_shared("telar/a")]);
         fx.create_tagged_dir("cache", "telar/a");
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
 
         let _fault = ArmedStageFault::arm(StageFault::PendingAck);
         assert!(matches!(
@@ -144,7 +149,7 @@ mod tests {
         let sid = fx.add_active_seat();
         fx.create_tagged_dir("cache", "telar/a");
         let flip_obs = FlipRevObserver {
-            base: fx.clean_consumers(),
+            handle: fx.clean_observer(),
             calls: AtomicUsize::new(0),
             flip_at: 4,
         };
@@ -158,7 +163,7 @@ mod tests {
         assert_eq!(stage, EnrollmentStageKind::PendingBaseline);
         let pending_receipt = pending_receipt.unwrap();
 
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
         let hreq = handoff_req(vec![target("telar/a")], "op-pending-base");
         let sreq = shared_req(vec![target("telar/a")], sid.as_str(), "att-pb", "l-pb");
         assert!(matches!(
@@ -188,7 +193,7 @@ mod tests {
     fn restart_boundary_ready_promotion_fault_preserves_pending_then_promotes() {
         let fx = Fixture::new("cache-use-rst-ready-fault", &[decl_shared("telar/a")]);
         fx.create_tagged_dir("cache", "telar/a");
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
 
         let _fault = ArmedStageFault::arm(StageFault::ReadyWrite);
         assert!(matches!(
@@ -244,7 +249,7 @@ mod tests {
             "att-two-cold",
             "launch-two-cold",
         );
-        let obs_1_owner = StaticObserver(obs_1);
+        let obs_1_owner = fx.observer(obs_1);
         let permit = expect_admitted(policy_1.try_shared_use(&sreq, &obs_1_owner));
         let grant = permit.grant().to_owned();
         let assoc = permit.associate().unwrap();
@@ -289,7 +294,7 @@ mod tests {
                 ((root, String::from("telar/b")), 0),
             ],
         ));
-        let done = expect_admitted(policy_2.reconcile(&[], &StaticObserver(clear_obs)));
+        let done = expect_admitted(policy_2.reconcile(&[], &fx.observer(clear_obs)));
         assert_eq!(done.uses(), []);
         assert!(matches!(
             policy_2.check_empty_transition(),
@@ -314,7 +319,7 @@ mod tests {
             "att-unk-empty",
             "launch-unk-empty",
         );
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
         let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &obs));
         let grant = permit.grant().to_owned();
         drop(permit.associate().unwrap());
@@ -337,7 +342,7 @@ mod tests {
         ));
         assert!(matches!(
             fx.policy()
-                .reconcile(&[], &StaticObserver(with_unknown.clone())),
+                .reconcile(&[], &fx.observer(with_unknown.clone())),
             PolicyDecision::Denied(super::super::DenyReason::UnknownReach(_))
         ));
         assert_eq!(fx.observe_ready().revision(), rev_before);
@@ -347,7 +352,7 @@ mod tests {
             PolicyDecision::Deferred(DeferReason::PriorObligationsRemain(2))
         ));
         with_unknown.unknown_reach = None;
-        let cleared = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(with_unknown)));
+        let cleared = expect_admitted(fx.policy().reconcile(&[], &fx.observer(with_unknown)));
         assert_eq!(cleared.uses(), []);
         assert!(matches!(
             fx.policy().check_empty_transition(),

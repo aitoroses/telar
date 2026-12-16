@@ -9,7 +9,7 @@ mod tests {
     use super::super::{
         AssociatedUsePermit, CachePolicy, CheckedInstallation, ChildRetainedObjects, DeferReason,
         ExitProof, HandoffAction, HandoffRequest, ObservedConsumers, PhysicalWitness,
-        PolicyDecision, RetainedDescriptor, StaticObserver, SurvivingChild, WeakExitSignal,
+        PolicyDecision, RetainedDescriptor, SurvivingChild, WeakExitSignal,
     };
     use std::fs::{self, File};
     use std::os::unix::fs::symlink;
@@ -74,7 +74,7 @@ mod tests {
             );
             assert!(matches!(
                 fx.policy()
-                    .with_exclusive_handoff(&hreq, &StaticObserver(partial.clone()), |_| (
+                    .with_exclusive_handoff(&hreq, &fx.observer(partial.clone()), |_| (
                         HandoffAction::Abort,
                         ()
                     )),
@@ -93,10 +93,7 @@ mod tests {
         let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-full-proof");
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(full), |_| (
-                    HandoffAction::Abort,
-                    ()
-                )),
+                .with_exclusive_handoff(&hreq, &fx.observer(full), |_| (HandoffAction::Abort, ())),
             PolicyDecision::Admitted(())
         ));
         assert_eq!(fx.observe_ready().uses(), []);
@@ -112,7 +109,7 @@ mod tests {
         fx.create_tagged_dir("cache", "telar/a");
         fx.create_tagged_dir("cache", "telar/b");
         fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
 
         let sreq = shared_req(
             vec![target("telar/a"), target("telar/b")],
@@ -154,7 +151,7 @@ mod tests {
         fx.create_tagged_dir("cache", "telar/a");
         fx.create_tagged_dir("cache", "telar/b");
         fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
 
         let sreq = shared_req(
             vec![target("telar/a"), target("telar/b")],
@@ -218,7 +215,7 @@ mod tests {
         let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-f-att");
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(forged), |_| (
+                .with_exclusive_handoff(&hreq, &fx.observer(forged), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -255,7 +252,7 @@ mod tests {
         let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-f-launch");
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(forged), |_| (
+                .with_exclusive_handoff(&hreq, &fx.observer(forged), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -292,7 +289,7 @@ mod tests {
         let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-f-gen");
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(forged), |_| (
+                .with_exclusive_handoff(&hreq, &fx.observer(forged), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -368,7 +365,7 @@ mod tests {
             let obs = make_obs(fx.clean_consumers(), with_witness);
             assert!(matches!(
                 fx.policy()
-                    .with_exclusive_handoff(&hreq, &StaticObserver(obs), |_| {
+                    .with_exclusive_handoff(&hreq, &fx.observer(obs), |_| {
                         called.store(true, Ordering::SeqCst);
                         (HandoffAction::Abort, ())
                     }),
@@ -379,7 +376,7 @@ mod tests {
         }
         fx.set_declarations(&[]);
         let obs_empty = make_obs(fx.clean_consumers(), true);
-        let seen = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(obs_empty)));
+        let seen = expect_admitted(fx.policy().reconcile(&[], &fx.observer(obs_empty)));
         assert_eq!(seen.uses().len(), 2);
         drop(open_reader);
         let mut cleared = fx.clean_consumers();
@@ -389,7 +386,7 @@ mod tests {
             grant,
             paths,
         ));
-        let done = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(cleared)));
+        let done = expect_admitted(fx.policy().reconcile(&[], &fx.observer(cleared)));
         assert_eq!(done.uses(), []);
     }
 
@@ -430,7 +427,7 @@ mod tests {
         assert!(matches!(
             fx.policy().with_exclusive_handoff(
                 &hreq,
-                &StaticObserver(with_other_child.clone()),
+                &fx.observer(with_other_child.clone()),
                 |_| (HandoffAction::Abort, ())
             ),
             PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
@@ -439,10 +436,7 @@ mod tests {
 
         fx.set_declarations(&[]);
         with_other_child.provenance = Some(fx.policy().provenance().clone());
-        let seen = expect_admitted(
-            fx.policy()
-                .reconcile(&[], &StaticObserver(with_other_child)),
-        );
+        let seen = expect_admitted(fx.policy().reconcile(&[], &fx.observer(with_other_child)));
         assert_eq!(seen.uses().len(), 2);
     }
 
@@ -501,10 +495,7 @@ mod tests {
         let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-ctrl-ok");
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(obs), |_| (
-                    HandoffAction::Abort,
-                    ()
-                )),
+                .with_exclusive_handoff(&hreq, &fx.observer(obs), |_| (HandoffAction::Abort, ())),
             PolicyDecision::Admitted(())
         ));
         assert_eq!(fx.observe_ready().uses(), []);
@@ -541,7 +532,7 @@ mod tests {
             retained_objects: ChildRetainedObjects::Unknown,
         });
         assert!(matches!(
-            policy_re.with_exclusive_handoff(&hreq, &StaticObserver(with_child), |_| (
+            policy_re.with_exclusive_handoff(&hreq, &fx.observer(with_child), |_| (
                 HandoffAction::Abort,
                 ()
             )),
@@ -560,7 +551,7 @@ mod tests {
         let seat_json = fx.home.state_dir.join("seats").join(format!("{seat}.json"));
         fs::remove_file(&seat_json).unwrap();
         assert!(matches!(
-            policy_re.with_exclusive_handoff(&hreq, &StaticObserver(proof_only.clone()), |_| (
+            policy_re.with_exclusive_handoff(&hreq, &fx.observer(proof_only.clone()), |_| (
                 HandoffAction::Abort,
                 ()
             )),
@@ -576,7 +567,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            policy_re.with_exclusive_handoff(&hreq, &StaticObserver(proof_only.clone()), |_| (
+            policy_re.with_exclusive_handoff(&hreq, &fx.observer(proof_only.clone()), |_| (
                 HandoffAction::Abort,
                 ()
             )),
@@ -584,7 +575,7 @@ mod tests {
         ));
         fs::write(fx.home.state_dir.join("reserve/control"), b"tampered").unwrap();
         assert!(matches!(
-            policy_re.reconcile(&[], &StaticObserver(proof_only.clone())),
+            policy_re.reconcile(&[], &fx.observer(proof_only.clone())),
             PolicyDecision::Deferred(DeferReason::EnrolledStateChanged(_))
         ));
     }
@@ -620,7 +611,7 @@ mod tests {
             });
             assert!(matches!(
                 fx.policy()
-                    .with_exclusive_handoff(hreq, &StaticObserver(weak), |_| (
+                    .with_exclusive_handoff(hreq, &fx.observer(weak), |_| (
                         HandoffAction::Abort,
                         ()
                     )),
@@ -651,7 +642,7 @@ mod tests {
         ));
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(hreq, &StaticObserver(retained), |_| (
+                .with_exclusive_handoff(hreq, &fx.observer(retained), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -666,7 +657,7 @@ mod tests {
         ));
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(hreq, &StaticObserver(clear_obs), |_| (
+                .with_exclusive_handoff(hreq, &fx.observer(clear_obs), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -684,7 +675,7 @@ mod tests {
         fx.create_tagged_dir("cache", "telar/a");
         fx.create_tagged_dir("cache", "telar/b");
         fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
 
         let req_a = shared_req(
             vec![target("telar/a"), target("telar/b")],
@@ -729,7 +720,7 @@ mod tests {
             );
             assert!(matches!(
                 fx.policy()
-                    .with_exclusive_handoff(&hreq, &StaticObserver(only_a.clone()), |_| (
+                    .with_exclusive_handoff(&hreq, &fx.observer(only_a.clone()), |_| (
                         HandoffAction::Abort,
                         ()
                     )),
@@ -745,7 +736,7 @@ mod tests {
             .push(proof_exited("att-b", "launch-b", grant_b, both.clone()));
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq_both, &StaticObserver(own_b), |_| (
+                .with_exclusive_handoff(&hreq_both, &fx.observer(own_b), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -795,7 +786,7 @@ mod tests {
         let hreq_a = handoff_req(vec![target("telar/a")], "op-forged-check");
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq_a, &StaticObserver(proof_a), |_| (
+                .with_exclusive_handoff(&hreq_a, &fx.observer(proof_a), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -822,7 +813,7 @@ mod tests {
             "launch-reused",
         );
         let (grant_1, saved_proof_1) = acquire_and_clear_first_launch(&fx, &sreq, &both);
-        let obs_2 = StaticObserver(fx.clean_consumers());
+        let obs_2 = fx.observer(fx.clean_consumers());
         let permit_2 = expect_admitted(fx.policy().try_shared_use(&sreq, &obs_2));
         let grant_2 = permit_2.grant().to_owned();
         assert_ne!(grant_1, grant_2);
@@ -836,7 +827,7 @@ mod tests {
         sreq: &super::super::SharedUseRequest,
         both: &[ProofPathGen],
     ) -> (String, ExitProof) {
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
         let permit_1 = expect_admitted(fx.policy().try_shared_use(sreq, &obs));
         let grant_1 = permit_1.grant().to_owned();
         drop(permit_1.associate().unwrap());
@@ -848,7 +839,7 @@ mod tests {
         let hreq_1 = handoff_req(vec![target("telar/a"), target("telar/b")], "op-clear-1");
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq_1, &StaticObserver(clear_1), |_| (
+                .with_exclusive_handoff(&hreq_1, &fx.observer(clear_1), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -873,7 +864,7 @@ mod tests {
             );
             assert!(matches!(
                 fx.policy()
-                    .with_exclusive_handoff(&hreq, &StaticObserver(replay.clone()), |_| (
+                    .with_exclusive_handoff(&hreq, &fx.observer(replay.clone()), |_| (
                         HandoffAction::Abort,
                         ()
                     )),
@@ -892,7 +883,7 @@ mod tests {
         let hreq_2 = handoff_req(vec![target("telar/a"), target("telar/b")], "op-clear-2");
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq_2, &StaticObserver(own_2), |_| (
+                .with_exclusive_handoff(&hreq_2, &fx.observer(own_2), |_| (
                     HandoffAction::Abort,
                     ()
                 )),

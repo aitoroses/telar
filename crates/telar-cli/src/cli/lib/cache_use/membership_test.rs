@@ -10,10 +10,9 @@ mod tests {
     use super::super::store::open_ready_for_operation;
     use super::super::{
         CheckedInstallation, DeferReason, EnrollOutcome, EnrollmentStageKind, HandoffAction,
-        ObservedConsumers, PendingResolution, PolicyDecision, PolicyOutcome, StaticObserver,
+        ObservedConsumers, PendingResolution, PolicyDecision, PolicyOutcome,
     };
     use std::collections::{BTreeMap, BTreeSet};
-    use std::fs;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use telar_core::protocol::ExactJson;
@@ -124,7 +123,7 @@ mod tests {
         fx.writers
             .save_seat_runner(&fx.home, seat, &initial)
             .unwrap();
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
         let sreq = shared_req(
             vec![target("telar/a")],
             seat,
@@ -149,7 +148,7 @@ mod tests {
             &format!("att-retry-{kind}"),
             &format!("l-retry-{kind}"),
         );
-        let retry_obs = StaticObserver(fx.clean_consumers());
+        let retry_obs = fx.observer(fx.clean_consumers());
         let retry = expect_admitted(fx.policy().try_shared_use(&retry_req, &retry_obs));
         retry.cancel_before_exposure().unwrap();
     }
@@ -206,7 +205,7 @@ mod tests {
         fx.writers
             .write_seat_runner(&fx.home, s_other.as_str(), &dir_route(&dir_a))
             .unwrap();
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
         let sreq = shared_req(
             vec![target("telar/a")],
             s_subj.as_str(),
@@ -287,7 +286,7 @@ mod tests {
             fx.policy().enroll(
                 &[target(rel_a), target(rel_b)],
                 &[],
-                &StaticObserver(obs.clone())
+                &fx.observer(obs.clone())
             ),
             EnrollOutcome::PendingRevalidation {
                 reason: DeferReason::MembershipChanged(_)
@@ -308,7 +307,7 @@ mod tests {
             fx.policy().enroll(
                 &[target(rel_a), target(rel_b)],
                 &[],
-                &StaticObserver(obs.clone())
+                &fx.observer(obs.clone())
             ),
             EnrollOutcome::Enrolled { .. }
         ));
@@ -336,7 +335,7 @@ mod tests {
         let hreq = handoff_req(vec![target(rel_a)], "op-excl-final-h");
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(obs.clone()), |_| {
+                .with_exclusive_handoff(&hreq, &fx.observer(obs.clone()), |_| {
                     called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
                 }),
@@ -354,7 +353,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(obs.clone()), |_| (
+                .with_exclusive_handoff(&hreq, &fx.observer(obs.clone()), |_| (
                     HandoffAction::Abort,
                     ()
                 )),
@@ -377,8 +376,7 @@ mod tests {
         let _ = dir_a;
         let sreq = shared_req(vec![target(rel_a)], s1.as_str(), "att-excl-s", "l-excl-s");
         assert!(matches!(
-            fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(obs.clone())),
+            fx.policy().try_shared_use(&sreq, &fx.observer(obs.clone())),
             PolicyDecision::Deferred(DeferReason::MembershipChanged(_))
         ));
         assert_eq!(fx.observe_ready().uses(), []);
@@ -390,7 +388,7 @@ mod tests {
                 &SeatRunnerEntry::new(dir_route(dir_b)),
             )
             .unwrap();
-        let obs_ok = StaticObserver(obs.clone());
+        let obs_ok = fx.observer(obs.clone());
         let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &obs_ok));
         permit.cancel_before_exposure().unwrap();
     }
@@ -455,7 +453,7 @@ mod tests {
                 .unwrap();
         });
         assert!(matches!(
-            fx.policy().reconcile(&[], &StaticObserver(obs.clone())),
+            fx.policy().reconcile(&[], &fx.observer(obs.clone())),
             PolicyDecision::Deferred(DeferReason::MembershipChanged(_))
         ));
         let mid = fx.observe_ready();
@@ -464,7 +462,7 @@ mod tests {
         assert_eq!(mid.pending().len(), 1);
         assert_eq!(mid.pending()[0].operation, "op-cr-res");
 
-        let done = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(obs)));
+        let done = expect_admitted(fx.policy().reconcile(&[], &fx.observer(obs)));
         assert_eq!(done.pending(), []);
         assert_eq!(done.revision(), rev_before.saturating_add(2));
     }
@@ -550,7 +548,7 @@ mod tests {
                 .unwrap();
         });
         assert!(matches!(
-            fx.policy().reconcile(&[], &StaticObserver(obs.clone())),
+            fx.policy().reconcile(&[], &fx.observer(obs.clone())),
             PolicyDecision::Deferred(DeferReason::MembershipChanged(_))
         ));
         let mid = fx.observe_ready();
@@ -558,7 +556,7 @@ mod tests {
         assert_eq!(mid.uses().len(), 1);
         assert_eq!(mid.uses()[0].attempt, "att-c2");
 
-        let cleared = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(obs)));
+        let cleared = expect_admitted(fx.policy().reconcile(&[], &fx.observer(obs)));
         assert_eq!(cleared.uses(), []);
         assert_eq!(cleared.revision(), rev_before.saturating_add(2));
     }
@@ -577,7 +575,7 @@ mod tests {
         });
         let _ = dir_a;
         assert!(matches!(
-            fx.policy().reconcile(&[], &StaticObserver(obs.clone())),
+            fx.policy().reconcile(&[], &fx.observer(obs.clone())),
             PolicyDecision::Deferred(DeferReason::MembershipChanged(_))
         ));
         let mid = fx.observe_ready();
@@ -585,7 +583,7 @@ mod tests {
         assert_eq!(mid.pending().len(), 1);
         assert_eq!(mid.pending()[0].operation, "op-res-2");
 
-        let done = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(obs)));
+        let done = expect_admitted(fx.policy().reconcile(&[], &fx.observer(obs)));
         assert_eq!(done.pending(), []);
         assert_eq!(done.revision(), rev_before.saturating_add(2));
     }
@@ -628,14 +626,14 @@ mod tests {
         });
         assert!(matches!(
             fx.policy()
-                .enroll(&[target(&rel_a)], &[], &StaticObserver(obs.clone())),
+                .enroll(&[target(&rel_a)], &[], &fx.observer(obs.clone())),
             EnrollOutcome::Deferred(DeferReason::MembershipChanged(_))
         ));
         assert!(!fx.home.state_dir.join("cache-use").exists());
 
         assert!(matches!(
             fx.policy()
-                .enroll(&[target(&rel_a)], &[], &StaticObserver(obs.clone())),
+                .enroll(&[target(&rel_a)], &[], &fx.observer(obs.clone())),
             EnrollOutcome::Enrolled { .. }
         ));
         assert_owner_drift_handoff_defers(&fx, &s2, (&rel_a, &dir_a), &obs);
@@ -662,7 +660,7 @@ mod tests {
         let called = AtomicBool::new(false);
         assert!(matches!(
             fx.policy()
-                .with_exclusive_handoff(&hreq, &StaticObserver(obs.clone()), |_| {
+                .with_exclusive_handoff(&hreq, &fx.observer(obs.clone()), |_| {
                     called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
                 }),
@@ -689,34 +687,34 @@ mod tests {
             .state_dir
             .join("completions")
             .join(format!("{}.json", s1.as_str()));
-        let (home_c, s1_c) = (fx.home.clone(), s1.as_str().to_owned());
+        let (home_c, writers_c, s1_c) =
+            (fx.home.clone(), fx.writers.clone(), s1.as_str().to_owned());
         let _hook = ArmedHook::arm(HookPoint::FinalHandoffPlan, move || {
-            super::super::fixture_test::fixture::stage_ready_at(&home_c, &s1_c);
+            writers_c.stage_ready_completion(&home_c, &s1_c).unwrap();
         });
         let called = AtomicBool::new(false);
         let hreq = handoff_req(vec![target(&rel)], "op-final-settle");
         assert!(matches!(
-            fx.policy().with_exclusive_handoff(
-                &hreq,
-                &StaticObserver(fx.clean_consumers()),
-                |_| {
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &fx.observer(fx.clean_consumers()), |_| {
                     called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
-                }
-            ),
-            PolicyDecision::Deferred(DeferReason::SeatNotSettled { .. })
+                }),
+            PolicyDecision::Deferred(
+                DeferReason::MembershipChanged(_) | DeferReason::SeatNotSettled { .. }
+            )
         ));
         assert!(!called.load(Ordering::SeqCst));
         assert_eq!(fx.observe_ready().pending(), []);
         assert!(completion_path.exists());
 
-        fs::remove_file(&completion_path).unwrap();
+        fx.writers.remove_completion(&fx.home, s1.as_str()).unwrap();
         assert!(matches!(
-            fx.policy().with_exclusive_handoff(
-                &hreq,
-                &StaticObserver(fx.clean_consumers()),
-                |_| (HandoffAction::Abort, ())
-            ),
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &fx.observer(fx.clean_consumers()), |_| (
+                    HandoffAction::Abort,
+                    ()
+                )),
             PolicyDecision::Admitted(())
         ));
     }

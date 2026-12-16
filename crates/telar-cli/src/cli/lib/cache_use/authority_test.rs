@@ -3,15 +3,15 @@ mod tests {
     use super::super::super::home::{InstallationHome, files_for_dir};
     use super::super::super::seat_state::write_seat_state;
     use super::super::fixture_test::fixture::{
-        Fixture, decl_shared, expect_admitted, handoff_req, open_rw_engine_at, proof_exited,
-        shared_req, target,
+        ControlledObserver, Fixture, decl_shared, expect_admitted, handoff_req, open_rw_engine_at,
+        proof_exited, shared_req, target,
     };
     use super::super::guard::hook::{ArmedHook, HookPoint};
     use super::super::store::open_ready_for_operation;
     use super::super::{
         BaselineStatus, CachePolicy, CheckedInstallation, Confinement, DeferReason, EnrollOutcome,
         EnrollmentStageKind, HandoffAction, ObservedConsumers, PendingResolution, PolicyDecision,
-        PolicyObserver, PolicyOutcome, StaticObserver,
+        PolicyObserver, PolicyOutcome,
     };
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -38,7 +38,7 @@ mod tests {
     type AppendTrigger = (InstallationHome, InstallationSpec, String);
 
     struct SnapshotAppendObserver {
-        base: ObservedConsumers,
+        handle: ControlledObserver,
         calls: AtomicUsize,
         trigger_at: usize,
         trigger: RefCell<Option<AppendTrigger>>,
@@ -46,14 +46,14 @@ mod tests {
 
     impl SnapshotAppendObserver {
         fn new(
-            base: ObservedConsumers,
+            handle: ControlledObserver,
             trigger_at: usize,
             home: InstallationHome,
             spec: InstallationSpec,
             slot: &str,
         ) -> Self {
             Self {
-                base,
+                handle,
                 calls: AtomicUsize::new(0),
                 trigger_at,
                 trigger: RefCell::new(Some((home, spec, slot.to_owned()))),
@@ -69,7 +69,11 @@ mod tests {
             {
                 append_late_seat_at(&home, &spec, &slot);
             }
-            Ok(self.base.clone())
+            self.handle.snapshot()
+        }
+
+        fn controlled_handle_id(&self) -> Option<u64> {
+            self.handle.controlled_handle_id()
         }
     }
 
@@ -82,7 +86,6 @@ mod tests {
             CheckedInstallation::new(&fx.home, &fx.config, engine, &fx.pool, &fx.writers).unwrap();
         ObservedConsumers {
             provenance: Some(inst.provenance().clone()),
-            writer_domain_id: Some(fx.writers.domain_id().to_owned()),
             baseline: Some(BaselineStatus::ProvenClean),
             process_confinement: Confinement::Unconfined,
             ..ObservedConsumers::default()
@@ -107,12 +110,12 @@ mod tests {
             "att-keep",
             "l-k",
         );
-        let keep_obs = StaticObserver(fx.clean_consumers());
+        let keep_obs = fx.observer(fx.clean_consumers());
         let keep_permit = expect_admitted(fx.policy().try_shared_use(&keep_req, &keep_obs));
         drop(keep_permit.associate().unwrap());
 
         let sreq = shared_req(vec![target("telar/a")], sid.as_str(), "att-stale-a", "l-a");
-        let obs_a = StaticObserver(fx.clean_consumers());
+        let obs_a = fx.observer(fx.clean_consumers());
         let reserved = expect_admitted(fx.policy().try_shared_use(&sreq, &obs_a));
         assert_eq!(reserved.paths().len(), 1);
 
@@ -132,7 +135,7 @@ mod tests {
         assert_eq!(seen.uses()[0].attempt, "att-keep");
 
         let retry = shared_req(vec![target("telar/a")], sid.as_str(), "att-retry-a", "l-r");
-        let retry_obs = StaticObserver(fresh_obs(&fx, &fresh));
+        let retry_obs = fx.observer(fresh_obs(&fx, &fresh));
         let retry_permit = expect_admitted(policy.try_shared_use(&retry, &retry_obs));
         let assoc = retry_permit.associate().unwrap();
         assert_eq!(assoc.evidence().attempt_id, "att-retry-a");
@@ -158,12 +161,12 @@ mod tests {
             "att-keep-s",
             "l-k",
         );
-        let keep_obs = StaticObserver(fx.clean_consumers());
+        let keep_obs = fx.observer(fx.clean_consumers());
         let keep_permit = expect_admitted(fx.policy().try_shared_use(&keep_req, &keep_obs));
         drop(keep_permit.associate().unwrap());
 
         let obs = SnapshotAppendObserver::new(
-            fx.clean_consumers(),
+            fx.clean_observer(),
             4,
             fx.home.clone(),
             fx.config.spec.clone(),
@@ -185,7 +188,7 @@ mod tests {
         assert_eq!(seen.uses().len(), 1);
         assert_eq!(seen.uses()[0].attempt, "att-keep-s");
 
-        let retry_obs = StaticObserver(fresh_obs(&fx, &fresh));
+        let retry_obs = fx.observer(fresh_obs(&fx, &fresh));
         let retry_permit = expect_admitted(policy.try_shared_use(&sreq, &retry_obs));
         drop(retry_permit.associate().unwrap());
         assert_eq!(policy.observe_ready_store().unwrap().uses().len(), 2);
@@ -226,7 +229,7 @@ mod tests {
             append_late_seat_at(&home_c, &spec_c, "late-between-clears");
         });
         assert!(matches!(
-            fx.policy().reconcile(&[], &StaticObserver(obs.clone())),
+            fx.policy().reconcile(&[], &fx.observer(obs.clone())),
             PolicyDecision::Deferred(DeferReason::StaleObservation(_))
         ));
 
@@ -242,7 +245,7 @@ mod tests {
 
         let mut retry_obs = obs;
         retry_obs.provenance = Some(policy.provenance().clone());
-        let cleared = expect_admitted(policy.reconcile(&[], &StaticObserver(retry_obs)));
+        let cleared = expect_admitted(policy.reconcile(&[], &fx.observer(retry_obs)));
         assert_eq!(cleared.uses(), []);
         assert_eq!(cleared.revision(), rev_before.saturating_add(2));
     }
@@ -276,7 +279,7 @@ mod tests {
             append_late_seat_at(&home_c, &spec_c, "late-between-clear-resolve");
         });
         assert!(matches!(
-            fx.policy().reconcile(&[], &StaticObserver(obs.clone())),
+            fx.policy().reconcile(&[], &fx.observer(obs.clone())),
             PolicyDecision::Deferred(DeferReason::StaleObservation(_))
         ));
 
@@ -293,7 +296,7 @@ mod tests {
 
         let mut retry_obs = obs;
         retry_obs.provenance = Some(policy.provenance().clone());
-        let done = expect_admitted(policy.reconcile(&[], &StaticObserver(retry_obs)));
+        let done = expect_admitted(policy.reconcile(&[], &fx.observer(retry_obs)));
         assert_eq!(done.pending(), []);
         assert_eq!(done.revision(), rev_before.saturating_add(2));
     }
@@ -314,14 +317,11 @@ mod tests {
         let called = AtomicBool::new(false);
         let hreq = handoff_req(vec![target("telar/shared")], "op-late-h-plan");
         assert!(matches!(
-            fx.policy().with_exclusive_handoff(
-                &hreq,
-                &StaticObserver(fx.clean_consumers()),
-                |_| {
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &fx.observer(fx.clean_consumers()), |_| {
                     called.store(true, Ordering::SeqCst);
                     (HandoffAction::Abort, ())
-                }
-            ),
+                }),
             PolicyDecision::Deferred(DeferReason::StaleObservation(_))
         ));
         assert!(!called.load(Ordering::SeqCst));
@@ -342,7 +342,7 @@ mod tests {
         let retry_obs = fresh_obs(&fx, &fresh);
         let ran = AtomicBool::new(false);
         expect_admitted(
-            policy.with_exclusive_handoff(&hreq, &StaticObserver(retry_obs), |_| {
+            policy.with_exclusive_handoff(&hreq, &fx.observer(retry_obs), |_| {
                 ran.store(true, Ordering::SeqCst);
                 (HandoffAction::Abort, ())
             }),
@@ -363,7 +363,7 @@ mod tests {
             fx.policy().enroll(
                 &[target("telar/shared")],
                 &[],
-                &StaticObserver(fx.clean_consumers())
+                &fx.observer(fx.clean_consumers())
             ),
             EnrollOutcome::PendingRevalidation {
                 reason: DeferReason::StaleObservation(_)
@@ -381,7 +381,7 @@ mod tests {
         );
         let retry_e = fresh_obs(&fx, &fresh_e);
         assert!(matches!(
-            policy_e.enroll(&[target("telar/shared")], &[], &StaticObserver(retry_e)),
+            policy_e.enroll(&[target("telar/shared")], &[], &fx.observer(retry_e)),
             EnrollOutcome::Enrolled { .. }
         ));
     }
@@ -405,7 +405,7 @@ mod tests {
         });
         assert!(matches!(
             fx.policy()
-                .try_shared_use(&sreq, &StaticObserver(fx.clean_consumers())),
+                .try_shared_use(&sreq, &fx.observer(fx.clean_consumers())),
             PolicyDecision::Deferred(DeferReason::StaleObservation(_))
         ));
 
@@ -415,7 +415,7 @@ mod tests {
                 .unwrap();
         let policy_2 = CachePolicy::new(inst_2);
         assert_eq!(policy_2.observe_ready_store().unwrap().uses(), []);
-        let obs_2 = StaticObserver(fresh_obs(&fx, &fresh_2));
+        let obs_2 = fx.observer(fresh_obs(&fx, &fresh_2));
         let permit = expect_admitted(policy_2.try_shared_use(&sreq, &obs_2));
         drop(permit.associate().unwrap());
         assert_eq!(policy_2.observe_ready_store().unwrap().uses().len(), 1);
@@ -423,7 +423,7 @@ mod tests {
 
     fn associate_single(fx: &Fixture, seat: &str, rel: &str, att: &str, launch: &str) -> String {
         let sreq = shared_req(vec![target(rel)], seat, att, launch);
-        let obs = StaticObserver(fx.clean_consumers());
+        let obs = fx.observer(fx.clean_consumers());
         let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &obs));
         let grant = permit.grant().to_owned();
         drop(permit.associate().unwrap());

@@ -1,10 +1,9 @@
 use super::{
-    FilesError, FilesPower, canonical_root_dir, canonical_root_if_present,
-    check_sqlite_and_sidecars, parse_relative_path, reject_if_symlink,
+    FilesError, FilesPower, SQLITE_SIDECARS, WRITE_WAIT, canonical_root_dir,
+    canonical_root_if_present, parse_relative_path, reject_if_symlink, sqlite_err,
     walk_existing_without_symlinks,
 };
-use rusqlite::Connection;
-use rustix::fs::{Mode, OFlags, open as open_raw};
+use rusqlite::{Connection, OpenFlags};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
@@ -300,6 +299,14 @@ pub(super) enum SqliteOpenMode {
     Existing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SqliteProvenanceState {
+    Protected,
+    Unprotected,
+}
+
+pub trait OpenExclusion {}
+
 #[cfg(any(test, feature = "fixture"))]
 #[derive(Debug)]
 pub struct SqliteOpenHook;
@@ -351,55 +358,126 @@ impl Drop for SqliteOpenHook {
     }
 }
 
-fn open_sqlite_anchor_file(target: &Path, mode: SqliteOpenMode) -> Result<File, FilesError> {
-    let flags = match mode {
-        SqliteOpenMode::CreateOrOpen => {
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC
-        }
-        SqliteOpenMode::Existing => OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-    };
-    let perm = Mode::from_raw_mode(0o600);
-    let fd = open_raw(target, flags, perm).map_err(|err| FilesError::Io {
-        message: err.to_string(),
-    })?;
-    Ok(File::from(fd))
-}
-
 pub(super) type SqliteOpener = fn(&Path) -> Result<Connection, FilesError>;
-pub(super) type OpenedSqlite = (Connection, (PathBuf, FileIdentity));
+pub(super) type OpenedSqlite = (Connection, (PathBuf, FileIdentity), SqliteProvenanceState);
+
+fn stat_identity(target: &Path) -> Result<(PathBuf, FileIdentity), FilesError> {
+    reject_if_symlink(target)?;
+    let canon = fs::canonicalize(target).map_err(|err| io_err(&err))?;
+    let meta = fs::symlink_metadata(&canon).map_err(|err| io_err(&err))?;
+    if meta.file_type().is_symlink() {
+        return Err(FilesError::SymlinkRejected {
+            path: canon.display().to_string(),
+        });
+    }
+    Ok((canon, FileIdentity::of(&meta)))
+}
 
 pub(super) fn open_sqlite_with_provenance(
     target: &Path,
     mode: SqliteOpenMode,
+    state: SqliteProvenanceState,
     open_conn: SqliteOpener,
 ) -> Result<OpenedSqlite, FilesError> {
-    let before_file = open_sqlite_anchor_file(target, mode)?;
-    let before_id = FileIdentity::of(&before_file.metadata().map_err(|err| io_err(&err))?);
-    let before_canon = fs::canonicalize(target).map_err(|err| io_err(&err))?;
-    let canon_id = FileIdentity::of(&fs::metadata(&before_canon).map_err(|err| io_err(&err))?);
-    if canon_id != before_id {
-        return Err(FilesError::Io {
-            message: String::from("sqlite target identity changed before open"),
-        });
-    }
-    let conn = open_conn(&before_canon)?;
+    let before = match mode {
+        SqliteOpenMode::Existing => Some(stat_identity(target)?),
+        SqliteOpenMode::CreateOrOpen => match fs::symlink_metadata(target) {
+            Ok(_) => Some(stat_identity(target)?),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(io_err(&err)),
+        },
+    };
+    let open_path = before.as_ref().map_or(target, |(canon, _)| canon.as_path());
+    let conn = open_conn(open_path)?;
     conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
         .map_err(|err| FilesError::Sqlite {
             message: err.to_string(),
         })?;
     #[cfg(any(test, feature = "fixture"))]
     open_hook::fire();
-    let after_canon = fs::canonicalize(target).map_err(|err| io_err(&err))?;
-    let after_file = open_sqlite_anchor_file(&after_canon, SqliteOpenMode::Existing)?;
-    let after_id = FileIdentity::of(&after_file.metadata().map_err(|err| io_err(&err))?);
-    if after_canon != before_canon || after_id != before_id {
+    let after = stat_identity(target)?;
+    if let Some(expected) = before
+        && expected != after
+    {
         return Err(FilesError::Io {
             message: String::from("sqlite target identity changed during open"),
         });
     }
-    drop(after_file);
-    drop(before_file);
-    Ok((conn, (before_canon, before_id)))
+    Ok((conn, after, state))
+}
+
+pub(super) fn prepare_sqlite_target(
+    canonical_root: &Path,
+    rel: &Path,
+    raw_display: &str,
+) -> Result<PathBuf, FilesError> {
+    let candidate = walk_existing_without_symlinks(canonical_root, rel)?;
+    if let Some(parent) = candidate.parent() {
+        fs::create_dir_all(parent).map_err(|err| FilesError::Io {
+            message: err.to_string(),
+        })?;
+        let canonical_parent = fs::canonicalize(parent).map_err(|err| FilesError::Io {
+            message: err.to_string(),
+        })?;
+        if !canonical_parent.starts_with(canonical_root) {
+            return Err(FilesError::PathEscape {
+                path: raw_display.to_owned(),
+            });
+        }
+        walk_existing_without_symlinks(canonical_root, rel)?;
+    }
+    Ok(candidate)
+}
+
+pub(super) fn check_sqlite_and_sidecars(target: &Path) -> Result<(), FilesError> {
+    reject_if_symlink(target)?;
+    let base = target.as_os_str().to_os_string();
+    for suffix in SQLITE_SIDECARS {
+        let mut sidecar = base.clone();
+        sidecar.push(suffix);
+        reject_if_symlink(Path::new(&sidecar))?;
+    }
+    Ok(())
+}
+
+pub(super) fn open_guarded_rw_connection(target: &Path) -> Result<Connection, FilesError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
+    conn.busy_timeout(WRITE_WAIT)
+        .map_err(|err| sqlite_err(&err))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = FULL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA recursive_triggers = ON;",
+    )
+    .map_err(|err| sqlite_err(&err))?;
+    Ok(conn)
+}
+
+pub(super) fn open_guarded_ro_connection(target: &Path) -> Result<Connection, FilesError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
+    conn.busy_timeout(WRITE_WAIT)
+        .map_err(|err| sqlite_err(&err))?;
+    Ok(conn)
+}
+
+pub(super) fn open_guarded_existing_rw_connection(target: &Path) -> Result<Connection, FilesError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
+    conn.busy_timeout(WRITE_WAIT)
+        .map_err(|err| sqlite_err(&err))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = FULL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA recursive_triggers = ON;",
+    )
+    .map_err(|err| sqlite_err(&err))?;
+    Ok(conn)
 }
 
 pub(super) fn validate_existing_sqlite_target(

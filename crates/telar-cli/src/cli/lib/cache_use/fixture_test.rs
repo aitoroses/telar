@@ -2,28 +2,27 @@
 pub(super) mod fixture {
     use super::super::super::config::{HostConfig, parse_host_config_from_value};
     use super::super::super::disposable_caches::check_disposable_caches;
-    use super::super::super::home::{
-        InstallationHome, SeatRunnerEntry, SeatRunnerRoute, files_for_dir,
-    };
+    use super::super::super::home::InstallationHome;
     use super::super::super::seat_hold::SeatHoldFile;
     use super::super::super::seat_state::{read_seat_state_opt, write_seat_state};
     use super::super::super::turn_completion::{Charge, Effects, Launch, Ready, Staged};
     use super::super::super::turn_pool::TurnPool;
     use super::super::super::{default_evaluators, default_validators};
+    pub(in super::super) use super::super::writer_fixture_test::writers::{
+        ControlledObserver, FixtureWriters, GateExclusion,
+    };
     use super::super::{
-        BaselineStatus, CachePolicy, CheckedInstallation, Confinement, ControlledSources,
-        DeferReason, EnrollOutcome, EnrollmentReceipt, ExitProof, HandoffRequest,
-        ObservedConsumers, PolicyDecision, PolicyObserver, PolicyOutcome, RouteOutputSet,
-        SharedUseRequest, StaticObserver, Subject, TargetSpec, WorkerOutput, WriterBinding,
-        WriterDomain, WriterPin, runner_map_digest,
+        BaselineStatus, CachePolicy, CheckedInstallation, Confinement, DeferReason, EnrollOutcome,
+        EnrollmentReceipt, ExitProof, HandoffRequest, ObservedConsumers, PolicyDecision,
+        PolicyObserver, PolicyOutcome, RouteOutputSet, SharedUseRequest, Subject, TargetSpec,
+        WorkerOutput,
     };
     use core::fmt::Debug;
     use serde_json::{Map, Value, json};
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+    use std::sync::{Arc, Mutex};
     use telar_core::case::Engine;
     use telar_core::protocol::{
         FieldName, FilesGrantMode, InstallationSpec, NonEmptyString, RoleName,
@@ -32,323 +31,13 @@ pub(super) mod fixture {
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{Work, WorkOutcome};
     use telar_core::world::{ManualClock, TimestampMs};
-    use telar_powers::files::Observed;
+    use telar_powers::files::{GrantedSqlite, Observed};
     use telar_scratch::{Scratch, scratch};
     use telar_std::host::{RunnerState, SeatRunnerState, TurnPhase, TurnRecord};
     use telar_store::sqlite::SqliteTrailStore;
 
     pub(in super::super) const CACHEDIR_TAG_CONTENT: &str =
         "Signature: 8a477f597d28d172789f06886806bc55\n# synthetic test cache\n";
-
-    type HomeKey = ((u64, u64), (u64, u64));
-    type DomainRegistry = LazyLock<Mutex<BTreeMap<HomeKey, String>>>;
-
-    static NEXT_DOMAIN_ID: AtomicU64 = AtomicU64::new(1);
-    static ACTIVE_DOMAINS: DomainRegistry = LazyLock::new(|| Mutex::new(BTreeMap::new()));
-
-    struct TrackedSources {
-        runner_map_digest: String,
-        trail_digest: String,
-        reservation_rev: Option<u64>,
-    }
-
-    struct DomainRegistration {
-        key: HomeKey,
-        domain_id: String,
-    }
-
-    impl Drop for DomainRegistration {
-        fn drop(&mut self) {
-            if let Ok(mut reg) = ACTIVE_DOMAINS.lock()
-                && reg
-                    .get(&self.key)
-                    .is_some_and(|owner| owner == &self.domain_id)
-            {
-                reg.remove(&self.key);
-            }
-        }
-    }
-
-    #[derive(Clone)]
-    pub(in super::super) struct FixtureWriters {
-        binding: WriterBinding,
-        _reg: Arc<DomainRegistration>,
-        gate: Arc<Mutex<()>>,
-        identity_epoch: Arc<AtomicU64>,
-        tracked: Arc<Mutex<TrackedSources>>,
-    }
-
-    struct FixturePin<'a> {
-        _guard: MutexGuard<'a, ()>,
-    }
-
-    impl WriterPin for FixturePin<'_> {}
-
-    impl WriterDomain for FixtureWriters {
-        fn binding(&self) -> Result<WriterBinding, DeferReason> {
-            if !self.is_registered_owner() {
-                return Err(DeferReason::WriterUnavailable(String::from(
-                    "competing writer domain for installation home",
-                )));
-            }
-            Ok(self.binding.clone())
-        }
-
-        fn try_pin(&self) -> Result<Box<dyn WriterPin + '_>, DeferReason> {
-            if !self.is_registered_owner() {
-                return Err(DeferReason::WriterUnavailable(String::from(
-                    "competing writer domain cannot pin installation",
-                )));
-            }
-            let guard = self.gate.try_lock().map_err(|_err| {
-                DeferReason::WriterContended(String::from("installation writer domain is busy"))
-            })?;
-            Ok(Box::new(FixturePin { _guard: guard }))
-        }
-
-        fn verify_sources(&self, live: &ControlledSources<'_>) -> Result<(), DeferReason> {
-            if !self.is_registered_owner() {
-                return Err(DeferReason::WriterUnavailable(String::from(
-                    "competing writer domain cannot verify installation sources",
-                )));
-            }
-            if live.observer_domain_id != Some(self.binding.domain_id.as_str()) {
-                return Err(DeferReason::WriterUnavailable(String::from(
-                    "observer is not bound to installation writer domain",
-                )));
-            }
-            let (exp_runners, exp_trail, exp_rev) = {
-                let tracked = self
-                    .tracked
-                    .lock()
-                    .map_err(|_err| DeferReason::Io(String::from("tracked mutex poisoned")))?;
-                (
-                    tracked.runner_map_digest.clone(),
-                    tracked.trail_digest.clone(),
-                    tracked.reservation_rev,
-                )
-            };
-            if live.runner_map_digest != exp_runners {
-                return Err(DeferReason::WriterUnavailable(String::from(
-                    "untracked runner map write detected outside writer domain",
-                )));
-            }
-            if live.trail_digest != exp_trail {
-                return Err(DeferReason::WriterUnavailable(String::from(
-                    "untracked trail write detected outside writer domain",
-                )));
-            }
-            if let (Some(exp), Some(got)) = (exp_rev, live.reservation_rev)
-                && exp != got
-            {
-                return Err(DeferReason::WriterUnavailable(String::from(
-                    "untracked reservation write detected outside writer domain",
-                )));
-            }
-            Ok(())
-        }
-
-        fn on_reservation_commit(&self, new_rev: u64) {
-            self.tracked.lock().unwrap().reservation_rev = Some(new_rev);
-        }
-
-        fn continuity_epoch(&self) -> Option<(String, u64)> {
-            Some((
-                self.binding.domain_id.clone(),
-                self.identity_epoch.load(Ordering::SeqCst),
-            ))
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    enum OwnerMode {
-        ClaimIfAbsent,
-        Replace,
-    }
-
-    impl FixtureWriters {
-        pub(in super::super) fn for_installation(
-            home: &InstallationHome,
-            checkout_dir: &Path,
-            engine: &Engine<SqliteTrailStore, ManualClock>,
-        ) -> Self {
-            Self::build_for_installation(home, checkout_dir, engine, OwnerMode::ClaimIfAbsent)
-        }
-
-        pub(in super::super) fn cold_reopen(
-            home: &InstallationHome,
-            checkout_dir: &Path,
-            engine: &Engine<SqliteTrailStore, ManualClock>,
-        ) -> Self {
-            Self::build_for_installation(home, checkout_dir, engine, OwnerMode::Replace)
-        }
-
-        fn build_for_installation(
-            home: &InstallationHome,
-            checkout_dir: &Path,
-            engine: &Engine<SqliteTrailStore, ManualClock>,
-            mode: OwnerMode,
-        ) -> Self {
-            let domain_id = format!("fw-{}", NEXT_DOMAIN_ID.fetch_add(1, Ordering::SeqCst));
-            let binding = capture_writer_binding(&domain_id, home, checkout_dir, engine);
-            let key = (binding.state_ident, binding.share_ident);
-            let mut reg = ACTIVE_DOMAINS.lock().unwrap();
-            match mode {
-                OwnerMode::Replace => {
-                    reg.insert(key, domain_id.clone());
-                }
-                OwnerMode::ClaimIfAbsent => {
-                    reg.entry(key).or_insert_with(|| domain_id.clone());
-                }
-            }
-            drop(reg);
-            let runners = home.read_seat_runners().unwrap();
-            let r_digest = runner_map_digest(&runners);
-            let (_, t_digest) = engine.store().durable_head_digest().unwrap();
-            Self {
-                binding,
-                _reg: Arc::new(DomainRegistration { key, domain_id }),
-                gate: Arc::new(Mutex::new(())),
-                identity_epoch: Arc::new(AtomicU64::new(0)),
-                tracked: Arc::new(Mutex::new(TrackedSources {
-                    runner_map_digest: r_digest,
-                    trail_digest: t_digest,
-                    reservation_rev: None,
-                })),
-            }
-        }
-
-        fn is_registered_owner(&self) -> bool {
-            let key = (self.binding.state_ident, self.binding.share_ident);
-            ACTIVE_DOMAINS
-                .lock()
-                .unwrap()
-                .get(&key)
-                .is_some_and(|owner| owner == &self.binding.domain_id)
-        }
-
-        pub(in super::super) fn domain_id(&self) -> &str {
-            &self.binding.domain_id
-        }
-
-        pub(in super::super) fn sync_trail(&self, engine: &Engine<SqliteTrailStore, ManualClock>) {
-            let (_, t_digest) = engine.store().durable_head_digest().unwrap();
-            self.tracked.lock().unwrap().trail_digest = t_digest;
-        }
-
-        pub(in super::super) fn sync_reservation_rev(&self, rev: u64) {
-            self.tracked.lock().unwrap().reservation_rev = Some(rev);
-        }
-
-        pub(in super::super) fn sync_runners(&self, home: &InstallationHome) {
-            let runners = home.read_seat_runners().unwrap();
-            self.tracked.lock().unwrap().runner_map_digest = runner_map_digest(&runners);
-        }
-
-        pub(in super::super) fn write_seat_runner(
-            &self,
-            home: &InstallationHome,
-            seat: &str,
-            route: &SeatRunnerRoute,
-        ) -> Result<(), &'static str> {
-            self.mutate_runners(home, || home.write_seat_runner(seat, route).unwrap())
-        }
-
-        pub(in super::super) fn save_seat_runner(
-            &self,
-            home: &InstallationHome,
-            seat: &str,
-            entry: &SeatRunnerEntry,
-        ) -> Result<(), &'static str> {
-            self.mutate_runners(home, || home.save_seat_runner(seat, entry).unwrap())
-        }
-
-        pub(in super::super) fn add_pending_cleanup_route(
-            &self,
-            home: &InstallationHome,
-            seat: &str,
-            route: &SeatRunnerRoute,
-        ) -> Result<(), &'static str> {
-            self.mutate_runners(home, || {
-                home.add_pending_cleanup_route(seat, route).unwrap();
-            })
-        }
-
-        pub(in super::super) fn remove_seat_runner(
-            &self,
-            home: &InstallationHome,
-            seat: &str,
-        ) -> Result<(), &'static str> {
-            self.mutate_runners(home, || home.remove_seat_runner(seat).unwrap())
-        }
-
-        fn mutate_runners(
-            &self,
-            home: &InstallationHome,
-            f: impl FnOnce(),
-        ) -> Result<(), &'static str> {
-            let _guard = self
-                .gate
-                .try_lock()
-                .map_err(|_err| "writer domain is pinned")?;
-            f();
-            let runners = home
-                .read_seat_runners()
-                .map_err(|_err| "cannot read seat runners")?;
-            let digest = runner_map_digest(&runners);
-            let mut tracked = self
-                .tracked
-                .lock()
-                .map_err(|_err| "tracked mutex poisoned")?;
-            tracked.runner_map_digest = digest;
-            drop(tracked);
-            Ok(())
-        }
-
-        pub(in super::super) fn try_write_identity<R>(
-            &self,
-            f: impl FnOnce() -> R,
-        ) -> Result<R, &'static str> {
-            let _guard = self
-                .gate
-                .try_lock()
-                .map_err(|_err| "writer domain is pinned")?;
-            let out = f();
-            self.identity_epoch.fetch_add(1, Ordering::SeqCst);
-            Ok(out)
-        }
-
-        pub(in super::super) fn hold_write_lock(&self) -> MutexGuard<'_, ()> {
-            self.gate.try_lock().unwrap()
-        }
-    }
-
-    fn capture_writer_binding(
-        domain_id: &str,
-        home: &InstallationHome,
-        checkout_dir: &Path,
-        engine: &Engine<SqliteTrailStore, ManualClock>,
-    ) -> WriterBinding {
-        let state_p = home.state_files().unwrap();
-        let share_p = home.share_files().unwrap();
-        let config_p = files_for_dir(&home.config_dir).unwrap();
-        let checkout_p = files_for_dir(checkout_dir).unwrap();
-        let (trail_path, trail_id) = engine.store().file_provenance().unwrap();
-        WriterBinding {
-            domain_id: domain_id.to_owned(),
-            instance: home.name.clone(),
-            state_root: state_p.real_path("").unwrap(),
-            state_ident: state_p.file_identity("").unwrap().parts(),
-            share_root: share_p.real_path("").unwrap(),
-            share_ident: share_p.file_identity("").unwrap().parts(),
-            config_root: config_p.real_path("").unwrap(),
-            config_ident: config_p.file_identity("").unwrap().parts(),
-            checkout_root: checkout_p.real_path("").unwrap(),
-            checkout_ident: checkout_p.file_identity("").unwrap().parts(),
-            trail_path: trail_path.to_path_buf(),
-            trail_ident: trail_id.parts(),
-        }
-    }
 
     pub(in super::super) struct Fixture {
         pub _dir: Scratch,
@@ -382,11 +71,8 @@ pub(super) mod fixture {
             let grants_json = default_grants_map();
             let spec = build_spec(instance, &grants_json);
             let config = build_host_config(instance, spec.clone(), &checkout_dir, decl_entries);
-            let db = home
-                .share_files()
-                .unwrap()
-                .open_sqlite("trail.sqlite")
-                .unwrap();
+            let gate = Arc::new(Mutex::new(()));
+            let db = open_trail_with_gate(&home, &gate);
             let store = SqliteTrailStore::open_granted(db).unwrap();
             let engine = Engine::new(
                 spec,
@@ -397,7 +83,8 @@ pub(super) mod fixture {
             )
             .unwrap();
             let pool = TurnPool::for_home(&home).unwrap();
-            let writers = FixtureWriters::for_installation(&home, &checkout_dir, &engine);
+            let writers =
+                FixtureWriters::for_installation_with_gate(&home, &checkout_dir, &engine, gate);
             Self {
                 _dir: dir,
                 home,
@@ -430,11 +117,18 @@ pub(super) mod fixture {
         pub(in super::super) fn clean_consumers(&self) -> ObservedConsumers {
             ObservedConsumers {
                 provenance: Some(self.policy().provenance().clone()),
-                writer_domain_id: Some(self.writers.domain_id().to_owned()),
                 baseline: Some(BaselineStatus::ProvenClean),
                 process_confinement: Confinement::Unconfined,
                 ..ObservedConsumers::default()
             }
+        }
+
+        pub(in super::super) fn observer(&self, initial: ObservedConsumers) -> ControlledObserver {
+            self.writers.observer(initial)
+        }
+
+        pub(in super::super) fn clean_observer(&self) -> ControlledObserver {
+            self.writers.observer(self.clean_consumers())
         }
 
         pub(in super::super) fn observe_ready(&self) -> Observed {
@@ -507,7 +201,7 @@ pub(super) mod fixture {
         }
 
         pub(in super::super) fn enroll_clean(&self, targets: &[TargetSpec]) -> EnrollmentReceipt {
-            let observer = StaticObserver(self.clean_consumers());
+            let observer = self.clean_observer();
             let EnrollOutcome::Enrolled { receipt } = self.policy().enroll(targets, &[], &observer)
             else {
                 panic!("expected Enrolled");
@@ -516,7 +210,7 @@ pub(super) mod fixture {
         }
 
         pub(in super::super) fn associate_clean(&self, req: &SharedUseRequest) -> String {
-            let observer = StaticObserver(self.clean_consumers());
+            let observer = self.clean_observer();
             let permit = expect_admitted(self.policy().try_shared_use(req, &observer));
             let grant = permit.grant().to_owned();
             drop(permit.associate().unwrap());
@@ -524,7 +218,15 @@ pub(super) mod fixture {
         }
 
         pub(in super::super) fn reopen_engine(&self) -> Engine<SqliteTrailStore, ManualClock> {
-            open_rw_engine_at(&self.home)
+            let db = self.writers.open_trail_rw(&self.home).unwrap();
+            let trail = SqliteTrailStore::open_granted(db).unwrap();
+            Engine::open_existing(
+                trail,
+                ManualClock::new(TimestampMs::new(1_797_069_600_000)),
+                default_validators(),
+                (Box::new(default_evaluators()), |_| Ok(None)),
+            )
+            .unwrap()
         }
 
         pub(in super::super) fn set_worker_profiles(&mut self, profiles: &Value) {
@@ -618,11 +320,13 @@ pub(super) mod fixture {
 
         pub(in super::super) fn write_staged_ready(&self, seat: &str) {
             stage_ready_at(&self.home, seat);
+            self.writers.sync_completions(&self.home);
         }
 
         pub(in super::super) fn write_staged_resolving(&self, seat: &str) {
             let launch = sample_launch(seat, sample_turn_record(seat));
             write_staged(&self.home, seat, &Staged::Resolving(Box::new(launch)));
+            self.writers.sync_completions(&self.home);
         }
 
         pub(in super::super) fn write_hold_file(&self, seat: &str) {
@@ -891,6 +595,45 @@ pub(super) mod fixture {
             operation: op.to_owned(),
             worker_outputs: Vec::new(),
         }
+    }
+
+    fn open_trail_with_gate(home: &InstallationHome, gate: &Mutex<()>) -> GrantedSqlite {
+        let ex = GateExclusion::new(gate.try_lock().unwrap());
+        let db = home
+            .share_files()
+            .unwrap()
+            .open_sqlite_under_exclusion("trail.sqlite", &ex)
+            .unwrap();
+        drop(ex);
+        db
+    }
+
+    pub(in super::super) fn open_cold_installation(
+        home: &InstallationHome,
+        checkout_dir: &Path,
+    ) -> (Engine<SqliteTrailStore, ManualClock>, FixtureWriters) {
+        let gate = Arc::new(Mutex::new(()));
+        let db = open_trail_with_gate(home, &gate);
+        let trail = SqliteTrailStore::open_granted(db).unwrap();
+        let engine = Engine::open_existing(
+            trail,
+            ManualClock::new(TimestampMs::new(1_797_069_600_000)),
+            default_validators(),
+            (Box::new(default_evaluators()), |_| Ok(None)),
+        )
+        .unwrap();
+        let writers = FixtureWriters::cold_reopen_with_gate(home, checkout_dir, &engine, gate);
+        (engine, writers)
+    }
+
+    pub(in super::super) fn build_default_config(
+        instance: &str,
+        checkout_dir: &Path,
+        decl_entries: &[Value],
+    ) -> HostConfig {
+        let grants = default_grants_map();
+        let spec = build_spec(instance, &grants);
+        build_host_config(instance, spec, checkout_dir, decl_entries)
     }
 
     pub(in super::super) fn open_rw_engine_at(

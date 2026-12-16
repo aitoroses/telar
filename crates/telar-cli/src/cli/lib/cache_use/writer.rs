@@ -1,11 +1,12 @@
-use super::super::home::{SeatRunnerEntry, SeatRunnerRoute};
-use super::DeferReason;
+use super::super::home::{InstallationHome, SeatRunnerEntry, SeatRunnerRoute};
 use super::capability::push_exact_map;
+use super::{DeferReason, ObservedConsumers};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use telar_core::protocol::sha256_bytes_hex;
+use telar_powers::files::OpenExclusion;
 
-pub(in super::super) trait WriterPin {}
+pub(in super::super) trait WriterPin: OpenExclusion {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in super::super) struct WriterBinding {
@@ -26,8 +27,10 @@ pub(in super::super) struct WriterBinding {
 #[derive(Debug, Clone, Copy)]
 pub(in super::super) struct ControlledSources<'a> {
     pub runner_map_digest: &'a str,
+    pub completions_digest: &'a str,
     pub trail_digest: &'a str,
-    pub observer_domain_id: Option<&'a str>,
+    pub observer_handle_id: Option<u64>,
+    pub observer: &'a ObservedConsumers,
     pub reservation_rev: Option<u64>,
 }
 
@@ -37,6 +40,34 @@ pub(in super::super) trait WriterDomain {
     fn verify_sources(&self, live: &ControlledSources<'_>) -> Result<(), DeferReason>;
     fn on_reservation_commit(&self, new_rev: u64);
     fn continuity_epoch(&self) -> Option<(String, u64)>;
+    fn note_identity_loss(&self, attempt: &str, gkey: &str);
+    fn is_identity_lost(&self, attempt: &str, gkey: &str) -> bool;
+}
+
+pub(in super::super) fn completions_digest(home: &InstallationHome) -> Result<String, DeferReason> {
+    let files = home.state_files().map_err(DeferReason::Io)?;
+    if !files
+        .probe_exists("completions")
+        .map_err(|e| DeferReason::Io(e.to_string()))?
+    {
+        return Ok(sha256_bytes_hex(b"c:0:"));
+    }
+    let mut names = files
+        .list_files("completions")
+        .map_err(|e| DeferReason::Io(e.to_string()))?;
+    names.sort();
+    let mut buf = Vec::new();
+    buf.extend_from_slice(format!("c:{}:", names.len()).as_bytes());
+    for name in &names {
+        let bytes = files
+            .read_bytes(&format!("completions/{name}"))
+            .map_err(|e| DeferReason::Io(e.to_string()))?;
+        buf.extend_from_slice(format!("{}:{};", name.len(), name).as_bytes());
+        buf.extend_from_slice(format!("{}:", bytes.len()).as_bytes());
+        buf.extend_from_slice(&bytes);
+        buf.push(b';');
+    }
+    Ok(sha256_bytes_hex(&buf))
 }
 
 pub(in super::super) fn runner_map_digest(runners: &BTreeMap<String, SeatRunnerEntry>) -> String {
@@ -96,5 +127,11 @@ impl WriterDomain for UnprotectedWriterDomain {
 
     fn continuity_epoch(&self) -> Option<(String, u64)> {
         None
+    }
+
+    fn note_identity_loss(&self, _attempt: &str, _gkey: &str) {}
+
+    fn is_identity_lost(&self, _attempt: &str, _gkey: &str) -> bool {
+        true
     }
 }
