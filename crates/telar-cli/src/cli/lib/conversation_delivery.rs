@@ -24,6 +24,7 @@ pub(super) const MAX_HANDSHAKES: usize = 4;
 pub(super) const HANDSHAKE_MS: i64 = 5_000;
 pub(super) const LINE_MS: i64 = 10_000;
 pub(super) const FOCUS_MS: i64 = 10_000;
+const LIVE_QUEUE_LOW_WATER: usize = 16_384;
 pub(super) const OUT_BYTES: usize = 4_194_304;
 pub(super) const READ_BUDGET: usize = 65_536;
 pub(super) const FRAMES_PER_TURN: usize = 32;
@@ -971,7 +972,9 @@ pub(super) fn stream_peer(
     if peer.dead || matches!(peer.stage, Stage::Closing) {
         return work.max(1);
     }
-    if cap.items_rem == 0 || cap.bytes_rem == 0 || client_has_buffered(peer) || !peer.out_empty() {
+    let sent = peer.out.front().map_or(0, |f| f.sent);
+    let full = peer.out_len().saturating_add(sent) >= LIVE_QUEUE_LOW_WATER;
+    if cap.items_rem == 0 || cap.bytes_rem == 0 || client_has_buffered(peer) || full {
         return work.max(usize::from(peer.out_len() < OUT_BYTES / 2));
     }
     let Some(upserts) = ep.source.changes(binding, owner, &mut peer.budget) else {
