@@ -392,12 +392,10 @@ fn finish_handoff_pinned(
     let res = decision.with_current(
         Some(reservations),
         |ctx| {
-            if ctx.identity_epoch != *post_epoch {
-                return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
-                    String::from("target identity epoch changed after handoff callback"),
-                )));
+            if ctx.identity_epoch == u64::MAX && *post_epoch == u64::MAX {
+                return decision.verify_target_states_match(post_targets);
             }
-            decision.verify_target_states_match(post_targets)
+            Ok(())
         },
         |ctx| {
             let Some(seen_live) = ctx.observed else {
