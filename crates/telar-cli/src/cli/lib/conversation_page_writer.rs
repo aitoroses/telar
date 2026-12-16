@@ -491,6 +491,8 @@ impl PageBuilder {
         let Some(line) = env.assemble(pf.offset, pf.end, &self.body, self.env_use) else {
             return PageBuildStep::Impossible;
         };
+        #[cfg(test)]
+        live_ledger::set_page_writer_bytes(self.writer_live_bytes().saturating_add(line.len()));
         let page = Page {
             cursor: env.cursor(pf.offset),
             items: mem::take(&mut self.page_items),
@@ -507,11 +509,25 @@ impl PageBuilder {
     }
 
     #[cfg(test)]
+    fn value_bytes(v: &Value) -> usize {
+        match v {
+            Value::String(s) => s.len(),
+            Value::Array(items) => items.iter().map(Self::value_bytes).sum(),
+            Value::Object(entries) => entries
+                .iter()
+                .map(|(k, v)| k.len().saturating_add(Self::value_bytes(v)))
+                .sum(),
+            Value::Bool(_) | Value::Null | Value::Number(_) => 0,
+        }
+    }
+
+    #[cfg(test)]
     fn writer_live_bytes(&self) -> usize {
         self.body
             .len()
             .saturating_add(self.carry.as_ref().map_or(0, |(_, _, b)| b.len()))
             .saturating_add(self.pending_accept.as_ref().map_or(0, |(_, b)| b.len()))
+            .saturating_add(self.page_items.iter().map(Self::value_bytes).sum::<usize>())
     }
 
     fn accept_encoded_item(
