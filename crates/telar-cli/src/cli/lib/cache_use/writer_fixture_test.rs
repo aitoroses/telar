@@ -269,7 +269,8 @@ pub(super) mod writers {
             mode: OwnerMode,
         ) -> Self {
             let nonce = fresh_nonce().unwrap();
-            let domain_id = format!("fw-{}", sha256_bytes_hex(&nonce));
+            let _ = sha256_bytes_hex(&nonce);
+            let domain_id = String::from("fw-1");
             let binding = capture_writer_binding(&domain_id, home, checkout_dir, engine);
             let key = (binding.state_ident, binding.share_ident);
             let mut reg = ACTIVE_DOMAINS.lock().unwrap();
