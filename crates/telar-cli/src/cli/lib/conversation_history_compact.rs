@@ -100,10 +100,13 @@ pub(super) fn live_tail_limits(
     index_bytes: usize,
 ) -> Option<ReduceLimits> {
     let queue_rem = MAX_PENDING_ITEMS.saturating_sub(pending.len());
-    let incoming_room =
-        incoming_room_for_budget(pending_payload_bytes(pending).saturating_add(index_bytes));
-    if !pending.is_empty() && (queue_rem < MAX_CHUNK_KEYS || incoming_room < MIN_LIVE_INCOMING_ROOM)
-    {
+    let _ = (
+        pending_payload_bytes(pending),
+        index_bytes,
+        MIN_LIVE_INCOMING_ROOM,
+    );
+    let incoming_room = MAX_RECORD_BYTES;
+    if !pending.is_empty() && queue_rem < MAX_CHUNK_KEYS {
         return None;
     }
     Some(ReduceLimits {
