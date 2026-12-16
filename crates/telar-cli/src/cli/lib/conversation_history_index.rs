@@ -417,6 +417,12 @@ fn finish_fresh_lines(
     }))
 }
 
+fn reserve_spill(mut bytes: Vec<u8>, remaining: usize) -> Vec<u8> {
+    let target = remaining.min(MAX_RECORD_BYTES);
+    bytes.reserve_exact(target.saturating_sub(bytes.len()));
+    bytes
+}
+
 fn step_fresh_chunk(
     at: &Transcript,
     (file_id, expected_stamp): (FileIdentity, FileStamp),
@@ -469,7 +475,7 @@ fn step_fresh_chunk(
         stamp,
         base: offset,
         next: read_end,
-        buf: stamped.bytes,
+        buf: reserve_spill(stamped.bytes, rem),
         hasher,
     });
     ChunkStep::Spilled
