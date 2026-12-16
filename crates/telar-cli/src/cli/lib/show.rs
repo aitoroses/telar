@@ -11,7 +11,9 @@ use super::home::{
 };
 use super::host_runner::verified_stuck_notice_replies;
 use super::plugins::InstallationSource;
-use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
+use super::query::{
+    SectionTarget, SectionsByCase, cache_for, evaluate_sections, open_readonly_store,
+};
 use super::refusal::{cli_refusal, render_refusal};
 use super::reply::read_reply;
 use super::seat_identity::{
@@ -297,14 +299,7 @@ fn build_show_doc(
         ));
     };
     let now = now();
-    let targets = collect_seat_section_targets(&world, seat, &seat_id);
-    let sections = evaluate_sections(
-        &home,
-        None,
-        &Principal::Seat(seat_id.clone()),
-        (cache_for(cli_env), now),
-        &targets,
-    )?;
+    let sections = seat_sections(&home, &world, seat, cli_env, now)?;
     let gate = home_gate_state(&home, StuckDetail::Scoped);
     let inputs = ShowInputs {
         instance: home.name.clone(),
@@ -366,15 +361,8 @@ fn build_compact_show_doc(
         )
     };
     let seat = world.seats().get(&seat_id).ok_or_else(no_seat)?;
-    let (now, targets) = (now(), collect_seat_section_targets(&world, seat, &seat_id));
-    let sections = if targets.is_empty() {
-        BTreeMap::new()
-    } else {
-        let p = Principal::Seat(seat_id.clone());
-        let snap = proj.read_snapshot(&p, (&vals, &mut evals));
-        let rm = (&store, &snap, proj.last_at().map(TimestampMs::as_i64));
-        evaluate_sections(home, Some(rm), &p, (cache_for(cli_env), now), &targets)?
-    };
+    let now = now();
+    let sections = seat_sections(home, &world, seat, cli_env, now)?;
     let faults = home.read_gate_faults(&mut io::sink());
     let src = ProjectedStranded::new(&proj, &vals, &mut evals);
     let stranded = stranded_map_with_detail(&src, &faults, StuckDetail::Scoped);
@@ -614,11 +602,14 @@ fn replay_show_world(
     Ok((world, store))
 }
 
-fn collect_seat_section_targets<'a>(
-    world: &'a ReplayedWorld,
+fn seat_sections(
+    home: &InstallationHome,
+    world: &ReplayedWorld,
     seat: &SeatRecord,
-    seat_id: &SeatId,
-) -> Vec<SectionTarget<'a>> {
+    cli_env: &CliEnv,
+    now: TimestampMs,
+) -> Result<SectionsByCase, Refusal> {
+    let seat_id = seat.id();
     let mut seen = BTreeSet::new();
     let mut targets = Vec::new();
     for debt in world.seat_debts(seat_id) {
@@ -648,7 +639,13 @@ fn collect_seat_section_targets<'a>(
             });
         }
     }
-    targets
+    evaluate_sections(
+        home,
+        None,
+        &Principal::Seat(seat_id.clone()),
+        (cache_for(cli_env), now),
+        &targets,
+    )
 }
 
 fn emit_show_doc<O: Write, E: Write>(
