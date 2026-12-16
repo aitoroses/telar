@@ -6,8 +6,8 @@ mod tests {
 
     use serde_json::{Value, json};
     use telar_core::case::{
-        Admission, Candidate, CaseMove, CasePhase, DebtSubject::State, Engine, EngineError,
-        ReplayError, replay_from_store,
+        Admission, BoundUsage, Candidate, CaseMove, CasePhase, DebtSubject::State, Engine,
+        EngineError, ReplayError, replay_from_store,
     };
     use telar_core::protocol::{
         CaseId, CasesSpec, DataMap, InstallationSpec, JsonInteger, ProtocolName, RoleName,
@@ -568,7 +568,16 @@ mod tests {
         let cid = open_outcome(&mut eng, "h0");
         reopen(&mut eng, &cid, &lead, "h1").unwrap();
         reopen(&mut eng, &cid, &lead, "h2").unwrap();
+        let usage = |eng: &Eng| {
+            eng.next_steps(&cid)
+                .into_iter()
+                .find(|s| s.step.as_str() == "reopen")
+                .unwrap()
+                .bound
+        };
+        assert_eq!(usage(&eng), None);
         adopt_and_move(&mut eng, &cid, spec_with_reopen_max(1, Some("lowered")));
+        assert_eq!(usage(&eng), Some(BoundUsage { used: 2, limit: 1 }));
 
         let hit = reopen(&mut eng, &cid, &lead, "h3").unwrap_err();
         assert!(

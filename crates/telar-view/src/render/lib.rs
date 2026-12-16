@@ -890,24 +890,34 @@ fn next_steps(w: &mut Writer<'_>) {
         return;
     }
     for i in 0..count {
+        let path = format!("/nextSteps/{i}");
         let mut spans = vec![
-            w.value(&format!("/nextSteps/{i}/step"), Style::Plain),
+            w.value(&format!("{path}/step"), Style::Plain),
             Span::label("→"),
-            w.value(&format!("/nextSteps/{i}/to"), Style::State),
+            w.value(&format!("{path}/to"), Style::State),
         ];
-        if w.doc.pointer(&format!("/nextSteps/{i}/blockedByBound")) == Some(&Value::Bool(true)) {
+        if w.doc.pointer(&format!("{path}/blockedByBound")) == Some(&Value::Bool(true)) {
             spans.push(Span::label("blocked"));
+            if w.doc.pointer(&format!("{path}/bound")).is_some() {
+                spans.extend([
+                    w.value(&format!("{path}/bound/used"), Style::Plain),
+                    Span::label("used, limit"),
+                    w.value(&format!("{path}/bound/limit"), Style::Plain),
+                ]);
+            }
         }
-        for j in 0..w.items(&format!("/nextSteps/{i}/needs")) {
+        for j in 0..w.items(&format!("{path}/needs")) {
+            let at = |key| format!("{path}/needs/{j}/{key}");
             spans.extend([
                 Span::label("needs"),
-                w.value(&format!("/nextSteps/{i}/needs/{j}/kind"), Style::Dim),
-                w.value(&format!("/nextSteps/{i}/needs/{j}/detail"), Style::Plain),
-                w.value(&format!("/nextSteps/{i}/needs/{j}/status"), Style::Dim),
+                w.value(&at("kind"), Style::Dim),
+                w.value(&at("detail"), Style::Plain),
+                w.value(&at("status"), Style::Dim),
             ]);
-            if w.doc.pointer(&format!("/nextSteps/{i}/needs/{j}/advisory"))
-                == Some(&Value::Bool(true))
-            {
+            if w.doc.pointer(&at("guide")).is_some() {
+                spans.push(w.value(&at("guide"), Style::Plain));
+            }
+            if w.doc.pointer(&at("advisory")) == Some(&Value::Bool(true)) {
                 spans.push(Span::label("[advisory]"));
             }
         }
@@ -953,16 +963,10 @@ fn data(w: &mut Writer<'_>, field_order: &[String]) {
         return;
     }
     let mut seen = BTreeSet::new();
-    for key in field_order {
+    for key in field_order.iter().chain(map.keys()) {
         if let Some(item) = map.get(key)
             && seen.insert(key.as_str())
         {
-            let escaped = key.replace('~', "~0").replace('/', "~1");
-            render_data_leaf(w, &format!("/data/{escaped}"), item);
-        }
-    }
-    for (key, item) in map {
-        if seen.insert(key.as_str()) {
             let escaped = key.replace('~', "~0").replace('/', "~1");
             render_data_leaf(w, &format!("/data/{escaped}"), item);
         }

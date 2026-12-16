@@ -2,7 +2,7 @@
 mod tests {
     use serde_json::{Value, json};
     use telar_core::case::{
-        CheckOutcome, DebtSubject, Engine, OpenCaseRequest, Refusal, replay_from_store,
+        CheckOutcome, DebtSubject, Engine, NeedStatus, OpenCaseRequest, Refusal, replay_from_store,
     };
     use telar_core::protocol::{
         BriefPiece, CaseId, CheckId, DataMap, ExactJson, InstallationSpec, LabelKey, LabelValue,
@@ -429,6 +429,33 @@ mod tests {
     }
 
     #[test]
+    fn next_step_explains_only_the_unmet_group_not_a_single_alternative() {
+        let mut spec = base_spec("v1");
+        let need = &mut spec["protocols"]["work"]["steps"][0]["needs"][1];
+        let first = need.clone();
+        let other = json!({"kind":"check","check":"ci.green","args":{"ref":{"$literal":"other"}}});
+        *need =
+            json!({"kind":"any","of":[first,other],"guide":"Pick a passing build for {{item}}"});
+        let mut eng = new_engine(admit_val(&spec).unwrap(), MemoryTrailStore::new(), 10);
+        let work = open_work(&mut eng, None, "task", "feat");
+        let group = |eng: &MemEngine| eng.next_steps(&work)[0].needs[1].clone();
+        assert_eq!(
+            group(&eng).guide.as_deref(),
+            Some("Pick a passing build for task")
+        );
+        eng.observe_check(
+            &CheckId::new("ci.green").unwrap(),
+            &data(&json!({"ref":"feat"})),
+            CheckOutcome::Failed,
+            None,
+        )
+        .unwrap();
+        pass_ci(&mut eng, "other");
+        assert_eq!(group(&eng).status, NeedStatus::Met);
+        assert!(group(&eng).guide.is_none());
+    }
+
+    #[test]
     fn w2_open_children_and_check_refusals_carry_guides() {
         let mut eng = new_engine(
             admit_val(&base_spec("v1")).unwrap(),
@@ -469,6 +496,15 @@ mod tests {
                 &data(&json!({"note": "done"})),
             )
             .unwrap();
+        let step = &eng.next_steps(&child)[0];
+        assert_eq!(
+            step.needs[1].guide.as_deref(),
+            Some("v1-check on feat for task-1")
+        );
+        assert_eq!(
+            eng.next_steps(&parent)[0].needs[1].guide.as_deref(),
+            Some("v1-wait-children for epic-1")
+        );
         let check_refusal = eng.submit_answer(&worker, adm_c).unwrap_err().to_refusal();
         assert_eq!(check_refusal.code(), "UNSATISFIED_NEED");
         assert_eq!(check_refusal.guide(), Some("v1-check on feat for task-1"));
