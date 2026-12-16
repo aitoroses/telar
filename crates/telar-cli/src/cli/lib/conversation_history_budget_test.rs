@@ -9,7 +9,8 @@ mod tests {
         ClientSock, SharedHistory, auth_seats, handshake, install_acp_routes, user_line,
     };
     use super::super::conversation_host::ConversationDriver;
-    use super::super::conversation_lifecycle::StreamOwner;
+    use super::super::conversation_lifecycle::{DeliverySeamPoint, SeamKind, StreamOwner};
+    use super::super::conversation_native_history_test::tests::arm_24_byte_partial_write_seam;
     use super::super::conversation_turn_budget_test::tests::{PeerMeteredSource, TurnWorkMap};
     use serde_json::{Value, json};
     use std::fs::{self, OpenOptions};
@@ -845,6 +846,40 @@ mod tests {
         assert_eq!(hist.lock().unwrap().stream_and_watch_counts(), (0, 0));
     }
 
+    fn abort_after_complete_focus_lead(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        hist: &Arc<Mutex<NativeHistory>>,
+        creds: &Path,
+        ui: &mut ClientSock,
+    ) {
+        ep.set_client_write_block(WriteBlock::BlockAlways);
+        let op = stage_native_focus(ep, clock, hist, creds);
+        let slot = Arc::new(Mutex::new(Some(op)));
+        let op = Arc::clone(&slot);
+        ep.set_delivery_seam(Some(Arc::new(move |point, kind, sent| {
+            if kind == SeamKind::Focus
+                && sent == 0
+                && point == DeliverySeamPoint::AfterLockedValidation
+            {
+                drop(op.lock().unwrap().take());
+            }
+        })));
+        ep.set_client_write_block(WriteBlock::Open);
+        assert!((0..80).any(|_| {
+            let _ = ep.turn_clock(clock);
+            slot.lock().unwrap().is_none()
+        }));
+        let _ = ep.turn_clock(clock);
+        ep.set_delivery_seam(None);
+        let (open, frames) = ui.drain();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["kind"], json!("focus"));
+        assert_eq!(ui.buf.len(), 0);
+        assert!(open, "ready stream lost at full focus lead boundary");
+        assert_eq!(hist.lock().unwrap().stream_and_watch_counts(), (1, 1));
+    }
+
     #[test]
     fn proof_delivery_ack_and_focus_end_to_end_native_retention_eof_timeout_and_release() {
         let (root, sock_dir) = (
@@ -875,18 +910,23 @@ mod tests {
         ep.set_client_write_block(WriteBlock::Open);
         assert_live_upsert_after_abort(&mut ep, &clock, &mut ui1, (&file1, &cwd, "u-a", "after-a"));
 
-        ep.set_client_write_cap(Some(24));
+        abort_after_complete_focus_lead(&mut ep, &clock, &hist, &creds, &mut ui1);
+        assert_live_upsert_after_abort(&mut ep, &clock, &mut ui1, (&file1, &cwd, "u-b", "after-b"));
+
+        ep.set_client_write_block(WriteBlock::BlockAlways);
         let op2 = stage_native_focus(&mut ep, &clock, &hist, &creds);
-        for _ in 0..80 {
+        let slot = Arc::new(Mutex::new(Some(op2)));
+        let _events = arm_24_byte_partial_write_seam(&mut ep, &slot);
+        ep.set_client_write_cap(Some(24));
+        ep.set_client_write_block(WriteBlock::Open);
+        assert!((0..80).any(|_| {
             let _ = ep.turn_clock(&clock);
-            let _ = ui1.pull();
-            if !ui1.buf.is_empty() {
-                break;
-            }
-        }
-        drop(op2);
-        let _ = ep.turn_clock(&clock);
-        let _ = ep.turn_clock(&clock);
+            !ui1.pull()
+        }));
+        ep.set_delivery_seam(None);
+        assert!(slot.lock().unwrap().is_none());
+        assert_eq!(ui1.buf.len(), 24);
+        assert!(!ui1.buf.contains(&b'\n'));
         assert_eq!(hist.lock().unwrap().stream_and_watch_counts(), (1, 0));
         drop(ui1);
 

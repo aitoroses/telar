@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::conversation_auth::{
         Binding, Credentials, Purpose, Transcript, hex as write_hex,
     };
@@ -264,7 +264,7 @@ mod tests {
         (cwd, file)
     }
 
-    fn arm_24_byte_partial_write_seam(
+    pub(in super::super) fn arm_24_byte_partial_write_seam(
         ep: &mut ConversationEndpoint,
         op_slot: &OpSlot,
     ) -> SeamEventLog {
