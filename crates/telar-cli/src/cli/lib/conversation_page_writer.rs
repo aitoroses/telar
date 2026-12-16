@@ -510,6 +510,23 @@ impl PageBuilder {
     fn writer_live_bytes(&self) -> usize {
         self.body
             .len()
+            .saturating_add(
+                self.page_items
+                    .iter()
+                    .map(|it| {
+                        it.get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .len()
+                            .saturating_add(
+                                it.get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .len(),
+                            )
+                    })
+                    .sum::<usize>(),
+            )
             .saturating_add(self.carry.as_ref().map_or(0, |(_, _, b)| b.len()))
             .saturating_add(self.pending_accept.as_ref().map_or(0, |(_, b)| b.len()))
     }
