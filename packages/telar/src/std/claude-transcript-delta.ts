@@ -29,6 +29,42 @@ import {
   withinStagedBudget,
 } from "./claude-transcript-stage.js";
 
+const extraInternBytes = (
+  st: StagedChunk,
+  uuid: string | undefined,
+  primary: string | undefined,
+): number => {
+  let add = 0;
+  if (uuid !== undefined && !st.strIds.has(uuid)) add += utf8ByteLen(uuid);
+  if (primary !== undefined && primary !== uuid && !st.strIds.has(primary))
+    add += utf8ByteLen(primary);
+  return add;
+};
+
+const enterStageCut = (st: StagedChunk, scanner: LineScanner, nextBytePos: number): void => {
+  st.stageCutAtLine = st.lineCount;
+  st.stageCutTailHasBytes = true;
+  st.handoffBytes = 0;
+  scanner.reset(nextBytePos, 0);
+  st.curDigest = newDigest();
+  st.pendingCr = false;
+  notifyStageRetainedObserver();
+};
+
+const countCutFragmentLines = (st: StagedChunk, fragment: string, start: number): void => {
+  let pos = start;
+  while (pos < fragment.length) {
+    const lf = fragment.indexOf("\n", pos);
+    if (lf === -1) {
+      if (fragment.length > pos) st.stageCutTailHasBytes = true;
+      return;
+    }
+    st.lineCount += 1;
+    st.stageCutTailHasBytes = false;
+    pos = lf + 1;
+  }
+};
+
 export const finishScannedLine = (st: StagedChunk, nextBytePos: number): boolean => {
   const scanner = st.scanner;
   if (!scanner) return false;
@@ -43,15 +79,29 @@ export const finishScannedLine = (st: StagedChunk, nextBytePos: number): boolean
   );
   scanner.reset(nextBytePos, nextBudget);
   st.curDigest = newDigest();
-  st.lineCount += 1;
   if (parsed === null) {
     st.handoffBytes = 0;
     return false;
   }
   if (!parsed) {
+    st.lineCount += 1;
     st.handoffBytes = 0;
     return true;
   }
+  const extra = extraInternBytes(st, parsed.uuid, parsed.primary);
+  if (measureStagedChunkBytes(st) + extra > MAX_STAGED_BYTES) {
+    st.handoffBytes = 0;
+    if (st.lineCount > 0) {
+      st.stageCutAtLine = st.lineCount;
+      st.stageCutTailHasBytes = false;
+      st.lineCount += 1;
+      scanner.reset(nextBytePos, 0);
+      notifyStageRetainedObserver();
+      return true;
+    }
+    return false;
+  }
+  st.lineCount += 1;
   const uuidId = parsed.uuid === undefined ? -1 : internStagedStr(st, parsed.uuid, parsed.uuidPos);
   const primaryId =
     parsed.primary === undefined ? -1 : internStagedStr(st, parsed.primary, parsed.primaryPos);
@@ -92,12 +142,16 @@ export const feedScannedFragment = (
 ): number | undefined => {
   const scanner = st.scanner;
   if (!scanner) return undefined;
-  scanner.setBudget(
-    Math.max(0, MAX_STAGED_BYTES - (measureStagedChunkBytes(st) - scanner.retainedBytes())),
-  );
   const fragBytes = utf8ByteLen(fragment);
   if (st.totalBytes + fragBytes > MAX_STAGED_BYTES) return undefined;
   st.totalBytes += fragBytes;
+  if (st.stageCutAtLine !== undefined) {
+    countCutFragmentLines(st, fragment, 0);
+    return 0;
+  }
+  scanner.setBudget(
+    Math.max(0, MAX_STAGED_BYTES - (measureStagedChunkBytes(st) - scanner.retainedBytes())),
+  );
   const allow: HashAllowance = {
     remaining: hashCap === undefined ? Number.MAX_SAFE_INTEGER : Math.max(0, hashCap),
     used: 0,
@@ -112,36 +166,80 @@ export const feedScannedFragment = (
     if (ch === 0x0a) {
       if (next > segStart) {
         if (st.pendingCr) {
-          if (!feedScanPiece(st, scanner, "\r", allow)) return undefined;
+          if (!feedScanPiece(st, scanner, "\r", allow)) {
+            if (scanner.isBudgetExhausted() && st.lineCount > 0) {
+              enterStageCut(st, scanner, scanner.currentBytePos());
+              countCutFragmentLines(st, fragment, segStart);
+              return allow.used;
+            }
+            return undefined;
+          }
           st.pendingCr = false;
         }
         const piece = fragment.slice(segStart, next);
-        if (!feedScanPiece(st, scanner, piece, allow)) return undefined;
+        if (!feedScanPiece(st, scanner, piece, allow)) {
+          if (scanner.isBudgetExhausted() && st.lineCount > 0) {
+            enterStageCut(st, scanner, scanner.currentBytePos());
+            countCutFragmentLines(st, fragment, segStart);
+            return allow.used;
+          }
+          return undefined;
+        }
       }
       const nextByte = scanner.currentBytePos() + (st.pendingCr ? 2 : 1);
       st.pendingCr = false;
       if (!finishScannedLine(st, nextByte)) return undefined;
       segStart = next + 1;
+      if (st.stageCutAtLine !== undefined) {
+        countCutFragmentLines(st, fragment, segStart);
+        return allow.used;
+      }
       continue;
     }
     if (st.pendingCr) {
-      if (!feedScanPiece(st, scanner, "\r", allow)) return undefined;
+      if (!feedScanPiece(st, scanner, "\r", allow)) {
+        if (scanner.isBudgetExhausted() && st.lineCount > 0) {
+          enterStageCut(st, scanner, scanner.currentBytePos());
+          countCutFragmentLines(st, fragment, segStart);
+          return allow.used;
+        }
+        return undefined;
+      }
       st.pendingCr = false;
     }
     if (next > segStart) {
       const piece = fragment.slice(segStart, next);
-      if (!feedScanPiece(st, scanner, piece, allow)) return undefined;
+      if (!feedScanPiece(st, scanner, piece, allow)) {
+        if (scanner.isBudgetExhausted() && st.lineCount > 0) {
+          enterStageCut(st, scanner, scanner.currentBytePos());
+          countCutFragmentLines(st, fragment, segStart);
+          return allow.used;
+        }
+        return undefined;
+      }
     }
     st.pendingCr = true;
     segStart = next + 1;
   }
   if (fragment.length > segStart) {
     if (st.pendingCr) {
-      if (!feedScanPiece(st, scanner, "\r", allow)) return undefined;
+      if (!feedScanPiece(st, scanner, "\r", allow)) {
+        if (scanner.isBudgetExhausted() && st.lineCount > 0) {
+          enterStageCut(st, scanner, scanner.currentBytePos());
+          return allow.used;
+        }
+        return undefined;
+      }
       st.pendingCr = false;
     }
     const piece = fragment.slice(segStart);
-    if (!feedScanPiece(st, scanner, piece, allow)) return undefined;
+    if (!feedScanPiece(st, scanner, piece, allow)) {
+      if (scanner.isBudgetExhausted() && st.lineCount > 0) {
+        enterStageCut(st, scanner, scanner.currentBytePos());
+        return allow.used;
+      }
+      return undefined;
+    }
   }
   if (!withinStagedBudget(st)) return undefined;
   return allow.used;

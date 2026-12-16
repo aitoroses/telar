@@ -105,6 +105,14 @@ export class IgnoredParents {
   private pages: Uint8Array[] = [];
   private depth = 0;
 
+  nextPushExtraBytes(): number {
+    return this.pages[this.depth >> 13] === undefined ? 1024 : 0;
+  }
+
+  retainedBytes(): number {
+    return this.pages.length * 1024;
+  }
+
   push(object: boolean): void {
     const index = this.depth >> 13;
     const page = (this.pages[index] ??= new Uint8Array(1024));

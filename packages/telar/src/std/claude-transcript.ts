@@ -493,7 +493,7 @@ function prepareKeys(st: StagedChunk): void {
   }
   st.parsed = st.pendingRows;
   st.pendingRows = [];
-  st.admittedLines = st.lineCount;
+  st.admittedLines = st.stageCutAtLine ?? st.lineCount;
   st.hasVisible = hasVisible;
   st.hasAliases = st.keysAlias.length > 0;
 }
@@ -560,7 +560,12 @@ const handleStagePhase = (
     st.pendingCr = false;
   }
   if (st.rangeMode) {
-    if (st.scanner?.hasContent() && !finishScannedLine(st, st.scanner.currentBytePos())) {
+    if (st.stageCutAtLine !== undefined) {
+      if (st.stageCutTailHasBytes) {
+        st.lineCount += 1;
+        st.stageCutTailHasBytes = false;
+      }
+    } else if (st.scanner?.hasContent() && !finishScannedLine(st, st.scanner.currentBytePos())) {
       STAGED_CHUNKS.delete(input.stageId);
       return undefined;
     }

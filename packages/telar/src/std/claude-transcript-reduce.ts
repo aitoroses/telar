@@ -231,7 +231,7 @@ export const planStagedBatch = (
     anchors.push(resolved);
     admittedRows += 1;
   }
-  if (!sealed) st.admittedLines = st.lineCount;
+  if (!sealed) st.admittedLines = st.stageCutAtLine ?? st.lineCount;
   st.planned = true;
   st.keysAlias = [];
   return anchors;

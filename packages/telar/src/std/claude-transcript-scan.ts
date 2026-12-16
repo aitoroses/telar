@@ -63,6 +63,7 @@ export class LineScanner {
   private strLoneSurrogate = false;
   private strPendingRawHi = -1;
   private budgetBytes: number = MAX_STAGED_BYTES;
+  private budgetExhausted = false;
   private strBuf = "";
   private strBufBytes = 0;
   private strBufCap = 0;
@@ -101,6 +102,7 @@ export class LineScanner {
     this.lineStartByte = startByte;
     this.bytePos = startByte;
     this.budgetBytes = Math.max(0, budgetBytes);
+    this.budgetExhausted = false;
     this.failed = false;
     this.started = false;
     this.rootDone = false;
@@ -137,8 +139,16 @@ export class LineScanner {
     this.budgetBytes = Math.max(0, budgetBytes);
   }
 
+  isBudgetExhausted(): boolean {
+    return this.budgetExhausted;
+  }
+
   private fixedRetainedBytes(): number {
-    let bytes = this.strBufBytes + this.stack.length * 32 + (this.curBlock ? 48 : 0);
+    let bytes =
+      this.strBufBytes +
+      this.stack.length * 32 +
+      (this.curBlock ? 48 : 0) +
+      this.ignored.retainedBytes();
     if (this.topType !== undefined) bytes += utf8ByteLen(this.topType);
     if (this.uuid !== undefined) bytes += utf8ByteLen(this.uuid);
     if (this.msg) {
@@ -164,21 +174,33 @@ export class LineScanner {
   private ensureRoomForFixed(extraBytes: number): boolean {
     if (extraBytes <= 0) return true;
     if (this.retainedBytes() + extraBytes <= this.budgetBytes) return true;
+    if (this.budgetBytes < MAX_STAGED_BYTES) {
+      this.budgetExhausted = true;
+      return false;
+    }
     this.dropBlocksOnOverflow();
-    return this.retainedBytes() + extraBytes <= this.budgetBytes;
+    if (this.retainedBytes() + extraBytes <= this.budgetBytes) return true;
+    this.budgetExhausted = true;
+    return false;
   }
 
-  private pushScannedBlock(block: StagedBlock): void {
-    if (!this.msg || this.msg.blockOverflow) return;
+  private pushScannedBlock(block: StagedBlock): boolean {
+    if (!this.msg || this.msg.blockOverflow) return true;
     const nextCount = this.msg.blocks.length + 1;
-    if (
-      nextCount > MAX_CHUNK_KEYS ||
-      this.fixedRetainedBytes() + nextCount * 48 + 16 > this.budgetBytes
-    ) {
+    if (nextCount > MAX_CHUNK_KEYS) {
       this.dropBlocksOnOverflow();
-      return;
+      return true;
+    }
+    if (this.fixedRetainedBytes() + nextCount * 48 + 16 > this.budgetBytes) {
+      if (this.budgetBytes < MAX_STAGED_BYTES) {
+        this.budgetExhausted = true;
+        return false;
+      }
+      this.dropBlocksOnOverflow();
+      return true;
     }
     this.msg.blocks.push(block);
+    return true;
   }
 
   feed(piece: string, allow: HashAllowance): boolean {
@@ -271,7 +293,8 @@ export class LineScanner {
       return end;
     }
     if (!this.strOverflow) {
-      if (this.strBufBytes + n <= this.strBufCap && this.ensureRoomForFixed(n)) {
+      if (this.strBufBytes + n <= this.strBufCap) {
+        if (!this.ensureRoomForFixed(n)) return -1;
         this.strBuf += piece.slice(start, end);
         this.strBufBytes += n;
       } else {
@@ -366,6 +389,7 @@ export class LineScanner {
     if (this.rootDone) return false;
     if (!this.started) {
       if (code !== 0x7b) return false;
+      if (!this.ensureRoomForFixed(32)) return false;
       this.started = true;
       this.bytePos += 1;
       this.stack.push({ kind: CtxKind.ObjKeyOrEnd, path: RolePath.Root, key: "", arrIdx: 0 });
@@ -417,17 +441,16 @@ export class LineScanner {
   private startValue(code: number, top: Frame): boolean {
     if (code === 0x7b) {
       const nextPath = this.childObjPath(top);
+      if (nextPath === undefined) return false;
       this.advanceParentAfterStart(top);
       this.bytePos += 1;
-      this.enterContainer(top, CtxKind.ObjKeyOrEnd, nextPath);
-      return true;
+      return this.enterContainer(top, CtxKind.ObjKeyOrEnd, nextPath);
     }
     if (code === 0x5b) {
       const nextPath = this.childArrPath(top);
       this.advanceParentAfterStart(top);
       this.bytePos += 1;
-      this.enterContainer(top, CtxKind.ArrValOrEnd, nextPath);
-      return true;
+      return this.enterContainer(top, CtxKind.ArrValOrEnd, nextPath);
     }
     if (code === 0x22) {
       this.beginValueString(top);
@@ -465,13 +488,14 @@ export class LineScanner {
     return false;
   }
 
-  private childObjPath(top: Frame): RolePath {
+  private childObjPath(top: Frame): RolePath | undefined {
     if (top.path === RolePath.Root && top.key === "message") {
+      if (!this.ensureRoomForFixed(32)) return undefined;
       this.msg = freshMsg();
       return RolePath.Message;
     }
     if (top.path === RolePath.ContentArr) {
-      this.ensureRoomForFixed(48);
+      if (!this.ensureRoomForFixed(80)) return undefined;
       this.curBlock = freshBlock();
       return RolePath.ContentBlock;
     }
@@ -526,16 +550,19 @@ export class LineScanner {
     else if (top.kind === CtxKind.ArrValOrEnd) top.kind = CtxKind.ArrCommaOrEnd;
   }
 
-  private enterContainer(top: Frame, kind: CtxKind, path: RolePath): void {
+  private enterContainer(top: Frame, kind: CtxKind, path: RolePath): boolean {
     if (top.path === RolePath.Other) {
+      const extra = this.ignored.nextPushExtraBytes();
+      if (extra > 0 && !this.ensureRoomForFixed(extra)) return false;
       this.ignored.push(top.kind === CtxKind.ObjCommaOrEnd);
       top.kind = kind;
       top.arrIdx = 0;
       top.key = "";
-      return;
+      return true;
     }
-    this.ensureRoomForFixed(32);
+    if (!this.ensureRoomForFixed(32)) return false;
     this.stack.push({ kind, path, key: "", arrIdx: 0 });
+    return true;
   }
 
   private closeContainer(ch: number): boolean {
@@ -559,17 +586,21 @@ export class LineScanner {
         } else if (b.decodedBytes > 0) {
           const parent = this.stack[this.stack.length - 1];
           const relIdx = parent ? parent.arrIdx : 0;
-          this.pushScannedBlock([
-            relIdx,
-            "",
-            b.decodedBytes,
-            {
-              rawStart: b.rawStart,
-              rawLen: b.rawLen,
-              escapedBytes: b.escapedBytes,
-              digest: b.digest,
-            },
-          ]);
+          if (
+            !this.pushScannedBlock([
+              relIdx,
+              "",
+              b.decodedBytes,
+              {
+                rawStart: b.rawStart,
+                rawLen: b.rawLen,
+                escapedBytes: b.escapedBytes,
+                digest: b.digest,
+              },
+            ])
+          ) {
+            return false;
+          }
         }
       }
     }
@@ -741,7 +772,8 @@ export class LineScanner {
       const ch = String.fromCodePoint(cp);
       const add = utf8ByteLen(ch);
       const nextBytes = this.strBufBytes + add;
-      if (nextBytes <= this.strBufCap && this.ensureRoomForFixed(add)) {
+      if (nextBytes <= this.strBufCap) {
+        if (!this.ensureRoomForFixed(add)) return false;
         this.strBufBytes = nextBytes;
         this.strBuf += ch;
       } else {
@@ -806,17 +838,21 @@ export class LineScanner {
         if (this.strLoneSurrogate) {
           this.msg.blockInvalid = true;
         } else if (this.bodyDecoded > 0) {
-          this.pushScannedBlock([
-            0,
-            "",
-            this.bodyDecoded,
-            {
-              rawStart,
-              rawLen,
-              escapedBytes: this.bodyEscaped,
-              digest: finishDigestWords(this.bodyDigest),
-            },
-          ]);
+          if (
+            !this.pushScannedBlock([
+              0,
+              "",
+              this.bodyDecoded,
+              {
+                rawStart,
+                rawLen,
+                escapedBytes: this.bodyEscaped,
+                digest: finishDigestWords(this.bodyDigest),
+              },
+            ])
+          ) {
+            return false;
+          }
         }
       }
       return true;

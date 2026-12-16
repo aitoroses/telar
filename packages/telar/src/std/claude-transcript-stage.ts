@@ -425,6 +425,8 @@ export interface StagedChunk {
   pendingRows: StagedParsedRow[];
   parsed: StagedParsedRow[] | undefined;
   lineCount: number;
+  stageCutAtLine: number | undefined;
+  stageCutTailHasBytes: boolean;
   admittedLines: number;
   planned: boolean;
   hasVisible: boolean;
@@ -567,6 +569,8 @@ export const createStagedChunk = (
     pendingRows: [],
     parsed: undefined,
     lineCount: 0,
+    stageCutAtLine: undefined,
+    stageCutTailHasBytes: false,
     admittedLines: 0,
     planned: false,
     hasVisible: false,
