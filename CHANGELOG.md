@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.54.2](https://github.com/aitoroses/telar/compare/v6.54.1...v6.54.2) (2026-12-16)
+
+
+### Performance Improvements
+
+* **cli:** build both seat briefs from a single checkpoint ([#768](https://github.com/aitoroses/telar/issues/768)) ([a5215ef](https://github.com/aitoroses/telar/commit/a5215ef3b3d03fbec8416ef3e6f7b529f0ecafa8))
+
 ## [6.54.1](https://github.com/aitoroses/telar/compare/v6.54.0...v6.54.1) (2026-12-16)
 
 
