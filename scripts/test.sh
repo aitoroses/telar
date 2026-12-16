@@ -33,7 +33,7 @@ changed_files() {
     echo "."
     return
   fi
-  { git diff --no-renames --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u
+  { git -c core.fsmonitor=false diff --no-renames --name-only "$base"; git -c core.fsmonitor=false ls-files --others --exclude-standard; } | sort -u
 }
 
 plan_scripts() {
