@@ -187,6 +187,7 @@ pub(super) mod observe {
         pub(in super::super) read: usize,
         pub(in super::super) hash: usize,
         pub(in super::super) encode: usize,
+        pub(in super::super) write_scratch: usize,
         pub(in super::super) bridge_req: usize,
         pub(in super::super) bridge_resp: usize,
         pub(in super::super) js_digest: usize,
@@ -278,6 +279,10 @@ pub(super) mod observe {
         if bytes > 0 {
             record(|o| o.encode = o.encode.saturating_add(bytes));
         }
+    }
+
+    pub(in super::super) fn record_write_scratch(bytes: usize) {
+        record(|o| o.write_scratch = o.write_scratch.saturating_add(bytes));
     }
 
     pub(in super::super) fn record_bridge_req(req: usize) {

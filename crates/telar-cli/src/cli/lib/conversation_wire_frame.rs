@@ -687,7 +687,10 @@ impl WriteCursor {
         };
         self.fill_write_batch(frame, cap);
         #[cfg(test)]
-        observe::record_encode(self.esc_buf.len());
+        {
+            observe::record_encode(self.esc_buf.len());
+            observe::record_write_scratch(self.esc_buf.len());
+        }
         budget.settle_encode(reservation, self.esc_buf.len(), SettleMode::Exact);
         self.esc_buf
             .get(..max_len.min(self.esc_buf.len()))
