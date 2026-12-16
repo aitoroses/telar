@@ -631,22 +631,28 @@ impl HistoryIndex {
                 owner_pos: if owner.is_empty() { 0 } else { owner_pos },
             };
             let _ = self.packed.upsert_item(view, anchor, item)?;
-            cursor.write = ItemWrite::Anchor;
-            cursor.item = cursor.item.saturating_add(1);
+            self.finish_item_write(cursor, prev_len, d.hash.len());
             #[cfg(test)]
             if FORCE_COMMIT_YIELD.get() == Some(self.packed.items.len()) {
                 FORCE_COMMIT_YIELD.set(None);
                 return Err(SourceErr::Budget);
             }
-            if self.packed.items.len() > prev_len {
-                self.meta_bytes = self
-                    .meta_bytes
-                    .saturating_add(d.hash.len().saturating_add(16));
-            }
         }
         Ok(())
     }
 
+    const fn finish_item_write(
+        &mut self,
+        cursor: &mut CommitCursor,
+        prev_len: usize,
+        hash_len: usize,
+    ) {
+        cursor.write = ItemWrite::Anchor;
+        cursor.item = cursor.item.saturating_add(1);
+        if self.packed.items.len() > prev_len {
+            self.meta_bytes = self.meta_bytes.saturating_add(hash_len.saturating_add(16));
+        }
+    }
     fn commit_strings(
         &mut self,
         view: &mut SourceView<'_>,
