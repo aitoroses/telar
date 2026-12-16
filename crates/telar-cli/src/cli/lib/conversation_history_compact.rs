@@ -112,21 +112,26 @@ pub(super) fn parse_inline_changes_bounded(
     raw_inline: &[Value],
     max_bytes: usize,
 ) -> Result<Vec<CompactHistoryItem>, DoneHeaderCheck> {
-    let mut interner = StringInterner::default();
-    let mut inline_changes = Vec::with_capacity(raw_inline.len());
-    let mut inline_bytes = 0_usize;
+    let mut bytes = 0_usize;
     for entry in raw_inline {
-        let Some(item) = CompactHistoryItem::from_value(entry, &mut interner) else {
-            return Err(DoneHeaderCheck::Invalid);
-        };
-        inline_bytes = inline_bytes.saturating_add(item.text.len());
-        if inline_bytes > max_bytes {
+        let text = entry
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or(DoneHeaderCheck::Invalid)?;
+        bytes = bytes.saturating_add(text.len());
+        if bytes > max_bytes {
             return Err(DoneHeaderCheck::CapacityExceeded);
         }
-        inline_changes.push(item);
     }
-    if !raw_inline.is_empty() && inline_bytes != max_bytes {
+    if !raw_inline.is_empty() && bytes != max_bytes {
         return Err(DoneHeaderCheck::Invalid);
+    }
+    let mut interner = StringInterner::default();
+    let mut inline_changes = Vec::with_capacity(raw_inline.len());
+    for entry in raw_inline {
+        inline_changes.push(
+            CompactHistoryItem::from_value(entry, &mut interner).ok_or(DoneHeaderCheck::Invalid)?,
+        );
     }
     Ok(inline_changes)
 }

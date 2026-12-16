@@ -168,6 +168,7 @@ pub(super) struct PendingFocusLead {
 
 #[derive(Default)]
 pub(super) struct PeerWireState {
+    pub(super) drain_before_next: bool,
     pub(super) owner_id: u64,
     pub(super) inbound: Option<PendingInbound>,
     pub(super) control: VecDeque<FrameEncodeJob>,
@@ -644,6 +645,7 @@ pub(super) fn queue_offer_frame(
         return 0;
     };
     let id = ep.decoder.next_id();
+    peer.wire.drain_before_next = page.encoded_line.is_some() && !page.complete;
     let job = if let Some(pre) = page.encoded_line {
         FrameEncodeJob::from_pre_encoded(id, binding, pre)
     } else {

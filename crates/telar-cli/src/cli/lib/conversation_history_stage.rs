@@ -1,16 +1,16 @@
 #[cfg(test)]
 use super::conversation_budget::observe;
 use super::conversation_budget::{SettleMode, TURN_ENCODE_CAP, TURN_HASH_CAP, TurnBudget};
-use super::conversation_history_batch::{PinnedPool, PoolMut, PoolRef, read_compact_alias_deltas};
+use super::conversation_history_batch::{PinnedPool, PoolMut, read_compact_alias_deltas};
 #[cfg(test)]
 use super::conversation_history_compact::ArcByteTracker;
 use super::conversation_history_compact::{
     CompactHistoryItem, CompactItemDelta, CompactItemId, CompactRole, check_done_byte_limits,
-    extend_str_pool, parse_inline_changes_bounded, parse_pull_chunk_id, read_compact_item_deltas,
+    extend_str_pool, parse_inline_changes_bounded, read_compact_item_deltas,
 };
 use super::conversation_history_index::{
-    AliasDelta, ChunkLines, CompactDeltaApply, HistoryIndex, HistoryMetrics, ItemDelta,
-    MAX_RECORD_BYTES, json_u64, read_alias_delta, read_item_delta, read_str_list,
+    AliasDelta, ChunkLines, CompactDeltaApply, HistoryIndex, HistoryMetrics, ItemDelta, json_u64,
+    read_alias_delta, read_item_delta, read_str_list,
 };
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
@@ -602,7 +602,9 @@ pub(super) struct AccumDelta {
     pub(super) hashing_done: bool,
 }
 
+pub(super) use super::conversation_history_pull::apply_pull_chunk;
 pub(super) struct PullItemBuilder {
+    pub(super) text_bytes: usize,
     pub(super) id: CompactItemId,
     pub(super) order: u64,
     pub(super) revision: u64,
@@ -824,73 +826,6 @@ pub(super) fn pack_str_batch(
         idx = idx.saturating_add(1);
     }
     (out, idx, used)
-}
-
-pub(super) fn apply_pull_chunk(
-    items: &mut [Option<PullItemBuilder>],
-    raw: Value,
-    pools: PoolRef<'_>,
-    incoming: (&mut usize, usize),
-) -> Option<()> {
-    #[cfg(test)]
-    let out =
-        live_ledger::measure_loop_alloc(|| apply_pull_chunk_inner(items, raw, pools, incoming));
-    #[cfg(not(test))]
-    let out = apply_pull_chunk_inner(items, raw, pools, incoming);
-    out
-}
-
-fn apply_pull_chunk_inner(
-    items: &mut [Option<PullItemBuilder>],
-    raw: Value,
-    (str_pool, pinned): PoolRef<'_>,
-    (pulled_bytes, reserved_incoming): (&mut usize, usize),
-) -> Option<()> {
-    let Value::Object(mut obj) = raw else {
-        return None;
-    };
-    let idx = usize::try_from(json_u64(obj.get("index")?)?).ok()?;
-    let role = CompactRole::from_name(obj.get("role")?.as_str()?)?;
-    let id = parse_pull_chunk_id(&obj, role, str_pool, pinned)?;
-    let order = json_u64(obj.get("order")?)?;
-    let revision = json_u64(obj.get("revision")?)?;
-    let Value::String(text) = obj.remove("text")? else {
-        return None;
-    };
-    let complete = obj.get("complete")?.as_bool()?;
-    let next_pulled = pulled_bytes.checked_add(text.len())?;
-    if next_pulled > reserved_incoming {
-        return None;
-    }
-    let slot = items.get_mut(idx)?;
-    if let Some(existing) = slot {
-        if existing.complete
-            || existing.id != id
-            || existing.order != order
-            || existing.revision != revision
-            || existing.role != role
-            || existing.text.len().saturating_add(text.len()) > MAX_RECORD_BYTES
-        {
-            return None;
-        }
-        existing.text.reserve_exact(text.len());
-        existing.text.push_str(&text);
-        existing.complete = complete;
-    } else {
-        if text.len() > MAX_RECORD_BYTES {
-            return None;
-        }
-        *slot = Some(PullItemBuilder {
-            id,
-            order,
-            revision,
-            role,
-            text,
-            complete,
-        });
-    }
-    *pulled_bytes = next_pulled;
-    Some(())
 }
 
 pub(super) fn finalize_pulled_items(

@@ -204,7 +204,7 @@ export const planStagedBatch = (
     for (const blk of r.blocks) {
       if (blk) {
         rowBlocks += 1;
-        rowIncomingBytes += utf8ByteLen(blk[1]);
+        rowIncomingBytes += blk[2];
       }
     }
     const exceedsChanges =
@@ -644,7 +644,7 @@ export const handlePullPhase = (
       continue;
     }
     const overhead =
-      120 +
+      (st.pullPos === 0 ? 144 : 120) +
       String(st.pullIndex).length +
       ref.anchorPrefix.length +
       String(ref.anchorIdx).length +
@@ -667,6 +667,7 @@ export const handlePullPhase = (
       revision: ref.revision,
       role: ref.role,
       text: ref.text.slice(st.pullPos, end),
+      ...(st.pullPos === 0 && !complete ? { textBytes: ref.textBytes } : {}),
       complete,
     });
     rem -= overhead + used;

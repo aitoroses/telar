@@ -141,7 +141,7 @@ pub(super) fn pull_items_retained_bytes(
     }
     for b in items.iter().flatten() {
         t.add_str(b.id.anchor_arc());
-        t.add_raw(b.text.len().saturating_add(32));
+        t.add_raw(b.text_bytes.saturating_add(32));
     }
     t.total()
 }
@@ -627,7 +627,7 @@ fn live_peak_ledger_inline_understatement_copies_nothing() {
         json!({"id":"user:u:second:0","role":"user","order":1,"revision":1,"text":"b".repeat(120_000)}),
     ];
     let info = allocation_counter::measure(|| {
-        assert!(parse_inline_changes_bounded(&input, 209_999).is_err())
+        assert!(parse_inline_changes_bounded(&input, 209_999).is_err());
     });
     assert_eq!(info.bytes_total, 0);
 }

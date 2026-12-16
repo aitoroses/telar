@@ -287,7 +287,7 @@ pub(super) mod live_ledger {
         }
         for b in items.iter().flatten() {
             record_str(&mut map, b.id.anchor_arc());
-            record_str(&mut map, &b.text);
+            map.insert(b.text.as_ptr().addr(), b.text_bytes);
             fixed = fixed.saturating_add(32);
         }
         LEDGER.with(|l| {

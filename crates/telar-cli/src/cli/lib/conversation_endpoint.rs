@@ -791,7 +791,7 @@ impl ConversationEndpoint {
             self.gap(peer, request);
             return 1;
         }
-        if !peer.out_empty() {
+        if peer.wire.drain_before_next && !peer.out_empty() {
             return 0;
         }
         match self.source.next(binding, owner, cursor, &mut peer.budget) {

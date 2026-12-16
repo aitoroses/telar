@@ -54,6 +54,7 @@ mod conversation_history_compact;
 mod conversation_history_index;
 #[cfg(test)]
 mod conversation_history_proof_test;
+mod conversation_history_pull;
 mod conversation_history_reduce;
 mod conversation_history_resume;
 #[cfg(test)]
