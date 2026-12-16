@@ -244,10 +244,18 @@ mod tests {
     }
 
     fn open_enc_harness(label: &str, prefix: &str) -> EncHarness {
+        open_with_history(label, prefix, NativeHistory::new)
+    }
+
+    fn open_with_history(
+        label: &str,
+        prefix: &str,
+        history: fn(Routes) -> NativeHistory,
+    ) -> EncHarness {
         let (root, sock_dir) = (scratch(label).unwrap(), socket_dir(label).unwrap());
         let (routes, creds) = install_acp_routes(&root);
         let (cwd, f1, f2) = setup_two_seats(&routes, &root.join("tr"), prefix);
-        let hist = Arc::new(Mutex::new(NativeHistory::new(routes)));
+        let hist = Arc::new(Mutex::new(history(routes)));
         let (source, turn_work) = PeerMeteredSource::new(hist);
         let auth = auth_seats(&[(SEAT1, "gen-1"), (SEAT2, "gen-2")]);
         let mut ep = ConversationEndpoint::open(&sock_dir, &creds, auth, Box::new(source)).unwrap();
@@ -926,7 +934,11 @@ mod tests {
     }
 
     fn check_live_caps(block: WriteBlock) {
-        let mut h = open_enc_harness("prf-r3-live-caps", "live");
+        let mut h = open_with_history(
+            "prf-r3-live-caps",
+            "live",
+            NativeHistory::new_with_manual_watch,
+        );
         let mut want_texts: Vec<String> = (0..16_usize).map(|i| format!("s-{i}")).collect();
         want_texts.extend(["a".repeat(7_000), "\"".repeat(246_000), "c".repeat(90_000)]);
         append_line(
