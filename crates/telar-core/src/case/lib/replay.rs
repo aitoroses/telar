@@ -1,7 +1,7 @@
 use super::adoption;
 use super::brief::{SeatBrief, compute_seat_brief_with_computed};
 use super::computed::{BatchEvaluator, RecordedPlugins, recorded_answers};
-use super::engine::NextCounters;
+use super::engine::{Engine, NextCounters};
 use super::inbox::{SeatMessage, compute_seat_messages};
 use super::next_steps::{NextStep, compute_next_steps};
 use super::optional_steps::{OptionalStep, compute_seat_optional_steps};
@@ -24,7 +24,7 @@ use crate::trail::{
     BatchId, Entry, ExtensionObservation, Fact, OpenOrigin, Seq, StepIndex, StoredEntry,
     StoredSpecArtifact, TrailError, TrailStore,
 };
-use crate::world::{CheckEvaluator, NoEvaluators, TimestampMs};
+use crate::world::{CheckEvaluator, Clock, NoEvaluators, TimestampMs};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -52,6 +52,15 @@ pub struct ReplayedWorld {
 }
 
 impl ReplayedWorld {
+    #[must_use]
+    pub fn for_seats<S: TrailStore, C: Clock>(engine: &Engine<S, C>, seats: &[SeatId]) -> Self {
+        build_replayed_world_for_seats(
+            &engine.reducer,
+            seats,
+            (&engine.validators, &mut **engine.evaluators.borrow_mut()),
+        )
+    }
+
     #[must_use]
     pub fn case_state_since(&self, case_id: &CaseId) -> Option<TimestampMs> {
         self.case_state_since.get(case_id).copied()

@@ -12,7 +12,7 @@ use super::installation::{
 };
 use super::js_transport::JsTransport;
 use super::query_cache::{prepare_cache_slot, read_cached_rows, write_cached_rows};
-use super::read_model::{Now, Viewed, resolve_now, select_with_read_model_for_home};
+use super::read_model::{Now, resolve_now, select_with_read_model_for_home};
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::CachePolicy;
 use clap::Parser;
@@ -817,12 +817,11 @@ pub(super) struct SectionTarget<'a> {
     pub(super) sections: &'a [DisplaySectionSpec],
 }
 
-pub(super) type SectionReadModel<'a> = (&'a SqliteTrailStore, &'a ReadSnapshot, Option<i64>);
 type SectionStore<'a> = (&'a SqliteTrailStore, &'a ReadSnapshot, &'a Principal, i64);
 
 pub(super) fn evaluate_sections(
     home: &InstallationHome,
-    precomputed: Option<SectionReadModel<'_>>,
+    opened: &super::draft::OpenedTrail,
     principal: &Principal,
     (cache, now): (CachePolicy, TimestampMs),
     targets: &[SectionTarget<'_>],
@@ -831,21 +830,9 @@ pub(super) fn evaluate_sections(
         return Ok(BTreeMap::new());
     }
     let failed = |message: String| failure(("QUERY_FAILED", message));
-    let fallback = precomputed
-        .is_none()
-        .then(|| {
-            let store = open_readonly_store(home).map_err(failure)?;
-            let viewed = Viewed::open_for_home(home, &store, principal).map_err(failed)?;
-            Ok::<_, Refusal>((store, viewed))
-        })
-        .transpose()?;
-    let (store, snapshot, last_at) = if let Some(rm) = precomputed {
-        rm
-    } else if let Some((s, v)) = &fallback {
-        (s, &v.snapshot, v.last_at)
-    } else {
-        return Ok(BTreeMap::new());
-    };
+    let engine = &opened.engine;
+    let snapshot = engine.read_snapshot(principal);
+    let last_at = engine.last_at().map(TimestampMs::as_i64);
     let config_dir = home
         .read_config_dir()
         .map_err(failed)?
@@ -859,7 +846,7 @@ pub(super) fn evaluate_sections(
         .map_err(|e| failed(e.to_string()))?;
     let views = admit_views_with_installation(&mut transport)?;
     let now_ms = resolve_now(last_at, Now::Live).map_err(failed)?;
-    let sec_store = (store, snapshot, principal, now_ms);
+    let sec_store = (engine.store(), &snapshot, principal, now_ms);
     let mut out: SectionsByCase = BTreeMap::new();
     for target in targets {
         for sec in target.sections {
