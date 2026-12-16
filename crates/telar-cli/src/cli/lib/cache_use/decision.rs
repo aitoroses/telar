@@ -588,7 +588,7 @@ fn verify_sources_after_pin_hook(
         .read_seat_runners()
         .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e)))?;
     let post_runners = runner_map_digest(&runners);
-    let post_completions = completions_digest(inst.home()).map_err(PolicyOutcome::Deferred)?;
+    let post_completions = current.completions_digest.clone();
     let post_prov = inst.recheck_provenance_under(exclusion)?;
     let post_obs = observer.snapshot().map_err(PolicyOutcome::Deferred)?;
     inst.verify_observer(&post_obs)?;
