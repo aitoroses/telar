@@ -324,6 +324,8 @@ enum AcceptItem {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct PageParts {
+    #[cfg(test)]
+    retained: usize,
     frame: WireFrame,
     count: usize,
 }
@@ -338,6 +340,13 @@ impl PageParts {
     }
 
     fn push(&mut self, item: WireFrame) {
+        #[cfg(test)]
+        {
+            self.retained = self
+                .retained
+                .saturating_add(item.retained_bytes())
+                .saturating_add(usize::from(self.count > 0));
+        }
         if self.count > 0 {
             self.frame.push_raw(vec![b',']);
         }
@@ -375,6 +384,8 @@ impl FrameSink {
         end: PageEnd,
         mut parts: PageParts,
     ) -> Option<Self> {
+        #[cfg(test)]
+        assert_eq!(parts.retained, parts.frame.retained_bytes());
         let total = env.frame_len(offset, end, parts.len());
         if total > PAGE_BYTES {
             return None;
@@ -513,7 +524,7 @@ impl PageBuilder {
                     .map_or(0, |(_, a)| a.payload_bytes()),
             );
         env_b
-            .saturating_add(self.body.frame.retained_bytes())
+            .saturating_add(self.body.retained)
             .saturating_add(act_b)
             .saturating_add(pend_b)
             .saturating_add(carry_b)
