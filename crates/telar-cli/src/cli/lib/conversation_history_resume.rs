@@ -626,6 +626,7 @@ fn step_seed_prior_delta(
 
 fn ingest_suffix_changes(r: &mut ResumeState, changes: Vec<CompactHistoryItem>) -> Option<bool> {
     let max_log_u64 = u64::try_from(MAX_LOG).unwrap_or(u64::MAX);
+    let mut replaced = BTreeSet::new();
     for item in changes {
         let shared = item.re_intern_id(&mut r.staged_index.interner);
         let id = shared.id.clone();
@@ -638,8 +639,12 @@ fn ingest_suffix_changes(r: &mut ResumeState, changes: Vec<CompactHistoryItem>) 
         if r.staged_sent.saturating_sub(r.from_off) > max_log_u64 {
             return Some(false);
         }
-        r.suffix_encode_queue.push_back(order);
+        if let Some(old) = r.delta_encoded.remove(&order) {
+            r.delta_total_bytes = r.delta_total_bytes.checked_sub(old.len())?;
+        }
+        replaced.insert(order);
     }
+    r.suffix_encode_queue.extend(replaced);
     Some(true)
 }
 
@@ -721,12 +726,21 @@ fn step_resume_suffix_reduce(
         items: &mut r.staged_items,
         retired: &mut r.retired_orders,
     };
-    match pass.step_open(
+    #[cfg(test)]
+    let before = metrics.pull_calls;
+    let step = pass.step_open(
         world,
         route_meta,
         (&r.staged_index, open_retire),
         (budget, metrics),
-    ) {
+    );
+    #[cfg(test)]
+    {
+        metrics.suffix_pulls = metrics
+            .suffix_pulls
+            .saturating_add(metrics.pull_calls.saturating_sub(before));
+    }
+    match step {
         ReduceStep::Pending => {
             r.pending_reduce = Some(pass);
             SuffixStep::More
