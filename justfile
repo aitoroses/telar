@@ -1,5 +1,5 @@
 check:
-    node scripts/check.ts --local fmt-check lint test hygiene
+    bash scripts/check.sh --local fmt-check lint test hygiene
 
 fmt:
     cargo fmt --all
@@ -140,7 +140,7 @@ hygiene:
     #!/usr/bin/env bash
     set -euo pipefail
     source scripts/parallel.sh
-    run_bg "check-feedback" node --test scripts/check.test.ts
+    run_bg "check-feedback" bash scripts/check-test.sh
     run_bg "typos" typos
     run_bg "taplo" taplo check
     run_bg "actionlint" actionlint

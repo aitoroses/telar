@@ -29,7 +29,7 @@ Some CI waste is visible in a workflow file without measuring a run: a push run 
 
 ## Feedback on slow checks
 
-2026-12-16. The same [runner](../../scripts/check.ts) times the complete local
+2026-12-16. The same [runner](../../scripts/check.sh) times the complete local
 `just check` and each CI recipe, including its flags. At 60 seconds it names the
 active recipe and the cost of waiting on every edit. The final line reports
 elapsed time by recipe even on failure. CI jobs run in parallel, so compare

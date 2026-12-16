@@ -9,8 +9,10 @@ run_bg() {
   shift
   (
     SECONDS=0
-    trap 'echo "$SECONDS" >"$tmp/$idx.seconds"' EXIT
-    "$@"
+    code=0
+    "$@" || code=$?
+    echo "$SECONDS" >"$tmp/$idx.seconds"
+    exit "$code"
   ) >"$tmp/$idx.out" 2>"$tmp/$idx.err" &
   pids+=("$!")
 }

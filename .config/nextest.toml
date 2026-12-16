@@ -9,11 +9,13 @@ threads-required = "num-test-threads"
 filter = "test(powers_cannot_be_constructed_without_a_grant)"
 threads-required = "num-test-threads"
 
+[test-groups]
+native-hosts = { max-threads = 4 }
+
 [[profile.default.overrides]]
 platform = 'cfg(target_os = "macos")'
-filter = 'test(watch_links_completion::tests::watch_status_) | test(watch_binary_emits_first_frame) | test(acp_live::tests::live_mode_attach_) | test(the_first_pass_after_a_config_save) | test(proof_delivery_ack_and_focus_aborted_retention)'
-priority = 100
-threads-required = "num-test-threads"
+filter = 'binary_id(=telar-cli::suite)'
+test-group = 'native-hosts'
 
 [[profile.default.overrides]]
 platform = 'cfg(target_os = "macos")'
