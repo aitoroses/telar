@@ -270,6 +270,7 @@ mod tests {
             read_bytes: a.read_bytes.saturating_sub(b.read_bytes),
             hash_bytes: a.hash_bytes.saturating_sub(b.hash_bytes),
             page_encode_bytes: a.page_encode_bytes.saturating_sub(b.page_encode_bytes),
+            page_assembly_bytes: a.page_assembly_bytes.saturating_sub(b.page_assembly_bytes),
             worst_pump_bytes: a.worst_pump_bytes,
             pull_calls: a.pull_calls.saturating_sub(b.pull_calls),
             suffix_pulls: a.suffix_pulls.saturating_sub(b.suffix_pulls),
@@ -449,11 +450,10 @@ mod tests {
         let page1 = drain_open_page(hist, b1, StreamOwner(1), "r-1", None);
         assert!(!page1.complete);
         let (after_p1, _) = hist.metrics_snapshot();
-        assert!(
-            after_p1.page_encode_bytes <= 524_288,
-            "page 1 must build lazily without encoding all pages: {}",
-            after_p1.page_encode_bytes
-        );
+        assert!(after_p1.page_encode_bytes <= 524_288);
+        let wire = page1.encoded_line.as_ref().unwrap().len();
+        assert_eq!(after_p1.page_assembly_bytes, wire);
+        assert!(wire <= 524_288);
         let mut cur_page = drain_next_page(hist, b1, StreamOwner(1), &page1.cursor);
         let (after_p2, _) = hist.metrics_snapshot();
         assert!(after_p2.page_encode_bytes > after_p1.page_encode_bytes);

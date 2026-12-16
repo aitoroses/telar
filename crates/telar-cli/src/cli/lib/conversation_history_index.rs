@@ -761,6 +761,7 @@ pub(super) struct HistoryMetrics {
     pub(super) read_bytes: usize,
     pub(super) hash_bytes: usize,
     pub(super) page_encode_bytes: usize,
+    pub(super) page_assembly_bytes: usize,
     pub(super) worst_pump_bytes: usize,
     #[cfg(test)]
     pub(super) pull_calls: usize,
@@ -786,6 +787,7 @@ impl HistoryMetrics {
             .saturating_add(self.hash_bytes)
             .saturating_add(self.proj_wire_bytes)
             .saturating_add(self.page_encode_bytes)
+            .saturating_add(self.page_assembly_bytes)
     }
 
     pub(super) const fn record_pump(&mut self, bytes: usize) {

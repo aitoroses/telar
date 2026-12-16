@@ -213,17 +213,17 @@ mod tests {
         verify_replacement_resume(FirstRevision::BeforeRelease);
     }
 
-    fn replacement_pair(cwd: &str, growing: usize) -> String {
+    fn replacement_pair(cwd: &str, growing: usize, [small, large, mid]: [usize; 3]) -> String {
         let mut rows = String::new();
         for revision in 0..2 {
             let mut row: Value =
                 serde_json::from_str(&blocks_row(cwd, "u-r", Some("m-r"), 2, "tmp")).unwrap();
             for slot in 0..2 {
                 let text = match (revision, slot == growing) {
-                    (0, true) => String::from("a"),
-                    (0, false) => "B".repeat(400_000),
-                    (_, true) => "A".repeat(160_000),
-                    (_, false) => String::from("b"),
+                    (0, true) => "a".repeat(small),
+                    (0, false) => "B".repeat(large),
+                    (_, true) => "A".repeat(mid),
+                    (_, false) => "b".repeat(small),
                 };
                 row["message"]["content"][slot]["text"] = Value::String(text);
             }
@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn history_batch_reference_split_replaces_all_prior_slots_before_encoding() {
-        for growing in 0..2 {
+        for (growing, live) in [(0, false), (1, false), (0, true), (1, true)] {
             let root = scratch("resume-two-slots").unwrap();
             let (routes, _) = install_acp_routes(&root);
             let dir = root.join("transcripts");
@@ -247,14 +247,33 @@ mod tests {
             route(&routes, (&b.seat, "g1"), (&cwd, &path));
             let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
             let (_, cursor) = collect_snapshot(&mut hist, &b, StreamOwner(1), "open").unwrap();
+            let sizes = if live {
+                [10, 440_000, 150_000]
+            } else {
+                [1, 400_000, 160_000]
+            };
+            let rows = replacement_pair(&cwd, growing, sizes);
+            let remaining = if live {
+                let (first, next) = rows.split_once('\n').unwrap();
+                append_str(&path, &format!("{first}\n"));
+                hist.inject_dirty_for_test(&b);
+                assert_eq!(
+                    drain_live_upserts(&mut hist, &b, StreamOwner(1), 2).len(),
+                    2
+                );
+                next
+            } else {
+                rows.as_str()
+            };
             hist.release(&b, StreamOwner(1));
-            let rows = replacement_pair(&cwd, growing);
-            append_str(&path, &rows);
+            append_str(&path, remaining);
             let (out, after) =
                 collect_snapshot_from(&mut hist, &b, StreamOwner(2), "resume", Some(&cursor))
                     .unwrap();
             assert_eq!(after["epoch"], cursor["epoch"], "growing slot {growing}");
-            assert!(hist.metrics_snapshot().0.suffix_pulls > 0);
+            if !live {
+                assert!(hist.metrics_snapshot().0.suffix_pulls > 0);
+            }
             assert_eq!(after["offset"], json!(4));
             assert_eq!(out, direct_project(&mut hist, &cwd, &rows));
         }

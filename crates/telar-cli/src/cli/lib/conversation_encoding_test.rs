@@ -5,15 +5,16 @@ mod tests {
     use super::super::conversation_endpoint::ConversationEndpoint;
     use super::super::conversation_history::{NativeHistory, Routes, set_test_route};
     use super::super::conversation_history_compact::{CompactHistoryItem, StringInterner};
-    use super::super::conversation_history_index::HistoryMetrics;
+    use super::super::conversation_history_index::{HistoryMetrics, PageEnd};
     use super::super::conversation_history_test::tests::{
         ClientSock, auth_seats, handshake, install_acp_routes, user_line,
     };
     use super::super::conversation_host::ConversationDriver;
     use super::super::conversation_page_writer::{
-        EnvelopeBuilder, EnvelopeStep, PageBuildStep, PageBuilder,
+        EnvelopeBuilder, EnvelopeStep, FrameSink, PageBuildStep, PageBuilder,
     };
     use super::super::conversation_turn_budget_test::tests::{PeerMeteredSource, TurnWorkMap};
+    use core::task::Poll;
     use serde_json::{Value, json};
     use std::fs::{self, OpenOptions};
     use std::io::Write;
@@ -467,6 +468,44 @@ mod tests {
         assert_eq!(err_frame["code"], json!("CAPABILITY_UNAVAILABLE"));
         assert_eq!(err_frame["requestId"], json!("r-imp"));
         assert!(s2_c > 0);
+    }
+
+    #[test]
+    fn proof_frame_sink_counts_actual_utf8_output_across_short_turns() {
+        let binding = Binding {
+            instance: String::from("inst-1"),
+            surface: String::from("acme/surface/chat/1"),
+            seat: String::from(SEAT1),
+            generation: String::from("gen-1"),
+        };
+        let mut eb = EnvelopeBuilder::new(&binding, "request", "epoch");
+        let EnvelopeStep::Ready(env) =
+            eb.step(&mut TurnBudget::fresh(), &mut HistoryMetrics::default())
+        else {
+            panic!("envelope")
+        };
+        let values = [json!({"text":"🌿".repeat(130_000)}), json!({"text":"end"})];
+        let parts = values.iter().map(|item| serde_json::to_vec(item).unwrap());
+        let mut sink = FrameSink::new(&env, 2, PageEnd::Complete, parts).unwrap();
+        let mut written = 0_usize;
+        for (turn, cap) in [191_011, TURN_CAP, TURN_CAP].into_iter().enumerate() {
+            observe::reset();
+            let mut budget = TurnBudget::with_caps(0, 0, cap);
+            let mut metrics = HistoryMetrics::default();
+            let result = sink.step(&env, &mut budget, &mut metrics, 0).unwrap();
+            let observed = observe::seat_bytes("_unscoped").encode;
+            assert_eq!(observed, cap.checked_sub(budget.encode_rem()).unwrap());
+            assert_eq!(observed, metrics.page_assembly_bytes);
+            assert!(observed > 0 && observed <= cap);
+            written = written.saturating_add(observed);
+            if let Poll::Ready(page) = result {
+                assert_eq!(turn, 2);
+                assert_eq!(page.encoded_line.as_ref().unwrap().len(), written);
+                assert_eq!(page.decoded_items(), values);
+                return;
+            }
+        }
+        panic!("frame did not drain");
     }
 
     fn build_exact_262k_pair(

@@ -1,6 +1,4 @@
 use super::attach_transcript::Transcript;
-#[cfg(test)]
-use super::conversation_budget::observe;
 use super::conversation_budget::{BudgetReservation, SettleMode, TurnBudget};
 use super::conversation_endpoint::Page;
 use super::conversation_history_compact::{
@@ -24,8 +22,10 @@ use super::conversation_history_stage::{
 use super::conversation_history_state::{MAX_LOG, Stream};
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
-use super::conversation_page_writer::{EnvelopeUse, PageBuilder, SnapshotEnvelope};
+use super::conversation_page_writer::{FrameSink, PageBuilder, SnapshotEnvelope};
 use super::runner_impl::InstallationWorld;
+use core::mem;
+use core::task::Poll;
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -968,30 +968,31 @@ pub(super) fn adopt_verified_stamp_for_stream(s: &mut Stream, verified: FileStam
     s.validated_stamp = verified;
 }
 
-pub(super) fn assemble_resume_page(s: &Stream, r: &ResumeState) -> Option<Page> {
+pub(super) fn assemble_resume_page(
+    r: &mut ResumeState,
+    budget: &mut TurnBudget,
+    metrics: &mut HistoryMetrics,
+) -> Option<Poll<Page>> {
     let base = r
         .staged_sent
         .saturating_sub(u64::try_from(r.staged_log.len()).unwrap_or(u64::MAX));
-    if r.from_off < base {
+    let env = r.env.as_ref()?;
+    if !r.retired_orders.is_empty() || r.from_off < base {
         return None;
     }
-    let env = r.env.as_ref()?;
-    let cursor = s.cursor(r.staged_sent);
-    let sep_total = r.delta_encoded.len().saturating_sub(1);
-    let mut body = Vec::with_capacity(r.delta_total_bytes.saturating_add(sep_total));
-    for bytes in r.delta_encoded.values() {
-        if !body.is_empty() {
-            body.push(b',');
-            #[cfg(test)]
-            observe::record_encode(1);
-        }
-        body.extend_from_slice(bytes);
+    if r.frame_sink.is_none() {
+        r.frame_sink = FrameSink::new(
+            env,
+            r.staged_sent,
+            PageEnd::Complete,
+            mem::take(&mut r.delta_encoded).into_values(),
+        );
+        r.delta_total_bytes = 0;
     }
-    let line = env.assemble(r.staged_sent, PageEnd::Complete, body, EnvelopeUse::First)?;
-    Some(Page {
-        cursor,
-        items: Vec::new(),
-        complete: true,
-        encoded_line: Some(line),
-    })
+    let sink = r.frame_sink.as_mut()?;
+    #[cfg(test)]
+    let extra = env.retained_bytes();
+    #[cfg(not(test))]
+    let extra = 0;
+    sink.step(env, budget, metrics, extra)
 }

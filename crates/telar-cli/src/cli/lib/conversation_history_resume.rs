@@ -22,9 +22,10 @@ use super::conversation_json_writer::{JsonWriter, WriteStep};
 use super::conversation_lifecycle::StreamOwner;
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
-use super::conversation_page_writer::{EnvelopeBuilder, EnvelopeStep, SnapshotEnvelope};
+use super::conversation_page_writer::{EnvelopeBuilder, EnvelopeStep, FrameSink, SnapshotEnvelope};
 use super::runner_impl::InstallationWorld;
 use core::mem;
+use core::task::Poll;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -50,6 +51,7 @@ pub(super) struct ResumeState {
     pub(super) delta_total_bytes: usize,
     pub(super) env_builder: Option<EnvelopeBuilder>,
     pub(super) env: Option<SnapshotEnvelope>,
+    pub(super) frame_sink: Option<FrameSink>,
     pub(super) active_encode: Option<(usize, JsonWriter)>,
     pub(super) seed_queue: VecDeque<usize>,
     pub(super) suffix_encode_queue: VecDeque<usize>,
@@ -137,6 +139,7 @@ fn build_resume_state(
         delta_total_bytes: 0,
         env_builder: Some(env_builder),
         env: None,
+        frame_sink: None,
         active_encode: None,
         seed_queue: VecDeque::new(),
         suffix_encode_queue: VecDeque::new(),
@@ -825,22 +828,13 @@ fn finish_resume(
         }
         StampCheck::Failed => return ResumeStep::YieldFallback,
     }
-    let need_finish = r
-        .delta_encoded
-        .len()
-        .saturating_sub(1)
-        .saturating_add(SnapshotEnvelope::var_len(r.staged_sent, PageEnd::Complete));
-    if budget.encode_rem() < need_finish {
-        s.phase = StreamPhase::Resuming(r);
-        return ResumeStep::Pending;
-    }
-    budget.charge_encode(need_finish);
-    metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(need_finish);
-    if !r.retired_orders.is_empty() {
-        return ResumeStep::YieldFallback;
-    }
-    let Some(page) = assemble_resume_page(s, &r) else {
-        return ResumeStep::YieldFallback;
+    let page = match assemble_resume_page(&mut r, budget, metrics) {
+        None => return ResumeStep::YieldFallback,
+        Some(Poll::Pending) => {
+            s.phase = StreamPhase::Resuming(r);
+            return ResumeStep::Pending;
+        }
+        Some(Poll::Ready(page)) => page,
     };
     s.index = r.staged_index;
     s.index_ready = r.rebuild == RebuildMode::RebuildIndex;
