@@ -2,6 +2,7 @@
 mod tests {
     use super::super::conversation_auth::Binding;
     use super::super::conversation_budget::{TurnBudget, observe};
+    use super::super::conversation_delivery::WriteBlock;
     use super::super::conversation_endpoint::ConversationEndpoint;
     use super::super::conversation_history::{NativeHistory, Routes, set_test_route};
     use super::super::conversation_history_compact::{CompactHistoryItem, StringInterner};
@@ -14,6 +15,7 @@ mod tests {
         EnvelopeBuilder, EnvelopeStep, FrameSink, PageBuildStep, PageBuilder,
     };
     use super::super::conversation_turn_budget_test::tests::{PeerMeteredSource, TurnWorkMap};
+    use super::super::conversation_wire::ReadyUpsert;
     use super::super::conversation_wire_frame::WireFrame;
     use core::task::Poll;
     use serde_json::{Value, json};
@@ -850,13 +852,28 @@ mod tests {
             .collect()
     }
 
+    fn hold_deferred_frame(ep: &mut ConversationEndpoint, block: WriteBlock) -> usize {
+        let peer = ep
+            .peers
+            .values_mut()
+            .find(|peer| peer.stage.client().is_some_and(|c| c.binding.seat == SEAT1))
+            .unwrap();
+        let held = match peer.stage.client().unwrap().ready_upsert.as_ref() {
+            Some(ReadyUpsert::Validated(frame)) => frame.len(),
+            _ => 0,
+        };
+        peer.set_write_block(block);
+        held
+    }
+
     fn drive_live_cap_collisions(
         h: &mut EncHarness,
         want_len: usize,
+        block: WriteBlock,
     ) -> (Vec<String>, bool, bool, usize) {
         let mut all_texts = Vec::new();
         let (mut hit_item_cap, mut hit_byte_defer, mut s2_hits) = (false, false, 0_usize);
-        let mut previous_large_frame = false;
+        let mut held_frame = 0_usize;
         for step in 0..128_usize {
             append_line(
                 &h.f2,
@@ -872,16 +889,23 @@ mod tests {
             let obs = assert_obs_all_seats("live-caps", step);
             assert!(obs.upserts_queued <= 16 && obs.upsert_bytes_queued <= 524_288);
             hit_item_cap |= obs.upserts_queued == 16;
-            if previous_large_frame
-                && obs.upserts_queued == 1
-                && obs.encode == 0
-                && obs.upsert_bytes_queued > 85_000
-            {
+            if held_frame > 0 {
+                assert_eq!(obs.upserts_queued, 1);
+                assert_eq!(obs.encode, obs.write_scratch);
+                assert!(block == WriteBlock::Open || obs.encode == 0);
+                assert_eq!(obs.upsert_bytes_queued, held_frame);
+                assert_eq!(hold_deferred_frame(&mut h.ep, WriteBlock::Open), 0);
+                held_frame = 0;
                 hit_byte_defer = true;
             }
-            previous_large_frame = obs.upserts_queued == 1
-                && obs.upsert_bytes_queued > 440_000
-                && obs.encode > 200_000;
+            if obs.upserts_queued == 1 && obs.upsert_bytes_queued > 440_000 {
+                assert!(obs.encode > 200_000);
+                held_frame = hold_deferred_frame(&mut h.ep, block);
+                assert!(
+                    held_frame > 85_000
+                        && obs.upsert_bytes_queued.saturating_add(held_frame) > 524_288
+                );
+            }
             s2_hits = s2_hits.saturating_add(drain_upsert_texts(&mut h.ui2).len());
             all_texts.extend(drain_upsert_texts(h.ui1_a.as_mut().unwrap()));
             if all_texts.len() >= want_len {
@@ -893,6 +917,15 @@ mod tests {
 
     #[test]
     fn proof_live_upsert_turn_item_and_byte_caps_and_530k_gap() {
+        check_live_caps(WriteBlock::Open);
+    }
+
+    #[test]
+    fn proof_live_upsert_turn_deferral_without_write_scratch() {
+        check_live_caps(WriteBlock::BlockAlways);
+    }
+
+    fn check_live_caps(block: WriteBlock) {
         let mut h = open_enc_harness("prf-r3-live-caps", "live");
         let mut want_texts: Vec<String> = (0..16_usize).map(|i| format!("s-{i}")).collect();
         want_texts.extend([
@@ -905,7 +938,7 @@ mod tests {
             &multi_block_user_row("s1", &h.cwd, "u-live-19", &want_texts),
         );
         let (all_texts, hit_item_cap, hit_byte_defer, s2_hits) =
-            drive_live_cap_collisions(&mut h, want_texts.len());
+            drive_live_cap_collisions(&mut h, want_texts.len(), block);
         assert!(
             hit_item_cap,
             "must hit exact 16-item live queue cap collision"

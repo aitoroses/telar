@@ -66,6 +66,7 @@ mod conversation_history_state;
 #[cfg(test)]
 mod conversation_history_test;
 mod conversation_host;
+mod conversation_item_encoder;
 mod conversation_json_writer;
 #[cfg(test)]
 mod conversation_lf_boundary_test;
@@ -84,6 +85,7 @@ mod conversation_reserve_test;
 mod conversation_stage_proof_test;
 #[cfg(test)]
 mod conversation_turn_budget_test;
+mod conversation_upsert_encoder;
 mod conversation_wire;
 mod conversation_wire_frame;
 #[cfg(test)]

@@ -444,6 +444,7 @@ function finishStagedLine(st: StagedChunk): boolean {
   const words = finishDigestWords(st.curDigest);
   const parsed = parseOneLine(st.curLine, "", st.session, st.cwd, st.line + st.lineCount);
   st.curLine = "";
+  st.curLineBytes = 0;
   st.lineCount += 1;
   if (parsed === null) return false;
   if (!parsed) return true;
@@ -528,6 +529,7 @@ const handleStagePhase = (
       return undefined;
     }
     st.curLine += "\r";
+    st.curLineBytes += crBytes;
     totalHashed += crBytes;
     st.pendingCr = false;
   }

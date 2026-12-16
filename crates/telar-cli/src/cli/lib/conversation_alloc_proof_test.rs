@@ -2,6 +2,7 @@
 mod tests {
     use super::super::conversation_auth::Binding;
     use super::super::conversation_budget::{TURN_ENCODE_CAP, TURN_HASH_CAP, observe};
+    use super::super::conversation_delivery::Peer;
     use super::super::conversation_endpoint::ConversationEndpoint;
     use super::super::conversation_history::{NativeHistory, set_test_route};
     use super::super::conversation_history_stage::{
@@ -727,9 +728,13 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn live_peak_ledger_alloc_live_repeated_revisions_and_slow_client() {
-        let mut fx = open_warm_endpoint("alloc-live-rep", "");
+    fn live_flow(
+        label: &str,
+        build: impl FnOnce(&str) -> String,
+        count: usize,
+        payload: usize,
+    ) -> (Vec<Value>, AllocReport) {
+        let mut fx = open_warm_endpoint(label, "");
         let seed = blocks_row(
             &fx.cwd,
             "s1",
@@ -762,7 +767,7 @@ mod tests {
         ui1.send(&ui1.frame("ack", &json!({ "requestId": "r-open", "cursor": open_cur })));
         let _ = fx.ep.turn_clock(&fx.clock);
         fx.ep.set_client_write_cap(Some(16_384));
-        append_str(&fx.f1, &five_repeated_live_rows(&fx.cwd));
+        append_str(&fx.f1, &build(&fx.cwd));
         let b1 = Binding {
             instance: String::from("acme"),
             surface: String::from("acme/surface/chat/1"),
@@ -770,9 +775,55 @@ mod tests {
             generation: String::from("gen-1"),
         };
         fx.hist.lock().unwrap().inject_dirty_for_test(&b1);
-        let (upserts, report) =
-            drive_live_upserts_measured(&mut fx, &mut ui1, &mut ui2, 1, 250_000);
-        assert_ne!(upserts.len(), 0);
+
+        let result = drive_live_upserts_measured(&mut fx, &mut ui1, &mut ui2, count, payload);
+        assert!(fx.ep.peers.values().all(Peer::out_empty));
+        result
+    }
+
+    fn assert_live_blocks(
+        label: &str,
+        build: impl FnOnce(&str, &str, &str) -> String,
+        payload: usize,
+        width: impl Fn(usize) -> usize,
+    ) {
+        let (upserts, report) = live_flow(label, |cwd| build(cwd, &anchor_3k(), "a"), 500, payload);
+        assert_eq!(upserts.len(), 500);
+        for (i, item) in upserts.iter().enumerate() {
+            assert_eq!(item["text"], format!("a-{i:03}-{}", "x".repeat(width(i))));
+            assert_eq!(item["order"], json!(i.saturating_add(1)));
+        }
+        assert_report_bounded(label, &report);
+    }
+
+    #[test]
+    fn live_peak_ledger_alloc_live_large_first_slow_client() {
+        assert_live_blocks("live-large-first", large_first_500_row, 1_012_878, |i| {
+            if i == 0 { 450_000 } else { 1122 }
+        });
+    }
+
+    #[test]
+    fn live_peak_ledger_alloc_live_uniform_slow_client() {
+        assert_live_blocks("live-uniform", uniform_500_row, 1_013_000, |_| 2020);
+    }
+
+    #[test]
+    fn live_peak_ledger_alloc_live_small_first_slow_client() {
+        assert_live_blocks("live-small-first", small_first_500_row, 1_007_900, |i| {
+            if i < 170 { 10 } else { 3040 }
+        });
+    }
+
+    #[test]
+    fn live_peak_ledger_alloc_live_repeated_revisions_and_slow_client() {
+        let (upserts, report) = live_flow("alloc-live-rep", five_repeated_live_rows, 5, 249_515);
+        assert_eq!(upserts.len(), 5);
+        for (i, item) in upserts.iter().enumerate() {
+            assert_eq!(item["revision"], json!(i.saturating_add(1)));
+            assert_eq!(item["text"], format!("v{i}-{}", "R".repeat(49_900)));
+        }
+
         assert_report_bounded("live-repeated-slow-client", &report);
     }
 

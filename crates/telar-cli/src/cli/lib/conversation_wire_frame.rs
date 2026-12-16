@@ -1,19 +1,12 @@
 #[cfg(test)]
 use super::conversation_budget::observe;
 use super::conversation_budget::{SettleMode, TurnBudget};
-use super::conversation_history_compact::{
-    AnchorPrefix, CompactHistoryItem, CompactItemId, CompactRole,
-};
-use super::conversation_history_index::HistoryMetrics;
-use core::mem;
 use core::str;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 const ESC_VALIDATE_CAP: usize = 16_384;
 const ESC_WRITE_CAP: usize = 16_384;
-const INLINE_TEXT_THRESHOLD: usize = 512;
-const INLINE_ANCHOR_THRESHOLD: usize = 64;
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct ChunkBuf {
@@ -694,7 +687,10 @@ impl WriteCursor {
         };
         self.fill_write_batch(frame, cap);
         #[cfg(test)]
-        observe::record_encode(self.esc_buf.len());
+        {
+            observe::record_encode(self.esc_buf.len());
+            observe::record_write_scratch(self.esc_buf.len());
+        }
         budget.settle_encode(reservation, self.esc_buf.len(), SettleMode::Exact);
         self.esc_buf
             .get(..max_len.min(self.esc_buf.len()))
@@ -749,252 +745,5 @@ impl WriteCursor {
                 break;
             }
         }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum ItemEncodeStep {
-    Pending,
-    SoftLimit,
-    Done(WireFrame),
-    Overflow,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct ItemFrameEncoder {
-    id_head: Vec<u8>,
-    id_anchor: Arc<str>,
-    id_anchor_esc_len: usize,
-    id_tail: Vec<u8>,
-    prefix_len: usize,
-    prefix_charged: usize,
-    text: String,
-    scan_pos: usize,
-    escaped_len: usize,
-    max_len: usize,
-    soft_limit: Option<usize>,
-}
-
-type EncodedIdParts = (Vec<u8>, Arc<str>, usize, Vec<u8>);
-
-fn encode_item_parts(
-    id: &CompactItemId,
-    order: u64,
-    revision: u64,
-    role: CompactRole,
-) -> EncodedIdParts {
-    let mut head = Vec::with_capacity(32);
-    head.extend_from_slice(b"{\"id\":\"");
-    let (anchor, slot) = match id {
-        CompactItemId::Full(a) => (Arc::clone(a), None),
-        CompactItemId::Pooled {
-            role: id_role,
-            prefix,
-            anchor,
-            slot,
-        } => {
-            head.extend_from_slice(id_role.as_str().as_bytes());
-            head.push(b':');
-            match prefix {
-                AnchorPrefix::Uuid => head.extend_from_slice(b"u:"),
-                AnchorPrefix::Msg => head.extend_from_slice(b"m:"),
-                AnchorPrefix::None => {}
-            }
-            (Arc::clone(anchor), Some(*slot))
-        }
-    };
-    let anchor_esc_len = json_escaped_body_len(&anchor);
-    let role_str = role.as_str();
-    let mut tail = Vec::with_capacity(96_usize.saturating_add(role_str.len()));
-    if let Some(s) = slot {
-        tail.push(b':');
-        tail.extend_from_slice(s.to_string().as_bytes());
-    }
-    tail.extend_from_slice(b"\",\"order\":");
-    tail.extend_from_slice(order.to_string().as_bytes());
-    tail.extend_from_slice(b",\"revision\":");
-    tail.extend_from_slice(revision.to_string().as_bytes());
-    tail.extend_from_slice(b",\"role\":\"");
-    tail.extend_from_slice(role_str.as_bytes());
-    tail.extend_from_slice(b"\",\"text\":\"");
-    (head, anchor, anchor_esc_len, tail)
-}
-
-impl ItemFrameEncoder {
-    pub(super) fn new(
-        item: &CompactHistoryItem,
-        text: String,
-        max_len: usize,
-        soft_limit: Option<usize>,
-    ) -> Self {
-        let (id_head, id_anchor, id_anchor_esc_len, id_tail) =
-            encode_item_parts(&item.id, item.order, item.revision, item.role);
-        let prefix_len = id_head
-            .len()
-            .saturating_add(id_anchor_esc_len)
-            .saturating_add(id_tail.len());
-        Self {
-            id_head,
-            id_anchor,
-            id_anchor_esc_len,
-            id_tail,
-            prefix_len,
-            prefix_charged: 0,
-            text,
-            scan_pos: 0,
-            escaped_len: 0,
-            max_len,
-            soft_limit,
-        }
-    }
-
-    pub(super) const fn set_soft_limit(&mut self, limit: Option<usize>) {
-        self.soft_limit = limit;
-    }
-
-    #[cfg(test)]
-    pub(super) const fn payload_bytes(&self) -> usize {
-        self.id_head
-            .len()
-            .saturating_add(self.id_tail.len())
-            .saturating_add(self.text.len())
-    }
-
-    const fn current_len(&self) -> usize {
-        self.prefix_len
-            .saturating_add(self.escaped_len)
-            .saturating_add(2)
-    }
-
-    fn charge_prefix(
-        &mut self,
-        budget: &mut TurnBudget,
-        metrics: &mut HistoryMetrics,
-    ) -> Option<ItemEncodeStep> {
-        let base_min = self.prefix_len.saturating_add(2);
-        if base_min > self.max_len {
-            return Some(ItemEncodeStep::Overflow);
-        }
-        if self.soft_limit.is_some_and(|lim| base_min > lim) {
-            return Some(ItemEncodeStep::SoftLimit);
-        }
-        let rem = self.prefix_len.saturating_sub(self.prefix_charged);
-        if rem == 0 {
-            return None;
-        }
-        let take = budget.max_encode(rem);
-        if take == 0 {
-            return Some(ItemEncodeStep::Pending);
-        }
-        budget.charge_encode(take);
-        metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(take);
-        #[cfg(test)]
-        observe::record_encode(take);
-        self.prefix_charged = self.prefix_charged.saturating_add(take);
-        if self.prefix_charged < self.prefix_len {
-            return Some(ItemEncodeStep::Pending);
-        }
-        None
-    }
-
-    pub(super) fn step(
-        &mut self,
-        budget: &mut TurnBudget,
-        metrics: &mut HistoryMetrics,
-    ) -> ItemEncodeStep {
-        if let Some(early) = self.charge_prefix(budget, metrics) {
-            return early;
-        }
-        while self.scan_pos < self.text.len() {
-            let cap = budget.encode_rem();
-            if cap == 0 {
-                return ItemEncodeStep::Pending;
-            }
-            let Some(step) = self.scan_chunk(cap, budget, metrics) else {
-                continue;
-            };
-            return step;
-        }
-        if self.current_len() > self.max_len {
-            return ItemEncodeStep::Overflow;
-        }
-        if self.soft_limit.is_some_and(|lim| self.current_len() > lim) {
-            return ItemEncodeStep::SoftLimit;
-        }
-        ItemEncodeStep::Done(self.finish_frame())
-    }
-
-    fn scan_chunk(
-        &mut self,
-        cap: usize,
-        budget: &mut TurnBudget,
-        metrics: &mut HistoryMetrics,
-    ) -> Option<ItemEncodeStep> {
-        let bytes = self.text.as_bytes();
-        let rem = bytes.get(self.scan_pos..)?;
-        let mut consumed = 0_usize;
-        let mut added = 0_usize;
-        for &b in rem {
-            let n = json_byte_escaped_len(b);
-            if added.saturating_add(n) > cap {
-                break;
-            }
-            added = added.saturating_add(n);
-            consumed = consumed.saturating_add(1);
-            let total = self
-                .prefix_len
-                .saturating_add(self.escaped_len)
-                .saturating_add(added)
-                .saturating_add(2);
-            if total > self.max_len {
-                return Some(ItemEncodeStep::Overflow);
-            }
-            if self.soft_limit.is_some_and(|lim| total > lim) {
-                return Some(ItemEncodeStep::SoftLimit);
-            }
-        }
-        if consumed == 0 {
-            return Some(ItemEncodeStep::Pending);
-        }
-        self.scan_pos = self.scan_pos.saturating_add(consumed);
-        self.escaped_len = self.escaped_len.saturating_add(added);
-        budget.charge_encode(added);
-        metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(added);
-        #[cfg(test)]
-        observe::record_encode(added);
-        None
-    }
-
-    fn finish_frame(&mut self) -> WireFrame {
-        let mut head = mem::take(&mut self.id_head);
-        let anchor = Arc::clone(&self.id_anchor);
-        let mut tail = mem::take(&mut self.id_tail);
-        let text = mem::take(&mut self.text);
-        if anchor.len() <= INLINE_ANCHOR_THRESHOLD && text.len() <= INLINE_TEXT_THRESHOLD {
-            let need = self
-                .id_anchor_esc_len
-                .saturating_add(tail.len())
-                .saturating_add(self.escaped_len)
-                .saturating_add(2);
-            head.reserve_exact(need);
-            push_json_escaped_str(&mut head, &anchor);
-            head.extend_from_slice(&tail);
-            push_json_escaped_str(&mut head, &text);
-            head.extend_from_slice(b"\"}");
-            return WireFrame::from_raw(head);
-        }
-        let mut frame = WireFrame::from_raw(head);
-        frame.push_json_arc(anchor, self.id_anchor_esc_len);
-        if text.len() <= INLINE_TEXT_THRESHOLD {
-            tail.reserve_exact(self.escaped_len.saturating_add(2));
-            push_json_escaped_str(&mut tail, &text);
-            tail.extend_from_slice(b"\"}");
-            frame.push_raw(tail);
-            return frame;
-        }
-        frame.push_raw(tail);
-        frame.push_json_str(text, self.escaped_len);
-        frame.push_raw(b"\"}".to_vec());
-        frame
     }
 }

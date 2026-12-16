@@ -133,7 +133,7 @@ pub(super) fn pop_bounded_pending(
         est_bytes = est_bytes.saturating_add(need);
         out.push((
             json!({ "epoch": epoch, "offset": offset }),
-            compact.to_value(),
+            Arc::unwrap_or_clone(compact).into_value(),
         ));
     }
     out
@@ -409,14 +409,19 @@ pub(super) struct CompactHistoryItem {
 }
 
 impl CompactHistoryItem {
+    #[cfg(test)]
     pub(super) fn to_value(&self) -> Value {
-        json!({
-            "id": self.id.to_string_id(),
-            "order": self.order,
-            "revision": self.revision,
-            "role": self.role.as_str(),
-            "text": self.text,
-        })
+        self.clone().into_value()
+    }
+
+    fn into_value(self) -> Value {
+        Value::Object(Map::from_iter([
+            ("id".to_owned(), Value::String(self.id.to_string_id())),
+            ("order".to_owned(), Value::from(self.order)),
+            ("revision".to_owned(), Value::from(self.revision)),
+            ("role".to_owned(), Value::from(self.role.as_str())),
+            ("text".to_owned(), Value::String(self.text)),
+        ]))
     }
 
     #[cfg(test)]

@@ -18,13 +18,14 @@ use super::conversation_history_state::{
     IncompleteRecheck, IncompleteWitness, MAX_LOG, PrefixCheck, RebuildMode, ResumeStep, SeedPhase,
     StampCheck, Stream, StreamPhase,
 };
+use super::conversation_item_encoder::{ItemEncodeStep, ItemFrameEncoder};
 use super::conversation_lifecycle::StreamOwner;
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
 use super::conversation_page_writer::{
     EnvelopeBuilder, EnvelopeStep, FrameSink, SnapshotEnvelope, encode_delta, take_item_encoder,
 };
-use super::conversation_wire_frame::{ItemEncodeStep, ItemFrameEncoder, WireFrame};
+use super::conversation_wire_frame::WireFrame;
 use super::runner_impl::InstallationWorld;
 use core::mem;
 use core::task::Poll;
