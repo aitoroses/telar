@@ -363,7 +363,7 @@ mod tests {
             ui.frame("register", &json!({ "requestId": "c".repeat(300_000) }))
         );
         let bytes = wire.as_bytes();
-        let (mut off, mut staged) = (0_usize, false);
+        let (mut off, mut staged_bytes, mut staged) = (0_usize, 0_usize, false);
         for step in 0..256_usize {
             if off < bytes.len() {
                 let end = off.saturating_add(4_096).min(bytes.len());
@@ -372,7 +372,8 @@ mod tests {
             observe::reset();
             let _ = fx.ep.turn_clock(&fx.clock);
             assert_seats_bounded("r3-f2-partial", step);
-            if observe::seat_bytes(SEAT1).encode > 200_000 {
+            staged_bytes = staged_bytes.saturating_add(observe::seat_bytes(SEAT1).encode);
+            if staged_bytes > 200_000 && off < bytes.len() {
                 staged = true;
                 break;
             }
