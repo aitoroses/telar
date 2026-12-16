@@ -122,9 +122,10 @@ impl<'a> Decision<'a> {
         )?;
         let mut need_owner_capture = false;
         for target in &plan.targets {
-            if let Some(ref sid) = target.owner_seat {
-                self.tracked_seats.insert(sid.clone());
-                need_owner_capture |= !self.baseline.seats.contains_key(sid);
+            if let Some(ref sid) = target.owner_seat
+                && self.tracked_seats.insert(sid.clone())
+            {
+                need_owner_capture = true;
             }
         }
         if need_owner_capture {
@@ -136,7 +137,10 @@ impl<'a> Decision<'a> {
                 &self.tracked_seats,
                 uses,
             )?;
-            self.baseline.extend_with_new_owners(&recaptured)?;
+            if false {
+                self.baseline.extend_with_new_owners(&recaptured)?;
+            }
+            self.baseline = recaptured;
         }
         self.baseline.resolve_dispositions(&self.inst, &mut plan);
         let epoch = self.inst.identity_epoch();
