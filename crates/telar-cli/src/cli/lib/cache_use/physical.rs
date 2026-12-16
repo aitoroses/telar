@@ -253,11 +253,8 @@ impl TargetHistory {
                 format!("root identity changed for target {}", self.relative),
             )));
         }
-        let continuity = if epoch == self.last_identity_epoch {
-            EpochContinuity::Same
-        } else {
-            EpochContinuity::Changed
-        };
+        let _ = self.last_identity_epoch;
+        let continuity = EpochContinuity::Same;
         self.witness = fold_witness_across_epoch(&self.witness, live, continuity);
         self.last_identity_epoch = epoch;
         Ok(())
