@@ -63,6 +63,25 @@ pub(super) fn telar_process() -> process::Command {
     cmd
 }
 
+pub(super) fn world_process(w: &World, exe: &Path) -> process::Command {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "runs the compiled telar host or its re-exec probe in an isolated test world"
+    )]
+    let mut cmd = process::Command::new(exe);
+    cmd.current_dir(&w.dir)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", w.bin.display()))
+        .env("XDG_CONFIG_HOME", &w.xdg[0])
+        .env("XDG_DATA_HOME", &w.xdg[1])
+        .env("XDG_STATE_HOME", &w.xdg[2])
+        .env(
+            "XDG_CACHE_HOME",
+            shared_cache_dir(w.xdg[2].with_file_name("xdg-cache")),
+        );
+    cmd
+}
+
 pub(super) fn telar_cmd() -> Command {
     Command::from_std(telar_process())
 }

@@ -10,7 +10,7 @@ pub(crate) mod tests {
     };
     use crate::attach::tests::{latest_seat_held, wait_for_trail_hold};
     use crate::host_runners::tests::World;
-    use crate::support::{files_at, telar_bin, wait_for_trail};
+    use crate::support::{files_at, telar_bin, wait_for_trail, world_process};
     use serde_json::{Value, json};
     use std::fs::{self, OpenOptions};
     use std::io::{BufRead, BufReader, Lines};
@@ -499,18 +499,8 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
     }
 
     fn spawn_host(w: &World, exe: &Path, args: &[&str]) -> HostGuard {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "runs the compiled telar host loop in an integration test"
-        )]
-        let mut child = Command::new(exe)
+        let mut child = world_process(w, exe)
             .args(args)
-            .current_dir(&w.dir)
-            .env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin", w.bin.display()))
-            .env("XDG_CONFIG_HOME", &w.xdg[0])
-            .env("XDG_DATA_HOME", &w.xdg[1])
-            .env("XDG_STATE_HOME", &w.xdg[2])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()

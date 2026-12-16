@@ -10,7 +10,7 @@ filter = "test(powers_cannot_be_constructed_without_a_grant)"
 threads-required = "num-test-threads"
 
 [test-groups]
-native-events = { max-threads = 1 }
+native-events = { max-threads = 2 }
 native-hosts = { max-threads = 4 }
 
 [[profile.default.overrides]]

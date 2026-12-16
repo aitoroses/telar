@@ -11,8 +11,8 @@ pub(crate) mod tests {
         CHAT, Keys, OPERATOR_KEY, Rig, UI_KEY, hex, history, recv, send,
     };
     use crate::host_runners::tests::World;
-    use crate::support::telar_process;
     use crate::support::wait_for_trail;
+    use crate::support::{telar_bin, world_process};
     use core::time::Duration;
     use serde_json::{Value, json};
     use std::fs;
@@ -66,13 +66,8 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn spawn(&self, args: &[&str], keys: Option<&Path>) -> Child {
-            let mut cmd = telar_process();
+            let mut cmd = world_process(&self.w, telar_bin());
             cmd.args(args)
-                .current_dir(&self.w.dir)
-                .env("PATH", format!("{}:/usr/bin:/bin", self.w.bin.display()))
-                .env("XDG_CONFIG_HOME", &self.w.xdg[0])
-                .env("XDG_DATA_HOME", &self.w.xdg[1])
-                .env("XDG_STATE_HOME", &self.w.xdg[2])
                 .stdout(Stdio::null())
                 .stderr(fs::File::create(self.w.dir.join("host.err")).unwrap());
             if let Some(dir) = keys {
