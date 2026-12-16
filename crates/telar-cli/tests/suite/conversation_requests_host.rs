@@ -5,7 +5,6 @@
 )]
 pub(crate) mod tests {
     use crate::acp_runtime::tests::{run_session_pass, world_watch_env, write_fake_acp};
-    use crate::attach::tests::files_at;
     use crate::attach::tests::{
         acp_turns, attach_cfg, combined_out, hold_file_path, mkfifo, wait_for_attach,
         write_fake_resume,
@@ -16,6 +15,7 @@ pub(crate) mod tests {
     use crate::support::{TemporaryMode, telar_process};
     use serde_json::{Value, json};
     use std::fs::{self, File, Permissions};
+    use std::io::{BufRead, BufReader};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
@@ -80,7 +80,58 @@ pub(crate) mod tests {
 
     pub(crate) type LaunchLog = (Option<String>, String);
 
+    #[derive(Clone, Copy)]
+    pub(crate) enum LoopMode {
+        WithKeys,
+        WithoutKeys,
+        All,
+    }
+
     impl Rig {
+        pub(crate) fn restart_until_prompt(&mut self, mode: LoopMode) -> String {
+            self.host = None;
+            assert_eq!(self.prompts(), 1);
+            let log = self.w.dir.join("acp.jsonl");
+            fs::remove_file(&log).unwrap();
+            mkfifo(&log);
+            let events = File::options().read(true).write(true).open(log).unwrap();
+            let mut reader = BufReader::new(events);
+            let mut cmd = telar_process();
+            cmd.arg("host");
+            if matches!(mode, LoopMode::All) {
+                cmd.arg("--all");
+            }
+            if matches!(mode, LoopMode::WithKeys) {
+                cmd.env("TELAR_CONVERSATION_CREDENTIALS", &self.keys.host);
+            } else {
+                cmd.env_remove("TELAR_CONVERSATION_CREDENTIALS");
+            }
+            let err = self.w.dir.join("loop.stderr");
+            let mut host = cmd
+                .current_dir(&self.w.dir)
+                .env("PATH", format!("{}:/usr/bin:/bin", self.w.bin.display()))
+                .env("XDG_CONFIG_HOME", &self.w.xdg[0])
+                .env("XDG_DATA_HOME", &self.w.xdg[1])
+                .env("XDG_STATE_HOME", &self.w.xdg[2])
+                .stdout(Stdio::null())
+                .stderr(File::create(&err).unwrap())
+                .spawn()
+                .unwrap();
+            let mut line = Vec::new();
+            while observed_prompts(&line) == 0 {
+                line.clear();
+                assert_ne!(reader.read_until(b'\n', &mut line).unwrap(), 0);
+            }
+            host.kill().unwrap();
+            host.wait().unwrap();
+            let path = if matches!(mode, LoopMode::All) {
+                self.state().join("host.log")
+            } else {
+                err
+            };
+            fs::read_to_string(path).unwrap()
+        }
+
         pub(crate) fn open(&mut self) {
             self.host = None;
             let host = HostSession::open(world_watch_env(&self.w)).unwrap();
@@ -282,30 +333,7 @@ pub(crate) mod tests {
         assert_eq!(rig.submit(&binding(SESSION), "r1"), Ok(Receipt::Pending));
         rig.host = None;
         fs::remove_file(key_path(&rig.keys.host, "surface", CHAT)).unwrap();
-        let req_path = rig.state().join(format!("requests/{SEAT}.json"));
-        let updates = files_at(&rig.state())
-            .watch(&format!("requests/{SEAT}.json"))
-            .unwrap();
-        let mut host = telar_process()
-            .arg("host")
-            .current_dir(&rig.w.dir)
-            .env("PATH", format!("{}:/usr/bin:/bin", rig.w.bin.display()))
-            .env("XDG_CONFIG_HOME", &rig.w.xdg[0])
-            .env("XDG_DATA_HOME", &rig.w.xdg[1])
-            .env("XDG_STATE_HOME", &rig.w.xdg[2])
-            .env("TELAR_CONVERSATION_CREDENTIALS", &rig.keys.host)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        for _ in 0..200 {
-            if fs::read_to_string(&req_path).is_ok_and(|raw| raw.contains("\"revoked\"")) {
-                break;
-            }
-            updates.recv().unwrap();
-        }
-        host.kill().unwrap();
-        host.wait().unwrap();
+        rig.restart_until_prompt(LoopMode::WithKeys);
         assert_eq!(rig.status("r1"), Some(Receipt::Refused(Reason::Revoked)));
     }
 
@@ -483,7 +511,6 @@ pub(crate) mod tests {
             report,
             "seat s-000001: its conversation request is refused: its surface authority was revoked\n"
         );
-        assert!(rig.prompts() >= 2);
     }
 
     fn observed_prompts(bytes: &[u8]) -> usize {
@@ -493,11 +520,6 @@ pub(crate) mod tests {
             .map(|line| serde_json::from_slice::<Value>(line).unwrap())
             .filter(|entry| entry["method"] == "session/prompt")
             .count()
-    }
-
-    fn two_prompts_written(rig: &Rig) -> bool {
-        let log = fs::read(rig.w.dir.join("acp.jsonl")).unwrap();
-        log.ends_with(b"\n") && observed_prompts(&log) >= 2
     }
 
     #[test]
@@ -522,36 +544,8 @@ pub(crate) mod tests {
             rig.submit(&binding(SESSION), "r2")
                 .is_err_and(|e| e.starts_with("STALE_BINDING"))
         );
-        rig.host = None;
-        let err_path = rig.w.dir.join("scope.stderr");
+        let stderr = rig.restart_until_prompt(LoopMode::WithKeys);
         let req_path = rig.state().join(format!("requests/{SEAT}.json"));
-        let mut updates = files_at(&rig.state())
-            .watch(&format!("requests/{SEAT}.json"))
-            .unwrap();
-        updates.add(&files_at(&rig.w.dir), "acp.jsonl").unwrap();
-        let mut host = telar_process()
-            .arg("host")
-            .current_dir(&rig.w.dir)
-            .env("PATH", format!("{}:/usr/bin:/bin", rig.w.bin.display()))
-            .env("XDG_CONFIG_HOME", &rig.w.xdg[0])
-            .env("XDG_DATA_HOME", &rig.w.xdg[1])
-            .env("XDG_STATE_HOME", &rig.w.xdg[2])
-            .env("TELAR_CONVERSATION_CREDENTIALS", &rig.keys.host)
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(File::create(&err_path).unwrap()))
-            .spawn()
-            .unwrap();
-        for _ in 0..200 {
-            let revoked =
-                fs::read_to_string(&req_path).is_ok_and(|raw| raw.contains("\"revoked\""));
-            if revoked && two_prompts_written(&rig) {
-                break;
-            }
-            updates.recv().unwrap();
-        }
-        host.kill().unwrap();
-        host.wait().unwrap();
-        let stderr = fs::read_to_string(&err_path).unwrap();
         assert_revoked_host_output(&rig, &req_path, &stderr);
     }
 
@@ -559,36 +553,8 @@ pub(crate) mod tests {
     fn conversation_requests_restart_without_credentials_reconciles_visibly_and_releases_writer() {
         let mut rig = rig("req-host-unset-creds");
         assert_eq!(rig.submit(&binding(SESSION), "r1"), Ok(Receipt::Pending));
-        rig.host = None;
-        let err_path = rig.w.dir.join("unset.stderr");
+        let stderr = rig.restart_until_prompt(LoopMode::WithoutKeys);
         let req_path = rig.state().join(format!("requests/{SEAT}.json"));
-        let mut updates = files_at(&rig.state())
-            .watch(&format!("requests/{SEAT}.json"))
-            .unwrap();
-        updates.add(&files_at(&rig.w.dir), "acp.jsonl").unwrap();
-        let mut host = telar_process()
-            .arg("host")
-            .current_dir(&rig.w.dir)
-            .env("PATH", format!("{}:/usr/bin:/bin", rig.w.bin.display()))
-            .env("XDG_CONFIG_HOME", &rig.w.xdg[0])
-            .env("XDG_DATA_HOME", &rig.w.xdg[1])
-            .env("XDG_STATE_HOME", &rig.w.xdg[2])
-            .env_remove("TELAR_CONVERSATION_CREDENTIALS")
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(File::create(&err_path).unwrap()))
-            .spawn()
-            .unwrap();
-        for _ in 0..200 {
-            let revoked =
-                fs::read_to_string(&req_path).is_ok_and(|raw| raw.contains("\"revoked\""));
-            if revoked && two_prompts_written(&rig) {
-                break;
-            }
-            updates.recv().unwrap();
-        }
-        host.kill().unwrap();
-        host.wait().unwrap();
-        let stderr = fs::read_to_string(&err_path).unwrap();
         assert_revoked_host_output(&rig, &req_path, &stderr);
         assert!(!rig.state().join("conversation/host.sock").exists());
     }

@@ -11,6 +11,16 @@ export const REPO_ROOT: string = resolve(here, "..", "..", "..");
 export const PACKAGE_ROOT: string = resolve(here, "..");
 export const SCRATCH_ROOT: string = existsSync("/dev/shm") ? "/dev/shm" : tmpdir();
 
+export const GIT_ENV = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_AUTHOR_NAME: "t",
+  GIT_AUTHOR_EMAIL: "t@example.com",
+  GIT_COMMITTER_NAME: "t",
+  GIT_COMMITTER_EMAIL: "t@example.com",
+};
+
 export function telarBinary(): string {
   return inject("telarBin");
 }

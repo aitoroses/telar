@@ -31,7 +31,7 @@ import {
   type WorldPowers,
 } from "../src/spec.js";
 import { ACP_RUNTIME_ID, acpRuntime, type AcpRuntimeCfg } from "../src/std.js";
-import { PACKAGE_ROOT, telarBinary, withScratchDir } from "./telar-bin.js";
+import { GIT_ENV, PACKAGE_ROOT, telarBinary, withScratchDir } from "./telar-bin.js";
 
 describe("RuntimePlugin SDK and acpRuntime", () => {
   it("validates runtime ids and cfg schemas", () => {
@@ -763,65 +763,39 @@ export default acme.config({
   it("runs a worktree-backed builder role across multiple ACP turns with cost recorded in the trail", () => {
     const bin = telarBinary();
     withScratchDir("telar-ts-builder-acp-", (dir) => {
-      const originBare = join(dir, "origin.git");
       const seedDir = join(dir, "seed");
       const teamDir = join(dir, "team");
-      mkdirSync(seedDir, { recursive: true });
       mkdirSync(join(teamDir, "node_modules"), { recursive: true });
       symlinkSync(PACKAGE_ROOT, join(teamDir, "node_modules", "telar"));
-      const gitEnv = {
-        ...process.env,
-        GIT_AUTHOR_NAME: "Test",
-        GIT_AUTHOR_EMAIL: "test@example.com",
-        GIT_COMMITTER_NAME: "Test",
-        GIT_COMMITTER_EMAIL: "test@example.com",
-      };
-      execFileSync("git", ["init", "--bare", "--initial-branch=main", originBare], {
-        env: gitEnv,
-        stdio: "pipe",
-      });
       execFileSync("git", ["init", "--initial-branch=main", seedDir], {
-        env: gitEnv,
+        env: GIT_ENV,
         stdio: "pipe",
       });
       writeFileSync(join(seedDir, "README.md"), "hello\n", "utf8");
-      execFileSync("git", ["add", "README.md"], { cwd: seedDir, env: gitEnv, stdio: "pipe" });
+      execFileSync("git", ["add", "README.md"], { cwd: seedDir, env: GIT_ENV, stdio: "pipe" });
       execFileSync("git", ["commit", "-m", "initial"], {
         cwd: seedDir,
-        env: gitEnv,
+        env: GIT_ENV,
         stdio: "pipe",
       });
-      execFileSync("git", ["remote", "add", "origin", originBare], {
-        cwd: seedDir,
-        env: gitEnv,
-        stdio: "pipe",
-      });
-      execFileSync("git", ["push", "-u", "origin", "main"], {
-        cwd: seedDir,
-        env: gitEnv,
-        stdio: "pipe",
-      });
-
       const env = {
-        ...gitEnv,
+        ...GIT_ENV,
         XDG_CONFIG_HOME: join(dir, "xdg-cfg"),
         XDG_DATA_HOME: join(dir, "xdg-data"),
         XDG_STATE_HOME: join(dir, "xdg-state"),
       };
       const fakeBuilderAcp = join(dir, "fake-builder-acp.mjs");
       const turnLog = join(dir, "builder-turns.jsonl");
-      const counterFile = join(dir, "turn-counter.txt");
       const ansFile = join(dir, "builder-answer.json");
       writeFileSync(
         fakeBuilderAcp,
         `#!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-const [logFile, countFile, answerFile] = process.argv.slice(2);
-const turn = existsSync(countFile) ? Number(readFileSync(countFile, "utf8").trim() || "0") : 0;
-writeFileSync(countFile, String(turn + 1), "utf8");
+const [logFile, answerFile] = process.argv.slice(2);
+let method;
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 for await (const raw of createInterface({ input: process.stdin })) {
   if (!raw.trim()) continue;
@@ -829,13 +803,15 @@ for await (const raw of createInterface({ input: process.stdin })) {
   if (msg.method === "initialize") {
     send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
   } else if (msg.method === "session/new") {
+    method = "new";
     send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-builder-1", models: { currentModelId: "model-b" } } });
   } else if (msg.method === "session/load") {
+    method = "load";
     send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId, models: { currentModelId: "model-b" } } });
   } else if (msg.method === "session/prompt") {
     const text = msg.params.prompt[0].text;
     const prevExisted = existsSync(join(process.cwd(), "step1.txt"));
-    if (turn === 0) {
+    if (method === "new") {
       writeFileSync(join(process.cwd(), "step1.txt"), "built-step-1\\n", "utf8");
       writeFileSync(answerFile, JSON.stringify({ note: "step1" }), "utf8");
     } else {
@@ -843,7 +819,7 @@ for await (const raw of createInterface({ input: process.stdin })) {
       writeFileSync(answerFile, JSON.stringify({ note: "step2" }), "utf8");
     }
     execFileSync(process.env.TELAR_BIN, ["answer", "c-000001", answerFile], { stdio: "pipe" });
-    appendFileSync(logFile, JSON.stringify({ turn, cwd: process.cwd(), prevExisted, hasPrefix: text.startsWith("Work directly in this seat worktree.\\n\\n"), method: turn === 0 ? "new" : "load" }) + "\\n");
+    appendFileSync(logFile, JSON.stringify({ method, cwd: process.cwd(), prevExisted, hasPrefix: text.startsWith("Work directly in this seat worktree.\\n\\n") }) + "\\n");
     send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 1000, outputTokens: 500 } } });
   }
 }
@@ -947,8 +923,8 @@ export default acme.config({
           account: "acct-builder",
           cfg: {
             executable: ${JSON.stringify(process.execPath)},
-            args: [${JSON.stringify(fakeBuilderAcp)}, ${JSON.stringify(turnLog)}, ${JSON.stringify(counterFile)}, ${JSON.stringify(ansFile)}],
-            repoUrl: ${JSON.stringify(originBare)},
+            args: [${JSON.stringify(fakeBuilderAcp)}, ${JSON.stringify(turnLog)}, ${JSON.stringify(ansFile)}],
+            repoUrl: ${JSON.stringify(seedDir)},
             pricing: { "model-b": { input: 2, output: 10 } },
           },
         },
@@ -968,8 +944,8 @@ export default acme.config({
         .split("\n")
         .map((line): unknown => JSON.parse(line));
       expect(turns).toHaveLength(2);
-      expect(turns[0]).toMatchObject({ hasPrefix: true, prevExisted: false });
-      expect(turns[1]).toMatchObject({ hasPrefix: true, prevExisted: true });
+      expect(turns[0]).toMatchObject({ method: "new", hasPrefix: true, prevExisted: false });
+      expect(turns[1]).toMatchObject({ method: "load", hasPrefix: true, prevExisted: true });
 
       const caseDoc: unknown = JSON.parse(
         execFileSync(bin, ["case", "c-000001", "--json"], { cwd: teamDir, env, encoding: "utf8" }),
