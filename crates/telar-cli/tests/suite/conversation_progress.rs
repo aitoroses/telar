@@ -12,6 +12,7 @@ pub(crate) mod tests {
     };
     use crate::host_runners::tests::World;
     use crate::support::telar_process;
+    use crate::support::wait_for_trail;
     use core::time::Duration;
     use serde_json::{Value, json};
     use std::fs;
@@ -91,8 +92,17 @@ pub(crate) mod tests {
         pub(crate) fn wait_socket(&self) {
             let socket = self.socket();
             let state = files_at(&self.w.xdg[2].join("telar/acme"));
+            if socket.exists() {
+                return;
+            }
             let mut watch = state.watch("conversation").unwrap();
+            if socket.exists() {
+                return;
+            }
             watch.add_tree(&state, ".").unwrap();
+            if socket.exists() {
+                return;
+            }
             watch.add(&files_at(&self.w.dir), "host.err").unwrap();
             let log = self.w.xdg[2].join("telar/acme/host.log");
             let stderr = self.w.dir.join("host.err");
@@ -150,12 +160,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn wait_works(&self, n: usize) {
-            let data = files_at(&self.w.xdg[1].join("telar/acme"));
-            let mut watch = data.watch("trail.sqlite").unwrap();
-            watch.add_tree(&files_at(&self.w.xdg[2]), ".").unwrap();
-            while self.works() < n {
-                watch.recv().unwrap();
-            }
+            wait_for_trail(&self.w, |_| self.works() >= n);
         }
 
         pub(crate) fn wait_err(&self, needle: &str) {

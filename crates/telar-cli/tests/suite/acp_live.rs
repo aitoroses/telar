@@ -8,8 +8,9 @@ pub(crate) mod tests {
         mkfifo_via_power, read_acp_log, read_seat_state_json, read_turn_json, run_session_pass,
         telar_bin_str, world_watch_env, world_xdg_env_json, write_exec,
     };
+    use crate::attach::tests::{latest_seat_held, wait_for_trail_hold};
     use crate::host_runners::tests::World;
-    use crate::support::telar_bin;
+    use crate::support::{files_at, telar_bin, wait_for_trail};
     use serde_json::{Value, json};
     use std::fs::{self, OpenOptions};
     use std::io::{BufRead, BufReader, Lines};
@@ -18,8 +19,7 @@ pub(crate) mod tests {
     use std::process::{Child, ChildStderr, Command, Stdio};
     use std::thread;
     use telar_cli::cli::HostSession;
-    use telar_core::world::{GrantIssuer, ManualClock, PowerKind, TimestampMs};
-    use telar_powers::files::FilesPower;
+    use telar_core::world::{ManualClock, TimestampMs};
     use telar_powers::process::is_pgid_gone;
     use telar_scratch::socket_dir;
 
@@ -270,24 +270,6 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         assert!((usd - 0.0012).abs() < 1e-9, "usd={usd}");
     }
 
-    fn files_at(dir: &Path) -> FilesPower {
-        let kind = PowerKind::Files {
-            root: dir.display().to_string(),
-        };
-        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
-        FilesPower::from_grant(grant).unwrap()
-    }
-
-    fn wait_for_trail(w: &World, done: impl Fn(&World) -> bool) {
-        let files = files_at(&w.xdg[1].join("telar/acme"));
-        let mut watcher = files.watch("trail.sqlite").unwrap();
-        watcher.add_tree(&files_at(&w.xdg[2]), ".").unwrap();
-        watcher.add_tree(&files, ".").unwrap();
-        while !done(w) {
-            watcher.recv().unwrap();
-        }
-    }
-
     #[test]
     fn live_mode_chief_of_staff_runs_a_prompt_and_records_work() {
         let script = json!({ "prompts": [{ "answer": "c-000001" }] });
@@ -429,8 +411,8 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         let first = l.adapter();
         thread::scope(|s| {
             let attach = s.spawn(|| l.w.telar().args(["attach", "s-000001"]).output().unwrap());
-            wait_for_trail(&l.w, |w| held_surface(w).is_some());
-            assert_eq!(held_surface(&l.w).as_deref(), Some(TERMINAL));
+            wait_for_trail_hold(&l.w);
+            assert_eq!(latest_seat_held(&l.w).as_deref(), Some(TERMINAL));
             run_session_pass(&mut session, &mut clock, 2_000);
             let out = attach.join().unwrap();
             assert!(
@@ -463,7 +445,7 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         let adapter = l.adapter();
         thread::scope(|s| {
             let attach = s.spawn(|| l.w.telar().args(["attach", "s-000001"]).output().unwrap());
-            wait_for_trail(&l.w, |w| held_surface(w).is_some());
+            wait_for_trail_hold(&l.w);
             run_session_pass(&mut session, &mut clock, 2_000);
             run_session_pass(&mut session, &mut clock, 3_000);
             assert!(
@@ -493,13 +475,6 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
             [json!({ "session": "sess-live", "adapterAlive": false })]
         );
         stop(session, &clock);
-    }
-
-    fn held_surface(w: &World) -> Option<String> {
-        w.payloads("seat-bound")
-            .last()
-            .and_then(|s| s["holder"]["held"].as_str())
-            .map(ToOwned::to_owned)
     }
 
     struct HostGuard(Child, Lines<BufReader<ChildStderr>>);
