@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.54.3](https://github.com/aitoroses/telar/compare/v6.54.2...v6.54.3) (2026-12-16)
+
+
+### Performance Improvements
+
+* **cli:** reuse deterministic section rows at the same trail boundary ([#771](https://github.com/aitoroses/telar/issues/771)) ([edc0766](https://github.com/aitoroses/telar/commit/edc0766c3573357965fd0a75814aaf30611a9156))
+
 ## [6.54.2](https://github.com/aitoroses/telar/compare/v6.54.1...v6.54.2) (2026-12-16)
 
 
