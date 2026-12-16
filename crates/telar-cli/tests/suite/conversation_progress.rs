@@ -144,14 +144,24 @@ pub(crate) mod tests {
             }
         }
 
-        pub(crate) fn bound_hello(&self, purpose: &str, seat: &str) -> String {
-            let passes = self.passes();
-            let mut reply = self.hello(purpose, seat);
-            while reply.contains("UNKNOWN_BINDING") {
-                passes.recv().unwrap();
-                reply = self.hello(purpose, seat);
+        pub(crate) fn when_bound<T>(&self, handshake: impl Fn() -> Option<T>) -> T {
+            if let Some(result) = handshake() {
+                return result;
             }
-            reply
+            let passes = self.passes();
+            let mut result = handshake();
+            while result.is_none() {
+                passes.recv().unwrap();
+                result = handshake();
+            }
+            result.unwrap()
+        }
+
+        pub(crate) fn bound_hello(&self, purpose: &str, seat: &str) -> String {
+            self.when_bound(|| {
+                let reply = self.hello(purpose, seat);
+                (!reply.contains("UNKNOWN_BINDING")).then_some(reply)
+            })
         }
 
         pub(crate) fn wait_works(&self, n: usize) {

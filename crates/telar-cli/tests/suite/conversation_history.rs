@@ -144,22 +144,20 @@ pub(crate) mod tests {
     }
 
     fn surface_as(chat: &Chat, surface: &str, key: [u8; 32]) -> (BufReader<UnixStream>, Value) {
-        let passes = chat.passes();
         let nonce = hex(&[3_u8; 32]);
-        loop {
+        chat.when_bound(|| {
             let mut io = BufReader::new(connect(&chat.socket()));
             let hello = json!({ "auth": "telar.conversation-auth/1", "purpose": "surface", "surface": surface, "seat": "s-000001", "nonce": nonce });
             send(&mut io, &hello);
             let offer: Value = serde_json::from_str(&recv(&mut io)).unwrap();
             if offer["refused"] == json!("UNKNOWN_BINDING") {
-                passes.recv().unwrap();
-                continue;
+                return None;
             }
             let proof = mac(key, "peer", "surface", &offer, &nonce);
             send(&mut io, &json!({ "proof": proof }));
             assert_eq!(recv(&mut io).trim(), r#"{"accepted":true}"#);
-            return (io, offer["binding"].clone());
-        }
+            Some((io, offer["binding"].clone()))
+        })
     }
 
     pub(crate) struct Client {
