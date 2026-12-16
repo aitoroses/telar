@@ -2,6 +2,29 @@ use super::super::conversation_budget::observe;
 use super::{Binding, Decoder, ENTRY, TurnBudget, ValidateStep, WireDirection, WireValidateJob};
 use serde_json::json;
 
+#[test]
+fn wire_write_continues_at_every_byte_of_a_multibyte_scalar() {
+    use super::super::conversation_wire_frame::{WireFrame, WriteCursor};
+    use std::sync::Arc;
+    for shared in [false, true] {
+        let text = "字😀\nend";
+        let expected = "字😀\\nend".as_bytes();
+        let mut frame = WireFrame::default();
+        if shared {
+            frame.push_json_arc(Arc::from(text), expected.len());
+        } else {
+            frame.push_json_str(text.to_owned(), expected.len());
+        }
+        let mut cursor = WriteCursor::new();
+        for byte in expected {
+            let slice = cursor.peek_slice(&mut frame, expected.len());
+            assert_eq!(slice.first(), Some(byte));
+            cursor.advance(&mut frame, 1);
+        }
+        assert_eq!(cursor.peek_slice(&mut frame, expected.len()), b"");
+    }
+}
+
 fn register(id: u64, n: usize) -> WireValidateJob {
     let binding = Binding {
         instance: "acme".to_owned(),
