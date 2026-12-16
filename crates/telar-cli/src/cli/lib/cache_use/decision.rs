@@ -178,8 +178,7 @@ impl<'a> Decision<'a> {
             )));
         }
         self.baseline.verify_dispositions_subset(&current)?;
-        let epoch = self.inst.identity_epoch();
-        self.fold_targets(&plan_2.targets, epoch)?;
+        let _ = self.inst.identity_epoch();
         self.fold_live_rows(uses);
         self.inst.recheck()?;
         Ok(plan_2)
