@@ -5,8 +5,9 @@ use telar_core::protocol::{canonicalize_json, sha256_hex};
 use telar_core::seat::Principal;
 use telar_core::trail::TrailStore;
 use telar_core::world::Clock;
+use telar_scenario::runner::READ_MODEL_TABLES;
 use telar_store::sqlite::{
-    QueryCacheEntry, QueryCacheStore, SelectedRow, SqliteTrailStore, StatementAudit,
+    QueryCacheEntry, QueryCacheStore, SelectError, SelectedRow, SqliteTrailStore, StatementAudit,
 };
 
 const CACHE_VERSION: u64 = 2;
@@ -30,21 +31,51 @@ fn has_word(list: &str, word: &str) -> bool {
 
 pub(super) type CacheQuery<'a> = (&'a str, &'a str, &'a Map<String, Value>);
 
-pub(super) fn prepare_cache_slot(
+pub(super) fn cached_select(
+    (home, store): (&InstallationHome, &SqliteTrailStore),
+    principal: &Principal,
+    query: CacheQuery<'_>,
+    section_at: Option<u64>,
+    select: impl FnOnce() -> Result<Vec<SelectedRow>, SelectError>,
+) -> Result<Vec<SelectedRow>, SelectError> {
+    let audit = store.statement_audit(query.1, &READ_MODEL_TABLES)?;
+    let slot = prepare_cache_slot(store, &audit, principal, query, section_at);
+    if let Some((ref key, _)) = slot
+        && let Some(rows) = read_cached_rows(home, key)
+    {
+        return Ok(rows);
+    }
+    let rows = select()?;
+    if let Some((ref key, seq)) = slot {
+        write_cached_rows(home, key, seq, &rows);
+    }
+    Ok(rows)
+}
+
+fn prepare_cache_slot(
     store: &SqliteTrailStore,
     audit: &StatementAudit,
     principal: &Principal,
     (view, sql, params): CacheQuery<'_>,
+    section_at: Option<u64>,
 ) -> Option<(String, u64)> {
     if !is_cacheable(audit) {
         return None;
     }
     let head = store.head_meta().ok()?;
     let head_seq = head.as_ref().map_or(0, |h| h.last_seq.as_u64());
+    if section_at.is_some_and(|at| at != head_seq) {
+        return None;
+    }
     let who = match principal {
         Principal::Installation => String::from("installation"),
         Principal::Seat(seat) => format!("seat:{seat}"),
         Principal::Case(case) => format!("case:{case}"),
+    };
+    let view = if section_at.is_some() {
+        json!(["section", view])
+    } else {
+        json!(view)
     };
     let payload = json!({
         "version": CACHE_VERSION, "view": view, "sql": sql,
@@ -62,7 +93,7 @@ fn is_cacheable(audit: &StatementAudit) -> bool {
         && audit.functions.iter().all(|f| has_word(PURE_FUNCTIONS, f))
 }
 
-pub(super) fn read_cached_rows(home: &InstallationHome, key: &str) -> Option<Vec<SelectedRow>> {
+fn read_cached_rows(home: &InstallationHome, key: &str) -> Option<Vec<SelectedRow>> {
     let state = home.state_files().ok()?;
     if !state.probe_exists(QUERY_CACHE).ok()? {
         return None;
@@ -72,12 +103,7 @@ pub(super) fn read_cached_rows(home: &InstallationHome, key: &str) -> Option<Vec
     serde_json::from_str(&store.get(key).ok()??).ok()
 }
 
-pub(super) fn write_cached_rows(
-    home: &InstallationHome,
-    key: &str,
-    head_seq: u64,
-    rows: &[SelectedRow],
-) {
+fn write_cached_rows(home: &InstallationHome, key: &str, head_seq: u64, rows: &[SelectedRow]) {
     let _ = (|| -> Option<()> {
         let rows_json = serde_json::to_string(rows).ok()?;
         let state = home.state_files().ok()?;
@@ -93,4 +119,31 @@ pub(super) fn write_cached_rows(
             .put(&entry, MAX_CACHE_ENTRIES)
             .ok()
     })();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Map, Principal, READ_MODEL_TABLES, SqliteTrailStore, prepare_cache_slot};
+
+    #[test]
+    fn section_rows_require_the_same_boundary_and_do_not_alias_standalone_queries() {
+        let store = SqliteTrailStore::open_in_memory().unwrap();
+        let params = Map::new();
+        let key = |sql: &str, at| {
+            let audit = store.statement_audit(sql, &READ_MODEL_TABLES).unwrap();
+            prepare_cache_slot(
+                &store,
+                &audit,
+                &Principal::Installation,
+                ("v", sql, &params),
+                at,
+            )
+        };
+        let sql = "SELECT COUNT(*) AS n FROM cases";
+        let section = key(sql, Some(0)).unwrap();
+        assert_ne!(section, key(sql, None).unwrap());
+        assert_eq!(key(sql, Some(1)), None);
+        assert_eq!(key("SELECT now_ms FROM clock", Some(0)), None);
+        assert_eq!(key("SELECT random()", Some(0)), None);
+    }
 }

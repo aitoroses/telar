@@ -11,8 +11,8 @@ use super::installation::{
     CONFIG, verified_installation_in_with, verified_locked_installation_in_with,
 };
 use super::js_transport::JsTransport;
-use super::query_cache::{prepare_cache_slot, read_cached_rows, write_cached_rows};
-use super::read_model::{Now, resolve_now, select_with_read_model_for_home};
+use super::query_cache::cached_select;
+use super::read_model::{Now, SectionReader, resolve_now, select_with_read_model_for_home};
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::CachePolicy;
 use clap::Parser;
@@ -23,14 +23,14 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
-use telar_core::case::{CaseSnapshot, ReadSnapshot, Refusal};
+use telar_core::case::{CaseSnapshot, Refusal};
 use telar_core::protocol::{CaseId, DisplaySectionSpec, ExactJson, SectionArg};
 use telar_core::seat::{Principal, SeatId};
 use telar_core::world::TimestampMs;
 use telar_powers::files::FilesError;
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_scenario::plugin::{PluginTransport, StdioFrame};
-use telar_scenario::runner::{READ_MODEL_TABLES, select_in_principal_view};
+use telar_scenario::runner::READ_MODEL_TABLES;
 use telar_store::sqlite::{SelectError, SqliteTrailStore};
 use telar_view::build::{self, InstanceViewRows, ViewBuildError, ViewFilter, ViewInputs};
 use telar_view::doc::{ColumnRole, ScalarColumnRole, SkippedInstance, ViewDoc, ViewMeta};
@@ -817,8 +817,6 @@ pub(super) struct SectionTarget<'a> {
     pub(super) sections: &'a [DisplaySectionSpec],
 }
 
-type SectionStore<'a> = (&'a SqliteTrailStore, &'a ReadSnapshot, &'a Principal, i64);
-
 pub(super) fn evaluate_sections(
     home: &InstallationHome,
     opened: &super::draft::OpenedTrail,
@@ -831,7 +829,6 @@ pub(super) fn evaluate_sections(
     }
     let failed = |message: String| failure(("QUERY_FAILED", message));
     let engine = &opened.engine;
-    let snapshot = engine.read_snapshot(principal);
     let last_at = engine.last_at().map(TimestampMs::as_i64);
     let config_dir = home
         .read_config_dir()
@@ -846,14 +843,14 @@ pub(super) fn evaluate_sections(
         .map_err(|e| failed(e.to_string()))?;
     let views = admit_views_with_installation(&mut transport)?;
     let now_ms = resolve_now(last_at, Now::Live).map_err(failed)?;
-    let sec_store = (engine.store(), &snapshot, principal, now_ms);
+    let reader = SectionReader::new(home, opened, principal, now_ms);
     let mut out: SectionsByCase = BTreeMap::new();
     for target in targets {
         for sec in target.sections {
             if let Some(doc) = eval_one_section(
                 &mut transport,
                 &views,
-                (&home.name, sec_store, now),
+                (&home.name, &reader, now),
                 target.case,
                 sec,
             )? {
@@ -867,7 +864,7 @@ pub(super) fn evaluate_sections(
 fn eval_one_section(
     transport: &mut JsTransport,
     views: &[ViewMeta],
-    (instance, (store, snapshot, principal, now_ms), now): (&str, SectionStore<'_>, TimestampMs),
+    (instance, reader, now): (&str, &SectionReader<'_>, TimestampMs),
     snap: &CaseSnapshot,
     sec: &DisplaySectionSpec,
 ) -> Result<Option<ViewDoc>, Refusal> {
@@ -883,12 +880,7 @@ fn eval_one_section(
         pos_args.push(val);
     }
     let res = run_query_with_select(transport, sec.view.as_str(), &pos_args, |sql, params| {
-        #[cfg(test)]
-        let before = store.handle().query_stats();
-        let rows = select_in_principal_view(store, (sql, params), (principal, snapshot), now_ms);
-        #[cfg(test)]
-        super::case_view_test::note_section_delta(before, store.handle().query_stats());
-        map_selected_rows(rows)
+        map_selected_rows(reader.select((sec.view.as_str(), sql, params)))
     })?;
     let inputs = ViewInputs {
         meta: res.meta,
@@ -1097,27 +1089,21 @@ fn select(
     params: &Map<String, Value>,
 ) -> Result<Vec<Value>, Refusal> {
     let store = open_readonly_store(&context.home).map_err(failure)?;
-    let audit = store
-        .statement_audit(sql, &READ_MODEL_TABLES)
-        .map_err(select_err_to_refusal)?;
-    let slot = prepare_cache_slot(&store, &audit, &context.principal, (view, sql, params));
-    if let Some((ref key, _)) = slot
-        && let Some(cached) = read_cached_rows(&context.home, key)
-    {
-        return Ok(cached.into_iter().map(Value::Object).collect());
-    }
-    let rows = select_with_read_model_for_home(
-        &context.home,
-        &store,
-        (sql, params),
-        Now::Live,
+    map_selected_rows(cached_select(
+        (&context.home, &store),
         &context.principal,
-    )
-    .map_err(select_err_to_refusal)?;
-    if let Some((ref key, head_seq)) = slot {
-        write_cached_rows(&context.home, key, head_seq, &rows);
-    }
-    Ok(rows.into_iter().map(Value::Object).collect())
+        (view, sql, params),
+        None,
+        || {
+            select_with_read_model_for_home(
+                &context.home,
+                &store,
+                (sql, params),
+                Now::Live,
+                &context.principal,
+            )
+        },
+    ))
 }
 
 fn select_err_to_refusal(err: SelectError) -> Refusal {
