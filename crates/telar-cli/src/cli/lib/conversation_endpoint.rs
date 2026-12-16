@@ -531,6 +531,8 @@ impl ConversationEndpoint {
             peer.wire.closing_seat = Some(b.seat.clone());
         }
         self.release_peer(peer);
+        #[cfg(test)]
+        peer.budget.reset();
         clear_peer_non_control_wire(&mut self.decoder, peer);
         peer.discard_non_control_or_cut();
         if !peer.dead
