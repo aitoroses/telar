@@ -144,6 +144,11 @@ impl HostSession {
         self
     }
 
+    #[must_use]
+    pub fn wait_for_finished_turn(&mut self) -> bool {
+        self.turns.wait_for_finished()
+    }
+
     pub(in super::super) fn has_turns(&self) -> bool {
         !self.turns.is_empty()
     }

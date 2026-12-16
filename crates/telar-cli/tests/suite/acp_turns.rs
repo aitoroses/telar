@@ -349,14 +349,14 @@ mod tests {
     fn the_first_pass_after_a_config_save_starts_an_idle_seat_with_the_new_profile() {
         let t = install_build_then_review("acp-long-turn-reload");
         let w = &t.w;
-        let events = home_events(w);
         let mut session = HostSession::open(world_watch_env(w)).unwrap();
         let mut clock = ManualClock::new(TimestampMs::new(1_000));
         run_session_pass(&mut session, &mut clock, 1_000);
         let (build, _) = t.build_hold.accept().unwrap();
         let mut at = 1_000;
         while case_works(w, "c-000002").is_empty() {
-            next_home_change_until(&events, || answered_turn_ended(w, "c-000002"));
+            assert!(session.wait_for_finished_turn());
+            assert!(answered_turn_ended(w, "c-000002"));
             at += 1_000;
             run_session_pass(&mut session, &mut clock, at);
         }
