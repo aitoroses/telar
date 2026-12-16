@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.53.0](https://github.com/aitoroses/telar/compare/v6.52.0...v6.53.0) (2026-12-16)
+
+
+### Features
+
+* **cli:** defer automatic case work through an installation query ([#762](https://github.com/aitoroses/telar/issues/762)) ([c55f370](https://github.com/aitoroses/telar/commit/c55f370f1c3360e50fa94d1f3da7932ef9bc860f))
+* **cli:** stream native conversation history and seat activity with bounded storage ([#759](https://github.com/aitoroses/telar/issues/759)) ([d47e845](https://github.com/aitoroses/telar/commit/d47e845caa369f3f5c2abcf8fa043e8240e2d562)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.52.0](https://github.com/aitoroses/telar/compare/v6.51.0...v6.52.0) (2026-12-15)
 
 
