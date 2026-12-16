@@ -334,23 +334,43 @@ mod tests {
     }
 
     #[test]
-    fn history_lf_boundary_seeded_3000_alias_1048545_to_1048552() {
-        assert_seeded_3000_range(1_048_545, 1_048_552);
+    fn history_lf_boundary_seeded_3000_alias_1048545_to_1048548() {
+        assert_seeded_3000_range(1_048_545, 1_048_548);
     }
 
     #[test]
-    fn history_lf_boundary_seeded_3000_alias_1048553_to_1048560() {
-        assert_seeded_3000_range(1_048_553, 1_048_560);
+    fn history_lf_boundary_seeded_3000_alias_1048549_to_1048552() {
+        assert_seeded_3000_range(1_048_549, 1_048_552);
     }
 
     #[test]
-    fn history_lf_boundary_seeded_3000_alias_1048561_to_1048568() {
-        assert_seeded_3000_range(1_048_561, 1_048_568);
+    fn history_lf_boundary_seeded_3000_alias_1048553_to_1048556() {
+        assert_seeded_3000_range(1_048_553, 1_048_556);
     }
 
     #[test]
-    fn history_lf_boundary_seeded_3000_alias_1048569_to_1048576() {
-        assert_seeded_3000_range(1_048_569, 1_048_576);
+    fn history_lf_boundary_seeded_3000_alias_1048557_to_1048560() {
+        assert_seeded_3000_range(1_048_557, 1_048_560);
+    }
+
+    #[test]
+    fn history_lf_boundary_seeded_3000_alias_1048561_to_1048564() {
+        assert_seeded_3000_range(1_048_561, 1_048_564);
+    }
+
+    #[test]
+    fn history_lf_boundary_seeded_3000_alias_1048565_to_1048568() {
+        assert_seeded_3000_range(1_048_565, 1_048_568);
+    }
+
+    #[test]
+    fn history_lf_boundary_seeded_3000_alias_1048569_to_1048572() {
+        assert_seeded_3000_range(1_048_569, 1_048_572);
+    }
+
+    #[test]
+    fn history_lf_boundary_seeded_3000_alias_1048573_to_1048576() {
+        assert_seeded_3000_range(1_048_573, 1_048_576);
     }
 
     #[test]
@@ -608,9 +628,8 @@ mod tests {
         panic!("varied fragment pull did not finish");
     }
 
-    #[test]
-    fn history_lf_boundary_two_id_full_string_reducer_direct_parity_and_empty_final() {
-        let root = scratch("lf-boundary-direct").unwrap();
+    fn run_two_id_parity_range(label: &str, lo: usize, hi: usize, empty_final_len: Option<usize>) {
+        let root = scratch(label).unwrap();
         let (routes, _) = install_acp_routes(&root);
         let tdir = root.join("t");
         fs::create_dir_all(&tdir).unwrap();
@@ -635,13 +654,31 @@ mod tests {
             "cfg": { "executable": "/bin/echo", "args": [] },
         });
         let world = hist.world_for_test_mut().unwrap();
-        for target in 1_048_573_usize..=1_048_576 {
+        for target in lo..=hi {
             let row = two_id_string_row_of_len(&cwd, target);
             let staged = run_reducer_pass(world, &profile, &cwd, &row, stamp);
             let direct = direct_project(world, &profile, &cwd, &row);
             assert_eq!(staged, direct, "parity mismatch at {target}");
         }
-        let split_row = two_id_string_row_of_len(&cwd, 1_048_576);
-        assert_varied_fragments_and_empty_final(world, &profile, &cwd, &split_row);
+        if let Some(len) = empty_final_len {
+            let split_row = two_id_string_row_of_len(&cwd, len);
+            assert_varied_fragments_and_empty_final(world, &profile, &cwd, &split_row);
+        }
+    }
+
+    #[test]
+    fn history_lf_boundary_two_id_full_string_reducer_direct_parity_1048573_1048574() {
+        run_two_id_parity_range("lf-boundary-direct-a", 1_048_573, 1_048_574, None);
+    }
+
+    #[test]
+    fn history_lf_boundary_two_id_full_string_reducer_direct_parity_1048575_1048576_and_empty_final()
+     {
+        run_two_id_parity_range(
+            "lf-boundary-direct-b",
+            1_048_575,
+            1_048_576,
+            Some(1_048_576),
+        );
     }
 }

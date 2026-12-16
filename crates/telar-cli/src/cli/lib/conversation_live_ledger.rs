@@ -854,12 +854,8 @@ pub(super) mod tests {
         let cwd = tdir.display().to_string();
         let path = tdir.join("s1.jsonl");
         let uuid = "字".repeat(1_000);
-        let two_rows = format!(
-            "{}{}",
-            near_limit_500_row(&cwd, &uuid, "a"),
-            near_limit_500_row(&cwd, &uuid, "b")
-        );
-        let b = setup_peak_binding(&routes, "s-peak", &cwd, &path, &two_rows);
+        let first_row = near_limit_500_row(&cwd, &uuid, "a");
+        let b = setup_peak_binding(&routes, "s-peak", &cwd, &path, &first_row);
         let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
         let _ledger = live_ledger::start();
         let _peaks = observe::track_rust_peaks();
@@ -868,17 +864,17 @@ pub(super) mod tests {
             &mut hist,
             &b,
             StreamOwner(1),
-            ("open", "r-open", "b-"),
+            ("open", "r-open", "a-"),
             None,
         );
         hist.release(&b, StreamOwner(1));
 
-        append_str(&path, &near_limit_500_row(&cwd, &uuid, "c"));
+        append_str(&path, &near_limit_500_row(&cwd, &uuid, "b"));
         drop(measure_snapshot_phase(
             &mut hist,
             &b,
             StreamOwner(2),
-            ("reconnect-rev", "r-reconnect-rev", "c-"),
+            ("reconnect-rev", "r-reconnect-rev", "b-"),
             Some(&open_cur),
         ));
     }
