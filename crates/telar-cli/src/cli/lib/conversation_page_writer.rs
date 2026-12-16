@@ -5,10 +5,11 @@ use super::conversation_budget::observe;
 use super::conversation_endpoint::Page;
 use super::conversation_history_compact::CompactHistoryItem;
 use super::conversation_history_index::{HistoryMetrics, PAGE_BYTES, PageEnd, u64_decimal_len};
+use super::conversation_item_encoder::{ItemEncodeStep, ItemFrameEncoder};
 use super::conversation_json_writer::{JsonWriter, WriteStep};
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
-use super::conversation_wire_frame::{ItemEncodeStep, ItemFrameEncoder, WireFrame};
+use super::conversation_wire_frame::WireFrame;
 use core::mem;
 use core::task::Poll;
 use serde_json::{Value, json};
@@ -653,6 +654,9 @@ impl PageBuilder {
             return AcceptItem::PageReady(self.begin_finish_page(items.len(), budget, metrics));
         };
         let max_item = env.max_body_len(next_u64, end);
+        if budget.encode_rem() == 0 {
+            return AcceptItem::PageReady(PageBuildStep::Pending);
+        }
         let Some(writer) = take_item_encoder(items, self.cur_index, max_item, soft_limit) else {
             return AcceptItem::Impossible;
         };
@@ -806,4 +810,87 @@ pub(super) fn encode_delta(
     #[cfg(not(test))]
     let _ = previous;
     step
+}
+
+#[cfg(test)]
+mod item_credit {
+    use super::super::conversation_history_compact::{
+        CompactHistoryItem, CompactItemId, CompactRole,
+    };
+    use super::{
+        Binding, HistoryMetrics, ItemEncodeStep, ItemFrameEncoder, PageBuildStep, PageBuilder,
+        TurnBudget, observe,
+    };
+    use std::sync::Arc;
+
+    fn item(n: u64) -> CompactHistoryItem {
+        CompactHistoryItem {
+            id: CompactItemId::Full(Arc::from("a\nb")),
+            order: n,
+            revision: u64::MAX,
+            role: CompactRole::User,
+            text: String::from("a\"🐱"),
+        }
+    }
+
+    #[test]
+    fn item_credit_exact_first_stops_before_second_prefix() {
+        let binding = Binding {
+            instance: "inst".into(),
+            surface: "surface".into(),
+            seat: "s-000001".into(),
+            generation: "one".into(),
+        };
+        let mut items = [Arc::new(item(0)), Arc::new(item(1))];
+        let expected = items.iter().map(|i| i.to_value()).collect::<Vec<_>>();
+        let cap = serde_json::to_vec(&expected[0]).unwrap().len();
+        let mut builder = PageBuilder::new(
+            &binding,
+            "req",
+            "epoch",
+            0,
+            items.iter().map(|i| i.text.len()).sum(),
+        );
+        let mut m = HistoryMetrics::default();
+        assert_eq!(
+            builder.ensure_envelope(&mut TurnBudget::fresh(), &mut m),
+            Some(true)
+        );
+        observe::reset();
+        let mut b = TurnBudget::with_caps(0, 0, cap);
+        assert!(matches!(
+            builder.step(&mut items, &mut b, &mut m),
+            PageBuildStep::Pending
+        ));
+        assert_eq!(builder.cur_index, 1);
+        assert_eq!(b.encode_rem(), 0);
+        assert_eq!(builder.body.len(), cap);
+        assert_eq!(observe::seat_bytes("_unscoped").encode, cap);
+        assert_eq!(items[1].text, expected[1]["text"]);
+        assert!(builder.active.is_none());
+        let PageBuildStep::Ready { page, .. } =
+            builder.step(&mut items, &mut TurnBudget::fresh(), &mut m)
+        else {
+            panic!("unfinished page")
+        };
+        assert_eq!(page.decoded_items(), expected);
+    }
+
+    #[test]
+    fn item_credit_rejects_prefix_without_emitting_or_allocating() {
+        let meta = item(0).without_text();
+        let mut m = HistoryMetrics::default();
+        let mut b = TurnBudget::with_caps(0, 0, 256);
+        observe::reset();
+        let info = allocation_counter::measure(|| {
+            let mut writer = ItemFrameEncoder::new(&meta, String::new(), 1, None);
+            assert!(matches!(
+                writer.step(&mut b, &mut m),
+                ItemEncodeStep::Overflow
+            ));
+        });
+        assert_eq!(info.bytes_max, 0);
+        assert_eq!(b.encode_rem(), 256);
+        assert_eq!(observe::seat_bytes("_unscoped").encode, 0);
+    }
 }
