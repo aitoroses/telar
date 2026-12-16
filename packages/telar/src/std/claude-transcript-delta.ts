@@ -35,6 +35,8 @@ export const finishScannedLine = (st: StagedChunk, nextBytePos: number): boolean
   notifyStageRetainedObserver();
   const words = finishDigestWords(st.curDigest);
   const parsed = scanner.finish(st.line + st.lineCount);
+  const ownedBytes = parsed ? parsed.blocks.length * 48 + (parsed.blocks.length > 0 ? 16 : 0) : 0;
+  st.handoffBytes = ownedBytes;
   const nextBudget = Math.max(
     0,
     MAX_STAGED_BYTES - (measureStagedChunkBytes(st) - scanner.retainedBytes()),
@@ -42,11 +44,18 @@ export const finishScannedLine = (st: StagedChunk, nextBytePos: number): boolean
   scanner.reset(nextBytePos, nextBudget);
   st.curDigest = newDigest();
   st.lineCount += 1;
-  if (parsed === null) return false;
-  if (!parsed) return true;
+  if (parsed === null) {
+    st.handoffBytes = 0;
+    return false;
+  }
+  if (!parsed) {
+    st.handoffBytes = 0;
+    return true;
+  }
   const uuidId = parsed.uuid === undefined ? -1 : internStagedStr(st, parsed.uuid, parsed.uuidPos);
   const primaryId =
     parsed.primary === undefined ? -1 : internStagedStr(st, parsed.primary, parsed.primaryPos);
+  st.handoffBytes = 0;
   if (uuidId === undefined || primaryId === undefined) return false;
   st.pendingRows.push({
     line: parsed.line,
@@ -54,26 +63,14 @@ export const finishScannedLine = (st: StagedChunk, nextBytePos: number): boolean
     uuidId,
     primaryId,
     indexed: parsed.indexed,
-    blocks: parsed.blocks.map(
-      (b) =>
-        [
-          b.relIdx,
-          "",
-          b.decodedBytes,
-          {
-            rawStart: b.rawStart,
-            rawLen: b.rawLen,
-            escapedBytes: b.escapedBytes,
-            digest: b.digest,
-          },
-        ] as const,
-    ),
+    blocks: parsed.blocks,
     replayDigest: parsed.blocks.length > 0 ? words : undefined,
     replayFlags: 0,
   });
   scanner.setBudget(
     Math.max(0, MAX_STAGED_BYTES - (measureStagedChunkBytes(st) - scanner.retainedBytes())),
   );
+  notifyStageRetainedObserver();
   return withinStagedBudget(st);
 };
 

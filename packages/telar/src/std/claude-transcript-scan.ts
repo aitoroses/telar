@@ -1,6 +1,12 @@
 import {
+  CtxKind,
+  type Frame,
   IgnoredParents,
   IndexNumber,
+  type PendingBlock,
+  type PendingMsg,
+  RolePath,
+  StrMode,
   isWs,
   isDigit,
   hexVal,
@@ -8,29 +14,22 @@ import {
   mappedEscape,
   escapedLenForCp,
   feedCodePoint,
+  freshBlock,
+  freshMsg,
 } from "./claude-transcript-fields.js";
 import {
   type DigestState,
-  type DigestWords,
   type HashAllowance,
   MAX_CHUNK_KEYS,
   MAX_KEY_BYTES,
   MAX_STAGED_BYTES,
+  type StagedBlock,
   finishDigestWords,
   newDigest,
   notifyDigestObserver,
   notifyStageRetainedObserver,
   utf8ByteLen,
 } from "./claude-transcript-stage.js";
-
-export interface ScannedBlock {
-  readonly relIdx: number;
-  readonly rawStart: number;
-  readonly rawLen: number;
-  readonly decodedBytes: number;
-  readonly escapedBytes: number;
-  readonly digest: DigestWords;
-}
 
 export interface ScannedLine {
   readonly line: number;
@@ -40,95 +39,8 @@ export interface ScannedLine {
   readonly primary: string | undefined;
   readonly primaryPos: number;
   readonly indexed: boolean;
-  readonly blocks: readonly ScannedBlock[];
+  readonly blocks: (StagedBlock | undefined)[];
 }
-
-const CtxKind = {
-  ObjKeyOrEnd: 1,
-  ObjColon: 2,
-  ObjVal: 3,
-  ObjCommaOrEnd: 4,
-  ArrValOrEnd: 5,
-  ArrCommaOrEnd: 6,
-} as const;
-type CtxKind = (typeof CtxKind)[keyof typeof CtxKind];
-
-const StrMode = {
-  Skip: 0,
-  Key: 1,
-  SmallVal: 2,
-  MatchExact: 3,
-  Body: 4,
-} as const;
-type StrMode = (typeof StrMode)[keyof typeof StrMode];
-
-const RolePath = {
-  Root: 0,
-  Message: 1,
-  ContentArr: 2,
-  ContentBlock: 3,
-  Other: 4,
-} as const;
-type RolePath = (typeof RolePath)[keyof typeof RolePath];
-
-interface Frame {
-  kind: CtxKind;
-  path: RolePath;
-  key: string;
-  arrIdx: number;
-}
-
-interface PendingBlock {
-  hasType: boolean;
-  typeIsText: boolean;
-  hasText: boolean;
-  textValid: boolean;
-  rawStart: number;
-  rawLen: number;
-  decodedBytes: number;
-  escapedBytes: number;
-  digest: DigestWords | undefined;
-}
-
-interface PendingMsg {
-  isObj: boolean;
-  role: string | undefined;
-  roleValid: boolean;
-  id: string | undefined;
-  idPos: number;
-  idValid: boolean;
-  model: string | undefined;
-  contentKind: 0 | 1 | 2 | 3;
-  blocks: ScannedBlock[];
-  blockInvalid: boolean;
-  blockOverflow: boolean;
-}
-
-const freshMsg = (): PendingMsg => ({
-  isObj: true,
-  role: undefined,
-  roleValid: true,
-  id: undefined,
-  idPos: 0,
-  idValid: true,
-  model: undefined,
-  contentKind: 0,
-  blocks: [],
-  blockInvalid: false,
-  blockOverflow: false,
-});
-
-const freshBlock = (): PendingBlock => ({
-  hasType: false,
-  typeIsText: false,
-  hasText: false,
-  textValid: true,
-  rawStart: 0,
-  rawLen: 0,
-  decodedBytes: 0,
-  escapedBytes: 0,
-  digest: undefined,
-});
 
 export class LineScanner {
   private readonly session: string;
@@ -238,17 +150,32 @@ export class LineScanner {
   }
 
   retainedBytes(): number {
-    return this.fixedRetainedBytes() + (this.msg ? this.msg.blocks.length * 48 : 0);
+    const blocks = this.msg ? this.msg.blocks.length : 0;
+    return this.fixedRetainedBytes() + blocks * 48 + (blocks > 0 ? 16 : 0);
   }
 
-  private pushScannedBlock(block: ScannedBlock): void {
+  private dropBlocksOnOverflow(): void {
     if (!this.msg || this.msg.blockOverflow) return;
-    const avail = Math.max(0, this.budgetBytes - this.fixedRetainedBytes());
-    const maxBlocks = Math.min(MAX_CHUNK_KEYS, Math.floor(avail / 48));
-    if (this.msg.blocks.length >= maxBlocks) {
-      notifyStageRetainedObserver();
-      this.msg.blockOverflow = true;
-      this.msg.blocks = [];
+    notifyStageRetainedObserver();
+    this.msg.blockOverflow = true;
+    this.msg.blocks = [];
+  }
+
+  private ensureRoomForFixed(extraBytes: number): boolean {
+    if (extraBytes <= 0) return true;
+    if (this.retainedBytes() + extraBytes <= this.budgetBytes) return true;
+    this.dropBlocksOnOverflow();
+    return this.retainedBytes() + extraBytes <= this.budgetBytes;
+  }
+
+  private pushScannedBlock(block: StagedBlock): void {
+    if (!this.msg || this.msg.blockOverflow) return;
+    const nextCount = this.msg.blocks.length + 1;
+    if (
+      nextCount > MAX_CHUNK_KEYS ||
+      this.fixedRetainedBytes() + nextCount * 48 + 16 > this.budgetBytes
+    ) {
+      this.dropBlocksOnOverflow();
       return;
     }
     this.msg.blocks.push(block);
@@ -344,11 +271,13 @@ export class LineScanner {
       return end;
     }
     if (!this.strOverflow) {
-      if (this.strBufBytes + n <= this.strBufCap) {
+      if (this.strBufBytes + n <= this.strBufCap && this.ensureRoomForFixed(n)) {
         this.strBuf += piece.slice(start, end);
         this.strBufBytes += n;
       } else {
         this.strOverflow = true;
+        this.strBuf = "";
+        this.strBufBytes = 0;
       }
     }
     this.bytePos += n;
@@ -379,9 +308,9 @@ export class LineScanner {
     const msg = this.msg;
     if (!msg || !msg.isObj || !msg.roleValid || msg.role !== role) return null;
     const primary = role === "assistant" ? msg.id : undefined;
+    if (this.hiddenMask !== 0 || msg.model === "<synthetic>") return undefined;
     if ((role === "assistant" && !msg.idValid) || this.uuidInvalid || this.apiBlockInvalid)
       return null;
-    if (this.hiddenMask !== 0 || msg.model === "<synthetic>") return undefined;
     if ((msg.contentKind !== 1 && msg.contentKind !== 2) || msg.blockInvalid || msg.blockOverflow)
       return null;
     const base = this.apiBlockIndex ?? 0;
@@ -390,7 +319,9 @@ export class LineScanner {
     if (base !== 0) {
       for (let i = 0; i < blocks.length; i += 1) {
         const b = blocks[i];
-        if (b) blocks[i] = { ...b, relIdx: base + b.relIdx };
+        if (b)
+          blocks[i] =
+            b[3] !== undefined ? [base + b[0], b[1], b[2], b[3]] : [base + b[0], b[1], b[2]];
       }
     }
     if (blocks.length > 0 && this.uuid === undefined && primary === undefined) return null;
@@ -540,6 +471,7 @@ export class LineScanner {
       return RolePath.Message;
     }
     if (top.path === RolePath.ContentArr) {
+      this.ensureRoomForFixed(48);
       this.curBlock = freshBlock();
       return RolePath.ContentBlock;
     }
@@ -602,6 +534,7 @@ export class LineScanner {
       top.key = "";
       return;
     }
+    this.ensureRoomForFixed(32);
     this.stack.push({ kind, path, key: "", arrIdx: 0 });
   }
 
@@ -626,14 +559,17 @@ export class LineScanner {
         } else if (b.decodedBytes > 0) {
           const parent = this.stack[this.stack.length - 1];
           const relIdx = parent ? parent.arrIdx : 0;
-          this.pushScannedBlock({
+          this.pushScannedBlock([
             relIdx,
-            rawStart: b.rawStart,
-            rawLen: b.rawLen,
-            decodedBytes: b.decodedBytes,
-            escapedBytes: b.escapedBytes,
-            digest: b.digest,
-          });
+            "",
+            b.decodedBytes,
+            {
+              rawStart: b.rawStart,
+              rawLen: b.rawLen,
+              escapedBytes: b.escapedBytes,
+              digest: b.digest,
+            },
+          ]);
         }
       }
     }
@@ -803,12 +739,15 @@ export class LineScanner {
     }
     if (!this.strOverflow) {
       const ch = String.fromCodePoint(cp);
-      const nextBytes = this.strBufBytes + utf8ByteLen(ch);
-      if (nextBytes <= this.strBufCap) {
+      const add = utf8ByteLen(ch);
+      const nextBytes = this.strBufBytes + add;
+      if (nextBytes <= this.strBufCap && this.ensureRoomForFixed(add)) {
         this.strBufBytes = nextBytes;
         this.strBuf += ch;
       } else {
         this.strOverflow = true;
+        this.strBuf = "";
+        this.strBufBytes = 0;
       }
     }
     return true;
@@ -818,8 +757,11 @@ export class LineScanner {
     const top = this.stack[this.stack.length - 1];
     if (!top) return false;
     const bad = this.strOverflow || this.strLoneSurrogate;
+    const buf = this.strBuf;
+    this.strBuf = "";
+    this.strBufBytes = 0;
     if (this.strMode === StrMode.Key) {
-      top.key = bad ? "" : this.strBuf;
+      top.key = bad ? "" : buf;
       top.kind = CtxKind.ObjColon;
       return true;
     }
@@ -836,12 +778,12 @@ export class LineScanner {
           this.strLoneSurrogate ||
           !(this.strTargetMatch && this.strTargetPos === this.strTarget.length);
       } else if (top.key === "type") {
-        this.topType = bad ? undefined : this.strBuf;
+        this.topType = bad ? undefined : buf;
       } else if (top.key === "uuid") {
         if (bad) this.uuidInvalid = true;
         else {
           this.uuidInvalid = false;
-          this.uuid = this.strBuf.trim() ? this.strBuf : undefined;
+          this.uuid = buf.trim() ? buf : undefined;
           this.uuidPos = rawStart;
         }
       }
@@ -850,28 +792,31 @@ export class LineScanner {
     if (top.path === RolePath.Message && this.msg) {
       if (top.key === "role") {
         this.msg.roleValid = !bad;
-        this.msg.role = bad ? undefined : this.strBuf;
+        this.msg.role = bad ? undefined : buf;
       } else if (top.key === "id") {
         if (bad) this.msg.idValid = false;
         else {
           this.msg.idValid = true;
-          this.msg.id = this.strBuf.trim() ? this.strBuf : undefined;
+          this.msg.id = buf.trim() ? buf : undefined;
           this.msg.idPos = rawStart;
         }
       } else if (top.key === "model") {
-        this.msg.model = bad ? undefined : this.strBuf;
+        this.msg.model = bad ? undefined : buf;
       } else if (top.key === "content" && this.strMode === StrMode.Body) {
         if (this.strLoneSurrogate) {
           this.msg.blockInvalid = true;
         } else if (this.bodyDecoded > 0) {
-          this.pushScannedBlock({
-            relIdx: 0,
-            rawStart,
-            rawLen,
-            decodedBytes: this.bodyDecoded,
-            escapedBytes: this.bodyEscaped,
-            digest: finishDigestWords(this.bodyDigest),
-          });
+          this.pushScannedBlock([
+            0,
+            "",
+            this.bodyDecoded,
+            {
+              rawStart,
+              rawLen,
+              escapedBytes: this.bodyEscaped,
+              digest: finishDigestWords(this.bodyDigest),
+            },
+          ]);
         }
       }
       return true;
@@ -879,7 +824,7 @@ export class LineScanner {
     if (top.path === RolePath.ContentBlock && this.curBlock) {
       if (top.key === "type") {
         this.curBlock.hasType = true;
-        this.curBlock.typeIsText = !bad && this.strBuf === "text";
+        this.curBlock.typeIsText = !bad && buf === "text";
       } else if (top.key === "text" && this.strMode === StrMode.Body) {
         this.curBlock.hasText = true;
         this.curBlock.textValid = !this.strLoneSurrogate;

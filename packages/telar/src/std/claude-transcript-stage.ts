@@ -64,13 +64,15 @@ export interface ParsedVisibleRow {
 export const REPLAY_SEEN = 1;
 export const REPLAY_DELTA = 2;
 
+export type StagedBlock = readonly [number, string, number, BlockSpan?];
+
 export interface StagedParsedRow {
   readonly line: number;
   readonly role: "user" | "assistant";
   readonly uuidId: number;
   readonly primaryId: number;
   readonly indexed: boolean;
-  readonly blocks: (readonly [number, string, number, BlockSpan?] | undefined)[];
+  readonly blocks: (StagedBlock | undefined)[];
   replayDigest: DigestWords | undefined;
   replayFlags: number;
 }
@@ -265,7 +267,8 @@ export const notifyDigestObserver = (bytes: number): void => {
 };
 
 export const measureStagedChunkBytes = (st: StagedChunk): number => {
-  let bytes = st.curLineBytes + st.strPoolBytes + (st.scanner?.retainedBytes() ?? 0);
+  let bytes =
+    st.curLineBytes + st.strPoolBytes + st.handoffBytes + (st.scanner?.retainedBytes() ?? 0);
   for (const r of st.parsed ?? st.pendingRows) {
     if (r.replayDigest !== undefined) bytes += 16;
     for (const blk of r.blocks) {
@@ -413,6 +416,7 @@ export interface StagedChunk {
   readonly line: number;
   rangeMode: boolean;
   scanner: LineScanner | undefined;
+  handoffBytes: number;
   totalBytes: number;
   curLine: string;
   curLineBytes: number;
@@ -554,6 +558,7 @@ export const createStagedChunk = (
     line,
     rangeMode: false,
     scanner: undefined,
+    handoffBytes: 0,
     totalBytes: 0,
     curLine: "",
     curLineBytes: 0,

@@ -1,6 +1,8 @@
 import {
   type DigestState,
+  type DigestWords,
   type HashAllowance,
+  type StagedBlock,
   updateDigestUnit,
 } from "./claude-transcript-stage.js";
 
@@ -120,3 +122,90 @@ export class IgnoredParents {
     return (byte & (1 << (this.depth & 7))) !== 0;
   }
 }
+
+export const CtxKind = {
+  ObjKeyOrEnd: 1,
+  ObjColon: 2,
+  ObjVal: 3,
+  ObjCommaOrEnd: 4,
+  ArrValOrEnd: 5,
+  ArrCommaOrEnd: 6,
+} as const;
+export type CtxKind = (typeof CtxKind)[keyof typeof CtxKind];
+
+export const StrMode = {
+  Skip: 0,
+  Key: 1,
+  SmallVal: 2,
+  MatchExact: 3,
+  Body: 4,
+} as const;
+export type StrMode = (typeof StrMode)[keyof typeof StrMode];
+
+export const RolePath = {
+  Root: 0,
+  Message: 1,
+  ContentArr: 2,
+  ContentBlock: 3,
+  Other: 4,
+} as const;
+export type RolePath = (typeof RolePath)[keyof typeof RolePath];
+
+export interface Frame {
+  kind: CtxKind;
+  path: RolePath;
+  key: string;
+  arrIdx: number;
+}
+
+export interface PendingBlock {
+  hasType: boolean;
+  typeIsText: boolean;
+  hasText: boolean;
+  textValid: boolean;
+  rawStart: number;
+  rawLen: number;
+  decodedBytes: number;
+  escapedBytes: number;
+  digest: DigestWords | undefined;
+}
+
+export interface PendingMsg {
+  isObj: boolean;
+  role: string | undefined;
+  roleValid: boolean;
+  id: string | undefined;
+  idPos: number;
+  idValid: boolean;
+  model: string | undefined;
+  contentKind: 0 | 1 | 2 | 3;
+  blocks: (StagedBlock | undefined)[];
+  blockInvalid: boolean;
+  blockOverflow: boolean;
+}
+
+export const freshMsg = (): PendingMsg => ({
+  isObj: true,
+  role: undefined,
+  roleValid: true,
+  id: undefined,
+  idPos: 0,
+  idValid: true,
+  model: undefined,
+  contentKind: 0,
+  blocks: [],
+  blockInvalid: false,
+  blockOverflow: false,
+});
+
+export const freshBlock = (): PendingBlock => ({
+  hasType: false,
+  typeIsText: false,
+  hasText: false,
+  textValid: true,
+  rawStart: 0,
+  rawLen: 0,
+  decodedBytes: 0,
+  escapedBytes: 0,
+  digest: undefined,
+});
