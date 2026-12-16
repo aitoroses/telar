@@ -170,7 +170,7 @@ impl Membership {
                 String::from("observer snapshot changed under policy protection"),
             )));
         }
-        verify_seats_match_both_ways(&self.seats, &current.seats)
+        verify_seats_match_both_ways(&self.seats, &current.seats, &self.guarded_seats)
     }
 
     pub(super) fn verify_dispositions_subset(&self, current: &Self) -> Result<(), PolicyOutcome> {
@@ -188,8 +188,12 @@ impl Membership {
 fn verify_seats_match_both_ways(
     expected: &BTreeMap<SeatId, SeatEntry>,
     current: &BTreeMap<SeatId, SeatEntry>,
+    guarded: &BTreeSet<SeatId>,
 ) -> Result<(), PolicyOutcome> {
     for (sid, exp_entry) in expected {
+        if guarded.contains(sid) {
+            continue;
+        }
         match current.get(sid) {
             Some(cur_entry) if cur_entry == exp_entry => {}
             Some(_) => {
