@@ -520,6 +520,7 @@ mod tests {
                 &format!("{}\n", user_line("sess-1", cwd, &format!("e-{i}"), "hi")),
             );
         }
+        hist.inject_dirty_for_test(b1);
         assert_eq!(
             drain_changes_bounded(hist, b1, StreamOwner(10), 64).len(),
             128
@@ -578,7 +579,7 @@ mod tests {
         .unwrap();
         route_seat(routes, (SEAT1, "gen-e1", "sess-1"), (&cwd, &file1));
         route_seat(routes, (SEAT2, "gen-e2", "sess-2"), (&cwd, &file2));
-        let mut hist = NativeHistory::new(Arc::clone(routes));
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(routes));
         let (b1, b2) = (binding_for(SEAT1, "gen-e1"), binding_for(SEAT2, "gen-e2"));
         let long_req = "r".repeat(65_536);
         let (s2_first, p1) = open_interleaved_expect_s2_first(
@@ -676,7 +677,7 @@ mod tests {
         .unwrap();
         route_seat(routes, (SEAT1, "gen-s1", "sess-1"), (&cwd, &file1));
         route_seat(routes, (SEAT2, "gen-s2", "sess-2"), (&cwd, &file2));
-        let mut hist = NativeHistory::new(Arc::clone(routes));
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(routes));
         let b1 = binding_for(SEAT1, "gen-s1");
         let (p0, _) = drive_open_all(&mut hist, &b1, StreamOwner(1), "r-0", None);
         for i in 1..=5_usize {
@@ -684,6 +685,7 @@ mod tests {
                 &file1,
                 &format!("{}\n", user_line("sess-1", &cwd, &format!("u-{i}"), big)),
             );
+            hist.inject_dirty_for_test(&b1);
             assert_eq!(
                 drain_changes_bounded(&mut hist, &b1, StreamOwner(1), 16).len(),
                 1
