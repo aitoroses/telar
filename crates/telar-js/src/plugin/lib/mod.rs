@@ -1,4 +1,5 @@
 mod bounded_json;
+mod digest;
 pub use self::bounded_json::BoundedProduction;
 
 use crate::config::ModuleSource;
@@ -667,6 +668,7 @@ fn pure_context(runtime: &Runtime) -> Result<Context, JsError> {
         Context::custom::<PureIntrinsics>(runtime).map_err(|error| runtime_error(&error))?;
     context.with(|ctx| strip_host_globals(&ctx))?;
     context.with(|ctx| install_zone_offset(&ctx))?;
+    context.with(|ctx| digest::install(&ctx))?;
     Ok(context)
 }
 

@@ -16,6 +16,7 @@ import {
   MAX_CHUNK_KEYS,
   MAX_KEY_BYTES,
   MAX_STAGED_BYTES,
+  digestRange,
   finishDigestWords,
   newDigest,
   notifyDigestObserver,
@@ -303,22 +304,7 @@ export class LineScanner {
     }
     if (this.strMode === StrMode.Body) {
       const take = n <= allow.remaining ? n : allow.remaining;
-      const d = this.bodyDigest;
-      let { h1, h2, h3, h4, len } = d;
-      const stop = start + take;
-      for (let k = start; k < stop; k += 1) {
-        const c = piece.charCodeAt(k);
-        h1 = Math.imul(h1 ^ c, 0x01000193);
-        h2 = Math.imul(h2 ^ (c + len), 0x85ebca6b);
-        h3 = Math.imul(h3 ^ (c ^ (len << 5)), 0xc2b2ae35);
-        h4 = Math.imul((h4 + c) ^ (h1 >>> 13), 0x27d4eb2d);
-        len += 1;
-      }
-      d.h1 = h1;
-      d.h2 = h2;
-      d.h3 = h3;
-      d.h4 = h4;
-      d.len = len;
+      digestRange(this.bodyDigest, piece, start, start + take);
       allow.remaining -= take;
       allow.used += take;
       this.bodyDecoded += take;
