@@ -247,8 +247,9 @@ export const call = demo.call;
     }
 
     fn assert_show_sections(root: &Path, small_doc: &Value) {
+        use ShowMode::{Compact, Full};
         let seat = Some("sec-open/s-000001");
-        for mode in [ShowMode::Compact, ShowMode::Full] {
+        for (mode, misses) in [(Compact, 4 * 4), (Full, 0), (Compact, 0)] {
             let cmd = ShowArgs::Show {
                 seat: None,
                 fields: vec![],
@@ -264,6 +265,7 @@ export const call = demo.call;
             assert_eq!(counts.trail_opens, 1);
             assert_eq!(counts.checkpoint_restores, 1);
             assert_eq!(counts.facts_replayed, 0);
+            assert_eq!(counts.section_stats.len(), misses);
         }
     }
 
@@ -278,7 +280,8 @@ export const call = demo.call;
             run_counted_case(&large_root, Some("sec-open/s-000001"), "c-000001");
 
         assert_show_sections(&small_root, &small_doc);
-        let (host_doc, _) = run_counted_case(&small_root, None, "c-000001");
+        let (host_doc, host) = run_counted_case(&small_root, None, "c-000001");
+        assert_eq!(host.section_stats.len(), 4);
         assert_eq!(small_doc["sections"], host_doc["sections"]);
         assert_eq!(small_doc["sections"][0]["rows"][0]["total"], json!(5));
         assert_eq!(large_doc["sections"][0]["rows"][0]["total"], json!(100));
@@ -294,18 +297,11 @@ export const call = demo.call;
         assert_eq!((small_c.trail_opens, large_c.trail_opens), (1, 1));
         assert_eq!((small_c.facts_replayed, large_c.facts_replayed), (0, 0));
         assert_eq!((small_c.case_rows, large_c.case_rows), (1, 1));
-        assert_eq!(
-            (small_c.section_stats.len(), large_c.section_stats.len()),
-            (4, 4)
-        );
-        assert_eq!(
-            small_doc["sections"][3]["rows"].as_array().unwrap().len(),
-            2
-        );
-        assert_eq!(
-            small_doc["sections"][3]["rows"][1]["kind"],
-            json!("sentinel")
-        );
+        assert_eq!(small_c.section_stats.len(), 4);
+        assert_eq!(large_c.section_stats.len(), 4);
+        let union = small_doc["sections"][3]["rows"].as_array().unwrap();
+        assert_eq!(union.len(), 2);
+        assert_eq!(union[1]["kind"], json!("sentinel"));
 
         for idx in [1, 2] {
             let (s_vm, s_scan) = small_c.section_stats[idx];

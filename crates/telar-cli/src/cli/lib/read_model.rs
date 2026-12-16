@@ -1,8 +1,11 @@
+use super::draft::OpenedTrail;
 use super::draft::{TrailMode, live_clock, open_trail_from};
 use super::home::InstallationHome;
 use super::plugins::InstallationSource;
+use super::query_cache::{CacheQuery, cached_select};
 use super::{default_evaluators, default_validators};
 use serde_json::{Map, Value};
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use telar_core::case::{Engine, ReadSnapshot, replay_view_from_store_with};
 use telar_core::protocol::ViewKind;
@@ -20,6 +23,58 @@ use telar_store::sqlite::{
 pub(super) enum Now {
     Live,
     LastFact,
+}
+
+pub(super) struct SectionReader<'a> {
+    home: &'a InstallationHome,
+    opened: &'a OpenedTrail,
+    principal: &'a Principal,
+    now_ms: i64,
+    snapshot: OnceCell<ReadSnapshot>,
+}
+
+impl<'a> SectionReader<'a> {
+    pub(super) const fn new(
+        home: &'a InstallationHome,
+        opened: &'a OpenedTrail,
+        principal: &'a Principal,
+        now_ms: i64,
+    ) -> Self {
+        Self {
+            home,
+            opened,
+            principal,
+            now_ms,
+            snapshot: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn select(&self, query: CacheQuery<'_>) -> Result<Vec<SelectedRow>, SelectError> {
+        let engine = &self.opened.engine;
+        let store = engine.store();
+        cached_select(
+            (self.home, store),
+            self.principal,
+            query,
+            Some(engine.last_seq()),
+            || {
+                let snapshot = self
+                    .snapshot
+                    .get_or_init(|| engine.read_snapshot(self.principal));
+                #[cfg(test)]
+                let before = store.handle().query_stats();
+                let rows = select_in_principal_view(
+                    store,
+                    (query.1, query.2),
+                    (self.principal, snapshot),
+                    self.now_ms,
+                );
+                #[cfg(test)]
+                super::case_view_test::note_section_delta(before, store.handle().query_stats());
+                rows
+            },
+        )
+    }
 }
 
 pub(super) fn select_many_installation(
