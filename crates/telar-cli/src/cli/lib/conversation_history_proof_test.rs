@@ -1,4 +1,7 @@
 #[cfg(test)]
+#[path = "conversation_cut_test.rs"]
+mod cut;
+#[cfg(test)]
 #[path = "conversation_history_proof_rows.rs"]
 mod rows;
 #[cfg(test)]
@@ -46,7 +49,7 @@ mod tests {
         );
     }
 
-    fn binding_for(seat: &str, gen_str: &str) -> Binding {
+    pub(super) fn binding_for(seat: &str, gen_str: &str) -> Binding {
         Binding {
             instance: String::from("acme"),
             surface: String::from(CHAT),
@@ -55,7 +58,7 @@ mod tests {
         }
     }
 
-    fn drain_open_page(
+    pub(super) fn drain_open_page(
         hist: &mut NativeHistory,
         b: &Binding,
         owner: StreamOwner,
@@ -257,7 +260,7 @@ mod tests {
         }
     }
 
-    fn write_scaling_fixture(root: &Path, rows: usize) -> (Routes, String, PathBuf, usize) {
+    pub(super) fn scale_rows(root: &Path, rows: usize) -> (Routes, String, PathBuf, usize) {
         let routes = install_acp_routes(root);
         let tdir = root.join("tr");
         fs::create_dir_all(&tdir).unwrap();
@@ -274,20 +277,14 @@ mod tests {
             content.push('\n');
         }
         fs::write(&path, &content).unwrap();
-        set_test_route(
-            &routes,
-            SEAT1,
-            "gen-1",
-            "s1",
-            (&cwd, &cwd, &path.display().to_string()),
-        );
+        route_seat(&routes, (SEAT1, "gen-1", "s1"), (&cwd, &path));
         (routes, cwd, path, content.len())
     }
 
     fn measure_scaling_run(rows: usize, hidden_tail: usize) -> ScalingReport {
         let tag = format!("prf-scale-{rows}-{hidden_tail}");
         let root = scratch(&tag).unwrap();
-        let (routes, cwd, path, input_bytes) = write_scaling_fixture(&root, rows);
+        let (routes, cwd, path, input_bytes) = scale_rows(&root, rows);
         let mut hist = NativeHistory::new(Arc::clone(&routes));
         let b = binding_for(SEAT1, "gen-1");
         let mut page = drain_open_page(&mut hist, &b, StreamOwner(1), "r-1", None);
@@ -483,7 +480,7 @@ mod tests {
     #[test]
     fn proof_bounded_work_bursts_chunked_verify_lazy_paging_and_second_seat() {
         let root = scratch("prf-chunk-ver").unwrap();
-        let (routes, cwd, path, _in_bytes) = write_scaling_fixture(&root, 8_192);
+        let (routes, cwd, path, _in_bytes) = scale_rows(&root, 8_192);
         let p2 = root.join("tr/s2.jsonl");
         fs::write(&p2, format!("{}\n", user_row("s2", &cwd, "u-s2", "seat-2"))).unwrap();
         set_test_route(
@@ -725,7 +722,7 @@ mod tests {
         verify_aborted_focuses_free_immediately(&mut hist, &b1, &p1, &cwd);
 
         let root2 = scratch("prf-ack-chunk").unwrap();
-        let (routes2, cwd2, p_big, _) = write_scaling_fixture(&root2, 2_048);
+        let (routes2, cwd2, p_big, _) = scale_rows(&root2, 2_048);
         let p2 = root2.join("tr/s2.jsonl");
         fs::write(&p2, format!("{}\n", user_row("s2", &cwd2, "u-s2", "s2"))).unwrap();
         set_test_route(
@@ -785,11 +782,8 @@ mod tests {
             format!("{}\n", user_row("s1", &cwd, "u-long", &"x".repeat(300_000))),
         )
         .unwrap();
-        fs::write(
-            &p2,
-            format!("{}\n", user_row("s2", &cwd, "u-short", "fast")),
-        )
-        .unwrap();
+        let sibling = user_row("s2", &cwd, "u-short", "fast");
+        fs::write(&p2, format!("{sibling}\n")).unwrap();
         route_seat(&routes, (SEAT1, "gen-1", "s1"), (&cwd, &p1));
         route_seat(&routes, (SEAT2, "gen-2", "s2"), (&cwd, &p2));
         let mut hist = NativeHistory::new(Arc::clone(&routes));
@@ -806,6 +800,7 @@ mod tests {
             hist.page(&b2, StreamOwner(2), ("r-2", None), &mut tb()),
             Paged::Ready(_)
         ));
+        hist.inject_dirty_for_test(&b1);
         let mut page = None;
         for _ in 0..8 {
             let (mb, _) = hist.metrics_snapshot();
@@ -822,6 +817,10 @@ mod tests {
         let items = page.expect("300k page").decoded_items();
         let (m3, _) = hist.metrics_snapshot();
         assert!(m3.read_bytes < 310_000 && items.len() == 1);
+        assert_eq!(
+            hist.revalidate_before_send(&b1, StreamOwner(1), None, &mut tb()),
+            WitnessStatus::Pending
+        );
         assert_eq!(items[0]["text"].as_str().unwrap().len(), 300_000);
         assert_single_turn_250k(&routes, &mut hist, &tdir, &cwd);
     }

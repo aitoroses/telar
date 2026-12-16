@@ -217,6 +217,12 @@ enum ItemWrite {
     Owner,
     Body,
 }
+#[cfg(test)]
+use core::cell::Cell;
+#[cfg(test)]
+thread_local! {
+    pub(super) static FORCE_COMMIT_YIELD: Cell<Option<usize>> = const { Cell::new(None) };
+}
 #[derive(Default)]
 pub(super) struct CommitCursor {
     preflight: Preflight,
@@ -627,6 +633,11 @@ impl HistoryIndex {
             let _ = self.packed.upsert_item(view, anchor, item)?;
             cursor.write = ItemWrite::Anchor;
             cursor.item = cursor.item.saturating_add(1);
+            #[cfg(test)]
+            if FORCE_COMMIT_YIELD.get() == Some(self.packed.items.len()) {
+                FORCE_COMMIT_YIELD.set(None);
+                return Err(SourceErr::Budget);
+            }
             if self.packed.items.len() > prev_len {
                 self.meta_bytes = self
                     .meta_bytes

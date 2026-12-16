@@ -82,7 +82,7 @@ pub(super) fn reconcile_open_stamp(
     metrics: &mut HistoryMetrics,
 ) -> StampCheck {
     let prev = s.validated_stamp;
-    let woke = o.pending_reduce.is_some() && s.take_dirty();
+    let woke = s.index.dirty && o.pending_reduce.is_some() && s.take_dirty();
     let st = if woke && o.verify.is_none() && s.at.stamp().is_some_and(|c| c == s.validated_stamp) {
         o.deferred = None;
         o.pending_reduce = None;
