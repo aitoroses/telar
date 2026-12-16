@@ -147,6 +147,8 @@ pub(super) struct PendingInbound {
 }
 
 pub(super) struct PendingOffer {
+    #[cfg(test)]
+    lease: Option<super::conversation_delivery::handoff::FrameLease>,
     pub(super) job: FrameEncodeJob,
     pub(super) op_id: u64,
     pub(super) request: String,
@@ -166,6 +168,7 @@ pub(super) struct PendingFocusLead {
 
 #[derive(Default)]
 pub(super) struct PeerWireState {
+    pub(super) drain_before_next: bool,
     pub(super) owner_id: u64,
     pub(super) inbound: Option<PendingInbound>,
     pub(super) control: VecDeque<FrameEncodeJob>,
@@ -569,7 +572,7 @@ pub(super) fn step_pending_control(ep: &mut ConversationEndpoint, peer: &mut Pee
                 break;
             }
             ValidateStep::Ok(line) => {
-                let _ = peer.queue_control(&line);
+                let _ = peer.queue_control(line);
             }
             ValidateStep::Err(_) => {}
         }
@@ -619,7 +622,7 @@ pub(super) fn step_pending_activities(ep: &mut ConversationEndpoint, peer: &mut 
                 break;
             }
             ValidateStep::Ok(line) => {
-                let _ = peer.queue_owned(&line, tag);
+                let _ = peer.queue_owned(line, tag);
             }
             ValidateStep::Err(_) => {}
         }
@@ -642,6 +645,7 @@ pub(super) fn queue_offer_frame(
         return 0;
     };
     let id = ep.decoder.next_id();
+    peer.wire.drain_before_next = page.encoded_line.is_some() && !page.complete;
     let job = if let Some(pre) = page.encoded_line {
         FrameEncodeJob::from_pre_encoded(id, binding, pre)
     } else {
@@ -658,6 +662,8 @@ pub(super) fn queue_offer_frame(
         job
     };
     peer.wire.offer = Some(Box::new(PendingOffer {
+        #[cfg(test)]
+        lease: page.lease,
         job,
         op_id,
         request: request.to_owned(),
@@ -687,6 +693,10 @@ pub(super) fn step_pending_offer(
         ep.gap(peer, &offer.request);
         return 1;
     }
+    #[cfg(test)]
+    if let (Some(lease), FrameEncodeJob::Validating(job)) = (&offer.lease, &offer.job) {
+        lease.validating(&job.line);
+    }
     match ep
         .decoder
         .step_encode(peer.wire.owner_id, &mut offer.job, &mut peer.budget)
@@ -698,7 +708,11 @@ pub(super) fn step_pending_offer(
             ep.gap(peer, &offer.request);
         }
         ValidateStep::Ok(line) => {
-            finish_validated_offer(ep, peer, &offer, &line);
+            let finish = || finish_validated_offer(ep, peer, &mut offer, line);
+            #[cfg(test)]
+            super::conversation_live_ledger::live_ledger::measure_loop_alloc(finish);
+            #[cfg(not(test))]
+            finish();
         }
     }
     1
@@ -707,8 +721,8 @@ pub(super) fn step_pending_offer(
 fn finish_validated_offer(
     ep: &mut ConversationEndpoint,
     peer: &mut Peer,
-    offer: &PendingOffer,
-    line: &str,
+    offer: &mut PendingOffer,
+    line: String,
 ) {
     if !ep.peer_authorized(peer) {
         peer.clear_out();
@@ -732,10 +746,14 @@ fn finish_validated_offer(
         }
         None
     };
+    #[cfg(test)]
+    if let Some(lease) = offer.lease.take() {
+        lease.queued(peer);
+    }
     apply_offered_page(
         peer,
         (offer.op_id, &offer.request, offer.kind),
-        offer.cursor.clone(),
+        mem::take(&mut offer.cursor),
         end,
         offer.deadline,
     );
@@ -822,7 +840,7 @@ pub(super) fn step_ready_upsert_wire(
     let Some(tag) = peer.client_frame_tag(None, None, WitnessMode::Check) else {
         return (UpsertQueueOutcome::Deferred, 0);
     };
-    let _ = peer.queue_owned(&line, tag);
+    let _ = peer.queue_owned(line, tag);
     #[cfg(test)]
     observe::record_live_upsert_queued(len);
     (UpsertQueueOutcome::Queued, len)
@@ -937,7 +955,7 @@ pub(super) fn step_pending_focus_lead(ep: &mut ConversationEndpoint, peer: &mut 
         }
         ValidateStep::Err(_) => 1,
         ValidateStep::Ok(line) => {
-            if peer.queue_owned(&line, lead.tag) {
+            if peer.queue_owned(line, lead.tag) {
                 let _ = queue_offer_frame(
                     ep,
                     peer,

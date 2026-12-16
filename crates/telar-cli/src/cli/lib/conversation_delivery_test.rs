@@ -286,6 +286,7 @@ mod tests {
                 ],
                 complete: true,
                 encoded_line: None,
+                lease: None,
             })
         }
 
@@ -297,6 +298,7 @@ mod tests {
                 ],
                 complete: true,
                 encoded_line: None,
+                lease: None,
             })
         }
 

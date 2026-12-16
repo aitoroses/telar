@@ -21,6 +21,7 @@ pub(super) mod live_ledger {
         StreamPending,
         StreamIndex,
         PageWriter,
+        Outbound,
         LoopAlloc,
     }
 
@@ -81,6 +82,7 @@ pub(super) mod live_ledger {
                 OwnerTag::StreamPending,
                 OwnerTag::StreamIndex,
                 OwnerTag::PageWriter,
+                OwnerTag::Outbound,
                 OwnerTag::LoopAlloc,
             ];
             let combined = self.sum_tags(&all);
@@ -205,12 +207,15 @@ pub(super) mod live_ledger {
     }
 
     pub(in super::super) fn set_page_writer_bytes(bytes: usize) {
+        set_total(OwnerTag::PageWriter, bytes);
+    }
+
+    pub(in super::super) fn set_total(tag: OwnerTag, bytes: usize) {
         if !is_active() {
             return;
         }
         LEDGER.with(|l| {
-            l.borrow_mut()
-                .replace_owner(OwnerTag::PageWriter, BTreeMap::new(), bytes);
+            l.borrow_mut().replace_owner(tag, BTreeMap::new(), bytes);
         });
     }
 
@@ -282,7 +287,7 @@ pub(super) mod live_ledger {
         }
         for b in items.iter().flatten() {
             record_str(&mut map, b.id.anchor_arc());
-            record_str(&mut map, &b.text);
+            map.insert(b.text.as_ptr().addr(), b.text_bytes);
             fixed = fixed.saturating_add(32);
         }
         LEDGER.with(|l| {
@@ -450,7 +455,7 @@ pub(super) mod live_ledger {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::conversation_auth::Binding;
     use super::super::conversation_budget::{TurnBudget, observe};
     use super::super::conversation_endpoint::{Paged, SnapshotSource};
@@ -468,7 +473,7 @@ mod tests {
     const CHAT: &str = "acme/surface/chat/1";
     const SESS: &str = "s-peak";
 
-    fn near_limit_500_row(cwd: &str, uuid: &str, tag: &str) -> String {
+    pub(in super::super) fn near_limit_500_row(cwd: &str, uuid: &str, tag: &str) -> String {
         sized_row(cwd, uuid, tag, [2020, 2020])
     }
 

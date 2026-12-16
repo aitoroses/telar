@@ -314,6 +314,7 @@ export interface RuntimePlugin<
           readonly revision: number;
           readonly role: ConversationItem["role"];
           readonly text: string;
+          readonly textBytes?: number | undefined;
           readonly complete: boolean;
         }[];
       }
@@ -709,11 +710,11 @@ const readPullChunks = (raw: unknown) => {
         ? c["anchorPrefix"]
         : undefined;
     const anchorIdx = readOptHandle(c, "anchorIdx");
-    const slot = readOptCount(c, "slot");
+    const counts = readOptCounts(c, ["slot", "textBytes"]);
     if (
       (anchorPrefix !== undefined && typeof anchorPrefix !== "string") ||
       anchorIdx === null ||
-      slot === null
+      !counts
     )
       return undefined;
     out.push(
@@ -722,7 +723,7 @@ const readPullChunks = (raw: unknown) => {
         id: c["id"],
         ...(anchorPrefix === undefined ? {} : { anchorPrefix }),
         ...(anchorIdx === undefined ? {} : { anchorIdx }),
-        ...(slot === undefined ? {} : { slot }),
+        ...counts,
         order: c["order"],
         revision: c["revision"],
         role: c["role"],

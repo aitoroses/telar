@@ -16,6 +16,7 @@ export interface ClaudeChangeChunk {
   readonly revision: number;
   readonly role: ConversationItem["role"];
   readonly text: string;
+  readonly textBytes?: number | undefined;
   readonly complete: boolean;
 }
 
@@ -863,7 +864,7 @@ export const takeReduceDeltaPage = (
   const totalChanges = st.reducedChanges.length;
   let totalIncomingBytes = 0;
   for (const ref of st.reducedChanges) {
-    if (ref) totalIncomingBytes += utf8ByteLen(ref.text);
+    if (ref) totalIncomingBytes += ref.textBytes;
   }
   let totalChangeBytes = 0;
   if (maxChangeBytes !== undefined && totalChanges <= (maxChanges ?? MAX_CHUNK_KEYS)) {

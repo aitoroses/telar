@@ -349,7 +349,7 @@ impl FrameSink {
             digits: offset.to_string(),
             phase: FramePart::Head,
             pos: 0,
-            line: String::with_capacity(total),
+            line: String::with_capacity(total.checked_add(1)?),
         })
     }
 
@@ -441,6 +441,8 @@ impl FrameSink {
             cursor: env.cursor(self.offset),
             items: Vec::new(),
             complete: self.end == PageEnd::Complete,
+            #[cfg(test)]
+            lease: super::conversation_delivery::handoff::FrameLease::start(&line),
             encoded_line: Some(line),
         }))
     }
@@ -674,19 +676,9 @@ impl PageBuilder {
         if self.cur_index >= items.len() {
             return AcceptItem::PageReady(self.begin_finish_page(items.len(), budget, metrics));
         }
-        let Some(slot) = items.get_mut(self.cur_index) else {
+        let Some(item) = take_item(items, self.cur_index) else {
             return AcceptItem::Impossible;
         };
-        let mut item = slot.without_text().to_value();
-        if !slot.text.is_empty() {
-            let value = Arc::make_mut(slot);
-            let Some(text) = item.get_mut("text") else {
-                return AcceptItem::Impossible;
-            };
-            *text = Value::String(mem::take(&mut value.text));
-            #[cfg(test)]
-            live_ledger::set_stream_items(items, &[]);
-        }
         let next_idx = self.cur_index.saturating_add(1);
         let Ok(next_u64) = u64::try_from(next_idx) else {
             return AcceptItem::Impossible;
@@ -812,4 +804,39 @@ impl UpsertEncoder {
             }
         }
     }
+}
+
+pub(super) fn take_item(items: &mut [Arc<CompactHistoryItem>], ord: usize) -> Option<Value> {
+    let slot = items.get_mut(ord)?;
+    let mut item = slot.without_text().to_value();
+    if !slot.text.is_empty() {
+        *item.get_mut("text")? = Value::String(mem::take(&mut Arc::make_mut(slot).text));
+        #[cfg(test)]
+        live_ledger::set_stream_items(items, &[]);
+    }
+    Some(item)
+}
+
+pub(super) fn encode_delta(
+    writer: &mut JsonWriter,
+    previous: usize,
+    budget: &mut TurnBudget,
+    metrics: &mut HistoryMetrics,
+) -> WriteStep {
+    #[cfg(test)]
+    live_ledger::set_page_writer_bytes(previous.saturating_add(writer.payload_bytes()));
+    let step = writer.step(budget, metrics);
+    #[cfg(test)]
+    {
+        let held = match &step {
+            WriteStep::Done(bytes) => bytes.len(),
+            WriteStep::Overflow | WriteStep::Pending | WriteStep::SoftLimit => {
+                writer.payload_bytes()
+            }
+        };
+        live_ledger::set_page_writer_bytes(previous.saturating_add(held));
+    }
+    #[cfg(not(test))]
+    let _ = previous;
+    step
 }
