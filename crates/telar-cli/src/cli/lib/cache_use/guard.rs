@@ -368,6 +368,9 @@ pub(super) fn unwind_shared_checked(
         && matching_unused_rows(&seen, attempt_id, grant, paths)
     {
         drop(guard.finish(&seen));
+        if let Ok(after) = reservations.observe() {
+            inst.on_reservation_commit(after.revision());
+        }
     }
     drop(token);
 }
@@ -416,6 +419,9 @@ pub(super) fn unwind_handoff_checked(
         && seen.pending().iter().any(|p| p.operation == operation)
     {
         drop(handoff.resolve(&seen, Outcome::Aborted));
+        if let Ok(after) = reservations.observe() {
+            inst.on_reservation_commit(after.revision());
+        }
     }
     drop(token);
 }
@@ -507,6 +513,7 @@ pub(super) mod hook {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(in super::super) enum HookPoint {
+        AfterDiscover,
         ClearCommit,
         ResolveCommit,
         FinalHandoffPlan,

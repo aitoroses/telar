@@ -1,10 +1,13 @@
 use super::{
-    FilesError, FilesPower, canonical_root_if_present, parse_relative_path,
+    FilesError, FilesPower, canonical_root_dir, canonical_root_if_present,
+    check_sqlite_and_sidecars, parse_relative_path, reject_if_symlink,
     walk_existing_without_symlinks,
 };
+use rusqlite::Connection;
+use rustix::fs::{Mode, OFlags, open as open_raw};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf, absolute};
@@ -260,7 +263,7 @@ pub fn inspect_absolute_witness(path: &Path) -> Option<PathWitness> {
 }
 
 pub fn inspect_open_file_witness(
-    file: &fs::File,
+    file: &File,
     origin_path: Option<&Path>,
 ) -> Result<PathWitness, FilesError> {
     let meta = file.metadata().map_err(|err| io_err(&err))?;
@@ -291,10 +294,131 @@ pub fn inspect_open_file_witness(
     })
 }
 
-pub(super) fn sqlite_file_provenance(path: &Path) -> Result<(PathBuf, FileIdentity), FilesError> {
-    let canon = fs::canonicalize(path).map_err(|err| io_err(&err))?;
-    let meta = fs::metadata(&canon).map_err(|err| io_err(&err))?;
-    Ok((canon, FileIdentity::of(&meta)))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SqliteOpenMode {
+    CreateOrOpen,
+    Existing,
+}
+
+#[cfg(any(test, feature = "fixture"))]
+#[derive(Debug)]
+pub struct SqliteOpenHook;
+
+#[cfg(any(test, feature = "fixture"))]
+mod open_hook {
+    use core::cell::RefCell;
+
+    type HookFn = Box<dyn FnMut()>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<HookFn>> = RefCell::new(None);
+    }
+
+    pub(super) fn arm(f: impl FnMut() + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn clear() {
+        HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    pub(super) fn fire() {
+        let mut active = HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(ref mut f) = active {
+            f();
+        }
+    }
+}
+
+#[cfg(any(test, feature = "fixture"))]
+impl SqliteOpenHook {
+    #[must_use]
+    pub fn arm_once(f: impl FnOnce() + 'static) -> Self {
+        let mut opt = Some(f);
+        open_hook::arm(move || {
+            if let Some(cb) = opt.take() {
+                cb();
+            }
+        });
+        Self
+    }
+}
+
+#[cfg(any(test, feature = "fixture"))]
+impl Drop for SqliteOpenHook {
+    fn drop(&mut self) {
+        open_hook::clear();
+    }
+}
+
+fn open_sqlite_anchor_file(target: &Path, mode: SqliteOpenMode) -> Result<File, FilesError> {
+    let flags = match mode {
+        SqliteOpenMode::CreateOrOpen => {
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC
+        }
+        SqliteOpenMode::Existing => OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+    };
+    let perm = Mode::from_raw_mode(0o600);
+    let fd = open_raw(target, flags, perm).map_err(|err| FilesError::Io {
+        message: err.to_string(),
+    })?;
+    Ok(File::from(fd))
+}
+
+pub(super) type SqliteOpener = fn(&Path) -> Result<Connection, FilesError>;
+pub(super) type OpenedSqlite = (Connection, (PathBuf, FileIdentity));
+
+pub(super) fn open_sqlite_with_provenance(
+    target: &Path,
+    mode: SqliteOpenMode,
+    open_conn: SqliteOpener,
+) -> Result<OpenedSqlite, FilesError> {
+    let before_file = open_sqlite_anchor_file(target, mode)?;
+    let before_id = FileIdentity::of(&before_file.metadata().map_err(|err| io_err(&err))?);
+    let before_canon = fs::canonicalize(target).map_err(|err| io_err(&err))?;
+    let canon_id = FileIdentity::of(&fs::metadata(&before_canon).map_err(|err| io_err(&err))?);
+    if canon_id != before_id {
+        return Err(FilesError::Io {
+            message: String::from("sqlite target identity changed before open"),
+        });
+    }
+    let conn = open_conn(&before_canon)?;
+    conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
+        .map_err(|err| FilesError::Sqlite {
+            message: err.to_string(),
+        })?;
+    #[cfg(any(test, feature = "fixture"))]
+    open_hook::fire();
+    let after_canon = fs::canonicalize(target).map_err(|err| io_err(&err))?;
+    let after_file = open_sqlite_anchor_file(&after_canon, SqliteOpenMode::Existing)?;
+    let after_id = FileIdentity::of(&after_file.metadata().map_err(|err| io_err(&err))?);
+    if after_canon != before_canon || after_id != before_id {
+        return Err(FilesError::Io {
+            message: String::from("sqlite target identity changed during open"),
+        });
+    }
+    drop(after_file);
+    drop(before_file);
+    Ok((conn, (before_canon, before_id)))
+}
+
+pub(super) fn validate_existing_sqlite_target(
+    root: &Path,
+    relative_path: &str,
+) -> Result<PathBuf, FilesError> {
+    let rel = parse_relative_path(relative_path)?;
+    let canonical_root = canonical_root_dir(root)?;
+    let candidate = walk_existing_without_symlinks(&canonical_root, &rel)?;
+    reject_if_symlink(&candidate)?;
+    let canonical_target =
+        fs::canonicalize(&candidate).map_err(|err| missing_or_io(&err, relative_path))?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(FilesError::PathEscape {
+            path: relative_path.to_owned(),
+        });
+    }
+    check_sqlite_and_sidecars(&candidate)?;
+    Ok(candidate)
 }
 
 fn physical_to_witness(phys: PhysicalPath) -> PathWitness {

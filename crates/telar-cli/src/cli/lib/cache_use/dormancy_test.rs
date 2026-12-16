@@ -9,7 +9,9 @@ mod tests {
         Fixture, decl_shared, expect_admitted, handoff_req, observe_count, shared_req, target,
     };
     use super::super::{
-        DeferReason, DenyReason, EnrollOutcome, HandoffAction, PolicyDecision, StaticObserver,
+        CachePolicy, CheckedInstallation, ControlledSources, DeferReason, DenyReason,
+        EnrollOutcome, HandoffAction, ObservedConsumers, PolicyDecision, PolicyObserver,
+        StaticObserver, UnprotectedWriterDomain, WriterBinding, WriterDomain, WriterPin,
     };
     use std::fs;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -249,5 +251,86 @@ mod tests {
         let restored = fx.observe_ready();
         assert_eq!(restored.uses().len(), 2);
         assert_eq!(restored.revision(), rev_before);
+    }
+
+    struct CountingWriters {
+        calls: AtomicUsize,
+    }
+
+    impl WriterDomain for CountingWriters {
+        fn binding(&self) -> Result<WriterBinding, DeferReason> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(DeferReason::WriterUnavailable(String::from("counted")))
+        }
+
+        fn try_pin(&self) -> Result<Box<dyn WriterPin + '_>, DeferReason> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(DeferReason::WriterUnavailable(String::from("counted")))
+        }
+
+        fn verify_sources(&self, _live: &ControlledSources<'_>) -> Result<(), DeferReason> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(DeferReason::WriterUnavailable(String::from("counted")))
+        }
+
+        fn on_reservation_commit(&self, _new_rev: u64) {}
+
+        fn continuity_epoch(&self) -> Option<(String, u64)> {
+            None
+        }
+    }
+
+    struct CountingObserver {
+        calls: AtomicUsize,
+    }
+
+    impl PolicyObserver for CountingObserver {
+        fn snapshot(&self) -> Result<ObservedConsumers, DeferReason> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ObservedConsumers::default())
+        }
+    }
+
+    #[test]
+    fn empty_unmanaged_passes_without_pinning_writers_or_observing() {
+        let fx = Fixture::new("cache-use-empty-no-pin", &[]);
+        let counted = CountingWriters {
+            calls: AtomicUsize::new(0),
+        };
+        let obs = CountingObserver {
+            calls: AtomicUsize::new(0),
+        };
+        let inst_c =
+            CheckedInstallation::new(&fx.home, &fx.config, &fx.engine, &fx.pool, &counted).unwrap();
+        let pol_c = CachePolicy::new(inst_c);
+        assert!(matches!(
+            pol_c.enroll(&[], &[], &obs),
+            EnrollOutcome::EmptyPass
+        ));
+        assert!(matches!(
+            pol_c.check_empty_transition(),
+            PolicyDecision::EmptyPass
+        ));
+        assert!(matches!(
+            pol_c.reconcile(&[], &obs),
+            PolicyDecision::EmptyPass
+        ));
+        assert_eq!(counted.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(obs.calls.load(Ordering::SeqCst), 0);
+
+        let unprot = UnprotectedWriterDomain;
+        let inst_u =
+            CheckedInstallation::new(&fx.home, &fx.config, &fx.engine, &fx.pool, &unprot).unwrap();
+        assert!(matches!(
+            CachePolicy::new(inst_u).enroll(&[], &[], &obs),
+            EnrollOutcome::EmptyPass
+        ));
+        let _busy = fx.writers.hold_write_lock();
+        assert!(matches!(
+            fx.policy().enroll(&[], &[], &obs),
+            EnrollOutcome::EmptyPass
+        ));
+        assert!(!fx.home.state_dir.join("cache-use").exists());
+        assert!(!fx.home.state_dir.join("retire").exists());
     }
 }

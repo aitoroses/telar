@@ -27,6 +27,8 @@ pub use self::size::DirSize;
 mod socket;
 mod wal_snapshot;
 mod watch;
+#[cfg(any(test, feature = "fixture"))]
+pub use self::identity::SqliteOpenHook;
 pub use self::identity::{
     EntryKind, FileIdentity, LeafLinkState, PathWitness, WitnessOrigin, check_contained_entry,
     inspect_absolute_witness, inspect_open_file_witness, inspect_path_witness,
@@ -552,12 +554,17 @@ impl FilesPower {
     }
 
     pub fn open_sqlite(&self, relative_path: &str) -> Result<GrantedSqlite, FilesError> {
-        let rel = parse_relative_path(relative_path)?;
-        let canonical_root = canonical_root_dir(&self.root)?;
-        let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
+        let target = prepare_sqlite_target(
+            &canonical_root_dir(&self.root)?,
+            &parse_relative_path(relative_path)?,
+            relative_path,
+        )?;
         check_sqlite_and_sidecars(&target)?;
-        let conn = open_guarded_rw_connection(&target)?;
-        let opened = identity::sqlite_file_provenance(&target)?;
+        let (conn, opened) = identity::open_sqlite_with_provenance(
+            &target,
+            identity::SqliteOpenMode::CreateOrOpen,
+            open_guarded_rw_connection,
+        )?;
         GrantedSqlite::hardened(conn, Some(opened))
     }
 
@@ -584,25 +591,13 @@ impl FilesPower {
         relative_path: &str,
         open: SqliteOpener,
     ) -> Result<GrantedSqlite, FilesError> {
-        let candidate = self.validate_existing_sqlite_target(relative_path)?;
-        let opened = identity::sqlite_file_provenance(&candidate)?;
-        GrantedSqlite::hardened(open(&candidate)?, Some(opened))
-    }
-
-    fn validate_existing_sqlite_target(&self, relative_path: &str) -> Result<PathBuf, FilesError> {
-        let rel = parse_relative_path(relative_path)?;
-        let canonical_root = canonical_root_dir(&self.root)?;
-        let candidate = walk_existing_without_symlinks(&canonical_root, &rel)?;
-        reject_if_symlink(&candidate)?;
-        let canonical_target = fs::canonicalize(&candidate)
-            .map_err(|err| identity::missing_or_io(&err, relative_path))?;
-        if !canonical_target.starts_with(&canonical_root) {
-            return Err(FilesError::PathEscape {
-                path: relative_path.to_owned(),
-            });
-        }
-        check_sqlite_and_sidecars(&candidate)?;
-        Ok(candidate)
+        let candidate = identity::validate_existing_sqlite_target(&self.root, relative_path)?;
+        let (conn, opened) = identity::open_sqlite_with_provenance(
+            &candidate,
+            identity::SqliteOpenMode::Existing,
+            open,
+        )?;
+        GrantedSqlite::hardened(conn, Some(opened))
     }
 }
 

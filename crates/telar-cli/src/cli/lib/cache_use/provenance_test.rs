@@ -22,6 +22,7 @@ mod tests {
     use telar_core::protocol::{FieldName, InstallationSpec, NonEmptyString, RoleName};
     use telar_core::seat::SeatKey;
     use telar_core::world::ManualClock;
+    use telar_powers::files::{FilesError, SqliteOpenHook};
     use telar_store::sqlite::SqliteTrailStore;
 
     fn setup_pair_with_live_a(tag: &str) -> (Fixture, Fixture) {
@@ -690,5 +691,58 @@ mod tests {
                 )),
             PolicyDecision::Admitted(())
         ));
+    }
+
+    #[test]
+    fn sqlite_open_replacement_and_equal_seq_divergent_trail_refuse_without_callback() {
+        let mut fx_a = Fixture::new("cache-use-prov-swap-a", &[decl_shared("telar/a")]);
+        let mut fx_b = Fixture::new("cache-use-prov-swap-b", &[decl_shared("telar/a")]);
+        let _s_a = fx_a.add_active_seat();
+        fx_b.engine
+            .bind_seat(
+                RoleName::new("worker").unwrap(),
+                SeatKey::Field {
+                    field: FieldName::new("slot").unwrap(),
+                    value: NonEmptyString::new("slot-divergent").unwrap(),
+                },
+            )
+            .unwrap();
+        assert_eq!(fx_a.engine.last_seq(), fx_b.engine.last_seq());
+        fx_a.create_tagged_dir("cache", "telar/a");
+        fx_a.enroll_clean(&[target("telar/a")]);
+        let rev_before = fx_a.observe_ready().revision();
+
+        let trail_a = fx_a.home.share_dir.join("trail.sqlite");
+        let trail_b = fx_b.home.share_dir.join("trail.sqlite");
+        let conn_b = rusqlite::Connection::open(&trail_b).unwrap();
+        conn_b
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(conn_b);
+        let backup_a = fx_a.home.share_dir.join("trail.sqlite.bak");
+        let conn_a = rusqlite::Connection::open(&trail_a).unwrap();
+        conn_a
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(conn_a);
+
+        let (src_a, dst_b, bak_a) = (trail_a.clone(), trail_b, backup_a.clone());
+        let _hook = SqliteOpenHook::arm_once(move || {
+            let staged = src_a.with_extension("swap");
+            fs::copy(&dst_b, &staged).unwrap();
+            fs::rename(&src_a, &bak_a).unwrap();
+            fs::rename(&staged, &src_a).unwrap();
+        });
+        let share_power = fx_a.home.share_files().unwrap();
+        assert!(matches!(
+            share_power.open_sqlite("trail.sqlite"),
+            Err(FilesError::Io { .. })
+        ));
+        assert!(matches!(
+            fx_a.try_policy(),
+            Err(PolicyOutcome::Denied(DenyReason::StoreMismatch(_)))
+        ));
+        fs::rename(&backup_a, &trail_a).unwrap();
+        assert_eq!(fx_a.observe_ready().revision(), rev_before);
     }
 }

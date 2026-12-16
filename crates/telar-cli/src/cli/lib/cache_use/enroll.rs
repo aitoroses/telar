@@ -124,6 +124,9 @@ fn extend_and_promote_enroll(
 ) -> Result<EnrollmentReceipt, PolicyOutcome> {
     let before = observe_store(reservations)?;
     verify_empty_obligations(&before)?;
+    prep.decision
+        .inst()
+        .on_reservation_commit(before.revision());
     prep.decision.set_expected_observed(before);
     let after_extend =
         extend_enroll_pinned(prep, (reservations, reserves), (creation, anchor), req)?;
@@ -159,6 +162,7 @@ fn extend_enroll_pinned(
             verify_extend_delta(seen_live, &after, ExtendKind::from_len(reserves.len()))
                 .map_err(PolicyOutcome::Deferred)?;
             verify_empty_obligations(&after)?;
+            prep.decision.inst().on_reservation_commit(after.revision());
             Ok(after)
         },
     )

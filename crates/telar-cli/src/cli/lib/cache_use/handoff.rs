@@ -150,6 +150,7 @@ fn extend_handoff_under_pin(
             let next = observe_store(reservations)?;
             verify_extend_delta(seen_live, &next, ExtendKind::from_len(reserves.len()))
                 .map_err(PolicyOutcome::Deferred)?;
+            decision.inst().on_reservation_commit(next.revision());
             Ok(next)
         },
     )?;
@@ -183,12 +184,12 @@ fn acquire_handoff_under_pin(
                 (&req.operation, targets),
             );
             match verified {
-                Ok((seen_post, paths)) => Ok((handoff, token, seen_post, paths)),
+                Ok((seen_post, paths)) => {
+                    decision.inst().on_reservation_commit(seen_post.revision());
+                    Ok((handoff, token, seen_post, paths))
+                }
                 Err(outcome) => {
-                    if let Ok(seen_now) = reservations.observe() {
-                        drop(handoff.resolve(&seen_now, Outcome::Aborted));
-                    }
-                    drop(token);
+                    abort_and_sync_handoff(decision.inst(), reservations, handoff, token);
                     Err(outcome)
                 }
             }
@@ -196,6 +197,21 @@ fn acquire_handoff_under_pin(
     )?;
     decision.set_expected_observed(seen_post);
     Ok((handoff, token, paths))
+}
+
+fn abort_and_sync_handoff(
+    inst: &CheckedInstallation<'_>,
+    reservations: &Reservations,
+    handoff: Handoff,
+    token: ActivePathToken,
+) {
+    if let Ok(seen_now) = reservations.observe() {
+        drop(handoff.resolve(&seen_now, Outcome::Aborted));
+        if let Ok(after_u) = reservations.observe() {
+            inst.on_reservation_commit(after_u.revision());
+        }
+    }
+    drop(token);
 }
 
 fn verify_post_handoff_acquire(
@@ -328,6 +344,17 @@ fn verify_final_handoff_plan(
     if let Some(reason) = first_outstanding(&plan) {
         return Err(PolicyOutcome::Deferred(reason));
     }
+    if !plan.overlapping_uses.is_empty()
+        || plan
+            .overlapping_pending
+            .iter()
+            .any(|p| p.operation != req.operation)
+    {
+        return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+            String::from("unexpected overlapping reservation at final handoff plan"),
+        )));
+    }
+    verify_owners_and_guarded_seats_cleared(decision.inst(), &plan, guarded_seats)?;
     decision.verify_target_identities_unchanged()
 }
 
@@ -361,6 +388,7 @@ fn finish_handoff_pinned(
             let seen_post = observe_store(reservations)?;
             verify_resolve_delta(seen_live, &seen_post, operation)
                 .map_err(PolicyOutcome::Deferred)?;
+            decision.inst().on_reservation_commit(seen_post.revision());
             Ok(())
         },
     );
@@ -388,6 +416,14 @@ fn verify_all_cleared_for_handoff(
     if let Some(reason) = first_outstanding(plan) {
         return Err(PolicyOutcome::Deferred(reason));
     }
+    verify_owners_and_guarded_seats_cleared(inst, plan, guarded_seats)
+}
+
+fn verify_owners_and_guarded_seats_cleared(
+    inst: &CheckedInstallation<'_>,
+    plan: &CoveragePlan,
+    guarded_seats: &BTreeSet<SeatId>,
+) -> Result<(), PolicyOutcome> {
     for target in &plan.targets {
         verify_target_owner_cleared(inst, target)?;
     }

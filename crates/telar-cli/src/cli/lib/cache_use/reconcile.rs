@@ -2,19 +2,20 @@ use super::super::disk::canonical_seat_id;
 use super::capability::CheckedInstallation;
 use super::clearance::{ClearanceMode, check_paid_turn_settled, check_seat_cleared_readonly};
 use super::coverage::{ResolvedTarget, binding_witnesses, reserved_full_path, subject_label};
-use super::decision::{Decision, RowKey};
+use super::decision::{Decision, RowKey, continuity_between};
 use super::guard::PathKeysAndWitnesses;
 #[cfg(test)]
 use super::guard::hook::{HookPoint, fire};
 use super::physical::{
-    PhysicalWitness, compare_historical_target_to_prospective_path, compare_witness_to_open_object,
-    merge_continuous_witness, witness_absolute, witness_covers_prior,
+    EpochContinuity, PhysicalWitness, compare_historical_target_to_prospective_path,
+    compare_witness_to_open_object, fold_witness_across_epoch, witness_absolute,
+    witness_covers_prior,
 };
 use super::types::PublisherEntry;
 use super::{
-    AttemptEvidence, ChildRetainedObjects, DeferReason, ExitProof, ObservedConsumers,
-    PendingResolution, PolicyOutcome, PublisherParticipation, PublisherState, SharedUseRequest,
-    Subject,
+    AttemptEvidence, ChildRetainedObjects, ContinuityToken, DeferReason, ExitProof,
+    ObservedConsumers, PendingResolution, PolicyOutcome, PublisherParticipation, PublisherState,
+    SharedUseRequest, Subject,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::seat::SeatId;
@@ -30,6 +31,7 @@ impl AttemptEvidence {
         (installation_generation, enrollment_digest, grant): (String, String, String),
         (path_keys, witnesses): PathKeysAndWitnesses,
         paths: &[ReservedPath],
+        continuity: Option<ContinuityToken>,
     ) -> Self {
         let mut generations = BTreeMap::new();
         for path in paths {
@@ -49,6 +51,7 @@ impl AttemptEvidence {
             keys: path_keys,
             generations,
             witnesses,
+            continuity,
         }
     }
 
@@ -225,6 +228,7 @@ fn clear_one_attempt_pinned(
                         .map_err(|e| PolicyOutcome::Deferred(map_retire_defer(e)))?;
                     verify_clear_delta(seen_live, &next, attempt)
                         .map_err(PolicyOutcome::Deferred)?;
+                    decision.inst().on_reservation_commit(next.revision());
                     Ok(next)
                 }
                 Err(RetireError::Conflict(msg)) => Err(PolicyOutcome::Deferred(
@@ -301,6 +305,7 @@ fn resolve_one_pending_pinned(
                         .map_err(|e| PolicyOutcome::Deferred(map_retire_defer(e)))?;
                     verify_resolve_delta(seen_live, &next, operation)
                         .map_err(PolicyOutcome::Deferred)?;
+                    decision.inst().on_reservation_commit(next.revision());
                     Ok(next)
                 }
                 Err(RetireError::Conflict(msg)) => Err(PolicyOutcome::Deferred(
@@ -496,7 +501,14 @@ fn verify_attempt_clearable(
     verify_unique_launch_binding(&evidence, first, all_uses)?;
     let exit_kind = verify_positive_exit_proof(&evidence, rows, ctx.consumers)?;
     verify_subject_cleared(&evidence, exit_kind, ctx)?;
-    verify_no_surviving_or_retained(&evidence, rows, ctx.consumers, ctx.row_history)
+    let live_cont = ctx.inst.continuity_epoch();
+    verify_no_surviving_or_retained(
+        &evidence,
+        rows,
+        ctx.consumers,
+        ctx.row_history,
+        live_cont.as_ref(),
+    )
 }
 
 fn verify_unique_launch_binding(
@@ -658,8 +670,9 @@ fn verify_no_surviving_or_retained(
     rows: &[Binding],
     consumers: &ObservedConsumers,
     row_history: &BTreeMap<RowKey, PhysicalWitness>,
+    live_cont: Option<&(String, u64)>,
 ) -> Result<(), DeferReason> {
-    let row_witnesses = collect_row_witnesses(evidence, rows, row_history)?;
+    let row_witnesses = collect_row_witnesses(evidence, rows, row_history, live_cont)?;
     for child in &consumers.surviving_children {
         let same_launch = child.launch_id == evidence.launch_id;
         let prospective_overlap = child.prospective_outputs.iter().any(|p| {
@@ -701,7 +714,9 @@ fn collect_row_witnesses(
     evidence: &AttemptEvidence,
     rows: &[Binding],
     row_history: &BTreeMap<RowKey, PhysicalWitness>,
+    live_cont: Option<&(String, u64)>,
 ) -> Result<Vec<PhysicalWitness>, DeferReason> {
+    let cont = continuity_between(evidence.continuity.as_ref(), live_cont);
     let mut out = Vec::with_capacity(rows.len().saturating_mul(3));
     for row in rows {
         let gkey = generation_key(&row.path.root, &row.path.relative);
@@ -711,7 +726,15 @@ fn collect_row_witnesses(
                 row.path.relative
             )));
         };
-        out.push(bound.clone());
+        if cont == EpochContinuity::Changed {
+            out.push(PhysicalWitness {
+                complete_ancestry: false,
+                leaf: None,
+                ..bound.clone()
+            });
+        } else {
+            out.push(bound.clone());
+        }
         let rk = (
             row.attempt.clone(),
             row.path.root.clone(),
@@ -722,7 +745,7 @@ fn collect_row_witnesses(
         }
         match witness_absolute(&reserved_full_path(&row.path)) {
             Some(live) => {
-                out.push(merge_continuous_witness(bound, &live));
+                out.push(fold_witness_across_epoch(bound, &live, cont));
                 out.push(live);
             }
             None => {

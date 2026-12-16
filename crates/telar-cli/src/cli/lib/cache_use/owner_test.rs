@@ -735,6 +735,7 @@ mod tests {
             format!("{entry}\n"),
         )
         .unwrap();
+        fx.writers.sync_runners(&fx.home);
     }
 
     fn assert_handoff_defers_for_seat(

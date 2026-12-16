@@ -13,6 +13,7 @@ mod tests {
         ObservedConsumers, PendingResolution, PolicyDecision, PolicyOutcome, StaticObserver,
     };
     use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use telar_core::protocol::ExactJson;
@@ -69,6 +70,7 @@ mod tests {
             .unwrap();
         drop(handoff);
         let seen = ready.reservations.observe().unwrap();
+        fx.writers.sync_reservation_rev(seen.revision());
         let pend = seen.pending().iter().find(|p| p.operation == op).unwrap();
         let gens = pend
             .paths
@@ -120,7 +122,7 @@ mod tests {
     fn assert_subject_assoc_case(fx: &Fixture, seat: &str, dir_a: &Path, dir_b: &Path, kind: &str) {
         let initial = SeatRunnerEntry::new(dir_route(dir_a));
         fx.writers
-            .try_write(|| fx.home.save_seat_runner(seat, &initial).unwrap())
+            .save_seat_runner(&fx.home, seat, &initial)
             .unwrap();
         let obs = StaticObserver(fx.clean_consumers());
         let sreq = shared_req(
@@ -153,27 +155,27 @@ mod tests {
     }
 
     fn apply_route_mutation(fx: &Fixture, seat: &str, dir_a: &Path, dir_b: &Path, kind: &str) {
-        fx.writers
-            .try_write(|| match kind {
-                "replace-primary" => {
-                    fx.home.write_seat_runner(seat, &dir_route(dir_b)).unwrap();
-                }
-                "add-pending-cleanup" => {
-                    fx.home
-                        .add_pending_cleanup_route(seat, &dir_route(dir_b))
-                        .unwrap();
-                }
-                "flip-primary-done" => {
-                    let mut entry = SeatRunnerEntry::new(dir_route(dir_a));
-                    entry.primary_done = true;
-                    fx.home.save_seat_runner(seat, &entry).unwrap();
-                }
-                "remove-entry" => {
-                    fx.home.remove_seat_runner(seat).unwrap();
-                }
-                _ => panic!("unknown mutation kind {kind}"),
-            })
-            .unwrap();
+        match kind {
+            "replace-primary" => {
+                fx.writers
+                    .write_seat_runner(&fx.home, seat, &dir_route(dir_b))
+                    .unwrap();
+            }
+            "add-pending-cleanup" => {
+                fx.writers
+                    .add_pending_cleanup_route(&fx.home, seat, &dir_route(dir_b))
+                    .unwrap();
+            }
+            "flip-primary-done" => {
+                let mut entry = SeatRunnerEntry::new(dir_route(dir_a));
+                entry.primary_done = true;
+                fx.writers.save_seat_runner(&fx.home, seat, &entry).unwrap();
+            }
+            "remove-entry" => {
+                fx.writers.remove_seat_runner(&fx.home, seat).unwrap();
+            }
+            _ => panic!("unknown mutation kind {kind}"),
+        }
     }
 
     #[test]
@@ -201,8 +203,8 @@ mod tests {
             "att-keep-g",
             "l-keep-g",
         ));
-        fx.home
-            .write_seat_runner(s_other.as_str(), &dir_route(&dir_a))
+        fx.writers
+            .write_seat_runner(&fx.home, s_other.as_str(), &dir_route(&dir_a))
             .unwrap();
         let obs = StaticObserver(fx.clean_consumers());
         let sreq = shared_req(
@@ -213,11 +215,7 @@ mod tests {
         );
         let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &obs));
         fx.writers
-            .try_write(|| {
-                fx.home
-                    .add_pending_cleanup_route(s_other.as_str(), &dir_route(&dir_b))
-                    .unwrap();
-            })
+            .add_pending_cleanup_route(&fx.home, s_other.as_str(), &dir_route(&dir_b))
             .unwrap();
         assert!(matches!(
             permit.associate(),
@@ -245,8 +243,8 @@ mod tests {
         );
         let dir_a = fx.create_tagged_dir("cache", &rel_a);
         let dir_b = fx.create_tagged_dir("cache", &rel_b);
-        fx.home
-            .write_seat_runner(s2.as_str(), &dir_route(&dir_b))
+        fx.writers
+            .write_seat_runner(&fx.home, s2.as_str(), &dir_route(&dir_b))
             .unwrap();
         let obs = disjoint_seat_obs(&fx, s2.as_str(), &dir_b);
 
@@ -274,11 +272,15 @@ mod tests {
         (dir_a, dir_b): (&Path, &Path),
         obs: &ObservedConsumers,
     ) {
-        let (home_c, s2_c, dir_a_c) =
-            (fx.home.clone(), s2.as_str().to_owned(), dir_a.to_path_buf());
+        let (home_c, writers_c, s2_c, dir_a_c) = (
+            fx.home.clone(),
+            fx.writers.clone(),
+            s2.as_str().to_owned(),
+            dir_a.to_path_buf(),
+        );
         let _hook = ArmedHook::arm(HookPoint::EnrollPlan, move || {
-            home_c
-                .write_seat_runner(&s2_c, &nested_dir_route(&dir_a_c))
+            writers_c
+                .write_seat_runner(&home_c, &s2_c, &nested_dir_route(&dir_a_c))
                 .unwrap();
         });
         assert!(matches!(
@@ -295,8 +297,12 @@ mod tests {
             fx.policy().inspect_enrollment().unwrap().0,
             EnrollmentStageKind::PendingBaseline
         );
-        fx.home
-            .save_seat_runner(s2.as_str(), &SeatRunnerEntry::new(dir_route(dir_b)))
+        fx.writers
+            .save_seat_runner(
+                &fx.home,
+                s2.as_str(),
+                &SeatRunnerEntry::new(dir_route(dir_b)),
+            )
             .unwrap();
         assert!(matches!(
             fx.policy().enroll(
@@ -315,11 +321,15 @@ mod tests {
         (dir_a, dir_b): (&Path, &Path),
         obs: &ObservedConsumers,
     ) {
-        let (home_c, s2_c, dir_a_c) =
-            (fx.home.clone(), s2.as_str().to_owned(), dir_a.to_path_buf());
+        let (home_c, writers_c, s2_c, dir_a_c) = (
+            fx.home.clone(),
+            fx.writers.clone(),
+            s2.as_str().to_owned(),
+            dir_a.to_path_buf(),
+        );
         let _hook = ArmedHook::arm(HookPoint::FinalHandoffPlan, move || {
-            home_c
-                .write_seat_runner(&s2_c, &dir_route(&dir_a_c))
+            writers_c
+                .write_seat_runner(&home_c, &s2_c, &dir_route(&dir_a_c))
                 .unwrap();
         });
         let called = AtomicBool::new(false);
@@ -335,8 +345,12 @@ mod tests {
         assert!(!called.load(Ordering::SeqCst));
         assert_eq!(fx.observe_ready().pending(), []);
 
-        fx.home
-            .save_seat_runner(s2.as_str(), &SeatRunnerEntry::new(dir_route(dir_b)))
+        fx.writers
+            .save_seat_runner(
+                &fx.home,
+                s2.as_str(),
+                &SeatRunnerEntry::new(dir_route(dir_b)),
+            )
             .unwrap();
         assert!(matches!(
             fx.policy()
@@ -355,9 +369,10 @@ mod tests {
         (dir_a, dir_b): (&Path, &Path),
         obs: &ObservedConsumers,
     ) {
-        let (home_c, s2_c) = (fx.home.clone(), s2.as_str().to_owned());
+        let (home_c, writers_c, s2_c) =
+            (fx.home.clone(), fx.writers.clone(), s2.as_str().to_owned());
         let _hook = ArmedHook::arm(HookPoint::FinalSharedPlan, move || {
-            home_c.remove_seat_runner(&s2_c).unwrap();
+            writers_c.remove_seat_runner(&home_c, &s2_c).unwrap();
         });
         let _ = dir_a;
         let sreq = shared_req(vec![target(rel_a)], s1.as_str(), "att-excl-s", "l-excl-s");
@@ -368,8 +383,12 @@ mod tests {
         ));
         assert_eq!(fx.observe_ready().uses(), []);
 
-        fx.home
-            .save_seat_runner(s2.as_str(), &SeatRunnerEntry::new(dir_route(dir_b)))
+        fx.writers
+            .save_seat_runner(
+                &fx.home,
+                s2.as_str(),
+                &SeatRunnerEntry::new(dir_route(dir_b)),
+            )
             .unwrap();
         let obs_ok = StaticObserver(obs.clone());
         let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &obs_ok));
@@ -424,10 +443,15 @@ mod tests {
             vec![((fx.root_str("cache"), String::from("telar/a")), 0)],
         ));
         obs.pending_resolutions.push(p1);
-        let (home_c, s2_c, dir_c) = (fx.home.clone(), s2.as_str().to_owned(), dir_a.to_path_buf());
+        let (home_c, writers_c, s2_c, dir_c) = (
+            fx.home.clone(),
+            fx.writers.clone(),
+            s2.as_str().to_owned(),
+            dir_a.to_path_buf(),
+        );
         let _hook = ArmedHook::arm(HookPoint::ClearCommit, move || {
-            home_c
-                .add_pending_cleanup_route(&s2_c, &nested_dir_route(&dir_c))
+            writers_c
+                .add_pending_cleanup_route(&home_c, &s2_c, &nested_dir_route(&dir_c))
                 .unwrap();
         });
         assert!(matches!(
@@ -514,9 +538,16 @@ mod tests {
             &g2,
             vec![((fx.root_str("cache"), String::from("telar/b")), 0)],
         ));
-        let (home_c, s2_c, dir_c) = (fx.home.clone(), s2.as_str().to_owned(), dir_a.to_path_buf());
+        let (home_c, writers_c, s2_c, dir_c) = (
+            fx.home.clone(),
+            fx.writers.clone(),
+            s2.as_str().to_owned(),
+            dir_a.to_path_buf(),
+        );
         let _hook = ArmedHook::arm(HookPoint::ClearCommit, move || {
-            home_c.write_seat_runner(&s2_c, &dir_route(&dir_c)).unwrap();
+            writers_c
+                .write_seat_runner(&home_c, &s2_c, &dir_route(&dir_c))
+                .unwrap();
         });
         assert!(matches!(
             fx.policy().reconcile(&[], &StaticObserver(obs.clone())),
@@ -539,9 +570,10 @@ mod tests {
         let mut obs = fx.clean_consumers();
         obs.pending_resolutions.push(p1);
         obs.pending_resolutions.push(p2);
-        let (home_c, s2_c) = (fx.home.clone(), s2.as_str().to_owned());
+        let (home_c, writers_c, s2_c) =
+            (fx.home.clone(), fx.writers.clone(), s2.as_str().to_owned());
         let _hook = ArmedHook::arm(HookPoint::ResolveCommit, move || {
-            home_c.remove_seat_runner(&s2_c).unwrap();
+            writers_c.remove_seat_runner(&home_c, &s2_c).unwrap();
         });
         let _ = dir_a;
         assert!(matches!(
@@ -556,5 +588,136 @@ mod tests {
         let done = expect_admitted(fx.policy().reconcile(&[], &StaticObserver(obs)));
         assert_eq!(done.pending(), []);
         assert_eq!(done.revision(), rev_before.saturating_add(2));
+    }
+
+    #[test]
+    fn owner_discovery_drift_between_discover_and_plan_defers_and_retries() {
+        let mut fx = Fixture::new(
+            "cache-use-mem-owner-drift",
+            &[decl_ended("telar/cargo-{seat}")],
+        );
+        let (s1, s2) = (fx.add_active_seat(), fx.add_active_seat());
+        fx.end_seat(&s1);
+        let (rel_a, rel_b) = (
+            format!("telar/cargo-{}", s1.as_str()),
+            format!("telar/cargo-{}", s2.as_str()),
+        );
+        let dir_a = fx.create_tagged_dir("cache", &rel_a);
+        let dir_b = fx.create_tagged_dir("cache", &rel_b);
+        fx.writers
+            .save_seat_runner(
+                &fx.home,
+                s2.as_str(),
+                &SeatRunnerEntry::new(dir_route(&dir_b)),
+            )
+            .unwrap();
+        let obs = disjoint_seat_obs(&fx, s2.as_str(), &dir_b);
+
+        let (home_c, writers_c, s2_c, dir_b_c) = (
+            fx.home.clone(),
+            fx.writers.clone(),
+            s2.as_str().to_owned(),
+            dir_b,
+        );
+        let _hook = ArmedHook::arm(HookPoint::AfterDiscover, move || {
+            let mut flipped = SeatRunnerEntry::new(dir_route(&dir_b_c));
+            flipped.primary_done = true;
+            writers_c
+                .save_seat_runner(&home_c, &s2_c, &flipped)
+                .unwrap();
+        });
+        assert!(matches!(
+            fx.policy()
+                .enroll(&[target(&rel_a)], &[], &StaticObserver(obs.clone())),
+            EnrollOutcome::Deferred(DeferReason::MembershipChanged(_))
+        ));
+        assert!(!fx.home.state_dir.join("cache-use").exists());
+
+        assert!(matches!(
+            fx.policy()
+                .enroll(&[target(&rel_a)], &[], &StaticObserver(obs.clone())),
+            EnrollOutcome::Enrolled { .. }
+        ));
+        assert_owner_drift_handoff_defers(&fx, &s2, (&rel_a, &dir_a), &obs);
+    }
+
+    fn assert_owner_drift_handoff_defers(
+        fx: &Fixture,
+        s2: &SeatId,
+        (rel_a, dir_a): (&str, &Path),
+        obs: &ObservedConsumers,
+    ) {
+        let (home_h, writers_h, s2_h, dir_a_h) = (
+            fx.home.clone(),
+            fx.writers.clone(),
+            s2.as_str().to_owned(),
+            dir_a.to_path_buf(),
+        );
+        let _hook_h = ArmedHook::arm(HookPoint::AfterDiscover, move || {
+            writers_h
+                .add_pending_cleanup_route(&home_h, &s2_h, &nested_dir_route(&dir_a_h))
+                .unwrap();
+        });
+        let hreq = handoff_req(vec![target(rel_a)], "op-owner-drift-h");
+        let called = AtomicBool::new(false);
+        assert!(matches!(
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &StaticObserver(obs.clone()), |_| {
+                    called.store(true, Ordering::SeqCst);
+                    (HandoffAction::Abort, ())
+                }),
+            PolicyDecision::Deferred(DeferReason::MembershipChanged(_))
+        ));
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(fx.observe_ready().pending(), []);
+    }
+
+    #[test]
+    fn staged_owner_completion_at_final_handoff_plan_defers_and_retries() {
+        let mut fx = Fixture::new(
+            "cache-use-mem-final-settle",
+            &[decl_ended("telar/cargo-{seat}")],
+        );
+        let s1 = fx.add_active_seat();
+        fx.end_seat(&s1);
+        let rel = format!("telar/cargo-{}", s1.as_str());
+        fx.create_tagged_dir("cache", &rel);
+        fx.enroll_clean(&[target(&rel)]);
+
+        let completion_path = fx
+            .home
+            .state_dir
+            .join("completions")
+            .join(format!("{}.json", s1.as_str()));
+        let (home_c, s1_c) = (fx.home.clone(), s1.as_str().to_owned());
+        let _hook = ArmedHook::arm(HookPoint::FinalHandoffPlan, move || {
+            super::super::fixture_test::fixture::stage_ready_at(&home_c, &s1_c);
+        });
+        let called = AtomicBool::new(false);
+        let hreq = handoff_req(vec![target(&rel)], "op-final-settle");
+        assert!(matches!(
+            fx.policy().with_exclusive_handoff(
+                &hreq,
+                &StaticObserver(fx.clean_consumers()),
+                |_| {
+                    called.store(true, Ordering::SeqCst);
+                    (HandoffAction::Abort, ())
+                }
+            ),
+            PolicyDecision::Deferred(DeferReason::SeatNotSettled { .. })
+        ));
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(fx.observe_ready().pending(), []);
+        assert!(completion_path.exists());
+
+        fs::remove_file(&completion_path).unwrap();
+        assert!(matches!(
+            fx.policy().with_exclusive_handoff(
+                &hreq,
+                &StaticObserver(fx.clean_consumers()),
+                |_| (HandoffAction::Abort, ())
+            ),
+            PolicyDecision::Admitted(())
+        ));
     }
 }

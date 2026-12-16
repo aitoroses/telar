@@ -72,10 +72,10 @@ use self::store::{
 };
 use self::types::PolicyOutcome;
 pub(super) use self::types::{
-    AttemptEvidence, BaselineStatus, ChildRetainedObjects, Confinement, DeferReason, DenyReason,
-    ExitProof, HandoffAction, HandoffRequest, Mediation, ObservedConsumers, PendingResolution,
-    PolicyDecision, PolicyObserver, PublisherParticipation, PublisherState, RouteOutputSet,
-    SharedUseRequest, Subject, TargetSpec, WorkerOutput,
+    AttemptEvidence, BaselineStatus, ChildRetainedObjects, Confinement, ContinuityToken,
+    DeferReason, DenyReason, ExitProof, HandoffAction, HandoffRequest, Mediation,
+    ObservedConsumers, PendingResolution, PolicyDecision, PolicyObserver, PublisherParticipation,
+    PublisherState, RouteOutputSet, SharedUseRequest, Subject, TargetSpec, WorkerOutput,
 };
 #[cfg(test)]
 use self::types::{
@@ -83,7 +83,10 @@ use self::types::{
     TerminalHold, WeakExitSignal,
 };
 #[cfg(test)]
-pub(super) use self::writer::{UnprotectedWriterDomain, WriterDomain, WriterPin};
+pub(super) use self::writer::{
+    ControlledSources, UnprotectedWriterDomain, WriterBinding, WriterDomain, WriterPin,
+    runner_map_digest,
+};
 use std::collections::BTreeSet;
 use telar_core::seat::SeatId;
 use telar_powers::files::{Attempt, CacheUse, Observed, Reservations, Reserve, ReservedPath};
@@ -426,6 +429,7 @@ fn extend_shared_under_pin(
             let after = observe_store(reservations)?;
             verify_extend_delta(seen_live, &after, ExtendKind::from_len(reserves.len()))
                 .map_err(PolicyOutcome::Deferred)?;
+            decision.inst().on_reservation_commit(after.revision());
             Ok(after)
         },
     )?;
@@ -467,12 +471,12 @@ fn acquire_shared_under_pin(
                 (&req.attempt_id, targets),
             );
             match verified {
-                Ok((seen_post, paths, grant)) => Ok((guard, token, seen_post, paths, grant)),
+                Ok((seen_post, paths, grant)) => {
+                    decision.inst().on_reservation_commit(seen_post.revision());
+                    Ok((guard, token, seen_post, paths, grant))
+                }
                 Err(outcome) => {
-                    if let Ok(seen_now) = reservations.observe() {
-                        drop(guard.finish(&seen_now));
-                    }
-                    drop(token);
+                    unwind_and_sync_shared(decision.inst(), reservations, guard, token);
                     Err(outcome)
                 }
             }
@@ -483,6 +487,21 @@ fn acquire_shared_under_pin(
     decision.set_expected_observed(seen_post);
     decision.bind_acquired_targets(&paths, &grant)?;
     Ok((guard, token, paths, grant))
+}
+
+fn unwind_and_sync_shared(
+    inst: &CheckedInstallation<'_>,
+    reservations: &Reservations,
+    guard: CacheUse,
+    token: ActivePathToken,
+) {
+    if let Ok(seen_now) = reservations.observe() {
+        drop(guard.finish(&seen_now));
+        if let Ok(after_u) = reservations.observe() {
+            inst.on_reservation_commit(after_u.revision());
+        }
+    }
+    drop(token);
 }
 
 fn verify_post_shared_acquire(
@@ -542,12 +561,17 @@ fn revalidate_and_build_shared_evidence(
     fold_shared_snap3(decision, req)?;
     #[cfg(test)]
     fire(HookPoint::FinalSharedPlan);
-    let final_witnesses = decision.with_current(
+    let (final_witnesses, final_epoch) = decision.with_current(
         Some(&ready.reservations),
         |ctx| verify_final_shared_plan(decision, ctx, (req, paths), guarded_seats),
-        |ctx| decision.fold_witnesses_preview(ctx.identity_epoch),
+        |ctx| {
+            let folded = decision.fold_witnesses_preview(ctx.identity_epoch)?;
+            Ok((folded, ctx.identity_epoch))
+        },
     )?;
-    let (keys, _) = decision.build_keys_and_witnesses();
+    decision.apply_folded_witnesses(&final_witnesses, final_epoch);
+    let (keys, persisted_witnesses) = decision.build_keys_and_witnesses();
+    let continuity = decision.inst().continuity_token();
     Ok(AttemptEvidence::for_request(
         req,
         (
@@ -555,8 +579,9 @@ fn revalidate_and_build_shared_evidence(
             ready.receipt.digest().to_owned(),
             grant.to_owned(),
         ),
-        (keys, final_witnesses),
+        (keys, persisted_witnesses),
         paths,
+        continuity,
     ))
 }
 

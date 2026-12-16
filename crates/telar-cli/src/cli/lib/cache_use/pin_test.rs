@@ -1,9 +1,9 @@
 #[cfg(test)]
 mod tests {
-    use super::super::super::home::{SeatRunnerRoute, files_for_dir};
+    use super::super::super::home::{SeatRunnerEntry, SeatRunnerRoute, files_for_dir};
     use super::super::fixture_test::fixture::{
-        Fixture, decl_shared, expect_admitted, handoff_req, open_rw_engine_at, proof_exited,
-        shared_req, target,
+        Fixture, FixtureWriters, decl_shared, expect_admitted, handoff_req, open_rw_engine_at,
+        proof_exited, shared_req, target,
     };
     use super::super::guard::hook::{ArmedHook, HookPoint};
     use super::super::store::open_ready_for_operation;
@@ -13,6 +13,7 @@ mod tests {
         StaticObserver, UnprotectedWriterDomain,
     };
     use std::collections::BTreeMap;
+    use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use telar_core::protocol::{ExactJson, FieldName, NonEmptyString, RoleName};
@@ -98,6 +99,8 @@ mod tests {
             Err(e) => panic!("expected ready: {e:?}"),
         };
         ready.reservations.clear(&seen, "att-pin-c").unwrap();
+        fx.writers
+            .sync_reservation_rev(ready.reservations.observe().unwrap().revision());
         assert!(matches!(
             fx.policy()
                 .with_exclusive_handoff(&hreq, &retry_obs, |_| (HandoffAction::Abort, ())),
@@ -109,11 +112,11 @@ mod tests {
     fn conflicting_writer_is_rejected_inside_pin_during_protected_actions() {
         let mut fx = Fixture::new("cache-use-pin-reject-write", &[decl_shared("telar/a")]);
         let sid = fx.add_active_seat();
-        fx.create_tagged_dir("cache", "telar/a");
+        let dir_a = fx.create_tagged_dir("cache", "telar/a");
         fx.enroll_clean(&[target("telar/a")]);
         let obs = StaticObserver(fx.clean_consumers());
 
-        let rejected = arm_inside_pin_reject(&fx);
+        let rejected = arm_inside_pin_reject(&fx, sid.as_str(), &dir_a);
         let sreq = shared_req(
             vec![target("telar/a")],
             sid.as_str(),
@@ -124,7 +127,7 @@ mod tests {
         assert!(rejected.0.load(Ordering::SeqCst));
         drop(rejected);
 
-        let assoc_rej = arm_inside_pin_reject(&fx);
+        let assoc_rej = arm_inside_pin_reject(&fx, sid.as_str(), &dir_a);
         let grant = permit.grant().to_owned();
         drop(permit.associate().unwrap());
         assert!(assoc_rej.0.load(Ordering::SeqCst));
@@ -137,7 +140,7 @@ mod tests {
             &grant,
             vec![((fx.root_str("cache"), String::from("telar/a")), 0)],
         ));
-        let handoff_rej = arm_inside_pin_reject(&fx);
+        let handoff_rej = arm_inside_pin_reject(&fx, sid.as_str(), &dir_a);
         let hreq = handoff_req(vec![target("telar/a")], "op-inpin");
         assert!(matches!(
             fx.policy()
@@ -148,14 +151,31 @@ mod tests {
             PolicyDecision::Admitted(())
         ));
         assert!(handoff_rej.0.load(Ordering::SeqCst));
+        assert!(fx.home.read_seat_runners().unwrap().is_empty());
     }
 
-    fn arm_inside_pin_reject(fx: &Fixture) -> (Arc<AtomicBool>, ArmedHook) {
+    fn arm_inside_pin_reject(
+        fx: &Fixture,
+        seat: &str,
+        dir_a: &Path,
+    ) -> (Arc<AtomicBool>, ArmedHook) {
         let flag = Arc::new(AtomicBool::new(false));
-        let writers_c = fx.writers.clone();
+        let (home_c, writers_c) = (fx.home.clone(), fx.writers.clone());
+        let (seat_c, dir_c) = (seat.to_owned(), dir_a.to_path_buf());
         let flag_c = Arc::clone(&flag);
         let hook = ArmedHook::arm(HookPoint::InsidePin, move || {
-            assert!(writers_c.try_write(|| ()).is_err());
+            let route = SeatRunnerRoute {
+                runner: String::from("demo/runner/fake/1"),
+                options: BTreeMap::from([(
+                    String::from("targetDir"),
+                    ExactJson::String(dir_c.to_str().unwrap().to_owned()),
+                )]),
+            };
+            assert!(
+                writers_c
+                    .add_pending_cleanup_route(&home_c, &seat_c, &route)
+                    .is_err()
+            );
             assert!(writers_c.try_write_identity(|| ()).is_err());
             flag_c.store(true, Ordering::SeqCst);
         });
@@ -168,7 +188,8 @@ mod tests {
         let sid = fx.add_active_seat();
         let dir_a = fx.create_tagged_dir("cache", "telar/a");
         fx.enroll_clean(&[target("telar/a")]);
-        let (home_c, sid_c) = (fx.home.clone(), sid.as_str().to_owned());
+        let (home_c, writers_c, sid_c) =
+            (fx.home.clone(), fx.writers.clone(), sid.as_str().to_owned());
         let _hook = ArmedHook::arm(HookPoint::AfterHandoffCallback, move || {
             let route = SeatRunnerRoute {
                 runner: String::from("demo/runner/fake/1"),
@@ -177,7 +198,9 @@ mod tests {
                     ExactJson::String(dir_a.to_str().unwrap().to_owned()),
                 )]),
             };
-            home_c.write_seat_runner(&sid_c, &route).unwrap();
+            writers_c
+                .write_seat_runner(&home_c, &sid_c, &route)
+                .unwrap();
         });
         let calls = AtomicUsize::new(0);
         let hreq = handoff_req(vec![target("telar/a")], "op-after-cb");
@@ -275,6 +298,8 @@ mod tests {
         ));
         assert_eq!(fx.observe_ready().uses().len(), 1);
         assert_eq!(fx.observe_ready().uses()[0].attempt, "att-keep-pin");
+        fx.writers
+            .sync_reservation_rev(fx.observe_ready().revision());
     }
 
     fn assert_store_bump_before_associate_defers(fx: &Fixture, sid: &SeatId) {
@@ -313,6 +338,8 @@ mod tests {
         ));
         assert_eq!(fx.observe_ready().uses().len(), 1);
         assert_eq!(fx.observe_ready().uses()[0].attempt, "att-keep-pin");
+        fx.writers
+            .sync_reservation_rev(fx.observe_ready().revision());
     }
 
     fn assert_trail_after_callback_leaves_pending(fx: &Fixture) {
@@ -344,5 +371,108 @@ mod tests {
         let seen = CachePolicy::new(inst).observe_ready_store().unwrap();
         assert_eq!(seen.pending().len(), 1);
         assert_eq!(seen.pending()[0].operation, "op-trail-after-cb");
+    }
+
+    #[test]
+    fn foreign_second_gate_unbound_observer_and_untracked_inside_pin_write_defer() {
+        let mut fx = Fixture::new(
+            "cache-use-pin-bound-src",
+            &[decl_shared("telar/a"), decl_shared("telar/keep")],
+        );
+        let fx_other = Fixture::new("cache-use-pin-foreign-home", &[decl_shared("telar/a")]);
+        let (s_keep, sid) = (fx.add_active_seat(), fx.add_active_seat());
+        let dir_a = fx.create_tagged_dir("cache", "telar/a");
+        fx.create_tagged_dir("cache", "telar/keep");
+        fx.enroll_clean(&[target("telar/a"), target("telar/keep")]);
+        fx.associate_clean(&shared_req(
+            vec![target("telar/keep")],
+            s_keep.as_str(),
+            "att-keep-bnd",
+            "l-keep-bnd",
+        ));
+
+        let foreign_inst = CheckedInstallation::new(
+            &fx.home,
+            &fx.config,
+            &fx.engine,
+            &fx.pool,
+            &fx_other.writers,
+        )
+        .unwrap();
+        let hreq = handoff_req(vec![target("telar/a")], "op-foreign-gate");
+        assert!(matches!(
+            CachePolicy::new(foreign_inst).with_exclusive_handoff(
+                &hreq,
+                &StaticObserver(fx.clean_consumers()),
+                |_| (HandoffAction::Abort, ())
+            ),
+            PolicyDecision::Deferred(DeferReason::WriterUnavailable(_))
+        ));
+
+        let second_gate = FixtureWriters::for_installation(&fx.home, &fx.checkout_dir, &fx.engine);
+        let dup_inst =
+            CheckedInstallation::new(&fx.home, &fx.config, &fx.engine, &fx.pool, &second_gate)
+                .unwrap();
+        assert!(matches!(
+            CachePolicy::new(dup_inst).with_exclusive_handoff(
+                &hreq,
+                &StaticObserver(fx.clean_consumers()),
+                |_| (HandoffAction::Abort, ())
+            ),
+            PolicyDecision::Deferred(DeferReason::WriterUnavailable(_))
+        ));
+
+        assert_unbound_observer_and_untracked_inside_pin_defer(&fx, &sid, &dir_a);
+    }
+
+    fn assert_unbound_observer_and_untracked_inside_pin_defer(
+        fx: &Fixture,
+        sid: &SeatId,
+        dir_a: &Path,
+    ) {
+        let mut unbound = fx.clean_consumers();
+        unbound.writer_domain_id = None;
+        let hreq = handoff_req(vec![target("telar/a")], "op-unbound-obs");
+        assert!(matches!(
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &StaticObserver(unbound), |_| (
+                    HandoffAction::Abort,
+                    ()
+                )),
+            PolicyDecision::Deferred(DeferReason::WriterUnavailable(_))
+        ));
+
+        let obs = StaticObserver(fx.clean_consumers());
+        let sreq = shared_req(
+            vec![target("telar/a")],
+            sid.as_str(),
+            "att-untracked-inpin",
+            "l-untracked-inpin",
+        );
+        let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &obs));
+        let (home_c, sid_c, dir_c) = (
+            fx.home.clone(),
+            sid.as_str().to_owned(),
+            dir_a.to_path_buf(),
+        );
+        let _hook = ArmedHook::arm(HookPoint::InsidePin, move || {
+            let route = SeatRunnerRoute {
+                runner: String::from("demo/runner/fake/1"),
+                options: BTreeMap::from([(
+                    String::from("targetDir"),
+                    ExactJson::String(dir_c.to_str().unwrap().to_owned()),
+                )]),
+            };
+            home_c
+                .save_seat_runner(&sid_c, &SeatRunnerEntry::new(route))
+                .unwrap();
+        });
+        assert!(matches!(
+            permit.associate(),
+            Err(PolicyOutcome::Deferred(DeferReason::WriterUnavailable(_)))
+        ));
+        let seen = fx.observe_ready();
+        assert_eq!(seen.uses().len(), 1);
+        assert_eq!(seen.uses()[0].attempt, "att-keep-bnd");
     }
 }

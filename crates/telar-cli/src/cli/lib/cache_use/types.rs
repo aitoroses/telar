@@ -273,6 +273,7 @@ pub(in super::super) struct SurvivingChild {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in super::super) struct ObservedConsumers {
     pub provenance: Option<InstallationProvenance>,
+    pub writer_domain_id: Option<String>,
     pub revision: u64,
     pub baseline: Option<BaselineStatus>,
     pub process_confinement: Confinement,
@@ -291,6 +292,13 @@ pub(in super::super) struct ObservedConsumers {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(in super::super) struct ContinuityToken {
+    pub domain_id: String,
+    pub identity_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(in super::super) struct AttemptEvidence {
     pub format: String,
     pub installation_generation: String,
@@ -305,6 +313,8 @@ pub(in super::super) struct AttemptEvidence {
     pub keys: BTreeMap<String, String>,
     pub generations: BTreeMap<String, u64>,
     pub witnesses: BTreeMap<String, PhysicalWitness>,
+    #[serde(default)]
+    pub continuity: Option<ContinuityToken>,
 }
 
 pub(in super::super) trait PolicyObserver {

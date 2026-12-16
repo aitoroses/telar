@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use telar_core::case::ActiveProjectionInputs;
 use telar_core::protocol::{
-    CaseId, CasesHash, JsonInteger, RulesSpec, parse_exact_json, sha256_hex,
+    CaseId, CasesHash, JsonInteger, RulesSpec, parse_exact_json, sha256_bytes_hex, sha256_hex,
 };
 use telar_core::seat::SeatId;
 use telar_core::trail::{
@@ -158,6 +158,10 @@ impl SqliteTrailStore {
     #[must_use]
     pub fn file_provenance(&self) -> Option<(&Path, FileIdentity)> {
         self.db.opened_file()
+    }
+
+    pub fn durable_head_digest(&self) -> Result<(u64, String), StoreError> {
+        sqlite_facts_digest(&self.db)
     }
 
     pub fn read_active_projection(
@@ -793,6 +797,44 @@ fn decode_raw_rows(rows: Vec<RawEntryRow>) -> Result<Vec<StoredEntry>, StoreErro
         });
     }
     Ok(out)
+}
+
+pub fn sqlite_facts_digest(db: &GrantedSqlite) -> Result<(u64, String), StoreError> {
+    db.with_read_transaction(
+        |err| map_files_err(&err),
+        || {
+            let rows = db
+                .query_rows(
+                    "SELECT seq, id, kind, COALESCE(case_id, ''), payload FROM facts ORDER BY seq",
+                    &[],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                        ))
+                    },
+                )
+                .map_err(|err| map_files_err(&err))?;
+            let mut max_seq: u64 = 0;
+            let mut buf = Vec::new();
+            for (raw_seq, id, kind, case_id, payload) in rows {
+                let seq = u64::try_from(raw_seq).map_err(|err| StoreError::Backend {
+                    message: format!("bad seq {raw_seq}: {err}"),
+                })?;
+                max_seq = seq;
+                buf.extend_from_slice(&seq.to_le_bytes());
+                for part in [id, kind, case_id, payload] {
+                    let len = u64::try_from(part.len()).unwrap_or(u64::MAX);
+                    buf.extend_from_slice(&len.to_le_bytes());
+                    buf.extend_from_slice(part.as_bytes());
+                }
+            }
+            Ok((max_seq, sha256_bytes_hex(&buf)))
+        },
+    )
 }
 
 fn map_files_err(err: &FilesError) -> StoreError {

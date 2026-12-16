@@ -4,6 +4,7 @@ use super::guard::{
     ActivePathToken, check_acquired_generations, check_shared_preconditions, matching_unused_rows,
     observe_store, unwind_shared_checked, verify_associate_delta,
 };
+use super::physical::{PhysicalWitness, merge_continuous_witness};
 use super::reconcile::map_retire_defer;
 use super::{AttemptEvidence, DeferReason, PolicyOutcome, SharedUseRequest};
 use core::fmt;
@@ -122,6 +123,11 @@ impl<'a> ReservedUsePermit<'a> {
             )));
         }
         let res = guard.finish(&seen).map_err(map_retire_defer);
+        if res.is_ok()
+            && let Ok(after) = reservations.observe()
+        {
+            decision.inst().on_reservation_commit(after.revision());
+        }
         drop(pin);
         drop(path_token);
         res
@@ -147,7 +153,6 @@ fn associate_under_pin(
     (paths, evidence): (&[ReservedPath], &mut AttemptEvidence),
 ) -> Result<(), (bool, PolicyOutcome)> {
     let base_evidence = evidence.clone();
-    let mut updated_witnesses = BTreeMap::new();
     let mut committed = false;
     let res = decision.with_current(
         Some(reservations),
@@ -160,38 +165,80 @@ fn associate_under_pin(
             verify_associate_state(decision, (req, paths, &base_evidence), (seen_live, ctx))
         },
         |ctx| {
-            let Some(seen_live) = ctx.observed else {
-                return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
-                    String::from("missing live reservation observation at associate"),
-                )));
-            };
-            let folded = decision.fold_witnesses_preview(ctx.identity_epoch)?;
-            let mut next_ev = base_evidence.clone();
-            next_ev.witnesses.clone_from(&folded);
-            updated_witnesses = folded;
-            let encoded = next_ev.encode().map_err(PolicyOutcome::Deferred)?;
-            guard
-                .associate(&encoded)
-                .map_err(|e| PolicyOutcome::Deferred(map_retire_defer(e)))?;
-            committed = true;
-            let seen_post = observe_store(reservations)?;
-            verify_associate_delta(
-                seen_live,
-                &seen_post,
-                &next_ev.attempt_id,
-                &next_ev.grant,
-                &encoded,
+            commit_associate_action(
+                decision,
+                (reservations, guard),
+                (&base_evidence, ctx),
+                &mut committed,
             )
-            .map_err(PolicyOutcome::Deferred)
         },
     );
     match res {
-        Ok(()) => {
-            evidence.witnesses = updated_witnesses;
+        Ok((witnesses, continuity)) => {
+            evidence.witnesses = witnesses;
+            evidence.continuity = continuity;
             Ok(())
         }
         Err(outcome) => Err((!committed, outcome)),
     }
+}
+
+type AssociatedCommitData = (
+    BTreeMap<String, PhysicalWitness>,
+    Option<super::ContinuityToken>,
+);
+
+fn commit_associate_action(
+    decision: &Decision<'_>,
+    (reservations, guard): (&Reservations, &CacheUse),
+    (base_evidence, ctx): (&AttemptEvidence, &CurrentContext<'_>),
+    committed: &mut bool,
+) -> Result<AssociatedCommitData, PolicyOutcome> {
+    let Some(seen_live) = ctx.observed else {
+        return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
+            String::from("missing live reservation observation at associate"),
+        )));
+    };
+    let fresh = decision.fold_witnesses_preview(ctx.identity_epoch)?;
+    let folded = merge_monotone_witnesses(&base_evidence.witnesses, &fresh);
+    let mut next_ev = base_evidence.clone();
+    next_ev.witnesses.clone_from(&folded);
+    next_ev.continuity = decision.inst().continuity_token();
+    let encoded = next_ev.encode().map_err(PolicyOutcome::Deferred)?;
+    guard
+        .associate(&encoded)
+        .map_err(|e| PolicyOutcome::Deferred(map_retire_defer(e)))?;
+    *committed = true;
+    let seen_post = observe_store(reservations)?;
+    verify_associate_delta(
+        seen_live,
+        &seen_post,
+        &next_ev.attempt_id,
+        &next_ev.grant,
+        &encoded,
+    )
+    .map_err(PolicyOutcome::Deferred)?;
+    decision.inst().on_reservation_commit(seen_post.revision());
+    Ok((folded, next_ev.continuity))
+}
+
+fn merge_monotone_witnesses(
+    prior: &BTreeMap<String, PhysicalWitness>,
+    fresh: &BTreeMap<String, PhysicalWitness>,
+) -> BTreeMap<String, PhysicalWitness> {
+    let mut out = BTreeMap::new();
+    for (gkey, fresh_w) in fresh {
+        let merged = prior.get(gkey).map_or_else(
+            || PhysicalWitness {
+                leaf: None,
+                complete_ancestry: false,
+                ..fresh_w.clone()
+            },
+            |prev_w| merge_continuous_witness(prev_w, fresh_w),
+        );
+        out.insert(gkey.clone(), merged);
+    }
+    out
 }
 
 type AssocTarget<'a> = (

@@ -6,6 +6,7 @@ use super::super::seat_state::read_seat_state_opt;
 use super::super::turn_pool::PoolSnapshot;
 use super::capability::{CheckedInstallation, InstallationProvenance};
 use super::coverage::{CoveragePlan, require_canonical_route_seat, seat_routes_provably_disjoint};
+use super::writer::runner_map_digest;
 use super::{DeferReason, DenyReason, ObservedConsumers, PolicyOutcome, RouteOutputSet, Subject};
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::seat::SeatId;
@@ -69,6 +70,7 @@ pub(super) struct Membership {
     pub provenance: InstallationProvenance,
     pub pool: PoolSnapshot,
     pub observer: ObservedConsumers,
+    pub runners_digest: String,
     pub seats: BTreeMap<SeatId, SeatEntry>,
     pub dispositions: BTreeMap<SeatId, SeatDisposition>,
     pub guarded_seats: BTreeSet<SeatId>,
@@ -88,6 +90,7 @@ impl Membership {
             .home()
             .read_seat_runners()
             .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e)))?;
+        let runners_digest = runner_map_digest(&runners);
         let pool = inst.pool().snapshot();
         let subject_seat = parse_subject_seat(subject)?;
         let candidates = collect_candidate_seats(
@@ -118,6 +121,7 @@ impl Membership {
             provenance,
             pool,
             observer,
+            runners_digest,
             seats,
             dispositions: BTreeMap::new(),
             guarded_seats: BTreeSet::new(),
@@ -170,6 +174,11 @@ impl Membership {
                 String::from("observer snapshot changed under policy protection"),
             )));
         }
+        if current.runners_digest != self.runners_digest {
+            return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
+                String::from("seat runner map changed under policy protection"),
+            )));
+        }
         verify_seats_match_both_ways(&self.seats, &current.seats)
     }
 
@@ -180,6 +189,39 @@ impl Membership {
             return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
                 String::from("seat coverage dispositions changed under policy protection"),
             )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn extend_with_new_owners(&mut self, current: &Self) -> Result<(), PolicyOutcome> {
+        if current.provenance != self.provenance
+            || current.pool != self.pool
+            || current.observer != self.observer
+            || current.runners_digest != self.runners_digest
+        {
+            return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
+                String::from("membership authority changed during owner discovery"),
+            )));
+        }
+        for (sid, exp_entry) in &self.seats {
+            match current.seats.get(sid) {
+                Some(cur_entry) if cur_entry == exp_entry => {}
+                Some(_) => {
+                    return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
+                        format!("seat {sid} membership changed during owner discovery"),
+                    )));
+                }
+                None => {
+                    return Err(PolicyOutcome::Deferred(DeferReason::MembershipChanged(
+                        format!("seat {sid} disappeared during owner discovery"),
+                    )));
+                }
+            }
+        }
+        for (sid, entry) in &current.seats {
+            if !self.seats.contains_key(sid) {
+                self.seats.insert(sid.clone(), entry.clone());
+            }
         }
         Ok(())
     }

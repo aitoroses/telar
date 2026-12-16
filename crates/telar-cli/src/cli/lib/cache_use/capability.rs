@@ -5,8 +5,8 @@ use super::super::disposable_caches::DisposableCache;
 use super::super::files_bridge::world_roots_for;
 use super::super::home::{InstallationHome, files_for_dir};
 use super::super::turn_pool::TurnPool;
-use super::writer::{WriterDomain, WriterPin};
-use super::{DeferReason, DenyReason, ObservedConsumers, PolicyOutcome};
+use super::writer::{ControlledSources, WriterBinding, WriterDomain, WriterPin};
+use super::{ContinuityToken, DeferReason, DenyReason, ObservedConsumers, PolicyOutcome};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -32,6 +32,7 @@ pub(in super::super) struct InstallationProvenance {
     pub trail_path: PathBuf,
     pub trail_ident: (u64, u64),
     pub trail_seq: u64,
+    pub trail_digest: String,
     pub granted_root: PathBuf,
     pub granted_ident: Option<(u64, u64)>,
     pub generation: String,
@@ -109,11 +110,43 @@ impl<'a> CheckedInstallation<'a> {
     }
 
     pub(super) fn try_pin_writers(&self) -> Result<Box<dyn WriterPin + 'a>, PolicyOutcome> {
+        let binding = self.writers.binding().map_err(PolicyOutcome::Deferred)?;
+        if !binding_matches_provenance(&binding, &self.provenance) {
+            return Err(PolicyOutcome::Deferred(DeferReason::WriterUnavailable(
+                String::from("writer domain is not bound to checked installation sources"),
+            )));
+        }
         self.writers.try_pin().map_err(PolicyOutcome::Deferred)
     }
 
+    pub(super) fn verify_controlled_sources(
+        &self,
+        live: &ControlledSources<'_>,
+    ) -> Result<(), PolicyOutcome> {
+        self.writers
+            .verify_sources(live)
+            .map_err(PolicyOutcome::Deferred)
+    }
+
+    pub(super) fn on_reservation_commit(&self, new_rev: u64) {
+        self.writers.on_reservation_commit(new_rev);
+    }
+
+    pub(super) fn continuity_epoch(&self) -> Option<(String, u64)> {
+        self.writers.continuity_epoch()
+    }
+
+    pub(super) fn continuity_token(&self) -> Option<ContinuityToken> {
+        self.writers
+            .continuity_epoch()
+            .map(|(domain_id, identity_epoch)| ContinuityToken {
+                domain_id,
+                identity_epoch,
+            })
+    }
+
     pub(super) fn identity_epoch(&self) -> u64 {
-        self.writers.identity_epoch()
+        self.writers.continuity_epoch().map_or(0, |(_, ep)| ep)
     }
 
     pub(super) fn recheck_provenance(&self) -> Result<InstallationProvenance, PolicyOutcome> {
@@ -216,7 +249,7 @@ fn build_provenance(
     instance: &str,
     config: &HostConfig,
     ((sr, si), (shr, shi), (cr, ci), (chr, chi)): HomeDirs,
-    (trail_path, trail_id, trail_seq): TrailInfo,
+    (trail_path, trail_id, trail_seq, trail_digest): TrailInfo,
     ((granted_root, granted_ident), subroots): (GrantedRootInfo, &[SubrootIdent]),
 ) -> InstallationProvenance {
     let generation = compute_generation(
@@ -238,10 +271,26 @@ fn build_provenance(
         trail_path,
         trail_ident: trail_id.parts(),
         trail_seq,
+        trail_digest,
         granted_root,
         granted_ident,
         generation,
     }
+}
+
+fn binding_matches_provenance(b: &WriterBinding, p: &InstallationProvenance) -> bool {
+    !b.domain_id.is_empty()
+        && b.instance == p.instance
+        && b.state_root == p.state_root
+        && b.state_ident == p.state_ident
+        && b.share_root == p.share_root
+        && b.share_ident == p.share_ident
+        && b.config_root == p.config_root
+        && b.config_ident == p.config_ident
+        && b.checkout_root == p.checkout_root
+        && b.checkout_ident == p.checkout_ident
+        && b.trail_path == p.trail_path
+        && b.trail_ident == p.trail_ident
 }
 
 fn verify_pool_binding(
@@ -299,7 +348,7 @@ fn verify_host_meta(
     Ok(())
 }
 
-type TrailInfo = (PathBuf, FileIdentity, u64);
+type TrailInfo = (PathBuf, FileIdentity, u64, String);
 
 fn verify_trail(
     share_power: &FilesPower,
@@ -331,21 +380,31 @@ fn verify_trail(
             "opened trail specification disagrees with loaded host config",
         )));
     }
-    let durable_seq = read_live_durable_seq(share_power, &expected_path, expected_id)?;
+    let (durable_seq, durable_digest) =
+        read_live_durable_head(share_power, &expected_path, expected_id)?;
+    let (engine_seq, engine_digest) = engine
+        .store()
+        .durable_head_digest()
+        .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e.to_string())))?;
     let applied_seq = engine.last_seq();
     if durable_seq != applied_seq {
         return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
             format!("trail engine seq {applied_seq} is behind durable head {durable_seq}"),
         )));
     }
-    Ok((expected_path, expected_id, applied_seq))
+    if engine_seq != applied_seq || engine_digest != durable_digest {
+        return Err(mismatch(String::from(
+            "opened trail durable facts disagree with live installation trail",
+        )));
+    }
+    Ok((expected_path, expected_id, applied_seq, durable_digest))
 }
 
-fn read_live_durable_seq(
+fn read_live_durable_head(
     share_power: &FilesPower,
     expected_path: &Path,
     expected_id: FileIdentity,
-) -> Result<u64, PolicyOutcome> {
+) -> Result<(u64, String), PolicyOutcome> {
     let live_db = share_power
         .open_existing_sqlite("trail.sqlite")
         .map_err(|e| match e {
@@ -367,10 +426,9 @@ fn read_live_durable_seq(
     }
     let live_store = SqliteTrailStore::open_existing_granted(live_db)
         .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e.to_string())))?;
-    let (_version, durable_seq) = live_store
-        .watch_state()
-        .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e.to_string())))?;
-    Ok(durable_seq)
+    live_store
+        .durable_head_digest()
+        .map_err(|e| PolicyOutcome::Deferred(DeferReason::Io(e.to_string())))
 }
 
 type GrantedRootInfo = (PathBuf, Option<(u64, u64)>);
@@ -567,7 +625,7 @@ fn push_opt(buf: &mut String, prefix: &str, val: Option<&str>) {
     }
 }
 
-fn push_exact_map(buf: &mut String, prefix: &str, map: &BTreeMap<String, ExactJson>) {
+pub(super) fn push_exact_map(buf: &mut String, prefix: &str, map: &BTreeMap<String, ExactJson>) {
     push_len(buf, prefix, map.len());
     for (k, v) in map {
         push_str_framed(buf, k);

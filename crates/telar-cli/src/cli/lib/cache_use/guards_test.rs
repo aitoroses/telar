@@ -129,6 +129,8 @@ mod tests {
 
         release.wait();
         holder.join().unwrap();
+        fx.writers
+            .sync_reservation_rev(fx.observe_ready().revision());
     }
 
     #[test]
@@ -165,6 +167,8 @@ mod tests {
 
         release.wait();
         holder.join().unwrap();
+        fx.writers
+            .sync_reservation_rev(fx.observe_ready().revision());
 
         assert!(matches!(
             fx.policy().with_exclusive_handoff(

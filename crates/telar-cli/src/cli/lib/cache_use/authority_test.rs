@@ -77,10 +77,12 @@ mod tests {
         fx: &Fixture,
         engine: &Engine<SqliteTrailStore, ManualClock>,
     ) -> ObservedConsumers {
+        fx.writers.sync_trail(engine);
         let inst =
             CheckedInstallation::new(&fx.home, &fx.config, engine, &fx.pool, &fx.writers).unwrap();
         ObservedConsumers {
             provenance: Some(inst.provenance().clone()),
+            writer_domain_id: Some(fx.writers.domain_id().to_owned()),
             baseline: Some(BaselineStatus::ProvenClean),
             process_confinement: Confinement::Unconfined,
             ..ObservedConsumers::default()
@@ -121,6 +123,7 @@ mod tests {
         ));
 
         let fresh = fx.reopen_engine();
+        fx.writers.sync_trail(&fresh);
         let inst =
             CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool, &fx.writers).unwrap();
         let policy = CachePolicy::new(inst);
@@ -174,6 +177,7 @@ mod tests {
         assert!(obs.calls.load(Ordering::SeqCst) >= 5);
 
         let fresh = fx.reopen_engine();
+        fx.writers.sync_trail(&fresh);
         let inst =
             CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool, &fx.writers).unwrap();
         let policy = CachePolicy::new(inst);
@@ -227,6 +231,7 @@ mod tests {
         ));
 
         let fresh = fx.reopen_engine();
+        fx.writers.sync_trail(&fresh);
         let inst =
             CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool, &fx.writers).unwrap();
         let policy = CachePolicy::new(inst);
@@ -276,6 +281,7 @@ mod tests {
         ));
 
         let fresh = fx.reopen_engine();
+        fx.writers.sync_trail(&fresh);
         let inst =
             CheckedInstallation::new(&fx.home, &fx.config, &fresh, &fx.pool, &fx.writers).unwrap();
         let policy = CachePolicy::new(inst);
@@ -448,6 +454,7 @@ mod tests {
         let handoff = ready.reservations.try_handoff(&reserve, op).unwrap();
         drop(handoff);
         let seen = ready.reservations.observe().unwrap();
+        fx.writers.sync_reservation_rev(seen.revision());
         let pend = seen.pending().iter().find(|p| p.operation == op).unwrap();
         let mut generations = BTreeMap::new();
         for p in &pend.paths {

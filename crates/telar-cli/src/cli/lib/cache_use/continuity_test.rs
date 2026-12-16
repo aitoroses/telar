@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod tests {
     use super::super::fixture_test::fixture::{
-        Fixture, ProofPathGen, decl_shared, expect_admitted, handoff_req, proof_exited, shared_req,
-        target,
+        CACHEDIR_TAG_CONTENT, Fixture, FixtureWriters, ProofPathGen, decl_shared, expect_admitted,
+        handoff_req, proof_exited, shared_req, target,
     };
     use super::super::guard::hook::{ArmedHook, HookPoint};
     use super::super::{
@@ -432,5 +432,273 @@ mod tests {
             });
             hobs
         });
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReachKind {
+        RetainedReader,
+        SurvivingChild,
+    }
+
+    fn open_witness(f: &File, p: &Path) -> PhysicalWitness {
+        PhysicalWitness::from_power(inspect_open_file_witness(f, Some(p)).unwrap())
+    }
+
+    fn make_tagged_stage(parent: &Path, name: &str, body: &[u8]) -> PathBuf {
+        let dir = parent.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("CACHEDIR.TAG"), CACHEDIR_TAG_CONTENT).unwrap();
+        fs::write(dir.join("payload.bin"), body).unwrap();
+        dir
+    }
+
+    fn attach_reach(
+        obs: &mut ObservedConsumers,
+        path: &Path,
+        witness: &PhysicalWitness,
+        reach: ReachKind,
+    ) {
+        match reach {
+            ReachKind::SurvivingChild => obs.surviving_children.push(SurvivingChild {
+                launch_id: String::from("other-launch-child"),
+                seat: None,
+                prospective_outputs: vec![path.to_path_buf()],
+                retained_objects: ChildRetainedObjects::Proven(Vec::new()),
+            }),
+            ReachKind::RetainedReader => obs.retained_descriptors.push(RetainedDescriptor {
+                holder: String::from("reader-moved"),
+                launch_id: None,
+                path: path.to_path_buf(),
+                witness: Some(witness.clone()),
+            }),
+        }
+    }
+
+    fn assert_blocks_and_clears_after_reach(
+        fx: &Fixture,
+        (att, launch, grant): (&str, &str, &str),
+        (path, witness): (&Path, &PhysicalWitness),
+        reach: ReachKind,
+    ) {
+        let rev_before = fx.observe_ready().revision();
+        let mut obs = fx.clean_consumers();
+        obs.exit_proofs
+            .push(proof_exited(att, launch, grant, both_paths(fx)));
+        attach_reach(&mut obs, path, witness, reach);
+        let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-blk-reach");
+        let called = AtomicBool::new(false);
+        assert!(matches!(
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &StaticObserver(obs), |_| {
+                    called.store(true, Ordering::SeqCst);
+                    (HandoffAction::Abort, ())
+                }),
+            PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
+        ));
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(fx.observe_ready().revision(), rev_before);
+
+        let mut clear_obs = fx.clean_consumers();
+        clear_obs
+            .exit_proofs
+            .push(proof_exited(att, launch, grant, both_paths(fx)));
+        assert!(matches!(
+            fx.policy()
+                .with_exclusive_handoff(&hreq, &StaticObserver(clear_obs), |_| (
+                    HandoffAction::Abort,
+                    ()
+                )),
+            PolicyDecision::Admitted(())
+        ));
+    }
+
+    #[test]
+    fn final_shared_plan_swap_restored_before_associate_blocks_reader_and_child() {
+        assert_final_shared_swap_case("reader", ReachKind::RetainedReader);
+        assert_final_shared_swap_case("child", ReachKind::SurvivingChild);
+    }
+
+    fn assert_final_shared_swap_case(label: &str, reach: ReachKind) {
+        let mut fx = Fixture::new(
+            &format!("cache-use-cont-final-{label}"),
+            &[decl_shared("telar/a"), decl_shared("telar/b")],
+        );
+        let sid = fx.add_active_seat();
+        let dir_a = fx.create_tagged_dir("cache", "telar/a");
+        fx.create_tagged_dir("cache", "telar/b");
+        fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
+        let parent = dir_a.parent().unwrap();
+        let aside_a = parent.join("a-final-aside");
+        let staged_b = make_tagged_stage(parent, "b-final-stage", b"b-final");
+
+        let (da, aa, sb) = (dir_a.clone(), aside_a.clone(), staged_b);
+        let _hook = ArmedHook::arm(HookPoint::FinalSharedPlan, move || {
+            fs::rename(&da, &aa).unwrap();
+            fs::rename(&sb, &da).unwrap();
+        });
+        let sreq = shared_req(
+            vec![target("telar/a"), target("telar/b")],
+            sid.as_str(),
+            &format!("att-fin-{label}"),
+            &format!("l-fin-{label}"),
+        );
+        let obs = StaticObserver(fx.clean_consumers());
+        let permit = expect_admitted(fx.policy().try_shared_use(&sreq, &obs));
+        let grant = permit.grant().to_owned();
+        let moved_b = parent.join("b-final-moved");
+        fs::rename(&dir_a, &moved_b).unwrap();
+        fs::rename(&aside_a, &dir_a).unwrap();
+        let assoc = permit.associate().unwrap();
+        let a_gkey = format!("{}\0telar/a", fx.root_str("cache"));
+        assert_eq!(
+            assoc.evidence().witnesses.get(&a_gkey).and_then(|w| w.leaf),
+            None
+        );
+        drop(assoc);
+
+        let moved_file = moved_b.join("payload.bin");
+        let open_reader = File::open(&moved_file).unwrap();
+        let rw = open_witness(&open_reader, &moved_file);
+        assert_blocks_and_clears_after_reach(
+            &fx,
+            (&sreq.attempt_id, &sreq.launch_id, &grant),
+            (&moved_file, &rw),
+            reach,
+        );
+        drop(open_reader);
+    }
+
+    #[test]
+    fn post_associate_swap_across_reconcile_retry_and_cold_reopen_blocks() {
+        assert_retry_swap_case("reader", ReachKind::RetainedReader);
+        assert_retry_swap_case("child", ReachKind::SurvivingChild);
+        assert_cold_reopen_unknown_continuity_blocks("reader", ReachKind::RetainedReader);
+        assert_cold_reopen_unknown_continuity_blocks("child", ReachKind::SurvivingChild);
+    }
+
+    fn assert_retry_swap_case(label: &str, reach: ReachKind) {
+        let mut fx = Fixture::new(
+            &format!("cache-use-cont-retry-{label}"),
+            &[decl_shared("telar/a"), decl_shared("telar/b")],
+        );
+        let sid = fx.add_active_seat();
+        let dir_a = fx.create_tagged_dir("cache", "telar/a");
+        fx.create_tagged_dir("cache", "telar/b");
+        fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
+        let sreq = shared_req(
+            vec![target("telar/a"), target("telar/b")],
+            sid.as_str(),
+            &format!("att-rty-{label}"),
+            &format!("l-rty-{label}"),
+        );
+        let grant = fx.associate_clean(&sreq);
+
+        let parent = dir_a.parent().unwrap();
+        let aside_a = parent.join("a-retry-aside");
+        let staged_b = make_tagged_stage(parent, "b-retry-stage", b"b-retry");
+        fx.writers
+            .try_write_identity(|| {
+                fs::rename(&dir_a, &aside_a).unwrap();
+                fs::rename(&staged_b, &dir_a).unwrap();
+            })
+            .unwrap();
+        let mid_rec = expect_admitted(
+            fx.policy()
+                .reconcile(&[], &StaticObserver(fx.clean_consumers())),
+        );
+        assert_eq!(mid_rec.uses().len(), 2);
+
+        let moved_b = parent.join("b-retry-moved");
+        fx.writers
+            .try_write_identity(|| {
+                fs::rename(&dir_a, &moved_b).unwrap();
+                fs::rename(&aside_a, &dir_a).unwrap();
+            })
+            .unwrap();
+        let moved_file = moved_b.join("payload.bin");
+        let open_reader = File::open(&moved_file).unwrap();
+        let rw = open_witness(&open_reader, &moved_file);
+        assert_blocks_and_clears_after_reach(
+            &fx,
+            (&sreq.attempt_id, &sreq.launch_id, &grant),
+            (&moved_file, &rw),
+            reach,
+        );
+        drop(open_reader);
+    }
+
+    fn assert_cold_reopen_unknown_continuity_blocks(label: &str, reach: ReachKind) {
+        let mut fx = Fixture::new(
+            &format!("cache-use-cont-cold-{label}"),
+            &[decl_shared("telar/a"), decl_shared("telar/b")],
+        );
+        let sid = fx.add_active_seat();
+        fx.create_tagged_dir("cache", "telar/a");
+        fx.create_tagged_dir("cache", "telar/b");
+        fx.enroll_clean(&[target("telar/a"), target("telar/b")]);
+        let sreq = shared_req(
+            vec![target("telar/a"), target("telar/b")],
+            sid.as_str(),
+            &format!("att-cold-{label}"),
+            &format!("l-cold-{label}"),
+        );
+        let grant = fx.associate_clean(&sreq);
+        let out_file = fx.checkout_dir.join("cold-disjoint.txt");
+        fs::write(&out_file, b"cold-disjoint").unwrap();
+        let open_reader = File::open(&out_file).unwrap();
+        let rw = open_witness(&open_reader, &out_file);
+
+        let engine_re = fx.reopen_engine();
+        let pool_re = fx.reopen_pool();
+        let writers_re = FixtureWriters::cold_reopen(&fx.home, &fx.checkout_dir, &engine_re);
+        let reopened_policy = CachePolicy::new(
+            CheckedInstallation::new(&fx.home, &fx.config, &engine_re, &pool_re, &writers_re)
+                .unwrap(),
+        );
+        assert_cold_policy_blocks_then_clears(
+            &fx,
+            (&reopened_policy, writers_re.domain_id()),
+            (&sreq.attempt_id, &sreq.launch_id, &grant),
+            (&out_file, &rw, reach),
+        );
+        drop(open_reader);
+    }
+
+    fn assert_cold_policy_blocks_then_clears(
+        fx: &Fixture,
+        (pol_re, dom_id): (&CachePolicy<'_>, &str),
+        (att, launch, grant): (&str, &str, &str),
+        (path, rw, reach): (&Path, &PhysicalWitness, ReachKind),
+    ) {
+        let rev_before = pol_re.observe_ready_store().unwrap().revision();
+        let mut obs = fx.clean_consumers();
+        obs.provenance = Some(pol_re.provenance().clone());
+        obs.writer_domain_id = Some(dom_id.to_owned());
+        obs.exit_proofs
+            .push(proof_exited(att, launch, grant, both_paths(fx)));
+        attach_reach(&mut obs, path, rw, reach);
+        let hreq = handoff_req(vec![target("telar/a"), target("telar/b")], "op-cold-blk");
+        assert!(matches!(
+            pol_re.with_exclusive_handoff(&hreq, &StaticObserver(obs), |_| (
+                HandoffAction::Abort,
+                ()
+            )),
+            PolicyDecision::Deferred(DeferReason::OutstandingUse { .. })
+        ));
+        assert_eq!(pol_re.observe_ready_store().unwrap().revision(), rev_before);
+
+        let mut clear_obs = fx.clean_consumers();
+        clear_obs.provenance = Some(pol_re.provenance().clone());
+        clear_obs.writer_domain_id = Some(dom_id.to_owned());
+        clear_obs
+            .exit_proofs
+            .push(proof_exited(att, launch, grant, both_paths(fx)));
+        assert!(matches!(
+            pol_re.with_exclusive_handoff(&hreq, &StaticObserver(clear_obs), |_| (
+                HandoffAction::Abort,
+                ()
+            )),
+            PolicyDecision::Admitted(())
+        ));
     }
 }
