@@ -131,6 +131,7 @@ mod tests {
     #[derive(PartialEq, Eq, Clone, Copy)]
     enum Delivery {
         Open,
+        Stage,
         Discard,
         Resume,
     }
@@ -140,7 +141,7 @@ mod tests {
         let (routes, creds) = install_acp_routes(&root);
         let cwd = root.display().to_string();
         let path = root.join("s1.jsonl");
-        let initial = if mode == Delivery::Resume {
+        let initial = if matches!(mode, Delivery::Resume | Delivery::Stage) {
             String::new()
         } else {
             near_limit_500_row(&cwd, &"字".repeat(1_000), "a")
@@ -178,6 +179,12 @@ mod tests {
             )
             .unwrap();
         }
+        if mode == Delivery::Stage {
+            drop(seed(&mut ep, &clock, &creds));
+            fs::write(&path, near_limit_500_row(&cwd, &"字".repeat(1_000), "a")).unwrap();
+            measure_stage(&mut ep, &clock, &creds, &register);
+            return;
+        }
         let _ledger = live_ledger::start();
         STATS.set(Stats::default());
         MEASURE.set(true);
@@ -185,6 +192,40 @@ mod tests {
         let mut ui = ClientSock::connect(ep.socket());
         handshake(&mut ep, &clock, &mut ui, ("surface", SEAT), &creds);
         deliver(&mut ep, &clock, ui, mode, &register);
+    }
+
+    #[test]
+    fn native_stage_allocation_includes_reads_spill_and_conversion() {
+        run(Delivery::Stage);
+    }
+
+    fn measure_stage(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        creds: &Path,
+        register: &Value,
+    ) {
+        use super::super::super::conversation_budget::observe;
+        use super::super::super::conversation_history_compact::LIVE_SIMULTANEOUS_BUDGET;
+
+        let mut ui = ClientSock::connect(ep.socket());
+        handshake(ep, clock, &mut ui, ("surface", SEAT), creds);
+        ui.send(&ui.frame("register", register));
+        observe::reset_stage_retained();
+        let usage = allocation_counter::measure(|| {
+            for _ in 0..64 {
+                let _ = ep.turn_clock(clock);
+                if observe::stage_retained_snapshot().1 >= 1_000_000 {
+                    break;
+                }
+            }
+        });
+        assert!(observe::stage_retained_snapshot().1 >= 1_000_000);
+        let peak = usize::try_from(usage.bytes_max).unwrap();
+        assert!(
+            peak <= LIVE_SIMULTANEOUS_BUDGET,
+            "read and stage peak {peak}"
+        );
     }
 
     fn seed(ep: &mut ConversationEndpoint, clock: &ManualClock, creds: &Path) -> Value {
