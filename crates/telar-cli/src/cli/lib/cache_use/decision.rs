@@ -546,7 +546,7 @@ pub(super) fn note_if_row_drifted(
             && l.complete_ancestry
             && expected.complete_ancestry
     });
-    if !intact {
+    if !intact && attempt.is_empty() {
         inst.note_identity_loss(attempt, gkey);
     }
 }
