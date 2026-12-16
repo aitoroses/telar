@@ -5,10 +5,11 @@ use super::conversation_budget::observe;
 use super::conversation_endpoint::Page;
 use super::conversation_history_compact::CompactHistoryItem;
 use super::conversation_history_index::{HistoryMetrics, PAGE_BYTES, PageEnd, u64_decimal_len};
+use super::conversation_item_encoder::{ItemEncodeStep, ItemFrameEncoder};
 use super::conversation_json_writer::{JsonWriter, WriteStep};
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
-use super::conversation_wire_frame::{ItemEncodeStep, ItemFrameEncoder, WireFrame};
+use super::conversation_wire_frame::WireFrame;
 use core::mem;
 use core::task::Poll;
 use serde_json::{Value, json};
@@ -653,6 +654,9 @@ impl PageBuilder {
             return AcceptItem::PageReady(self.begin_finish_page(items.len(), budget, metrics));
         };
         let max_item = env.max_body_len(next_u64, end);
+        if budget.encode_rem() == 0 {
+            return AcceptItem::PageReady(PageBuildStep::Pending);
+        }
         let Some(writer) = take_item_encoder(items, self.cur_index, max_item, soft_limit) else {
             return AcceptItem::Impossible;
         };
