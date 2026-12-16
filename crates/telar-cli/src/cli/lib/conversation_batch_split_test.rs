@@ -69,7 +69,7 @@ mod tests {
         from: Option<&Value>,
     ) -> SnapshotResult {
         let first = drain_page(hist, b, owner, req, from)?;
-        let mut all = first.items;
+        let mut all = first.decoded_items();
         let mut cur = first.cursor;
         let mut complete = first.complete;
         let mut steps = 0_usize;
@@ -81,7 +81,7 @@ mod tests {
             let mut tb = TurnBudget::fresh();
             match hist.next(b, owner, &cur, &mut tb) {
                 Paged::Ready(p) => {
-                    all.extend(p.items);
+                    all.extend(p.decoded_items());
                     cur = p.cursor;
                     complete = p.complete;
                 }
@@ -199,9 +199,9 @@ mod tests {
             p.cursor
         );
         assert!(p.complete);
-        assert_eq!(p.items.len(), 1);
-        assert_eq!(p.items[0]["revision"], json!(1));
-        assert_eq!(p.items[0]["text"], json!(format!("{text}-0")));
+        assert_eq!(p.decoded_items().len(), 1);
+        assert_eq!(p.decoded_items()[0]["revision"], json!(1));
+        assert_eq!(p.decoded_items()[0]["text"], json!(format!("{text}-0")));
         assert_eq!(p.cursor["offset"], json!(2));
     }
     #[test]
@@ -211,6 +211,72 @@ mod tests {
     #[test]
     fn history_batch_reference_split_resume_overlap_prior() {
         verify_replacement_resume(FirstRevision::BeforeRelease);
+    }
+
+    fn replacement_pair(cwd: &str, growing: usize, [small, large, mid]: [usize; 3]) -> String {
+        let mut rows = String::new();
+        for revision in 0..2 {
+            let mut row: Value =
+                serde_json::from_str(&blocks_row(cwd, "u-r", Some("m-r"), 2, "tmp")).unwrap();
+            for slot in 0..2 {
+                let text = match (revision, slot == growing) {
+                    (0, true) => "a".repeat(small),
+                    (0, false) => "B".repeat(large),
+                    (_, true) => "A".repeat(mid),
+                    (_, false) => "b".repeat(small),
+                };
+                row["message"]["content"][slot]["text"] = Value::String(text);
+            }
+            rows.push_str(&row.to_string());
+            rows.push('\n');
+        }
+        rows
+    }
+
+    #[test]
+    fn history_batch_reference_split_replaces_all_prior_slots_before_encoding() {
+        for (growing, live) in [(0, false), (1, false), (0, true), (1, true)] {
+            let root = scratch("resume-two-slots").unwrap();
+            let (routes, _) = install_acp_routes(&root);
+            let dir = root.join("transcripts");
+            fs::create_dir_all(&dir).unwrap();
+            let cwd = dir.display().to_string();
+            let path = dir.join("resume.jsonl");
+            fs::write(&path, "").unwrap();
+            let b = binding("s-swap", "g1");
+            route(&routes, (&b.seat, "g1"), (&cwd, &path));
+            let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
+            let (_, cursor) = collect_snapshot(&mut hist, &b, StreamOwner(1), "open").unwrap();
+            let sizes = if live {
+                [10, 440_000, 150_000]
+            } else {
+                [1, 400_000, 160_000]
+            };
+            let rows = replacement_pair(&cwd, growing, sizes);
+            let remaining = if live {
+                let (first, next) = rows.split_once('\n').unwrap();
+                append_str(&path, &format!("{first}\n"));
+                hist.inject_dirty_for_test(&b);
+                assert_eq!(
+                    drain_live_upserts(&mut hist, &b, StreamOwner(1), 2).len(),
+                    2
+                );
+                next
+            } else {
+                rows.as_str()
+            };
+            hist.release(&b, StreamOwner(1));
+            append_str(&path, remaining);
+            let (out, after) =
+                collect_snapshot_from(&mut hist, &b, StreamOwner(2), "resume", Some(&cursor))
+                    .unwrap();
+            assert_eq!(after["epoch"], cursor["epoch"], "growing slot {growing}");
+            if !live {
+                assert!(hist.metrics_snapshot().0.suffix_pulls > 0);
+            }
+            assert_eq!(after["offset"], json!(4));
+            assert_eq!(out, direct_project(&mut hist, &cwd, &rows));
+        }
     }
 
     fn append_str(path: &Path, data: &str) {
@@ -470,7 +536,7 @@ mod tests {
             resumed.cursor,
             json!({ "epoch": check.grp_cur["epoch"], "offset": want_off })
         );
-        assert_eq!(resumed.items, direct_full[n.saturating_mul(2)..]);
+        assert_eq!(resumed.decoded_items(), direct_full[n.saturating_mul(2)..]);
     }
 
     #[test]
@@ -781,6 +847,7 @@ mod tests {
         let (rec, cur1) =
             collect_snapshot_from(&mut hist, &b, StreamOwner(2), "r-1", Some(&cur0)).unwrap();
         assert_ne!(cur1["epoch"], cur0["epoch"]);
+        assert_eq!(hist.metrics_snapshot().0.suffix_pulls, 0);
         assert_eq!(cur1["offset"], json!(500));
         let direct = direct_project(&mut hist, &cwd, &format!("{r0}{r1}"));
         assert_eq!(rec, direct);
@@ -815,8 +882,12 @@ mod tests {
             }
             hist.release(&b, StreamOwner(1));
             append_str(&p, &row);
+            let before = hist.metrics_snapshot().0.suffix_pulls;
             let (rec, cur1) =
                 collect_snapshot_from(&mut hist, &b, StreamOwner(2), "r-1", Some(&cur0)).unwrap();
+            if !same_epoch {
+                assert_eq!(hist.metrics_snapshot().0.suffix_pulls, before);
+            }
             assert_eq!(cur1["epoch"] == cur0["epoch"], same_epoch);
             assert_eq!(cur1["offset"], json!(blocks));
             assert_eq!(rec, direct_project(&mut hist, &cwd, &row));

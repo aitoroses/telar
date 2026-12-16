@@ -258,7 +258,7 @@ pub(super) mod tests {
         for _ in 0..32 {
             match hist.page(b, owner, (req, None), &mut TurnBudget::fresh()) {
                 Paged::Pending => {}
-                Paged::Ready(p) => return p.items[0]["text"].clone(),
+                Paged::Ready(p) => return p.decoded_items()[0]["text"].clone(),
                 Paged::Unavailable => panic!("{fail_msg}"),
             }
         }
@@ -384,7 +384,7 @@ pub(super) mod tests {
                 break p;
             }
         };
-        assert_eq!(first.items.len(), 0);
+        assert_eq!(first.decoded_items().len(), 0);
         append_raw(&file, "\r\n");
         let mut got = Vec::new();
         for _ in 0..64 {

@@ -67,6 +67,19 @@ pub(super) struct JsonWriter {
     overflowed: bool,
 }
 
+#[cfg(test)]
+fn value_bytes(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len(),
+        Value::Array(items) => items.iter().map(value_bytes).sum(),
+        Value::Object(entries) => entries
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(value_bytes(v)))
+            .sum(),
+        Value::Bool(_) | Value::Null | Value::Number(_) => 0,
+    }
+}
+
 impl JsonWriter {
     pub(super) fn new_value(value: Value, max_len: usize) -> Self {
         Self {
@@ -110,6 +123,30 @@ impl JsonWriter {
     #[cfg(test)]
     pub(super) const fn retained_bytes(&self) -> usize {
         self.out.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn payload_bytes(&self) -> usize {
+        let mut len = self.out.len();
+        for f in &self.stack {
+            let held = match f {
+                Frame::Literal { bytes, .. } => bytes.len(),
+                Frame::Str { text, .. } => text.len(),
+                Frame::Value(value) => value_bytes(value),
+                Frame::Array { items, .. } => items.iter().map(value_bytes).sum(),
+                Frame::Object {
+                    entries,
+                    pending_val,
+                    ..
+                } => entries
+                    .iter()
+                    .map(|(k, v)| k.len().saturating_add(value_bytes(v)))
+                    .sum::<usize>()
+                    .saturating_add(pending_val.as_ref().map_or(0, value_bytes)),
+            };
+            len = len.saturating_add(held);
+        }
+        len
     }
 
     fn flush_pending(&mut self, budget: &mut TurnBudget, metrics: &mut HistoryMetrics) -> Emit {

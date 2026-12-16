@@ -59,20 +59,28 @@ mod tests {
     use super::super::conversation_auth::Binding;
     use super::super::conversation_bridge_progress_test::tests::open_test_world;
     use super::super::conversation_budget::{TURN_ENCODE_CAP, TurnBudget, observe};
-    use super::super::conversation_endpoint::{Paged, SnapshotSource};
+    use super::super::conversation_endpoint::{ConversationEndpoint, Paged, SnapshotSource};
     use super::super::conversation_history::{NativeHistory, set_test_route};
     use super::super::conversation_history_index::HistoryMetrics;
     use super::super::conversation_history_stage::{call_staged_bounded, exchange_with_credit};
+    use super::super::conversation_history_test::tests::{ClientSock, auth_seats, handshake};
     use super::super::conversation_history_test::tests::{install_acp_routes, user_line};
+    use super::super::conversation_host::ConversationDriver;
     use super::super::conversation_lifecycle::StreamOwner;
     use super::super::js_transport::JsTransport;
     use super::{PROBE, Probe, SAMPLE, Sample};
+    use serde_json::Value;
     use serde_json::json;
+    use std::collections::BTreeSet;
     use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
     use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
+    use telar_core::world::{ManualClock, TimestampMs};
     use telar_js::{JsPlugin, Limits, VerifiedModule};
     use telar_powers::process::CallDeadline;
     use telar_scratch::scratch;
+    use telar_scratch::socket_dir;
 
     fn load_throwing_transport() -> JsTransport {
         let src = r#"
@@ -130,6 +138,181 @@ export function call(frame) {
         assert_eq!(budget.encode_rem(), remaining);
         spend_remaining(&mut world, &mut budget, &mut metrics, remaining);
         sample
+    }
+
+    #[derive(Default)]
+    struct Trace {
+        thrown: Option<(u64, Sample, usize)>,
+        released: Vec<(u64, usize)>,
+        clean: bool,
+    }
+
+    struct ThrowingPeer {
+        hist: NativeHistory,
+        cap: usize,
+        trace: Arc<Mutex<Trace>>,
+    }
+
+    impl SnapshotSource for ThrowingPeer {
+        fn page(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            request: (&str, Option<&Value>),
+            budget: &mut TurnBudget,
+        ) -> Paged {
+            if budget.encode_rem() != TURN_ENCODE_CAP {
+                return Paged::Pending;
+            }
+            if self.hist.active_stage_ids_for_test().is_empty() {
+                return self.hist.page(binding, owner, request, budget);
+            }
+            let world = self.hist.world_for_test_mut().unwrap();
+            let original = world.transport.replace(load_throwing_transport());
+            let mut metrics = HistoryMetrics::default();
+            PROBE.set(Probe::Measure);
+            let result = exchange_with_credit(
+                world,
+                ("p", 0, || json!({"mode":"err"})),
+                (60, self.cap),
+                (budget, &mut metrics),
+            );
+            PROBE.set(Probe::Off);
+            world.transport = original;
+            assert!(result.is_none());
+            let mut trace = self.trace.lock().unwrap();
+            assert!(trace.thrown.is_none());
+            trace.thrown = Some((owner.0, SAMPLE.take(), budget.encode_rem()));
+            Paged::Unavailable
+        }
+
+        fn release(&mut self, _: &Binding, _: StreamOwner) {
+            panic!("unbudgeted owner release");
+        }
+
+        fn release_budgeted(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            budget: &mut TurnBudget,
+        ) {
+            self.trace
+                .lock()
+                .unwrap()
+                .released
+                .push((owner.0, budget.encode_rem()));
+            self.hist.release_budgeted(binding, owner, budget);
+            assert_eq!(self.hist.active_stage_ids_for_test(), Vec::<String>::new());
+            assert_eq!(
+                self.hist.closing_stage_ids_for_test().is_empty(),
+                self.cap == 256
+            );
+        }
+
+        fn service_cleanup(&mut self, active: &BTreeSet<u64>) -> usize {
+            let work = self.hist.service_cleanup(active);
+            let mut trace = self.trace.lock().unwrap();
+            if let Some((id, _, _)) = trace.thrown
+                && !trace.released.is_empty()
+                && !active.contains(&id)
+            {
+                trace.clean = self.hist.closing_stage_ids_for_test().is_empty();
+            }
+            work
+        }
+    }
+
+    fn assert_throw_turn(trace: &Trace, cap: usize, produced: usize) {
+        let (id, sample, balance) = trace.thrown.unwrap();
+        assert_eq!(sample.request, 60);
+        assert_eq!(sample.allocated, 0);
+        assert_eq!(sample.handed_off, cap);
+        assert_eq!(sample.production.total_produced(), cap);
+        let paid = sample.request.checked_add(cap).unwrap();
+        assert_eq!(balance, TURN_ENCODE_CAP.checked_sub(paid).unwrap());
+        assert_eq!(trace.released, [(id, balance)]);
+        assert!(produced >= paid && produced <= TURN_ENCODE_CAP);
+        if balance == 0 {
+            assert_eq!(produced, paid);
+        } else {
+            assert!(produced > paid);
+        }
+    }
+
+    fn prepare_throw(root: &Path, seat: &str) -> (NativeHistory, PathBuf) {
+        let (routes, creds) = install_acp_routes(root);
+        let cwd = root.display().to_string();
+        let path = root.join("throw.jsonl");
+        let row = user_line("s1", &cwd, "u", &"中".repeat(70_000));
+        fs::write(&path, format!("{row}\n")).unwrap();
+        set_test_route(
+            &routes,
+            seat,
+            "gen-1",
+            "s1",
+            (&cwd, &cwd, &path.display().to_string()),
+        );
+        (NativeHistory::new_with_manual_watch(routes), creds)
+    }
+
+    fn drive_throw(cap: usize) {
+        let root = scratch("throw-control").unwrap();
+        let sockets = socket_dir("throw-control").unwrap();
+        let seat = "s-000001";
+        let (hist, creds) = prepare_throw(&root, seat);
+        let auth = auth_seats(&[(seat, "gen-1")]);
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        let peer = ThrowingPeer {
+            hist,
+            cap,
+            trace: Arc::clone(&trace),
+        };
+        let mut ep = ConversationEndpoint::open(&sockets, &creds, auth, Box::new(peer)).unwrap();
+        let clock = ManualClock::new(TimestampMs::new(1000));
+        let mut sock = ClientSock::connect(ep.socket());
+        handshake(&mut ep, &clock, &mut sock, ("surface", seat), &creds);
+        sock.send(&sock.frame("register", &json!({"requestId":"r-throw"})));
+        let mut frames = Vec::new();
+        let mut settled = false;
+        for _ in 0..16 {
+            observe::reset();
+            let _ = ep.turn_clock(&clock);
+            let bytes = observe::snapshot()
+                .values()
+                .map(|b| b.total_encode())
+                .sum::<usize>();
+            assert!(bytes <= TURN_ENCODE_CAP, "turn overrun {bytes}");
+            let t = trace.lock().unwrap();
+            if !settled && t.thrown.is_some() {
+                assert_throw_turn(&t, cap, bytes);
+                settled = true;
+            }
+            frames.extend(
+                sock.drain()
+                    .1
+                    .into_iter()
+                    .filter(|v| v["kind"] != "activity"),
+            );
+            if t.clean && ep.peers.is_empty() && !frames.is_empty() {
+                break;
+            }
+        }
+        assert!(settled);
+        assert!(ep.peers.is_empty());
+        let t = trace.lock().unwrap();
+        assert!(t.clean);
+        assert_eq!(t.released.len(), 1);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["kind"], "error");
+        assert_eq!(frames[0]["code"], "CAPABILITY_UNAVAILABLE");
+        assert_eq!(frames[0]["requestId"], "r-throw");
+    }
+
+    #[test]
+    fn reserve_before_produce_throw_through_endpoint_release_control_and_reap() {
+        for cap in [256, 262_084] {
+            drive_throw(cap);
+        }
     }
 
     fn spend_remaining(

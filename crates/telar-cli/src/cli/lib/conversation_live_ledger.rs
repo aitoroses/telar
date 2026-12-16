@@ -513,7 +513,7 @@ mod tests {
             let Paged::Ready(p) = step else {
                 continue;
             };
-            items.extend(p.items);
+            items.extend(p.decoded_items());
             if p.complete {
                 return items;
             }
@@ -663,7 +663,7 @@ mod tests {
             let Paged::Ready(p) = step else {
                 continue;
             };
-            items.extend(p.items);
+            items.extend(p.decoded_items());
             if p.complete {
                 return (items, p.cursor, peak_rust_reducer);
             }

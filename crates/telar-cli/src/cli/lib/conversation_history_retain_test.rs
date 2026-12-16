@@ -6,7 +6,7 @@ use super::conversation_history_stage::{
     AccumDelta, PullItemBuilder, ReduceDelta, ReducedChunk, json_value_utf8_bytes,
 };
 use super::conversation_history_state::{Stream, StreamPhase};
-use super::conversation_page_writer::{EnvelopeBuilder, PageBuilder, SnapshotEnvelope};
+use super::conversation_page_writer::{EnvelopeBuilder, FrameSink, PageBuilder, SnapshotEnvelope};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -184,6 +184,7 @@ fn phase_retained_bytes(phase: &StreamPhase) -> usize {
                 .map_or(0, EnvelopeBuilder::retained_bytes)
                 .saturating_add(r.env.as_ref().map_or(0, SnapshotEnvelope::retained_bytes));
             sp.saturating_add(r.delta_total_bytes)
+                .saturating_add(r.frame_sink.as_ref().map_or(0, FrameSink::retained_bytes))
                 .saturating_add(act)
                 .saturating_add(env)
         }

@@ -22,9 +22,10 @@ use super::conversation_json_writer::{JsonWriter, WriteStep};
 use super::conversation_lifecycle::StreamOwner;
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
-use super::conversation_page_writer::{EnvelopeBuilder, EnvelopeStep, SnapshotEnvelope};
+use super::conversation_page_writer::{EnvelopeBuilder, EnvelopeStep, FrameSink, SnapshotEnvelope};
 use super::runner_impl::InstallationWorld;
 use core::mem;
+use core::task::Poll;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -50,6 +51,7 @@ pub(super) struct ResumeState {
     pub(super) delta_total_bytes: usize,
     pub(super) env_builder: Option<EnvelopeBuilder>,
     pub(super) env: Option<SnapshotEnvelope>,
+    pub(super) frame_sink: Option<FrameSink>,
     pub(super) active_encode: Option<(usize, JsonWriter)>,
     pub(super) seed_queue: VecDeque<usize>,
     pub(super) suffix_encode_queue: VecDeque<usize>,
@@ -137,6 +139,7 @@ fn build_resume_state(
         delta_total_bytes: 0,
         env_builder: Some(env_builder),
         env: None,
+        frame_sink: None,
         active_encode: None,
         seed_queue: VecDeque::new(),
         suffix_encode_queue: VecDeque::new(),
@@ -626,6 +629,7 @@ fn step_seed_prior_delta(
 
 fn ingest_suffix_changes(r: &mut ResumeState, changes: Vec<CompactHistoryItem>) -> Option<bool> {
     let max_log_u64 = u64::try_from(MAX_LOG).unwrap_or(u64::MAX);
+    let mut replaced = BTreeSet::new();
     for item in changes {
         let shared = item.re_intern_id(&mut r.staged_index.interner);
         let id = shared.id.clone();
@@ -638,8 +642,12 @@ fn ingest_suffix_changes(r: &mut ResumeState, changes: Vec<CompactHistoryItem>) 
         if r.staged_sent.saturating_sub(r.from_off) > max_log_u64 {
             return Some(false);
         }
-        r.suffix_encode_queue.push_back(order);
+        if let Some(old) = r.delta_encoded.remove(&order) {
+            r.delta_total_bytes = r.delta_total_bytes.checked_sub(old.len())?;
+        }
+        replaced.insert(order);
     }
+    r.suffix_encode_queue.extend(replaced);
     Some(true)
 }
 
@@ -721,12 +729,21 @@ fn step_resume_suffix_reduce(
         items: &mut r.staged_items,
         retired: &mut r.retired_orders,
     };
-    match pass.step_open(
+    #[cfg(test)]
+    let before = metrics.pull_calls;
+    let step = pass.step_open(
         world,
         route_meta,
         (&r.staged_index, open_retire),
         (budget, metrics),
-    ) {
+    );
+    #[cfg(test)]
+    {
+        metrics.suffix_pulls = metrics
+            .suffix_pulls
+            .saturating_add(metrics.pull_calls.saturating_sub(before));
+    }
+    match step {
         ReduceStep::Pending => {
             r.pending_reduce = Some(pass);
             SuffixStep::More
@@ -811,22 +828,13 @@ fn finish_resume(
         }
         StampCheck::Failed => return ResumeStep::YieldFallback,
     }
-    let need_finish = r
-        .delta_encoded
-        .len()
-        .saturating_sub(1)
-        .saturating_add(SnapshotEnvelope::var_len(r.staged_sent, PageEnd::Complete));
-    if budget.encode_rem() < need_finish {
-        s.phase = StreamPhase::Resuming(r);
-        return ResumeStep::Pending;
-    }
-    budget.charge_encode(need_finish);
-    metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(need_finish);
-    if !r.retired_orders.is_empty() {
-        return ResumeStep::YieldFallback;
-    }
-    let Some(page) = assemble_resume_page(s, &r) else {
-        return ResumeStep::YieldFallback;
+    let page = match assemble_resume_page(&mut r, budget, metrics) {
+        None => return ResumeStep::YieldFallback,
+        Some(Poll::Pending) => {
+            s.phase = StreamPhase::Resuming(r);
+            return ResumeStep::Pending;
+        }
+        Some(Poll::Ready(page)) => page,
     };
     s.index = r.staged_index;
     s.index_ready = r.rebuild == RebuildMode::RebuildIndex;
