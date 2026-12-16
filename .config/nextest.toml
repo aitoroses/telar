@@ -10,12 +10,8 @@ filter = "test(powers_cannot_be_constructed_without_a_grant)"
 threads-required = "num-test-threads"
 
 [test-groups]
+native-events = { max-threads = 1 }
 native-hosts = { max-threads = 4 }
-
-[[profile.default.overrides]]
-platform = 'cfg(target_os = "macos")'
-filter = 'package(=telar-cli)'
-test-group = 'native-hosts'
 
 [[profile.default.overrides]]
 platform = 'cfg(target_os = "macos")'
@@ -25,7 +21,12 @@ filter = '''
   | (binary(=suite) & package(=telar-cli) & test(/^(acp_live|attach|conversation)/))
 '''
 priority = 99
-threads-required = "num-test-threads"
+test-group = 'native-events'
+
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'package(=telar-cli)'
+test-group = 'native-hosts'
 
 [profile.formal]
 slow-timeout = { period = "60s" }
