@@ -226,15 +226,22 @@ mod tests {
         }
         append_str(path, &tail);
         for _ in 0..256 {
-            drop(hist.changes(b, StreamOwner(1), &mut tb()).unwrap());
+            assert!(
+                hist.changes(b, StreamOwner(1), &mut tb())
+                    .unwrap()
+                    .is_empty()
+            );
             if !hist.has_pending_work(b, StreamOwner(1)) {
                 break;
             }
         }
+        assert!(!hist.has_pending_work(b, StreamOwner(1)));
     }
 
     struct ScalingReport {
         input_bytes: usize,
+        first_incomplete: bool,
+        visible_rows: usize,
         open: HistoryMetrics,
         tail_input: usize,
         tail: HistoryMetrics,
@@ -260,63 +267,65 @@ mod tests {
         }
     }
 
-    pub(super) fn scale_rows(root: &Path, rows: usize) -> (Routes, String, PathBuf, usize) {
-        let routes = install_acp_routes(root);
-        let tdir = root.join("tr");
+    fn write_rows(
+        routes: &Routes,
+        root: &Path,
+        (dir, rows, pad): (&str, usize, &str),
+    ) -> (String, PathBuf, usize) {
+        let tdir = root.join(dir);
         fs::create_dir_all(&tdir).unwrap();
         let cwd = tdir.canonicalize().unwrap().display().to_string();
-        let path = tdir.join("s1.jsonl");
-        let mut content = String::new();
+        let (path, mut content) = (tdir.join("s1.jsonl"), String::new());
         for i in 0..rows {
-            content.push_str(&user_row(
-                "s1",
-                &cwd,
-                &format!("u-{i}"),
-                &format!("msg-{i}"),
-            ));
+            let body = if pad.is_empty() {
+                format!("msg-{i}")
+            } else {
+                format!("msg-{i}-{pad}")
+            };
+            content.push_str(&user_row("s1", &cwd, &format!("u-{i}"), &body));
             content.push('\n');
         }
         fs::write(&path, &content).unwrap();
-        route_seat(&routes, (SEAT1, "gen-1", "s1"), (&cwd, &path));
-        (routes, cwd, path, content.len())
+        route_seat(routes, (SEAT1, "gen-1", "s1"), (&cwd, &path));
+        (cwd, path, content.len())
     }
 
-    fn measure_scaling_run(rows: usize, hidden_tail: usize) -> ScalingReport {
-        let tag = format!("prf-scale-{rows}-{hidden_tail}");
-        let root = scratch(&tag).unwrap();
-        let (routes, cwd, path, input_bytes) = scale_rows(&root, rows);
-        let mut hist = NativeHistory::new(Arc::clone(&routes));
+    pub(super) fn scale_rows(root: &Path, rows: usize) -> (Routes, String, PathBuf, usize) {
+        let routes = install_acp_routes(root);
+        let (cwd, path, len) = write_rows(&routes, root, ("tr", rows, ""));
+        (routes, cwd, path, len)
+    }
+
+    fn measure_scaling_fixture(
+        routes: &Routes,
+        (cwd, path, input_bytes): (&str, &Path, usize),
+        hidden_tail: usize,
+    ) -> ScalingReport {
+        let mut hist = NativeHistory::new(Arc::clone(routes));
         let b = binding_for(SEAT1, "gen-1");
         let mut page = drain_open_page(&mut hist, &b, StreamOwner(1), "r-1", None);
+        let (first_incomplete, mut visible_rows) = (!page.complete, page.decoded_items().len());
         while !page.complete {
             page = drain_next_page(&mut hist, &b, StreamOwner(1), &page.cursor);
+            visible_rows = visible_rows.saturating_add(page.decoded_items().len());
         }
         let (open, retained_open) = hist.metrics_snapshot();
-
-        let tail_start = fs::metadata(&path).unwrap().len();
+        let tail_start = fs::metadata(path).unwrap().len();
         if hidden_tail > 0 {
-            drain_hidden_tail(&mut hist, &b, &path, &cwd, hidden_tail);
+            drain_hidden_tail(&mut hist, &b, path, cwd, hidden_tail);
         }
-        let tail_input = usize::try_from(
-            fs::metadata(&path)
-                .unwrap()
-                .len()
-                .saturating_sub(tail_start),
-        )
-        .unwrap();
+        let tail_len = fs::metadata(path).unwrap().len().saturating_sub(tail_start);
+        let tail_input = usize::try_from(tail_len).unwrap();
         let (after_tail, _) = hist.metrics_snapshot();
         hist.release(&b, StreamOwner(1));
         let (_, retained_detached) = hist.metrics_snapshot();
-        drop(drain_open_page(
-            &mut hist,
-            &b,
-            StreamOwner(2),
-            "r-2",
-            Some(&page.cursor),
-        ));
+        let cur = Some(&page.cursor);
+        drop(drain_open_page(&mut hist, &b, StreamOwner(2), "r-2", cur));
         let (after_resume, _) = hist.metrics_snapshot();
         ScalingReport {
             input_bytes,
+            first_incomplete,
+            visible_rows,
             open,
             tail_input,
             tail: sub_metrics(after_tail, open),
@@ -326,10 +335,36 @@ mod tests {
         }
     }
 
-    fn verify_two_seat_fairness() {
-        let root = scratch("prf-fair-two").unwrap();
-        let routes = install_acp_routes(&root);
-        let tdir = root.join("tr");
+    fn measure_scaling_run(
+        routes: &Routes,
+        root: &Path,
+        rows: usize,
+        hidden_tail: usize,
+    ) -> ScalingReport {
+        let (dir, pad) = (format!("tr-{rows}-{hidden_tail}"), "m".repeat(520));
+        let (cwd, path, len) = write_rows(routes, root, (&dir, rows, &pad));
+        measure_scaling_fixture(routes, (&cwd, &path, len), hidden_tail)
+    }
+
+    fn assert_scaling_tail_and_resume(
+        r: &ScalingReport,
+        (rows, hidden_batches): (usize, usize),
+        (max_state, max_tail_state, max_tail_visits): (usize, usize, usize),
+    ) {
+        assert!(r.first_incomplete && r.visible_rows == rows);
+        assert!(r.open.proj_calls >= rows / 64 && r.open.proj_state_bytes < max_state);
+        assert!(r.tail_input > 0 && r.tail.proj_calls >= hidden_batches);
+        assert!(r.tail.proj_state_bytes > 0 && r.tail.proj_state_bytes < max_tail_state);
+        assert!(r.tail.key_visits <= max_tail_visits);
+        assert!(r.retained_detached < r.retained_open && r.resume.proj_calls == 0);
+        assert_eq!(
+            r.resume.hash_bytes,
+            r.input_bytes.saturating_add(r.tail_input)
+        );
+    }
+
+    fn verify_two_seat_fairness(routes: &Routes, root: &Path) {
+        let tdir = root.join("tr-fair");
         fs::create_dir_all(&tdir).unwrap();
         let cwd = tdir.canonicalize().unwrap().display().to_string();
         let (p1, p2) = (tdir.join("s1.jsonl"), tdir.join("s2.jsonl"));
@@ -339,88 +374,49 @@ mod tests {
             big.push('\n');
         }
         fs::write(&p1, &big).unwrap();
-        fs::write(
-            &p2,
-            format!("{}\n", user_row("s2", &cwd, "u-2", "fast-seat")),
-        )
-        .unwrap();
-        set_test_route(
-            &routes,
-            SEAT1,
-            "gen-1",
-            "s1",
-            (&cwd, &cwd, &p1.display().to_string()),
-        );
-        set_test_route(
-            &routes,
-            SEAT2,
-            "gen-2",
-            "s2",
-            (&cwd, &cwd, &p2.display().to_string()),
-        );
-        let mut hist = NativeHistory::new(Arc::clone(&routes));
+        let fast = format!("{}\n", user_row("s2", &cwd, "u-2", "fast-seat"));
+        fs::write(&p2, fast).unwrap();
+        route_seat(routes, (SEAT1, "gen-1", "s1"), (&cwd, &p1));
+        route_seat(routes, (SEAT2, "gen-2", "s2"), (&cwd, &p2));
+        let mut hist = NativeHistory::new(Arc::clone(routes));
         let (b1, b2) = (binding_for(SEAT1, "gen-1"), binding_for(SEAT2, "gen-2"));
-        assert_eq!(
-            hist.page(&b1, StreamOwner(1), ("r-1", None), &mut tb()),
-            Paged::Pending
-        );
-        let p2_ready = hist.page(&b2, StreamOwner(2), ("r-2", None), &mut tb());
+        let p1_step = hist.page(&b1, StreamOwner(1), ("r-1", None), &mut tb());
+        assert_eq!(p1_step, Paged::Pending);
+        let p2_step = hist.page(&b2, StreamOwner(2), ("r-2", None), &mut tb());
         assert!(
-            matches!(p2_ready, Paged::Ready(_)),
+            matches!(p2_step, Paged::Ready(_)),
             "seat 2 must progress before seat 1 finishes"
         );
     }
 
     #[test]
     fn proof_bounded_work_bursts_scaling_hidden_tail_and_fairness() {
-        let r2 = measure_scaling_run(2_048, 0);
-        let r4 = measure_scaling_run(4_096, 0);
-        let r8 = measure_scaling_run(8_192, 1_000);
-        let (s2k, s4k, s8k) = (
-            r2.open.proj_state_bytes,
-            r4.open.proj_state_bytes,
-            r8.open.proj_state_bytes,
-        );
-        let (w2k, w4k, w8k) = (
-            r2.open.worst_pump_bytes,
-            r4.open.worst_pump_bytes,
-            r8.open.worst_pump_bytes,
-        );
-        let tail_state = r8.tail.proj_state_bytes;
+        let root = scratch("prf-scale-all").unwrap();
+        let routes = install_acp_routes(&root);
+        let r1 = measure_scaling_run(&routes, &root, 256, 0);
+        let r2 = measure_scaling_run(&routes, &root, 512, 0);
+        let r4 = measure_scaling_run(&routes, &root, 1_024, 128);
+        let [s1, s2, s4] = [&r1, &r2, &r4].map(|r| r.open.proj_state_bytes);
+        let [w1, w2, w4] = [&r1, &r2, &r4].map(|r| r.open.worst_pump_bytes);
 
-        assert!(s2k > 0 && s4k > s2k && s8k > s4k);
-        assert!(
-            s4k <= s2k.saturating_mul(23) / 10,
-            "4k state {s4k} vs 2k {s2k}"
-        );
-        assert!(
-            s8k <= s4k.saturating_mul(23) / 10,
-            "8k state {s8k} vs 4k {s4k}"
-        );
-        assert!(
-            s8k < 25_000_000,
-            "8k state {s8k} must stay well below 161,205,125"
-        );
-        assert!(
-            tail_state < 1_000_000,
-            "1k tail state {tail_state} must be O(tail), was 40,728,372"
-        );
-        assert!(
-            r8.tail.key_visits <= 3_000,
-            "hidden tail visits only its own keys: {}",
-            r8.tail.key_visits
-        );
-        assert!(w8k <= w2k.saturating_mul(2) && w4k <= w2k.saturating_mul(2));
-        assert!(r8.retained_detached < r8.retained_open);
-        assert_eq!(
-            r8.resume.proj_calls, 0,
-            "unchanged resume must re-hash without reprojecting"
-        );
-        assert_eq!(
-            r8.resume.hash_bytes,
-            r8.input_bytes.saturating_add(r8.tail_input)
-        );
-        verify_two_seat_fairness();
+        assert!(r1.open.proj_calls >= 4 && r2.open.proj_calls >= 8);
+        assert!(r2.input_bytes > 262_144 && r4.input_bytes > 524_288);
+        assert_eq!((r1.visible_rows, r2.visible_rows), (256, 512));
+        assert!(s1 > 0 && s2 > s1 && s4 > s2);
+        assert!(s2 <= s1.saturating_mul(23) / 10, "2x state {s2} vs 1x {s1}");
+        assert!(s4 <= s2.saturating_mul(23) / 10, "4x state {s4} vs 2x {s2}");
+        assert!(w4 <= w1.saturating_mul(2) && w2 <= w1.saturating_mul(2));
+        assert_scaling_tail_and_resume(&r4, (1_024, 2), (3_125_000, 128_000, 384));
+        verify_two_seat_fairness(&routes, &root);
+    }
+
+    #[test]
+    fn proof_bounded_work_bursts_scaling_hidden_tail_and_fairness_absolute_control() {
+        let root = scratch("prf-scale-8192").unwrap();
+        let (routes, cwd, path, input_bytes) = scale_rows(&root, 8_192);
+        let r8 = measure_scaling_fixture(&routes, (&cwd, &path, input_bytes), 1_000);
+        assert!(r8.open.proj_state_bytes > 0 && r8.input_bytes > 524_288);
+        assert_scaling_tail_and_resume(&r8, (8_192, 16), (25_000_000, 1_000_000, 3_000));
     }
 
     fn verify_lazy_paging_4k(hist: &mut NativeHistory, b1: &Binding) {
