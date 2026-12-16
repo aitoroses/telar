@@ -254,17 +254,31 @@ enum AcceptItem {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct PageParts {
-    items: VecDeque<Vec<u8>>,
+    items: VecDeque<Option<Vec<u8>>>,
     len: usize,
 }
 
 impl PageParts {
     fn push(&mut self, item: Vec<u8>) {
+        self.push_segmented(Vec::new(), item);
+    }
+
+    fn push_segmented(&mut self, segments: Vec<Vec<u8>>, item: Vec<u8>) {
+        if !self.items.is_empty() {
+            self.items.push_back(None);
+        }
+        self.len = self
+            .len
+            .saturating_add(segments.iter().map(Vec::len).sum::<usize>());
+
         self.len = self
             .len
             .saturating_add(usize::from(!self.items.is_empty()))
             .saturating_add(item.len());
-        self.items.push_back(item);
+        self.items.extend(segments.into_iter().map(Some));
+        if !item.is_empty() {
+            self.items.push_back(Some(item));
+        }
     }
 }
 
@@ -286,7 +300,6 @@ enum FramePart {
     Offset,
     Meta,
     Item,
-    Comma,
     Suffix,
     Done,
 }
@@ -357,8 +370,7 @@ impl FrameSink {
             FramePart::Cursor => &env.mid_cursor,
             FramePart::Offset => self.digits.as_bytes(),
             FramePart::Meta => &env.mid_meta,
-            FramePart::Item => self.parts.items.front()?,
-            FramePart::Comma => b",",
+            FramePart::Item => self.parts.items.front()?.as_deref().unwrap_or(b","),
             FramePart::Suffix => &env.suffix,
             FramePart::Done => return None,
         })
@@ -371,15 +383,17 @@ impl FrameSink {
             FramePart::Cursor => FramePart::Offset,
             FramePart::Offset => FramePart::Meta,
             FramePart::Meta if self.parts.items.is_empty() => FramePart::Suffix,
-            FramePart::Meta | FramePart::Comma => FramePart::Item,
+            FramePart::Meta => FramePart::Item,
             FramePart::Item => {
                 let item = self.parts.items.pop_front()?;
-                self.parts.len = self.parts.len.checked_sub(item.len())?;
+                self.parts.len = self
+                    .parts
+                    .len
+                    .checked_sub(item.as_ref().map_or(1, Vec::len))?;
                 if self.parts.items.is_empty() {
                     FramePart::Suffix
                 } else {
-                    self.parts.len = self.parts.len.checked_sub(1)?;
-                    FramePart::Comma
+                    FramePart::Item
                 }
             }
             FramePart::Suffix => FramePart::Done,
@@ -437,6 +451,7 @@ pub(super) struct PageBuilder {
     env: Option<SnapshotEnvelope>,
     cur_index: usize,
     body: PageParts,
+    segments: Vec<Vec<u8>>,
     active: Option<JsonWriter>,
     pending_finish: Option<FrameSink>,
     carry: Option<CarryItem>,
@@ -450,6 +465,7 @@ impl PageBuilder {
             env: None,
             cur_index: start_index,
             body: PageParts::default(),
+            segments: Vec::new(),
             active: None,
             pending_finish: None,
             carry: None,
@@ -491,6 +507,7 @@ impl PageBuilder {
             );
         env_b
             .saturating_add(self.body.len)
+            .saturating_add(self.segments.iter().map(Vec::len).sum::<usize>())
             .saturating_add(act_b)
             .saturating_add(pend_b)
             .saturating_add(carry_b)
@@ -531,10 +548,14 @@ impl PageBuilder {
         } else {
             PageEnd::Partial
         };
-        if env.frame_len(next_u64, end, encoded.len()) > PAGE_BYTES {
+        let encoded_len = encoded
+            .len()
+            .saturating_add(self.segments.iter().map(Vec::len).sum::<usize>());
+        if env.frame_len(next_u64, end, encoded_len) > PAGE_BYTES {
             return None;
         }
-        self.body.push(encoded);
+        self.body
+            .push_segmented(mem::take(&mut self.segments), encoded);
         self.cur_index = next_idx;
         Some(true)
     }
@@ -610,7 +631,10 @@ impl PageBuilder {
         } else {
             PageEnd::Partial
         };
-        if env.frame_len(next_u64, end, encoded.len()) > PAGE_BYTES {
+        let encoded_len = encoded
+            .len()
+            .saturating_add(self.segments.iter().map(Vec::len).sum::<usize>());
+        if env.frame_len(next_u64, end, encoded_len) > PAGE_BYTES {
             return AcceptItem::Impossible;
         }
         let sep = usize::from(!self.body.items.is_empty());
@@ -618,12 +642,13 @@ impl PageBuilder {
             .body
             .len
             .saturating_add(sep)
-            .saturating_add(encoded.len());
+            .saturating_add(encoded_len);
         if !self.body.items.is_empty() && env.frame_len(next_u64, end, next_body) > PAGE_BYTES {
             self.carry = Some((self.cur_index, encoded));
             return AcceptItem::PageReady(self.begin_finish_page(total_items, budget, metrics));
         }
-        self.body.push(encoded);
+        self.body
+            .push_segmented(mem::take(&mut self.segments), encoded);
         self.cur_index = next_idx;
         #[cfg(test)]
         live_ledger::set_page_writer_bytes(self.writer_live_bytes());
@@ -696,7 +721,7 @@ impl PageBuilder {
         let Some(mut active) = self.active.take() else {
             return AcceptItem::Impossible;
         };
-        match active.step(budget, metrics) {
+        match active.step_paged(&mut self.segments, budget, metrics) {
             WriteStep::Pending => {
                 self.active = Some(active);
                 AcceptItem::PageReady(PageBuildStep::Pending)

@@ -469,8 +469,12 @@ mod tests {
     const SESS: &str = "s-peak";
 
     fn near_limit_500_row(cwd: &str, uuid: &str, tag: &str) -> String {
+        sized_row(cwd, uuid, tag, [2020, 2020])
+    }
+
+    fn sized_row(cwd: &str, uuid: &str, tag: &str, [first, rest]: [usize; 2]) -> String {
         let blocks: Vec<Value> = (0..500_usize)
-            .map(|i| json!({ "type": "text", "text": format!("{tag}-{i:03}-{}", "x".repeat(2_020)) }))
+            .map(|i| json!({ "type": "text", "text": format!("{tag}-{i:03}-{}", "x".repeat(if i==0 {first} else {rest})) }))
             .collect();
         let row = format!(
             "{}\n",
@@ -806,6 +810,34 @@ mod tests {
             Some(&stale),
         );
         assert_ne!(open_cur["epoch"], fallback_cur["epoch"]);
+    }
+
+    #[test]
+    fn live_peak_ledger_500_block_skewed_item_releases_output_fragments() {
+        let root = scratch("live-skew").unwrap();
+        let (routes, _) = install_acp_routes(&root);
+        let cwd = root.display().to_string();
+        let row = sized_row(&cwd, &"字".repeat(1_000), "a", [450_000, 1_122]);
+        let b = setup_peak_binding(&routes, "s-peak", &cwd, &root.join("skew.jsonl"), &row);
+        let mut hist = NativeHistory::new_with_manual_watch(routes);
+        let _ledger = live_ledger::start();
+        let _peaks = observe::track_rust_peaks();
+        observe::reset_stage_retained();
+        live_ledger::reset_peaks();
+        let (items, _, peak) = collect_snapshot_from(&mut hist, &b, StreamOwner(1), "skew", None);
+        assert_eq!(items.len(), 500);
+        for (i, item) in items.iter().enumerate() {
+            let n = if i == 0 { 450_000 } else { 1_122 };
+            assert_eq!(item["text"], format!("a-{i:03}-{}", "x".repeat(n)));
+        }
+        let payload = text_payload_bytes(&items, "a-");
+        assert_live_peak_bounds(
+            "skew",
+            live_ledger::snapshot(),
+            observe::stage_retained_snapshot().1,
+            peak,
+            payload,
+        );
     }
 
     #[test]
