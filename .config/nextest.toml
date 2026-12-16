@@ -18,9 +18,14 @@ native-hosts = { max-threads = 4 }
 platform = 'cfg(target_os = "macos")'
 filter = '''
   test(watch) | test(recovery_r2::real_start::) | test(recovery_r3::)
-  | test(host_loop_exposes_refusal_report) | test(acp_turns::)
-  | (binary(=suite) & package(=telar-cli) & test(/^(acp_live|attach)/))
+  | test(host_loop_exposes_refusal_report) | test(live_mode_attach_)
 '''
+priority = 100
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'test(acp_turns::) | (binary(=suite) & package(=telar-cli) & test(/^(acp_live|attach)/))'
 priority = 99
 test-group = 'native-events'
 
