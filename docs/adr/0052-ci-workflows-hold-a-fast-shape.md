@@ -42,5 +42,7 @@ Under [ADR 0070](0070-gates-fail-to-a-named-seat-and-prove-on-real-work-before-b
 this signal is advisory during rollout. It preserves the recipe exit code.
 
 On macOS, tests that depend on native filesystem notifications run before
-bulk writes. Script proofs can run alongside SDK and example checks after
+bulk writes. Other CLI tests share four slots. SDK tests default to four
+workers on macOS, where concurrent host launches delayed short tests.
+Script proofs can run alongside SDK and example checks after
 Rust tests finish. Script-only edits still run just the affected scripts.
