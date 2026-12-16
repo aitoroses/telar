@@ -13,6 +13,7 @@ use std::sync::Arc;
 const ESC_VALIDATE_CAP: usize = 16_384;
 const ESC_WRITE_CAP: usize = 8_192;
 const INLINE_TEXT_THRESHOLD: usize = 512;
+const INLINE_ANCHOR_THRESHOLD: usize = 64;
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct ChunkBuf {
@@ -226,6 +227,52 @@ pub(super) fn push_json_escaped_byte(out: &mut Vec<u8>, b: u8) {
             out.extend_from_slice(&[b'\\', b'u', b'0', b'0', hi, lo]);
         }
         _ => out.push(b),
+    }
+}
+
+fn plain_json_prefix_len(s: &str, max_bytes: usize) -> usize {
+    let cap = s.len().min(max_bytes);
+    let prefix = s.as_bytes().get(..cap).unwrap_or_default();
+    let mut end = prefix
+        .iter()
+        .position(|&b| b < 0x20 || b == b'"' || b == b'\\')
+        .unwrap_or(prefix.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    end
+}
+
+fn push_escaped_bounded(out: &mut Vec<u8>, text: &str, pos: &mut usize, cap: usize) {
+    let mut left = cap;
+    while left > 0 {
+        let rem = text.get(*pos..).unwrap_or_default();
+        if rem.is_empty() {
+            break;
+        }
+        let plain = plain_json_prefix_len(rem, left);
+        if plain > 0 {
+            let end = pos.saturating_add(plain);
+            if let Some(slice) = text.as_bytes().get(*pos..end) {
+                out.extend_from_slice(slice);
+            }
+            *pos = end;
+            left = left.saturating_sub(plain);
+            continue;
+        }
+        let Some(&b) = rem.as_bytes().first() else {
+            break;
+        };
+        if b >= 0x80 {
+            break;
+        }
+        let need = json_byte_escaped_len(b);
+        if need > left {
+            break;
+        }
+        push_json_escaped_byte(out, b);
+        *pos = pos.saturating_add(1);
+        left = left.saturating_sub(need);
     }
 }
 
@@ -458,12 +505,49 @@ impl ValidateCursor {
         let Some(chunk) = frame.chunks.get(self.seg_idx) else {
             return Some(("", true));
         };
-        if let FrameChunk::Raw(bytes) = chunk
-            && bytes.len().saturating_sub(self.byte_pos) >= max_bytes.min(ESC_VALIDATE_CAP)
-        {
-            return self.next_raw_chunk(frame, bytes, max_bytes);
+        let fast_min = max_bytes.min(ESC_VALIDATE_CAP);
+        match chunk {
+            FrameChunk::Raw(bytes) if bytes.len().saturating_sub(self.byte_pos) >= fast_min => {
+                return self.next_raw_chunk(frame, bytes, max_bytes);
+            }
+            FrameChunk::JsonStr { text, .. } => {
+                if let Some(plain) = text
+                    .get(self.byte_pos..)
+                    .map(|rem| plain_json_prefix_len(rem, max_bytes))
+                    .filter(|&p| p >= fast_min)
+                {
+                    return self.next_plain_text_chunk(frame, text, plain);
+                }
+            }
+            FrameChunk::JsonArc { text, .. } => {
+                if let Some(plain) = text
+                    .get(self.byte_pos..)
+                    .map(|rem| plain_json_prefix_len(rem, max_bytes))
+                    .filter(|&p| p >= fast_min)
+                {
+                    return self.next_plain_text_chunk(frame, text, plain);
+                }
+            }
+            FrameChunk::Raw(_) => {}
         }
-        self.fill_validate_batch(frame, max_bytes.min(ESC_VALIDATE_CAP))
+        self.fill_validate_batch(frame, fast_min)
+    }
+
+    fn next_plain_text_chunk<'a>(
+        &mut self,
+        frame: &WireFrame,
+        text: &'a str,
+        plain: usize,
+    ) -> Option<(&'a str, bool)> {
+        let end = self.byte_pos.saturating_add(plain);
+        let slice = text.get(self.byte_pos..end)?;
+        self.byte_pos = end;
+        self.emitted = self.emitted.saturating_add(plain);
+        if self.byte_pos >= text.len() {
+            self.seg_idx = self.seg_idx.saturating_add(1);
+            self.byte_pos = 0;
+        }
+        Some((slice, self.emitted >= frame.len()))
     }
 
     fn fill_validate_batch<'a>(
@@ -485,8 +569,8 @@ impl ValidateCursor {
             let before = self.esc_buf.len();
             match chunk {
                 FrameChunk::Raw(bytes) => self.copy_raw_into_buf(bytes, room)?,
-                FrameChunk::JsonStr { text, .. } => self.copy_escaped_into_buf(text, room)?,
-                FrameChunk::JsonArc { text, .. } => self.copy_escaped_into_buf(text, room)?,
+                FrameChunk::JsonStr { text, .. } => self.copy_escaped_into_buf(text, room),
+                FrameChunk::JsonArc { text, .. } => self.copy_escaped_into_buf(text, room),
             }
             if self.esc_buf.len() == before {
                 break;
@@ -517,35 +601,12 @@ impl ValidateCursor {
         Some(())
     }
 
-    fn copy_escaped_into_buf(&mut self, text: &str, room: usize) -> Option<()> {
-        let rem = text.get(self.byte_pos..)?;
-        let mut consumed = 0_usize;
-        let mut added = 0_usize;
-        for ch in rem.chars() {
-            let need = if ch.len_utf8() == 1 {
-                json_byte_escaped_len(ch.first_utf8_byte())
-            } else {
-                ch.len_utf8()
-            };
-            if added.saturating_add(need) > room {
-                break;
-            }
-            if ch.len_utf8() == 1 {
-                push_json_escaped_byte(&mut self.esc_buf, ch.first_utf8_byte());
-            } else {
-                let mut tmp = [0_u8; 4];
-                self.esc_buf
-                    .extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
-            }
-            added = added.saturating_add(need);
-            consumed = consumed.saturating_add(ch.len_utf8());
-        }
-        self.byte_pos = self.byte_pos.saturating_add(consumed);
+    fn copy_escaped_into_buf(&mut self, text: &str, room: usize) {
+        push_escaped_bounded(&mut self.esc_buf, text, &mut self.byte_pos, room);
         if self.byte_pos >= text.len() {
             self.seg_idx = self.seg_idx.saturating_add(1);
             self.byte_pos = 0;
         }
-        Some(())
     }
 
     fn skip_empty_chunks(&mut self, frame: &WireFrame) {
@@ -593,21 +654,6 @@ impl ValidateCursor {
     }
 }
 
-trait FirstByte {
-    fn first_utf8_byte(self) -> u8;
-}
-
-impl FirstByte for char {
-    fn first_utf8_byte(self) -> u8 {
-        let mut tmp = [0_u8; 4];
-        self.encode_utf8(&mut tmp)
-            .as_bytes()
-            .first()
-            .copied()
-            .unwrap_or(0)
-    }
-}
-
 #[derive(Debug, Default)]
 pub(super) struct WriteCursor {
     byte_pos: usize,
@@ -644,17 +690,21 @@ impl WriteCursor {
                 let end = self.byte_pos.saturating_add(max_len).min(bytes.len());
                 bytes.get(self.byte_pos..end).unwrap_or_default()
             }
-            FrameChunk::JsonStr { text, .. } => {
-                self.fill_write_escaped(text, max_len.min(ESC_WRITE_CAP));
-                let end = self.esc_pos.saturating_add(max_len).min(self.esc_buf.len());
-                self.esc_buf.get(self.esc_pos..end).unwrap_or_default()
-            }
-            FrameChunk::JsonArc { text, .. } => {
-                self.fill_write_escaped(text, max_len.min(ESC_WRITE_CAP));
-                let end = self.esc_pos.saturating_add(max_len).min(self.esc_buf.len());
-                self.esc_buf.get(self.esc_pos..end).unwrap_or_default()
-            }
+            FrameChunk::JsonStr { text, .. } => self.peek_text_slice(text, max_len),
+            FrameChunk::JsonArc { text, .. } => self.peek_text_slice(text, max_len),
         }
+    }
+
+    fn peek_text_slice<'a>(&'a mut self, text: &'a str, max_len: usize) -> &'a [u8] {
+        let rem = text.get(self.byte_pos..).unwrap_or_default();
+        let plain = plain_json_prefix_len(rem, max_len);
+        if plain > 0 {
+            let end = self.byte_pos.saturating_add(plain);
+            return text.as_bytes().get(self.byte_pos..end).unwrap_or_default();
+        }
+        self.fill_write_escaped(text, max_len.min(ESC_WRITE_CAP));
+        let end = self.esc_pos.saturating_add(max_len).min(self.esc_buf.len());
+        self.esc_buf.get(self.esc_pos..end).unwrap_or_default()
     }
 
     pub(super) fn advance(&mut self, frame: &mut WireFrame, wrote: usize) {
@@ -693,27 +743,7 @@ impl WriteCursor {
             self.esc_buf
                 .reserve(cap.saturating_sub(self.esc_buf.capacity()));
         }
-        let rem = text.get(self.byte_pos..).unwrap_or_default();
-        let mut consumed = 0_usize;
-        for ch in rem.chars() {
-            let need = if ch.len_utf8() == 1 {
-                json_byte_escaped_len(ch.first_utf8_byte())
-            } else {
-                ch.len_utf8()
-            };
-            if self.esc_buf.len().saturating_add(need) > cap {
-                break;
-            }
-            if ch.len_utf8() == 1 {
-                push_json_escaped_byte(&mut self.esc_buf, ch.first_utf8_byte());
-            } else {
-                let mut tmp = [0_u8; 4];
-                self.esc_buf
-                    .extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
-            }
-            consumed = consumed.saturating_add(ch.len_utf8());
-        }
-        self.byte_pos = self.byte_pos.saturating_add(consumed);
+        push_escaped_bounded(&mut self.esc_buf, text, &mut self.byte_pos, cap);
     }
 }
 
@@ -931,10 +961,23 @@ impl ItemFrameEncoder {
     }
 
     fn finish_frame(&mut self) -> WireFrame {
-        let head = mem::take(&mut self.id_head);
+        let mut head = mem::take(&mut self.id_head);
         let anchor = Arc::clone(&self.id_anchor);
         let mut tail = mem::take(&mut self.id_tail);
         let text = mem::take(&mut self.text);
+        if anchor.len() <= INLINE_ANCHOR_THRESHOLD && text.len() <= INLINE_TEXT_THRESHOLD {
+            let need = self
+                .id_anchor_esc_len
+                .saturating_add(tail.len())
+                .saturating_add(self.escaped_len)
+                .saturating_add(2);
+            head.reserve_exact(need);
+            push_json_escaped_str(&mut head, &anchor);
+            head.extend_from_slice(&tail);
+            push_json_escaped_str(&mut head, &text);
+            head.extend_from_slice(b"\"}");
+            return WireFrame::from_raw(head);
+        }
         let mut frame = WireFrame::from_raw(head);
         frame.push_json_arc(anchor, self.id_anchor_esc_len);
         if text.len() <= INLINE_TEXT_THRESHOLD {
