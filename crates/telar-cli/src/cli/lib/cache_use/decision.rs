@@ -248,10 +248,10 @@ impl<'a> Decision<'a> {
             identity_epoch: self.inst.identity_epoch(),
         };
         verify_step(&ctx)?;
+        drop(pin);
         #[cfg(test)]
         fire(HookPoint::InsidePin);
         let result = action(&ctx)?;
-        drop(pin);
         Ok(result)
     }
 
