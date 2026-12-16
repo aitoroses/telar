@@ -582,12 +582,10 @@ mod hardening_traces {
         peer.binding = offer["binding"].clone();
     }
 
-    fn arm_service_gate(gate: &GateSlot, svc: &ConversationService) -> mpsc::Sender<()> {
+    fn arm_service_gate(gate: &GateSlot) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
         let ((entered, reached), (release, held_rx)) = (mpsc::channel(), mpsc::channel());
         *gate.lock().unwrap() = Some((entered, held_rx));
-        svc.offer(authority("gen-1"));
-        reached.recv().unwrap();
-        release
+        (reached, release)
     }
 
     fn assert_three_page_fresh_register(sock: &Path) {
@@ -606,8 +604,7 @@ mod hardening_traces {
     fn verify_reload_during_paging() {
         let (dir, keys) = (socket_dir("reload-page").unwrap(), Keys::new("reload-page"));
         let next_gate: GateSlot = Arc::default();
-        let ((entered, reached), (release, held_rx)) = (mpsc::channel(), mpsc::channel());
-        *next_gate.lock().unwrap() = Some((entered, held_rx));
+        let (reached, release) = arm_service_gate(&next_gate);
         let src = Box::new(ReloadSource {
             three_pages: true,
             reg_pages: VecDeque::new(),
@@ -696,14 +693,19 @@ mod hardening_traces {
         let lead = recv_non_activity_live(&mut ui);
         let fpage = recv_non_activity_live(&mut ui);
 
-        let rel = arm_service_gate(&gate, &svc);
+        let (paused, finish_old_turn) = arm_service_gate(&gate);
+        svc.offer(authority("gen-1"));
+        paused.recv().unwrap();
         svc.reset();
         svc.offer(authority("gen-1"));
         ui.send(&ui.frame(
             "ack",
             &json!({ "requestId": lead["requestId"], "cursor": fpage["cursor"] }),
         ));
-        rel.send(()).unwrap();
+        let (reload_applied, resume) = arm_service_gate(&gate);
+        finish_old_turn.send(()).unwrap();
+        reload_applied.recv().unwrap();
+        resume.send(()).unwrap();
 
         assert_eq!(recv_live(&mut op), json!({ "result": "REVOKED" }));
         assert_eq!(
