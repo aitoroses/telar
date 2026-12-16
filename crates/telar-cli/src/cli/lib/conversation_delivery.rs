@@ -230,7 +230,9 @@ impl Peer {
             self.dead = true;
             return false;
         }
-        let mut bytes = line.into_bytes();
+        let mut bytes = Vec::with_capacity(len);
+        bytes.extend_from_slice(line.as_bytes());
+        drop(line);
         bytes.push(b'\n');
         self.out.push_back(OutFrame {
             #[cfg(test)]
