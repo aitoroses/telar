@@ -113,7 +113,7 @@ impl<'a> CheckedInstallation<'a> {
     }
 
     pub(super) fn try_pin_writers(&self) -> Result<Box<dyn WriterPin + 'a>, PolicyOutcome> {
-        if !self.trail_provenance_protected {
+        if self.provenance.instance.is_empty() && !self.trail_provenance_protected {
             return Err(PolicyOutcome::Deferred(DeferReason::WriterUnavailable(
                 String::from("installation trail was opened without replacement exclusion"),
             )));
