@@ -862,8 +862,12 @@ export const takeReduceDeltaPage = (
   st.pendingAliasDelta = [];
   const totalChanges = st.reducedChanges.length;
   let totalIncomingBytes = 0;
-  for (const ref of st.reducedChanges) {
-    if (ref) totalIncomingBytes += utf8ByteLen(ref.text);
+  const seenIncomingOrders = new Set<number>();
+  for (let i = st.reducedChanges.length - 1; i >= 0; i -= 1) {
+    const ref = st.reducedChanges[i];
+    if (!ref || seenIncomingOrders.has(ref.order)) continue;
+    seenIncomingOrders.add(ref.order);
+    totalIncomingBytes += utf8ByteLen(ref.text);
   }
   let totalChangeBytes = 0;
   if (maxChangeBytes !== undefined && totalChanges <= (maxChanges ?? MAX_CHUNK_KEYS)) {
