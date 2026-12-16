@@ -947,7 +947,7 @@ impl Stream {
             self.incomplete = None;
             return Some(());
         }
-        let Some(limits) = live_tail_limits(&self.pending, self.index.meta_bytes) else {
+        let Some(limits) = live_tail_limits(&self.pending) else {
             return Some(());
         };
         match read_or_take_deferred(

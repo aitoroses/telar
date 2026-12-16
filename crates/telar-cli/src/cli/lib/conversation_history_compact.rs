@@ -80,7 +80,7 @@ pub(super) fn check_done_byte_limits(
         Some(v) => json_u64(v)
             .and_then(|n| usize::try_from(n).ok())
             .ok_or(DoneHeaderCheck::Invalid)?,
-        None if change_count == 0 || limits.max_change_bytes.is_none() => 0,
+        None if change_count == 0 => 0,
         None => return Err(DoneHeaderCheck::Invalid),
     };
     let wire_over = limits.max_change_bytes.is_some_and(|c| change_bytes > c);
@@ -95,13 +95,9 @@ pub(super) fn clamp_incoming_after_pools(limit: usize, pools_bytes: usize) -> us
     limit.saturating_sub(pools_bytes).min(MAX_RECORD_BYTES)
 }
 
-pub(super) fn live_tail_limits(
-    pending: &VecDeque<PendingItem>,
-    index_bytes: usize,
-) -> Option<ReduceLimits> {
+pub(super) fn live_tail_limits(pending: &VecDeque<PendingItem>) -> Option<ReduceLimits> {
     let queue_rem = MAX_PENDING_ITEMS.saturating_sub(pending.len());
-    let incoming_room =
-        incoming_room_for_budget(pending_payload_bytes(pending).saturating_add(index_bytes));
+    let incoming_room = incoming_room_for_budget(pending_payload_bytes(pending));
     if !pending.is_empty() && (queue_rem < MAX_CHUNK_KEYS || incoming_room < MIN_LIVE_INCOMING_ROOM)
     {
         return None;
@@ -128,6 +124,9 @@ pub(super) fn parse_inline_changes_bounded(
             return Err(DoneHeaderCheck::CapacityExceeded);
         }
         inline_changes.push(item);
+    }
+    if !raw_inline.is_empty() && inline_bytes != max_bytes {
+        return Err(DoneHeaderCheck::Invalid);
     }
     Ok(inline_changes)
 }

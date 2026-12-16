@@ -381,12 +381,7 @@ pub(super) fn parse_done_header(
         Ok(n) => n,
         Err(fail) => return fail,
     };
-    let cap = limits
-        .max_change_bytes
-        .map_or(limits.max_incoming_bytes, |w| {
-            w.min(limits.max_incoming_bytes)
-        });
-    match parse_inline_changes_bounded(raw_inline, cap) {
+    match parse_inline_changes_bounded(raw_inline, incoming_bytes) {
         Ok(inline_changes) => DoneHeaderCheck::Ok(DoneHeader {
             next_line,
             next_order,

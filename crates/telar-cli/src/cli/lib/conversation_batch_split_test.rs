@@ -909,4 +909,34 @@ pub(super) mod tests {
             assert_eq!(rec, direct_project(&mut hist, &cwd, &row));
         }
     }
+    #[test]
+    fn history_batch_reference_split_index_and_working_payload_are_separate() {
+        let root = scratch("long-index").unwrap();
+        let (routes, _) = install_acp_routes(&root);
+        let cwd = root.display().to_string();
+        let path = root.join("history.jsonl");
+        let mut rows = String::new();
+        for i in 0..420 {
+            let uuid = format!("{}-{i}", "字".repeat(1_000));
+            rows.push_str(&blocks_row(&cwd, &uuid, None, 1, "entry"));
+        }
+        fs::write(&path, &rows).unwrap();
+        let b = binding("s-index", "g1");
+        route(&routes, (&b.seat, "g1"), (&cwd, &path));
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
+        let (items, cursor) = collect_snapshot(&mut hist, &b, StreamOwner(1), "start").unwrap();
+        assert_eq!(items.len(), 420);
+        assert_eq!(cursor["offset"], 420);
+        append_str(&path, &blocks_row(&cwd, "small", None, 1, "last"));
+        hist.inject_dirty_for_test(&b);
+        let tail = drain_live_upserts(&mut hist, &b, StreamOwner(1), 1);
+        hist.release(&b, StreamOwner(1));
+        let (resumed, next) =
+            collect_snapshot_from(&mut hist, &b, StreamOwner(2), "again", Some(&cursor)).unwrap();
+        assert_eq!(resumed, tail);
+        assert_eq!(next["epoch"], cursor["epoch"]);
+        assert_eq!(next["offset"], 421);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0]["text"], "last-0");
+    }
 }

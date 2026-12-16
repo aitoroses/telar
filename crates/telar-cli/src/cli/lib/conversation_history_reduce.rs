@@ -156,10 +156,7 @@ impl ChunkReducerPass {
             base_order: index.next_order,
             tracker,
             js_active: false,
-            limits: ReduceLimits::bounded(
-                MAX_PULL_CHUNKS,
-                incoming_room_for_budget(index.meta_bytes),
-            ),
+            limits: ReduceLimits::bounded(MAX_PULL_CHUNKS, incoming_room_for_budget(0)),
             pinned: PinnedPool::default(),
             phase: ReducePhase::Staging {
                 pos: 0,
@@ -981,7 +978,7 @@ impl ChunkReducerPass {
         else {
             return StepTick::Failed;
         };
-        let Some(changes) = (incoming.0 <= incoming.1)
+        let Some(changes) = (incoming.0 == incoming.1)
             .then(|| finalize_pulled_items(items))
             .flatten()
             .filter(|c| c.len() == change_count)

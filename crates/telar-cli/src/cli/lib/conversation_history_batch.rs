@@ -45,9 +45,7 @@ pub(super) fn resume_suffix_limits(r: &ResumeState) -> ReduceLimits {
         .as_ref()
         .filter(|_| empty_prev)
         .map_or(PAGE_BYTES, |f| f.max_body_len(end, PageEnd::Complete));
-    let res = r
-        .delta_total_bytes
-        .saturating_add(r.staged_index.meta_bytes);
+    let res = r.delta_total_bytes;
     ReduceLimits {
         max_change_bytes: Some(wire),
         inline_changes: empty_prev,
