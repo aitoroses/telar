@@ -22,7 +22,9 @@ use super::conversation_json_writer::{JsonWriter, WriteStep};
 use super::conversation_lifecycle::StreamOwner;
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
-use super::conversation_page_writer::{EnvelopeBuilder, EnvelopeStep, FrameSink, SnapshotEnvelope};
+use super::conversation_page_writer::{
+    EnvelopeBuilder, EnvelopeStep, FrameSink, SnapshotEnvelope, encode_delta, take_item,
+};
 use super::runner_impl::InstallationWorld;
 use core::mem;
 use core::task::Poll;
@@ -588,16 +590,16 @@ fn step_encode_queue(
             let Some(ord) = next_ord else {
                 return SeedStep::Done;
             };
-            let Some(compact) = r.staged_items.get(ord) else {
+            let Some(item) = take_item(&mut r.staged_items, ord) else {
                 return SeedStep::Failed;
             };
             let max_len = max_item_room(r, ord);
-            r.active_encode = Some((ord, JsonWriter::new_value(compact.to_value(), max_len)));
+            r.active_encode = Some((ord, JsonWriter::new_value(item, max_len)));
         }
         let Some((ord, mut writer)) = r.active_encode.take() else {
             return SeedStep::Failed;
         };
-        match writer.step(budget, metrics) {
+        match encode_delta(&mut writer, r.delta_total_bytes, budget, metrics) {
             WriteStep::Pending => {
                 r.active_encode = Some((ord, writer));
                 return SeedStep::More;

@@ -35,7 +35,7 @@ fn retained() -> usize {
     live_ledger::current_owner_bytes(OwnerTag::Outbound)
 }
 #[derive(Debug, PartialEq, Eq)]
-pub(in super::super) struct FrameLease {
+pub struct FrameLease {
     addr: usize,
     len: usize,
 }
@@ -58,24 +58,30 @@ impl FrameLease {
     pub(in super::super) fn validating(&self, line: &str) {
         assert_eq!(self.addr, line.as_ptr().addr());
         assert_eq!(self.len, line.len());
-        update(|s| s.validated += 1);
+        update(|s| s.validated = s.validated.saturating_add(1));
     }
     pub(in super::super) fn queued(mut self, peer: &mut Peer) {
         let frame = peer.out.back_mut().unwrap();
         let same = self.addr == frame.bytes.as_ptr().addr();
-        assert_eq!(frame.bytes.len(), self.len + 1);
+        assert_eq!(frame.bytes.len(), self.len.saturating_add(1));
         assert_eq!(frame.bytes.last(), Some(&b'\n'));
-        if !same {
-            live_ledger::set_total(OwnerTag::Outbound, retained() + frame.bytes.len());
-            live_ledger::set_total(OwnerTag::Outbound, retained() - self.len);
+        if same {
+            live_ledger::set_total(OwnerTag::Outbound, retained().saturating_add(1));
         } else {
-            live_ledger::set_total(OwnerTag::Outbound, retained() + 1);
+            live_ledger::set_total(
+                OwnerTag::Outbound,
+                retained().saturating_add(frame.bytes.len()),
+            );
+            live_ledger::set_total(
+                OwnerTag::Outbound,
+                retained().checked_sub(self.len).unwrap(),
+            );
         }
         self.addr = frame.bytes.as_ptr().addr();
         self.len = frame.bytes.len();
         update(|s| {
-            s.queued += 1;
-            s.moved += usize::from(!same);
+            s.queued = s.queued.saturating_add(1);
+            s.moved = s.moved.saturating_add(usize::from(!same));
             s.max_out = s.max_out.max(retained());
         });
         frame.lease = Some(self);
@@ -83,7 +89,7 @@ impl FrameLease {
     pub(in super::super) fn written(&self, bytes: &[u8], n: usize) {
         assert_eq!(self.addr, bytes.as_ptr().addr());
         assert_eq!(self.len, bytes.len());
-        update(|s| s.written += n);
+        update(|s| s.written = s.written.saturating_add(n));
     }
 }
 impl Drop for FrameLease {
@@ -93,7 +99,7 @@ impl Drop for FrameLease {
                 OwnerTag::Outbound,
                 retained().checked_sub(self.len).unwrap(),
             );
-            update(|s| s.released += 1);
+            update(|s| s.released = s.released.saturating_add(1));
         }
     }
 }
@@ -103,14 +109,15 @@ mod tests {
     use super::super::super::conversation_endpoint::ConversationEndpoint;
     use super::super::super::conversation_history::{NativeHistory, set_test_route};
     use super::super::super::conversation_history_test::tests::{
-        ClientSock, SharedHistory, auth_seats, handshake, install_acp_routes,
+        ClientSock, SharedHistory, auth_seats, handshake, install_acp_routes, user_line,
     };
     use super::super::super::conversation_host::ConversationDriver;
     use super::super::super::conversation_live_ledger::tests::near_limit_500_row;
     use super::super::WriteBlock;
     use super::{MEASURE, STATS, Stats, live_ledger, retained};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::fs;
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
     use telar_core::world::{ManualClock, TimestampMs};
     use telar_scratch::{scratch, socket_dir};
@@ -121,13 +128,24 @@ mod tests {
             MEASURE.set(false);
         }
     }
-    fn run(discard: bool) {
+    #[derive(PartialEq, Eq, Clone, Copy)]
+    enum Delivery {
+        Open,
+        Discard,
+        Resume,
+    }
+    fn run(mode: Delivery) {
         let root = scratch("frame-move").unwrap();
         let sock_dir = socket_dir("frame-move").unwrap();
         let (routes, creds) = install_acp_routes(&root);
         let cwd = root.display().to_string();
         let path = root.join("s1.jsonl");
-        fs::write(&path, near_limit_500_row(&cwd, &"字".repeat(1_000), "a")).unwrap();
+        let initial = if mode == Delivery::Resume {
+            String::new()
+        } else {
+            near_limit_500_row(&cwd, &"字".repeat(1_000), "a")
+        };
+        fs::write(&path, initial).unwrap();
         set_test_route(
             &routes,
             SEAT,
@@ -141,10 +159,7 @@ mod tests {
             hold_gen: None,
             held: Arc::default(),
         };
-        let _ledger = live_ledger::start();
-        STATS.set(Stats::default());
-        MEASURE.set(true);
-        let _active = Active;
+
         let mut ep = ConversationEndpoint::open(
             &sock_dir,
             &creds,
@@ -153,13 +168,70 @@ mod tests {
         )
         .unwrap();
         let clock = ManualClock::new(TimestampMs::new(1_000));
+        let mut register = json!({"requestId":"r-open"});
+        if mode == Delivery::Resume {
+            register["cursor"] = seed(&mut ep, &clock, &creds);
+            let text = "a".repeat(510_000);
+            fs::write(
+                &path,
+                format!("{}\n", user_line("s-peak", &cwd, "u-r", &text)),
+            )
+            .unwrap();
+        }
+        let _ledger = live_ledger::start();
+        STATS.set(Stats::default());
+        MEASURE.set(true);
+        let _active = Active;
         let mut ui = ClientSock::connect(ep.socket());
         handshake(&mut ep, &clock, &mut ui, ("surface", SEAT), &creds);
+        deliver(&mut ep, &clock, ui, mode, &register);
+    }
+
+    fn seed(ep: &mut ConversationEndpoint, clock: &ManualClock, creds: &Path) -> Value {
+        let mut ui = ClientSock::connect(ep.socket());
+        handshake(ep, clock, &mut ui, ("surface", SEAT), creds);
+        ui.send(&ui.frame("register", &json!({"requestId":"seed"})));
+        let snap = next_snapshot(ep, clock, &mut ui);
+        assert_eq!(snap["complete"], json!(true));
+        ui.send(&ui.frame("ack", &json!({"requestId":"seed","cursor":snap["cursor"]})));
+        let _ = ep.turn_clock(clock);
+        drop(ui);
+        let _ = ep.turn_clock(clock);
+        snap["cursor"].clone()
+    }
+
+    fn next_snapshot(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        ui: &mut ClientSock,
+    ) -> Value {
+        for _ in 0..2048 {
+            let _ = ep.turn_clock(clock);
+            let frames = ui.drain().1;
+            let mut snapshots = frames
+                .into_iter()
+                .filter(|v| v["kind"] != json!("activity"));
+            if let Some(frame) = snapshots.next() {
+                assert_eq!(frame["kind"], json!("snapshot"));
+                assert_eq!(snapshots.next(), None);
+                return frame;
+            }
+        }
+        panic!("no snapshot frame");
+    }
+
+    fn deliver(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        mut ui: ClientSock,
+        mode: Delivery,
+        register: &Value,
+    ) {
         ep.set_client_write_block(WriteBlock::BlockAlways);
-        ui.send(&ui.frame("register", &json!({"requestId":"r-open"})));
+        ui.send(&ui.frame("register", register));
         assert!(
             (0..1024).any(|_| {
-                let _ = ep.turn_clock(&clock);
+                let _ = ep.turn_clock(clock);
                 STATS.get().queued > 0
             }),
             "no queued snapshot"
@@ -169,39 +241,57 @@ mod tests {
         assert!(first > 500_000);
         assert_bounds();
         for _ in 0..32 {
-            let _ = ep.turn_clock(&clock);
+            let _ = ep.turn_clock(clock);
         }
         assert_bounds();
         assert_eq!(retained(), first);
-        if discard {
+        if mode == Delivery::Discard {
             drop(ui);
-            let _ = ep.turn_clock(&clock);
+            let _ = ep.turn_clock(clock);
             assert_eq!(retained(), 0);
             assert_eq!(STATS.get().released, 1);
             return;
         }
         ep.set_client_write_block(WriteBlock::Open);
         ep.set_client_write_cap(Some(8192));
-        let _ = ep.turn_clock(&clock);
+        let _ = ep.turn_clock(clock);
         assert!(STATS.get().written > 0);
-        let mut n = 0;
-        for _ in 0..2048 {
-            let _ = ep.turn_clock(&clock);
-            for frame in ui.drain().1 {
-                assert_eq!(frame["kind"], json!("snapshot"));
-                let values = frame["items"].as_array().unwrap();
-                n += values.len();
-                if frame["complete"] == json!(true) {
-                    assert_eq!(n, 500);
-                    assert_eq!(retained(), 0);
-                    assert!(STATS.get().queued >= 5);
-                    assert_eq!(STATS.get().queued, STATS.get().released);
-                    assert_bounds();
-                    return;
-                }
-            }
+
+        let snap = next_snapshot(ep, clock, &mut ui);
+        if mode == Delivery::Resume {
+            assert_eq!(snap["complete"], json!(true));
+            assert_eq!(snap["cursor"]["epoch"], register["cursor"]["epoch"]);
+            assert_eq!(snap["cursor"]["offset"], json!(1));
+            assert_eq!(snap["items"][0]["text"].as_str().unwrap().len(), 510_000);
+            assert_eq!(STATS.get().queued, 1);
+        } else {
+            drain_pages(ep, clock, &mut ui, snap);
         }
-        panic!("no final frame");
+        assert_eq!(retained(), 0);
+        assert_eq!(STATS.get().queued, STATS.get().released);
+        assert_bounds();
+    }
+    #[test]
+    fn live_peak_ledger_endpoint_complete_resume() {
+        run(Delivery::Resume);
+    }
+    fn drain_pages(
+        ep: &mut ConversationEndpoint,
+        clock: &ManualClock,
+        ui: &mut ClientSock,
+        mut snap: Value,
+    ) {
+        assert_eq!(snap["complete"], json!(false));
+        let mut n = 0_usize;
+        loop {
+            n = n.saturating_add(snap["items"].as_array().unwrap().len());
+            if snap["complete"] == json!(true) {
+                break;
+            }
+            snap = next_snapshot(ep, clock, ui);
+        }
+        assert_eq!(n, 500);
+        assert!(STATS.get().queued >= 5);
     }
     fn assert_bounds() {
         let peak = live_ledger::snapshot().combined;
@@ -214,10 +304,10 @@ mod tests {
     }
     #[test]
     fn live_peak_ledger_endpoint_partial_open() {
-        run(false);
+        run(Delivery::Open);
     }
     #[test]
     fn live_peak_ledger_endpoint_discard() {
-        run(true);
+        run(Delivery::Discard);
     }
 }

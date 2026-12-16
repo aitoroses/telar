@@ -791,6 +791,9 @@ impl ConversationEndpoint {
             self.gap(peer, request);
             return 1;
         }
+        if !peer.out_empty() {
+            return 0;
+        }
         match self.source.next(binding, owner, cursor, &mut peer.budget) {
             Paged::Pending if deadline.is_none_or(|dl| clock.now_utc_ms().as_i64() <= dl) => 1,
             Paged::Ready(p)

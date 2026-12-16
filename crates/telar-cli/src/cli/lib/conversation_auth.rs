@@ -283,7 +283,7 @@ pub(super) fn handle_hello(ep: &ConversationEndpoint, peer: &mut Peer, line: &st
         challenge: p.challenge.clone(),
         proof,
     };
-    let _ = peer.queue_control(&json!(reply).to_string());
+    let _ = peer.queue_control(json!(reply).to_string());
     peer.stage = Stage::Proving(Box::new(p));
 }
 
@@ -306,7 +306,7 @@ pub(super) fn handle_prove(
     if !valid || !proof.is_some_and(|x| p.key.verify("peer", &t, &x.proof)) {
         return peer.refuse("UNAUTHORIZED");
     }
-    let _ = peer.queue_control(&json!({ "accepted": true }).to_string());
+    let _ = peer.queue_control(json!({ "accepted": true }).to_string());
     let (binding, key, stamp) = (p.binding, p.key, p.stamp);
     if p.purpose == Purpose::Operator {
         let op = Operator {

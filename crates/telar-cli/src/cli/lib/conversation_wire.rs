@@ -571,7 +571,7 @@ pub(super) fn step_pending_control(ep: &mut ConversationEndpoint, peer: &mut Pee
                 break;
             }
             ValidateStep::Ok(line) => {
-                let _ = peer.queue_control(&line);
+                let _ = peer.queue_control(line);
             }
             ValidateStep::Err(_) => {}
         }
@@ -621,7 +621,7 @@ pub(super) fn step_pending_activities(ep: &mut ConversationEndpoint, peer: &mut 
                 break;
             }
             ValidateStep::Ok(line) => {
-                let _ = peer.queue_owned(&line, tag);
+                let _ = peer.queue_owned(line, tag);
             }
             ValidateStep::Err(_) => {}
         }
@@ -706,7 +706,11 @@ pub(super) fn step_pending_offer(
             ep.gap(peer, &offer.request);
         }
         ValidateStep::Ok(line) => {
-            finish_validated_offer(ep, peer, &mut offer, &line);
+            let finish = || finish_validated_offer(ep, peer, &mut offer, line);
+            #[cfg(test)]
+            super::conversation_live_ledger::live_ledger::measure_loop_alloc(finish);
+            #[cfg(not(test))]
+            finish();
         }
     }
     1
@@ -716,7 +720,7 @@ fn finish_validated_offer(
     ep: &mut ConversationEndpoint,
     peer: &mut Peer,
     offer: &mut PendingOffer,
-    line: &str,
+    line: String,
 ) {
     if !ep.peer_authorized(peer) {
         peer.clear_out();
@@ -747,7 +751,7 @@ fn finish_validated_offer(
     apply_offered_page(
         peer,
         (offer.op_id, &offer.request, offer.kind),
-        offer.cursor.clone(),
+        mem::take(&mut offer.cursor),
         end,
         offer.deadline,
     );
@@ -834,7 +838,7 @@ pub(super) fn step_ready_upsert_wire(
     let Some(tag) = peer.client_frame_tag(None, None, WitnessMode::Check) else {
         return (UpsertQueueOutcome::Deferred, 0);
     };
-    let _ = peer.queue_owned(&line, tag);
+    let _ = peer.queue_owned(line, tag);
     #[cfg(test)]
     observe::record_live_upsert_queued(len);
     (UpsertQueueOutcome::Queued, len)
@@ -949,7 +953,7 @@ pub(super) fn step_pending_focus_lead(ep: &mut ConversationEndpoint, peer: &mut 
         }
         ValidateStep::Err(_) => 1,
         ValidateStep::Ok(line) => {
-            if peer.queue_owned(&line, lead.tag) {
+            if peer.queue_owned(line, lead.tag) {
                 let _ = queue_offer_frame(
                     ep,
                     peer,

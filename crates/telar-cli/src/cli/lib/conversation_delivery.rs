@@ -207,15 +207,15 @@ impl Peer {
         })
     }
 
-    pub(super) fn queue_control(&mut self, line: &str) -> bool {
+    pub(super) fn queue_control(&mut self, line: String) -> bool {
         self.push_frame(line, FrameOwner::Control, DeliveryGate::Plain)
     }
 
-    pub(super) fn queue_owned(&mut self, line: &str, tag: OwnedFrameTag) -> bool {
+    pub(super) fn queue_owned(&mut self, line: String, tag: OwnedFrameTag) -> bool {
         self.push_frame(line, FrameOwner::Owned(Box::new(tag)), DeliveryGate::Plain)
     }
 
-    pub(super) fn queue_boundary_owned(&mut self, line: &str, tag: OwnedFrameTag) -> Option<u64> {
+    pub(super) fn queue_boundary_owned(&mut self, line: String, tag: OwnedFrameTag) -> Option<u64> {
         self.push_frame(
             line,
             FrameOwner::Owned(Box::new(tag)),
@@ -224,14 +224,13 @@ impl Peer {
         .then_some(self.queued)
     }
 
-    fn push_frame(&mut self, line: &str, owner: FrameOwner, gate: DeliveryGate) -> bool {
+    fn push_frame(&mut self, line: String, owner: FrameOwner, gate: DeliveryGate) -> bool {
         let len = line.len().saturating_add(1);
         if self.out_bytes.saturating_add(line.len()) >= OUT_BYTES {
             self.dead = true;
             return false;
         }
-        let mut bytes = Vec::with_capacity(len);
-        bytes.extend_from_slice(line.as_bytes());
+        let mut bytes = line.into_bytes();
         bytes.push(b'\n');
         self.out.push_back(OutFrame {
             #[cfg(test)]
@@ -313,7 +312,7 @@ impl Peer {
     pub(super) fn refuse(&mut self, code: &str) {
         self.discard_non_control_or_cut();
         if !self.dead {
-            let _ = self.queue_control(&json!({ "refused": code }).to_string());
+            let _ = self.queue_control(json!({ "refused": code }).to_string());
         }
         self.stage = Stage::Closing;
     }
@@ -324,7 +323,7 @@ impl Peer {
         }
         self.discard_non_control_or_cut();
         if !self.dead {
-            let _ = self.queue_control(&json!({ "result": result }).to_string());
+            let _ = self.queue_control(json!({ "result": result }).to_string());
         }
         self.stage = Stage::Closing;
     }
