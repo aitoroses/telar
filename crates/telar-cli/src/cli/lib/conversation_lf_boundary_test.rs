@@ -334,23 +334,43 @@ mod tests {
     }
 
     #[test]
-    fn history_lf_boundary_seeded_3000_alias_1048545_to_1048552() {
-        assert_seeded_3000_range(1_048_545, 1_048_552);
+    fn history_lf_boundary_seeded_3000_alias_1048545_to_1048548() {
+        assert_seeded_3000_range(1_048_545, 1_048_548);
     }
 
     #[test]
-    fn history_lf_boundary_seeded_3000_alias_1048553_to_1048560() {
-        assert_seeded_3000_range(1_048_553, 1_048_560);
+    fn history_lf_boundary_seeded_3000_alias_1048549_to_1048552() {
+        assert_seeded_3000_range(1_048_549, 1_048_552);
     }
 
     #[test]
-    fn history_lf_boundary_seeded_3000_alias_1048561_to_1048568() {
-        assert_seeded_3000_range(1_048_561, 1_048_568);
+    fn history_lf_boundary_seeded_3000_alias_1048553_to_1048556() {
+        assert_seeded_3000_range(1_048_553, 1_048_556);
     }
 
     #[test]
-    fn history_lf_boundary_seeded_3000_alias_1048569_to_1048576() {
-        assert_seeded_3000_range(1_048_569, 1_048_576);
+    fn history_lf_boundary_seeded_3000_alias_1048557_to_1048560() {
+        assert_seeded_3000_range(1_048_557, 1_048_560);
+    }
+
+    #[test]
+    fn history_lf_boundary_seeded_3000_alias_1048561_to_1048564() {
+        assert_seeded_3000_range(1_048_561, 1_048_564);
+    }
+
+    #[test]
+    fn history_lf_boundary_seeded_3000_alias_1048565_to_1048568() {
+        assert_seeded_3000_range(1_048_565, 1_048_568);
+    }
+
+    #[test]
+    fn history_lf_boundary_seeded_3000_alias_1048569_to_1048572() {
+        assert_seeded_3000_range(1_048_569, 1_048_572);
+    }
+
+    #[test]
+    fn history_lf_boundary_seeded_3000_alias_1048573_to_1048576() {
+        assert_seeded_3000_range(1_048_573, 1_048_576);
     }
 
     #[test]
