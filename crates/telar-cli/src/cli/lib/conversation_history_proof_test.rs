@@ -277,13 +277,7 @@ mod tests {
             content.push('\n');
         }
         fs::write(&path, &content).unwrap();
-        set_test_route(
-            &routes,
-            SEAT1,
-            "gen-1",
-            "s1",
-            (&cwd, &cwd, &path.display().to_string()),
-        );
+        route_seat(&routes, (SEAT1, "gen-1", "s1"), (&cwd, &path));
         (routes, cwd, path, content.len())
     }
 
@@ -788,11 +782,8 @@ mod tests {
             format!("{}\n", user_row("s1", &cwd, "u-long", &"x".repeat(300_000))),
         )
         .unwrap();
-        fs::write(
-            &p2,
-            format!("{}\n", user_row("s2", &cwd, "u-short", "fast")),
-        )
-        .unwrap();
+        let sibling = user_row("s2", &cwd, "u-short", "fast");
+        fs::write(&p2, format!("{sibling}\n")).unwrap();
         route_seat(&routes, (SEAT1, "gen-1", "s1"), (&cwd, &p1));
         route_seat(&routes, (SEAT2, "gen-2", "s2"), (&cwd, &p2));
         let mut hist = NativeHistory::new(Arc::clone(&routes));
@@ -809,6 +800,7 @@ mod tests {
             hist.page(&b2, StreamOwner(2), ("r-2", None), &mut tb()),
             Paged::Ready(_)
         ));
+        hist.inject_dirty_for_test(&b1);
         let mut page = None;
         for _ in 0..8 {
             let (mb, _) = hist.metrics_snapshot();
@@ -825,6 +817,10 @@ mod tests {
         let items = page.expect("300k page").decoded_items();
         let (m3, _) = hist.metrics_snapshot();
         assert!(m3.read_bytes < 310_000 && items.len() == 1);
+        assert_eq!(
+            hist.revalidate_before_send(&b1, StreamOwner(1), None, &mut tb()),
+            WitnessStatus::Pending
+        );
         assert_eq!(items[0]["text"].as_str().unwrap().len(), 300_000);
         assert_single_turn_250k(&routes, &mut hist, &tdir, &cwd);
     }

@@ -368,13 +368,13 @@ fn reconcile_resume_stamp(
     if let Some(pass) = r.verify.take() {
         return finish_resume_verify(s, r, pass, budget, metrics);
     }
+    let woke = (s.index.dirty || r.pending_reduce.is_none()) && s.take_dirty();
     let Some(cur) = s.at.stamp() else {
         return StampCheck::Failed;
     };
     if cur.id() != s.file_id || cur.size() < r.scan_offset || cur.size() > MAX_BYTES {
         return StampCheck::Failed;
     }
-    let woke = r.pending_reduce.is_some() && s.take_dirty();
     if cur == r.validated_stamp && !woke {
         return StampCheck::Clean;
     }

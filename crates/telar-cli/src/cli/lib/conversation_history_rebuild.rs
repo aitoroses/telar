@@ -131,7 +131,7 @@ pub(in super::super) fn step_rebuild_for_tail(
     if cur.id() != s.file_id || cur.size() < s.committed_end || cur.size() > MAX_BYTES {
         return None;
     }
-    let woke = rb.pending_reduce.is_some() && s.take_dirty();
+    let woke = s.index.dirty && rb.pending_reduce.is_some() && s.take_dirty();
     if (cur != s.validated_stamp || woke) && s.committed_end > 0 {
         rb.deferred = None;
         rb.pending_reduce = None;

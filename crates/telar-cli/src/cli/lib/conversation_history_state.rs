@@ -840,11 +840,12 @@ impl Stream {
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
     ) -> Option<()> {
+        let woke = self.index.dirty && self.take_dirty();
         let cur = self.at.stamp()?;
         if cur.id() != self.file_id || cur.size() < self.committed_end || cur.size() > MAX_BYTES {
             return None;
         }
-        let woke = self.take_dirty();
+
         if cur != self.validated_stamp || woke {
             self.tail_reduce = None;
             self.tail_deferred = None;
