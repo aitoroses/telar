@@ -185,13 +185,23 @@ mod tests {
             measure_stage(&mut ep, &clock, &creds, &register);
             return;
         }
+        trace_delivery(ep, &clock, &creds, mode, &register);
+    }
+
+    fn trace_delivery(
+        mut ep: ConversationEndpoint,
+        clock: &ManualClock,
+        creds: &Path,
+        mode: Delivery,
+        register: &Value,
+    ) {
         let _ledger = live_ledger::start();
         STATS.set(Stats::default());
         MEASURE.set(true);
         let _active = Active;
         let mut ui = ClientSock::connect(ep.socket());
-        handshake(&mut ep, &clock, &mut ui, ("surface", SEAT), &creds);
-        deliver(&mut ep, &clock, ui, mode, &register);
+        handshake(&mut ep, clock, &mut ui, ("surface", SEAT), creds);
+        deliver(&mut ep, clock, ui, mode, register);
     }
 
     #[test]
@@ -213,11 +223,10 @@ mod tests {
         ui.send(&ui.frame("register", register));
         observe::reset_stage_retained();
         let usage = allocation_counter::measure(|| {
-            for _ in 0..64 {
+            let mut turns = 0_usize;
+            while turns < 64 && observe::stage_retained_snapshot().1 < 1_000_000 {
                 let _ = ep.turn_clock(clock);
-                if observe::stage_retained_snapshot().1 >= 1_000_000 {
-                    break;
-                }
+                turns = turns.saturating_add(1);
             }
         });
         assert!(observe::stage_retained_snapshot().1 >= 1_000_000);
