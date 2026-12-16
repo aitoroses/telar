@@ -9,6 +9,11 @@ threads-required = "num-test-threads"
 filter = "test(powers_cannot_be_constructed_without_a_grant)"
 threads-required = "num-test-threads"
 
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'test(watch_links_completion::) | test(recovery_r2::real_start::) | test(host_loop_exposes_refusal_report)'
+priority = 99
+
 [profile.formal]
 slow-timeout = { period = "60s" }
 

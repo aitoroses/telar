@@ -2,7 +2,7 @@ use std::fs::{File, Permissions};
 use std::io::{self, Read};
 use std::ops::Deref;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -77,20 +77,40 @@ impl Drop for TemporaryMode {
 }
 
 #[derive(Debug)]
-pub struct Scratch(TempDir);
+pub struct Scratch {
+    dir: TempDir,
+    physical: Option<PathBuf>,
+}
+
+impl Scratch {
+    fn physical(dir: TempDir) -> io::Result<Self> {
+        let path = dir.path().canonicalize()?;
+        Ok(Self {
+            dir,
+            physical: Some(path),
+        })
+    }
+
+    const fn literal(dir: TempDir) -> Self {
+        Self {
+            dir,
+            physical: None,
+        }
+    }
+}
 
 pub fn scratch(name: &str) -> io::Result<Scratch> {
     Builder::new()
         .prefix(&format!("telar-{name}-"))
         .tempdir()
-        .map(Scratch)
+        .and_then(Scratch::physical)
 }
 
 pub fn scratch_in(parent: &Path, name: &str) -> io::Result<Scratch> {
     Builder::new()
         .prefix(&format!("telar-{name}-"))
         .tempdir_in(parent)
-        .map(Scratch)
+        .map(Scratch::literal)
 }
 
 pub const SOCKET_NAME_MAX: usize = 16;
@@ -101,7 +121,7 @@ pub fn socket_dir(name: &str) -> io::Result<Scratch> {
     let dir = Builder::new()
         .prefix(&format!("t-{name}-"))
         .tempdir_in("/tmp")
-        .map(Scratch)?;
+        .map(Scratch::literal)?;
     let longest = dir.as_os_str().len().saturating_add(1 + SOCKET_NAME_MAX);
     if longest >= SUN_PATH_MAX {
         return Err(io::Error::new(
@@ -119,13 +139,13 @@ impl Deref for Scratch {
     type Target = Path;
 
     fn deref(&self) -> &Path {
-        self.0.path()
+        self.physical.as_deref().unwrap_or_else(|| self.dir.path())
     }
 }
 
 impl AsRef<Path> for Scratch {
     fn as_ref(&self) -> &Path {
-        self.0.path()
+        self
     }
 }
 
@@ -163,7 +183,7 @@ mod tests {
     use std::ffi::OsString;
     use std::fs::{self, Permissions};
     use std::io::ErrorKind;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::net::UnixListener;
     use std::path::Path;
     use std::time::Duration;
@@ -172,6 +192,8 @@ mod tests {
     fn a_scratch_directory_and_what_it_holds_go_when_its_guard_drops() {
         let dir = scratch("drop").unwrap();
         let path = dir.to_path_buf();
+        assert_eq!(path, dir.canonicalize().unwrap());
+        assert_eq!(dir.as_ref(), path);
         fs::create_dir_all(path.join("a/b")).unwrap();
         fs::write(path.join("a/b/c"), "x").unwrap();
         assert!(
@@ -181,6 +203,21 @@ mod tests {
                 .unwrap()
                 .starts_with("telar-drop-")
         );
+        drop(dir);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_scratch_directory_below_an_alias_exposes_one_physical_path() {
+        let root = scratch("physical").unwrap();
+        let base = root.join("base");
+        fs::create_dir(&base).unwrap();
+        let alias = root.join("alias");
+        symlink(&base, &alias).unwrap();
+        let dir = super::Scratch::physical(tempfile::tempdir_in(&alias).unwrap()).unwrap();
+        let path = dir.to_path_buf();
+        assert_eq!(path.parent(), Some(base.as_path()));
+        assert_eq!(dir.as_ref(), dir.canonicalize().unwrap());
         drop(dir);
         assert!(!path.exists());
     }
