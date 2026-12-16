@@ -4,6 +4,8 @@ import {
   isWs,
   isDigit,
   hexVal,
+  hiddenBit,
+  mappedEscape,
   escapedLenForCp,
   feedCodePoint,
 } from "./claude-transcript-fields.js";
@@ -11,10 +13,13 @@ import {
   type DigestState,
   type DigestWords,
   type HashAllowance,
+  MAX_CHUNK_KEYS,
   MAX_KEY_BYTES,
+  MAX_STAGED_BYTES,
   finishDigestWords,
   newDigest,
   notifyDigestObserver,
+  notifyStageRetainedObserver,
   utf8ByteLen,
 } from "./claude-transcript-stage.js";
 
@@ -37,14 +42,6 @@ export interface ScannedLine {
   readonly indexed: boolean;
   readonly blocks: readonly ScannedBlock[];
 }
-
-const hiddenBit = (k: string): number => {
-  if (k === "isSidechain") return 1;
-  if (k === "isMeta") return 2;
-  if (k === "isCompactSummary") return 4;
-  if (k === "isVisibleInTranscriptOnly") return 8;
-  return 0;
-};
 
 const CtxKind = {
   ObjKeyOrEnd: 1,
@@ -104,6 +101,7 @@ interface PendingMsg {
   contentKind: 0 | 1 | 2 | 3;
   blocks: ScannedBlock[];
   blockInvalid: boolean;
+  blockOverflow: boolean;
 }
 
 const freshMsg = (): PendingMsg => ({
@@ -117,6 +115,7 @@ const freshMsg = (): PendingMsg => ({
   contentKind: 0,
   blocks: [],
   blockInvalid: false,
+  blockOverflow: false,
 });
 
 const freshBlock = (): PendingBlock => ({
@@ -149,9 +148,9 @@ export class LineScanner {
   private strHexNeed = 0;
   private strHexVal = 0;
   private strHighSurr = -1;
-  private strExpectLowSlash = false;
-  private strExpectLowU = false;
+  private strLoneSurrogate = false;
   private strPendingRawHi = -1;
+  private budgetBytes: number = MAX_STAGED_BYTES;
   private strBuf = "";
   private strBufBytes = 0;
   private strBufCap = 0;
@@ -186,9 +185,10 @@ export class LineScanner {
     this.bytePos = startByte;
   }
 
-  reset(startByte: number): void {
+  reset(startByte: number, budgetBytes: number = MAX_STAGED_BYTES): void {
     this.lineStartByte = startByte;
     this.bytePos = startByte;
+    this.budgetBytes = Math.max(0, budgetBytes);
     this.failed = false;
     this.started = false;
     this.rootDone = false;
@@ -199,9 +199,10 @@ export class LineScanner {
     this.strEsc = false;
     this.strHexNeed = 0;
     this.strHighSurr = -1;
-    this.strExpectLowSlash = false;
-    this.strExpectLowU = false;
+    this.strLoneSurrogate = false;
     this.strPendingRawHi = -1;
+    this.strBuf = "";
+    this.strBufBytes = 0;
     this.litTarget = "";
     this.litPos = 0;
     this.inNum = false;
@@ -220,6 +221,39 @@ export class LineScanner {
     this.curBlock = undefined;
   }
 
+  setBudget(budgetBytes: number): void {
+    this.budgetBytes = Math.max(0, budgetBytes);
+  }
+
+  private fixedRetainedBytes(): number {
+    let bytes = this.strBufBytes + this.stack.length * 32 + (this.curBlock ? 48 : 0);
+    if (this.topType !== undefined) bytes += utf8ByteLen(this.topType);
+    if (this.uuid !== undefined) bytes += utf8ByteLen(this.uuid);
+    if (this.msg) {
+      if (this.msg.role !== undefined) bytes += utf8ByteLen(this.msg.role);
+      if (this.msg.id !== undefined) bytes += utf8ByteLen(this.msg.id);
+      if (this.msg.model !== undefined) bytes += utf8ByteLen(this.msg.model);
+    }
+    return bytes;
+  }
+
+  retainedBytes(): number {
+    return this.fixedRetainedBytes() + (this.msg ? this.msg.blocks.length * 48 : 0);
+  }
+
+  private pushScannedBlock(block: ScannedBlock): void {
+    if (!this.msg || this.msg.blockOverflow) return;
+    const avail = Math.max(0, this.budgetBytes - this.fixedRetainedBytes());
+    const maxBlocks = Math.min(MAX_CHUNK_KEYS, Math.floor(avail / 48));
+    if (this.msg.blocks.length >= maxBlocks) {
+      notifyStageRetainedObserver();
+      this.msg.blockOverflow = true;
+      this.msg.blocks = [];
+      return;
+    }
+    this.msg.blocks.push(block);
+  }
+
   feed(piece: string, allow: HashAllowance): boolean {
     if (this.failed) return false;
     const before = allow.used;
@@ -230,8 +264,7 @@ export class LineScanner {
           !this.strEsc &&
           this.strHexNeed === 0 &&
           this.strPendingRawHi < 0 &&
-          !this.strExpectLowSlash &&
-          !this.strExpectLowU
+          this.strHighSurr < 0
         ) {
           const next = this.feedAsciiString(piece, i, allow);
           if (next < 0) {
@@ -349,18 +382,16 @@ export class LineScanner {
     if ((role === "assistant" && !msg.idValid) || this.uuidInvalid || this.apiBlockInvalid)
       return null;
     if (this.hiddenMask !== 0 || msg.model === "<synthetic>") return undefined;
-    if ((msg.contentKind !== 1 && msg.contentKind !== 2) || msg.blockInvalid) return null;
+    if ((msg.contentKind !== 1 && msg.contentKind !== 2) || msg.blockInvalid || msg.blockOverflow)
+      return null;
     const base = this.apiBlockIndex ?? 0;
-    const blocks: ScannedBlock[] = [];
-    for (const b of msg.blocks) {
-      blocks.push({
-        relIdx: base + b.relIdx,
-        rawStart: b.rawStart,
-        rawLen: b.rawLen,
-        decodedBytes: b.decodedBytes,
-        escapedBytes: b.escapedBytes,
-        digest: b.digest,
-      });
+    const blocks = msg.blocks;
+    msg.blocks = [];
+    if (base !== 0) {
+      for (let i = 0; i < blocks.length; i += 1) {
+        const b = blocks[i];
+        if (b) blocks[i] = { ...b, relIdx: base + b.relIdx };
+      }
     }
     if (blocks.length > 0 && this.uuid === undefined && primary === undefined) return null;
     return {
@@ -521,6 +552,7 @@ export class LineScanner {
       this.msg.contentKind = 2;
       this.msg.blocks = [];
       this.msg.blockInvalid = false;
+      this.msg.blockOverflow = false;
       return RolePath.ContentArr;
     }
     this.markNonPrimitiveField(top, 3);
@@ -594,7 +626,7 @@ export class LineScanner {
         } else if (b.decodedBytes > 0) {
           const parent = this.stack[this.stack.length - 1];
           const relIdx = parent ? parent.arrIdx : 0;
-          this.msg.blocks.push({
+          this.pushScannedBlock({
             relIdx,
             rawStart: b.rawStart,
             rawLen: b.rawLen,
@@ -635,6 +667,7 @@ export class LineScanner {
         this.msg.contentKind = 1;
         this.msg.blocks = [];
         this.msg.blockInvalid = false;
+        this.msg.blockOverflow = false;
         return this.startString(StrMode.Body, 0, "");
       }
       return this.startString(StrMode.Skip, 0, "");
@@ -654,8 +687,7 @@ export class LineScanner {
     this.strHexNeed = 0;
     this.strHexVal = 0;
     this.strHighSurr = -1;
-    this.strExpectLowSlash = false;
-    this.strExpectLowU = false;
+    this.strLoneSurrogate = false;
     this.strPendingRawHi = -1;
     this.strBuf = "";
     this.strBufBytes = 0;
@@ -680,21 +712,6 @@ export class LineScanner {
       const cp = 0x10000 + ((hi - 0xd800) << 10) + (code - 0xdc00);
       return this.emitDecodedCp(cp, allow);
     }
-    if (this.strExpectLowSlash) {
-      if (code !== 0x5c) return false;
-      this.bytePos += 1;
-      this.strExpectLowSlash = false;
-      this.strExpectLowU = true;
-      return true;
-    }
-    if (this.strExpectLowU) {
-      if (code !== 0x75) return false;
-      this.bytePos += 1;
-      this.strExpectLowU = false;
-      this.strHexNeed = 4;
-      this.strHexVal = 0;
-      return true;
-    }
     if (this.strHexNeed > 0) {
       const hv = hexVal(code);
       if (hv < 0) return false;
@@ -704,18 +721,22 @@ export class LineScanner {
       if (this.strHexNeed > 0) return true;
       const u = this.strHexVal;
       if (this.strHighSurr >= 0) {
-        if (u < 0xdc00 || u > 0xdfff) return false;
-        const cp = 0x10000 + ((this.strHighSurr - 0xd800) << 10) + (u - 0xdc00);
+        if (u >= 0xdc00 && u <= 0xdfff) {
+          const cp = 0x10000 + ((this.strHighSurr - 0xd800) << 10) + (u - 0xdc00);
+          this.strHighSurr = -1;
+          return this.emitDecodedCp(cp, allow);
+        }
+        this.strLoneSurrogate = true;
         this.strHighSurr = -1;
-        return this.emitDecodedCp(cp, allow);
       }
       if (u >= 0xd800 && u <= 0xdbff) {
-        if (this.strMode === StrMode.Skip) return true;
-        this.strHighSurr = u;
-        this.strExpectLowSlash = true;
+        if (this.strMode !== StrMode.Skip) this.strHighSurr = u;
         return true;
       }
-      if (u >= 0xdc00 && u <= 0xdfff) return this.strMode === StrMode.Skip;
+      if (u >= 0xdc00 && u <= 0xdfff) {
+        if (this.strMode !== StrMode.Skip) this.strLoneSurrogate = true;
+        return true;
+      }
       return this.emitDecodedCp(u, allow);
     }
     if (this.strEsc) {
@@ -726,36 +747,27 @@ export class LineScanner {
         this.strHexVal = 0;
         return true;
       }
-      const mapped =
-        code === 0x22
-          ? 0x22
-          : code === 0x5c
-            ? 0x5c
-            : code === 0x2f
-              ? 0x2f
-              : code === 0x62
-                ? 0x08
-                : code === 0x66
-                  ? 0x0c
-                  : code === 0x6e
-                    ? 0x0a
-                    : code === 0x72
-                      ? 0x0d
-                      : code === 0x74
-                        ? 0x09
-                        : -1;
+      if (this.strHighSurr >= 0) {
+        this.strLoneSurrogate = true;
+        this.strHighSurr = -1;
+      }
+      const mapped = mappedEscape(code);
       if (mapped < 0) return false;
       return this.emitDecodedCp(mapped, allow);
-    }
-    if (code === 0x22) {
-      this.bytePos += 1;
-      this.inStr = false;
-      return this.finishString();
     }
     if (code === 0x5c) {
       this.bytePos += 1;
       this.strEsc = true;
       return true;
+    }
+    if (this.strHighSurr >= 0) {
+      this.strLoneSurrogate = true;
+      this.strHighSurr = -1;
+    }
+    if (code === 0x22) {
+      this.bytePos += 1;
+      this.inStr = false;
+      return this.finishString();
     }
     if (code < 0x20) return false;
     if (code >= 0xd800 && code <= 0xdbff) {
@@ -805,8 +817,9 @@ export class LineScanner {
   private finishString(): boolean {
     const top = this.stack[this.stack.length - 1];
     if (!top) return false;
+    const bad = this.strOverflow || this.strLoneSurrogate;
     if (this.strMode === StrMode.Key) {
-      top.key = this.strOverflow ? "" : this.strBuf;
+      top.key = bad ? "" : this.strBuf;
       top.kind = CtxKind.ObjColon;
       return true;
     }
@@ -815,13 +828,17 @@ export class LineScanner {
     const rawLen = this.bytePos - rawStart;
     if (top.path === RolePath.Root) {
       if (top.key === "sessionId") {
-        this.sessionBad = !(this.strTargetMatch && this.strTargetPos === this.strTarget.length);
+        this.sessionBad =
+          this.strLoneSurrogate ||
+          !(this.strTargetMatch && this.strTargetPos === this.strTarget.length);
       } else if (top.key === "cwd") {
-        this.cwdBad = !(this.strTargetMatch && this.strTargetPos === this.strTarget.length);
+        this.cwdBad =
+          this.strLoneSurrogate ||
+          !(this.strTargetMatch && this.strTargetPos === this.strTarget.length);
       } else if (top.key === "type") {
-        this.topType = this.strOverflow ? undefined : this.strBuf;
+        this.topType = bad ? undefined : this.strBuf;
       } else if (top.key === "uuid") {
-        if (this.strOverflow) this.uuidInvalid = true;
+        if (bad) this.uuidInvalid = true;
         else {
           this.uuidInvalid = false;
           this.uuid = this.strBuf.trim() ? this.strBuf : undefined;
@@ -832,20 +849,22 @@ export class LineScanner {
     }
     if (top.path === RolePath.Message && this.msg) {
       if (top.key === "role") {
-        this.msg.roleValid = !this.strOverflow;
-        this.msg.role = this.strOverflow ? undefined : this.strBuf;
+        this.msg.roleValid = !bad;
+        this.msg.role = bad ? undefined : this.strBuf;
       } else if (top.key === "id") {
-        if (this.strOverflow) this.msg.idValid = false;
+        if (bad) this.msg.idValid = false;
         else {
           this.msg.idValid = true;
           this.msg.id = this.strBuf.trim() ? this.strBuf : undefined;
           this.msg.idPos = rawStart;
         }
       } else if (top.key === "model") {
-        this.msg.model = this.strOverflow ? undefined : this.strBuf;
+        this.msg.model = bad ? undefined : this.strBuf;
       } else if (top.key === "content" && this.strMode === StrMode.Body) {
-        if (this.bodyDecoded > 0) {
-          this.msg.blocks.push({
+        if (this.strLoneSurrogate) {
+          this.msg.blockInvalid = true;
+        } else if (this.bodyDecoded > 0) {
+          this.pushScannedBlock({
             relIdx: 0,
             rawStart,
             rawLen,
@@ -860,10 +879,10 @@ export class LineScanner {
     if (top.path === RolePath.ContentBlock && this.curBlock) {
       if (top.key === "type") {
         this.curBlock.hasType = true;
-        this.curBlock.typeIsText = !this.strOverflow && this.strBuf === "text";
+        this.curBlock.typeIsText = !bad && this.strBuf === "text";
       } else if (top.key === "text" && this.strMode === StrMode.Body) {
         this.curBlock.hasText = true;
-        this.curBlock.textValid = true;
+        this.curBlock.textValid = !this.strLoneSurrogate;
         this.curBlock.rawStart = rawStart;
         this.curBlock.rawLen = rawLen;
         this.curBlock.decodedBytes = this.bodyDecoded;

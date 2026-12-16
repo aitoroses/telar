@@ -13,6 +13,26 @@ export const hexVal = (c: number): number => {
   return -1;
 };
 
+export const hiddenBit = (k: string): number => {
+  if (k === "isSidechain") return 1;
+  if (k === "isMeta") return 2;
+  if (k === "isCompactSummary") return 4;
+  if (k === "isVisibleInTranscriptOnly") return 8;
+  return 0;
+};
+
+export const mappedEscape = (code: number): number => {
+  if (code === 0x22) return 0x22;
+  if (code === 0x5c) return 0x5c;
+  if (code === 0x2f) return 0x2f;
+  if (code === 0x62) return 0x08;
+  if (code === 0x66) return 0x0c;
+  if (code === 0x6e) return 0x0a;
+  if (code === 0x72) return 0x0d;
+  if (code === 0x74) return 0x09;
+  return -1;
+};
+
 export const escapedLenForCp = (cp: number): number => {
   if (cp === 0x08 || cp === 0x09 || cp === 0x0a || cp === 0x0c || cp === 0x0d) return 2;
   if (cp === 0x22 || cp === 0x5c) return 2;

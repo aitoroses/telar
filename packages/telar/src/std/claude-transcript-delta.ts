@@ -19,7 +19,9 @@ import {
   formatDigestWords,
   internStagedStr,
   jsonStrUtf8Bytes,
+  measureStagedChunkBytes,
   newDigest,
+  notifyStageRetainedObserver,
   prefixTagName,
   roleCode,
   updateDigestBounded,
@@ -30,9 +32,14 @@ import {
 export const finishScannedLine = (st: StagedChunk, nextBytePos: number): boolean => {
   const scanner = st.scanner;
   if (!scanner) return false;
+  notifyStageRetainedObserver();
   const words = finishDigestWords(st.curDigest);
   const parsed = scanner.finish(st.line + st.lineCount);
-  scanner.reset(nextBytePos);
+  const nextBudget = Math.max(
+    0,
+    MAX_STAGED_BYTES - (measureStagedChunkBytes(st) - scanner.retainedBytes()),
+  );
+  scanner.reset(nextBytePos, nextBudget);
   st.curDigest = newDigest();
   st.lineCount += 1;
   if (parsed === null) return false;
@@ -64,7 +71,10 @@ export const finishScannedLine = (st: StagedChunk, nextBytePos: number): boolean
     replayDigest: parsed.blocks.length > 0 ? words : undefined,
     replayFlags: 0,
   });
-  return true;
+  scanner.setBudget(
+    Math.max(0, MAX_STAGED_BYTES - (measureStagedChunkBytes(st) - scanner.retainedBytes())),
+  );
+  return withinStagedBudget(st);
 };
 
 const feedScanPiece = (
@@ -85,6 +95,9 @@ export const feedScannedFragment = (
 ): number | undefined => {
   const scanner = st.scanner;
   if (!scanner) return undefined;
+  scanner.setBudget(
+    Math.max(0, MAX_STAGED_BYTES - (measureStagedChunkBytes(st) - scanner.retainedBytes())),
+  );
   const fragBytes = utf8ByteLen(fragment);
   if (st.totalBytes + fragBytes > MAX_STAGED_BYTES) return undefined;
   st.totalBytes += fragBytes;

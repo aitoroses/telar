@@ -265,7 +265,7 @@ export const notifyDigestObserver = (bytes: number): void => {
 };
 
 export const measureStagedChunkBytes = (st: StagedChunk): number => {
-  let bytes = st.curLineBytes + st.strPoolBytes;
+  let bytes = st.curLineBytes + st.strPoolBytes + (st.scanner?.retainedBytes() ?? 0);
   for (const r of st.parsed ?? st.pendingRows) {
     if (r.replayDigest !== undefined) bytes += 16;
     for (const blk of r.blocks) {
