@@ -141,23 +141,41 @@ fn strip_alias_key_prefix(key: &str) -> &str {
         .unwrap_or(key)
 }
 
+#[derive(Default)]
+pub(super) struct AliasCursor {
+    next: usize,
+    handles: Vec<Value>,
+}
+#[cfg(test)]
+impl AliasCursor {
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.handles
+            .iter()
+            .map(json_value_utf8_bytes)
+            .fold(0, usize::saturating_add)
+    }
+}
 pub(super) fn build_alias_handles(
     index: &HistoryIndex,
     view: &mut SourceView<'_>,
     alias_keys: &[String],
     pinned: &mut PinnedPool,
+    cursor: &mut AliasCursor,
 ) -> Result<AliasHandleLists, SourceErr> {
-    let mut alias_handles = Vec::new();
-    for (idx, k) in alias_keys.iter().enumerate() {
+    for (idx, k) in alias_keys.iter().enumerate().skip(cursor.next) {
         view.metrics.key_visits = view.metrics.key_visits.saturating_add(1);
-        let Some((val, val_pos)) = index.lookup_alias(view, k)? else {
+        let found = index.lookup_alias(view, k)?;
+        cursor.next = idx.saturating_add(1);
+        let Some((val, val_pos)) = found else {
             continue;
         };
         let (val_prefix, val_body) = split_alias_value(k, &val);
         let handle = pinned
             .pin_with_pos(Arc::from(val_body), val_pos)
             .ok_or(SourceErr::Invalid)?;
-        alias_handles.push(json!([idx, val_prefix, handle, val_body.len()]));
+        cursor
+            .handles
+            .push(json!([idx, val_prefix, handle, val_body.len()]));
     }
     let mut local_links = Vec::new();
     for (idx, k) in alias_keys.iter().enumerate() {
@@ -166,7 +184,7 @@ pub(super) fn build_alias_handles(
             local_links.push(json!([idx, handle]));
         }
     }
-    Ok((alias_handles, local_links))
+    Ok((mem::take(cursor).handles, local_links))
 }
 
 pub(super) fn pack_value_vec_batch(
