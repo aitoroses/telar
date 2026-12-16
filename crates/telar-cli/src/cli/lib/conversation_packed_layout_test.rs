@@ -287,6 +287,39 @@ mod tests {
         assert_eq!(ok_count, 2_048);
     }
 
+    #[test]
+    fn equal_item_hints_compare_the_witness_before_reusing_a_slot() {
+        use super::super::conversation_history_packed::item_hint;
+        let anchors = ["key-5hrzb0", "key-mqvklz"];
+        let [a, b] = anchors;
+        assert_eq!(item_hint(a, 0), item_hint(b, 0));
+        let mut src = Vec::new();
+        let positions = anchors.map(|key| append_json_string(&mut src, key));
+        let mut idx = PackedIndex::default();
+        let mut tb = TurnBudget::fresh();
+        let mut metrics = HistoryMetrics::default();
+        let mut view = SourceView::slice(&src, &mut tb, &mut metrics);
+        for (key, pos) in anchors.into_iter().zip(positions) {
+            idx.upsert_item(&mut view, key, make_item(0, pos, 1, 3))
+                .unwrap();
+        }
+        assert_eq!(idx.items.len(), 2);
+        for (anchor, pos) in anchors.into_iter().zip(positions) {
+            let (_, item) = idx
+                .lookup_item(
+                    &mut view,
+                    ItemLookupKey {
+                        role: 1,
+                        anchor_prefix: 1,
+                        anchor,
+                        slot: 0,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(item.anchor_pos, pos);
+        }
+    }
     type AliasFixture = (HistoryIndex, Vec<String>, Vec<u8>);
     fn alias_fixture() -> AliasFixture {
         use super::super::conversation_source_view::SOURCE_PAGE_BYTES;
@@ -359,5 +392,22 @@ mod tests {
             pinned.len(),
             metrics.read_bytes
         );
+    }
+
+    #[test]
+    fn short_slot_hint_and_full_width_slots_round_trip() {
+        use super::super::conversation_history_packed::item_hint;
+        for slot in [
+            0,
+            1,
+            0x0000_FFFF_FFFF_FFFF,
+            0x0001_0000_0000_0000,
+            9_007_199_254_740_991,
+            u64::MAX,
+        ] {
+            let mut item = make_item(slot, 0x03FF_FFFF, 7, 2);
+            item.sort_hint = item_hint("same anchor", slot);
+            assert_eq!(PackedItem::decode(item.encode().unwrap()), item);
+        }
     }
 }

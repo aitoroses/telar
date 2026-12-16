@@ -211,9 +211,27 @@ pub(super) fn str_hint_22(s: &str) -> u32 {
     str_hint_31(0, s) & 0x003F_FFFF
 }
 
-pub(super) fn str_hint_8(s: &str) -> u8 {
-    let h = str_hint_31(0, s);
-    u8::try_from(h & 0xFF).unwrap_or(0)
+const SHORT_SLOT_MAX: u64 = 0x0000_FFFF_FFFF_FFFF;
+const WIDE_SLOT: u32 = 0x0080_0000;
+pub(super) fn item_hint(anchor: &str, slot: u64) -> u32 {
+    let h = str_hint_31(0, anchor);
+    if slot <= SHORT_SLOT_MAX {
+        h & 0x007F_FFFF
+    } else {
+        WIDE_SLOT | (h & 0x007F_0000)
+    }
+}
+fn unpack_slot(bytes: [u8; 8], lo: u128) -> (u64, u32) {
+    let word = u64::from_le_bytes(bytes);
+    let tag = u32::try_from((lo >> 116) & 0xFF).unwrap_or_default() << 16;
+    if tag & WIDE_SLOT == 0 {
+        (
+            word & SHORT_SLOT_MAX,
+            tag | u32::try_from(word >> 48).unwrap_or_default(),
+        )
+    } else {
+        (word, tag)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,12 +247,19 @@ pub(super) struct PackedItem {
     pub(super) raw_start: u32,
     pub(super) raw_len_minus_1: u32,
     pub(super) owner_absent: u8,
-    pub(super) sort_hint: u8,
+    pub(super) sort_hint: u32,
     pub(super) anchor_pos: u32,
     pub(super) owner_pos: u32,
 }
 
 impl PackedItem {
+    fn slot_word(self) -> Option<u64> {
+        if self.slot <= SHORT_SLOT_MAX {
+            return (self.sort_hint < WIDE_SLOT)
+                .then_some(self.slot | (u64::from(self.sort_hint & 0xFFFF) << 48));
+        }
+        (self.sort_hint & 0xFF80_FFFF == WIDE_SLOT).then_some(self.slot)
+    }
     pub(super) fn encode(self) -> Option<[u8; 46]> {
         if self.left > ITEM_NONE
             || self.right > ITEM_NONE
@@ -260,12 +285,12 @@ impl PackedItem {
             | (u128::from(self.raw_start) << 69)
             | (u128::from(self.raw_len_minus_1) << 95)
             | (u128::from(self.owner_absent) << 115)
-            | (u128::from(self.sort_hint) << 116)
+            | (u128::from(self.sort_hint >> 16) << 116)
             | (u128::from(self.anchor_pos & 0xF) << 124);
         let hi = u64::from(self.anchor_pos >> 4) | (u64::from(self.owner_pos) << 22);
         let mut out = [0_u8; 46];
         copy_into(&mut out, 0, &self.digest);
-        copy_into(&mut out, 16, &self.slot.to_le_bytes());
+        copy_into(&mut out, 16, &self.slot_word()?.to_le_bytes());
         copy_into(&mut out, 24, &lo.to_le_bytes());
         if let Some(hi_bytes) = hi.to_le_bytes().get(..6) {
             copy_into(&mut out, 40, hi_bytes);
@@ -286,6 +311,7 @@ impl PackedItem {
         }
         let lo = u128::from_le_bytes(lo_b);
         let hi = u64::from_le_bytes(hi_b);
+        let (slot, sort_hint) = unpack_slot(slot_b, lo);
         let bal_bits = u32::try_from((lo >> 38) & 0x3).unwrap_or(1);
         let balance = match bal_bits {
             0 => -1,
@@ -296,7 +322,7 @@ impl PackedItem {
         let anchor_hi = u32::try_from(hi & 0x003F_FFFF).unwrap_or(0);
         Self {
             digest,
-            slot: u64::from_le_bytes(slot_b),
+            slot,
             left: u32::try_from(lo & 0x0007_FFFF).unwrap_or(ITEM_NONE),
             right: u32::try_from((lo >> 19) & 0x0007_FFFF).unwrap_or(ITEM_NONE),
             balance,
@@ -306,7 +332,7 @@ impl PackedItem {
             raw_start: u32::try_from((lo >> 69) & 0x03FF_FFFF).unwrap_or(0),
             raw_len_minus_1: u32::try_from((lo >> 95) & 0x000F_FFFF).unwrap_or(0),
             owner_absent: u8::try_from((lo >> 115) & 0x1).unwrap_or(1),
-            sort_hint: u8::try_from((lo >> 116) & 0xFF).unwrap_or(0),
+            sort_hint,
             anchor_pos: anchor_lo | (anchor_hi << 4),
             owner_pos: u32::try_from((hi >> 22) & 0x03FF_FFFF).unwrap_or(0),
         }
