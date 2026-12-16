@@ -9,7 +9,10 @@ use super::conversation_history_state::{Stream, StreamPhase};
 use super::conversation_page_writer::{EnvelopeBuilder, FrameSink, PageBuilder, SnapshotEnvelope};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
+use telar_powers::files::FileStamp;
+use telar_scratch::Scratch;
 
 pub(super) struct ArcByteTracker {
     seen: BTreeSet<usize>,
@@ -317,7 +320,8 @@ fn live_peak_ledger_transfers_pull_text_to_the_final_item() {
     let wire = raw["text"].as_str().unwrap().as_ptr();
     let mut slots = vec![None];
     let pinned = PinnedPool::default();
-    apply_pull_chunk(&mut slots, raw, (&[], &pinned)).unwrap();
+    let mut pulled = 0_usize;
+    apply_pull_chunk(&mut slots, raw, (&[], &pinned), (&mut pulled, 1_048_576)).unwrap();
     let assembled = slots[0].as_ref().unwrap().text.as_ptr();
     let sealed = finalize_pulled_items(slots).unwrap();
     assert_eq!(sealed[0].text.len(), 220_000);
@@ -325,4 +329,282 @@ fn live_peak_ledger_transfers_pull_text_to_the_final_item() {
         (wire == assembled, assembled == sealed[0].text.as_ptr()),
         (true, true)
     );
+}
+
+fn multi_row_chunk_for_test(
+    rows: &[String],
+    stamp: FileStamp,
+) -> super::conversation_history_index::ChunkLines {
+    use sha2::{Digest, Sha256};
+    let mut bytes = Vec::new();
+    let mut line_ends = Vec::with_capacity(rows.len());
+    let mut line_hashers = Vec::with_capacity(rows.len());
+    let mut hasher = Sha256::new();
+    for row in rows {
+        bytes.extend_from_slice(row.as_bytes());
+        hasher.update(row.as_bytes());
+        line_ends.push(bytes.len());
+        line_hashers.push(hasher.clone());
+    }
+    let cut = bytes.len();
+    super::conversation_history_index::ChunkLines {
+        bytes,
+        cut,
+        lines: u64::try_from(rows.len()).unwrap(),
+        stamp,
+        base_offset: 0,
+        new_end: u64::try_from(cut).unwrap(),
+        new_hasher: hasher,
+        line_ends,
+        line_hashers,
+        has_more_before_limit: false,
+        trailing_incomplete: None,
+        deferred: None,
+    }
+}
+
+fn assert_repeated_order_header_and_fragment_enforcement() {
+    use super::conversation_history_stage::{
+        DoneHeaderCheck, PullItemBuilder, ReduceLimits, apply_pull_chunk, parse_done_header,
+    };
+    use serde_json::json;
+    let missing = json!({
+        "phase": "reduce", "done": true, "line": 1, "nextOrder": 1,
+        "seenDelta": [], "aliasDelta": {}, "itemDelta": {},
+        "changes": [], "changeCount": 1
+    });
+    assert!(matches!(
+        parse_done_header(&missing, (0, 0, 1), ReduceLimits::bounded(256, 120_000)),
+        DoneHeaderCheck::Invalid
+    ));
+    let mut slots: Vec<Option<PullItemBuilder>> = vec![None, None];
+    let mut pulled = 0_usize;
+    let pinned = PinnedPool::default();
+    let c0 = json!({"index":0,"id":"user:u-0:0","order":0,"revision":0,"role":"user","text":"a".repeat(70_000),"complete":true});
+    let c1 = json!({"index":1,"id":"user:u-1:0","order":1,"revision":1,"role":"user","text":"b".repeat(70_000),"complete":true});
+    assert!(apply_pull_chunk(&mut slots, c0, (&[], &pinned), (&mut pulled, 120_000)).is_some());
+    assert!(apply_pull_chunk(&mut slots, c1, (&[], &pinned), (&mut pulled, 120_000)).is_none());
+}
+
+fn assert_repeated_order_pre_pull_reject(
+    hist: &mut super::conversation_history::NativeHistory,
+    cwd: &str,
+    rows: &[String],
+    stamp: FileStamp,
+) {
+    use super::conversation_batch_split_test::tests::test_profile;
+    use super::conversation_budget::TurnBudget;
+    use super::conversation_history_index::{HistoryIndex, HistoryMetrics};
+    use super::conversation_history_reduce::{ChunkReducerPass, ReduceStep};
+    use super::conversation_history_stage::{ReduceLimits, StageTracker};
+    let world = hist.world_for_test_mut().unwrap();
+    let profile = test_profile();
+    let idx = HistoryIndex::default();
+    let mut pass = ChunkReducerPass::new(
+        multi_row_chunk_for_test(rows, stamp),
+        &idx,
+        (9, String::from("s-inc")),
+        StageTracker::new(),
+    )
+    .with_limits(ReduceLimits {
+        item_max_incoming_bytes: None,
+        ..ReduceLimits::bounded(256, 120_000)
+    });
+    let mut metrics = HistoryMetrics::default();
+    let mut exceeded = false;
+    for _ in 0..512 {
+        let mut tb = TurnBudget::fresh();
+        match pass.step(
+            world,
+            (&profile, "s-batch", cwd),
+            &idx,
+            (&mut tb, &mut metrics),
+        ) {
+            ReduceStep::Pending => {}
+            ReduceStep::CapacityExceeded => {
+                exceeded = true;
+                break;
+            }
+            ReduceStep::Done(_) | ReduceStep::Failed => {
+                panic!("200000 aggregate incoming bytes over 120000 limit must exceed before pull")
+            }
+        }
+    }
+    assert!(exceeded);
+    assert_eq!(metrics.pull_calls, 0);
+}
+
+fn heavy_tail_row_for_test(cwd: &str) -> String {
+    use serde_json::{Value, json};
+    let mut blocks: Vec<Value> = (0..16_usize)
+        .map(|i| json!({ "type": "text", "text": format!("t-{i}") }))
+        .collect();
+    for i in 0..4_usize {
+        blocks.push(json!({ "type": "text", "text": format!("B{i}-{}", "B".repeat(248_000)) }));
+    }
+    format!(
+        "{}\n",
+        json!({
+            "type": "assistant",
+            "uuid": "u-bulk",
+            "sessionId": "s-batch",
+            "cwd": cwd,
+            "timestamp": "2026-12-14T10:00:00.000Z",
+            "message": {
+                "id": "m-bulk",
+                "role": "assistant",
+                "model": "claude-opus-4-5",
+                "content": blocks,
+            },
+        })
+    )
+}
+
+fn drain_live_until_committed(
+    hist: &mut super::conversation_history::NativeHistory,
+    b: &super::conversation_auth::Binding,
+    owner: super::conversation_lifecycle::StreamOwner,
+    target_end: u64,
+) -> Vec<Value> {
+    use super::conversation_budget::TurnBudget;
+    use super::conversation_endpoint::SnapshotSource;
+    let mut out = Vec::new();
+    for _ in 0..1_024 {
+        let mut tb = TurnBudget::fresh();
+        let batch = hist.changes(b, owner, &mut tb).expect("live tail failed");
+        let got = !batch.is_empty();
+        out.extend(batch.into_iter().map(|(_, item)| item));
+        if !got && hist.stream_state_for_test(b).unwrap().committed_end >= target_end {
+            break;
+        }
+    }
+    out
+}
+
+fn take_first_live_batch(
+    hist: &mut super::conversation_history::NativeHistory,
+    b: &super::conversation_auth::Binding,
+    owner: super::conversation_lifecycle::StreamOwner,
+) -> Vec<Value> {
+    use super::conversation_budget::TurnBudget;
+    use super::conversation_endpoint::SnapshotSource;
+    for _ in 0..512 {
+        let mut tb = TurnBudget::fresh();
+        let got = hist.changes(b, owner, &mut tb).unwrap();
+        if !got.is_empty() {
+            return got.into_iter().map(|(_, item)| item).collect();
+        }
+    }
+    Vec::new()
+}
+
+fn repeated_order_rows_for_test(cwd: &str) -> (Vec<String>, String) {
+    use super::conversation_batch_split_test::tests::blocks_row;
+    let repeats: Vec<String> = (0..5_usize)
+        .map(|r| {
+            blocks_row(
+                cwd,
+                "u-rep",
+                Some("m-rep"),
+                1,
+                &format!("v{r}-{}", "R".repeat(49_900)),
+            )
+        })
+        .collect();
+    let rep_text: String = repeats.iter().cloned().collect();
+    (repeats, rep_text)
+}
+
+struct AggIncomingFixture {
+    _root: Scratch,
+    hist: super::conversation_history::NativeHistory,
+    binding: super::conversation_auth::Binding,
+    cwd: String,
+    path: PathBuf,
+    seed: String,
+    open_items: Vec<Value>,
+}
+
+fn open_agg_incoming_fixture() -> AggIncomingFixture {
+    use super::conversation_batch_split_test::tests::{
+        binding, blocks_row, collect_snapshot, route,
+    };
+    use super::conversation_history::NativeHistory;
+    use super::conversation_history_test::tests::install_acp_routes;
+    use super::conversation_lifecycle::StreamOwner;
+    use std::fs;
+    use telar_scratch::scratch;
+    let root = scratch("batch-split-agg-incoming").unwrap();
+    let (routes, _) = install_acp_routes(&root);
+    let tdir = root.join("transcripts");
+    fs::create_dir_all(&tdir).unwrap();
+    let (cwd, path) = (tdir.display().to_string(), tdir.join("agg.jsonl"));
+    let seed = blocks_row(&cwd, "u-seed", Some("m-seed"), 1, "seed");
+    fs::write(&path, &seed).unwrap();
+    let b = binding("seat-agg", "g1");
+    route(&routes, ("seat-agg", "g1"), (&cwd, &path));
+    let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
+    let (open_items, _) = collect_snapshot(&mut hist, &b, StreamOwner(1), "r-open").unwrap();
+    AggIncomingFixture {
+        _root: root,
+        hist,
+        binding: b,
+        cwd,
+        path,
+        seed,
+        open_items,
+    }
+}
+
+#[test]
+fn history_batch_reference_split_live_peak_ledger_repeated_order_aggregate_incoming_bytes() {
+    use super::attach_transcript::Transcript;
+    use super::conversation_batch_split_test::tests::{append_str, direct_project, fold_by_order};
+    use super::conversation_lifecycle::StreamOwner;
+    use super::conversation_live_ledger::live_ledger;
+    let _ledger = live_ledger::start();
+    let mut fx = open_agg_incoming_fixture();
+    let bulk = heavy_tail_row_for_test(&fx.cwd);
+    append_str(&fx.path, &bulk);
+    fx.hist.inject_dirty_for_test(&fx.binding);
+    let mut streamed = take_first_live_batch(&mut fx.hist, &fx.binding, StreamOwner(1));
+    assert_eq!(streamed.len(), 16);
+    let commits_before = fx
+        .hist
+        .stream_state_for_test(&fx.binding)
+        .unwrap()
+        .batch_commits;
+    let (repeats, rep_text) = repeated_order_rows_for_test(&fx.cwd);
+    append_str(&fx.path, &rep_text);
+    fx.hist.inject_dirty_for_test(&fx.binding);
+    let full = format!("{}{bulk}{rep_text}", fx.seed);
+    let target_end = u64::try_from(full.len()).unwrap();
+    streamed.extend(drain_live_until_committed(
+        &mut fx.hist,
+        &fx.binding,
+        StreamOwner(1),
+        target_end,
+    ));
+    let commits_after = fx
+        .hist
+        .stream_state_for_test(&fx.binding)
+        .unwrap()
+        .batch_commits;
+    assert!(commits_after >= commits_before.saturating_add(2));
+    let peaks = live_ledger::snapshot();
+    assert!(
+        peaks.combined <= 1_400_000,
+        "peak {} ({peaks:?})",
+        peaks.combined
+    );
+    assert_eq!(
+        fold_by_order(&fx.open_items, &streamed),
+        direct_project(&mut fx.hist, &fx.cwd, &full)
+    );
+    let stamp = Transcript::locate(&fx.cwd, &fx.path.display().to_string())
+        .unwrap()
+        .stamp()
+        .unwrap();
+    assert_repeated_order_header_and_fragment_enforcement();
+    assert_repeated_order_pre_pull_reject(&mut fx.hist, &fx.cwd, &repeats[..4], stamp);
 }

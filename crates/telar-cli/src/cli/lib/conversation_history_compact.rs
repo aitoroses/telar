@@ -1,21 +1,136 @@
 use super::conversation_history_batch::{PinnedPool, parse_signed_handle};
 use super::conversation_history_index::{
-    HistoryIndex, HistoryMetrics, ItemMeta, MAX_CHUNK_KEYS, MAX_KEY_BYTES, PAGE_BYTES, json_u64,
-    read_str_list, u64_decimal_len,
+    HistoryIndex, HistoryMetrics, ItemMeta, MAX_CHUNK_KEYS, MAX_KEY_BYTES, MAX_RECORD_BYTES,
+    PAGE_BYTES, json_u64, read_str_list, u64_decimal_len,
 };
 #[cfg(test)]
 pub(super) use super::conversation_history_retain_test::{
     ArcByteTracker, need_items_retained_bytes, pulling_retained_bytes, reducing_retained_bytes,
     str_slice_bytes,
 };
-use super::conversation_history_stage::json_str_utf8_bytes;
+use super::conversation_history_stage::{
+    AccumDelta, DoneHeaderCheck, ReduceLimits, json_str_utf8_bytes,
+};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 pub(super) const MAX_POOL_STRINGS: usize = 1_024;
 pub(super) const MAX_PENDING_ITEMS: usize = 1_024;
+pub(super) const LIVE_SIMULTANEOUS_BUDGET: usize = 1_400_000;
+pub(super) const PULL_RAW_REPLY_RESERVE: usize = 245_760;
+pub(super) const PULL_GROWTH_RESERVE: usize = 16_384;
+pub(super) const MIN_LIVE_INCOMING_ROOM: usize = 65_536;
 pub(super) type PendingItem = (u64, Arc<CompactHistoryItem>);
+
+pub(super) const fn incoming_room_for_budget(resident_bytes: usize) -> usize {
+    LIVE_SIMULTANEOUS_BUDGET
+        .saturating_sub(resident_bytes)
+        .saturating_sub(PULL_RAW_REPLY_RESERVE)
+        .saturating_sub(PULL_GROWTH_RESERVE)
+}
+
+pub(super) fn pending_payload_bytes(pending: &VecDeque<PendingItem>) -> usize {
+    pending.iter().fold(0_usize, |acc, (_, item)| {
+        acc.saturating_add(item.text.len())
+            .saturating_add(item.id.expanded_len())
+    })
+}
+
+pub(super) fn stage_pools_bytes(
+    str_pool: &[Arc<str>],
+    pinned: &PinnedPool,
+    delta: &AccumDelta,
+) -> usize {
+    let mut total = str_pool
+        .iter()
+        .chain(pinned.strings().iter())
+        .fold(0_usize, |acc, s| acc.saturating_add(s.len()));
+    for s in &delta.seen_delta {
+        total = total.saturating_add(s.len());
+    }
+    for (k, v) in &delta.alias_delta {
+        total = total.saturating_add(k.len()).saturating_add(v.len());
+    }
+    for (k, m) in &delta.item_delta {
+        total = total
+            .saturating_add(k.len())
+            .saturating_add(m.hash.len())
+            .saturating_add(m.owner.len());
+    }
+    for d in &delta.item_delta_compact {
+        total = total.saturating_add(d.hash.len());
+    }
+    total
+}
+
+pub(super) fn check_done_byte_limits(
+    out: &Value,
+    change_count: usize,
+    limits: ReduceLimits,
+) -> Result<usize, DoneHeaderCheck> {
+    let incoming_bytes = match out.get("incomingBytes") {
+        Some(v) => json_u64(v)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(DoneHeaderCheck::Invalid)?,
+        None if change_count == 0 => 0,
+        None => return Err(DoneHeaderCheck::Invalid),
+    };
+    let change_bytes = match out.get("changeBytes") {
+        Some(v) => json_u64(v)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(DoneHeaderCheck::Invalid)?,
+        None if change_count == 0 || limits.max_change_bytes.is_none() => 0,
+        None => return Err(DoneHeaderCheck::Invalid),
+    };
+    let wire_over = limits.max_change_bytes.is_some_and(|c| change_bytes > c);
+    if change_count > limits.max_changes || incoming_bytes > limits.max_incoming_bytes || wire_over
+    {
+        return Err(DoneHeaderCheck::CapacityExceeded);
+    }
+    Ok(incoming_bytes)
+}
+
+pub(super) fn clamp_incoming_after_pools(limit: usize, pools_bytes: usize) -> usize {
+    limit.saturating_sub(pools_bytes).min(MAX_RECORD_BYTES)
+}
+
+pub(super) fn live_tail_limits(
+    pending: &VecDeque<PendingItem>,
+    index_bytes: usize,
+) -> Option<ReduceLimits> {
+    let queue_rem = MAX_PENDING_ITEMS.saturating_sub(pending.len());
+    let incoming_room =
+        incoming_room_for_budget(pending_payload_bytes(pending).saturating_add(index_bytes));
+    if !pending.is_empty() && (queue_rem < MAX_CHUNK_KEYS || incoming_room < MIN_LIVE_INCOMING_ROOM)
+    {
+        return None;
+    }
+    Some(ReduceLimits {
+        item_max_changes: Some(queue_rem),
+        ..ReduceLimits::bounded(queue_rem, incoming_room)
+    })
+}
+
+pub(super) fn parse_inline_changes_bounded(
+    raw_inline: &[Value],
+    max_bytes: usize,
+) -> Result<Vec<CompactHistoryItem>, DoneHeaderCheck> {
+    let mut interner = StringInterner::default();
+    let mut inline_changes = Vec::with_capacity(raw_inline.len());
+    let mut inline_bytes = 0_usize;
+    for entry in raw_inline {
+        let Some(item) = CompactHistoryItem::from_value(entry, &mut interner) else {
+            return Err(DoneHeaderCheck::Invalid);
+        };
+        inline_bytes = inline_bytes.saturating_add(item.text.len());
+        if inline_bytes > max_bytes {
+            return Err(DoneHeaderCheck::CapacityExceeded);
+        }
+        inline_changes.push(item);
+    }
+    Ok(inline_changes)
+}
 
 pub(super) fn pop_bounded_pending(
     pending: &mut VecDeque<PendingItem>,
@@ -764,7 +879,7 @@ pub(super) fn build_pull_req(stage_id: &str, base_line: u64, max_bytes: usize) -
 pub(super) fn build_reduce_req(
     (stage_id, base_line, base_order): (&str, u64, u64),
     batch: &super::conversation_history_stage::ReduceBatch,
-    (hash_need, limits): (usize, super::conversation_history_stage::ReduceLimits),
+    (hash_need, limits): (usize, ReduceLimits),
 ) -> Value {
     use super::conversation_history_stage::InputEdge;
     let mut req = json!({
@@ -781,13 +896,11 @@ pub(super) fn build_reduce_req(
         "hashCap": hash_need,
         "maxBytes": batch.max_bytes,
         "maxChanges": limits.max_changes,
+        "maxIncomingBytes": limits.max_incoming_bytes.min(MAX_RECORD_BYTES),
     });
     if let Some(obj) = req.as_object_mut() {
-        if limits.max_change_bytes < usize::MAX {
-            obj.insert(
-                String::from("maxChangeBytes"),
-                json!(limits.max_change_bytes),
-            );
+        if let Some(cap) = limits.max_change_bytes {
+            obj.insert(String::from("maxChangeBytes"), json!(cap));
         }
         if !limits.inline_changes {
             obj.insert(String::from("inlineChanges"), json!(false));
@@ -805,7 +918,7 @@ pub(super) fn build_reduce_req(
 pub(super) fn build_items_req(
     (stage_id, base_line): (&str, u64),
     batch: &super::conversation_history_stage::ItemsBatch,
-    max_changes: Option<usize>,
+    limits: ReduceLimits,
 ) -> Value {
     use super::conversation_history_stage::InputEdge;
     let mut req = json!({
@@ -818,8 +931,14 @@ pub(super) fn build_items_req(
         "maxBytes": batch.max_bytes,
     });
     if let Some(obj) = req.as_object_mut() {
-        if let Some(limit) = max_changes {
+        if let Some(limit) = limits.item_max_changes {
             obj.insert(String::from("maxChanges"), json!(limit));
+        }
+        if let Some(limit) = limits.item_max_incoming_bytes {
+            obj.insert(
+                String::from("maxIncomingBytes"),
+                json!(limit.min(MAX_RECORD_BYTES)),
+            );
         }
         if !batch.alias_handles.is_empty() {
             obj.insert(String::from("aliasHandles"), json!(batch.alias_handles));

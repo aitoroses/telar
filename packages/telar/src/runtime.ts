@@ -181,6 +181,7 @@ export interface RuntimePlugin<
           readonly moreInputs?: boolean | undefined;
           readonly maxBytes?: number | undefined;
           readonly maxChanges?: number | undefined;
+          readonly maxIncomingBytes?: number | undefined;
         }
       | {
           readonly phase: "reduce";
@@ -208,6 +209,7 @@ export interface RuntimePlugin<
           readonly maxBytes?: number | undefined;
           readonly maxChanges?: number | undefined;
           readonly maxChangeBytes?: number | undefined;
+          readonly maxIncomingBytes?: number | undefined;
           readonly inlineChanges?: boolean | undefined;
         }
       | {
@@ -297,6 +299,7 @@ export interface RuntimePlugin<
         readonly changes: readonly ConversationItem[];
         readonly changeCount?: number | undefined;
         readonly changeBytes?: number | undefined;
+        readonly incomingBytes?: number | undefined;
       }
     | {
         readonly phase: "pull";
@@ -460,24 +463,33 @@ const readItemMetaMap = (
 type HistoryReducerReq = NonNullable<
   Parameters<NonNullable<RuntimePlugin["history"]>>[0]["reducer"]
 >;
-const readOptStageId = (raw: Readonly<Record<string, unknown>>): string | null | undefined => {
-  if (!Object.hasOwn(raw, "stageId") || raw["stageId"] === undefined) return undefined;
-  return typeof raw["stageId"] === "string" && raw["stageId"].length > 0 ? raw["stageId"] : null;
+const readOptCounts = <K extends string>(
+  raw: Readonly<Record<string, unknown>>,
+  keys: readonly K[],
+): Partial<Record<K, number>> | undefined => {
+  const out: Partial<Record<K, number>> = {};
+  for (const k of keys) {
+    if (!Object.hasOwn(raw, k) || raw[k] === undefined) continue;
+    const v = raw[k];
+    if (!isSafeCount(v)) return undefined;
+    out[k] = v;
+  }
+  return out;
 };
-const readOptCount = (
+const readOptVal = <T>(
   raw: Readonly<Record<string, unknown>>,
   k: string,
-): number | null | undefined => {
-  if (!Object.hasOwn(raw, k) || raw[k] === undefined) return undefined;
-  return isSafeCount(raw[k]) ? raw[k] : null;
-};
-const readOptBool = (
-  raw: Readonly<Record<string, unknown>>,
-  k: string,
-): boolean | null | undefined => {
-  if (!Object.hasOwn(raw, k) || raw[k] === undefined) return undefined;
-  return typeof raw[k] === "boolean" ? raw[k] : null;
-};
+  ok: (v: unknown) => v is T,
+): T | null | undefined =>
+  !Object.hasOwn(raw, k) || raw[k] === undefined ? undefined : ok(raw[k]) ? raw[k] : null;
+const isNonEmptyStr = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+const isBool = (v: unknown): v is boolean => typeof v === "boolean";
+const readOptStageId = (raw: Readonly<Record<string, unknown>>) =>
+  readOptVal(raw, "stageId", isNonEmptyStr);
+const readOptCount = (raw: Readonly<Record<string, unknown>>, k: string) =>
+  readOptVal(raw, k, isSafeCount);
+const readOptBool = (raw: Readonly<Record<string, unknown>>, k: string) =>
+  readOptVal(raw, k, isBool);
 const readReducerInput = (raw: unknown): HistoryReducerReq | undefined => {
   if (!isRec(raw) || !isSafeCount(raw["line"])) return undefined;
   const phase = raw["phase"];
@@ -490,15 +502,13 @@ const readReducerInput = (raw: unknown): HistoryReducerReq | undefined => {
     const stageId = raw["stageId"];
     const reset = raw["reset"];
     const fin = raw["final"];
-    const hashCap = readOptCount(raw, "hashCap");
-    const maxBytes = readOptCount(raw, "maxBytes");
+    const counts = readOptCounts(raw, ["hashCap", "maxBytes"]);
     if (
       typeof stageId !== "string" ||
       stageId.length === 0 ||
       typeof reset !== "boolean" ||
       typeof fin !== "boolean" ||
-      hashCap === null ||
-      maxBytes === null
+      !counts
     )
       return undefined;
     return Object.freeze({
@@ -507,19 +517,18 @@ const readReducerInput = (raw: unknown): HistoryReducerReq | undefined => {
       line: raw["line"],
       reset,
       final: fin,
-      ...(hashCap === undefined ? {} : { hashCap }),
-      ...(maxBytes === undefined ? {} : { maxBytes }),
+      ...counts,
     });
   }
   if (phase === "keys") {
     const stageId = readOptStageId(raw);
-    const maxBytes = readOptCount(raw, "maxBytes");
-    if (stageId === null || maxBytes === null) return undefined;
+    const counts = readOptCounts(raw, ["maxBytes"]);
+    if (stageId === null || !counts) return undefined;
     return Object.freeze({
       phase: "keys",
       ...(stageId === undefined ? {} : { stageId }),
       line: raw["line"],
-      ...(maxBytes === undefined ? {} : { maxBytes }),
+      ...counts,
     });
   }
   if (phase === "items") {
@@ -529,30 +538,27 @@ const readReducerInput = (raw: unknown): HistoryReducerReq | undefined => {
     const aliasHandles = readOptAliasHandles(raw, "aliasHandles");
     const localExtLinks = readOptLocalExtLinks(raw, "localExtLinks");
     const moreInputs = readOptBool(raw, "moreInputs");
-    const maxBytes = readOptCount(raw, "maxBytes");
-    const maxChanges = readOptCount(raw, "maxChanges");
+    const counts = readOptCounts(raw, ["maxBytes", "maxChanges", "maxIncomingBytes"]);
     if (
-      stageId === null ||
       !seen ||
       !aliases ||
+      !counts ||
+      stageId === null ||
       aliasHandles === null ||
       localExtLinks === null ||
-      moreInputs === null ||
-      maxBytes === null ||
-      maxChanges === null
+      moreInputs === null
     )
       return undefined;
     return Object.freeze({
       phase: "items",
-      ...(stageId === undefined ? {} : { stageId }),
       line: raw["line"],
       seen,
       aliases,
+      ...(stageId === undefined ? {} : { stageId }),
       ...(aliasHandles === undefined ? {} : { aliasHandles }),
       ...(localExtLinks === undefined ? {} : { localExtLinks }),
       ...(moreInputs === undefined ? {} : { moreInputs }),
-      ...(maxBytes === undefined ? {} : { maxBytes }),
-      ...(maxChanges === undefined ? {} : { maxChanges }),
+      ...counts,
     });
   }
   if (phase === "reduce") {
@@ -565,25 +571,30 @@ const readReducerInput = (raw: unknown): HistoryReducerReq | undefined => {
     const items = readItemMetaMap(raw["items"]);
     const ownerPool = readOptStrList(raw, "ownerPool");
     const itemMeta = readOptCompactMetaList(raw, "itemMeta");
-    const hashCap = readOptCount(raw, "hashCap");
     const moreInputs = readOptBool(raw, "moreInputs");
-    const maxBytes = readOptCount(raw, "maxBytes");
-    const maxChanges = readOptCount(raw, "maxChanges");
-    const maxChangeBytes = readOptCount(raw, "maxChangeBytes");
     const inlineChanges = readOptBool(raw, "inlineChanges");
-    const bad =
+    const counts = readOptCounts(raw, [
+      "hashCap",
+      "maxBytes",
+      "maxChanges",
+      "maxChangeBytes",
+      "maxIncomingBytes",
+    ]);
+    if (
+      !isSafeCount(nextOrder) ||
+      !seen ||
+      !aliases ||
+      !items ||
+      !counts ||
       stageId === null ||
-      hashCap === null ||
       moreInputs === null ||
-      maxBytes === null ||
-      maxChanges === null ||
-      maxChangeBytes === null ||
       inlineChanges === null ||
       aliasHandles === null ||
       localExtLinks === null ||
       ownerPool === null ||
-      itemMeta === null;
-    if (bad || !isSafeCount(nextOrder) || !seen || !aliases || !items) return undefined;
+      itemMeta === null
+    )
+      return undefined;
     return Object.freeze({
       phase: "reduce",
       line: raw["line"],
@@ -592,16 +603,13 @@ const readReducerInput = (raw: unknown): HistoryReducerReq | undefined => {
       aliases,
       items,
       ...(stageId === undefined ? {} : { stageId }),
-      ...(hashCap === undefined ? {} : { hashCap }),
       ...(aliasHandles === undefined ? {} : { aliasHandles }),
       ...(localExtLinks === undefined ? {} : { localExtLinks }),
       ...(ownerPool === undefined ? {} : { ownerPool }),
       ...(itemMeta === undefined ? {} : { itemMeta }),
       ...(moreInputs === undefined ? {} : { moreInputs }),
-      ...(maxBytes === undefined ? {} : { maxBytes }),
-      ...(maxChanges === undefined ? {} : { maxChanges }),
-      ...(maxChangeBytes === undefined ? {} : { maxChangeBytes }),
       ...(inlineChanges === undefined ? {} : { inlineChanges }),
+      ...counts,
     });
   }
   if (phase === "pull") {
@@ -827,28 +835,23 @@ const readReducerOutput = (phase: HistoryReducerReq["phase"], out: unknown): unk
   const deltaPool = readOptStrList(out, "deltaPool");
   const itemDeltaCompact = readOptCompactMetaList(out, "itemDeltaCompact");
   const changes = readConversationChanges(out["changes"]);
-  const hashedBytes = readOptCount(out, "hashedBytes");
-  const changeCount = readOptCount(out, "changeCount");
-  const changeBytes = readOptCount(out, "changeBytes");
+  const counts = readOptCounts(out, ["hashedBytes", "changeCount", "changeBytes", "incomingBytes"]);
   if (
     !isSafeCount(line) ||
     !isSafeCount(nextOrder) ||
     !seenDelta ||
     !aliasDelta ||
-    aliasDeltaCompact === null ||
     !itemDelta ||
-    deltaPool === null ||
-    itemDeltaCompact === null ||
     !changes ||
-    hashedBytes === null ||
-    changeCount === null ||
-    changeBytes === null
+    !counts ||
+    aliasDeltaCompact === null ||
+    deltaPool === null ||
+    itemDeltaCompact === null
   )
     return undefined;
   return Object.freeze({
     phase: "reduce",
     ...(out["done"] === true ? { done: true } : {}),
-    ...(hashedBytes === undefined ? {} : { hashedBytes }),
     line,
     nextOrder,
     seenDelta,
@@ -858,8 +861,7 @@ const readReducerOutput = (phase: HistoryReducerReq["phase"], out: unknown): unk
     ...(deltaPool === undefined ? {} : { deltaPool }),
     ...(itemDeltaCompact === undefined ? {} : { itemDeltaCompact }),
     changes,
-    ...(changeCount === undefined ? {} : { changeCount }),
-    ...(changeBytes === undefined ? {} : { changeBytes }),
+    ...counts,
   });
 };
 const projectHistory = <C>(

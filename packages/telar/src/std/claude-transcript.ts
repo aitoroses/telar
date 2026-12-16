@@ -297,6 +297,7 @@ export type ClaudeReducerInput =
       readonly moreInputs?: boolean | undefined;
       readonly maxBytes?: number | undefined;
       readonly maxChanges?: number | undefined;
+      readonly maxIncomingBytes?: number | undefined;
     }
   | {
       readonly phase: "reduce";
@@ -315,6 +316,7 @@ export type ClaudeReducerInput =
       readonly maxBytes?: number | undefined;
       readonly maxChanges?: number | undefined;
       readonly maxChangeBytes?: number | undefined;
+      readonly maxIncomingBytes?: number | undefined;
       readonly inlineChanges?: boolean | undefined;
     }
   | {
@@ -370,6 +372,7 @@ export type ClaudeReducerOutput =
       readonly changes: readonly ConversationItem[];
       readonly changeCount?: number | undefined;
       readonly changeBytes?: number | undefined;
+      readonly incomingBytes?: number | undefined;
     }
   | {
       readonly phase: "pull";
@@ -753,7 +756,12 @@ function runClaudeConversationReducer(
       if (input.moreInputs === true)
         return { phase: "items", itemKeys: [], itemPool: [], itemRefs: [], done: false };
       if (!staged.planned) {
-        const anchors = planStagedBatch(staged, stagedRows, input.maxChanges);
+        const anchors = planStagedBatch(
+          staged,
+          stagedRows,
+          input.maxChanges,
+          input.maxIncomingBytes,
+        );
         if (anchors === undefined) {
           STAGED_CHUNKS.delete(stageId);
           return undefined;
@@ -819,6 +827,7 @@ function runClaudeConversationReducer(
         input.maxBytes,
         input.maxChanges,
         input.maxChangeBytes,
+        input.maxIncomingBytes,
         input.inlineChanges,
       );
     }
@@ -829,6 +838,7 @@ function runClaudeConversationReducer(
       input.maxBytes,
       input.maxChanges,
       input.maxChangeBytes,
+      input.maxIncomingBytes,
       input.inlineChanges,
     );
   }
@@ -840,6 +850,8 @@ function runClaudeConversationReducer(
     input.nextOrder,
   );
   if (!res) return undefined;
+  let incomingBytes = 0;
+  for (const c of res.changes) incomingBytes += utf8ByteLen(c.text);
   return {
     phase: "reduce",
     line: input.line + count,
@@ -848,6 +860,8 @@ function runClaudeConversationReducer(
     aliasDelta: res.aliasDelta,
     itemDelta: res.itemDelta,
     changes: res.changes,
+    changeCount: res.changes.length,
+    incomingBytes,
   };
 }
 

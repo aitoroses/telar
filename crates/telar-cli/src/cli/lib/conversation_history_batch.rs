@@ -2,8 +2,9 @@ use super::attach_transcript::Transcript;
 use super::conversation_budget::{BudgetReservation, SettleMode, TurnBudget};
 use super::conversation_endpoint::Page;
 use super::conversation_history_compact::{
-    CompactHistoryItem, CompactItemId, CompactLookupCursor, StringInterner, clear_if_consumed,
-    fold_one_compact_item, pack_compact_item_meta_batch,
+    CompactHistoryItem, CompactItemId, CompactLookupCursor, StringInterner,
+    clamp_incoming_after_pools, clear_if_consumed, fold_one_compact_item, incoming_room_for_budget,
+    pack_compact_item_meta_batch, stage_pools_bytes,
 };
 use super::conversation_history_index::{
     AliasDelta, ChunkLines, ChunkStep, HistoryIndex, HistoryMetrics, IncompleteRecheck, LineSpill,
@@ -33,25 +34,24 @@ use std::sync::Arc;
 use telar_powers::files::{FileIdentity, FileStamp};
 
 pub(super) fn resume_suffix_limits(r: &ResumeState) -> ReduceLimits {
-    let used_log = usize::try_from(r.staged_sent.saturating_sub(r.from_off)).unwrap_or(MAX_LOG);
-    let max_changes = MAX_LOG.saturating_sub(used_log);
+    let used = usize::try_from(r.staged_sent.saturating_sub(r.from_off)).unwrap_or(MAX_LOG);
+    let max_changes = MAX_LOG.saturating_sub(used);
     let empty_prev = r.delta_encoded.is_empty();
-    let max_change_bytes = if empty_prev {
-        r.env.as_ref().map_or(PAGE_BYTES, |f| {
-            f.max_body_len(
-                r.staged_sent
-                    .saturating_add(u64::try_from(max_changes).unwrap_or(u64::MAX)),
-                PageEnd::Complete,
-            )
-        })
-    } else {
-        PAGE_BYTES
-    };
+    let end = r
+        .staged_sent
+        .saturating_add(u64::try_from(max_changes).unwrap_or(u64::MAX));
+    let wire = r
+        .env
+        .as_ref()
+        .filter(|_| empty_prev)
+        .map_or(PAGE_BYTES, |f| f.max_body_len(end, PageEnd::Complete));
+    let res = r
+        .delta_total_bytes
+        .saturating_add(r.staged_index.meta_bytes);
     ReduceLimits {
-        item_max_changes: None,
-        max_changes,
-        max_change_bytes,
+        max_change_bytes: Some(wire),
         inline_changes: empty_prev,
+        ..ReduceLimits::bounded(max_changes, incoming_room_for_budget(res))
     }
 }
 
@@ -60,11 +60,15 @@ pub(super) fn reply_limits(
     out: &Value,
     (open, delta, pools): (Option<&OpenRetire<'_>>, &AccumDelta, PoolRef<'_>),
 ) -> ReduceLimits {
+    limits.max_incoming_bytes = clamp_incoming_after_pools(
+        limits.max_incoming_bytes,
+        stage_pools_bytes(pools.0, pools.1, delta),
+    );
     let count = out.get("changeCount").and_then(json_u64).unwrap_or(0);
     if count <= u64::try_from(limits.max_changes).unwrap_or(0)
-        && let Some(window) = open.and_then(|o| o.window.as_ref())
+        && let Some(w) = open.and_then(|o| o.window.as_ref())
     {
-        limits.max_change_bytes = window.remaining(delta, pools, count).unwrap_or(0);
+        limits.max_change_bytes = Some(w.remaining(delta, pools, count).unwrap_or(0));
     }
     limits
 }
@@ -244,7 +248,6 @@ impl PinnedPool {
         self.strings.len()
     }
 
-    #[cfg(test)]
     pub(super) fn strings(&self) -> &[Arc<str>] {
         &self.strings
     }
@@ -940,16 +943,12 @@ pub(super) fn fold_compact_items_filtered(
 }
 
 pub(super) fn adopt_verified_stamp_for_stream(s: &mut Stream, verified: FileStamp) {
-    if s.tail_spill
-        .as_ref()
-        .is_some_and(|sp| !sp.matches(verified, s.committed_end))
-    {
+    let stale_spill = |sp: &LineSpill| !sp.matches(verified, s.committed_end);
+    let stale_def = |def: &DeferredSuffix| !def.matches(verified, s.committed_end);
+    if s.tail_spill.as_ref().is_some_and(stale_spill) {
         s.tail_spill = None;
     }
-    if s.tail_deferred
-        .as_ref()
-        .is_some_and(|def| !def.matches(verified, s.committed_end))
-    {
+    if s.tail_deferred.as_ref().is_some_and(stale_def) {
         s.tail_deferred = None;
     }
     if verified != s.validated_stamp {
@@ -991,8 +990,7 @@ pub(super) fn assemble_resume_page(
     }
     let sink = r.frame_sink.as_mut()?;
     #[cfg(test)]
-    let extra = env.retained_bytes();
+    return sink.step(env, budget, metrics, env.retained_bytes());
     #[cfg(not(test))]
-    let extra = 0;
-    sink.step(env, budget, metrics, extra)
+    sink.step(env, budget, metrics, 0)
 }

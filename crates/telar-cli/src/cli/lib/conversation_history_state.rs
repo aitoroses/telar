@@ -11,11 +11,11 @@ use super::conversation_history_batch::{
 };
 use super::conversation_history_compact::{
     CompactHistoryItem, CompactItemId, MAX_PENDING_ITEMS, PendingItem, fold_compact_items,
-    pop_bounded_pending, validate_fold_compact_items,
+    live_tail_limits, pop_bounded_pending, validate_fold_compact_items,
 };
 use super::conversation_history_index::{
-    ChunkStep, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, MAX_CHUNK_KEYS, VerifyOutcome,
-    VerifyPass, WatchMode, WatchSource, digest_hex,
+    ChunkStep, HistoryIndex, HistoryMetrics, LineSpill, MAX_BYTES, VerifyOutcome, VerifyPass,
+    WatchMode, WatchSource, digest_hex,
 };
 pub(super) use super::conversation_history_index::{
     IncompleteRecheck, IncompleteWitness, PageCursor, PrefixCheck, RebuildMode, SeedPhase,
@@ -25,7 +25,7 @@ use super::conversation_history_reduce::{ChunkReducerPass, ReduceStep, ReducedCh
 use super::conversation_history_resume::{
     RebuildState, ResumeState, start_rebuild_for_tail, step_rebuild_for_tail,
 };
-use super::conversation_history_stage::{ReduceLimits, StageTracker};
+use super::conversation_history_stage::StageTracker;
 use super::conversation_lifecycle::StreamOwner;
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
@@ -883,6 +883,7 @@ impl Stream {
                 Some(())
             }
             ReduceStep::Done(red) => self.commit_tail_reduced(*red),
+            ReduceStep::CapacityExceeded if !self.pending.is_empty() => Some(()),
             ReduceStep::CapacityExceeded | ReduceStep::Failed => None,
         }
     }
@@ -946,10 +947,9 @@ impl Stream {
             self.incomplete = None;
             return Some(());
         }
-        let queue_rem = MAX_PENDING_ITEMS.saturating_sub(self.pending.len());
-        if queue_rem < MAX_CHUNK_KEYS && !self.pending.is_empty() {
+        let Some(limits) = live_tail_limits(&self.pending, self.index.meta_bytes) else {
             return Some(());
-        }
+        };
         match read_or_take_deferred(
             &self.at,
             (self.file_id, self.validated_stamp),
@@ -982,10 +982,7 @@ impl Stream {
                     (owner_id, self.seat.clone()),
                     self.stages.clone(),
                 )
-                .with_limits(ReduceLimits {
-                    item_max_changes: Some(queue_rem),
-                    ..ReduceLimits::unbounded(queue_rem)
-                });
+                .with_limits(limits);
                 self.step_tail_reduce(world, pass, (budget, metrics))
             }
             ChunkStep::Invalid => None,

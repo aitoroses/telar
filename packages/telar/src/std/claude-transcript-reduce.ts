@@ -169,6 +169,7 @@ export const planStagedBatch = (
   st: StagedChunk,
   rows: StagedParsedRow[],
   maxChanges?: number,
+  maxIncomingBytes?: number,
 ): (CompactAnchor | undefined)[] | undefined => {
   const tentAliases = new Map(st.inAliases);
   const batchSeen: DigestWords[] = [];
@@ -176,6 +177,7 @@ export const planStagedBatch = (
   const anchors: (CompactAnchor | undefined)[] = [];
   let admittedRows = 0;
   let batchVisibleBlocks = 0;
+  let batchIncomingBytes = 0;
   let sealed = false;
   for (const r of rows) {
     if (
@@ -198,12 +200,21 @@ export const planStagedBatch = (
       continue;
     }
     let rowBlocks = 0;
+    let rowIncomingBytes = 0;
     for (const blk of r.blocks) {
-      if (blk) rowBlocks += 1;
+      if (blk) {
+        rowBlocks += 1;
+        rowIncomingBytes += utf8ByteLen(blk[1]);
+      }
     }
     const exceedsChanges =
       maxChanges !== undefined && admittedRows > 0 && batchVisibleBlocks + rowBlocks > maxChanges;
-    const marginal = exceedsChanges ? null : rowFitsBatch(st, r, resolved, batchKeys);
+    const exceedsIncoming =
+      maxIncomingBytes !== undefined &&
+      admittedRows > 0 &&
+      batchIncomingBytes + rowIncomingBytes > maxIncomingBytes;
+    const marginal =
+      exceedsChanges || exceedsIncoming ? null : rowFitsBatch(st, r, resolved, batchKeys);
     if (marginal === undefined) return undefined;
     if (marginal === null) {
       if (admittedRows === 0) return undefined;
@@ -215,6 +226,7 @@ export const planStagedBatch = (
     for (const [k, v] of rowUpdates) tentAliases.set(k, v);
     for (const ck of marginal) batchKeys.add(ck);
     batchVisibleBlocks += rowBlocks;
+    batchIncomingBytes += rowIncomingBytes;
     if (r.replayDigest !== undefined) batchSeen.push(r.replayDigest);
     anchors.push(resolved);
     admittedRows += 1;

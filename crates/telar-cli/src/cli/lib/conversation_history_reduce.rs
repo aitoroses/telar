@@ -8,7 +8,7 @@ use super::conversation_history_batch::{
 use super::conversation_history_compact::{
     CompactItemRef, CompactLookupCursor, StageMode, build_items_req, build_keys_req,
     build_pull_req, build_reduce_req, build_stage_req, clear_if_consumed, empty_reduced_chunk,
-    into_reduced_chunk, parse_items_compact_reply,
+    incoming_room_for_budget, into_reduced_chunk, parse_items_compact_reply,
 };
 #[cfg(test)]
 use super::conversation_history_compact::{
@@ -66,6 +66,7 @@ enum ReducePhase {
         delta: ReduceDelta,
         str_pool: Vec<Arc<str>>,
         change_count: usize,
+        incoming: (usize, usize),
         items: Vec<Option<PullItemBuilder>>,
     },
     Finished,
@@ -103,7 +104,6 @@ enum StepTick {
 impl ChunkReducerPass {
     #[cfg(test)]
     pub(super) fn retained_bytes(&self) -> usize {
-        let cl_b = self.cl.as_ref().map_or(0, |c| c.bytes.len());
         let phase_b = match &self.phase {
             ReducePhase::Staging { .. } | ReducePhase::Finished => 0,
             ReducePhase::DrainKeys {
@@ -131,7 +131,10 @@ impl ChunkReducerPass {
                 ..
             } => pulling_retained_bytes(delta, str_pool, items),
         };
-        cl_b.saturating_add(phase_b)
+        self.cl
+            .as_ref()
+            .map_or(0, |c| c.bytes.len())
+            .saturating_add(phase_b)
     }
 
     pub(super) fn new(
@@ -153,7 +156,10 @@ impl ChunkReducerPass {
             base_order: index.next_order,
             tracker,
             js_active: false,
-            limits: ReduceLimits::unbounded(MAX_PULL_CHUNKS),
+            limits: ReduceLimits::bounded(
+                MAX_PULL_CHUNKS,
+                incoming_room_for_budget(index.meta_bytes),
+            ),
             pinned: PinnedPool::default(),
             phase: ReducePhase::Staging {
                 pos: 0,
@@ -607,11 +613,7 @@ impl ChunkReducerPass {
             ItemsPick::Pending => return StepTick::Pending,
             ItemsPick::Failed => return self.fail_and_close(world, (budget, metrics)),
         };
-        let req = build_items_req(
-            (&self.stage_id, self.base_line),
-            &batch,
-            self.limits.item_max_changes,
-        );
+        let req = build_items_req((&self.stage_id, self.base_line), &batch, self.limits);
         let out =
             match exchange_max_bytes(world, route_meta, req, batch.max_bytes, (budget, metrics)) {
                 ExchangeStep::Ok(v) => v,
@@ -819,11 +821,11 @@ impl ChunkReducerPass {
         self.complete_reduce_done((out, expected_lines), open, (world, budget, metrics))
     }
 
-    fn finish_inline_done(
+    fn finish_changes(
         &mut self,
         full: ReduceDelta,
         str_pool: Vec<Arc<str>>,
-        inline_changes: Vec<super::conversation_history_compact::CompactHistoryItem>,
+        changes: Vec<super::conversation_history_compact::CompactHistoryItem>,
     ) -> StepTick {
         self.mark_js_confirmed_absent();
         let pinned = mem::take(&mut self.pinned);
@@ -834,7 +836,7 @@ impl ChunkReducerPass {
             cl,
             full,
             (str_pool, pinned),
-            inline_changes,
+            changes,
         )))
     }
 
@@ -873,7 +875,7 @@ impl ChunkReducerPass {
             item_delta_compact: delta.item_delta_compact,
         };
         if hdr.inline_changes.len() == hdr.change_count {
-            return self.finish_inline_done(full, str_pool, hdr.inline_changes);
+            return self.finish_changes(full, str_pool, hdr.inline_changes);
         }
         if !hdr.inline_changes.is_empty()
             || hdr.change_count > MAX_PULL_CHUNKS
@@ -890,6 +892,7 @@ impl ChunkReducerPass {
             delta: full,
             str_pool,
             change_count: hdr.change_count,
+            incoming: (0, hdr.incoming_bytes.min(limits.max_incoming_bytes)),
             items,
         };
         StepTick::Continue
@@ -937,15 +940,20 @@ impl ChunkReducerPass {
             return self.pending_or_fail(max_bytes, world, (budget, metrics));
         }
         let ReducePhase::Pulling {
-            items, str_pool, ..
+            items,
+            str_pool,
+            incoming,
+            ..
         } = &mut self.phase
         else {
             return self.fail_and_close(world, (budget, metrics));
         };
         #[cfg(test)]
         live_ledger::set_raw_reply_chunks(chunks);
+        let (cap, mut pulled) = (incoming.1, incoming.0);
         for raw in chunks.drain(..) {
-            if apply_pull_chunk(items, raw, (str_pool, &self.pinned)).is_none() {
+            if apply_pull_chunk(items, raw, (str_pool, &self.pinned), (&mut pulled, cap)).is_none()
+            {
                 #[cfg(test)]
                 live_ledger::clear_owner(live_ledger::OwnerTag::RawReply);
                 return self.fail_and_close(world, (budget, metrics));
@@ -953,12 +961,12 @@ impl ChunkReducerPass {
             #[cfg(test)]
             live_ledger::set_pull_assembly(str_pool, items);
         }
+        incoming.0 = pulled;
         #[cfg(test)]
         live_ledger::clear_owner(live_ledger::OwnerTag::RawReply);
         if !done {
             return StepTick::Continue;
         }
-        self.mark_js_confirmed_absent();
         self.finish_pull()
     }
 
@@ -967,25 +975,21 @@ impl ChunkReducerPass {
             delta,
             str_pool,
             change_count,
+            incoming,
             items,
         } = mem::replace(&mut self.phase, ReducePhase::Finished)
         else {
             return StepTick::Failed;
         };
-        let pinned = mem::take(&mut self.pinned);
-        let Some(changes) = finalize_pulled_items(items).filter(|c| c.len() == change_count) else {
+        let Some(changes) = (incoming.0 <= incoming.1)
+            .then(|| finalize_pulled_items(items))
+            .flatten()
+            .filter(|c| c.len() == change_count)
+        else {
             #[cfg(test)]
             live_ledger::clear_owner(live_ledger::OwnerTag::PullAssembly);
             return StepTick::Failed;
         };
-        let Some(cl) = self.cl.take() else {
-            return StepTick::Failed;
-        };
-        StepTick::Done(Box::new(into_reduced_chunk(
-            cl,
-            delta,
-            (str_pool, pinned),
-            changes,
-        )))
+        self.finish_changes(delta, str_pool, changes)
     }
 }

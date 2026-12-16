@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::attach_transcript::Transcript;
     use super::super::conversation_auth::Binding;
     use super::super::conversation_budget::TurnBudget;
@@ -37,7 +37,7 @@ mod tests {
         expected_digest: &'a str,
     }
 
-    fn test_profile() -> Value {
+    pub(in super::super) fn test_profile() -> Value {
         json!({
             "runtime": "telar.std/runtime/acp/1",
             "account": "acct-test",
@@ -45,7 +45,11 @@ mod tests {
         })
     }
 
-    fn direct_project(hist: &mut NativeHistory, cwd: &str, raw: &str) -> Vec<Value> {
+    pub(in super::super) fn direct_project(
+        hist: &mut NativeHistory,
+        cwd: &str,
+        raw: &str,
+    ) -> Vec<Value> {
         let world = hist.world_for_test_mut().unwrap();
         let profile = test_profile();
         let args = json!({
@@ -95,7 +99,7 @@ mod tests {
     const CHAT: &str = "acme/surface/chat/1";
     const SESS: &str = "s-batch";
 
-    fn binding(seat: &str, gen_str: &str) -> Binding {
+    pub(in super::super) fn binding(seat: &str, gen_str: &str) -> Binding {
         Binding {
             instance: String::from("acme"),
             surface: String::from(CHAT),
@@ -104,7 +108,11 @@ mod tests {
         }
     }
 
-    fn route(routes: &Routes, (seat, gen_str): (&str, &str), (cwd, path): (&str, &Path)) {
+    pub(in super::super) fn route(
+        routes: &Routes,
+        (seat, gen_str): (&str, &str),
+        (cwd, path): (&str, &Path),
+    ) {
         set_test_route(
             routes,
             seat,
@@ -114,7 +122,13 @@ mod tests {
         );
     }
 
-    fn blocks_row(cwd: &str, uuid: &str, msg_id: Option<&str>, count: usize, tag: &str) -> String {
+    pub(in super::super) fn blocks_row(
+        cwd: &str,
+        uuid: &str,
+        msg_id: Option<&str>,
+        count: usize,
+        tag: &str,
+    ) -> String {
         let blocks: Vec<Value> = (0..count)
             .map(|i| json!({ "type": "text", "text": format!("{tag}-{i}") }))
             .collect();
@@ -279,7 +293,7 @@ mod tests {
         }
     }
 
-    fn append_str(path: &Path, data: &str) {
+    pub(in super::super) fn append_str(path: &Path, data: &str) {
         let mut f = OpenOptions::new().append(true).open(path).unwrap();
         f.write_all(data.as_bytes()).unwrap();
         f.flush().unwrap();
@@ -303,7 +317,7 @@ mod tests {
         Err("TIMED_OUT")
     }
 
-    fn collect_snapshot(
+    pub(in super::super) fn collect_snapshot(
         hist: &mut NativeHistory,
         b: &Binding,
         owner: StreamOwner,
@@ -312,7 +326,7 @@ mod tests {
         collect_snapshot_from(hist, b, owner, req, None)
     }
 
-    fn drain_live_upserts(
+    pub(in super::super) fn drain_live_upserts(
         hist: &mut NativeHistory,
         b: &Binding,
         owner: StreamOwner,
@@ -330,7 +344,7 @@ mod tests {
         out
     }
 
-    fn fold_by_order(base: &[Value], updates: &[Value]) -> Vec<Value> {
+    pub(in super::super) fn fold_by_order(base: &[Value], updates: &[Value]) -> Vec<Value> {
         let mut map: Vec<Value> = base.to_vec();
         for item in updates {
             let ord_u64: u64 = serde_json::from_value(item["order"].clone()).unwrap();
@@ -797,8 +811,10 @@ mod tests {
         )
         .with_limits(ReduceLimits {
             item_max_changes: None,
+            item_max_incoming_bytes: Some(PAGE_BYTES),
             max_changes: 256,
-            max_change_bytes: PAGE_BYTES,
+            max_change_bytes: Some(PAGE_BYTES),
+            max_incoming_bytes: PAGE_BYTES,
             inline_changes: false,
         });
         let mut m1 = HistoryMetrics::default();

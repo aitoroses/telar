@@ -5,8 +5,8 @@ use super::conversation_history_batch::{PinnedPool, PoolMut, PoolRef, read_compa
 #[cfg(test)]
 use super::conversation_history_compact::ArcByteTracker;
 use super::conversation_history_compact::{
-    CompactHistoryItem, CompactItemDelta, CompactItemId, CompactRole, StringInterner,
-    extend_str_pool, parse_pull_chunk_id, read_compact_item_deltas,
+    CompactHistoryItem, CompactItemDelta, CompactItemId, CompactRole, check_done_byte_limits,
+    extend_str_pool, parse_inline_changes_bounded, parse_pull_chunk_id, read_compact_item_deltas,
 };
 use super::conversation_history_index::{
     AliasDelta, ChunkLines, CompactDeltaApply, HistoryIndex, HistoryMetrics, ItemDelta,
@@ -102,17 +102,21 @@ pub(super) enum ItemsPick {
 #[derive(Clone, Copy)]
 pub(super) struct ReduceLimits {
     pub(super) item_max_changes: Option<usize>,
+    pub(super) item_max_incoming_bytes: Option<usize>,
     pub(super) max_changes: usize,
-    pub(super) max_change_bytes: usize,
+    pub(super) max_change_bytes: Option<usize>,
+    pub(super) max_incoming_bytes: usize,
     pub(super) inline_changes: bool,
 }
 
 impl ReduceLimits {
-    pub(super) const fn unbounded(max_changes: usize) -> Self {
+    pub(super) const fn bounded(max_changes: usize, max_incoming_bytes: usize) -> Self {
         Self {
             item_max_changes: None,
+            item_max_incoming_bytes: Some(max_incoming_bytes),
             max_changes,
-            max_change_bytes: usize::MAX,
+            max_change_bytes: None,
+            max_incoming_bytes,
             inline_changes: true,
         }
     }
@@ -129,6 +133,7 @@ pub(super) struct DoneHeader {
     pub(super) next_order: u64,
     pub(super) inline_changes: Vec<CompactHistoryItem>,
     pub(super) change_count: usize,
+    pub(super) incoming_bytes: usize,
 }
 
 pub(super) struct ReducedChunk {
@@ -348,66 +353,46 @@ pub(super) fn clamp_req_max_bytes(req: &mut Value, resp_cap: usize) {
     }
 }
 
-fn parse_inline_changes(
-    raw_inline: &[Value],
-    max_change_bytes: usize,
-) -> Result<Vec<CompactHistoryItem>, DoneHeaderCheck> {
-    let mut interner = StringInterner::default();
-    let mut inline_changes = Vec::with_capacity(raw_inline.len());
-    let mut inline_bytes = 0_usize;
-    for entry in raw_inline {
-        let Some(item) = CompactHistoryItem::from_value(entry, &mut interner) else {
-            return Err(DoneHeaderCheck::Invalid);
-        };
-        inline_bytes = inline_bytes.saturating_add(item.text.len());
-        if inline_bytes > max_change_bytes {
-            return Err(DoneHeaderCheck::CapacityExceeded);
-        }
-        inline_changes.push(item);
-    }
-    Ok(inline_changes)
-}
-
 pub(super) fn parse_done_header(
     out: &Value,
     (base_line, base_order, expected_lines): (u64, u64, u64),
     limits: ReduceLimits,
 ) -> DoneHeaderCheck {
-    let Some(next_line) = out.get("line").and_then(json_u64) else {
+    let (Some(next_line), Some(next_order), Some(raw_inline)) = (
+        out.get("line").and_then(json_u64),
+        out.get("nextOrder").and_then(json_u64),
+        out.get("changes").and_then(Value::as_array),
+    ) else {
         return DoneHeaderCheck::Invalid;
     };
-    let Some(next_order) = out.get("nextOrder").and_then(json_u64) else {
-        return DoneHeaderCheck::Invalid;
-    };
-    let Some(raw_inline) = out.get("changes").and_then(Value::as_array) else {
-        return DoneHeaderCheck::Invalid;
-    };
-    if next_line != base_line.saturating_add(expected_lines) || next_order < base_order {
-        return DoneHeaderCheck::Invalid;
-    }
     let Some(change_count) = out.get("changeCount").map_or_else(
         || Some(raw_inline.len()),
         |v| json_u64(v).and_then(|n| usize::try_from(n).ok()),
     ) else {
         return DoneHeaderCheck::Invalid;
     };
-    let Some(change_bytes) = out.get("changeBytes").map_or(Some(0), |v| {
-        json_u64(v).and_then(|n| usize::try_from(n).ok())
-    }) else {
+    if next_line != base_line.saturating_add(expected_lines)
+        || next_order < base_order
+        || (!raw_inline.is_empty() && raw_inline.len() != change_count)
+    {
         return DoneHeaderCheck::Invalid;
+    }
+    let incoming_bytes = match check_done_byte_limits(out, change_count, limits) {
+        Ok(n) => n,
+        Err(fail) => return fail,
     };
-    if change_count > limits.max_changes || change_bytes > limits.max_change_bytes {
-        return DoneHeaderCheck::CapacityExceeded;
-    }
-    if !raw_inline.is_empty() && raw_inline.len() != change_count {
-        return DoneHeaderCheck::Invalid;
-    }
-    match parse_inline_changes(raw_inline, limits.max_change_bytes) {
+    let cap = limits
+        .max_change_bytes
+        .map_or(limits.max_incoming_bytes, |w| {
+            w.min(limits.max_incoming_bytes)
+        });
+    match parse_inline_changes_bounded(raw_inline, cap) {
         Ok(inline_changes) => DoneHeaderCheck::Ok(DoneHeader {
             next_line,
             next_order,
             inline_changes,
             change_count,
+            incoming_bytes,
         }),
         Err(fail) => fail,
     }
@@ -849,13 +834,14 @@ pub(super) fn pack_str_batch(
 pub(super) fn apply_pull_chunk(
     items: &mut [Option<PullItemBuilder>],
     raw: Value,
-    (str_pool, pinned): PoolRef<'_>,
+    pools: PoolRef<'_>,
+    incoming: (&mut usize, usize),
 ) -> Option<()> {
     #[cfg(test)]
     let out =
-        live_ledger::measure_loop_alloc(|| apply_pull_chunk_inner(items, raw, (str_pool, pinned)));
+        live_ledger::measure_loop_alloc(|| apply_pull_chunk_inner(items, raw, pools, incoming));
     #[cfg(not(test))]
-    let out = apply_pull_chunk_inner(items, raw, (str_pool, pinned));
+    let out = apply_pull_chunk_inner(items, raw, pools, incoming);
     out
 }
 
@@ -863,6 +849,7 @@ fn apply_pull_chunk_inner(
     items: &mut [Option<PullItemBuilder>],
     raw: Value,
     (str_pool, pinned): PoolRef<'_>,
+    (pulled_bytes, reserved_incoming): (&mut usize, usize),
 ) -> Option<()> {
     let Value::Object(mut obj) = raw else {
         return None;
@@ -876,6 +863,10 @@ fn apply_pull_chunk_inner(
         return None;
     };
     let complete = obj.get("complete")?.as_bool()?;
+    let next_pulled = pulled_bytes.checked_add(text.len())?;
+    if next_pulled > reserved_incoming {
+        return None;
+    }
     let slot = items.get_mut(idx)?;
     if let Some(existing) = slot {
         if existing.complete
@@ -887,6 +878,7 @@ fn apply_pull_chunk_inner(
         {
             return None;
         }
+        existing.text.reserve_exact(text.len());
         existing.text.push_str(&text);
         existing.complete = complete;
     } else {
@@ -902,6 +894,7 @@ fn apply_pull_chunk_inner(
             complete,
         });
     }
+    *pulled_bytes = next_pulled;
     Some(())
 }
 

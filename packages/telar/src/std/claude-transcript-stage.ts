@@ -756,6 +756,7 @@ export type ClaudeReduceDeltaPage =
       readonly changes: readonly ConversationItem[];
       readonly changeCount: number;
       readonly changeBytes: number;
+      readonly incomingBytes: number;
     };
 
 export const takeReduceDeltaPage = (
@@ -765,6 +766,7 @@ export const takeReduceDeltaPage = (
   maxBytes: number | undefined,
   maxChanges?: number,
   maxChangeBytes?: number,
+  maxIncomingBytes?: number,
   inlineChanges?: boolean,
 ): ClaudeReduceDeltaPage => {
   const cap = maxBytes === undefined ? Number.MAX_SAFE_INTEGER : Math.max(0, maxBytes - 288);
@@ -859,6 +861,10 @@ export const takeReduceDeltaPage = (
   st.pendingSeenDigests = [];
   st.pendingAliasDelta = [];
   const totalChanges = st.reducedChanges.length;
+  let totalIncomingBytes = 0;
+  for (const ref of st.reducedChanges) {
+    if (ref) totalIncomingBytes += utf8ByteLen(ref.text);
+  }
   let totalChangeBytes = 0;
   if (maxChangeBytes !== undefined && totalChanges <= (maxChanges ?? MAX_CHUNK_KEYS)) {
     const seenOrders = new Set<number>();
@@ -876,11 +882,13 @@ export const takeReduceDeltaPage = (
   }
   const overChanges = maxChanges !== undefined && totalChanges > maxChanges;
   const overBytes = maxChangeBytes !== undefined && totalChangeBytes > maxChangeBytes;
+  const overIncoming = maxIncomingBytes !== undefined && totalIncomingBytes > maxIncomingBytes;
   let changesCost = 0;
   let canInline =
     inlineChanges !== false &&
     !overChanges &&
     !overBytes &&
+    !overIncoming &&
     (totalChanges === 0 || maxBytes !== undefined);
   if (canInline && totalChanges > 0) {
     for (const ref of st.reducedChanges) {
@@ -900,7 +908,7 @@ export const takeReduceDeltaPage = (
       }
     }
   }
-  if ((totalChanges === 0 || canInline) && !overChanges && !overBytes) {
+  if ((totalChanges === 0 || canInline) && !overChanges && !overBytes && !overIncoming) {
     const allChanges: ConversationItem[] = [];
     for (const ref of st.reducedChanges) {
       if (!ref) continue;
@@ -928,6 +936,7 @@ export const takeReduceDeltaPage = (
       changes: allChanges,
       changeCount: allChanges.length,
       changeBytes: totalChangeBytes,
+      incomingBytes: totalIncomingBytes,
     };
   }
   return {
@@ -945,5 +954,6 @@ export const takeReduceDeltaPage = (
     changes: [] as readonly ConversationItem[],
     changeCount: totalChanges,
     changeBytes: totalChangeBytes,
+    incomingBytes: totalIncomingBytes,
   };
 };
