@@ -29,7 +29,13 @@ pub(super) const FINAL_MIN_RESP: usize = 1_024;
 pub(super) const MIN_STAGE_ROOM: usize = 512;
 pub(super) const MIN_PAGE_ROOM: usize = 1_024;
 pub(super) const MIN_LARGE_KEY_ROOM: usize = 65_536;
-pub(super) const STAGE_FRAG_CAP: usize = 262_144;
+const fn stage_fragment_cap(raw_len: usize) -> usize {
+    if raw_len > super::conversation_history_index::CHUNK_BYTES {
+        48 * 1024
+    } else {
+        TURN_ENCODE_CAP
+    }
+}
 pub(super) const MAX_TRACKED_STAGES: usize = 64;
 
 pub(super) type RouteMeta<'a> = (&'a Value, &'a str, &'a str);
@@ -249,7 +255,7 @@ fn fits_single_fresh_stage(rest: &str, req_fixed: usize) -> bool {
         .saturating_sub(req_fixed)
         .saturating_sub(FINAL_MIN_RESP)
         .saturating_sub(RESP_WIRE_OVERHEAD)
-        .min(STAGE_FRAG_CAP);
+        .min(stage_fragment_cap(rest.len()));
     slice_stage_fragment(rest, fresh_hash, fresh_json).0 == rest.len()
 }
 
@@ -269,7 +275,7 @@ fn pick_more_stage_span(
     let max_json_more = avail
         .saturating_sub(STAGE_ACK_RESP)
         .saturating_sub(RESP_WIRE_OVERHEAD)
-        .min(STAGE_FRAG_CAP);
+        .min(stage_fragment_cap(raw_len));
     if max_json_more < MIN_STAGE_ROOM || max_hash < 4 {
         return StagePick::Pending;
     }
@@ -311,7 +317,7 @@ pub(super) fn pick_stage_span_from_rest(
     let max_json_final = avail
         .saturating_sub(FINAL_MIN_RESP)
         .saturating_sub(RESP_WIRE_OVERHEAD)
-        .min(STAGE_FRAG_CAP);
+        .min(stage_fragment_cap(raw_len));
     let (f_end, f_json) = slice_stage_fragment(rest, max_hash, max_json_final);
     if f_end == rest.len() && max_hash >= rest.len() {
         return StagePick::Ready(StageSpan {
