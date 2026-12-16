@@ -8,7 +8,7 @@ use super::conversation_lifecycle::DeliverySeamPoint;
 use super::conversation_lifecycle::{
     AuthorityStamp, Permissions, Scoped, Stage, StreamOwner, lock_perms, retire_peer_focus,
 };
-use super::conversation_page_writer::{UpsertEncodeStep, UpsertEncoder};
+use super::conversation_upsert_encoder::{UpsertEncodeStep, UpsertEncoder};
 use super::conversation_wire::{
     MAX_LINE, PeerWireState, ReadyUpsert, UpsertQueueOutcome, WireDirection, WireValidateJob,
     step_ready_upsert_wire,

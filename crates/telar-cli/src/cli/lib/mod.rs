@@ -85,6 +85,7 @@ mod conversation_reserve_test;
 mod conversation_stage_proof_test;
 #[cfg(test)]
 mod conversation_turn_budget_test;
+mod conversation_upsert_encoder;
 mod conversation_wire;
 mod conversation_wire_frame;
 #[cfg(test)]

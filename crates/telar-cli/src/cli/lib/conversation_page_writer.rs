@@ -1,9 +1,9 @@
 use super::conversation_auth::Binding;
+use super::conversation_budget::TurnBudget;
 #[cfg(test)]
 use super::conversation_budget::observe;
-use super::conversation_budget::{SettleMode, TurnBudget};
 use super::conversation_endpoint::Page;
-use super::conversation_history_compact::{CompactHistoryItem, StringInterner};
+use super::conversation_history_compact::CompactHistoryItem;
 use super::conversation_history_index::{HistoryMetrics, PAGE_BYTES, PageEnd, u64_decimal_len};
 use super::conversation_item_encoder::{ItemEncodeStep, ItemFrameEncoder};
 use super::conversation_json_writer::{JsonWriter, WriteStep};
@@ -12,7 +12,7 @@ use super::conversation_live_ledger::live_ledger;
 use super::conversation_wire_frame::WireFrame;
 use core::mem;
 use core::task::Poll;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 const PAGE_SIMULTANEOUS_BUDGET: usize = 1_325_000;
@@ -724,117 +724,6 @@ impl PageBuilder {
                 AcceptItem::Added => {}
             }
         }
-    }
-}
-
-pub(super) enum UpsertEncodeStep {
-    Pending,
-    Ready(WireFrame),
-    Overflow,
-}
-
-const ITEM_KEY: &[u8] = b",\"item\":";
-
-pub(super) struct UpsertEncoder {
-    writer: JsonWriter,
-    max_len: usize,
-    head: Option<Vec<u8>>,
-    item: Option<ItemFrameEncoder>,
-}
-
-impl UpsertEncoder {
-    pub(super) fn new(binding: &Binding, cursor: Value, mut item: Value, max_len: usize) -> Self {
-        let mut full = Map::from_iter([
-            ("format".to_owned(), Value::from("telar.conversation/1")),
-            ("kind".to_owned(), Value::from("upsert")),
-            (
-                "instance".to_owned(),
-                Value::String(binding.instance.clone()),
-            ),
-            ("surface".to_owned(), Value::String(binding.surface.clone())),
-            ("seat".to_owned(), Value::String(binding.seat.clone())),
-            (
-                "generation".to_owned(),
-                Value::String(binding.generation.clone()),
-            ),
-            ("cursor".to_owned(), cursor),
-        ]);
-        let native = if item.as_object().is_some_and(|o| o.len() == 5)
-            && item.get("text").is_some_and(Value::is_string)
-        {
-            CompactHistoryItem::take_from_value(&mut item, &mut StringInterner::default())
-        } else {
-            None
-        };
-        let encoder = if let Some(mut compact) = native {
-            let text = mem::take(&mut compact.text);
-            Some(ItemFrameEncoder::new(&compact, text, max_len, None))
-        } else {
-            full.insert("item".to_owned(), item);
-            None
-        };
-        Self {
-            writer: JsonWriter::new_value(Value::Object(full), max_len),
-            max_len,
-            head: None,
-            item: encoder,
-        }
-    }
-
-    pub(super) fn step(
-        &mut self,
-        budget: &mut TurnBudget,
-        metrics: &mut HistoryMetrics,
-    ) -> UpsertEncodeStep {
-        if self.head.is_none() {
-            let mut bytes = match self.writer.step(budget, metrics) {
-                WriteStep::Pending => return UpsertEncodeStep::Pending,
-                WriteStep::Overflow | WriteStep::SoftLimit => return UpsertEncodeStep::Overflow,
-                WriteStep::Done(bytes) => bytes,
-            };
-            let Some(item) = &mut self.item else {
-                return UpsertEncodeStep::Ready(WireFrame::from_raw(bytes));
-            };
-            let Some(room) = self
-                .max_len
-                .checked_sub(bytes.len().saturating_add(ITEM_KEY.len()))
-            else {
-                return UpsertEncodeStep::Overflow;
-            };
-            item.set_soft_limit(Some(room));
-            if bytes.pop() != Some(b'}') {
-                return UpsertEncodeStep::Overflow;
-            }
-            self.head = Some(bytes);
-        }
-        let Some(item) = &mut self.item else {
-            return UpsertEncodeStep::Overflow;
-        };
-        let extra = ITEM_KEY.len().saturating_add(1);
-        let Some(res) = budget.reserve_encode(extra) else {
-            return UpsertEncodeStep::Pending;
-        };
-        let step = item.step(budget, metrics);
-        let ItemEncodeStep::Done(body) = step else {
-            budget.settle_encode(res, 0, SettleMode::Exact);
-            return if matches!(step, ItemEncodeStep::Pending) {
-                UpsertEncodeStep::Pending
-            } else {
-                UpsertEncodeStep::Overflow
-            };
-        };
-        let mut frame = WireFrame::from_raw(self.head.take().unwrap_or_default());
-        let key = ITEM_KEY.to_vec();
-        let end = vec![b'}'];
-        let produced = key.len().saturating_add(end.len());
-        #[cfg(test)]
-        observe::record_encode(produced);
-        budget.settle_encode(res, produced, SettleMode::Exact);
-        metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(produced);
-        frame.push_raw(key);
-        frame.append_frame(body);
-        frame.push_raw(end);
-        UpsertEncodeStep::Ready(frame)
     }
 }
 
