@@ -489,18 +489,12 @@ fn build_picked_inputs(
             .viewer_seat
             .as_ref()
             .map_or(Principal::Installation, |s| Principal::Seat(s.clone()));
-        let eng = &item.opened.engine;
-        let snapshot = eng.read_snapshot(&principal);
-        let pre = Some((
-            eng.store(),
-            &snapshot,
-            eng.last_at().map(TimestampMs::as_i64),
-        ));
         let target = [SectionTarget {
             case: snap,
             sections: secs,
         }];
-        let mut evaluated = evaluate_sections(&item.home, pre, &principal, (cache, now), &target)?;
+        let mut evaluated =
+            evaluate_sections(&item.home, &item.opened, &principal, (cache, now), &target)?;
         inputs.sections = evaluated.remove(snap.id()).unwrap_or_default();
     }
     Ok(ResolvedCase {

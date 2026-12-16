@@ -88,14 +88,15 @@ mod tests {
     use super::super::plugins::InstallationSource;
     use super::super::query::{SectionTarget, evaluate_sections};
     use super::super::release::CachePolicy;
+    use super::super::show::{ShowArgs, cmd_show};
     use super::super::status_view::{CheckMode, StatusCmd, StatusScope, cmd_status};
     use super::super::watch::WatchMode;
     use super::{COUNTERS, CaseCounters, FIXED_NOW};
     use rusqlite::Connection;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
-    use std::fs;
     use std::path::Path;
+    use std::{fs, io};
     use telar_core::case::{ASK_INPUT, DebtSubject, REPLY_INPUT};
     use telar_core::protocol::{
         CaseId, DataMap, NamespacedName, NonEmptyString, ProtocolName, RoleName, sha256_hex,
@@ -107,6 +108,7 @@ mod tests {
     use telar_core::world::{Clock, TimestampMs};
     use telar_powers::process::ExitCode;
     use telar_scratch::scratch;
+    use telar_view::build::ShowMode;
     use telar_view::build::{CasesFilter, InstanceVocab, ListLayout, PhaseFilter, StoryMode};
     use telar_view::layout::Toggle;
 
@@ -209,9 +211,28 @@ export const call = demo.call;
         (root, home)
     }
 
-    fn run_counted_case(root: &Path, seat: Option<&str>, cid: &str) -> (Value, CaseCounters) {
+    fn run_counted(
+        root: &Path,
+        seat: Option<&str>,
+        format: Format,
+        run: impl FnOnce(&CliEnv, &mut Streams<'_, Vec<u8>, Vec<u8>>) -> io::Result<ExitCode>,
+    ) -> (String, CaseCounters) {
         COUNTERS.with(|c| *c.borrow_mut() = CaseCounters::default());
         let env = test_env(root, seat);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut streams = Streams {
+            out: &mut out,
+            err: &mut err,
+            format,
+        };
+        let code = run(&env, &mut streams).unwrap();
+        let stderr = String::from_utf8_lossy(&err);
+        assert_eq!(code, ExitCode::SUCCESS, "stderr: {stderr}");
+        let counters = COUNTERS.with(|c| c.borrow().clone());
+        (String::from_utf8(out).unwrap(), counters)
+    }
+
+    fn run_counted_case(root: &Path, seat: Option<&str>, cid: &str) -> (Value, CaseCounters) {
         let cmd = CaseCmd {
             query: vec![cid.to_owned()],
             mode: CaseMode::Summary,
@@ -220,22 +241,30 @@ export const call = demo.call;
             watch: WatchMode::Once,
             format: Format::Json,
         };
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut streams = Streams {
-            out: &mut out,
-            err: &mut err,
-            format: Format::Json,
-        };
-        let code = cmd_case(&cmd, &env, &mut streams).unwrap();
-        assert_eq!(
-            code,
-            ExitCode::SUCCESS,
-            "stderr: {}",
-            String::from_utf8_lossy(&err)
-        );
-        let counters = COUNTERS.with(|c| c.borrow().clone());
-        let doc: Value = serde_json::from_slice(&out).unwrap();
-        (doc, counters)
+        let (out, counts) =
+            run_counted(root, seat, Format::Json, |env, io| cmd_case(&cmd, env, io));
+        (serde_json::from_str(&out).unwrap(), counts)
+    }
+
+    fn assert_show_sections(root: &Path, small_doc: &Value) {
+        let seat = Some("sec-open/s-000001");
+        for mode in [ShowMode::Compact, ShowMode::Full] {
+            let cmd = ShowArgs::Show {
+                seat: None,
+                fields: vec![],
+                mode,
+                pager: PagerMode::Never,
+                watch: WatchMode::Once,
+                format: Format::Json,
+            };
+            let (out, counts) =
+                run_counted(root, seat, Format::Json, |env, io| cmd_show(&cmd, env, io));
+            let doc: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(doc["debts"][0]["sections"], small_doc["sections"]);
+            assert_eq!(counts.trail_opens, 1);
+            assert_eq!(counts.checkpoint_restores, 1);
+            assert_eq!(counts.facts_replayed, 0);
+        }
     }
 
     #[test]
@@ -248,6 +277,7 @@ export const call = demo.call;
         let (large_doc, large_c) =
             run_counted_case(&large_root, Some("sec-open/s-000001"), "c-000001");
 
+        assert_show_sections(&small_root, &small_doc);
         let (host_doc, _) = run_counted_case(&small_root, None, "c-000001");
         assert_eq!(small_doc["sections"], host_doc["sections"]);
         assert_eq!(small_doc["sections"][0]["rows"][0]["total"], json!(5));
@@ -341,16 +371,13 @@ export const call = demo.call;
             .sections
             .as_slice();
         let principal = Principal::Seat(SeatId::new("s-000001").unwrap());
-        let read_snap = opened.engine.read_snapshot(&principal);
-        let last_at = opened.engine.last_at().map(TimestampMs::as_i64);
-        let pre = Some((opened.engine.store(), &read_snap, last_at));
         let target = [SectionTarget {
             case: snap,
             sections: secs,
         }];
         let mut docs = evaluate_sections(
             &home,
-            pre,
+            &opened,
             &principal,
             (CachePolicy::ReadOnly, TimestampMs::new(1_796_947_205_000)),
             &target,
@@ -369,23 +396,7 @@ export const call = demo.call;
         seat: Option<&str>,
         cmd: &CasesCmd,
     ) -> (String, CaseCounters) {
-        COUNTERS.with(|c| *c.borrow_mut() = CaseCounters::default());
-        let env = test_env(root, seat);
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut streams = Streams {
-            out: &mut out,
-            err: &mut err,
-            format: cmd.format,
-        };
-        let code = cmd_cases(cmd, &env, &mut streams).unwrap();
-        assert_eq!(
-            code,
-            ExitCode::SUCCESS,
-            "stderr: {}",
-            String::from_utf8_lossy(&err)
-        );
-        let counters = COUNTERS.with(|c| c.borrow().clone());
-        (String::from_utf8(out).unwrap(), counters)
+        run_counted(root, seat, cmd.format, |env, io| cmd_cases(cmd, env, io))
     }
 
     fn run_counted_status(
@@ -393,23 +404,7 @@ export const call = demo.call;
         seat: Option<&str>,
         cmd: &StatusCmd,
     ) -> (String, CaseCounters) {
-        COUNTERS.with(|c| *c.borrow_mut() = CaseCounters::default());
-        let env = test_env(root, seat);
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut streams = Streams {
-            out: &mut out,
-            err: &mut err,
-            format: cmd.format,
-        };
-        let code = cmd_status(cmd, &env, &mut streams).unwrap();
-        assert_eq!(
-            code,
-            ExitCode::SUCCESS,
-            "stderr: {}",
-            String::from_utf8_lossy(&err)
-        );
-        let counters = COUNTERS.with(|c| c.borrow().clone());
-        (String::from_utf8(out).unwrap(), counters)
+        run_counted(root, seat, cmd.format, |env, io| cmd_status(cmd, env, io))
     }
 
     fn base_cases_cmd(phase: PhaseFilter, format: Format, waiting_on: Option<&str>) -> CasesCmd {
