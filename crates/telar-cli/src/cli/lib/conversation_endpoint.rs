@@ -1,6 +1,7 @@
 use super::conversation_auth::{
     Binding, Credentials, Key, KeyError, Purpose, SOCKET, handle_hello, handle_prove, nonce_hex,
 };
+use super::conversation_budget::TurnBudget;
 #[cfg(test)]
 use super::conversation_budget::observe::SeatGuard;
 #[cfg(test)]
@@ -324,8 +325,8 @@ impl ConversationEndpoint {
         if let Some((binding, owner)) = self.detach_peer_state(peer) {
             #[cfg(test)]
             let _obs = SeatGuard::enter(Some(binding.seat.as_str()));
-            self.source
-                .release_budgeted(&binding, owner, &mut peer.budget);
+            let mut fresh = TurnBudget::fresh();
+            self.source.release_budgeted(&binding, owner, &mut fresh);
         }
     }
 
