@@ -814,7 +814,6 @@ pub(super) fn clear_focus_slot(peer: &mut Peer, owner: StreamOwner, request: &st
     {
         *focus = None;
     }
-    let _ = peer.wire.take_focus_sent(owner, request);
     let _ = peer.discard_focus(owner, request);
 }
 

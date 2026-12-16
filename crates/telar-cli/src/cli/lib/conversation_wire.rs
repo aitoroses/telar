@@ -2,11 +2,11 @@ use super::conversation_auth::Binding;
 use super::conversation_budget::TurnBudget;
 #[cfg(test)]
 use super::conversation_budget::observe::{self, SeatGuard};
-use super::conversation_delivery::{DeliveryGate, FrameOwner, OwnedFrameTag, Peer, WitnessMode};
+use super::conversation_delivery::{OwnedFrameTag, Peer, WitnessMode};
 use super::conversation_endpoint::{ConversationEndpoint, Page};
 use super::conversation_history_index::HistoryMetrics;
 use super::conversation_json_writer::{JsonWriter, WriteStep};
-use super::conversation_lifecycle::{PageKind, Stage, StreamOwner, apply_offered_page};
+use super::conversation_lifecycle::{PageKind, Stage, apply_offered_page};
 use super::sdk::sdk_js_modules;
 use core::mem;
 use serde_json::{Value, json};
@@ -172,47 +172,11 @@ pub(super) struct PeerWireState {
     pub(super) activities: VecDeque<(FrameEncodeJob, OwnedFrameTag)>,
     pub(super) offer: Option<Box<PendingOffer>>,
     pub(super) focus_lead: Option<Box<PendingFocusLead>>,
-    pub(super) focus_wire_sent: Option<(StreamOwner, String)>,
     #[cfg(test)]
     pub(super) closing_seat: Option<String>,
 }
 
 impl PeerWireState {
-    pub(super) fn note_focus_write(
-        &mut self,
-        owner: &FrameOwner,
-        gate: DeliveryGate,
-        sent: usize,
-        len: usize,
-    ) {
-        let FrameOwner::Owned(tag) = owner else {
-            return;
-        };
-        let Some((_, req)) = &tag.focus else {
-            return;
-        };
-        if sent >= len && gate == DeliveryGate::Boundary {
-            let _ = self.take_focus_sent(tag.owner, req);
-        } else if self
-            .focus_wire_sent
-            .as_ref()
-            .is_none_or(|(o, r)| *o != tag.owner || r != req)
-        {
-            self.focus_wire_sent = Some((tag.owner, req.clone()));
-        }
-    }
-
-    pub(super) fn take_focus_sent(&mut self, owner: StreamOwner, req: &str) -> bool {
-        let hit = self
-            .focus_wire_sent
-            .as_ref()
-            .is_some_and(|(o, r)| *o == owner && r == req);
-        if hit {
-            self.focus_wire_sent = None;
-        }
-        hit
-    }
-
     pub(super) fn has_pending(&self) -> bool {
         self.inbound.is_some()
             || !self.control.is_empty()
