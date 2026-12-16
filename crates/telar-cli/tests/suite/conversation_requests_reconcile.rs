@@ -1,21 +1,19 @@
 #[cfg(test)]
 mod tests {
     use crate::acp_runtime::tests::run_session_pass;
-    use crate::attach::tests::{combined_out, hold_file_path, mkfifo};
+    use crate::attach::tests::{combined_out, hold_file_path};
     use crate::attach_conversation::tests::{CHAT, TERMINAL, methods};
     use crate::conversation_kit::{Keys, key_path, write_key};
     use crate::conversation_requests_host::tests::{
-        Rig, SEAT, SESSION, TEXT, binding, machine_case_count, prefer_profile_b, rig,
+        LoopMode, Rig, SEAT, SESSION, TEXT, binding, machine_case_count, prefer_profile_b, rig,
         setup_machine_policy_world, setup_two_seat_host, setup_two_seat_host_with_turns,
     };
     use crate::host_runners::tests::World;
     use crate::support::{TemporaryMode, telar_process};
     use serde_json::json;
-    use std::fs::{self, File, Permissions};
-    use std::io::{BufRead, BufReader};
+    use std::fs::{self, Permissions};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Stdio};
     use telar_cli::cli::{Binding, ConversationRequests, HostSession, Reason, Receipt};
     use telar_core::world::{ManualClock, TimestampMs};
 
@@ -84,12 +82,6 @@ mod tests {
         assert!(out.status.success(), "{}", combined_out(&out));
     }
 
-    #[derive(Clone, Copy)]
-    enum LoopMode {
-        Single,
-        All,
-    }
-
     fn assert_locator_and_report(state: &Path, diag: &str, expected: &str) {
         assert!(diag.contains("host-refusals/"), "{diag}");
         assert!(!diag.contains("conversation request is refused"), "{diag}");
@@ -141,24 +133,6 @@ mod tests {
         assert!(!sock.exists() && rig.prompts() == 2);
     }
 
-    fn spawn_loop_host(rig: &Rig, mode: LoopMode, err_path: &Path) -> Child {
-        let mut cmd = telar_process();
-        cmd.arg("host");
-        if matches!(mode, LoopMode::All) {
-            cmd.arg("--all");
-        }
-        cmd.current_dir(&rig.w.dir)
-            .env("PATH", format!("{}:/usr/bin:/bin", rig.w.bin.display()))
-            .env("XDG_CONFIG_HOME", &rig.w.xdg[0])
-            .env("XDG_DATA_HOME", &rig.w.xdg[1])
-            .env("XDG_STATE_HOME", &rig.w.xdg[2])
-            .env_remove("TELAR_CONVERSATION_CREDENTIALS")
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(File::create(err_path).unwrap()))
-            .spawn()
-            .unwrap()
-    }
-
     fn run_loop_refusal(tag: &str, mode: LoopMode) {
         let mut rig = rig(tag);
         if matches!(mode, LoopMode::All) {
@@ -171,21 +145,7 @@ mod tests {
                 Ok(Receipt::Refused(Reason::SecondPending))
             );
         }
-        rig.host = None;
-        let err_path = rig.w.dir.join("loop.stderr");
-        assert_eq!(rig.prompts(), 1);
-        let log = rig.w.dir.join("acp.jsonl");
-        fs::remove_file(&log).unwrap();
-        mkfifo(&log);
-        let events = File::options().read(true).write(true).open(log).unwrap();
-        let mut host = spawn_loop_host(&rig, mode, &err_path);
-        let prompted = BufReader::new(events).lines().any(|line| {
-            let frame: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
-            frame["method"] == "session/prompt"
-        });
-        host.kill().unwrap();
-        host.wait().unwrap();
-        assert!(prompted);
+        let diag = rig.restart_until_prompt(mode);
         assert_eq!(rig.status("r1"), Some(Receipt::Refused(Reason::Revoked)));
         assert_eq!(
             report_names(&rig.state()),
@@ -198,10 +158,6 @@ mod tests {
         assert_eq!(read_report(&rig.state(), 0), format!("{REVOKED_NOTE}\n"));
         assert_eq!(read_report(&rig.state(), 1), format!("{SECOND_NOTE}\n"));
         assert_eq!(read_report(&rig.state(), 2), format!("{SECOND_NOTE}\n"));
-        let diag = match mode {
-            LoopMode::All => fs::read_to_string(rig.state().join("host.log")).unwrap_or_default(),
-            LoopMode::Single => fs::read_to_string(&err_path).unwrap(),
-        };
         assert!(diag.contains("host-refusals/"), "{diag}");
         assert!(!diag.contains("conversation request is refused"), "{diag}");
         assert!(!diag.contains(TEXT) && !diag.contains("r1"), "{diag}");
@@ -378,7 +334,7 @@ mod tests {
 
     #[test]
     fn conversation_requests_single_host_loop_exposes_refusal_report() {
-        run_loop_refusal("req-host-single-loop", LoopMode::Single);
+        run_loop_refusal("req-host-single-loop", LoopMode::WithoutKeys);
     }
 
     #[test]
