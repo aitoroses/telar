@@ -592,7 +592,7 @@ impl ChunkReducerPass {
     }
 
     fn pick_items_batch(&self, route_meta: RouteMeta<'_>, budget: &TurnBudget) -> ItemsPick {
-        let avail = self.avail_room(route_meta, 224, budget);
+        let avail = self.avail_room(route_meta, 256, budget);
         if avail < MIN_PAGE_ROOM {
             return ItemsPick::Pending;
         }
@@ -699,7 +699,7 @@ impl ChunkReducerPass {
         budget: &TurnBudget,
         metrics: &mut HistoryMetrics,
     ) -> ReducePick {
-        let avail = self.avail_room(route_meta, 320, budget);
+        let avail = self.avail_room(route_meta, 352, budget);
         if avail < MIN_PAGE_ROOM {
             return ReducePick::Pending;
         }

@@ -251,11 +251,11 @@ impl Peer {
     }
 
     pub(super) fn discard_focus(&mut self, owner: StreamOwner, request: &str) -> bool {
-        if self
+        let partial = self
             .out
             .front()
-            .is_some_and(|f| f.is_focus(owner, request) && f.sent > 0)
-        {
+            .is_some_and(|f| f.is_focus(owner, request) && f.sent > 0);
+        if self.wire.take_focus_sent(owner, request) || partial {
             self.clear_out();
             self.dead = true;
             return true;
@@ -398,6 +398,14 @@ impl Peer {
             Ok(PeerWrite::Written(n)) => {
                 let take = n.min(slice.len());
                 front.sent = front.sent.saturating_add(take);
+                if take > 0 {
+                    self.wire.note_focus_write(
+                        &front.owner,
+                        front.gate,
+                        front.sent,
+                        front.bytes.len(),
+                    );
+                }
                 self.out_bytes = self.out_bytes.saturating_sub(take);
                 self.written = self
                     .written

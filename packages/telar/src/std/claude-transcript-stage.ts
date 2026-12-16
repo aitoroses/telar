@@ -769,7 +769,7 @@ export const takeReduceDeltaPage = (
   maxIncomingBytes?: number,
   inlineChanges?: boolean,
 ): ClaudeReduceDeltaPage => {
-  const cap = maxBytes === undefined ? Number.MAX_SAFE_INTEGER : Math.max(0, maxBytes - 288);
+  const cap = maxBytes === undefined ? Number.MAX_SAFE_INTEGER : Math.max(0, maxBytes - 320);
   const usedRef = { used: 0 };
   const seenDelta: string[] = [];
   const aliasDelta: Record<string, string> = {};

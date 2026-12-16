@@ -9,10 +9,8 @@ use super::conversation_history_state::{Stream, StreamPhase};
 use super::conversation_page_writer::{EnvelopeBuilder, FrameSink, PageBuilder, SnapshotEnvelope};
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 use telar_powers::files::FileStamp;
-use telar_scratch::Scratch;
 
 pub(super) struct ArcByteTracker {
     seen: BTreeSet<usize>,
@@ -515,96 +513,107 @@ fn repeated_order_rows_for_test(cwd: &str) -> (Vec<String>, String) {
     (repeats, rep_text)
 }
 
-struct AggIncomingFixture {
-    _root: Scratch,
-    hist: super::conversation_history::NativeHistory,
-    binding: super::conversation_auth::Binding,
-    cwd: String,
-    path: PathBuf,
-    seed: String,
-    open_items: Vec<Value>,
-}
-
-fn open_agg_incoming_fixture() -> AggIncomingFixture {
-    use super::conversation_batch_split_test::tests::{
-        binding, blocks_row, collect_snapshot, route,
+#[cfg(test)]
+mod tests {
+    use super::super::attach_transcript::Transcript;
+    use super::super::conversation_auth::Binding;
+    use super::super::conversation_batch_split_test::tests::{
+        append_str, binding, blocks_row, collect_snapshot, direct_project, fold_by_order, route,
     };
-    use super::conversation_history::NativeHistory;
-    use super::conversation_history_test::tests::install_acp_routes;
-    use super::conversation_lifecycle::StreamOwner;
+    use super::super::conversation_history::NativeHistory;
+    use super::super::conversation_history_test::tests::install_acp_routes;
+    use super::super::conversation_lifecycle::StreamOwner;
+    use super::super::conversation_live_ledger::live_ledger;
+    use super::{
+        assert_repeated_order_header_and_fragment_enforcement,
+        assert_repeated_order_pre_pull_reject, drain_live_until_committed, heavy_tail_row_for_test,
+        repeated_order_rows_for_test, take_first_live_batch,
+    };
+    use serde_json::Value;
     use std::fs;
-    use telar_scratch::scratch;
-    let root = scratch("batch-split-agg-incoming").unwrap();
-    let (routes, _) = install_acp_routes(&root);
-    let tdir = root.join("transcripts");
-    fs::create_dir_all(&tdir).unwrap();
-    let (cwd, path) = (tdir.display().to_string(), tdir.join("agg.jsonl"));
-    let seed = blocks_row(&cwd, "u-seed", Some("m-seed"), 1, "seed");
-    fs::write(&path, &seed).unwrap();
-    let b = binding("seat-agg", "g1");
-    route(&routes, ("seat-agg", "g1"), (&cwd, &path));
-    let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
-    let (open_items, _) = collect_snapshot(&mut hist, &b, StreamOwner(1), "r-open").unwrap();
-    AggIncomingFixture {
-        _root: root,
-        hist,
-        binding: b,
-        cwd,
-        path,
-        seed,
-        open_items,
-    }
-}
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use telar_scratch::{Scratch, scratch};
 
-#[test]
-fn history_batch_reference_split_live_peak_ledger_repeated_order_aggregate_incoming_bytes() {
-    use super::attach_transcript::Transcript;
-    use super::conversation_batch_split_test::tests::{append_str, direct_project, fold_by_order};
-    use super::conversation_lifecycle::StreamOwner;
-    use super::conversation_live_ledger::live_ledger;
-    let _ledger = live_ledger::start();
-    let mut fx = open_agg_incoming_fixture();
-    let bulk = heavy_tail_row_for_test(&fx.cwd);
-    append_str(&fx.path, &bulk);
-    fx.hist.inject_dirty_for_test(&fx.binding);
-    let mut streamed = take_first_live_batch(&mut fx.hist, &fx.binding, StreamOwner(1));
-    assert_eq!(streamed.len(), 16);
-    let commits_before = fx
-        .hist
-        .stream_state_for_test(&fx.binding)
-        .unwrap()
-        .batch_commits;
-    let (repeats, rep_text) = repeated_order_rows_for_test(&fx.cwd);
-    append_str(&fx.path, &rep_text);
-    fx.hist.inject_dirty_for_test(&fx.binding);
-    let full = format!("{}{bulk}{rep_text}", fx.seed);
-    let target_end = u64::try_from(full.len()).unwrap();
-    streamed.extend(drain_live_until_committed(
-        &mut fx.hist,
-        &fx.binding,
-        StreamOwner(1),
-        target_end,
-    ));
-    let commits_after = fx
-        .hist
-        .stream_state_for_test(&fx.binding)
-        .unwrap()
-        .batch_commits;
-    assert!(commits_after >= commits_before.saturating_add(2));
-    let peaks = live_ledger::snapshot();
-    assert!(
-        peaks.combined <= 1_400_000,
-        "peak {} ({peaks:?})",
-        peaks.combined
-    );
-    assert_eq!(
-        fold_by_order(&fx.open_items, &streamed),
-        direct_project(&mut fx.hist, &fx.cwd, &full)
-    );
-    let stamp = Transcript::locate(&fx.cwd, &fx.path.display().to_string())
-        .unwrap()
-        .stamp()
-        .unwrap();
-    assert_repeated_order_header_and_fragment_enforcement();
-    assert_repeated_order_pre_pull_reject(&mut fx.hist, &fx.cwd, &repeats[..4], stamp);
+    struct AggIncomingFixture {
+        _root: Scratch,
+        hist: NativeHistory,
+        binding: Binding,
+        cwd: String,
+        path: PathBuf,
+        seed: String,
+        open_items: Vec<Value>,
+    }
+
+    fn open_agg_incoming_fixture() -> AggIncomingFixture {
+        let root = scratch("batch-split-agg-incoming").unwrap();
+        let (routes, _) = install_acp_routes(&root);
+        let tdir = root.join("transcripts");
+        fs::create_dir_all(&tdir).unwrap();
+        let (cwd, path) = (tdir.display().to_string(), tdir.join("agg.jsonl"));
+        let seed = blocks_row(&cwd, "u-seed", Some("m-seed"), 1, "seed");
+        fs::write(&path, &seed).unwrap();
+        let b = binding("seat-agg", "g1");
+        route(&routes, ("seat-agg", "g1"), (&cwd, &path));
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
+        let (open_items, _) = collect_snapshot(&mut hist, &b, StreamOwner(1), "r-open").unwrap();
+        AggIncomingFixture {
+            _root: root,
+            hist,
+            binding: b,
+            cwd,
+            path,
+            seed,
+            open_items,
+        }
+    }
+
+    #[test]
+    fn history_batch_reference_split_live_peak_ledger_repeated_order_aggregate_incoming_bytes() {
+        let _ledger = live_ledger::start();
+        let mut fx = open_agg_incoming_fixture();
+        let bulk = heavy_tail_row_for_test(&fx.cwd);
+        append_str(&fx.path, &bulk);
+        fx.hist.inject_dirty_for_test(&fx.binding);
+        let mut streamed = take_first_live_batch(&mut fx.hist, &fx.binding, StreamOwner(1));
+        assert_eq!(streamed.len(), 16);
+        let commits_before = fx
+            .hist
+            .stream_state_for_test(&fx.binding)
+            .unwrap()
+            .batch_commits;
+        let (repeats, rep_text) = repeated_order_rows_for_test(&fx.cwd);
+        append_str(&fx.path, &rep_text);
+        fx.hist.inject_dirty_for_test(&fx.binding);
+        let full = format!("{}{bulk}{rep_text}", fx.seed);
+        let target_end = u64::try_from(full.len()).unwrap();
+        streamed.extend(drain_live_until_committed(
+            &mut fx.hist,
+            &fx.binding,
+            StreamOwner(1),
+            target_end,
+        ));
+        let commits_after = fx
+            .hist
+            .stream_state_for_test(&fx.binding)
+            .unwrap()
+            .batch_commits;
+        assert!(commits_after >= commits_before.saturating_add(2));
+        let peaks = live_ledger::snapshot();
+        assert!(
+            peaks.combined <= 1_400_000,
+            "peak {} ({peaks:?})",
+            peaks.combined
+        );
+        assert_eq!(
+            fold_by_order(&fx.open_items, &streamed),
+            direct_project(&mut fx.hist, &fx.cwd, &full)
+        );
+        let stamp = Transcript::locate(&fx.cwd, &fx.path.display().to_string())
+            .unwrap()
+            .stamp()
+            .unwrap();
+        assert_repeated_order_header_and_fragment_enforcement();
+        assert_repeated_order_pre_pull_reject(&mut fx.hist, &fx.cwd, &repeats[..4], stamp);
+    }
 }

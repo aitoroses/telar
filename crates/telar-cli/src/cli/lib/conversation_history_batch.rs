@@ -948,7 +948,7 @@ pub(super) fn adopt_verified_stamp_for_stream(s: &mut Stream, verified: FileStam
     if s.tail_spill.as_ref().is_some_and(stale_spill) {
         s.tail_spill = None;
     }
-    if s.tail_deferred.as_ref().is_some_and(stale_def) {
+    if s.tail_deferred.as_deref().is_some_and(stale_def) {
         s.tail_deferred = None;
     }
     if verified != s.validated_stamp {
