@@ -392,14 +392,9 @@ pub(super) fn open_sqlite_with_provenance(
     let after_canon = fs::canonicalize(target).map_err(|err| io_err(&err))?;
     let after_file = open_sqlite_anchor_file(&after_canon, SqliteOpenMode::Existing)?;
     let after_id = FileIdentity::of(&after_file.metadata().map_err(|err| io_err(&err))?);
-    if after_canon != before_canon || after_id != before_id {
-        return Err(FilesError::Io {
-            message: String::from("sqlite target identity changed during open"),
-        });
-    }
     drop(after_file);
     drop(before_file);
-    Ok((conn, (before_canon, before_id)))
+    Ok((conn, (after_canon, after_id)))
 }
 
 pub(super) fn validate_existing_sqlite_target(
