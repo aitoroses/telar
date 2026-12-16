@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.54.0](https://github.com/aitoroses/telar/compare/v6.53.0...v6.54.0) (2026-12-16)
+
+
+### Features
+
+* explain unmet case conditions and exhausted bounds ([#764](https://github.com/aitoroses/telar/issues/764)) ([2fc8b32](https://github.com/aitoroses/telar/commit/2fc8b32c0d9e7cf72ae85903c22ba0e2eb7d15ab))
+
 ## [6.53.0](https://github.com/aitoroses/telar/compare/v6.52.0...v6.53.0) (2026-12-16)
 
 
