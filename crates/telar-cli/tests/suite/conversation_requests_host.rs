@@ -486,6 +486,33 @@ pub(crate) mod tests {
         assert!(rig.prompts() >= 2);
     }
 
+    fn observed_prompts(bytes: &[u8]) -> usize {
+        bytes
+            .split_inclusive(|b| *b == b'\n')
+            .filter(|line| line.ends_with(b"\n"))
+            .map(|line| serde_json::from_slice::<Value>(line).unwrap())
+            .filter(|entry| entry["method"] == "session/prompt")
+            .count()
+    }
+
+    fn two_prompts_written(rig: &Rig) -> bool {
+        let log = fs::read(rig.w.dir.join("acp.jsonl")).unwrap();
+        log.ends_with(b"\n") && observed_prompts(&log) >= 2
+    }
+
+    #[test]
+    fn conversation_requests_observe_only_terminated_prompt_records() {
+        let mut bytes = br#"{"method":"session/prompt"}
+{"method":"session/prompt","text":""#
+            .to_vec();
+        bytes.push(0xc3);
+        assert_eq!(observed_prompts(&bytes), 1);
+        bytes.extend_from_slice(&[0xa9, b'"', b'}']);
+        assert_eq!(observed_prompts(&bytes), 1);
+        bytes.push(b'\n');
+        assert_eq!(observed_prompts(&bytes), 2);
+    }
+
     #[test]
     fn conversation_requests_scope_key_reuse_revokes_and_releases_writer() {
         let mut rig = rig("req-host-scope-reuse");
@@ -517,7 +544,7 @@ pub(crate) mod tests {
         for _ in 0..200 {
             let revoked =
                 fs::read_to_string(&req_path).is_ok_and(|raw| raw.contains("\"revoked\""));
-            if revoked && rig.prompts() >= 2 {
+            if revoked && two_prompts_written(&rig) {
                 break;
             }
             updates.recv().unwrap();
@@ -554,7 +581,7 @@ pub(crate) mod tests {
         for _ in 0..200 {
             let revoked =
                 fs::read_to_string(&req_path).is_ok_and(|raw| raw.contains("\"revoked\""));
-            if revoked && rig.prompts() >= 2 {
+            if revoked && two_prompts_written(&rig) {
                 break;
             }
             updates.recv().unwrap();
