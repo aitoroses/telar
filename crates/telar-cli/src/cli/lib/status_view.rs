@@ -705,7 +705,11 @@ fn inspect_engine(
     let transient = transient_gate_errors(&check_err_map);
     let mut stranded = stranded_map(engine, &faults);
     merge_active_gate_notices(engine, home, &mut stranded);
+    let holds = home
+        .read_state_map::<String>(super::turn_admission::FILE)
+        .map_err(|msg| status_err("STATE_ERROR", msg))?;
     let maps = StatusCaseMaps {
+        holds: &holds,
         home,
         turns: &turns,
         replies: &replies,
@@ -716,12 +720,7 @@ fn inspect_engine(
     };
     let cases = collect_cases(home, engine, &maps);
     let inbox = build_inbox_docs(engine);
-    let has_waiting_work = cases
-        .iter()
-        .any(|c| !matches!(c.kind, StatusCaseKind::Idle))
-        || engine.awaited_checks().iter().any(|c| !c.advisory())
-        || !engine.pending_actions().is_empty()
-        || engine.next_deadline().is_some();
+    let has_waiting_work = activity::has_work(engine, &cases);
     Ok(TrailInspect {
         install_name: Some(engine.cases_spec().name().to_owned()),
         cases,
@@ -825,6 +824,7 @@ fn stranded_map(engine: &TrailEngine, faults: &GateFaultMap) -> BTreeMap<CaseId,
 }
 
 struct StatusCaseMaps<'a> {
+    holds: &'a BTreeMap<String, String>,
     home: &'a InstallationHome,
     turns: &'a BTreeMap<String, TurnRecord>,
     replies: &'a BTreeMap<String, String>,
@@ -953,6 +953,11 @@ fn classify_for_status(
     let seats = case_seat_statuses(engine, cid, maps.turns, maps.replies);
     let status = classify_case_status(progress, |role| manual_roles.contains(role), &seats);
     let running_turn_started_at = status.running_since();
+    if activity::can_wait(&status, &seats)
+        && let Some(reason) = maps.holds.get(cid.as_str())
+    {
+        return (StatusCaseKind::waiting(reason.clone()), None);
+    }
     let kind = match status {
         CaseStatus::YourTurn(a) => your_turn_case_kind(maps.home, engine, cid, &a.roles),
         CaseStatus::Running(a) => StatusCaseKind::Running {
@@ -1087,28 +1092,9 @@ fn build_seat_key_error_docs(errors: &BTreeMap<String, ErrorRecord>) -> Vec<Stat
         .collect()
 }
 
-fn status_runner_error_code(code: &str) -> &'static str {
-    match code {
-        "HANDLER_ERROR" => "HANDLER_ERROR",
-        "INVALID_RUNNER_OUTPUT" => "INVALID_RUNNER_OUTPUT",
-        "RUNNER_NOT_FOUND" => "RUNNER_NOT_FOUND",
-        "GRANT_REFUSED" => "GRANT_REFUSED",
-        "FILES_ERROR" => "FILES_ERROR",
-        "SECRET_NOT_GRANTED" => "SECRET_NOT_GRANTED",
-        "SECRET_NOT_FOUND" => "SECRET_NOT_FOUND",
-        "SECRET_ERROR" => "SECRET_ERROR",
-        "GITHUB_AUTH_MISSING" => "GITHUB_AUTH_MISSING",
-        "INVALID_NETWORK_REQUEST" => "INVALID_NETWORK_REQUEST",
-        "NETWORK_ERROR" => "NETWORK_ERROR",
-        "PROCESS_ERROR" => "PROCESS_ERROR",
-        "INVALID_INPUT" => "INVALID_INPUT",
-        "INVALID_SEATING" => "INVALID_SEATING",
-        "INVALID_RUNNER" => "INVALID_RUNNER",
-        "UNKNOWN_RUNNER" => "UNKNOWN_RUNNER",
-        _ => "RUNNER_ERROR",
-    }
-}
-
+#[path = "status_activity.rs"]
+mod activity;
+use activity::status_runner_error_code;
 fn build_runner_error_docs(
     active_ids: &BTreeSet<String>,
     errors: &BTreeMap<String, RunnerErrorRecord>,

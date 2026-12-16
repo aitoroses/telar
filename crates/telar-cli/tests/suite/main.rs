@@ -92,6 +92,7 @@ mod t9a_draft_cli;
 mod telar_skill;
 mod test_cli;
 mod trail_schema;
+mod turn_admission;
 mod upgrade_cli;
 mod wait_withdraw_cli;
 mod watch_links_completion;

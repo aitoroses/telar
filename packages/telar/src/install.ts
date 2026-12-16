@@ -71,25 +71,20 @@ export interface CheckWarnPowers {
   readonly network?: (req: WorldNetworkRequest) => WorldNetworkResponse;
 }
 
-export interface DisposableCache {
-  readonly grantee: string;
-  readonly root: string;
-  readonly path: string;
-  readonly owner: "shared" | "ended-seat";
-}
+import type { StorageConfig } from "./storage.js";
+export type { DisposableCache } from "./storage.js";
 
 export interface InstallationConfigBase<
   Runners extends readonly AnyRunner[] = readonly [],
   Sources extends readonly AnySource[] = readonly [],
-> {
+> extends StorageConfig {
   readonly name: string;
   readonly seating?: Seating<Runners> | undefined;
   readonly surfaces?: Readonly<Record<string, Readonly<Record<string, unknown>>>> | undefined;
   readonly sources?: SourcesConfig<Sources> | undefined;
   readonly slots?: TelarSpecV1["roster"]["slots"];
-  readonly diskBudgetBytes?: number | undefined;
-  readonly sharedCaches?: Readonly<Record<string, { readonly maxBytes: number }>> | undefined;
-  readonly disposableCaches?: readonly DisposableCache[] | undefined;
+  /** Optional read-only query returning caseId, reason and an optional recheckAtMs. */
+  readonly turnHoldsSql?: string | undefined;
 }
 
 interface ViewTrailProof<Row = unknown, A extends QueryArgs = QueryArgs> {

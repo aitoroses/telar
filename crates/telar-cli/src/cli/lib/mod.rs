@@ -163,6 +163,7 @@ mod status_surface;
 mod status_view;
 mod status_waiting;
 mod suite;
+mod turn_admission;
 mod turn_completion;
 mod turn_pool;
 #[cfg(test)]
