@@ -6,7 +6,7 @@ mod tests {
     use super::super::conversation_endpoint::ConversationEndpoint;
     use super::super::conversation_history::{NativeHistory, set_test_route};
     use super::super::conversation_history_stage::{
-        DoneHeaderCheck, ReduceLimits, parse_done_header,
+        DoneHeaderCheck, ReduceLimits, parse_done_header, parse_done_header_mut,
     };
     use super::super::conversation_history_test::tests::{
         ClientSock, SharedHistory, auth_seats, handshake, install_acp_routes, user_line,
@@ -441,8 +441,14 @@ mod tests {
             r.peak.bounded >= r.payload_bytes && r.peak.bounded <= ALLOC_CEILING,
             "{tag} attributed peak exceeds {ALLOC_CEILING}: {r:?}"
         );
-        assert!(r.peak.bounded.saturating_add(r.peak.containers) <= r.alloc_peak_bytes);
-        assert!(r.peak.bodies > 0 && r.peak.shared <= 100_000);
+        assert!(
+            r.peak
+                .bounded
+                .saturating_add(r.peak.containers)
+                .saturating_add(r.peak.shared)
+                <= r.alloc_peak_bytes
+        );
+        assert!(r.peak.bodies > 0 && r.peak.index_max <= 100_000);
     }
 
     fn open_inline_repeated_rows(
@@ -493,12 +499,27 @@ mod tests {
             &mut ui_cap,
             None,
             ("r-open-cap", None),
-            (1_036_397, 3_000),
+            (1_036_400, 3_000),
         );
         assert_eq!(items_cap.len(), 501);
         assert_eq!(items_cap[500]["text"].as_str().unwrap().len(), 15_003);
         assert_report_bounded("open-inline-repeated-1m", &report_cap);
 
+        let report = drive_inline_trial(CopyMode::Clean);
+        assert_attributed_transient_bounded("open-inline-repeated-1.31m", &report);
+    }
+
+    #[test]
+    fn live_peak_ledger_alloc_inline_duplicate_is_charged() {
+        let duplicate = drive_inline_trial(CopyMode::InjectTransient);
+        assert!(
+            duplicate.peak.bounded >= 2_026_000,
+            "missed duplicate: {duplicate:?}"
+        );
+    }
+
+    fn drive_inline_trial(mode: CopyMode) -> AllocReport {
+        let anchor = anchor_3k();
         let mut fx = open_warm_endpoint("alloc-open-inline", "");
         let raw = open_inline_repeated_rows(&fx.cwd, &anchor, 2_020, 290_000);
         fs::write(&fx.f1, &raw).unwrap();
@@ -510,16 +531,25 @@ mod tests {
             ("surface", SEAT1),
             &fx.creds,
         );
+        live_ledger::set_inject_transient_copy(mode);
         let (items, _, report) = drive_open_measured(
             &mut fx,
             &mut ui1,
             None,
             ("r-open", None),
-            (1_315_977, 3_000),
+            (1_315_980, 3_000),
         );
+        live_ledger::set_inject_transient_copy(CopyMode::Clean);
         assert_eq!(items.len(), 501);
+        assert_eq!(
+            items
+                .iter()
+                .map(|i| i["text"].as_str().unwrap().len())
+                .sum::<usize>(),
+            1_315_980
+        );
         assert_eq!(items[500]["text"].as_str().unwrap().len(), 15_003);
-        assert_attributed_transient_bounded("open-inline-repeated-1.31m", &report);
+        report
     }
 
     #[test]
@@ -570,7 +600,7 @@ mod tests {
     }
 
     fn assert_underreported_inline_zero_copy() {
-        let fake_done = json!({
+        let mut fake_done = json!({
             "phase": "reduce", "done": true, "line": 1, "nextOrder": 1,
             "seenDelta": [], "aliasDelta": {}, "itemDelta": {},
             "changeCount": 1, "incomingBytes": 1, "changeBytes": 1,
@@ -580,6 +610,10 @@ mod tests {
             }]
         });
         let info = allocation_counter::measure(|| {
+            assert!(matches!(
+                parse_done_header_mut(&mut fake_done, (0, 0, 1), ReduceLimits::bounded(256, 1_024)),
+                DoneHeaderCheck::CapacityExceeded
+            ));
             assert!(matches!(
                 parse_done_header(&fake_done, (0, 0, 1), ReduceLimits::bounded(256, 1_024)),
                 DoneHeaderCheck::CapacityExceeded
@@ -683,7 +717,7 @@ mod tests {
             turn_encode_max: 0,
             turn_hash_max: 0,
         };
-        let info = allocation_counter::measure(|| {
+        let info = allocation_counter::measure_storage(|| {
             allocation_counter::opt_out(|| {
                 ui2.send(&ui2.frame("register", &json!({ "requestId": "r-sib-live" })));
             });

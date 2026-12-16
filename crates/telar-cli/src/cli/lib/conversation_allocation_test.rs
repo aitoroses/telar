@@ -1,7 +1,10 @@
+use super::conversation_history_batch::PinnedPool;
 use super::conversation_history_compact::CompactHistoryItem;
 use super::conversation_history_index::HistoryIndex;
+use super::conversation_history_stage::apply_pull_chunk;
 use core::cell::RefCell;
 use core::{mem, ptr};
+use serde_json::json;
 use std::alloc::System;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Once};
@@ -26,6 +29,7 @@ pub(super) struct Peak {
     pub(super) containers: usize,
     pub(super) bodies: usize,
     pub(super) shared: usize,
+    pub(super) index_max: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -36,80 +40,74 @@ enum Kind {
     Shared,
 }
 
-enum Event {
-    New(usize, Kind),
-    Free(usize),
+struct Allocation {
+    size: usize,
+    kind: Kind,
 }
 
 #[derive(Default)]
 struct Trace {
-    live: BTreeMap<usize, usize>,
-    events: Vec<Event>,
+    live: BTreeMap<usize, Allocation>,
+    current: Peak,
+    peak: Peak,
 }
 
 impl Trace {
     fn record(&mut self, addr: usize, n: usize) {
-        self.live.insert(addr, self.events.len());
-        self.events.push(Event::New(n, Kind::Unclassified));
+        let prior = self.live.insert(
+            addr,
+            Allocation {
+                size: n,
+                kind: Kind::Unclassified,
+            },
+        );
+        assert!(prior.is_none());
+        self.current.bounded = self.current.bounded.checked_add(n).unwrap();
+        if self.current.bounded > self.peak.bounded {
+            self.peak = self.current;
+        }
     }
 
     fn release(&mut self, addr: usize) -> bool {
-        let Some(idx) = self.live.remove(&addr) else {
+        let Some(Allocation { size, kind }) = self.live.remove(&addr) else {
             return false;
         };
-        self.events.push(Event::Free(idx));
+        let now = &mut self.current;
+        match kind {
+            Kind::Unclassified => {}
+            Kind::Body => now.bodies = now.bodies.checked_sub(size).unwrap(),
+            Kind::Container => now.containers = now.containers.checked_sub(size).unwrap(),
+            Kind::Shared => now.shared = now.shared.checked_sub(size).unwrap(),
+        }
+        if matches!(kind, Kind::Unclassified | Kind::Body) {
+            now.bounded = now.bounded.checked_sub(size).unwrap();
+        }
         true
     }
 
     fn identify<T: ?Sized>(&mut self, object: &T, kind: Kind) {
         let addr = ptr::from_ref(object).cast::<u8>().addr();
-        let Some((&start, &idx)) = self.live.range(..=addr).next_back() else {
+        let Some((&start, alloc)) = self.live.range_mut(..=addr).next_back() else {
             return;
         };
-        let Some(Event::New(size, category)) = self.events.get_mut(idx) else {
+        let size = alloc.size;
+        if addr.saturating_sub(start) >= size || !matches!(alloc.kind, Kind::Unclassified) {
             return;
-        };
-        if addr.saturating_sub(start) < *size && matches!(category, Kind::Unclassified) {
-            *category = kind;
         }
-    }
-
-    fn change(&self, event: &Event) -> (usize, Kind, bool) {
-        match *event {
-            Event::New(n, kind) => (n, kind, true),
-            Event::Free(idx) => {
-                let Some(Event::New(n, kind)) = self.events.get(idx) else {
-                    panic!("release without allocation")
-                };
-                (*n, *kind, false)
+        alloc.kind = kind;
+        let now = &mut self.current;
+        match kind {
+            Kind::Unclassified => return,
+            Kind::Body => {
+                now.bodies = now.bodies.checked_add(size).unwrap();
+                return;
             }
+            Kind::Container => now.containers = now.containers.checked_add(size).unwrap(),
+            Kind::Shared => now.shared = now.shared.checked_add(size).unwrap(),
         }
-    }
-    fn peak(&self) -> Peak {
-        let mut current = Peak::default();
-        let mut peak = Peak::default();
-        for event in &self.events {
-            let (n, kind, add) = self.change(event);
-            let op = if add {
-                usize::checked_add
-            } else {
-                usize::checked_sub
-            };
-            let adjust = |value| op(value, n).unwrap();
-            match kind {
-                Kind::Container => current.containers = adjust(current.containers),
-                Kind::Body => current.bodies = adjust(current.bodies),
-                Kind::Shared => current.shared = adjust(current.shared),
-                Kind::Unclassified => {}
-            }
-            if !matches!(kind, Kind::Container) {
-                current.bounded = adjust(current.bounded);
-            }
-            if current.bounded > peak.bounded {
-                peak = current;
-            }
-        }
-        peak
+        now.bounded = now.bounded.checked_sub(size).unwrap();
+        now.index_max = now.index_max.max(now.containers.saturating_add(now.shared));
+        self.peak.index_max = now.index_max;
     }
 }
 
@@ -122,6 +120,19 @@ thread_local! {static STACK:RefCell<Vec<State>>=const{RefCell::new(Vec::new())};
 
 pub(super) fn identify_index(index: &HistoryIndex) {
     identify(|t| {
+        for s in index.interner.iter() {
+            t.identify(s, Kind::Container);
+            t.identify(s.as_ref(), Kind::Shared);
+        }
+        for s in &index.seen {
+            t.identify(s, Kind::Container);
+            t.identify(s.as_bytes(), Kind::Shared);
+        }
+        for (k, v) in &index.aliases {
+            t.identify(v, Kind::Container);
+            t.identify(k.as_bytes(), Kind::Shared);
+            t.identify(v.as_bytes(), Kind::Shared);
+        }
         for (k, v) in &index.items {
             t.identify(v, Kind::Container);
             t.identify(k.anchor_arc().as_ref(), Kind::Shared);
@@ -133,11 +144,7 @@ pub(super) fn identify_index(index: &HistoryIndex) {
 
 pub(super) fn identify_items(items: &[Arc<CompactHistoryItem>]) {
     identify(|t| {
-        if let Some(first) = items.first() {
-            t.identify(first, Kind::Container);
-        }
         for item in items {
-            t.identify(item.as_ref(), Kind::Container);
             t.identify(item.text.as_bytes(), Kind::Body);
         }
     });
@@ -150,7 +157,7 @@ fn identify(f: impl FnOnce(&mut Trace)) {
             .last_mut()
             .and_then(|s| s.trace.as_mut())
         {
-            f(t);
+            opt_out(|| f(t));
         }
     });
 }
@@ -243,9 +250,60 @@ fn measure_inner(trace: Option<Trace>, f: impl FnOnce()) -> Report {
             let state = s.last_mut().unwrap();
             let mut report = mem::take(&mut state.info);
             if let Some(t) = state.trace.take() {
-                report.peak = t.peak();
+                report.peak = t.peak;
             }
             report
         })
     })
+}
+#[test]
+fn live_peak_ledger_alloc_forced_move_preserves_borrowed_fragment() {
+    let pinned = PinnedPool::default();
+    let mut slots = vec![None, None];
+    let mut reserved = 0_usize;
+    let mut required = 0;
+    let info = measure_storage(|| {
+        let mut feed = |idx: usize, n: usize| {
+            let complete = idx == 0 || n == 90_000;
+            let mut chunk = json!({"index":idx,"id":format!("user:u:move:{idx}"),"role":"user","order":idx,"revision":1,"complete":complete});
+            if slots[idx].is_none() && !complete {
+                chunk["textBytes"] = json!(520_000);
+            }
+            chunk["text"] = serde_json::Value::String("x".repeat(n));
+            apply_pull_chunk(
+                &mut slots,
+                chunk,
+                (&[], &pinned),
+                (&mut reserved, 1_040_000),
+            )
+            .unwrap();
+            let text = &mut slots[idx].as_mut().unwrap().text;
+            if n == 220_000 {
+                text.shrink_to_fit();
+            }
+            (text.as_ptr().addr(), text.capacity())
+        };
+        let (_, first) = feed(0, 520_000);
+        feed(1, 220_000);
+        let (old, capacity) = feed(1, 210_000);
+        assert!(capacity < 520_000);
+        let (new, replacement) = feed(1, 90_000);
+        assert_ne!(old, new);
+        required = first
+            .saturating_add(capacity)
+            .saturating_add(90_000)
+            .saturating_add(replacement);
+    });
+    assert!(required > 1_400_000);
+    assert!(
+        info.peak.bounded >= required,
+        "{info:?} misses moving capacity {required}"
+    );
+    assert_eq!(reserved, 1_040_000);
+    assert!(
+        slots
+            .iter()
+            .flatten()
+            .all(|i| i.complete && i.text == "x".repeat(520_000))
+    );
 }
