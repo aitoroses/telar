@@ -626,7 +626,7 @@ fn live_peak_ledger_inline_understatement_copies_nothing() {
         json!({"id":"user:u:first:0","role":"user","order":0,"revision":0,"text":"a".repeat(90_000)}),
         json!({"id":"user:u:second:0","role":"user","order":1,"revision":1,"text":"b".repeat(120_000)}),
     ];
-    let info = allocation_counter::measure(|| {
+    let info = super::conversation_allocation_test::measure(|| {
         assert!(parse_inline_changes_bounded(&input, 209_999).is_err());
     });
     assert_eq!(info.bytes_total, 0);

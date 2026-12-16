@@ -193,7 +193,7 @@ pub(super) mod live_ledger {
             return f();
         }
         let mut out = None;
-        let info = allocation_counter::measure(|| out = Some(f()));
+        let info = super::super::conversation_allocation_test::measure(|| out = Some(f()));
         let peak_bytes = usize::try_from(info.bytes_max).unwrap_or(usize::MAX);
         if peak_bytes > 0 {
             LEDGER.with(|l| {
@@ -269,6 +269,7 @@ pub(super) mod live_ledger {
         items: &[Arc<CompactHistoryItem>],
         item_ids: &[CompactItemId],
     ) {
+        super::super::conversation_allocation_test::identify_items(items);
         set_stream_items(items, item_ids);
         clear_owner(OwnerTag::PullChanges);
     }
@@ -372,6 +373,7 @@ pub(super) mod live_ledger {
     }
 
     pub(in super::super) fn set_stream_index(index: &HistoryIndex) {
+        super::super::conversation_allocation_test::identify_index(index);
         if !is_active() {
             return;
         }

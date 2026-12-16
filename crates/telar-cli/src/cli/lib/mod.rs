@@ -27,6 +27,8 @@ mod context;
 mod conversation_admit;
 #[cfg(test)]
 mod conversation_alloc_proof_test;
+#[cfg(test)]
+mod conversation_allocation_test;
 mod conversation_auth;
 #[cfg(test)]
 mod conversation_batch_split_test;

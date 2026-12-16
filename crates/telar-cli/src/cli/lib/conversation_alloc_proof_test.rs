@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use super::super::conversation_allocation_test::{self as allocation_counter, Peak};
     use super::super::conversation_auth::Binding;
     use super::super::conversation_budget::{TURN_ENCODE_CAP, TURN_HASH_CAP, observe};
     use super::super::conversation_endpoint::ConversationEndpoint;
@@ -29,6 +30,7 @@ mod tests {
 
     #[derive(Debug)]
     struct AllocReport {
+        peak: Peak,
         runtime_init_bytes: usize,
         payload_bytes: usize,
         shared_anchor_bytes: usize,
@@ -303,7 +305,7 @@ mod tests {
             turn_encode_max: 0,
             turn_hash_max: 0,
         };
-        let info = allocation_counter::measure(|| {
+        let info = allocation_counter::measure_storage(|| {
             send_register_opt_out(ui1, ui2.as_deref_mut(), req_from);
             let mut n = 0_usize;
             while n < 1_200 && !(acc.cursor.is_some() && acc.sib_done) {
@@ -324,6 +326,7 @@ mod tests {
             shared_anchor_bytes,
             alloc_peak_bytes: usize::try_from(info.bytes_max).unwrap_or(usize::MAX),
             alloc_net_bytes: info.bytes_current,
+            peak: info.peak,
             js_stage_peak: observe::stage_retained_snapshot().1,
             turn_encode_max: acc.turn_encode_max,
             turn_hash_max: acc.turn_hash_max,
@@ -423,7 +426,7 @@ mod tests {
         }
     }
 
-    fn assert_attributed_transient_bounded(tag: &str, r: &AllocReport, max_transient: usize) {
+    fn assert_attributed_transient_bounded(tag: &str, r: &AllocReport) {
         assert!(r.runtime_init_bytes > 0, "{tag}: warmup init not measured");
         assert!(r.sibling_delivered, "{tag}: ready sibling did not progress");
         assert!(r.turn_encode_max <= TURN_ENCODE_CAP);
@@ -434,19 +437,12 @@ mod tests {
             "{tag}: js_stage_peak {} > {JS_STAGE_CEILING} ({r:?})",
             r.js_stage_peak
         );
-        let resident_net = usize::try_from(r.alloc_net_bytes.max(0)).unwrap_or(0);
-        let resident_floor = r.payload_bytes.saturating_add(resident_net);
-        let transient = r.alloc_peak_bytes.saturating_sub(resident_floor);
         assert!(
-            transient <= max_transient,
-            "{tag}: transient alloc above payload+index {transient} > {max_transient} (peak={}, payload={}, net_index={}, shared_anchor={}, init={}, js={})",
-            r.alloc_peak_bytes,
-            r.payload_bytes,
-            resident_net,
-            r.shared_anchor_bytes,
-            r.runtime_init_bytes,
-            r.js_stage_peak
+            r.peak.bounded >= r.payload_bytes && r.peak.bounded <= ALLOC_CEILING,
+            "{tag} attributed peak exceeds {ALLOC_CEILING}: {r:?}"
         );
+        assert!(r.peak.bounded.saturating_add(r.peak.containers) <= r.alloc_peak_bytes);
+        assert!(r.peak.bodies > 0 && r.peak.shared <= 100_000);
     }
 
     fn open_inline_repeated_rows(
@@ -523,7 +519,7 @@ mod tests {
         );
         assert_eq!(items.len(), 501);
         assert_eq!(items[500]["text"].as_str().unwrap().len(), 15_003);
-        assert_attributed_transient_bounded("open-inline-repeated-1.31m", &report, 200_000);
+        assert_attributed_transient_bounded("open-inline-repeated-1.31m", &report);
     }
 
     #[test]
@@ -705,6 +701,7 @@ mod tests {
             shared_anchor_bytes: 0,
             alloc_peak_bytes: usize::try_from(info.bytes_max).unwrap_or(usize::MAX),
             alloc_net_bytes: info.bytes_current,
+            peak: info.peak,
             js_stage_peak: observe::stage_retained_snapshot().1,
             turn_encode_max: acc.turn_encode_max,
             turn_hash_max: acc.turn_hash_max,

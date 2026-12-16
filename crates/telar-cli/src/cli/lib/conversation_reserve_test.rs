@@ -38,7 +38,7 @@ pub(super) fn measure_conversion(
         return convert();
     }
     let mut output = None;
-    let allocations = allocation_counter::measure(|| output = Some(convert()));
+    let allocations = super::conversation_allocation_test::measure(|| output = Some(convert()));
     let result = output.unwrap();
     let handed_off = if let Err(PluginError::InvalidAnswer { message }) = &result {
         message.len()
