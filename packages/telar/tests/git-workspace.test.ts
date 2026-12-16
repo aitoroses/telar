@@ -27,17 +27,7 @@ import {
   gitWorkspace,
   type GitWorkspaceRoots,
 } from "../src/std.js";
-import { withScratchDir } from "./telar-bin.js";
-
-const GIT_ENV = {
-  ...process.env,
-  GIT_CONFIG_GLOBAL: "/dev/null",
-  GIT_CONFIG_NOSYSTEM: "1",
-  GIT_AUTHOR_NAME: "t",
-  GIT_AUTHOR_EMAIL: "t@example.com",
-  GIT_COMMITTER_NAME: "t",
-  GIT_COMMITTER_EMAIL: "t@example.com",
-};
+import { GIT_ENV, withScratchDir } from "./telar-bin.js";
 
 function sh(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, env: GIT_ENV, encoding: "utf8" }).trim();

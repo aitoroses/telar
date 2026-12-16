@@ -48,10 +48,18 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn rig(tag: &str) -> Rig {
+        rig_with_prompt_gate(tag, None)
+    }
+
+    pub(crate) fn rig_with_prompt_gate(tag: &str, gate: Option<&Path>) -> Rig {
         let w = World::new(tag);
         let idle = json!({ "sessionId": SESSION, "currentModelId": "model-a", "usage": { "inputTokens": 3, "outputTokens": 1 } });
         let fail = json!({ "sessionId": SESSION, "currentModelId": "model-a", "failReason": "overloaded" });
-        let acp = write_fake_acp(&w, &acp_turns(&w, &json!([fail, idle, idle])));
+        let mut next = idle.clone();
+        if let Some(path) = gate {
+            next["holdSocket"] = json!(path);
+        }
+        let acp = write_fake_acp(&w, &acp_turns(&w, &json!([fail, next, idle])));
         let fifos = (w.dir.join("enter.fifo"), w.dir.join("release.fifo"));
         mkfifo(&fifos.0);
         mkfifo(&fifos.1);
