@@ -119,6 +119,16 @@
           "step": { "$ref": "#/$defs/nonEmptyString" },
           "to": { "$ref": "#/$defs/nonEmptyString" },
           "blockedByBound": { "type": "boolean" },
+          "bound": {
+            "description": "Usage when this step's own bound blocks it. A pending bound elsewhere can also block a step.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["used", "limit"],
+            "properties": {
+              "used": { "type": "integer", "minimum": 0 },
+              "limit": { "type": "integer", "minimum": 0 }
+            }
+          },
           "needs": {
             "type": "array",
             "items": {
@@ -129,6 +139,7 @@
                 "kind": { "$ref": "#/$defs/nonEmptyString" },
                 "detail": { "type": "string" },
                 "status": { "enum": ["met", "pending", "failed", "blocked"] },
+                "guide": { "type": "string" },
                 "advisory": { "type": "boolean" }
               }
             }

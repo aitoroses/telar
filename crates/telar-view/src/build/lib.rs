@@ -1,8 +1,8 @@
 use super::cancelled::cancelled;
 use super::status::{format_missing_need_scoped, missing_need_reason};
 use crate::doc::{
-    CaseDoc, CaseStatusDoc, Child, CostDoc, Link, NextNeedDoc, NextStepDoc, Repeat, SpecDoc,
-    SpecMove, StateTime, StoryDoc, StoryEvent, ViewDoc, Waiting,
+    CaseDoc, CaseStatusDoc, Child, CostDoc, Link, NextStepDoc, Repeat, SpecDoc, SpecMove,
+    StateTime, StoryDoc, StoryEvent, ViewDoc, Waiting,
 };
 use core::iter;
 use jiff::Timestamp;
@@ -355,7 +355,7 @@ pub fn case_with_data(inputs: &CaseInputs, mode: DataMode) -> CaseDoc {
         title_source,
         status: inputs.status.clone(),
         waiting_on: waiting(inputs, &state_since),
-        next_steps: next_steps(&inputs.next_steps),
+        next_steps: inputs.next_steps.iter().map(NextStepDoc::from).collect(),
         cost: inputs.cost.clone().unwrap_or_else(|| {
             cost_map(&inputs.trail, &inputs.seats)
                 .remove(snap.id())
@@ -373,27 +373,6 @@ pub fn case_with_data(inputs: &CaseInputs, mode: DataMode) -> CaseDoc {
         state_since,
         time,
     }
-}
-
-fn next_steps(steps: &[NextStep]) -> Vec<NextStepDoc> {
-    steps
-        .iter()
-        .map(|s| NextStepDoc {
-            step: s.step.as_str().to_owned(),
-            to: s.to.as_str().to_owned(),
-            blocked_by_bound: s.blocked_by_bound,
-            needs: s
-                .needs
-                .iter()
-                .map(|n| NextNeedDoc {
-                    kind: n.kind.to_owned(),
-                    detail: n.detail.clone(),
-                    status: n.status.as_str().to_owned(),
-                    advisory: n.advisory,
-                })
-                .collect(),
-        })
-        .collect()
 }
 
 type CostAcc = (usize, usize, usize, f64);

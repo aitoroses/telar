@@ -1,12 +1,13 @@
 use super::computed::eval_std_computed;
 use super::effects::step_open_child_blocked;
 use super::needs::{PeerEval, slot_occupancy};
-use super::steps::step_bound_blocked;
+use super::refusal::render_need_guide;
+use super::steps::blocked_bound;
 use super::table_apply::{any_need_already_met, need_ruled_out, resolve_args};
 use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, Seams};
 use crate::protocol::{
     ArgValue, CaseId, CasesHash, CasesSpec, CheckId, ChildrenCondition, FinalStateName, NeedSpec,
-    ProtocolName, ProtocolSpec, RoleName, SlotName, StateName, StepName,
+    ProtocolName, ProtocolSpec, RoleName, SlotName, StateName, StepName, StepSpec,
 };
 use std::collections::BTreeMap;
 
@@ -36,6 +37,7 @@ pub struct NextNeed {
     pub detail: String,
     pub status: NeedStatus,
     pub advisory: bool,
+    pub guide: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +45,14 @@ pub struct NextStep {
     pub step: StepName,
     pub to: StateName,
     pub blocked_by_bound: bool,
+    pub bound: Option<BoundUsage>,
     pub needs: Vec<NextNeed>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct BoundUsage {
+    pub used: u64,
+    pub limit: u64,
 }
 
 struct StepCtx<'a> {
@@ -95,18 +104,36 @@ pub(super) fn compute_next_steps(
                 computed: &computed,
             };
             let mut eval = PeerEval::Check(validators, &mut *evaluators);
+            let bound = blocked_bound(rec, step);
             NextStep {
                 step: step.name.clone(),
                 to: step.to.clone(),
-                blocked_by_bound: rec.pending_bound.is_some() || step_bound_blocked(rec, step),
+                blocked_by_bound: rec.pending_bound.is_some() || bound.is_some(),
+                bound,
                 needs: step
                     .needs
                     .iter()
-                    .map(|n| next_need(&ctx, n, &mut eval))
+                    .enumerate()
+                    .map(|(i, n)| explained_need(&ctx, step, i, n, &mut eval))
                     .collect(),
             }
         })
         .collect()
+}
+
+fn explained_need(
+    ctx: &StepCtx<'_>,
+    step: &StepSpec,
+    index: usize,
+    need: &NeedSpec,
+    eval: &mut PeerEval<'_>,
+) -> NextNeed {
+    let mut row = next_need(ctx, need, eval);
+    if row.status != NeedStatus::Met && !row.advisory && step.need_guide(&[index]).is_some() {
+        let snap = &ctx.rec.snapshot;
+        row.guide = render_need_guide(ctx.spec, step, &[index], need, (snap.id(), snap.data()));
+    }
+    row
 }
 
 fn next_need(ctx: &StepCtx<'_>, need: &NeedSpec, eval: &mut PeerEval<'_>) -> NextNeed {
@@ -115,6 +142,7 @@ fn next_need(ctx: &StepCtx<'_>, need: &NeedSpec, eval: &mut PeerEval<'_>) -> Nex
         detail,
         status,
         advisory: false,
+        guide: None,
     };
     match need {
         NeedSpec::Check {
@@ -246,6 +274,7 @@ fn next_state_need(ctx: &StepCtx<'_>, need: &NeedSpec, eval: &mut PeerEval<'_>) 
         detail,
         status,
         advisory: false,
+        guide: None,
     }
 }
 
@@ -279,6 +308,7 @@ fn next_check_need(
         detail: format!("{} {want}", check.as_str()),
         status,
         advisory,
+        guide: None,
     }
 }
 
@@ -352,6 +382,7 @@ fn next_any_need(ctx: &StepCtx<'_>, of: &[NeedSpec], eval: &mut PeerEval<'_>) ->
         detail,
         status,
         advisory: false,
+        guide: None,
     }
 }
 
@@ -378,6 +409,7 @@ mod tests {
             detail: String::from("c ok"),
             status,
             advisory: false,
+            guide: None,
         };
         assert_eq!(
             aggregate_any_status(&[mk(NeedStatus::Failed), mk(NeedStatus::Blocked)]),

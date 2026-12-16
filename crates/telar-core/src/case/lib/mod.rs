@@ -55,7 +55,7 @@ pub use self::engine_errors::{
 };
 pub use self::inbox::{SeatDelivery, SeatMessage, seat_is_actionable};
 pub use self::moves::{CaseMove, MovePlan, MoveProblem, PinnedCase, UpcastProblem};
-pub use self::next_steps::{NeedStatus, NextNeed, NextStep};
+pub use self::next_steps::{BoundUsage, NeedStatus, NextNeed, NextStep};
 pub use self::optional_steps::OptionalStep;
 pub use self::progress::{CaseProgress, MissingNeed, UnreadCaseMessage};
 pub use self::projection::{

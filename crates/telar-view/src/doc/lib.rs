@@ -2,6 +2,7 @@ use super::view::ViewDoc;
 use serde::Serialize;
 use serde_json::{Number, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use telar_core::case::{BoundUsage, NextStep};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -131,6 +132,8 @@ pub struct NextStepDoc {
     pub step: String,
     pub to: String,
     pub blocked_by_bound: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound: Option<BoundUsage>,
     pub needs: Vec<NextNeedDoc>,
 }
 
@@ -141,6 +144,30 @@ pub struct NextNeedDoc {
     pub status: String,
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub advisory: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guide: Option<String>,
+}
+
+impl From<&NextStep> for NextStepDoc {
+    fn from(step: &NextStep) -> Self {
+        Self {
+            step: step.step.as_str().to_owned(),
+            to: step.to.as_str().to_owned(),
+            blocked_by_bound: step.blocked_by_bound,
+            bound: step.bound,
+            needs: step
+                .needs
+                .iter()
+                .map(|n| NextNeedDoc {
+                    kind: n.kind.to_owned(),
+                    detail: n.detail.clone(),
+                    status: n.status.as_str().to_owned(),
+                    advisory: n.advisory,
+                    guide: n.guide.clone(),
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

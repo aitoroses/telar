@@ -826,16 +826,21 @@ fn verify_first_message_step(
 }
 
 pub(super) fn step_bound_blocked(rec: &CaseRecord, step: &StepSpec) -> bool {
-    let Some(key) = step.bound_key() else {
-        return false;
-    };
+    blocked_bound(rec, step).is_some()
+}
+
+pub(super) fn blocked_bound(rec: &CaseRecord, step: &StepSpec) -> Option<super::BoundUsage> {
+    let key = step.bound_key()?;
     let count = rec.bound_counts.get(&key).copied().unwrap_or(0);
     let max = rec
         .effective_bounds
         .get(&key)
         .copied()
         .map_or(0, BoundLimit::get);
-    rec.locked_bounds.contains(&key) || count >= max
+    (rec.locked_bounds.contains(&key) || count >= max).then_some(super::BoundUsage {
+        used: count,
+        limit: max,
+    })
 }
 
 fn verify_step_preconditions<'a>(

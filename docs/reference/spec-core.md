@@ -294,6 +294,8 @@ withGuide satisfies (need: Need, g: Guide) => Need;
 
 Returns a frozen shallow copy of `need` with `guide` set to `g.template`, for attaching a [`guide`](#guide) to composed needs such as [`anyOf`](#anyof) or [`checkFailed`](#checkfailed). Invalid placeholders fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Need](../learn/02-protocols-and-needs.md#need).
 
+`telar case` displays an explicit need guide while that required condition is unmet. Attach the guide to the whole `anyOf` to explain the alternatives together. A satisfied or advisory need contributes no guide to `nextSteps`.
+
 ### `answer`
 
 ```ts

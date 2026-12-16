@@ -105,7 +105,7 @@ mod tests {
                 .insert(String::from("advisory"), Value::Bool(true));
         }
         let mut needs = vec![
-            json!({"kind": "check", "check": "ci.green", "args": {"version": {"$field": "version"}}}),
+            json!({"kind": "check", "check": "ci.green", "guide": "Check {{version}}", "args": {"version": {"$field": "version"}}}),
         ];
         if matches!(shape, NeedsShape::WithAnswer) {
             needs.push(json!({"kind": "answer", "roles": ["lead"], "shape": "empty"}));
@@ -218,6 +218,7 @@ mod tests {
         assert_eq!(eng.awaited_checks(), Vec::new());
         assert!(eng.next_steps(&cid)[0].needs[0].advisory);
         assert_eq!(eng.next_steps(&cid)[0].needs[0].status, NeedStatus::Failed);
+        assert!(eng.next_steps(&cid)[0].needs[0].guide.is_none());
 
         answer_empty(&mut eng, &cid, &seat).unwrap();
         assert_eq!(eng.snapshot(&cid).unwrap().phase(), CasePhase::Closed);
