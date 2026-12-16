@@ -1,4 +1,5 @@
-check: fmt-check lint test hygiene
+check:
+    bash scripts/check.sh --local fmt-check lint test hygiene
 
 fmt:
     cargo fmt --all
@@ -11,21 +12,11 @@ fmt-check:
 lint:
     #!/usr/bin/env bash
     set -euo pipefail
-    tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' EXIT
+    source scripts/parallel.sh
     base=""
     if git rev-parse --verify --quiet "${TELAR_MAIN:-origin/main}" >/dev/null 2>&1; then
         base="$(git merge-base HEAD "${TELAR_MAIN:-origin/main}")"
     fi
-    pids=()
-    labels=()
-    run_bg() {
-        local idx="$(( ${#pids[@]} + 1 ))"
-        labels+=("$1")
-        shift
-        "$@" >"$tmp/$idx.out" 2>"$tmp/$idx.err" &
-        pids+=("$!")
-    }
     darwin_env=(CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/darwin-check")
     if [ -n "${TELAR_SEAT:-}" ]; then
         target="$(scripts/check-cargo-output.sh 'just lint')"
@@ -46,20 +37,7 @@ lint:
     fi
     run_bg "ts-typecheck" pnpm --dir packages/telar typecheck
     run_bg "ts-lint" pnpm --dir packages/telar lint
-    failed=0
-    for idx in "${!pids[@]}"; do
-        n=$((idx + 1))
-        if ! wait "${pids[$idx]}"; then
-            echo "lint: ${labels[$idx]} failed:" >&2
-            cat "$tmp/$n.out" >&2
-            cat "$tmp/$n.err" >&2
-            failed=1
-        else
-            cat "$tmp/$n.out"
-            cat "$tmp/$n.err" >&2
-        fi
-    done
-    exit "$failed"
+    wait_all
 
 # Explore uses TELAR_EXPLORE_WORKERS (default min(4, cores)) and one of TELAR_EXPLORE_SLOTS (default 2) locks ${TMPDIR:-/tmp}/telar-explore.lock.N.
 # Runs affected crates, their dependents and documentation consumers. Unknown inputs and --all select the full suite.
@@ -161,17 +139,8 @@ watch:
 hygiene:
     #!/usr/bin/env bash
     set -euo pipefail
-    tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' EXIT
-    pids=()
-    labels=()
-    run_bg() {
-        local idx="$(( ${#pids[@]} + 1 ))"
-        labels+=("$1")
-        shift
-        "$@" >"$tmp/$idx.out" 2>"$tmp/$idx.err" &
-        pids+=("$!")
-    }
+    source scripts/parallel.sh
+    run_bg "check-feedback" bash scripts/check-test.sh
     run_bg "typos" typos
     run_bg "taplo" taplo check
     run_bg "actionlint" actionlint
@@ -180,20 +149,7 @@ hygiene:
     run_bg "adr-status" awk -f scripts/adr-status.awk docs/adr/*.md
     run_bg "just-recipes" scripts/just-recipes.sh "{{justfile()}}"
     run_bg "docs-check" pnpm --dir packages/telar docs:check
-    failed=0
-    for idx in "${!pids[@]}"; do
-        n=$((idx + 1))
-        if ! wait "${pids[$idx]}"; then
-            echo "hygiene: ${labels[$idx]} failed:" >&2
-            cat "$tmp/$n.out" >&2
-            cat "$tmp/$n.err" >&2
-            failed=1
-        else
-            cat "$tmp/$n.out"
-            cat "$tmp/$n.err" >&2
-        fi
-    done
-    exit "$failed"
+    wait_all
 
 map:
     #!/usr/bin/env bash

@@ -9,10 +9,23 @@ threads-required = "num-test-threads"
 filter = "test(powers_cannot_be_constructed_without_a_grant)"
 threads-required = "num-test-threads"
 
+[test-groups]
+native-hosts = { max-threads = 4 }
+
 [[profile.default.overrides]]
 platform = 'cfg(target_os = "macos")'
-filter = 'test(watch_links_completion::) | test(recovery_r2::real_start::) | test(host_loop_exposes_refusal_report)'
+filter = 'package(=telar-cli)'
+test-group = 'native-hosts'
+
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = '''
+  test(watch) | test(recovery_r2::real_start::) | test(recovery_r3::)
+  | test(host_loop_exposes_refusal_report) | test(acp_turns::)
+  | (binary(=suite) & package(=telar-cli) & test(/^(acp_live|attach|conversation)/))
+'''
 priority = 99
+threads-required = "num-test-threads"
 
 [profile.formal]
 slow-timeout = { period = "60s" }

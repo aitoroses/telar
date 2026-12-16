@@ -83,7 +83,7 @@ jobs:
           TMPDIR="$RUNNER_TEMP/telar/telar/seat-roots/s-000000/a-path-deeper-than-a-runtime-seat-root-so-socket-paths-overflow/tmp"
           mkdir -p "$TMPDIR" "$GITHUB_WORKSPACE/target/darwin-check"
           export TMPDIR
-          TELAR_EXPLORE_WORKERS="$(nproc)" just ${{ matrix.recipe }} ${ALL:+--all}
+          TELAR_EXPLORE_WORKERS="$(nproc)" bash scripts/check.sh ${{ matrix.recipe }} ${ALL:+--all}
         env:
           ALL: ${{ matrix.recipe == 'test' && github.event_name != 'pull_request' && 'true' || '' }}
           TELAR_CHECK_DARWIN: ${{ matrix.recipe == 'lint' && '1' || '' }}
