@@ -501,6 +501,7 @@ impl ValidateCursor {
         &'a mut self,
         frame: &'a WireFrame,
         max_bytes: usize,
+        budget: &mut TurnBudget,
     ) -> Option<(&'a str, bool)> {
         if max_bytes == 0 {
             return None;
@@ -522,7 +523,11 @@ impl ValidateCursor {
         {
             return self.next_plain_text_chunk(frame, text, plain);
         }
-        self.fill_validate_batch(frame, fast_min)
+        let cap = ESC_VALIDATE_CAP.min(max_bytes / 2);
+        let reservation = budget.reserve_encode(cap)?;
+        let result = self.fill_validate_batch(frame, cap)?;
+        budget.settle_encode(reservation, result.0.len(), SettleMode::Exact);
+        Some(result)
     }
 
     fn next_plain_text_chunk<'a>(
@@ -548,10 +553,7 @@ impl ValidateCursor {
         cap: usize,
     ) -> Option<(&'a str, bool)> {
         self.esc_buf.clear();
-        if self.esc_buf.capacity() < cap {
-            self.esc_buf
-                .reserve(cap.saturating_sub(self.esc_buf.capacity()));
-        }
+        self.esc_buf.reserve_exact(cap);
         while self.esc_buf.len() < cap {
             self.skip_empty_chunks(frame);
             let Some(chunk) = frame.chunks.get(self.seg_idx) else {

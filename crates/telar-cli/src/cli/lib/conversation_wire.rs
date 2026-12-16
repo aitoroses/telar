@@ -403,7 +403,7 @@ impl Decoder {
         let dir = job.direction.as_str();
         let fixed = status_overhead(b, dir);
         let room = budget.encode_rem().saturating_sub(fixed);
-        let Some((chunk, done)) = job.cursor.next_chunk(&job.frame, room) else {
+        let Some((chunk, done)) = job.cursor.next_chunk(&job.frame, room, budget) else {
             return ValidateStep::Pending;
         };
         let take = chunk.len();
