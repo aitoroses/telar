@@ -1628,20 +1628,6 @@ fn build_seat_turn(ctx: &SeatPassCtx<'_>, digest: String) -> Result<Option<Turn>
     ))
 }
 
-fn refresh_seat_work(ctx: &mut SeatPassCtx<'_>) -> Result<(), String> {
-    let seat_id = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
-    let debts = ctx.trail.engine.seat_debts(&seat_id);
-    let messages = ctx.trail.engine.seat_messages(&seat_id);
-    let built = build_seat_work(&ctx.trail.engine, seat_id.as_str(), &debts, &messages);
-    ctx.seat.work = built.work;
-    ctx.seat.cases = built.cases;
-    ctx.seat.work_cases = built.work_cases;
-    ctx.seat.debt_lines = built.debt_lines;
-    ctx.seat.unread_lines = built.unread_lines;
-    ctx.seat.wake_debts = built.wake_debts;
-    Ok(())
-}
-
 fn end_polled_seat(
     ctx: &mut SeatPassCtx<'_>,
     ref_id: &str,
@@ -1667,7 +1653,7 @@ fn sync_and_refresh_seat(ctx: &mut SeatPassCtx<'_>) -> Result<bool, String> {
     if !active {
         return Ok(false);
     }
-    refresh_seat_work(ctx)?;
+    turn_pass::refresh_seat_work(ctx)?;
     Ok(true)
 }
 
@@ -3466,12 +3452,13 @@ fn collect_unread_work(
     engine: &Engine<SqliteTrailStore, ManualClock>,
     seat: &str,
     messages: &[SeatMessage],
+    holds: &BTreeMap<String, String>,
     (cases, active_cases): (&mut BTreeSet<CaseId>, &mut BTreeSet<CaseId>),
 ) -> (Vec<ExactJson>, Vec<UnreadLine>) {
     let mut unread_items = Vec::new();
     let mut unread_lines = Vec::new();
     for msg in messages {
-        if !msg.is_actionable_unread() {
+        if holds.contains_key(msg.case_id.as_str()) || !msg.is_actionable_unread() {
             continue;
         }
         if let SeatDelivery::Delivered { rendered, .. } = &msg.delivery {
@@ -3491,12 +3478,13 @@ pub(super) fn build_seat_work(
     seat: &str,
     debts: &[OpenDebt],
     messages: &[SeatMessage],
+    holds: &BTreeMap<String, String>,
 ) -> BuiltSeatWork {
     let (mut debt_items, mut debt_lines) = (Vec::new(), Vec::new());
     let (mut standing_debts, mut wake_debts) = (Vec::new(), Vec::new());
     let (mut cases, mut active_cases) = (BTreeSet::new(), BTreeSet::new());
     for debt in debts {
-        if !debt.is_waiting() {
+        if holds.contains_key(debt.case_id().as_str()) || !debt.is_waiting() {
             continue;
         }
         cases.insert(debt.case_id().clone());
@@ -3510,8 +3498,13 @@ pub(super) fn build_seat_work(
         debt_lines.push(describe_debt(debt));
         wake_debts.push(wake_debt_json(debt));
     }
-    let (mut unread_items, mut unread_lines) =
-        collect_unread_work(engine, seat, messages, (&mut cases, &mut active_cases));
+    let (mut unread_items, mut unread_lines) = collect_unread_work(
+        engine,
+        seat,
+        messages,
+        holds,
+        (&mut cases, &mut active_cases),
+    );
     let standing_only = !debt_items.is_empty()
         && unread_items.is_empty()
         && standing_debts.len() == debt_items.len();

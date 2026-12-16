@@ -1,6 +1,7 @@
 use super::actions::execute_pending_actions;
 use super::case_moves::adopt_and_move_for_host;
-use super::config::{HostConfig, SeatingMode, parse_host_config_from_value};
+pub(super) use super::config::is_manual_role;
+use super::config::{HostConfig, parse_host_config_from_value};
 use super::configuration::admit_config_for_host;
 use super::context::refuse_seat_host;
 use super::conversation_host::ConversationLink;
@@ -839,14 +840,6 @@ fn resolve_seat_keys(engine: &TrailEngine) -> (SeatRequests, BTreeMap<String, Er
     (to_bind, errors)
 }
 
-pub(super) fn is_manual_role(config: &HostConfig, role: &str) -> bool {
-    config
-        .seating
-        .roles
-        .get(role)
-        .is_some_and(|r| r.mode == SeatingMode::Manual)
-}
-
 fn required_labels(debt: &OpenDebt) -> SeatLabels {
     let mut labels = SeatLabels::new();
     if let Some(req) = debt.seat_label()
@@ -900,7 +893,13 @@ fn collect_active_seat_info(
         }
         let debts = engine.seat_debts(seat_id);
         let messages = engine.seat_messages(seat_id);
-        let built = build_seat_work(engine, seat_id.as_str(), &debts, &messages);
+        let built = build_seat_work(
+            engine,
+            seat_id.as_str(),
+            &debts,
+            &messages,
+            &BTreeMap::new(),
+        );
         out.push(ActiveSeatInfo {
             id: seat_id.as_str().to_owned(),
             role: record.role().as_str().to_owned(),

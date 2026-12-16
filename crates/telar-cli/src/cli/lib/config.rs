@@ -140,6 +140,7 @@ pub(super) struct SharedCacheConfig {
 
 #[derive(Debug, Clone)]
 pub(super) struct HostConfig {
+    pub turn_admission: super::turn_admission::TurnAdmission,
     pub name: String,
     pub checkout_dir: PathBuf,
     pub profile_config: Option<Value>,
@@ -190,7 +191,12 @@ fn parse_host_config(
     let poll_interval_ms = parse_poll_ms(raw.get("pollIntervalMs"))?;
     let disk_budget_bytes = parse_disk_budget_bytes(raw.get("diskBudgetBytes"))?;
     let shared_caches = parse_shared_caches(raw.get("sharedCaches"))?;
+    let sql = raw
+        .get("turnHoldsSql")
+        .map(|_| req_str(raw, "turnHoldsSql"))
+        .transpose()?;
     Ok(HostConfig {
+        turn_admission: super::turn_admission::TurnAdmission::new(sql),
         name,
         checkout_dir,
         profile_config: seating
@@ -633,4 +639,12 @@ fn opt_str_list(raw: Option<&ExactJson>) -> Result<Vec<String>, String> {
                 .ok_or_else(|| String::from("INVALID_CONFIG: expected string item in array"))
         })
         .collect()
+}
+
+pub(super) fn is_manual_role(config: &HostConfig, role: &str) -> bool {
+    config
+        .seating
+        .roles
+        .get(role)
+        .is_some_and(|r| r.mode == SeatingMode::Manual)
 }

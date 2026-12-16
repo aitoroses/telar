@@ -85,6 +85,9 @@ fn pass_routed_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     if unrouted && recover_dispatched_turn(ctx)?.is_none() {
         return Ok(());
     }
+    if ctx.config.turn_admission.enabled() {
+        refresh_seat_work(ctx)?;
+    }
     pass_seat(ctx)
 }
 
@@ -299,6 +302,11 @@ pub(in super::super) fn run_seat_turn_pass(
     let mut collected = BTreeSet::new();
     let pool = (&mut *turns, &mut collected);
     let mut pass_err = collect_turns(&env, (&mut *trail, &mut *err), pool, &mut pending_notices);
+    if matches!(pass_err, Ok(None)) {
+        config
+            .turn_admission
+            .holds(&trail.engine, home, clock.now_utc_ms().as_i64())?;
+    }
     for seat in seats {
         if !matches!(pass_err, Ok(None)) {
             break;
@@ -462,4 +470,29 @@ pub(super) fn relaunch(
 ) -> Result<Relaunch, String> {
     let mark = (format!("turn:{completed_turns}"), ctx.clock.now_utc_ms());
     relaunch_wake(launch, &ctx.seat.work, mark).map_err(|e| format!("HOST_ERROR: {e}"))
+}
+
+pub(super) fn refresh_seat_work(ctx: &mut SeatPassCtx<'_>) -> Result<(), String> {
+    let seat_id = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    let debts = ctx.trail.engine.seat_debts(&seat_id);
+    let messages = ctx.trail.engine.seat_messages(&seat_id);
+    let holds = ctx.config.turn_admission.holds(
+        &ctx.trail.engine,
+        ctx.home,
+        ctx.clock.now_utc_ms().as_i64(),
+    )?;
+    let built = super::build_seat_work(
+        &ctx.trail.engine,
+        seat_id.as_str(),
+        &debts,
+        &messages,
+        &holds,
+    );
+    ctx.seat.work = built.work;
+    ctx.seat.cases = built.cases;
+    ctx.seat.work_cases = built.work_cases;
+    ctx.seat.debt_lines = built.debt_lines;
+    ctx.seat.unread_lines = built.unread_lines;
+    ctx.seat.wake_debts = built.wake_debts;
+    Ok(())
 }
