@@ -507,6 +507,17 @@ impl Client {
         }
     }
 
+    pub(super) fn expected_ack_request(&self) -> Option<RequestId> {
+        match &self.phase {
+            ClientPhase::AwaitAck { request, .. } => Some(request.clone()),
+            ClientPhase::Unregistered
+            | ClientPhase::PendingRoute { .. }
+            | ClientPhase::Paging { .. }
+            | ClientPhase::VerifyingAck { .. }
+            | ClientPhase::Ready { .. } => None,
+        }
+    }
+
     pub(super) const fn is_registered(&self) -> bool {
         !matches!(self.phase, ClientPhase::Unregistered)
     }
@@ -962,15 +973,6 @@ pub(super) fn apply_overflow_seats(
             let _ = ep.flush_control(&mut peer);
             ep.peers.insert(id, peer);
         }
-    }
-}
-
-pub(super) fn read_peer(peer: &mut Peer, now: i64) -> usize {
-    let open = !matches!(peer.stage, Stage::Closing);
-    if open && peer.lines.buffered() <= peer.max_line() {
-        peer.read(now)
-    } else {
-        0
     }
 }
 

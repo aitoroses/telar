@@ -368,10 +368,15 @@ impl Peer {
     }
 
     pub(super) fn read(&mut self, now: i64) -> usize {
+        self.read_up_to(READ_BUDGET, now)
+    }
+
+    pub(super) fn read_up_to(&mut self, max_bytes: usize, now: i64) -> usize {
+        let limit = max_bytes.min(READ_BUDGET);
         let mut total = 0_usize;
         let mut chunk = [0_u8; 8192];
-        while total < READ_BUDGET && !self.dead {
-            let want = chunk.len().min(READ_BUDGET.saturating_sub(total));
+        while total < limit && !self.dead {
+            let want = chunk.len().min(limit.saturating_sub(total));
             let Some(buf) = chunk.get_mut(..want) else {
                 break;
             };

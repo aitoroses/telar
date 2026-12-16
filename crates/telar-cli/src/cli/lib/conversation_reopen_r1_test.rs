@@ -3,7 +3,7 @@
 mod alloc_tests;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::attach_transcript::Transcript;
     use super::super::conversation_allocation_test as allocation_counter;
     use super::super::conversation_auth::Binding;
@@ -31,24 +31,24 @@ mod tests {
     use telar_core::world::{ManualClock, TimestampMs};
     use telar_scratch::{Scratch, scratch, socket_dir};
 
-    pub(super) const SEAT1: &str = "s-000001";
+    pub(in super::super) const SEAT1: &str = "s-000001";
     const WARMUP: &str = "s-warmup";
     const CHAT: &str = "acme/surface/chat/1";
 
     type RegisterResult = (Vec<Value>, Option<Value>, Option<Value>);
 
-    pub(super) struct EndpointFixture {
+    pub(in super::super) struct EndpointFixture {
         _root: Scratch,
         _sock: Scratch,
-        pub(super) ep: ConversationEndpoint,
-        pub(super) clock: ManualClock,
-        pub(super) hist: Arc<Mutex<NativeHistory>>,
-        pub(super) creds: PathBuf,
-        pub(super) cwd: String,
-        pub(super) f1: PathBuf,
+        pub(in super::super) ep: ConversationEndpoint,
+        pub(in super::super) clock: ManualClock,
+        pub(in super::super) hist: Arc<Mutex<NativeHistory>>,
+        pub(in super::super) creds: PathBuf,
+        pub(in super::super) cwd: String,
+        pub(in super::super) f1: PathBuf,
     }
 
-    pub(super) fn append_str(path: &Path, data: &str) {
+    pub(in super::super) fn append_str(path: &Path, data: &str) {
         let mut f = OpenOptions::new().append(true).open(path).unwrap();
         f.write_all(data.as_bytes()).unwrap();
         f.flush().unwrap();
@@ -82,7 +82,7 @@ mod tests {
         format!("{root}\n")
     }
 
-    pub(super) fn open_fixture(label: &str, initial: &str) -> EndpointFixture {
+    pub(in super::super) fn open_fixture(label: &str, initial: &str) -> EndpointFixture {
         let (root, sock) = (scratch(label).unwrap(), socket_dir(label).unwrap());
         let (routes, creds) = install_acp_routes(&root);
         let dir = root.join("tr");
@@ -222,7 +222,7 @@ mod tests {
         (out, None)
     }
 
-    pub(super) fn seat1_binding() -> Binding {
+    pub(in super::super) fn seat1_binding() -> Binding {
         Binding {
             instance: "acme".into(),
             surface: CHAT.into(),

@@ -3,6 +3,7 @@ use crate::fd_exclusive;
 #[cfg(test)]
 use crate::fd_exclusive_test::window_open;
 use crate::process::Monotonic;
+use core::mem;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags, open};
 use rustix::io::{Errno, FdFlags, fcntl_setfd, ioctl_fionbio};
@@ -33,6 +34,23 @@ pub enum LineError {
 
 const LINE_CHUNK_CAP: usize = 8_192;
 pub type LineChunks = Vec<Vec<u8>>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LinePiece {
+    Empty,
+    Partial(Vec<u8>),
+    Final(Vec<u8>),
+    InvalidUtf8,
+}
+
+#[derive(Clone, Copy)]
+enum FrontPiece {
+    Empty,
+    InvalidUtf8,
+    Final(usize),
+    Partial(usize),
+    PullBoundary,
+}
 
 #[derive(Debug, Default)]
 pub struct Lines {
@@ -83,7 +101,7 @@ fn valid_chunked_utf8(chunks: &[Vec<u8>]) -> bool {
 }
 
 impl Lines {
-    pub fn feed(&mut self, bytes: &[u8], now_ms: i64) {
+    pub fn feed(&mut self, mut bytes: &[u8], now_ms: i64) {
         if bytes.is_empty() {
             return;
         }
@@ -91,8 +109,22 @@ impl Lines {
             self.since_ms = Some(now_ms);
         }
         self.buffered = self.buffered.saturating_add(bytes.len());
-        for part in bytes.chunks(LINE_CHUNK_CAP) {
-            self.chunks.push_back(part.to_vec());
+        while !bytes.is_empty() {
+            if let Some(back) = self.chunks.back_mut()
+                && back.len() < LINE_CHUNK_CAP
+            {
+                let take = LINE_CHUNK_CAP.saturating_sub(back.len()).min(bytes.len());
+                let (head, rest) = bytes.split_at(take);
+                back.extend_from_slice(head);
+                bytes = rest;
+                continue;
+            }
+            let take = LINE_CHUNK_CAP.min(bytes.len());
+            let (head, rest) = bytes.split_at(take);
+            let mut page = Vec::with_capacity(LINE_CHUNK_CAP);
+            page.extend_from_slice(head);
+            self.chunks.push_back(page);
+            bytes = rest;
         }
     }
 
@@ -107,6 +139,101 @@ impl Lines {
         None
     }
 
+    fn take_prefix_bytes(&mut self, take: usize, consume: usize, now_ms: i64) -> Vec<u8> {
+        let Some(mut front) = self.chunks.pop_front() else {
+            return Vec::new();
+        };
+        if consume < front.len() {
+            let tail = front.split_off(consume);
+            self.chunks.push_front(tail);
+        }
+        front.truncate(take);
+        if self.chunks.is_empty() {
+            self.chunks = VecDeque::new();
+        }
+        self.buffered = self.buffered.saturating_sub(consume);
+        self.since_ms = (self.buffered > 0).then_some(now_ms);
+        front
+    }
+
+    fn pull_boundary_bytes(&mut self) -> bool {
+        if self.chunks.len() < 2 {
+            return false;
+        }
+        let Some(mut first) = self.chunks.pop_front() else {
+            return false;
+        };
+        let Some(mut second) = self.chunks.pop_front() else {
+            self.chunks.push_front(first);
+            return false;
+        };
+        let need = 4_usize.saturating_sub(first.len()).min(second.len());
+        let tail = second.split_off(need);
+        first.extend_from_slice(&second);
+        if !tail.is_empty() {
+            self.chunks.push_front(tail);
+        }
+        self.chunks.push_front(first);
+        true
+    }
+
+    fn classify_front(&self, max_bytes: usize) -> FrontPiece {
+        let Some(front) = self.chunks.front() else {
+            return FrontPiece::Empty;
+        };
+        let cap = max_bytes.min(front.len());
+        if let Some(lf) = front
+            .get(..cap)
+            .and_then(|s| s.iter().position(|b| *b == b'\n'))
+        {
+            let slice = front.get(..lf).unwrap_or_default();
+            return if str::from_utf8(slice).is_err() {
+                FrontPiece::InvalidUtf8
+            } else {
+                FrontPiece::Final(lf)
+            };
+        }
+        if front.get(cap) == Some(&b'\n') && cap < max_bytes {
+            let slice = front.get(..cap).unwrap_or_default();
+            return if str::from_utf8(slice).is_err() {
+                FrontPiece::InvalidUtf8
+            } else {
+                FrontPiece::Final(cap)
+            };
+        }
+        let slice = front.get(..cap).unwrap_or_default();
+        match str::from_utf8(slice) {
+            Ok(_) => FrontPiece::Partial(cap),
+            Err(e) if e.valid_up_to() > 0 => FrontPiece::Partial(e.valid_up_to()),
+            Err(e) if e.error_len().is_some() => FrontPiece::InvalidUtf8,
+            Err(_) if cap < 4 => FrontPiece::PullBoundary,
+            Err(_) => FrontPiece::Empty,
+        }
+    }
+
+    pub fn take_utf8_piece(&mut self, max_bytes: usize, now_ms: i64) -> LinePiece {
+        if max_bytes == 0 || self.chunks.is_empty() {
+            return LinePiece::Empty;
+        }
+        loop {
+            match self.classify_front(max_bytes) {
+                FrontPiece::InvalidUtf8 => return LinePiece::InvalidUtf8,
+                FrontPiece::Final(lf) => {
+                    return LinePiece::Final(self.take_prefix_bytes(
+                        lf,
+                        lf.saturating_add(1),
+                        now_ms,
+                    ));
+                }
+                FrontPiece::Partial(n) => {
+                    return LinePiece::Partial(self.take_prefix_bytes(n, n, now_ms));
+                }
+                FrontPiece::PullBoundary if self.pull_boundary_bytes() => {}
+                FrontPiece::Empty | FrontPiece::PullBoundary => return LinePiece::Empty,
+            }
+        }
+    }
+
     pub fn next_line_chunks(
         &mut self,
         max: usize,
@@ -118,6 +245,34 @@ impl Lines {
         if at > max {
             return Some(Err(LineError::Oversized));
         }
+        let after = local_pos.saturating_add(1);
+        let whole = ci.saturating_add(1) == self.chunks.len()
+            && self.chunks.back().is_some_and(|c| after >= c.len());
+        let out = if whole {
+            self.take_whole_line(local_pos)
+        } else {
+            self.drain_line_chunks(ci, local_pos)
+        };
+        self.buffered = self.buffered.saturating_sub(at.saturating_add(1));
+        self.since_ms = (self.buffered > 0).then_some(now_ms);
+        if !valid_chunked_utf8(&out) {
+            return Some(Err(LineError::InvalidUtf8));
+        }
+        Some(Ok(out))
+    }
+
+    fn take_whole_line(&mut self, local_pos: usize) -> LineChunks {
+        let mut dq = mem::take(&mut self.chunks);
+        if let Some(last) = dq.back_mut() {
+            last.truncate(local_pos);
+        }
+        if dq.back().is_some_and(Vec::is_empty) {
+            drop(dq.pop_back());
+        }
+        Vec::from(dq)
+    }
+
+    fn drain_line_chunks(&mut self, ci: usize, local_pos: usize) -> LineChunks {
         let mut out = Vec::with_capacity(ci.saturating_add(1));
         for _ in 0..ci {
             if let Some(chunk) = self.chunks.pop_front()
@@ -137,12 +292,10 @@ impl Lines {
                 out.push(chunk);
             }
         }
-        self.buffered = self.buffered.saturating_sub(at.saturating_add(1));
-        self.since_ms = (self.buffered > 0).then_some(now_ms);
-        if !valid_chunked_utf8(&out) {
-            return Some(Err(LineError::InvalidUtf8));
+        if self.chunks.is_empty() {
+            self.chunks = VecDeque::new();
         }
-        Some(Ok(out))
+        out
     }
 
     pub fn next_line(&mut self, max: usize, now_ms: i64) -> Option<Result<String, LineError>> {

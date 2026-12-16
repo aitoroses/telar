@@ -19,6 +19,7 @@ use super::conversation_history_packed::{ITEM_NONE, PackedItem};
 use super::conversation_source_view::{
     EMPTY_SOURCE_POS, SourceErr, SourceView, decode_token_bounded,
 };
+use core::cmp::Ordering as CmpOrdering;
 #[cfg(test)]
 use core::sync::atomic::{AtomicBool, Ordering};
 use serde_json::Value;
@@ -196,17 +197,128 @@ pub(super) struct PackedAliasEntry {
     pub(super) val_handle: i32,
 }
 
+#[derive(Clone)]
+enum AliasPref {
+    Empty,
+    U,
+    Um,
+    M,
+    Other(Box<str>),
+}
+
+impl AliasPref {
+    fn from_str(s: &str) -> Self {
+        match s {
+            "" => Self::Empty,
+            "u" => Self::U,
+            "um" => Self::Um,
+            "m" => Self::M,
+            other => Self::Other(Box::from(other)),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Empty => "",
+            Self::U => "u",
+            Self::Um => "um",
+            Self::M => "m",
+            Self::Other(s) => s,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AliasRef {
+    prefix: AliasPref,
+    body: Arc<str>,
+}
+
+impl AliasRef {
+    fn new(prefix: &str, body: &Arc<str>) -> Self {
+        Self {
+            prefix: AliasPref::from_str(prefix),
+            body: Arc::clone(body),
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        let p = self.prefix.as_str();
+        if p.is_empty() {
+            self.body.len()
+        } else {
+            p.len().saturating_add(1).saturating_add(self.body.len())
+        }
+    }
+
+    fn write_into(&self, dst: &mut String) {
+        dst.clear();
+        let p = self.prefix.as_str();
+        if !p.is_empty() {
+            dst.push_str(p);
+            dst.push(':');
+        }
+        dst.push_str(&self.body);
+    }
+
+    fn eq_str(&self, other: &str) -> bool {
+        if self.byte_len() != other.len() {
+            return false;
+        }
+        let p = self.prefix.as_str();
+        if p.is_empty() {
+            return self.body.as_ref() == other;
+        }
+        other
+            .strip_prefix(p)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .is_some_and(|rest| rest == self.body.as_ref())
+    }
+
+    fn bytes(&self) -> impl Iterator<Item = u8> + '_ {
+        let p = self.prefix.as_str();
+        let sep: &[u8] = if p.is_empty() { b"" } else { b":" };
+        p.as_bytes()
+            .iter()
+            .chain(sep.iter())
+            .chain(self.body.as_bytes().iter())
+            .copied()
+    }
+}
+
+impl PartialEq for AliasRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.byte_len() == other.byte_len() && self.bytes().eq(other.bytes())
+    }
+}
+
+impl Eq for AliasRef {}
+
+impl PartialOrd for AliasRef {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AliasRef {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.bytes().cmp(other.bytes())
+    }
+}
+
 #[derive(Default)]
 struct Preflight {
     alias: usize,
     item: usize,
-    aliases: BTreeMap<String, String>,
+    aliases: BTreeMap<AliasRef, AliasRef>,
     counted: BTreeSet<Arc<str>>,
     bytes: usize,
 }
 impl Preflight {
-    fn add_alias(&mut self, k: String, v: String) {
-        self.bytes = self.bytes.saturating_add(k.len().saturating_add(v.len()));
+    fn add_alias(&mut self, k: AliasRef, v: AliasRef) {
+        self.bytes = self
+            .bytes
+            .saturating_add(k.byte_len().saturating_add(v.byte_len()));
         self.aliases.insert(k, v);
     }
 }
@@ -489,6 +601,7 @@ impl HistoryIndex {
                 added = added.saturating_add(k.len());
             }
         }
+        let mut key_scratch = String::new();
         while let Some(a) = delta.alias_delta.get(pre.alias) {
             let kb = pinned
                 .resolve(a.key_handle, str_pool)
@@ -496,20 +609,29 @@ impl HistoryIndex {
             let vb = pinned
                 .resolve(a.val_handle, str_pool)
                 .ok_or(SourceErr::Invalid)?;
-            let k = format_prefixed_str(&a.key_prefix, kb);
-            let v = format_prefixed_str(&a.val_prefix, vb);
-            if k.len() > MAX_KEY_BYTES || v.len() > MAX_KEY_BYTES {
+            let k = AliasRef::new(&a.key_prefix, kb);
+            let v = AliasRef::new(&a.val_prefix, vb);
+            if k.byte_len() > MAX_KEY_BYTES || v.byte_len() > MAX_KEY_BYTES {
                 return Err(SourceErr::Invalid);
             }
-            let existing = self.lookup_alias(view, &k)?;
-            match existing
-                .as_ref()
-                .map(|(value, _)| value)
-                .or_else(|| pre.aliases.get(&k))
-            {
-                Some(prior) if *prior != v => return Err(SourceErr::Invalid),
+            k.write_into(&mut key_scratch);
+            let existing = self.lookup_alias(view, &key_scratch)?;
+            match existing {
+                Some((prior, _)) if !v.eq_str(&prior) => return Err(SourceErr::Invalid),
                 Some(_) => {}
-                None => pre.add_alias(k, v),
+                None => match pre.aliases.get(&k) {
+                    Some(prior) if *prior != v => return Err(SourceErr::Invalid),
+                    Some(_) => {}
+                    None => pre.add_alias(k, v),
+                },
+            }
+            if self
+                .meta_bytes
+                .saturating_add(added)
+                .saturating_add(pre.bytes)
+                > MAX_META_BYTES
+            {
+                return Err(SourceErr::Invalid);
             }
             pre.alias = pre.alias.saturating_add(1);
         }

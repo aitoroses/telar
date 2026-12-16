@@ -1,10 +1,11 @@
 use super::conversation_auth::Binding;
-use super::conversation_delivery::Peer;
+use super::conversation_delivery::{Peer, READ_BUDGET};
 use super::conversation_endpoint::ConversationEndpoint;
 use super::conversation_focus::run_ack;
+use super::conversation_inbound_parse::StreamClientParser;
 use super::conversation_lifecycle::Stage;
 use super::conversation_wire::{
-    Decoder, FrameEncodeJob, MAX_LINE, ValidateStep, step_pending_control,
+    Decoder, FrameEncodeJob, InboundEnd, MAX_LINE, PendingInbound, step_pending_control,
 };
 use super::conversation_wire_frame::{
     WireFrame, json_byte_escaped_len, json_escaped_body_len, push_json_escaped_str,
@@ -13,10 +14,10 @@ use core::mem;
 use serde_json::Value;
 use std::sync::Arc;
 use telar_core::world::Clock;
+use telar_powers::files::LinePiece;
 
 const REQ_CHUNK_BYTES: usize = 16_384;
-const SMALL_FIELD_MAX: usize = 256;
-const CURSOR_FIELD_MAX: usize = 4_096;
+const STREAM_PIECE_MAX: usize = 8_192;
 
 pub(super) type ReqChunk = (Arc<str>, usize);
 
@@ -99,6 +100,10 @@ impl RequestId {
         self.0.byte_len == 0
     }
 
+    pub(super) fn byte_len(&self) -> usize {
+        self.0.byte_len
+    }
+
     pub(super) fn escaped_len(&self) -> usize {
         self.0.escaped_len
     }
@@ -138,318 +143,8 @@ pub(super) struct ParsedClientFrame {
     pub(super) code: Option<String>,
 }
 
-struct ChunkReader {
-    frame: WireFrame,
-    cur: Vec<u8>,
-    pos: usize,
-}
-
-impl ChunkReader {
-    const fn new(frame: WireFrame) -> Self {
-        Self {
-            frame,
-            cur: Vec::new(),
-            pos: 0,
-        }
-    }
-
-    fn refill(&mut self) -> bool {
-        while self.pos >= self.cur.len() {
-            let Some(next) = self.frame.pop_raw_front() else {
-                self.cur.clear();
-                self.pos = 0;
-                return false;
-            };
-            self.cur = next;
-            self.pos = 0;
-        }
-        true
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        if !self.refill() {
-            return None;
-        }
-        self.cur.get(self.pos).copied()
-    }
-
-    fn next(&mut self) -> Option<u8> {
-        let b = self.peek()?;
-        self.pos = self.pos.saturating_add(1);
-        Some(b)
-    }
-
-    fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                let _ = self.next();
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn read_hex4(&mut self) -> Option<u16> {
-        let mut val = 0_u16;
-        for _ in 0..4 {
-            let b = self.next()?;
-            let d = match b {
-                b'0'..=b'9' => u16::from(b.saturating_sub(b'0')),
-                b'a'..=b'f' => u16::from(b.saturating_sub(b'a').saturating_add(10)),
-                b'A'..=b'F' => u16::from(b.saturating_sub(b'A').saturating_add(10)),
-                _ => return None,
-            };
-            val = (val << 4) | d;
-        }
-        Some(val)
-    }
-
-    fn read_escape(&mut self) -> Option<char> {
-        let ch = match self.next()? {
-            b'"' => '"',
-            b'\\' => '\\',
-            b'/' => '/',
-            b'b' => '\x08',
-            b'f' => '\x0c',
-            b'n' => '\n',
-            b'r' => '\r',
-            b't' => '\t',
-            b'u' => return self.read_unicode_escape(),
-            _ => return None,
-        };
-        Some(ch)
-    }
-
-    fn read_unicode_escape(&mut self) -> Option<char> {
-        let first = self.read_hex4()?;
-        if (0xD800..=0xDBFF).contains(&first) {
-            if self.next()? != b'\\' || self.next()? != b'u' {
-                return None;
-            }
-            let second = self.read_hex4()?;
-            if !(0xDC00..=0xDFFF).contains(&second) {
-                return None;
-            }
-            let hi = u32::from(first.saturating_sub(0xD800));
-            let lo = u32::from(second.saturating_sub(0xDC00));
-            return char::from_u32(0x10000_u32.saturating_add((hi << 10) | lo));
-        }
-        char::from_u32(u32::from(first))
-    }
-
-    fn read_utf8_scalar(&mut self, first: u8, out: &mut Vec<u8>) -> Option<()> {
-        let len = match first {
-            0x00..=0x7F => 1,
-            0xC2..=0xDF => 2,
-            0xE0..=0xEF => 3,
-            0xF0..=0xF4 => 4,
-            _ => return None,
-        };
-        let mut buf = [first, 0, 0, 0];
-        for slot in buf.get_mut(1..len)? {
-            *slot = self.next()?;
-        }
-        let slice = buf.get(..len)?;
-        let _ = str::from_utf8(slice).ok()?;
-        out.extend_from_slice(slice);
-        Some(())
-    }
-
-    fn read_small_string(&mut self, max_len: usize) -> Option<String> {
-        if self.next()? != b'"' {
-            return None;
-        }
-        let mut out = Vec::new();
-        let mut overflow = false;
-        let mut tmp = Vec::with_capacity(4);
-        loop {
-            tmp.clear();
-            match self.next()? {
-                b'"' => break,
-                b'\\' => {
-                    let ch = self.read_escape()?;
-                    let mut enc = [0_u8; 4];
-                    tmp.extend_from_slice(ch.encode_utf8(&mut enc).as_bytes());
-                }
-                b if b < 0x20 => return None,
-                b => self.read_utf8_scalar(b, &mut tmp)?,
-            }
-            append_capped(&mut out, &tmp, max_len, &mut overflow);
-        }
-        if overflow {
-            return Some(String::new());
-        }
-        String::from_utf8(out).ok()
-    }
-
-    fn read_plain_run(&mut self, dst: &mut Vec<u8>, max_take: usize) -> usize {
-        if !self.refill() || max_take == 0 {
-            return 0;
-        }
-        let rem = self.cur.get(self.pos..).unwrap_or_default();
-        let cap = rem.len().min(max_take);
-        let mut take = 0_usize;
-        for &b in rem.get(..cap).unwrap_or_default() {
-            if !(0x20..0x80).contains(&b) || b == b'"' || b == b'\\' {
-                break;
-            }
-            take = take.saturating_add(1);
-        }
-        if take > 0 {
-            dst.extend_from_slice(rem.get(..take).unwrap_or_default());
-            self.pos = self.pos.saturating_add(take);
-        }
-        take
-    }
-
-    fn read_request_id(&mut self) -> Option<RequestId> {
-        if self.next()? != b'"' {
-            return None;
-        }
-        let mut builder = ReqBuilder::default();
-        loop {
-            let room = REQ_CHUNK_BYTES.saturating_sub(builder.cur.len());
-            let fast = self.read_plain_run(&mut builder.cur, room);
-            if fast > 0 {
-                builder.advance_plain(fast)?;
-                continue;
-            }
-            match self.next()? {
-                b'"' => break,
-                b'\\' => builder.push_char(self.read_escape()?)?,
-                b if b < 0x20 => return None,
-                b => {
-                    let before = builder.cur.len();
-                    self.read_utf8_scalar(b, &mut builder.cur)?;
-                    builder.charge_tail(before)?;
-                }
-            }
-        }
-        builder.finish()
-    }
-
-    fn skip_string(&mut self) -> Option<()> {
-        if self.next()? != b'"' {
-            return None;
-        }
-        loop {
-            match self.next()? {
-                b'"' => return Some(()),
-                b'\\' => {
-                    let _ = self.read_escape()?;
-                }
-                b if b < 0x20 => return None,
-                _ => {}
-            }
-        }
-    }
-
-    fn skip_primitive(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
-                break;
-            }
-            let _ = self.next();
-        }
-    }
-
-    fn skip_value(&mut self) -> Option<()> {
-        self.skip_ws();
-        match self.peek()? {
-            b'"' => self.skip_string(),
-            b'{' => self.skip_container(b'{', b'}'),
-            b'[' => self.skip_container(b'[', b']'),
-            _ => {
-                self.skip_primitive();
-                Some(())
-            }
-        }
-    }
-
-    fn skip_container(&mut self, open: u8, close: u8) -> Option<()> {
-        let mut depth = 0_usize;
-        loop {
-            let b = self.peek()?;
-            if b == b'"' {
-                self.skip_string()?;
-                continue;
-            }
-            let _ = self.next();
-            depth = match b {
-                c if c == open => depth.saturating_add(1),
-                c if c == close => depth.saturating_sub(1),
-                _ => depth,
-            };
-            if depth == 0 {
-                return Some(());
-            }
-        }
-    }
-
-    fn capture_small_value(&mut self, max_len: usize) -> Option<Value> {
-        self.skip_ws();
-        let mut raw = Vec::new();
-        let mut state = CaptureState::default();
-        while let Some(b) = self.peek() {
-            if state.at_end(b) {
-                break;
-            }
-            let _ = self.next();
-            if raw.len() >= max_len {
-                return None;
-            }
-            raw.push(b);
-            state.step(b);
-        }
-        serde_json::from_slice(&raw).ok()
-    }
-}
-
-fn append_capped(out: &mut Vec<u8>, bytes: &[u8], max_len: usize, overflow: &mut bool) {
-    if out.len().saturating_add(bytes.len()) <= max_len {
-        out.extend_from_slice(bytes);
-    } else {
-        *overflow = true;
-    }
-}
-
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum StrScan {
-    #[default]
-    Outside,
-    Inside,
-    Escaped,
-}
-
 #[derive(Default)]
-struct CaptureState {
-    depth: usize,
-    scan: StrScan,
-}
-
-impl CaptureState {
-    const fn at_end(&self, b: u8) -> bool {
-        matches!(self.scan, StrScan::Outside) && self.depth == 0 && matches!(b, b',' | b'}' | b']')
-    }
-
-    const fn step(&mut self, b: u8) {
-        match self.scan {
-            StrScan::Escaped => self.scan = StrScan::Inside,
-            StrScan::Inside if b == b'\\' => self.scan = StrScan::Escaped,
-            StrScan::Inside if b == b'"' => self.scan = StrScan::Outside,
-            StrScan::Inside => {}
-            StrScan::Outside => match b {
-                b'"' => self.scan = StrScan::Inside,
-                b'{' | b'[' => self.depth = self.depth.saturating_add(1),
-                b'}' | b']' => self.depth = self.depth.saturating_sub(1),
-                _ => {}
-            },
-        }
-    }
-}
-
-#[derive(Default)]
-struct ReqBuilder {
+pub(super) struct ReqBuilder {
     chunks: Vec<ReqChunk>,
     cur: Vec<u8>,
     cur_esc: usize,
@@ -457,21 +152,33 @@ struct ReqBuilder {
     escaped_len: usize,
 }
 
+fn utf8_take_len(bytes: &[u8], room: usize) -> usize {
+    let mut take = room.min(bytes.len());
+    if take >= bytes.len() {
+        return take;
+    }
+    while take > 0 && bytes.get(take).is_some_and(|b| (b & 0xC0) == 0x80) {
+        take = take.saturating_sub(1);
+    }
+    if take == 0 { bytes.len().min(4) } else { take }
+}
+
 impl ReqBuilder {
-    fn advance_plain(&mut self, count: usize) -> Option<()> {
-        self.cur_esc = self.cur_esc.saturating_add(count);
-        if self.cur.len() >= REQ_CHUNK_BYTES {
-            self.flush()?;
-        }
-        Some(())
+    pub(super) const fn pending_byte_len(&self) -> usize {
+        self.byte_len.saturating_add(self.cur.len())
     }
 
-    fn push_char(&mut self, ch: char) -> Option<()> {
-        let mut enc = [0_u8; 4];
-        let s = ch.encode_utf8(&mut enc);
-        let before = self.cur.len();
-        self.cur.extend_from_slice(s.as_bytes());
-        self.charge_tail(before)
+    pub(super) fn push_bytes(&mut self, mut bytes: &[u8]) -> Option<()> {
+        while !bytes.is_empty() {
+            let room = REQ_CHUNK_BYTES.saturating_sub(self.cur.len());
+            let take = utf8_take_len(bytes, room);
+            let (head, rest) = bytes.split_at(take);
+            let before = self.cur.len();
+            self.cur.extend_from_slice(head);
+            self.charge_tail(before)?;
+            bytes = rest;
+        }
+        Some(())
     }
 
     fn charge_tail(&mut self, before: usize) -> Option<()> {
@@ -506,7 +213,7 @@ impl ReqBuilder {
         Some(())
     }
 
-    fn finish(mut self) -> Option<RequestId> {
+    pub(super) fn finish(mut self) -> Option<RequestId> {
         self.flush()?;
         Some(RequestId(Arc::new(RequestIdInner {
             chunks: self.chunks,
@@ -514,51 +221,6 @@ impl ReqBuilder {
             escaped_len: self.escaped_len,
         })))
     }
-}
-
-pub(super) fn parse_client_frame(frame: WireFrame) -> Option<ParsedClientFrame> {
-    let mut r = ChunkReader::new(frame);
-    r.skip_ws();
-    if r.next()? != b'{' {
-        return None;
-    }
-    let mut out = ParsedClientFrame {
-        kind: None,
-        request_id: RequestId::empty(),
-        cursor: None,
-        code: None,
-    };
-    loop {
-        r.skip_ws();
-        if r.peek() == Some(b'}') {
-            let _ = r.next();
-            return Some(out);
-        }
-        let key = r.read_small_string(SMALL_FIELD_MAX)?;
-        r.skip_ws();
-        if r.next()? != b':' {
-            return None;
-        }
-        r.skip_ws();
-        parse_client_field(&mut r, &key, &mut out)?;
-        r.skip_ws();
-        match r.next()? {
-            b',' => {}
-            b'}' => return Some(out),
-            _ => return None,
-        }
-    }
-}
-
-fn parse_client_field(r: &mut ChunkReader, key: &str, out: &mut ParsedClientFrame) -> Option<()> {
-    match key {
-        "kind" if r.peek() == Some(b'"') => out.kind = Some(r.read_small_string(SMALL_FIELD_MAX)?),
-        "code" if r.peek() == Some(b'"') => out.code = Some(r.read_small_string(SMALL_FIELD_MAX)?),
-        "requestId" if r.peek() == Some(b'"') => out.request_id = r.read_request_id()?,
-        "cursor" => out.cursor = Some(r.capture_small_value(CURSOR_FIELD_MAX)?),
-        _ => r.skip_value()?,
-    }
-    Some(())
 }
 
 fn push_quoted(out: &mut Vec<u8>, s: &str) {
@@ -615,32 +277,139 @@ pub(super) fn build_error_frame(
 pub(super) enum InboundStep {
     None,
     Pending,
-    Ready { seen: u64, frame: WireFrame },
-    Failed { seen: u64, code: &'static str },
+    NeedBytes,
+    Ready {
+        seen: u64,
+        parsed: ParsedClientFrame,
+    },
+    Failed {
+        seen: u64,
+        code: &'static str,
+    },
 }
 
-pub(super) fn step_pending_inbound(decoder: &mut Decoder, peer: &mut Peer) -> InboundStep {
+fn take_or_start_inbound(
+    decoder: &mut Decoder,
+    peer: &mut Peer,
+    now: i64,
+) -> Option<PendingInbound> {
+    if let Some(pending) = peer.wire.inbound.take() {
+        return Some(pending);
+    }
+    if peer.lines.buffered() == 0 {
+        return None;
+    }
+    let Stage::Client(c) = &peer.stage else {
+        return None;
+    };
+    let expected = c.expected_ack_request();
+    let retained = c.register_request().map_or(0, RequestId::byte_len);
+    Some(PendingInbound {
+        id: decoder.next_id(),
+        binding: c.binding.clone(),
+        staged: false,
+        total_bytes: 0,
+        started_ms: now,
+        parser: StreamClientParser::new(expected, retained),
+    })
+}
+
+fn fail_inbound(
+    decoder: &mut Decoder,
+    peer: &mut Peer,
+    pending: &PendingInbound,
+    code: &'static str,
+) -> InboundStep {
+    if pending.staged {
+        decoder.retire_buf(peer.wire.owner_id, &pending.binding.seat, pending.id);
+    }
+    let seen = peer.in_marks.pop_front().or(peer.partial_mark).unwrap_or(0);
+    InboundStep::Failed { seen, code }
+}
+
+pub(super) fn step_pending_inbound(
+    decoder: &mut Decoder,
+    peer: &mut Peer,
+    now: i64,
+) -> InboundStep {
     let _ = decoder.step_owner_drops(peer.wire.owner_id, &mut peer.budget);
     if decoder.has_pending_drops_for(peer.wire.owner_id) {
         return InboundStep::Pending;
     }
-    let Some(mut pending) = peer.wire.inbound.take() else {
+    if !matches!(peer.stage, Stage::Client(_)) {
+        return InboundStep::None;
+    }
+    let Some(pending) = take_or_start_inbound(decoder, peer, now) else {
         return InboundStep::None;
     };
-    match decoder.step_validate(peer.wire.owner_id, &mut pending.job, &mut peer.budget) {
-        ValidateStep::Pending => {
+    step_streaming_pieces(decoder, peer, pending, now)
+}
+
+fn step_streaming_pieces(
+    decoder: &mut Decoder,
+    peer: &mut Peer,
+    mut pending: PendingInbound,
+    now: i64,
+) -> InboundStep {
+    for _ in 0..64 {
+        let room = Decoder::inbound_chunk_room(&pending.binding, &peer.budget);
+        if room == 0 {
             peer.wire.inbound = Some(pending);
-            InboundStep::Pending
+            return InboundStep::Pending;
         }
-        ValidateStep::Err(code) => InboundStep::Failed {
-            seen: pending.seen,
-            code,
-        },
-        ValidateStep::Ok(frame) => InboundStep::Ready {
-            seen: pending.seen,
-            frame,
-        },
+        let (chunk, end) = match peer.lines.take_utf8_piece(room.min(STREAM_PIECE_MAX), now) {
+            LinePiece::Empty => {
+                peer.wire.inbound = Some(pending);
+                return InboundStep::NeedBytes;
+            }
+            LinePiece::InvalidUtf8 => {
+                return fail_inbound(decoder, peer, &pending, "INVALID_FRAME");
+            }
+            LinePiece::Partial(c) => (c, InboundEnd::More),
+            LinePiece::Final(c) => (c, InboundEnd::Final),
+        };
+        if let Some(step) = feed_inbound_piece(decoder, peer, &mut pending, chunk, end) {
+            return step;
+        }
     }
+    peer.wire.inbound = Some(pending);
+    InboundStep::Pending
+}
+
+fn feed_inbound_piece(
+    decoder: &mut Decoder,
+    peer: &mut Peer,
+    pending: &mut PendingInbound,
+    chunk: Vec<u8>,
+    end: InboundEnd,
+) -> Option<InboundStep> {
+    pending.total_bytes = pending.total_bytes.saturating_add(chunk.len());
+    if pending.total_bytes > MAX_LINE {
+        return Some(fail_inbound(decoder, peer, pending, "INVALID_FRAME"));
+    }
+    let Ok(text) = str::from_utf8(&chunk) else {
+        return Some(fail_inbound(decoder, peer, pending, "INVALID_FRAME"));
+    };
+    if let Err(code) =
+        decoder.push_inbound_fragment(peer.wire.owner_id, pending, (text, end), &mut peer.budget)
+    {
+        let seen = peer.in_marks.pop_front().or(peer.partial_mark).unwrap_or(0);
+        return Some(InboundStep::Failed { seen, code });
+    }
+    let _ = pending.parser.feed(&chunk);
+    drop(chunk);
+    if end == InboundEnd::More {
+        return None;
+    }
+    let seen = peer.in_marks.pop_front().unwrap_or(0);
+    let parser = mem::replace(&mut pending.parser, StreamClientParser::new(None, 0));
+    Some(parser.finish().map_or(
+        InboundStep::Failed {
+            seen,
+            code: "INVALID_FRAME",
+        },
+        |parsed| InboundStep::Ready { seen, parsed },
+    ))
 }
 
 pub(super) fn queue_error_frame(
@@ -661,34 +430,40 @@ pub(super) fn queue_error_frame(
 pub(super) enum NextLineInput {
     None,
     Invalid,
-    ClientFrame(WireFrame),
     ControlLine(String),
+}
+
+pub(super) fn read_peer(peer: &mut Peer, now: i64) -> usize {
+    if matches!(peer.stage, Stage::Closing) {
+        return 0;
+    }
+    if matches!(peer.stage, Stage::Client(_)) {
+        let room = READ_BUDGET.saturating_sub(peer.lines.buffered());
+        if room > 0 {
+            peer.read_up_to(room, now)
+        } else {
+            0
+        }
+    } else if peer.lines.buffered() <= peer.max_line() {
+        peer.read(now)
+    } else {
+        0
+    }
 }
 
 pub(super) fn take_next_peer_input(peer: &mut Peer, now: i64) -> NextLineInput {
     if matches!(peer.stage, Stage::Client(_)) {
-        match peer.lines.next_line_chunks(peer.max_line(), now) {
-            None => NextLineInput::None,
-            Some(Err(_)) => {
-                peer.in_marks.pop_front();
-                NextLineInput::Invalid
-            }
-            Some(Ok(chunks)) => {
-                peer.seen = peer.in_marks.pop_front().unwrap_or(0);
-                NextLineInput::ClientFrame(WireFrame::from_chunks(chunks))
-            }
+        return NextLineInput::None;
+    }
+    match peer.lines.next_line(peer.max_line(), now) {
+        None => NextLineInput::None,
+        Some(Err(_)) => {
+            peer.in_marks.pop_front();
+            NextLineInput::Invalid
         }
-    } else {
-        match peer.lines.next_line(peer.max_line(), now) {
-            None => NextLineInput::None,
-            Some(Err(_)) => {
-                peer.in_marks.pop_front();
-                NextLineInput::Invalid
-            }
-            Some(Ok(line)) => {
-                peer.seen = peer.in_marks.pop_front().unwrap_or(0);
-                NextLineInput::ControlLine(line)
-            }
+        Some(Ok(line)) => {
+            peer.seen = peer.in_marks.pop_front().unwrap_or(0);
+            NextLineInput::ControlLine(line)
         }
     }
 }
@@ -697,11 +472,8 @@ pub(super) fn dispatch_client_frame(
     ep: &mut ConversationEndpoint,
     (id, clock): (u64, &dyn Clock),
     peer: &mut Peer,
-    frame: WireFrame,
+    parsed: ParsedClientFrame,
 ) {
-    let Some(parsed) = parse_client_frame(frame) else {
-        return ep.malformed(id, peer, "INVALID_FRAME");
-    };
     match parsed.kind.as_deref() {
         Some("register") => {
             ep.register((peer, clock), parsed.request_id, parsed.cursor.as_ref());

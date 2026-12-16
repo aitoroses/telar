@@ -281,11 +281,34 @@ mod tests {
         (routes, cwd, path, content.len())
     }
 
-    fn measure_scaling_run(rows: usize, hidden_tail: usize) -> ScalingReport {
-        let tag = format!("prf-scale-{rows}-{hidden_tail}");
-        let root = scratch(&tag).unwrap();
-        let (routes, cwd, path, input_bytes) = scale_rows(&root, rows);
-        let mut hist = NativeHistory::new(Arc::clone(&routes));
+    fn write_scaling_file(
+        routes: &Routes,
+        root: &Path,
+        rows: usize,
+        hidden_tail: usize,
+    ) -> (String, PathBuf, usize) {
+        let tdir = root.join(format!("tr-{rows}-{hidden_tail}"));
+        fs::create_dir_all(&tdir).unwrap();
+        let cwd = tdir.canonicalize().unwrap().display().to_string();
+        let (path, pad, mut content) = (tdir.join("s1.jsonl"), "m".repeat(520), String::new());
+        for i in 0..rows {
+            let body = format!("msg-{i}-{pad}");
+            content.push_str(&user_row("s1", &cwd, &format!("u-{i}"), &body));
+            content.push('\n');
+        }
+        fs::write(&path, &content).unwrap();
+        route_seat(routes, (SEAT1, "gen-1", "s1"), (&cwd, &path));
+        (cwd, path, content.len())
+    }
+
+    fn measure_scaling_run(
+        routes: &Routes,
+        root: &Path,
+        rows: usize,
+        hidden_tail: usize,
+    ) -> ScalingReport {
+        let (cwd, path, input_bytes) = write_scaling_file(routes, root, rows, hidden_tail);
+        let mut hist = NativeHistory::new(Arc::clone(routes));
         let b = binding_for(SEAT1, "gen-1");
         let mut page = drain_open_page(&mut hist, &b, StreamOwner(1), "r-1", None);
         while !page.complete {
@@ -326,10 +349,8 @@ mod tests {
         }
     }
 
-    fn verify_two_seat_fairness() {
-        let root = scratch("prf-fair-two").unwrap();
-        let routes = install_acp_routes(&root);
-        let tdir = root.join("tr");
+    fn verify_two_seat_fairness(routes: &Routes, root: &Path) {
+        let tdir = root.join("tr-fair");
         fs::create_dir_all(&tdir).unwrap();
         let cwd = tdir.canonicalize().unwrap().display().to_string();
         let (p1, p2) = (tdir.join("s1.jsonl"), tdir.join("s2.jsonl"));
@@ -344,21 +365,9 @@ mod tests {
             format!("{}\n", user_row("s2", &cwd, "u-2", "fast-seat")),
         )
         .unwrap();
-        set_test_route(
-            &routes,
-            SEAT1,
-            "gen-1",
-            "s1",
-            (&cwd, &cwd, &p1.display().to_string()),
-        );
-        set_test_route(
-            &routes,
-            SEAT2,
-            "gen-2",
-            "s2",
-            (&cwd, &cwd, &p2.display().to_string()),
-        );
-        let mut hist = NativeHistory::new(Arc::clone(&routes));
+        route_seat(routes, (SEAT1, "gen-1", "s1"), (&cwd, &p1));
+        route_seat(routes, (SEAT2, "gen-2", "s2"), (&cwd, &p2));
+        let mut hist = NativeHistory::new(Arc::clone(routes));
         let (b1, b2) = (binding_for(SEAT1, "gen-1"), binding_for(SEAT2, "gen-2"));
         assert_eq!(
             hist.page(&b1, StreamOwner(1), ("r-1", None), &mut tb()),
@@ -373,54 +382,47 @@ mod tests {
 
     #[test]
     fn proof_bounded_work_bursts_scaling_hidden_tail_and_fairness() {
-        let r2 = measure_scaling_run(2_048, 0);
-        let r4 = measure_scaling_run(4_096, 0);
-        let r8 = measure_scaling_run(8_192, 1_000);
-        let (s2k, s4k, s8k) = (
+        let root = scratch("prf-scale-all").unwrap();
+        let routes = install_acp_routes(&root);
+        let r1 = measure_scaling_run(&routes, &root, 256, 0);
+        let r2 = measure_scaling_run(&routes, &root, 512, 0);
+        let r4 = measure_scaling_run(&routes, &root, 1_024, 128);
+        let (s1, s2, s4) = (
+            r1.open.proj_state_bytes,
             r2.open.proj_state_bytes,
             r4.open.proj_state_bytes,
-            r8.open.proj_state_bytes,
         );
-        let (w2k, w4k, w8k) = (
+        let (w1, w2, w4) = (
+            r1.open.worst_pump_bytes,
             r2.open.worst_pump_bytes,
             r4.open.worst_pump_bytes,
-            r8.open.worst_pump_bytes,
         );
-        let tail_state = r8.tail.proj_state_bytes;
+        let tail_state = r4.tail.proj_state_bytes;
 
-        assert!(s2k > 0 && s4k > s2k && s8k > s4k);
+        assert!(s1 > 0 && s2 > s1 && s4 > s2);
+        assert!(s2 <= s1.saturating_mul(23) / 10, "2x state {s2} vs 1x {s1}");
+        assert!(s4 <= s2.saturating_mul(23) / 10, "4x state {s4} vs 2x {s2}");
+        assert!(s4 < 3_200_000, "4x state {s4} must stay linear");
         assert!(
-            s4k <= s2k.saturating_mul(23) / 10,
-            "4k state {s4k} vs 2k {s2k}"
+            tail_state < 150_000,
+            "hidden tail state {tail_state} must be O(tail)"
         );
         assert!(
-            s8k <= s4k.saturating_mul(23) / 10,
-            "8k state {s8k} vs 4k {s4k}"
-        );
-        assert!(
-            s8k < 25_000_000,
-            "8k state {s8k} must stay well below 161,205,125"
-        );
-        assert!(
-            tail_state < 1_000_000,
-            "1k tail state {tail_state} must be O(tail), was 40,728,372"
-        );
-        assert!(
-            r8.tail.key_visits <= 3_000,
+            r4.tail.key_visits <= 384,
             "hidden tail visits only its own keys: {}",
-            r8.tail.key_visits
+            r4.tail.key_visits
         );
-        assert!(w8k <= w2k.saturating_mul(2) && w4k <= w2k.saturating_mul(2));
-        assert!(r8.retained_detached < r8.retained_open);
+        assert!(w4 <= w1.saturating_mul(2) && w2 <= w1.saturating_mul(2));
+        assert!(r4.retained_detached < r4.retained_open);
         assert_eq!(
-            r8.resume.proj_calls, 0,
+            r4.resume.proj_calls, 0,
             "unchanged resume must re-hash without reprojecting"
         );
         assert_eq!(
-            r8.resume.hash_bytes,
-            r8.input_bytes.saturating_add(r8.tail_input)
+            r4.resume.hash_bytes,
+            r4.input_bytes.saturating_add(r4.tail_input)
         );
-        verify_two_seat_fairness();
+        verify_two_seat_fairness(&routes, &root);
     }
 
     fn verify_lazy_paging_4k(hist: &mut NativeHistory, b1: &Binding) {

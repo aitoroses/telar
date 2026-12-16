@@ -108,7 +108,7 @@ fn lost_push_and_drop_replies_keep_ownership_until_confirmed() {
         let mut turn = TurnBudget::fresh();
         observe::reset();
         let reply = decoder.step_validate(7, &mut job, &mut turn);
-        assert!(matches!(reply, ValidateStep::Err(_)));
+        assert!(matches!(reply, ValidateStep::Err));
         assert_eq!(decoder.pending_drops.len(), 1, "lost ownership at {cycle}");
         assert_eq!(turn.encode_rem(), 0);
         assert_eq!(observe::seat_bytes("_unscoped").encode, 262_144 - 4);
@@ -144,7 +144,7 @@ fn unknown_final_status_retires_the_existing_prefix_without_recharging() {
     let mut second = TurnBudget::fresh();
     assert!(matches!(
         decoder.step_validate(7, &mut job, &mut second),
-        ValidateStep::Err("INVALID_FRAME")
+        ValidateStep::Err
     ));
     assert_eq!(decoder.pending_drops.len(), 1);
     let measured = observe::seat_bytes("_unscoped").encode;
@@ -308,7 +308,7 @@ fn focus_ack_prefix_lost_push_and_drop_before_and_after_delete() {
     let mut budget = TurnBudget::fresh();
     assert!(matches!(
         lost_push.step_validate(42, &mut job, &mut budget),
-        ValidateStep::Err(_)
+        ValidateStep::Err
     ));
     assert_eq!(lost_push.pending_owner(1), Some((42, "s-000001")));
     assert_eq!(lost_push.step_owner_drops(99, &mut TurnBudget::fresh()), 0);

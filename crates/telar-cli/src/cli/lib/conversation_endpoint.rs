@@ -15,22 +15,21 @@ use super::conversation_focus::{
 use super::conversation_history_index::PAGE_BYTES;
 use super::conversation_host::{Authority, ConversationDriver};
 use super::conversation_inbound_frame::{
-    InboundStep, NextLineInput, RequestId, dispatch_client_frame, queue_error_frame,
+    InboundStep, NextLineInput, RequestId, dispatch_client_frame, queue_error_frame, read_peer,
     step_pending_inbound, take_next_peer_input,
 };
 use super::conversation_lifecycle::{
     AuthorityUpdate, Client, ClientPhase, EndpointCounters, LivePermissions, PageKind, Permissions,
     Stage, StepAction, StreamOwner, apply_overflow_seats, deliver_activity_events,
-    detach_dead_same_gen, lock_perms, next_step_action, pending_route_info, read_peer,
-    retire_peer_focus, retire_peer_on_shutdown,
+    detach_dead_same_gen, lock_perms, next_step_action, pending_route_info, retire_peer_focus,
+    retire_peer_on_shutdown,
 };
 #[cfg(test)]
 use super::conversation_lifecycle::{DeliverySeamHook, DeliverySeamPoint, SeamKind};
 use super::conversation_page_writer::min_snapshot_frame_len;
 use super::conversation_wire::{
-    Decoder, PreStepWire, ValidateStep, clear_peer_all_wire, clear_peer_non_control_wire,
-    queue_initial_activity, queue_offer_frame, step_closing_peer, step_pending_control,
-    step_wire_before_action,
+    Decoder, PreStepWire, clear_peer_all_wire, clear_peer_non_control_wire, queue_initial_activity,
+    queue_offer_frame, step_closing_peer, step_pending_control, step_wire_before_action,
 };
 use super::home::files_for_dir;
 use core::time::Duration;
@@ -404,7 +403,8 @@ impl ConversationEndpoint {
                 self.on_peer_eof(id, &mut peer);
             }
         }
-        let more = !peer.dead && (peer.lines.has_line() || peer.wire.has_pending());
+        let more = !peer.dead
+            && (peer.lines.has_line() || peer.wire.has_pending_work(peer.lines.buffered()));
         self.peers.insert(id, peer);
         work.saturating_add(usize::from(more))
     }
@@ -415,27 +415,27 @@ impl ConversationEndpoint {
             if peer.dead || matches!(peer.stage, Stage::Closing) {
                 break;
             }
-            match step_pending_inbound(&mut self.decoder, peer) {
+            let now = clock.now_utc_ms().as_i64();
+            match step_pending_inbound(&mut self.decoder, peer, now) {
                 InboundStep::Pending => return work.saturating_add(1),
+                InboundStep::NeedBytes => break,
                 InboundStep::Failed { seen, code } => {
                     peer.seen = seen;
                     self.malformed(id, peer, code);
                     work = work.saturating_add(1);
                     continue;
                 }
-                InboundStep::Ready { seen, frame } => {
+                InboundStep::Ready { seen, parsed } => {
                     peer.seen = seen;
-                    dispatch_client_frame(self, (id, clock), peer, frame);
+                    dispatch_client_frame(self, (id, clock), peer, parsed);
                     work = work.saturating_add(1);
                     continue;
                 }
                 InboundStep::None => {}
             }
-            let now = clock.now_utc_ms().as_i64();
             match take_next_peer_input(peer, now) {
                 NextLineInput::None => break,
                 NextLineInput::Invalid => self.malformed(id, peer, "INVALID_FRAME"),
-                NextLineInput::ClientFrame(frame) => self.client((id, clock), peer, frame),
                 NextLineInput::ControlLine(line) => self.handle(id, peer, &line, clock),
             }
             work = work.saturating_add(1);
@@ -504,7 +504,6 @@ impl ConversationEndpoint {
             Stage::Proving(p) => handle_prove(self, (id, clock), peer, *p, line),
             Stage::Client(c) => {
                 peer.stage = Stage::Client(c);
-                self.client((id, clock), peer, WireFrame::from_string(line.to_owned()));
             }
             Stage::Operator(o) => {
                 if let Some(w) = o.waiting {
@@ -550,20 +549,6 @@ impl ConversationEndpoint {
                     .client()
                     .is_some_and(|c| c.binding == *binding && c.is_registered())
         })
-    }
-
-    fn client(&mut self, (id, clock): (u64, &dyn Clock), peer: &mut Peer, frame: WireFrame) {
-        let Stage::Client(c) = &peer.stage else {
-            return;
-        };
-        match self
-            .decoder
-            .start_inbound_frame(peer, c.binding.clone(), frame)
-        {
-            ValidateStep::Pending => {}
-            ValidateStep::Err(code) => self.malformed(id, peer, code),
-            ValidateStep::Ok(v) => dispatch_client_frame(self, (id, clock), peer, v),
-        }
     }
 
     pub(super) fn client_error(&mut self, peer: &mut Peer, request: &RequestId, code: &str) {
@@ -812,6 +797,7 @@ impl ConversationEndpoint {
             if peer.stage.handshaking() && age > HANDSHAKE_MS
                 || unregistered && age > LINE_MS
                 || peer.lines.stale(now, LINE_MS)
+                || peer.wire.inbound_stale(now, LINE_MS)
             {
                 peer.dead = true;
             }

@@ -36,8 +36,8 @@ pub use self::private::{
 pub use self::retire::*;
 pub use self::size::CheckedRange;
 pub use self::socket::{
-    LineChunks, LineError, Lines, PeerProbe, PeerRead, PeerWrite, UnixEndpoint, UnixPeer,
-    fresh_nonce, read_private,
+    LineChunks, LineError, LinePiece, Lines, PeerProbe, PeerRead, PeerWrite, UnixEndpoint,
+    UnixPeer, fresh_nonce, read_private,
 };
 use self::wal_snapshot::open_guarded_ro_snapshot_connection;
 pub use self::watch::{FileDirty, FileWatcher, WatchChange};

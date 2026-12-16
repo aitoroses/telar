@@ -6,6 +6,7 @@ use super::conversation_delivery::{OwnedFrameTag, Peer, WitnessMode};
 use super::conversation_endpoint::{ConversationEndpoint, Page};
 use super::conversation_history_index::HistoryMetrics;
 use super::conversation_inbound_frame::RequestId;
+use super::conversation_inbound_parse::StreamClientParser;
 use super::conversation_json_writer::{JsonWriter, WriteStep};
 use super::conversation_lifecycle::{PageKind, Stage, apply_offered_page};
 use super::conversation_wire_frame::{ValidateCursor, WireFrame};
@@ -111,7 +112,7 @@ impl WireValidateJob {
 pub(super) enum ValidateStep {
     Pending,
     Ok(WireFrame),
-    Err(&'static str),
+    Err,
 }
 
 pub(super) enum FrameEncodeJob {
@@ -147,9 +148,19 @@ impl FrameEncodeJob {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InboundEnd {
+    More,
+    Final,
+}
+
 pub(super) struct PendingInbound {
-    pub(super) job: WireValidateJob,
-    pub(super) seen: u64,
+    pub(super) id: u64,
+    pub(super) binding: Binding,
+    pub(super) staged: bool,
+    pub(super) total_bytes: usize,
+    pub(super) started_ms: i64,
+    pub(super) parser: StreamClientParser,
 }
 
 pub(super) struct PendingOffer {
@@ -186,12 +197,18 @@ pub(super) struct PeerWireState {
 }
 
 impl PeerWireState {
-    pub(super) fn has_pending(&self) -> bool {
-        self.inbound.is_some()
+    pub(super) fn has_pending_work(&self, buffered: usize) -> bool {
+        (self.inbound.is_some() && buffered > 0)
             || !self.control.is_empty()
             || !self.activities.is_empty()
             || self.offer.is_some()
             || self.focus_lead.is_some()
+    }
+
+    pub(super) fn inbound_stale(&self, now_ms: i64, limit_ms: i64) -> bool {
+        self.inbound
+            .as_ref()
+            .is_some_and(|p| now_ms.saturating_sub(p.started_ms) > limit_ms)
     }
 
     pub(super) fn has_pending_control(&self) -> bool {
@@ -251,19 +268,23 @@ impl Decoder {
         self.next_id
     }
 
-    pub(super) fn retire_job(&mut self, owner_id: u64, seat: &str, job: &mut WireValidateJob) {
-        if !job.staged {
-            return;
-        }
-        job.staged = false;
+    pub(super) fn retire_buf(&mut self, owner_id: u64, seat: &str, buf_id: u64) {
         #[cfg(not(test))]
         let _ = seat;
         self.pending_drops.push_back(WireDropObligation {
             owner_id,
             #[cfg(test)]
             seat: seat.to_owned(),
-            buf_id: job.id,
+            buf_id,
         });
+    }
+
+    pub(super) fn retire_job(&mut self, owner_id: u64, seat: &str, job: &mut WireValidateJob) {
+        if !job.staged {
+            return;
+        }
+        job.staged = false;
+        self.retire_buf(owner_id, seat, job.id);
     }
 
     pub(super) fn retire_encode_job(
@@ -356,26 +377,54 @@ impl Decoder {
         work
     }
 
-    pub(super) fn start_inbound_frame(
+    pub(super) fn inbound_chunk_room(b: &Binding, budget: &TurnBudget) -> usize {
+        let fixed = status_overhead(b, WireDirection::ClientToHost.as_str());
+        budget.encode_rem().saturating_sub(fixed)
+    }
+
+    pub(super) fn push_inbound_fragment(
         &mut self,
-        peer: &mut Peer,
-        binding: Binding,
-        frame: WireFrame,
-    ) -> ValidateStep {
-        let mut job = WireValidateJob::from_frame(
-            self.next_id(),
-            frame,
-            binding,
-            WireDirection::ClientToHost,
-        );
-        let step = self.step_validate(peer.wire.owner_id, &mut job, &mut peer.budget);
-        if matches!(step, ValidateStep::Pending) {
-            peer.wire.inbound = Some(PendingInbound {
-                job,
-                seen: peer.seen,
-            });
+        owner_id: u64,
+        pending: &mut PendingInbound,
+        (chunk, end): (&str, InboundEnd),
+        budget: &mut TurnBudget,
+    ) -> Result<InboundEnd, &'static str> {
+        let b = &pending.binding;
+        let dir = WireDirection::ClientToHost.as_str();
+        let fixed = status_overhead(b, dir);
+        let done = end == InboundEnd::Final;
+        let fields = [
+            chunk,
+            &b.instance,
+            &b.surface,
+            &b.seat,
+            &b.generation,
+            dir,
+            if done { "1" } else { "0" },
+        ];
+        budget.charge_encode(fixed.saturating_add(chunk.len()));
+        let reply = self
+            .plugin
+            .call_status("push", pending.id, &fields, observe_transport);
+        pending.staged = !done;
+        match reply {
+            Some(0) => Ok(end),
+            Some(code @ 1..=4) => {
+                pending.staged = false;
+                Err(match code {
+                    2 => "UNSUPPORTED_VERSION",
+                    3 => "WRONG_DIRECTION",
+                    4 => "STALE_BINDING",
+                    _ => "INVALID_FRAME",
+                })
+            }
+            _ => {
+                pending.staged = true;
+                self.retire_buf(owner_id, &pending.binding.seat, pending.id);
+                pending.staged = false;
+                Err("INVALID_FRAME")
+            }
         }
-        step
     }
 
     pub(super) fn step_validate(
@@ -425,20 +474,15 @@ impl Decoder {
         match reply {
             Some(0) if done => ValidateStep::Ok(mem::take(&mut job.frame)),
             Some(0) => ValidateStep::Pending,
-            Some(code @ 1..=4) => {
+            Some(1..=4) => {
                 job.staged = false;
-                ValidateStep::Err(match code {
-                    2 => "UNSUPPORTED_VERSION",
-                    3 => "WRONG_DIRECTION",
-                    4 => "STALE_BINDING",
-                    _ => "INVALID_FRAME",
-                })
+                ValidateStep::Err
             }
             _ => {
                 job.staged = true;
                 let seat = job.binding.seat.clone();
                 self.retire_job(owner_id, &seat, job);
-                ValidateStep::Err("INVALID_FRAME")
+                ValidateStep::Err
             }
         }
     }
@@ -459,12 +503,12 @@ impl Decoder {
         let bytes = match writer.step(budget, &mut metrics) {
             WriteStep::Pending => return Some(ValidateStep::Pending),
             WriteStep::Overflow | WriteStep::SoftLimit => {
-                return Some(ValidateStep::Err("INVALID_FRAME"));
+                return Some(ValidateStep::Err);
             }
             WriteStep::Done(bytes) => bytes,
         };
         let Ok(line) = String::from_utf8(bytes) else {
-            return Some(ValidateStep::Err("INVALID_FRAME"));
+            return Some(ValidateStep::Err);
         };
         let val = WireValidateJob::new(*id, line, binding.clone(), WireDirection::HostToClient);
         *job = FrameEncodeJob::Validating(val);
@@ -494,7 +538,7 @@ impl Decoder {
             let mut budget = TurnBudget::fresh();
             match self.step_encode(0, &mut job, &mut budget) {
                 ValidateStep::Ok(frame) => return Some(frame.into_single_string()),
-                ValidateStep::Err(_) => return None,
+                ValidateStep::Err => return None,
                 ValidateStep::Pending => {}
             }
         }
@@ -526,8 +570,10 @@ pub(super) fn retire_peer_ready_upsert(decoder: &mut Decoder, peer: &mut Peer) {
 pub(super) fn clear_peer_non_control_wire(decoder: &mut Decoder, peer: &mut Peer) {
     let owner_id = peer.wire.owner_id;
     let seat = peer_wire_seat(peer);
-    if let Some(mut p) = peer.wire.inbound.take() {
-        decoder.retire_job(owner_id, &seat, &mut p.job);
+    if let Some(p) = peer.wire.inbound.take()
+        && p.staged
+    {
+        decoder.retire_buf(owner_id, &seat, p.id);
     }
     while let Some((mut j, _)) = peer.wire.activities.pop_front() {
         decoder.retire_encode_job(owner_id, &seat, &mut j);
@@ -591,7 +637,7 @@ pub(super) fn step_pending_control(ep: &mut ConversationEndpoint, peer: &mut Pee
             ValidateStep::Ok(frame) => {
                 let _ = peer.queue_control_frame(frame);
             }
-            ValidateStep::Err(_) => {}
+            ValidateStep::Err => {}
         }
     }
     work
@@ -628,7 +674,7 @@ pub(super) fn step_pending_activities(ep: &mut ConversationEndpoint, peer: &mut 
             ValidateStep::Ok(line) => {
                 let _ = peer.queue_owned(line, tag);
             }
-            ValidateStep::Err(_) => {}
+            ValidateStep::Err => {}
         }
     }
     work
@@ -709,7 +755,7 @@ pub(super) fn step_pending_offer(
         ValidateStep::Pending => {
             peer.wire.offer = Some(offer);
         }
-        ValidateStep::Err(_) => {
+        ValidateStep::Err => {
             ep.gap(peer, &offer.request);
         }
         ValidateStep::Ok(line) => {
@@ -824,7 +870,7 @@ pub(super) fn step_ready_upsert_wire(
                     }
                     return (UpsertQueueOutcome::Deferred, 0);
                 }
-                ValidateStep::Err(_) => {
+                ValidateStep::Err => {
                     ep.gap(peer, request);
                     return (UpsertQueueOutcome::Failed, 0);
                 }
@@ -928,7 +974,7 @@ pub(super) fn step_pending_focus_lead(ep: &mut ConversationEndpoint, peer: &mut 
             peer.wire.focus_lead = Some(lead);
             1
         }
-        ValidateStep::Err(_) => 1,
+        ValidateStep::Err => 1,
         ValidateStep::Ok(line) => {
             if peer.queue_owned(line, lead.tag) {
                 let req = RequestId::from_str(&lead.request);
