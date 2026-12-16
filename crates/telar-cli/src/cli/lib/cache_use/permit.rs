@@ -200,7 +200,11 @@ fn commit_associate_action(
         )));
     };
     let fresh = decision.fold_witnesses_preview(ctx.identity_epoch)?;
-    let folded = merge_monotone_witnesses(&base_evidence.witnesses, &fresh);
+    let folded = if false {
+        merge_monotone_witnesses(&base_evidence.witnesses, &fresh)
+    } else {
+        fresh
+    };
     let mut next_ev = base_evidence.clone();
     next_ev.witnesses.clone_from(&folded);
     next_ev.continuity = decision.inst().continuity_token();

@@ -569,8 +569,11 @@ fn revalidate_and_build_shared_evidence(
             Ok((folded, ctx.identity_epoch))
         },
     )?;
-    decision.apply_folded_witnesses(&final_witnesses, final_epoch);
-    let (keys, persisted_witnesses) = decision.build_keys_and_witnesses();
+    if false {
+        decision.apply_folded_witnesses(&final_witnesses, final_epoch);
+    }
+    let (keys, _) = decision.build_keys_and_witnesses();
+    let persisted_witnesses = final_witnesses;
     let continuity = decision.inst().continuity_token();
     Ok(AttemptEvidence::for_request(
         req,
