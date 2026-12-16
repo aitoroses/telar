@@ -25,6 +25,8 @@ mod config_update;
 mod configuration;
 mod context;
 mod conversation_admit;
+#[cfg(test)]
+mod conversation_alloc_proof_test;
 mod conversation_auth;
 #[cfg(test)]
 mod conversation_batch_split_test;
