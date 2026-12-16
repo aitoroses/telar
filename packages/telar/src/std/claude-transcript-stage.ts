@@ -239,7 +239,7 @@ const notifyDigestObserver = (bytes: number): void => {
 };
 
 export const measureStagedChunkBytes = (st: StagedChunk): number => {
-  let bytes = utf8ByteLen(st.curLine) + st.strPoolBytes;
+  let bytes = st.curLineBytes + st.strPoolBytes;
   for (const r of st.parsed ?? st.pendingRows) {
     if (r.replayDigest !== undefined) bytes += 16;
     for (const blk of r.blocks) {
@@ -376,6 +376,7 @@ export interface StagedChunk {
   readonly line: number;
   totalBytes: number;
   curLine: string;
+  curLineBytes: number;
   curDigest: DigestState;
   pendingCr: boolean;
   pendingRows: StagedParsedRow[];
@@ -502,6 +503,7 @@ export const createStagedChunk = (
     line,
     totalBytes: 0,
     curLine: "",
+    curLineBytes: 0,
     curDigest: newDigest(),
     pendingCr: false,
     pendingRows: [],
@@ -567,6 +569,17 @@ export const dropStagedChunks = (
   return { dropped, confirmed };
 };
 
+const appendLinePart = (st: StagedChunk, piece: string, allow: HashAllowance): boolean => {
+  const size = updateDigestBounded(st.curDigest, piece, 0, piece.length, allow);
+  if (size === undefined) return false;
+  const last = st.curLine.charCodeAt(st.curLine.length - 1);
+  const first = piece.charCodeAt(0);
+  const joinsPair = last >= 0xd800 && last <= 0xdbff && first >= 0xdc00 && first <= 0xdfff;
+  st.curLineBytes += joinsPair ? size - 2 : size;
+  st.curLine += piece;
+  return true;
+};
+
 export const feedStagedFragment = (
   st: StagedChunk,
   fragment: string,
@@ -590,14 +603,11 @@ export const feedStagedFragment = (
     if (ch === 0x0a) {
       if (next > segStart) {
         if (st.pendingCr) {
-          if (updateDigestBounded(st.curDigest, "\r", 0, 1, allow) === undefined) return undefined;
-          st.curLine += "\r";
+          if (!appendLinePart(st, "\r", allow)) return undefined;
           st.pendingCr = false;
         }
         const piece = fragment.slice(segStart, next);
-        if (updateDigestBounded(st.curDigest, piece, 0, piece.length, allow) === undefined)
-          return undefined;
-        st.curLine += piece;
+        if (!appendLinePart(st, piece, allow)) return undefined;
       }
       st.pendingCr = false;
       if (!finishLine(st)) return undefined;
@@ -606,29 +616,23 @@ export const feedStagedFragment = (
       continue;
     }
     if (st.pendingCr) {
-      if (updateDigestBounded(st.curDigest, "\r", 0, 1, allow) === undefined) return undefined;
-      st.curLine += "\r";
+      if (!appendLinePart(st, "\r", allow)) return undefined;
       st.pendingCr = false;
     }
     if (next > segStart) {
       const piece = fragment.slice(segStart, next);
-      if (updateDigestBounded(st.curDigest, piece, 0, piece.length, allow) === undefined)
-        return undefined;
-      st.curLine += piece;
+      if (!appendLinePart(st, piece, allow)) return undefined;
     }
     st.pendingCr = true;
     segStart = next + 1;
   }
   if (fragment.length > segStart) {
     if (st.pendingCr) {
-      if (updateDigestBounded(st.curDigest, "\r", 0, 1, allow) === undefined) return undefined;
-      st.curLine += "\r";
+      if (!appendLinePart(st, "\r", allow)) return undefined;
       st.pendingCr = false;
     }
     const piece = fragment.slice(segStart);
-    if (updateDigestBounded(st.curDigest, piece, 0, piece.length, allow) === undefined)
-      return undefined;
-    st.curLine += piece;
+    if (!appendLinePart(st, piece, allow)) return undefined;
   }
   if (!withinStagedBudget(st)) return undefined;
   return allow.used;

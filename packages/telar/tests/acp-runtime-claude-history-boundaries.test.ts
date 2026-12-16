@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { ACP_RUNTIME_ID, acpRuntime } from "../src/std.js";
 
+import { STAGED_CHUNKS, dropStagedChunks } from "../src/std/claude-transcript-stage.js";
+
 const CWD = "/work/seat-1";
 const SESSION = "sess-1";
 const profile = {
@@ -160,7 +162,56 @@ const reduceStagedToItems = (row: string, stageId: string, fragSize: number, sep
 };
 
 describe("acpRuntime claude-project history LF retention boundaries", () => {
-  it("stages all 31 final LF lengths (1048545..1048576) with separate Final within cap and matches direct reduction", () => {
+  it("counts partial UTF-8 lines across split pairs, deferred CR and LF without counting a completed row", () => {
+    const stageId = "line-byte-count";
+    const parts = [
+      '{"text":"字',
+      "\uD83D",
+      "\uDE00",
+      '"}',
+      "\r",
+      "\n{",
+      "\r",
+      " ",
+      "}\n",
+      "{}",
+      "\r",
+      "",
+    ];
+    try {
+      for (const [i, transcript] of parts.entries()) {
+        const out = acpRuntime.dispatch("runtime:history", {
+          profile,
+          session: SESSION,
+          transcript,
+          context: {
+            cwd: CWD,
+            reducer: {
+              phase: "stage",
+              line: 0,
+              stageId,
+              reset: i === 0,
+              final: i === parts.length - 1,
+              maxBytes: 200_000,
+              hashCap: 210_000,
+            },
+          },
+        });
+        expect(out).toMatchObject({ phase: "stage", accepted: true });
+        const st = STAGED_CHUNKS.get(stageId);
+        if (i === parts.length - 1) {
+          expect(st).toBeUndefined();
+          continue;
+        }
+        if (!st) throw new Error(`stage disappeared after fragment ${i}`);
+        expect(st.curLineBytes).toBe(Buffer.byteLength(st.curLine, "utf8"));
+      }
+    } finally {
+      dropStagedChunks([stageId]);
+    }
+  });
+
+  it("stages all 32 final LF lengths (1048545..1048576) with separate Final within cap and matches direct reduction", () => {
     const uuid = "字".repeat(1_000);
     let peak = 0;
     let live = 0;
