@@ -568,6 +568,8 @@ impl ValidateCursor {
                 break;
             }
         }
+        #[cfg(test)]
+        observe::record_encode(self.esc_buf.len());
         if self.esc_buf.is_empty() && self.emitted < frame.len() {
             return None;
         }

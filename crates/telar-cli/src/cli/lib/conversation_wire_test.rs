@@ -3,6 +3,33 @@ use super::{Binding, Decoder, ENTRY, TurnBudget, ValidateStep, WireDirection, Wi
 use serde_json::json;
 
 #[test]
+fn wire_write_continues_at_every_byte_of_a_multibyte_scalar() {
+    use super::super::conversation_wire_frame::{WireFrame, WriteCursor};
+    use std::sync::Arc;
+    for shared in [false, true] {
+        let text = "字😀\nend";
+        let expected = "字😀\\nend".as_bytes();
+        let mut frame = WireFrame::default();
+        if shared {
+            frame.push_json_arc(Arc::from(text), expected.len());
+        } else {
+            frame.push_json_str(text.to_owned(), expected.len());
+        }
+        let mut budget = TurnBudget::fresh();
+        let mut cursor = WriteCursor::new();
+        for byte in expected {
+            let slice = cursor.peek_slice(&mut frame, expected.len(), &mut budget);
+            assert_eq!(slice.first(), Some(byte));
+            cursor.advance(&mut frame, 1);
+        }
+        assert_eq!(
+            cursor.peek_slice(&mut frame, expected.len(), &mut budget),
+            b""
+        );
+    }
+}
+
+#[test]
 fn wire_escape_reservation_survives_short_writes_and_stalls() {
     use super::super::conversation_wire_frame::{WireFrame, WriteCursor};
     let mut frame = WireFrame::default();
