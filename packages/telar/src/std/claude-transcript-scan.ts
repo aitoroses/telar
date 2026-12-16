@@ -225,6 +225,24 @@ export class LineScanner {
     const before = allow.used;
     try {
       for (let i = 0; i < piece.length; i += 1) {
+        if (
+          this.inStr &&
+          !this.strEsc &&
+          this.strHexNeed === 0 &&
+          this.strPendingRawHi < 0 &&
+          !this.strExpectLowSlash &&
+          !this.strExpectLowU
+        ) {
+          const next = this.feedAsciiString(piece, i, allow);
+          if (next < 0) {
+            this.failed = true;
+            return false;
+          }
+          if (next > i) {
+            i = next - 1;
+            continue;
+          }
+        }
         const code = piece.charCodeAt(i);
         if (!this.stepCodeUnit(code, allow)) {
           this.failed = true;
@@ -235,6 +253,73 @@ export class LineScanner {
     } finally {
       notifyDigestObserver(allow.used - before);
     }
+  }
+
+  private feedAsciiString(piece: string, start: number, allow: HashAllowance): number {
+    let end = start;
+    while (end < piece.length) {
+      const c = piece.charCodeAt(end);
+      if (c < 0x20 || c >= 0x80 || c === 0x22 || c === 0x5c) break;
+      end += 1;
+    }
+    const n = end - start;
+    if (n === 0) return start;
+    if (this.strMode === StrMode.Skip) {
+      this.bytePos += n;
+      return end;
+    }
+    if (this.strMode === StrMode.Body) {
+      const take = n <= allow.remaining ? n : allow.remaining;
+      const d = this.bodyDigest;
+      let { h1, h2, h3, h4, len } = d;
+      const stop = start + take;
+      for (let k = start; k < stop; k += 1) {
+        const c = piece.charCodeAt(k);
+        h1 = Math.imul(h1 ^ c, 0x01000193);
+        h2 = Math.imul(h2 ^ (c + len), 0x85ebca6b);
+        h3 = Math.imul(h3 ^ (c ^ (len << 5)), 0xc2b2ae35);
+        h4 = Math.imul((h4 + c) ^ (h1 >>> 13), 0x27d4eb2d);
+        len += 1;
+      }
+      d.h1 = h1;
+      d.h2 = h2;
+      d.h3 = h3;
+      d.h4 = h4;
+      d.len = len;
+      allow.remaining -= take;
+      allow.used += take;
+      this.bodyDecoded += take;
+      this.bodyEscaped += take;
+      this.bytePos += take;
+      return take < n ? -1 : end;
+    }
+    if (this.strMode === StrMode.MatchExact) {
+      if (this.strTargetMatch) {
+        if (this.strTargetPos + n > this.strTarget.length) {
+          this.strTargetMatch = false;
+        } else {
+          for (let k = 0; k < n; k += 1) {
+            if (piece.charCodeAt(start + k) !== this.strTarget.charCodeAt(this.strTargetPos + k)) {
+              this.strTargetMatch = false;
+              break;
+            }
+          }
+          if (this.strTargetMatch) this.strTargetPos += n;
+        }
+      }
+      this.bytePos += n;
+      return end;
+    }
+    if (!this.strOverflow) {
+      if (this.strBufBytes + n <= this.strBufCap) {
+        this.strBuf += piece.slice(start, end);
+        this.strBufBytes += n;
+      } else {
+        this.strOverflow = true;
+      }
+    }
+    this.bytePos += n;
+    return end;
   }
 
   hasContent(): boolean {

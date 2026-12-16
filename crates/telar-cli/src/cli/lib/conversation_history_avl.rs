@@ -4,7 +4,7 @@ use super::conversation_history_packed::{
     ALIAS_NONE, ITEM_NONE, MAX_LONG_ALIASES, MAX_PACKED_ITEMS, PackedAliasLong, PackedAliasMed,
     PackedAliasTiny, PackedIntern, PackedItem, PagedVec, alias_key_tag, alias_split_tags,
     alias_val_prefix, binary_search_run, key_tag_and_body, merge_trailing_runs, run_bounds,
-    str_hint_8, str_hint_22, str_hint_31,
+    str_hint_19, str_hint_22, str_hint_31,
 };
 use super::conversation_source_view::{
     SourceErr, SourceView, compare_token_to_str, compare_tokens, decode_token_bounded,
@@ -605,7 +605,7 @@ impl PackedIndex {
         view: &mut SourceView<'_>,
         key: ItemLookupKey<'_>,
     ) -> Result<Option<ItemMatch>, SourceErr> {
-        let hint = str_hint_8(key.anchor);
+        let hint = str_hint_19(key.anchor);
         let mut cur = self.items_root;
         while cur != ITEM_NONE {
             let item = PackedItem::decode(self.items.get_raw(usize::try_from(cur).unwrap_or(0)));
@@ -631,7 +631,7 @@ impl PackedIndex {
             anchor,
             slot: next_item.slot,
         };
-        let hint = str_hint_8(anchor);
+        let hint = str_hint_19(anchor);
         next_item.sort_hint = hint;
         let mut path = [(0_u32, Dir::Left); 32];
         let mut depth = 0_usize;
@@ -692,7 +692,7 @@ fn cmp_item_key(
     view: &mut SourceView<'_>,
     existing: &PackedItem,
     key: ItemLookupKey<'_>,
-    hint: u8,
+    hint: u32,
 ) -> Result<Ordering, SourceErr> {
     cmp_item_key_with_pos(view, existing, key, hint, None)
 }
@@ -701,7 +701,7 @@ fn cmp_item_key_with_pos(
     view: &mut SourceView<'_>,
     existing: &PackedItem,
     key: ItemLookupKey<'_>,
-    hint: u8,
+    hint: u32,
     key_pos: Option<u32>,
 ) -> Result<Ordering, SourceErr> {
     let prefix_ord = existing
