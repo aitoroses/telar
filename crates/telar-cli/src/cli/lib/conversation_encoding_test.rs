@@ -557,7 +557,7 @@ mod tests {
         let p = page.unwrap();
         assert!(p.complete);
         assert_eq!(p.cursor["offset"], json!(target_offset));
-        assert_eq!(p.items.len(), 2);
+        assert_eq!(p.decoded_items().len(), 2);
     }
 
     fn append_exact_262k_resume_pair(

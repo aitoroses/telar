@@ -979,20 +979,18 @@ pub(super) fn assemble_resume_page(s: &Stream, r: &ResumeState) -> Option<Page> 
     let cursor = s.cursor(r.staged_sent);
     let sep_total = r.delta_encoded.len().saturating_sub(1);
     let mut body = Vec::with_capacity(r.delta_total_bytes.saturating_add(sep_total));
-    let mut items = Vec::with_capacity(r.delta_encoded.len());
-    for (&ord, bytes) in &r.delta_encoded {
+    for bytes in r.delta_encoded.values() {
         if !body.is_empty() {
             body.push(b',');
             #[cfg(test)]
             observe::record_encode(1);
         }
         body.extend_from_slice(bytes);
-        items.push(r.staged_items.get(ord)?.to_value());
     }
-    let line = env.assemble(r.staged_sent, PageEnd::Complete, &body, EnvelopeUse::First)?;
+    let line = env.assemble(r.staged_sent, PageEnd::Complete, body, EnvelopeUse::First)?;
     Some(Page {
         cursor,
-        items,
+        items: Vec::new(),
         complete: true,
         encoded_line: Some(line),
     })

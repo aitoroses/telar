@@ -75,13 +75,13 @@ mod tests {
         req: &str,
     ) -> Vec<Value> {
         let first = drain_open(hist, b, owner, req);
-        let mut items = first.items;
+        let mut items = first.decoded_items();
         let mut cur = first.cursor;
         let mut complete = first.complete;
         while !complete {
             let mut tb = TurnBudget::fresh();
             if let Paged::Ready(p) = hist.next(b, owner, &cur, &mut tb) {
-                items.extend(p.items);
+                items.extend(p.decoded_items());
                 cur = p.cursor;
                 complete = p.complete;
             }

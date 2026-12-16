@@ -78,25 +78,32 @@ impl SnapshotEnvelope {
         &self,
         offset: u64,
         end: PageEnd,
-        body: &[u8],
+        mut body: Vec<u8>,
         use_kind: EnvelopeUse,
     ) -> Option<String> {
         let total = self.frame_len(offset, end, body.len());
         if total > PAGE_BYTES {
             return None;
         }
-        let mut out = Vec::with_capacity(total);
         let head = match end {
             PageEnd::Complete => SNAP_HEAD_TRUE,
             PageEnd::Partial => SNAP_HEAD_FALSE,
         };
-        out.extend_from_slice(head);
-        out.extend_from_slice(&self.mid_cursor);
         let off_str = offset.to_string();
-        out.extend_from_slice(off_str.as_bytes());
-        out.extend_from_slice(&self.mid_meta);
-        out.extend_from_slice(body);
-        out.extend_from_slice(&self.suffix);
+        let body_len = body.len();
+        let start = total
+            .checked_sub(self.suffix.len())?
+            .checked_sub(body_len)?;
+        body.resize(total, 0);
+        body.copy_within(..body_len, start);
+        let mut prefix = body.get_mut(..start)?;
+        for part in [head, &self.mid_cursor, off_str.as_bytes(), &self.mid_meta] {
+            let (field, rem) = prefix.split_at_mut_checked(part.len())?;
+            field.copy_from_slice(part);
+            prefix = rem;
+        }
+        let suffix_at = total.checked_sub(self.suffix.len())?;
+        body.get_mut(suffix_at..)?.copy_from_slice(&self.suffix);
         #[cfg(test)]
         {
             let var = head
@@ -110,7 +117,7 @@ impl SnapshotEnvelope {
             observe::record_encode(obs);
         }
         let _ = use_kind;
-        String::from_utf8(out).ok()
+        String::from_utf8(body).ok()
     }
 
     pub(super) fn cursor(&self, offset: u64) -> Value {
@@ -285,14 +292,7 @@ pub(super) enum PageBuildStep {
     Impossible,
 }
 
-#[derive(Debug, Clone)]
-struct ActivePageItem {
-    item: Value,
-    writer: JsonWriter,
-}
-
-type CarryItem = (usize, Value, Vec<u8>);
-type PendingAccept = (Value, Vec<u8>);
+type CarryItem = (usize, Vec<u8>);
 
 enum AcceptItem {
     Added,
@@ -313,13 +313,12 @@ pub(super) struct PageBuilder {
     env: Option<SnapshotEnvelope>,
     env_use: EnvelopeUse,
     cur_index: usize,
-    page_items: Vec<Value>,
     body: Vec<u8>,
-    active: Option<ActivePageItem>,
-    pending_accept: Option<PendingAccept>,
+    active: Option<JsonWriter>,
+    pending_accept: Option<Vec<u8>>,
     pending_finish: Option<PendingFinish>,
     carry: Option<CarryItem>,
-    carry_writer: Option<(usize, ActivePageItem)>,
+    carry_writer: Option<(usize, JsonWriter)>,
 }
 
 impl PageBuilder {
@@ -329,7 +328,6 @@ impl PageBuilder {
             env: None,
             env_use: EnvelopeUse::First,
             cur_index: start_index,
-            page_items: Vec::new(),
             body: Vec::new(),
             active: None,
             pending_accept: None,
@@ -342,7 +340,6 @@ impl PageBuilder {
     pub(super) fn continue_next(&mut self, start_index: usize) {
         self.env_use = EnvelopeUse::Reused;
         self.cur_index = start_index;
-        self.page_items.clear();
         self.body.clear();
         self.active = None;
         self.pending_accept = None;
@@ -360,19 +357,16 @@ impl PageBuilder {
                     .as_ref()
                     .map_or(0, SnapshotEnvelope::retained_bytes),
             );
-        let act_b = self
-            .active
-            .as_ref()
-            .map_or(0, |a| a.writer.retained_bytes());
-        let pend_b = self.pending_accept.as_ref().map_or(0, |(_, b)| b.len());
+        let act_b = self.active.as_ref().map_or(0, JsonWriter::payload_bytes);
+        let pend_b = self.pending_accept.as_ref().map_or(0, Vec::len);
         let carry_b = self
             .carry
             .as_ref()
-            .map_or(0, |(_, _, b)| b.len())
+            .map_or(0, |(_, b)| b.len())
             .saturating_add(
                 self.carry_writer
                     .as_ref()
-                    .map_or(0, |(_, a)| a.writer.retained_bytes()),
+                    .map_or(0, |(_, a)| a.payload_bytes()),
             );
         env_b
             .saturating_add(self.body.len())
@@ -402,7 +396,7 @@ impl PageBuilder {
     }
 
     fn seed_from_carry(&mut self, total_items: usize) -> Option<bool> {
-        let Some((ord, item, encoded)) = self.carry.take() else {
+        let Some((ord, encoded)) = self.carry.take() else {
             return Some(true);
         };
         if ord != self.cur_index {
@@ -419,8 +413,7 @@ impl PageBuilder {
         if env.frame_len(next_u64, end, encoded.len()) > PAGE_BYTES {
             return None;
         }
-        self.body.extend_from_slice(&encoded);
-        self.page_items.push(item);
+        self.body = encoded;
         self.cur_index = next_idx;
         Some(true)
     }
@@ -485,21 +478,38 @@ impl PageBuilder {
                 return PageBuildStep::Pending;
             }
         }
+        self.assemble_page(pf)
+    }
+
+    fn assemble_page(&mut self, pf: PendingFinish) -> PageBuildStep {
         let Some(env) = self.env.as_ref() else {
             return PageBuildStep::Impossible;
         };
-        let Some(line) = env.assemble(pf.offset, pf.end, &self.body, self.env_use) else {
+        #[cfg(test)]
+        live_ledger::set_page_writer_bytes(self.writer_live_bytes());
+        let body = mem::take(&mut self.body);
+        let assemble = || env.assemble(pf.offset, pf.end, body, self.env_use);
+        #[cfg(test)]
+        let result = live_ledger::measure_loop_alloc(assemble);
+        #[cfg(not(test))]
+        let result = assemble();
+        let Some(line) = result else {
             return PageBuildStep::Impossible;
         };
         let page = Page {
             cursor: env.cursor(pf.offset),
-            items: mem::take(&mut self.page_items),
+            items: Vec::new(),
             complete: pf.end == PageEnd::Complete,
             encoded_line: Some(line),
         };
-        self.body.clear();
         #[cfg(test)]
-        live_ledger::set_page_writer_bytes(self.writer_live_bytes());
+        {
+            live_ledger::set_page_writer_bytes(
+                self.writer_live_bytes()
+                    .saturating_add(page.encoded_line.as_ref().map_or(0, String::len)),
+            );
+            live_ledger::set_page_writer_bytes(self.writer_live_bytes());
+        }
         PageBuildStep::Ready {
             page,
             next_index: self.cur_index,
@@ -508,15 +518,12 @@ impl PageBuilder {
 
     #[cfg(test)]
     fn writer_live_bytes(&self) -> usize {
-        self.body
-            .len()
-            .saturating_add(self.carry.as_ref().map_or(0, |(_, _, b)| b.len()))
-            .saturating_add(self.pending_accept.as_ref().map_or(0, |(_, b)| b.len()))
+        self.retained_bytes()
     }
 
     fn accept_encoded_item(
         &mut self,
-        (item, encoded): (Value, Vec<u8>),
+        encoded: Vec<u8>,
         total_items: usize,
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
@@ -542,13 +549,13 @@ impl PageBuilder {
             .len()
             .saturating_add(sep)
             .saturating_add(encoded.len());
-        if !self.page_items.is_empty() && env.frame_len(next_u64, end, next_body) > PAGE_BYTES {
-            self.carry = Some((self.cur_index, item, encoded));
+        if !self.body.is_empty() && env.frame_len(next_u64, end, next_body) > PAGE_BYTES {
+            self.carry = Some((self.cur_index, encoded));
             return AcceptItem::PageReady(self.begin_finish_page(total_items, budget, metrics));
         }
         if !self.body.is_empty() {
             if budget.encode_rem() == 0 {
-                self.pending_accept = Some((item, encoded));
+                self.pending_accept = Some(encoded);
                 return AcceptItem::PageReady(PageBuildStep::Pending);
             }
             budget.charge_encode(1);
@@ -557,8 +564,13 @@ impl PageBuilder {
             #[cfg(test)]
             observe::record_encode(1);
         }
-        self.body.extend_from_slice(&encoded);
-        self.page_items.push(item);
+        #[cfg(test)]
+        live_ledger::set_page_writer_bytes(self.writer_live_bytes().saturating_add(encoded.len()));
+        if self.body.is_empty() {
+            self.body = encoded;
+        } else {
+            self.body.extend_from_slice(&encoded);
+        }
         self.cur_index = next_idx;
         #[cfg(test)]
         live_ledger::set_page_writer_bytes(self.writer_live_bytes());
@@ -577,7 +589,7 @@ impl PageBuilder {
         if let Some((ord, mut act)) = self.carry_writer.take()
             && ord == self.cur_index
         {
-            act.writer.set_soft_limit(None);
+            act.set_soft_limit(None);
             self.active = Some(act);
             return AcceptItem::Added;
         }
@@ -587,9 +599,13 @@ impl PageBuilder {
         let Some(slot) = items.get_mut(self.cur_index) else {
             return AcceptItem::Impossible;
         };
-        let item = slot.to_value();
+        let mut item = slot.without_text().to_value();
         if !slot.text.is_empty() {
-            *slot = Arc::new(slot.without_text());
+            let value = Arc::make_mut(slot);
+            let Some(text) = item.get_mut("text") else {
+                return AcceptItem::Impossible;
+            };
+            *text = Value::String(mem::take(&mut value.text));
             #[cfg(test)]
             live_ledger::set_stream_items(items, &[]);
         }
@@ -606,13 +622,13 @@ impl PageBuilder {
             return AcceptItem::Impossible;
         };
         let max_item = env.max_body_len(next_u64, end);
-        let mut writer = JsonWriter::new_value(item.clone(), max_item);
-        if !self.page_items.is_empty() {
+        let mut writer = JsonWriter::new_value(item, max_item);
+        if !self.body.is_empty() {
             let sep = usize::from(!self.body.is_empty());
             let used = env.frame_len(next_u64, end, self.body.len().saturating_add(sep));
             writer.set_soft_limit(Some(PAGE_BYTES.saturating_sub(used)));
         }
-        self.active = Some(ActivePageItem { item, writer });
+        self.active = Some(writer);
         AcceptItem::Added
     }
 
@@ -622,10 +638,12 @@ impl PageBuilder {
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
     ) -> AcceptItem {
+        #[cfg(test)]
+        live_ledger::set_page_writer_bytes(self.writer_live_bytes());
         let Some(mut active) = self.active.take() else {
             return AcceptItem::Impossible;
         };
-        match active.writer.step(budget, metrics) {
+        match active.step(budget, metrics) {
             WriteStep::Pending => {
                 self.active = Some(active);
                 AcceptItem::PageReady(PageBuildStep::Pending)
@@ -636,7 +654,7 @@ impl PageBuilder {
             }
             WriteStep::Overflow => AcceptItem::Impossible,
             WriteStep::Done(encoded) => {
-                self.accept_encoded_item((active.item, encoded), total_items, budget, metrics)
+                self.accept_encoded_item(encoded, total_items, budget, metrics)
             }
         }
     }

@@ -131,7 +131,7 @@ mod tests {
         fs::write(path, edited).unwrap();
         let after_edit = drain_open_page(hist, b, StreamOwner(4), "r-4", Some(cur_cursor));
         assert_ne!(after_edit.cursor["epoch"], cur_cursor["epoch"]);
-        assert_eq!(after_edit.items[0]["text"], json!("MOD-file"));
+        assert_eq!(after_edit.decoded_items()[0]["text"], json!("MOD-file"));
 
         let repl2 = tdir.join("s1.tmp2");
         fs::write(
@@ -156,7 +156,7 @@ mod tests {
         hist.release(b, StreamOwner(2));
         let unchanged = drain_open_page(hist, b, StreamOwner(3), "r-3", Some(resumed_cursor));
         assert_eq!(unchanged.cursor["epoch"], resumed_cursor["epoch"]);
-        assert_eq!(unchanged.items, Vec::<Value>::new());
+        assert_eq!(unchanged.decoded_items(), Vec::<Value>::new());
 
         append_str(
             path,
@@ -217,8 +217,8 @@ mod tests {
 
         let resumed = drain_open_page(&mut hist, &b, StreamOwner(2), "r-2", Some(&first.cursor));
         assert_ne!(resumed.cursor["epoch"], first.cursor["epoch"]);
-        let texts: Vec<&str> = resumed
-            .items
+        let delivered = resumed.decoded_items();
+        let texts: Vec<&str> = delivered
             .iter()
             .filter_map(|i| i["text"].as_str())
             .collect();
@@ -558,7 +558,7 @@ mod tests {
         let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
         let b = binding_for(SEAT1, "gen-1");
         let page = drain_open_page(&mut hist, &b, StreamOwner(1), "r-1", None);
-        assert_eq!(page.items.len(), 3);
+        assert_eq!(page.decoded_items().len(), 3);
         assert!(!hist.has_pending_work(&b, StreamOwner(1)));
         let (before, _) = hist.metrics_snapshot();
         for i in 0..100_usize {
@@ -826,10 +826,10 @@ mod tests {
                 break;
             }
         }
-        let page = page.expect("expected ready for 300k record");
+        let items = page.expect("300k page").decoded_items();
         let (m3, _) = hist.metrics_snapshot();
-        assert!(m3.read_bytes < 310_000 && page.items.len() == 1);
-        assert_eq!(page.items[0]["text"].as_str().unwrap().len(), 300_000);
+        assert!(m3.read_bytes < 310_000 && items.len() == 1);
+        assert_eq!(items[0]["text"].as_str().unwrap().len(), 300_000);
         assert_single_turn_250k(&routes, &mut hist, &tdir, &cwd);
     }
 
@@ -915,7 +915,7 @@ mod tests {
             Some(&p_init.cursor),
         );
         assert_eq!(p_fit.cursor["epoch"], p_init.cursor["epoch"]);
-        assert_eq!(p_fit.items.len(), 1);
+        assert_eq!(p_fit.decoded_items().len(), 1);
         hist.release(&b1, StreamOwner(2));
         verify_oversized_resume_yields_to_seat2(
             &mut hist,
@@ -944,7 +944,7 @@ mod tests {
         let b2 = binding_for(SEAT2, "gen-2");
         assert_eq!(
             drain_open_page(hist, &b2, StreamOwner(2), "r-2", None)
-                .items
+                .decoded_items()
                 .len(),
             3
         );
@@ -973,7 +973,7 @@ mod tests {
         let b = binding_for(SEAT1, "gen-1");
         assert_eq!(
             drain_open_page(&mut hist, &b, StreamOwner(1), "r-1", None)
-                .items
+                .decoded_items()
                 .len(),
             3
         );

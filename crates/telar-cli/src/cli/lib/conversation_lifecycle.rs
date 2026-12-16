@@ -19,6 +19,17 @@ pub struct Page {
     pub encoded_line: Option<String>,
 }
 
+#[cfg(test)]
+impl Page {
+    pub(super) fn decoded_items(&self) -> Vec<Value> {
+        let mut frame: Value = serde_json::from_str(self.encoded_line.as_deref().unwrap()).unwrap();
+        let Value::Array(items) = frame["items"].take() else {
+            panic!("missing snapshot items")
+        };
+        items
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Paged {
     Ready(Page),

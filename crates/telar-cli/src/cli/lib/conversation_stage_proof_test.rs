@@ -354,8 +354,8 @@ mod tests {
             match hist.page(b, owner, (req, None), &mut TurnBudget::fresh()) {
                 Paged::Pending => {}
                 Paged::Ready(p) => {
-                    assert!(p.complete && p.items.len() == 1);
-                    return p.items[0]["text"].clone();
+                    assert!(p.complete && p.decoded_items().len() == 1);
+                    return p.decoded_items()[0]["text"].clone();
                 }
                 Paged::Unavailable => panic!("live stage was evicted or broken"),
             }

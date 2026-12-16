@@ -169,7 +169,7 @@ mod tests {
             done = p.complete;
             pages.push(p);
         }
-        let items = pages.iter().flat_map(|p| p.items.clone()).collect();
+        let items = pages.iter().flat_map(Page::decoded_items).collect();
         (pages, items)
     }
 
@@ -481,7 +481,7 @@ mod tests {
             (&b1, StreamOwner(1), "r-s1"),
             (&b2, StreamOwner(2), "r-s2"),
         );
-        assert!(s2_first && p1.items.len() == 1);
+        assert!(s2_first && p1.decoded_items().len() == 1);
         assert_idle_zero_io(&mut hist, &b1, StreamOwner(1));
         append_str(&file1, "\n");
         assert_eq!(
@@ -585,7 +585,7 @@ mod tests {
             (&b1, StreamOwner(10), &long_req),
             (&b2, StreamOwner(11), "r-s2"),
         );
-        assert!(s2_first && p1.complete && p1.items.len() == 128);
+        assert!(s2_first && p1.complete && p1.decoded_items().len() == 128);
         let (m_open, _) = hist.metrics_snapshot();
         assert!(m_open.page_encode_bytes < 200_000 && m_open.worst_pump_bytes <= 400_000);
         verify_long_request_resume_and_reject(
@@ -704,7 +704,7 @@ mod tests {
         );
         assert!(seed_turns >= 2 && s2_hit);
         assert_eq!(page_ok.cursor["epoch"], from_cur["epoch"]);
-        assert_eq!(page_ok.items.len(), 5);
+        assert_eq!(page_ok.decoded_items().len(), 5);
 
         hist.release(&b1, StreamOwner(2));
         hist.release(&b2, StreamOwner(3));

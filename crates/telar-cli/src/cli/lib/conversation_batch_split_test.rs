@@ -69,7 +69,7 @@ mod tests {
         from: Option<&Value>,
     ) -> SnapshotResult {
         let first = drain_page(hist, b, owner, req, from)?;
-        let mut all = first.items;
+        let mut all = first.decoded_items();
         let mut cur = first.cursor;
         let mut complete = first.complete;
         let mut steps = 0_usize;
@@ -81,7 +81,7 @@ mod tests {
             let mut tb = TurnBudget::fresh();
             match hist.next(b, owner, &cur, &mut tb) {
                 Paged::Ready(p) => {
-                    all.extend(p.items);
+                    all.extend(p.decoded_items());
                     cur = p.cursor;
                     complete = p.complete;
                 }
@@ -199,9 +199,9 @@ mod tests {
             p.cursor
         );
         assert!(p.complete);
-        assert_eq!(p.items.len(), 1);
-        assert_eq!(p.items[0]["revision"], json!(1));
-        assert_eq!(p.items[0]["text"], json!(format!("{text}-0")));
+        assert_eq!(p.decoded_items().len(), 1);
+        assert_eq!(p.decoded_items()[0]["revision"], json!(1));
+        assert_eq!(p.decoded_items()[0]["text"], json!(format!("{text}-0")));
         assert_eq!(p.cursor["offset"], json!(2));
     }
     #[test]
@@ -517,7 +517,7 @@ mod tests {
             resumed.cursor,
             json!({ "epoch": check.grp_cur["epoch"], "offset": want_off })
         );
-        assert_eq!(resumed.items, direct_full[n.saturating_mul(2)..]);
+        assert_eq!(resumed.decoded_items(), direct_full[n.saturating_mul(2)..]);
     }
 
     #[test]
