@@ -22,6 +22,7 @@ platform = 'cfg(target_os = "macos")'
 filter = '''
   test(watch_links_completion::) | test(recovery_r2::real_start::)
   | test(host_loop_exposes_refusal_report) | test(acp_turns::)
+  | (binary(=suite) & package(=telar-cli) & test(/^(acp_live|attach|conversation|disk_denied_watch_cli)/))
 '''
 priority = 99
 threads-required = "num-test-threads"
