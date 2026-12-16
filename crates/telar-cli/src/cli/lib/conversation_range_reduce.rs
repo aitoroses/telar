@@ -3,7 +3,7 @@ type KeyPage = (u64, bool, Vec<String>, Vec<String>);
 use super::attach_transcript::Transcript;
 use super::conversation_budget::{BudgetReservation, SettleMode, TurnBudget};
 use super::conversation_history_batch::{
-    ExchangeStep, PinnedPool, StageInputs, build_alias_handles, exchange_max_bytes,
+    AliasCursor, ExchangeStep, PinnedPool, StageInputs, build_alias_handles, exchange_max_bytes,
     pack_items_inputs, settle_stage_hash,
 };
 use super::conversation_history_compact::{
@@ -52,6 +52,7 @@ enum RangePhase {
         replay_keys: Vec<String>,
         alias_keys: Vec<String>,
         keys_done: KeysDone,
+        alias_cursor: AliasCursor,
     },
     NeedItems {
         inputs: StageInputs,
@@ -149,8 +150,10 @@ impl RangeReducerPass {
             RangePhase::DrainKeys {
                 replay_keys,
                 alias_keys,
+                alias_cursor,
                 ..
             } => {
+                total = total.saturating_add(alias_cursor.retained_bytes());
                 for s in replay_keys.iter().chain(alias_keys.iter()) {
                     total = total.saturating_add(s.len());
                 }
@@ -441,6 +444,7 @@ impl RangeReducerPass {
             replay_keys: page.replay_keys,
             alias_keys: page.alias_keys,
             keys_done: page.done,
+            alias_cursor: AliasCursor::default(),
         };
         RangeTick::Continue
     }
@@ -455,45 +459,38 @@ impl RangeReducerPass {
         let RangePhase::DrainKeys {
             lines,
             has_visible,
-            mut replay_keys,
-            mut alias_keys,
+            replay_keys,
+            alias_keys,
             keys_done,
-        } = mem::replace(&mut self.phase, RangePhase::Finished)
+            alias_cursor,
+        } = &mut self.phase
         else {
             return RangeTick::Failed;
         };
-        if keys_done == KeysDone::More {
-            return self.fetch_more_keys(
-                world,
-                route_meta,
-                (lines, has_visible, replay_keys, alias_keys),
-                (budget, metrics),
+        if *keys_done == KeysDone::More {
+            let page = (
+                *lines,
+                *has_visible,
+                mem::take(replay_keys),
+                mem::take(alias_keys),
             );
+            return self.fetch_more_keys(world, route_meta, page, (budget, metrics));
         }
-        if !has_visible && alias_keys.is_empty() {
-            return self.finish_empty(lines);
+        if !*has_visible && alias_keys.is_empty() {
+            let count = *lines;
+            return self.finish_empty(count);
         }
 
-        let seen = index.lookup_seen(&replay_keys, metrics);
         let mut view = SourceView::file(at, self.cursor.stamp(), cache, budget, metrics);
         let (alias_handles, local_links) =
-            match build_alias_handles(index, &mut view, &alias_keys, &mut self.pinned) {
+            match build_alias_handles(index, &mut view, alias_keys, &mut self.pinned, alias_cursor)
+            {
                 Ok(pair) => pair,
-                Err(SourceErr::Budget) => {
-                    self.phase = RangePhase::DrainKeys {
-                        lines,
-                        has_visible,
-                        replay_keys,
-                        alias_keys,
-                        keys_done: KeysDone::Done,
-                    };
-                    return RangeTick::Pending;
-                }
+                Err(SourceErr::Budget) => return RangeTick::Pending,
                 Err(SourceErr::StampChanged(s)) => return RangeTick::StampChanged(s),
                 Err(SourceErr::Invalid) => return self.fail_and_close(world, (budget, metrics)),
             };
-        replay_keys.clear();
-        alias_keys.clear();
+        let seen = index.lookup_seen(replay_keys, metrics);
         self.phase = RangePhase::NeedItems {
             inputs: StageInputs::new(seen, alias_handles, local_links),
             str_pool: Vec::new(),
@@ -538,6 +535,7 @@ impl RangeReducerPass {
                     replay_keys,
                     alias_keys,
                     keys_done: KeysDone::More,
+                    alias_cursor: AliasCursor::default(),
                 };
                 return RangeTick::Pending;
             }
@@ -561,6 +559,7 @@ impl RangeReducerPass {
             replay_keys,
             alias_keys,
             keys_done: page.done,
+            alias_cursor: AliasCursor::default(),
         };
         RangeTick::Continue
     }

@@ -286,4 +286,78 @@ mod tests {
         assert_ne!(pool_pos[0], EMPTY_SOURCE_POS);
         assert_eq!(ok_count, 2_048);
     }
+
+    type AliasFixture = (HistoryIndex, Vec<String>, Vec<u8>);
+    fn alias_fixture() -> AliasFixture {
+        use super::super::conversation_source_view::SOURCE_PAGE_BYTES;
+        let mut src = Vec::new();
+        let mut keys = Vec::new();
+        let mut index = HistoryIndex::default();
+        let mut metrics = HistoryMetrics::default();
+        for n in 0..16_usize {
+            src.resize(n.checked_mul(SOURCE_PAGE_BYTES).unwrap(), b' ');
+            let key = format!("k-{n}");
+            let value = format!("v-{n}-{}", "x".repeat(512));
+            let pos = (
+                append_json_string(&mut src, &key),
+                append_json_string(&mut src, &value),
+            );
+            let mut tb = TurnBudget::fresh();
+            let mut view = SourceView::slice(&src, &mut tb, &mut metrics);
+            let tagged = format!("u:{key}");
+            assert!(
+                index
+                    .packed
+                    .insert_alias(
+                        &mut view,
+                        (&tagged, &format!("m:{value}")),
+                        pos,
+                        &mut InPlaceMergeState::default()
+                    )
+                    .unwrap()
+            );
+            keys.push(tagged);
+        }
+        (index, keys, src)
+    }
+    #[test]
+    fn cold_alias_handles_resume_past_the_first_read_budget() {
+        use super::super::attach_transcript::Transcript;
+        use super::super::conversation_history_batch::{
+            AliasCursor, PinnedPool, build_alias_handles,
+        };
+        use super::super::conversation_source_view::SourceCache;
+        use std::fs;
+        use telar_scratch::scratch;
+        let root = scratch("alias-resume").unwrap();
+        let file = root.join("keys.jsonl");
+        let (index, keys, src) = alias_fixture();
+        let mut metrics = HistoryMetrics::default();
+        fs::write(&file, src).unwrap();
+        let at = Transcript::locate(root.to_str().unwrap(), file.to_str().unwrap()).unwrap();
+        let stamp = at.stamp().unwrap();
+        let mut pinned = PinnedPool::default();
+        let mut cache = SourceCache::new(4);
+        let mut cursor = AliasCursor::default();
+        for turn in 0..8 {
+            let mut tb = TurnBudget::fresh();
+            let mut view = SourceView::file(&at, stamp, &mut cache, &mut tb, &mut metrics);
+            match build_alias_handles(&index, &mut view, &keys, &mut pinned, &mut cursor) {
+                Ok((handles, links)) => {
+                    assert!(turn > 0);
+                    assert_eq!(links.len(), 0);
+                    assert_eq!(handles.len(), keys.len());
+                    assert!(handles.iter().enumerate().all(|(n, h)| h[0] == n));
+                    return;
+                }
+                Err(SourceErr::Budget) => {}
+                Err(SourceErr::StampChanged(_) | SourceErr::Invalid) => panic!("invalid source"),
+            }
+        }
+        panic!(
+            "no progress after eight turns with {} handles and {} bytes read",
+            pinned.len(),
+            metrics.read_bytes
+        );
+    }
 }
