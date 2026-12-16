@@ -11,12 +11,13 @@ use super::conversation_history_compact::CompactHistoryItem;
 use super::conversation_history_index::{
     HistoryIndex, HistoryMetrics, PAGE_BYTES, PageEnd, u64_decimal_len,
 };
+use super::conversation_inbound_frame::RequestId;
 use super::conversation_item_encoder::{ItemEncodeStep, ItemFrameEncoder};
 use super::conversation_json_writer::{JsonWriter, WriteStep};
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
 use super::conversation_source_view::{SourceErr, SourceView};
-use super::conversation_wire_frame::WireFrame;
+use super::conversation_wire_frame::{WireFrame, json_escaped_body_len};
 use core::mem;
 use core::task::Poll;
 use serde_json::{Value, json};
@@ -50,12 +51,33 @@ const SNAP_FIXED_STATIC: usize = SNAP_HEAD_PREFIX.len()
     + 1;
 const MIN_VAR_LEN: usize = 5;
 
+pub(super) fn exact_snapshot_frame_len(
+    binding: &Binding,
+    request: &RequestId,
+    epoch: &str,
+) -> usize {
+    SNAP_FIXED_STATIC
+        .saturating_add(MIN_VAR_LEN)
+        .saturating_add(json_escaped_body_len(epoch).saturating_add(2))
+        .saturating_add(json_escaped_body_len(&binding.generation).saturating_add(2))
+        .saturating_add(json_escaped_body_len(&binding.instance).saturating_add(2))
+        .saturating_add(request.escaped_len().saturating_add(2))
+        .saturating_add(json_escaped_body_len(&binding.seat).saturating_add(2))
+        .saturating_add(json_escaped_body_len(&binding.surface).saturating_add(2))
+}
+
+pub(super) fn min_snapshot_frame_len(binding: &Binding, request: &RequestId) -> usize {
+    exact_snapshot_frame_len(binding, request, "")
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct SnapshotEnvelope {
     epoch: String,
     mid_cursor: Vec<u8>,
     mid_meta: Vec<u8>,
-    suffix: Vec<u8>,
+    suffix_before_req: Vec<u8>,
+    request: RequestId,
+    suffix_after_req: Vec<u8>,
     static_len: usize,
 }
 
@@ -92,17 +114,20 @@ impl SnapshotEnvelope {
         self.mid_cursor
             .len()
             .saturating_add(self.mid_meta.len())
-            .saturating_add(self.suffix.len())
+            .saturating_add(self.suffix_before_req.len())
+            .saturating_add(self.suffix_after_req.len())
     }
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct EnvelopeBuilder {
     epoch: String,
-    fields: [String; 6],
+    request: RequestId,
+    fields: [String; 5],
     encoded: Vec<Vec<u8>>,
     active: Option<JsonWriter>,
     fixed_charged: usize,
+    req_charged: usize,
     total_len: usize,
 }
 
@@ -114,20 +139,21 @@ pub(super) enum EnvelopeStep {
 }
 
 impl EnvelopeBuilder {
-    pub(super) fn new(binding: &Binding, request: &str, epoch: &str) -> Self {
+    pub(super) fn new(binding: &Binding, request: &RequestId, epoch: &str) -> Self {
         Self {
             epoch: epoch.to_owned(),
+            request: request.clone(),
             fields: [
                 epoch.to_owned(),
                 binding.generation.clone(),
                 binding.instance.clone(),
-                request.to_owned(),
                 binding.seat.clone(),
                 binding.surface.clone(),
             ],
-            encoded: Vec::with_capacity(6),
+            encoded: Vec::with_capacity(5),
             active: None,
             fixed_charged: 0,
+            req_charged: 0,
             total_len: SNAP_FIXED_STATIC.saturating_add(MIN_VAR_LEN),
         }
     }
@@ -155,6 +181,36 @@ impl EnvelopeBuilder {
         metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(rem);
         self.fixed_charged = SNAP_FIXED_STATIC;
         Some(rem)
+    }
+
+    fn charge_request(
+        &mut self,
+        budget: &mut TurnBudget,
+        metrics: &mut HistoryMetrics,
+    ) -> Option<bool> {
+        let target = self.request.escaped_len().saturating_add(2);
+        if self
+            .total_len
+            .saturating_add(target.saturating_sub(self.req_charged))
+            > PAGE_BYTES
+        {
+            return None;
+        }
+        let rem = target.saturating_sub(self.req_charged);
+        if rem == 0 {
+            return Some(true);
+        }
+        let take = budget.max_encode(rem);
+        if take == 0 {
+            return Some(false);
+        }
+        budget.charge_encode(take);
+        metrics.page_encode_bytes = metrics.page_encode_bytes.saturating_add(take);
+        #[cfg(test)]
+        observe::record_encode(take);
+        self.req_charged = self.req_charged.saturating_add(take);
+        self.total_len = self.total_len.saturating_add(take);
+        Some(self.req_charged >= target)
     }
 
     fn step_one_field(
@@ -191,20 +247,24 @@ impl EnvelopeBuilder {
         #[cfg(test)]
         observe::record_encode(charged);
         let _ = charged;
-        while self.encoded.len() < 6 {
+        while self.encoded.len() < 5 {
             match self.step_one_field(budget, metrics) {
                 None => return EnvelopeStep::Overflow,
                 Some(false) => return EnvelopeStep::Pending,
                 Some(true) => {}
             }
         }
+        match self.charge_request(budget, metrics) {
+            None => return EnvelopeStep::Overflow,
+            Some(false) => return EnvelopeStep::Pending,
+            Some(true) => {}
+        }
         self.finish()
     }
 
     fn finish(&mut self) -> EnvelopeStep {
         let mut parts = mem::take(&mut self.encoded).into_iter();
-        let (Some(ep), Some(gen_j), Some(inst), Some(req), Some(seat), Some(surf)) = (
-            parts.next(),
+        let (Some(ep), Some(gen_j), Some(inst), Some(seat), Some(surf)) = (
             parts.next(),
             parts.next(),
             parts.next(),
@@ -215,25 +275,23 @@ impl EnvelopeBuilder {
         };
         let mid_cursor = concat_bytes(&[SNAP_CURSOR_OPEN, &ep, SNAP_OFFSET_KEY]);
         let mid_meta = concat_bytes(&[SNAP_FMT_GEN, &gen_j, SNAP_INST_KEY, &inst, SNAP_ITEMS_OPEN]);
-        let suffix = concat_bytes(&[
-            SNAP_KIND_REQ,
-            &req,
-            SNAP_SEAT_KEY,
-            &seat,
-            SNAP_SURF_KEY,
-            &surf,
-            b"}",
-        ]);
+        let suffix_before_req = concat_bytes(&[SNAP_KIND_REQ, b"\""]);
+        let suffix_after_req =
+            concat_bytes(&[b"\"", SNAP_SEAT_KEY, &seat, SNAP_SURF_KEY, &surf, b"}"]);
         let static_len = SNAP_HEAD_PREFIX
             .len()
             .saturating_add(mid_cursor.len())
             .saturating_add(mid_meta.len())
-            .saturating_add(suffix.len());
+            .saturating_add(suffix_before_req.len())
+            .saturating_add(self.request.escaped_len())
+            .saturating_add(suffix_after_req.len());
         EnvelopeStep::Ready(SnapshotEnvelope {
             epoch: mem::take(&mut self.epoch),
             mid_cursor,
             mid_meta,
-            suffix,
+            suffix_before_req,
+            request: self.request.clone(),
+            suffix_after_req,
             static_len,
         })
     }
@@ -327,10 +385,10 @@ impl FrameSink {
         };
         let digits = offset.to_string();
         let head = concat_bytes(&[head_tag, &env.mid_cursor, digits.as_bytes(), &env.mid_meta]);
-        let mut suffix = Vec::with_capacity(env.suffix.len().checked_add(1)?);
-        suffix.extend_from_slice(&env.suffix);
         parts.frame.prepend_raw(head);
-        parts.frame.push_raw(suffix);
+        parts.frame.push_raw(env.suffix_before_req.clone());
+        parts.frame.push_request_id(&env.request);
+        parts.frame.push_raw(env.suffix_after_req.clone());
         Some(Self {
             frame: parts.frame,
             offset,
@@ -401,7 +459,7 @@ pub(super) struct PageBuilder {
 impl PageBuilder {
     pub(super) fn new(
         binding: &Binding,
-        request: &str,
+        request: &RequestId,
         epoch: &str,
         start_index: usize,
         remaining: usize,

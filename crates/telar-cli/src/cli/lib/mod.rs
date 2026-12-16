@@ -70,6 +70,7 @@ mod conversation_history_state;
 #[cfg(test)]
 mod conversation_history_test;
 mod conversation_host;
+mod conversation_inbound_frame;
 mod conversation_item_encoder;
 mod conversation_json_writer;
 #[cfg(test)]
@@ -86,6 +87,8 @@ mod conversation_page_writer;
 mod conversation_partial_test;
 mod conversation_range_delta;
 mod conversation_range_reduce;
+#[cfg(test)]
+mod conversation_reopen_r1_test;
 mod conversation_requests;
 #[cfg(test)]
 mod conversation_reserve_test;

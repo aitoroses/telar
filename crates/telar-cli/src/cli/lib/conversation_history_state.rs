@@ -20,6 +20,7 @@ use super::conversation_history_resume::{
     RebuildState, ResumeState, start_rebuild_for_tail, step_rebuild_for_tail,
 };
 use super::conversation_history_stage::{ReduceLimits, StageTracker};
+use super::conversation_inbound_frame::RequestId;
 use super::conversation_lifecycle::StreamOwner;
 #[cfg(test)]
 use super::conversation_live_ledger::live_ledger;
@@ -112,6 +113,8 @@ pub(super) struct Stream {
     periodic_mode: PeriodicMode,
     #[cfg(test)]
     pub(super) batch_commits: usize,
+    #[cfg(test)]
+    pub(super) dup_text_copy: Vec<String>,
     pub(super) touched: u64,
     pub(super) phase: StreamPhase,
 }
@@ -133,7 +136,7 @@ impl Stream {
         (owner, seat): (StreamOwner, String),
         route: Route,
         (version, touched): (u64, u64),
-        (epoch, request): (String, String),
+        (epoch, request): (String, RequestId),
         (stages, watch_mode): (StageTracker, WatchMode),
     ) -> Option<Self> {
         let at = Arc::new(Transcript::locate(&route.root, &route.path)?);
@@ -178,6 +181,8 @@ impl Stream {
             periodic_mode: PeriodicMode::Enabled,
             #[cfg(test)]
             batch_commits: 0,
+            #[cfg(test)]
+            dup_text_copy: Vec::new(),
             touched,
             phase: StreamPhase::Opening(open),
         })
@@ -361,6 +366,9 @@ impl Stream {
         budget: &mut TurnBudget,
         metrics: &mut HistoryMetrics,
     ) -> Option<Upserts> {
+        if !self.index_ready || self.index.dirty {
+            return Some(Vec::new());
+        }
         let mut out = Vec::new();
         while out.len() < UPSERT_TURN_ITEMS {
             let Some(&rev) = self.pending.front() else {
@@ -418,6 +426,8 @@ impl Stream {
         self.source_cache.clear();
         self.index.clear_metadata();
         self.index_ready = false;
+        #[cfg(test)]
+        self.dup_text_copy.clear();
         self.incomplete = None;
         self.recheck_incomplete = IncompleteRecheck::Idle;
         self.phase = StreamPhase::Detached;
@@ -427,6 +437,13 @@ impl Stream {
 
     pub(super) fn adopt_verified_stamp(&mut self, verified: FileStamp) {
         adopt_verified_stamp_for_stream(self, verified);
+    }
+
+    pub(super) fn invalidate_dirty_index(&mut self) {
+        if self.index.dirty {
+            self.index.clear_metadata();
+            self.index_ready = self.committed_end == 0;
+        }
     }
 
     pub(super) fn verify_prefix_cut(
@@ -625,7 +642,7 @@ impl Stream {
 
     pub(super) fn begin_resume(
         &mut self,
-        target: (&Binding, StreamOwner, &str),
+        target: (&Binding, StreamOwner, &RequestId),
         from: &Value,
     ) -> bool {
         super::conversation_history_resume::begin_resume(self, target, from)
@@ -692,6 +709,7 @@ impl Stream {
     fn handle_tail_stamp_change(&mut self, stamp: FileStamp) -> Option<()> {
         self.tail_deferred = None;
         self.tail_reduce = None;
+        self.invalidate_dirty_index();
         self.source_cache.reset_for_stamp(stamp);
         if stamp.id() != self.file_id
             || stamp.size() < self.committed_end
@@ -732,7 +750,12 @@ impl Stream {
                 VerifyOutcome::Failed => return None,
             }
         }
-        if matches!(self.phase, StreamPhase::Rebuilding(_)) {
+        if matches!(self.phase, StreamPhase::Rebuilding(_))
+            || (!self.index_ready && self.committed_end > 0 && !self.pending.is_empty())
+        {
+            if !matches!(self.phase, StreamPhase::Rebuilding(_)) {
+                start_rebuild_for_tail(self);
+            }
             step_rebuild_for_tail(self, world, budget, metrics)?;
             return self.pop_pending(budget, metrics);
         }
@@ -821,9 +844,12 @@ impl Stream {
         if cur.id() != self.file_id || cur.size() < self.committed_end || cur.size() > MAX_BYTES {
             return None;
         }
-        if cur != self.validated_stamp {
+        let woke = self.take_dirty();
+        if cur != self.validated_stamp || woke {
             self.tail_reduce = None;
             self.tail_deferred = None;
+            self.invalidate_dirty_index();
+            self.source_cache.clear();
             return match self.verify_prefix_cut(cur, budget, metrics) {
                 VerifyOutcome::Pending | VerifyOutcome::Verified(_) => Some(()),
                 VerifyOutcome::Failed => None,
@@ -867,22 +893,6 @@ impl Stream {
         }
     }
 
-    #[cfg(test)]
-    fn observe_tail(&mut self, count: usize) {
-        if count == 500 && live_ledger::unannounced_pull_clone_enabled() {
-            live_ledger::measure_loop_alloc(|| {
-                let dup = vec![0_u8; 1_450_000];
-                black_box(&dup);
-            });
-        }
-        live_ledger::set_stream_pending_revisions(&self.pending);
-        live_ledger::mark_commit_peak();
-        self.batch_commits = self.batch_commits.saturating_add(1);
-        if observe::tracking_rust_peaks() {
-            observe::record_rust_queue_peak(self.pending_retained_bytes());
-            observe::record_rust_stream_peak(self.retained_bytes());
-        }
-    }
     fn commit_tail_reduced(
         &mut self,
         red: ReducedRangeChunk,
@@ -924,7 +934,7 @@ impl Stream {
             stamp: meta.stamp,
         });
         #[cfg(test)]
-        self.observe_tail(changes.len());
+        opening::observe_tail(self, &changes);
         Some(())
     }
 

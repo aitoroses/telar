@@ -10,7 +10,7 @@ use super::conversation_auth::hex;
 use super::conversation_budget::TurnBudget;
 #[cfg(test)]
 use super::conversation_budget::observe;
-use super::conversation_history_avl::{AliasMatch, ItemLookupKey, PackedIndex};
+use super::conversation_history_avl::{ItemLookupKey, PackedIndex};
 use super::conversation_history_batch::PinnedPool;
 use super::conversation_history_compact::{
     AnchorPrefix, CompactHistoryItem, CompactItemDelta, CompactItemId, CompactRole,
@@ -301,6 +301,7 @@ pub(super) struct HistoryIndex {
     pub(super) next_order: u64,
     pub(super) packed: PackedIndex,
     pub(super) meta_bytes: usize,
+    pub(super) dirty: bool,
 }
 
 impl HistoryIndex {
@@ -324,6 +325,7 @@ impl HistoryIndex {
         self.next_order = 0;
         self.packed.clear();
         self.meta_bytes = 0;
+        self.dirty = false;
     }
 
     pub(super) fn lookup_seen(&self, keys: &[String], metrics: &mut HistoryMetrics) -> Vec<String> {
@@ -347,12 +349,8 @@ impl HistoryIndex {
         let Some(found) = self.packed.lookup_alias(view, key)? else {
             return Ok(None);
         };
-        let val_pos = match &found {
-            AliasMatch::Inline { .. } => EMPTY_SOURCE_POS,
-            AliasMatch::Source { val_pos, .. } => *val_pos,
-        };
         let resolved = found.resolve_value(view, MAX_KEY_BYTES)?;
-        Ok(Some((resolved, val_pos)))
+        Ok(Some((resolved, found.val_pos)))
     }
 
     pub(super) fn lookup_item(
@@ -442,9 +440,8 @@ impl HistoryIndex {
             if self.meta_bytes.saturating_add(added) > MAX_META_BYTES {
                 return Err(SourceErr::Invalid);
             }
-
-            self.commit_seen(&delta.seen_delta)?;
             cursor.checked = true;
+            self.dirty = true;
         }
         self.commit_packed_aliases(
             view,
@@ -453,8 +450,10 @@ impl HistoryIndex {
             cursor,
         )?;
         self.commit_packed_items(view, (str_pool, str_pool_pos, pinned), delta, cursor)?;
+        self.commit_seen(&delta.seen_delta)?;
         self.line = next_line;
         self.next_order = next_order;
+        self.dirty = false;
         #[cfg(test)]
         observe::record_rust_index_peak(self.allocated_bytes());
         Ok(())
@@ -595,6 +594,11 @@ impl HistoryIndex {
                 .ok_or(SourceErr::Invalid)?;
             let anchor_pos = pinned.resolve_pos(d.item_ref.anchor_idx, str_pool_pos);
             let owner_pos = pinned.resolve_pos(d.owner_idx, str_pool_pos);
+            if anchor_pos == EMPTY_SOURCE_POS
+                || (!owner.is_empty() && owner_pos == EMPTY_SOURCE_POS)
+            {
+                return Err(SourceErr::Invalid);
+            }
             self.commit_strings(view, (anchor, anchor_pos), (owner, owner_pos), cursor)?;
             let digest = parse_digest_hex_16(&d.hash).ok_or(SourceErr::Invalid)?;
             let (revision, raw_start, raw_len) = delta

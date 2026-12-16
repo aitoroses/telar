@@ -10,9 +10,14 @@ use super::conversation_delivery::{
     MAX_HANDSHAKES, MAX_PEERS, Peer, deliver_peer, stream_peer,
 };
 use super::conversation_focus::{
-    run_ack, step_focus_ack_verify, step_focus_pending, step_register_ack_verify,
+    step_focus_ack_verify, step_focus_pending, step_register_ack_verify,
 };
+use super::conversation_history_index::PAGE_BYTES;
 use super::conversation_host::{Authority, ConversationDriver};
+use super::conversation_inbound_frame::{
+    InboundStep, NextLineInput, RequestId, dispatch_client_frame, queue_error_frame,
+    step_pending_inbound, take_next_peer_input,
+};
 use super::conversation_lifecycle::{
     AuthorityUpdate, Client, ClientPhase, EndpointCounters, LivePermissions, PageKind, Permissions,
     Stage, StepAction, StreamOwner, apply_overflow_seats, deliver_activity_events,
@@ -21,15 +26,16 @@ use super::conversation_lifecycle::{
 };
 #[cfg(test)]
 use super::conversation_lifecycle::{DeliverySeamHook, DeliverySeamPoint, SeamKind};
+use super::conversation_page_writer::min_snapshot_frame_len;
 use super::conversation_wire::{
-    Decoder, InboundStep, PreStepWire, ValidateStep, clear_peer_all_wire,
-    clear_peer_non_control_wire, queue_error_frame, queue_initial_activity, queue_offer_frame,
-    step_closing_peer, step_pending_control, step_pending_inbound, step_wire_before_action,
+    Decoder, PreStepWire, ValidateStep, clear_peer_all_wire, clear_peer_non_control_wire,
+    queue_initial_activity, queue_offer_frame, step_closing_peer, step_pending_control,
+    step_wire_before_action,
 };
 use super::home::files_for_dir;
 use core::time::Duration;
 use core::{fmt, mem};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -44,7 +50,7 @@ type PageStepTarget<'a> = (
     &'a Binding,
     StreamOwner,
     u64,
-    &'a str,
+    &'a RequestId,
     PageKind,
     Option<i64>,
 );
@@ -417,25 +423,20 @@ impl ConversationEndpoint {
                     work = work.saturating_add(1);
                     continue;
                 }
-                InboundStep::Ready { seen, line } => {
+                InboundStep::Ready { seen, frame } => {
                     peer.seen = seen;
-                    self.dispatch_validated_client((id, clock), peer, &line);
+                    dispatch_client_frame(self, (id, clock), peer, frame);
                     work = work.saturating_add(1);
                     continue;
                 }
                 InboundStep::None => {}
             }
             let now = clock.now_utc_ms().as_i64();
-            match peer.lines.next_line(peer.max_line(), now) {
-                None => break,
-                Some(Err(_)) => {
-                    peer.in_marks.pop_front();
-                    self.malformed(id, peer, "INVALID_FRAME");
-                }
-                Some(Ok(line)) => {
-                    peer.seen = peer.in_marks.pop_front().unwrap_or(0);
-                    self.handle(id, peer, &line, clock);
-                }
+            match take_next_peer_input(peer, now) {
+                NextLineInput::None => break,
+                NextLineInput::Invalid => self.malformed(id, peer, "INVALID_FRAME"),
+                NextLineInput::ClientFrame(frame) => self.client((id, clock), peer, frame),
+                NextLineInput::ControlLine(line) => self.handle(id, peer, &line, clock),
             }
             work = work.saturating_add(1);
         }
@@ -472,7 +473,7 @@ impl ConversationEndpoint {
         self.release_peer(peer);
     }
 
-    fn malformed(&mut self, id: u64, peer: &mut Peer, code: &str) {
+    pub(super) fn malformed(&mut self, id: u64, peer: &mut Peer, code: &str) {
         match &peer.stage {
             Stage::Client(c) => {
                 let binding = c.binding.clone();
@@ -485,7 +486,7 @@ impl ConversationEndpoint {
                 clear_peer_non_control_wire(&mut self.decoder, peer);
                 peer.discard_non_control_or_cut();
                 if !peer.dead {
-                    queue_error_frame(self, peer, &binding, &json!({ "code": code }));
+                    queue_error_frame(self, peer, &binding, code, None);
                 }
                 peer.stage = Stage::Closing;
             }
@@ -503,7 +504,7 @@ impl ConversationEndpoint {
             Stage::Proving(p) => handle_prove(self, (id, clock), peer, *p, line),
             Stage::Client(c) => {
                 peer.stage = Stage::Client(c);
-                self.client((id, clock), peer, line);
+                self.client((id, clock), peer, WireFrame::from_string(line.to_owned()));
             }
             Stage::Operator(o) => {
                 if let Some(w) = o.waiting {
@@ -518,14 +519,14 @@ impl ConversationEndpoint {
     pub(super) fn offer(
         &mut self,
         peer: &mut Peer,
-        target: (u64, &str, PageKind),
+        target: (u64, &RequestId, PageKind),
         page: Page,
         deadline: i64,
     ) {
         let _ = queue_offer_frame(self, peer, target, page, deadline);
     }
 
-    pub(super) fn gap(&mut self, peer: &mut Peer, request: &str) {
+    pub(super) fn gap(&mut self, peer: &mut Peer, request: &RequestId) {
         let binding = peer.stage.client().map(|c| c.binding.clone());
         #[cfg(test)]
         if let Some(b) = &binding {
@@ -537,8 +538,7 @@ impl ConversationEndpoint {
         if !peer.dead
             && let Some(b) = binding
         {
-            let body = json!({ "code": "CAPABILITY_UNAVAILABLE", "requestId": request });
-            queue_error_frame(self, peer, &b, &body);
+            queue_error_frame(self, peer, &b, "CAPABILITY_UNAVAILABLE", Some(request));
         }
         peer.stage = Stage::Closing;
     }
@@ -552,39 +552,21 @@ impl ConversationEndpoint {
         })
     }
 
-    fn client(&mut self, (id, clock): (u64, &dyn Clock), peer: &mut Peer, line: &str) {
+    fn client(&mut self, (id, clock): (u64, &dyn Clock), peer: &mut Peer, frame: WireFrame) {
         let Stage::Client(c) = &peer.stage else {
             return;
         };
-        match self.decoder.start_inbound(peer, c.binding.clone(), line) {
+        match self
+            .decoder
+            .start_inbound_frame(peer, c.binding.clone(), frame)
+        {
             ValidateStep::Pending => {}
             ValidateStep::Err(code) => self.malformed(id, peer, code),
-            ValidateStep::Ok(v) => {
-                self.dispatch_validated_client((id, clock), peer, &v.into_single_string());
-            }
+            ValidateStep::Ok(v) => dispatch_client_frame(self, (id, clock), peer, v),
         }
     }
 
-    fn dispatch_validated_client(
-        &mut self,
-        (id, clock): (u64, &dyn Clock),
-        peer: &mut Peer,
-        line: &str,
-    ) {
-        let Ok(frame) = serde_json::from_str::<Value>(line) else {
-            return self.malformed(id, peer, "INVALID_FRAME");
-        };
-        let text = |k: &str| frame.get(k).and_then(Value::as_str).map(ToOwned::to_owned);
-        let request = text("requestId").unwrap_or_default();
-        match text("kind").as_deref() {
-            Some("register") => self.register((peer, clock), &request, frame.get("cursor")),
-            Some("ack") => run_ack(self, (id, clock), peer, &request, frame.get("cursor")),
-            Some("error") => self.client_error(peer, &request, &text("code").unwrap_or_default()),
-            _ => self.reply_error(peer, &request, "CAPABILITY_UNAVAILABLE"),
-        }
-    }
-
-    fn client_error(&mut self, peer: &mut Peer, request: &str, code: &str) {
+    pub(super) fn client_error(&mut self, peer: &mut Peer, request: &RequestId, code: &str) {
         let result = if code == "CAPABILITY_UNAVAILABLE" {
             "UI_UNAVAILABLE"
         } else {
@@ -594,10 +576,10 @@ impl ConversationEndpoint {
         let Some((owner, op_id, f_req)) = active.map(|(o, op, r)| (o, op, r.to_owned())) else {
             return;
         };
-        if f_req != request {
+        if !request.eq_str(&f_req) {
             return;
         }
-        if retire_peer_focus(&mut self.decoder, &mut *self.source, peer, owner, request) {
+        if retire_peer_focus(&mut self.decoder, &mut *self.source, peer, owner, &f_req) {
             self.counters.focus_aborted = self.counters.focus_aborted.saturating_add(1);
         }
         if let Some(mut op) = self.peers.remove(&op_id) {
@@ -608,18 +590,17 @@ impl ConversationEndpoint {
         }
     }
 
-    pub(super) fn reply_error(&mut self, peer: &mut Peer, request: &str, code: &str) {
+    pub(super) fn reply_error(&mut self, peer: &mut Peer, request: &RequestId, code: &str) {
         let Some(binding) = peer.stage.client().map(|c| c.binding.clone()) else {
             return;
         };
-        let body = json!({ "code": code, "requestId": request });
-        queue_error_frame(self, peer, &binding, &body);
+        queue_error_frame(self, peer, &binding, code, Some(request));
     }
 
-    fn register(
+    pub(super) fn register(
         &mut self,
         (peer, clock): (&mut Peer, &dyn Clock),
-        request: &str,
+        request: RequestId,
         cursor: Option<&Value>,
     ) {
         if !self.peer_authorized(peer) {
@@ -632,7 +613,10 @@ impl ConversationEndpoint {
         };
         let binding = c.binding.clone();
         if c.is_registered() || self.has_live_owner(&binding) {
-            return self.reply_error(peer, request, "CONFLICT");
+            return self.reply_error(peer, &request, "CONFLICT");
+        }
+        if min_snapshot_frame_len(&binding, &request) > PAGE_BYTES {
+            return self.gap(peer, &request);
         }
         detach_dead_same_gen(self, &binding);
         let owner = self.mint_owner();
@@ -640,7 +624,7 @@ impl ConversationEndpoint {
         if let Stage::Client(c) = &mut peer.stage {
             c.phase = ClientPhase::PendingRoute {
                 owner,
-                request: request.to_owned(),
+                request,
                 cursor: cursor.cloned(),
                 deadline: now.saturating_add(FOCUS_MS),
             };
@@ -656,7 +640,7 @@ impl ConversationEndpoint {
             self.gap(peer, &request);
             return 1;
         }
-        let first = match self.source.page(
+        let first = match self.source.page_req(
             &binding,
             owner,
             (&request, cursor.as_ref()),
@@ -934,8 +918,8 @@ impl ConversationDriver for ConversationEndpoint {
                     .stage
                     .client()
                     .and_then(Client::register_request)
-                    .unwrap_or_default()
-                    .to_owned();
+                    .cloned()
+                    .unwrap_or_default();
                 self.retire_client_on_loss(id, &mut peer);
                 self.gap(&mut peer, &req);
                 let _ = self.flush_control(&mut peer);

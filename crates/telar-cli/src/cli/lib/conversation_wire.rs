@@ -5,6 +5,7 @@ use super::conversation_budget::observe::{self, SeatGuard};
 use super::conversation_delivery::{OwnedFrameTag, Peer, WitnessMode};
 use super::conversation_endpoint::{ConversationEndpoint, Page};
 use super::conversation_history_index::HistoryMetrics;
+use super::conversation_inbound_frame::RequestId;
 use super::conversation_json_writer::{JsonWriter, WriteStep};
 use super::conversation_lifecycle::{PageKind, Stage, apply_offered_page};
 use super::conversation_wire_frame::{ValidateCursor, WireFrame};
@@ -156,7 +157,7 @@ pub(super) struct PendingOffer {
     lease: Option<super::conversation_delivery::handoff::FrameLease>,
     pub(super) job: FrameEncodeJob,
     pub(super) op_id: u64,
-    pub(super) request: String,
+    pub(super) request: RequestId,
     pub(super) kind: PageKind,
     pub(super) cursor: Value,
     pub(super) complete: bool,
@@ -355,15 +356,15 @@ impl Decoder {
         work
     }
 
-    pub(super) fn start_inbound(
+    pub(super) fn start_inbound_frame(
         &mut self,
         peer: &mut Peer,
         binding: Binding,
-        line: &str,
+        frame: WireFrame,
     ) -> ValidateStep {
-        let mut job = WireValidateJob::new(
+        let mut job = WireValidateJob::from_frame(
             self.next_id(),
-            line.to_owned(),
+            frame,
             binding,
             WireDirection::ClientToHost,
         );
@@ -565,7 +566,7 @@ pub(super) fn clear_peer_focus_wire(decoder: &mut Decoder, peer: &mut Peer, requ
         .wire
         .offer
         .as_ref()
-        .is_some_and(|o| o.kind == PageKind::Focus && o.request == request)
+        .is_some_and(|o| o.kind == PageKind::Focus && o.request.eq_str(request))
         && let Some(mut o) = peer.wire.offer.take()
     {
         decoder.retire_encode_job(owner_id, &seat, &mut o.job);
@@ -588,25 +589,12 @@ pub(super) fn step_pending_control(ep: &mut ConversationEndpoint, peer: &mut Pee
                 break;
             }
             ValidateStep::Ok(frame) => {
-                let _ = peer.queue_control(frame.into_single_string());
+                let _ = peer.queue_control_frame(frame);
             }
             ValidateStep::Err(_) => {}
         }
     }
     work
-}
-
-pub(super) fn queue_error_frame(
-    ep: &mut ConversationEndpoint,
-    peer: &mut Peer,
-    binding: &Binding,
-    body: &Value,
-) {
-    let id = ep.decoder.next_id();
-    if let Some(job) = FrameEncodeJob::from_body(id, binding, "error", body) {
-        peer.wire.control.push_back(job);
-        let _ = step_pending_control(ep, peer);
-    }
 }
 
 pub(super) fn queue_activity_frame(
@@ -649,7 +637,7 @@ pub(super) fn step_pending_activities(ep: &mut ConversationEndpoint, peer: &mut 
 pub(super) fn queue_offer_frame(
     ep: &mut ConversationEndpoint,
     peer: &mut Peer,
-    (op_id, request, kind): (u64, &str, PageKind),
+    (op_id, request, kind): (u64, &RequestId, PageKind),
     page: Page,
     deadline: i64,
 ) -> usize {
@@ -665,8 +653,9 @@ pub(super) fn queue_offer_frame(
     let job = if let Some(pre) = page.encoded_line {
         FrameEncodeJob::from_pre_encoded(id, binding, *pre)
     } else {
+        let req_str = request.to_string_owned();
         let body = json!({
-            "requestId": request,
+            "requestId": req_str,
             "cursor": page.cursor,
             "items": page.items,
             "complete": page.complete
@@ -682,7 +671,7 @@ pub(super) fn queue_offer_frame(
         lease: page.lease,
         job,
         op_id,
-        request: request.to_owned(),
+        request: request.clone(),
         kind,
         cursor: page.cursor,
         complete: page.complete,
@@ -746,7 +735,8 @@ fn finish_validated_offer(
         ep.release_peer(peer);
         return;
     }
-    let focus = (offer.kind == PageKind::Focus).then(|| (offer.op_id, offer.request.clone()));
+    let focus =
+        (offer.kind == PageKind::Focus).then(|| (offer.op_id, offer.request.to_string_owned()));
     let Some(tag) = peer.client_frame_tag(Some(offer.request.clone()), focus, WitnessMode::Check)
     else {
         return;
@@ -811,7 +801,7 @@ pub(super) enum UpsertQueueOutcome {
 pub(super) fn step_ready_upsert_wire(
     ep: &mut ConversationEndpoint,
     peer: &mut Peer,
-    request: &str,
+    request: &RequestId,
     ready: ReadyUpsert,
     (items_rem, bytes_rem, out_limit, turn_items): (usize, usize, usize, usize),
 ) -> (UpsertQueueOutcome, usize) {
@@ -860,37 +850,6 @@ pub(super) fn step_ready_upsert_wire(
     #[cfg(test)]
     observe::record_live_upsert_queued(len);
     (UpsertQueueOutcome::Queued, len)
-}
-
-pub(super) enum InboundStep {
-    None,
-    Pending,
-    Ready { seen: u64, line: String },
-    Failed { seen: u64, code: &'static str },
-}
-
-pub(super) fn step_pending_inbound(decoder: &mut Decoder, peer: &mut Peer) -> InboundStep {
-    let _ = decoder.step_owner_drops(peer.wire.owner_id, &mut peer.budget);
-    if decoder.has_pending_drops_for(peer.wire.owner_id) {
-        return InboundStep::Pending;
-    }
-    let Some(mut pending) = peer.wire.inbound.take() else {
-        return InboundStep::None;
-    };
-    match decoder.step_validate(peer.wire.owner_id, &mut pending.job, &mut peer.budget) {
-        ValidateStep::Pending => {
-            peer.wire.inbound = Some(pending);
-            InboundStep::Pending
-        }
-        ValidateStep::Err(code) => InboundStep::Failed {
-            seen: pending.seen,
-            code,
-        },
-        ValidateStep::Ok(frame) => InboundStep::Ready {
-            seen: pending.seen,
-            line: frame.into_single_string(),
-        },
-    }
 }
 
 pub(super) fn queue_initial_activity(ep: &mut ConversationEndpoint, peer: &mut Peer) {
@@ -972,13 +931,9 @@ pub(super) fn step_pending_focus_lead(ep: &mut ConversationEndpoint, peer: &mut 
         ValidateStep::Err(_) => 1,
         ValidateStep::Ok(line) => {
             if peer.queue_owned(line, lead.tag) {
-                let _ = queue_offer_frame(
-                    ep,
-                    peer,
-                    (lead.op_id, &lead.request, PageKind::Focus),
-                    lead.first,
-                    0,
-                );
+                let req = RequestId::from_str(&lead.request);
+                let _ =
+                    queue_offer_frame(ep, peer, (lead.op_id, &req, PageKind::Focus), lead.first, 0);
             }
             1
         }

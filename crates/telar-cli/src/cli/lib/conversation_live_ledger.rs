@@ -124,6 +124,7 @@ pub(super) mod live_ledger {
     thread_local! {
         static LEDGER: RefCell<LedgerState> = RefCell::new(LedgerState::default());
         static INJECT_TRANSIENT_COPY: Cell<bool> = const { Cell::new(false) };
+        static LAST_DUP_COPY_BYTES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(in super::super) struct LedgerGuard;
@@ -178,6 +179,14 @@ pub(super) mod live_ledger {
 
     pub(in super::super) fn unannounced_pull_clone_enabled() -> bool {
         INJECT_TRANSIENT_COPY.with(Cell::get)
+    }
+
+    pub(in super::super) fn record_dup_copy_bytes(bytes: usize) {
+        LAST_DUP_COPY_BYTES.with(|c| c.set(bytes));
+    }
+
+    pub(in super::super) fn last_dup_copy_bytes() -> usize {
+        LAST_DUP_COPY_BYTES.with(Cell::get)
     }
 
     pub(in super::super) fn is_active() -> bool {

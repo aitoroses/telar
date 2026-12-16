@@ -58,6 +58,28 @@ pub(super) mod tests {
             out
         }
 
+        fn page_req(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            request: (
+                &super::super::conversation_inbound_frame::RequestId,
+                Option<&Value>,
+            ),
+            budget: &mut TurnBudget,
+        ) -> Paged {
+            let out = self
+                .hist
+                .lock()
+                .unwrap()
+                .page_req(binding, owner, request, budget);
+            if request.1.is_some() && matches!(out, Paged::Pending) {
+                let mut hits = self.resume_pending_hits.lock().unwrap();
+                *hits = hits.saturating_add(1);
+            }
+            out
+        }
+
         fn focus(
             &mut self,
             binding: &Binding,

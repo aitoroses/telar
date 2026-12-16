@@ -90,6 +90,21 @@ pub(super) mod tests {
             self.record(&binding.seat, |h| h.page(binding, owner, request, budget))
         }
 
+        fn page_req(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            request: (
+                &super::super::conversation_inbound_frame::RequestId,
+                Option<&Value>,
+            ),
+            budget: &mut TurnBudget,
+        ) -> Paged {
+            self.record(&binding.seat, |h| {
+                h.page_req(binding, owner, request, budget)
+            })
+        }
+
         fn focus(
             &mut self,
             binding: &Binding,

@@ -11,6 +11,7 @@ mod tests {
         ClientSock, auth_seats, handshake, install_acp_routes, user_line,
     };
     use super::super::conversation_host::ConversationDriver;
+    use super::super::conversation_inbound_frame::RequestId;
     use super::super::conversation_page_writer::{
         EnvelopeBuilder, EnvelopeStep, FrameSink, PageBuildStep, PageBuilder,
     };
@@ -489,7 +490,7 @@ mod tests {
             seat: String::from(SEAT1),
             generation: String::from("gen-1"),
         };
-        let mut eb = EnvelopeBuilder::new(&binding, "request", "epoch");
+        let mut eb = EnvelopeBuilder::new(&binding, &RequestId::from_str("request"), "epoch");
         let EnvelopeStep::Ready(env) =
             eb.step(&mut TurnBudget::fresh(), &mut HistoryMetrics::default())
         else {
@@ -527,7 +528,7 @@ mod tests {
         epoch: &str,
         start_idx: usize,
     ) -> Vec<Value> {
-        let mut eb = EnvelopeBuilder::new(binding, req, epoch);
+        let mut eb = EnvelopeBuilder::new(binding, &RequestId::from_str(req), epoch);
         let (mut b, mut m) = (TurnBudget::fresh(), HistoryMetrics::default());
         let EnvelopeStep::Ready(env) = eb.step(&mut b, &mut m) else {
             panic!("envelope did not complete in fresh budget");
@@ -585,7 +586,13 @@ mod tests {
             .map(|v| Arc::new(CompactHistoryItem::from_value(v, &mut interner).unwrap()))
             .collect();
         let remaining = items.iter().skip(start_idx).map(|i| i.text.len()).sum();
-        let mut pb = PageBuilder::new(binding, "r-exact", "e-1", start_idx, remaining);
+        let mut pb = PageBuilder::new(
+            binding,
+            &RequestId::from_str("r-exact"),
+            "e-1",
+            start_idx,
+            remaining,
+        );
         let (mut turns, mut page) = (0_usize, None);
         for _ in 0..8 {
             turns = turns.saturating_add(1);
@@ -625,7 +632,7 @@ mod tests {
             seat: String::from(SEAT1),
             generation: String::from("gen-1"),
         };
-        let mut eb = EnvelopeBuilder::new(&binding, req_id, epoch_str);
+        let mut eb = EnvelopeBuilder::new(&binding, &RequestId::from_str(req_id), epoch_str);
         let (mut b, mut m) = (TurnBudget::fresh(), HistoryMetrics::default());
         let EnvelopeStep::Ready(env) = eb.step(&mut b, &mut m) else {
             panic!("resume envelope did not complete");

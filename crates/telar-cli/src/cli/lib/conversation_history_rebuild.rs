@@ -22,6 +22,12 @@ pub(in super::super) fn start_rebuild_for_tail(s: &mut Stream) {
 fn rebuild_changed(s: &mut Stream, rb: &mut RebuildState, stamp: FileStamp) -> Option<()> {
     rb.deferred = None;
     rb.pending_reduce = None;
+    s.source_cache.clear();
+    if s.index.dirty {
+        s.index.clear_metadata();
+        rb.scan_offset = 0;
+        rb.verify_hasher = Sha256::new();
+    }
     if stamp.id() != s.file_id || stamp.size() < s.committed_end || stamp.size() > MAX_BYTES {
         return None;
     }
@@ -125,9 +131,16 @@ pub(in super::super) fn step_rebuild_for_tail(
     if cur.id() != s.file_id || cur.size() < s.committed_end || cur.size() > MAX_BYTES {
         return None;
     }
-    if cur != s.validated_stamp && s.committed_end > 0 {
+    let woke = rb.pending_reduce.is_some() && s.take_dirty();
+    if (cur != s.validated_stamp || woke) && s.committed_end > 0 {
         rb.deferred = None;
         rb.pending_reduce = None;
+        s.source_cache.clear();
+        if s.index.dirty {
+            s.index.clear_metadata();
+            rb.scan_offset = 0;
+            rb.verify_hasher = Sha256::new();
+        }
         s.phase = StreamPhase::Rebuilding(rb);
         match s.verify_prefix_cut(cur, budget, metrics) {
             VerifyOutcome::Pending | VerifyOutcome::Verified(_) => return Some(()),

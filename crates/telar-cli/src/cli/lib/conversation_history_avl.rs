@@ -2,12 +2,13 @@ type ItemMatch = (u32, PackedItem);
 
 use super::conversation_history_packed::{
     ALIAS_NONE, ITEM_NONE, MAX_LONG_ALIASES, MAX_PACKED_ITEMS, PackedAliasLong, PackedAliasMed,
-    PackedAliasTiny, PackedIntern, PackedItem, PagedVec, alias_key_tag, alias_split_tags,
-    alias_val_prefix, binary_search_run, key_tag_and_body, merge_trailing_runs, run_bounds,
-    str_hint_19, str_hint_22, str_hint_31,
+    PackedIntern, PackedItem, PagedVec, alias_key_tag, alias_split_tags, alias_val_prefix,
+    binary_search_run, key_tag_and_body, merge_trailing_runs, run_bounds, str_hint_19, str_hint_22,
+    str_hint_31,
 };
 use super::conversation_source_view::{
-    SourceErr, SourceView, compare_token_to_str, compare_tokens, decode_token_bounded,
+    EMPTY_SOURCE_POS, SourceErr, SourceView, compare_token_to_str, compare_tokens,
+    decode_token_bounded,
 };
 use core::cmp::Ordering;
 
@@ -184,25 +185,20 @@ pub(super) struct ItemLookupKey<'a> {
     pub(super) slot: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum AliasMatch {
-    Inline { tags: u8, val: String },
-    Source { tags: u8, val_pos: u32 },
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AliasMatch {
+    pub(super) tags: u8,
+    pub(super) val_pos: u32,
 }
 
 impl AliasMatch {
     pub(super) fn resolve_value(
-        &self,
+        self,
         view: &mut SourceView<'_>,
         max_bytes: usize,
     ) -> Result<String, SourceErr> {
-        match self {
-            Self::Inline { tags, val } => Ok(format!("{}{val}", alias_val_prefix(*tags))),
-            Self::Source { tags, val_pos } => {
-                let raw = decode_token_bounded(view, *val_pos, max_bytes)?;
-                Ok(format!("{}{raw}", alias_val_prefix(*tags)))
-            }
-        }
+        let raw = decode_token_bounded(view, self.val_pos, max_bytes)?;
+        Ok(format!("{}{raw}", alias_val_prefix(self.tags)))
     }
 }
 
@@ -213,7 +209,6 @@ pub(super) struct PackedIndex {
     pub(super) seen: PagedVec<16>,
     pub(super) intern: PagedVec<6>,
     intern_has_empty: bool,
-    pub(super) alias_tiny: PagedVec<5>,
     pub(super) alias_med: PagedVec<7>,
     pub(super) alias_long: PagedVec<16>,
     alias_long_root: u32,
@@ -227,7 +222,6 @@ impl Default for PackedIndex {
             seen: PagedVec::default(),
             intern: PagedVec::default(),
             intern_has_empty: false,
-            alias_tiny: PagedVec::default(),
             alias_med: PagedVec::default(),
             alias_long: PagedVec::default(),
             alias_long_root: ALIAS_NONE,
@@ -242,7 +236,6 @@ impl PackedIndex {
         self.seen.clear();
         self.intern.clear();
         self.intern_has_empty = false;
-        self.alias_tiny.clear();
         self.alias_med.clear();
         self.alias_long.clear();
         self.alias_long_root = ALIAS_NONE;
@@ -254,7 +247,6 @@ impl PackedIndex {
             .allocated_bytes()
             .saturating_add(self.seen.allocated_bytes())
             .saturating_add(self.intern.allocated_bytes())
-            .saturating_add(self.alias_tiny.allocated_bytes())
             .saturating_add(self.alias_med.allocated_bytes())
             .saturating_add(self.alias_long.allocated_bytes())
     }
@@ -264,7 +256,6 @@ impl PackedIndex {
         self.items.visit_alloc_addrs(visit);
         self.seen.visit_alloc_addrs(visit);
         self.intern.visit_alloc_addrs(visit);
-        self.alias_tiny.visit_alloc_addrs(visit);
         self.alias_med.visit_alloc_addrs(visit);
         self.alias_long.visit_alloc_addrs(visit);
     }
@@ -343,6 +334,9 @@ impl PackedIndex {
             self.intern_has_empty = true;
             return Ok(!was);
         }
+        if pos == EMPTY_SOURCE_POS {
+            return Err(SourceErr::Invalid);
+        }
         if self.contains_intern(view, s)? {
             return Ok(false);
         }
@@ -365,35 +359,10 @@ impl PackedIndex {
         let Some((ktag, kbody)) = key_tag_and_body(key) else {
             return Ok(None);
         };
-        if let Some(m) = self.lookup_alias_tiny(ktag, kbody) {
-            return Ok(Some(m));
-        }
         if let Some(m) = self.lookup_alias_med(view, ktag, kbody)? {
             return Ok(Some(m));
         }
         self.lookup_alias_long(view, ktag, kbody)
-    }
-
-    fn lookup_alias_tiny(&self, ktag: u8, kbody: &str) -> Option<AliasMatch> {
-        if kbody.len() > 3 || kbody.is_empty() {
-            return None;
-        }
-        let (bounds, count) = run_bounds(self.alias_tiny.len());
-        for i in 0..count {
-            let lo = bounds.get(i).copied().unwrap_or(0);
-            let hi = bounds.get(i.saturating_add(1)).copied().unwrap_or(lo);
-            if let Ok(Some(idx)) = binary_search_run(&self.alias_tiny, lo, hi, |raw| {
-                let e = PackedAliasTiny::decode(raw);
-                Ok(alias_key_tag(e.tags)
-                    .cmp(&ktag)
-                    .then_with(|| e.key_bytes().cmp(kbody.as_bytes())))
-            }) {
-                let e = PackedAliasTiny::decode(self.alias_tiny.get_raw(idx));
-                let val = String::from_utf8(e.val_bytes().to_vec()).ok()?;
-                return Some(AliasMatch::Inline { tags: e.tags, val });
-            }
-        }
-        None
     }
 
     fn lookup_alias_med(
@@ -426,7 +395,7 @@ impl PackedIndex {
                 }
             })? {
                 let e = PackedAliasMed::decode(self.alias_med.get_raw(idx));
-                return Ok(Some(AliasMatch::Source {
+                return Ok(Some(AliasMatch {
                     tags: e.tags,
                     val_pos: e.val_pos,
                 }));
@@ -455,7 +424,7 @@ impl PackedIndex {
             };
             match ord {
                 Ordering::Equal => {
-                    return Ok(Some(AliasMatch::Source {
+                    return Ok(Some(AliasMatch {
                         tags: e.tags,
                         val_pos: e.val_pos,
                     }));
@@ -487,41 +456,17 @@ impl PackedIndex {
             };
         }
         let charge = key.len().saturating_add(val.len());
-        let (tags, kbody, vbody) = alias_split_tags(key, val).ok_or(SourceErr::Invalid)?;
-        if charge <= 7 {
-            self.insert_alias_tiny(tags, kbody, vbody)?;
-        } else if charge <= 17 {
+        let (tags, kbody, _) = alias_split_tags(key, val).ok_or(SourceErr::Invalid)?;
+        if key_pos == EMPTY_SOURCE_POS || val_pos == EMPTY_SOURCE_POS {
+            return Err(SourceErr::Invalid);
+        }
+        if charge <= 17 {
             self.insert_alias_med(tags, key_pos, val_pos, kbody)?;
             merge.resume(&mut self.alias_med, |a, b| cmp_alias_med(view, a, b))?;
         } else {
             self.insert_alias_long(view, (tags, kbody), (key_pos, val_pos))?;
         }
         Ok(true)
-    }
-
-    fn insert_alias_tiny(&mut self, tags: u8, kbody: &str, vbody: &str) -> Result<(), SourceErr> {
-        let mut bytes = [0_u8; 4];
-        let kb = kbody.as_bytes();
-        let vb = vbody.as_bytes();
-        let k_len = u8::try_from(kb.len()).map_err(|_error| SourceErr::Invalid)?;
-        let v_len = u8::try_from(vb.len()).map_err(|_error| SourceErr::Invalid)?;
-        if let Some(dst) = bytes.get_mut(..kb.len()) {
-            dst.copy_from_slice(kb);
-        }
-        if let Some(dst) = bytes.get_mut(kb.len()..kb.len().saturating_add(vb.len())) {
-            dst.copy_from_slice(vb);
-        }
-        let raw = PackedAliasTiny {
-            tags,
-            k_len,
-            v_len,
-            bytes,
-        }
-        .encode()
-        .ok_or(SourceErr::Invalid)?;
-        self.alias_tiny.push_raw(raw).ok_or(SourceErr::Invalid)?;
-        merge_trailing_runs(&mut self.alias_tiny, |a, b| Ok(cmp_alias_tiny(a, b)))?;
-        Ok(())
     }
 
     fn insert_alias_med(
@@ -731,14 +676,6 @@ fn cmp_intern(
         Ordering::Equal => compare_tokens(view, a.pos, b.pos),
         ord @ (Ordering::Less | Ordering::Greater) => Ok(ord),
     }
-}
-
-fn cmp_alias_tiny(a_raw: [u8; 5], b_raw: [u8; 5]) -> Ordering {
-    let a = PackedAliasTiny::decode(a_raw);
-    let b = PackedAliasTiny::decode(b_raw);
-    alias_key_tag(a.tags)
-        .cmp(&alias_key_tag(b.tags))
-        .then_with(|| a.key_bytes().cmp(b.key_bytes()))
 }
 
 fn cmp_alias_med(

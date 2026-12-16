@@ -71,7 +71,15 @@ impl<const STRIDE: usize> PagedVec<STRIDE> {
         let slot_idx = page_idx.checked_rem(PACKED_DIR_LEN)?;
         while self.dirs.len() <= dir_idx {
             let chunk: DirChunk = Box::new(array::from_fn(|_| None));
+            #[cfg(test)]
+            super::conversation_allocation_test::identify_index_ptr(
+                ptr::from_ref(chunk.as_ref()).cast::<u8>().addr(),
+            );
             self.dirs.push(chunk);
+            #[cfg(test)]
+            if self.dirs.capacity() > 0 {
+                super::conversation_allocation_test::identify_index_ptr(self.dirs.as_ptr().addr());
+            }
         }
         let slot = self.dirs.get_mut(dir_idx)?.get_mut(slot_idx)?;
         if slot.is_none() {
@@ -80,6 +88,10 @@ impl<const STRIDE: usize> PagedVec<STRIDE> {
                 .try_into()
                 .ok()
                 .unwrap_or_else(|| Box::new([0_u8; PACKED_PAGE_BYTES]));
+            #[cfg(test)]
+            super::conversation_allocation_test::identify_index_ptr(
+                ptr::from_ref(page.as_ref()).cast::<u8>().addr(),
+            );
             *slot = Some(page);
             self.pages = self.pages.saturating_add(1);
         }
@@ -347,54 +359,6 @@ impl PackedIntern {
             pos: u32::try_from(v & 0x03FF_FFFF).unwrap_or(0),
             hint: u32::try_from((v >> 26) & 0x003F_FFFF).unwrap_or(0),
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PackedAliasTiny {
-    pub(super) tags: u8,
-    pub(super) k_len: u8,
-    pub(super) v_len: u8,
-    pub(super) bytes: [u8; 4],
-}
-
-impl PackedAliasTiny {
-    pub(super) fn encode(self) -> Option<[u8; 5]> {
-        if self.tags > 7
-            || !(1..=3).contains(&self.k_len)
-            || !(1..=3).contains(&self.v_len)
-            || self.k_len.saturating_add(self.v_len) > 4
-        {
-            return None;
-        }
-        let head = self.tags | (self.k_len << 3) | (self.v_len << 5);
-        Some([
-            head,
-            self.bytes[0],
-            self.bytes[1],
-            self.bytes[2],
-            self.bytes[3],
-        ])
-    }
-
-    pub(super) const fn decode(raw: [u8; 5]) -> Self {
-        let head = raw[0];
-        Self {
-            tags: head & 0x7,
-            k_len: (head >> 3) & 0x3,
-            v_len: (head >> 5) & 0x3,
-            bytes: [raw[1], raw[2], raw[3], raw[4]],
-        }
-    }
-
-    pub(super) fn key_bytes(&self) -> &[u8] {
-        self.bytes.get(..usize::from(self.k_len)).unwrap_or(&[])
-    }
-
-    pub(super) fn val_bytes(&self) -> &[u8] {
-        let s = usize::from(self.k_len);
-        let e = s.saturating_add(usize::from(self.v_len));
-        self.bytes.get(s..e).unwrap_or(&[])
     }
 }
 

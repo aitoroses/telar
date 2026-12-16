@@ -9,6 +9,7 @@ use super::conversation_delivery::{
     finish_aborted_operator, peer_key_valid, peer_perms_valid,
 };
 use super::conversation_endpoint::{ConversationEndpoint, Page, Paged, WitnessStatus};
+use super::conversation_inbound_frame::RequestId;
 use super::conversation_lifecycle::{
     AckMatch, ClientPhase, FocusPhase, Stage, StreamOwner, Waiter, catchup_match, clear_focus_slot,
     lock_perms, retire_peer_focus, set_focus_verifying_ack,
@@ -334,7 +335,7 @@ fn queue_focus_first(
     first: Page,
 ) -> bool {
     let Some(tag) = peer.client_frame_tag(
-        Some(request.to_owned()),
+        Some(RequestId::from_str(request)),
         Some((op_id, request.to_owned())),
         WitnessMode::Check,
     ) else {
@@ -430,7 +431,7 @@ pub(super) fn run_ack(
     ep: &mut ConversationEndpoint,
     (id, clock): (u64, &dyn Clock),
     peer: &mut Peer,
-    request: &str,
+    request: &RequestId,
     cursor: Option<&Value>,
 ) {
     let seen = peer.seen;
@@ -474,7 +475,7 @@ fn promote_register_ack_locked(
     ep: &mut ConversationEndpoint,
     client_id: u64,
     peer: &mut Peer,
-    (owner, reg_req): (StreamOwner, &str),
+    (owner, reg_req): (StreamOwner, &RequestId),
 ) {
     #[cfg(test)]
     ep.fire_seam(
@@ -492,7 +493,7 @@ fn promote_register_ack_locked(
     if still_ok && let Stage::Client(c) = &mut peer.stage {
         c.phase = ClientPhase::Ready {
             owner,
-            request: reg_req.to_owned(),
+            request: reg_req.clone(),
             focus: None,
         };
         ep.counters.ack_accepted = ep.counters.ack_accepted.saturating_add(1);
@@ -513,7 +514,7 @@ pub(super) fn step_register_ack_verify(
     ep: &mut ConversationEndpoint,
     client_id: u64,
     peer: &mut Peer,
-    (binding, owner, reg_req): (&Binding, StreamOwner, &str),
+    (binding, owner, reg_req): (&Binding, StreamOwner, &RequestId),
 ) -> usize {
     if !peer.budget.can_read_and_hash() {
         return 1;
@@ -630,7 +631,7 @@ pub(super) fn step_focus_ack_verify(
         ep.source.abort_focus(binding, owner, focus_req);
         ep.counters.focus_aborted = ep.counters.focus_aborted.saturating_add(1);
         ep.counters.ack_refused = ep.counters.ack_refused.saturating_add(1);
-        ep.reply_error(peer, focus_req, "REFUSED");
+        ep.reply_error(peer, &RequestId::from_str(focus_req), "REFUSED");
         return 1;
     };
     let prep = if ack_peers_still_live(ep, peer, &op, (client_id, owner, focus_req), clock) {
@@ -679,7 +680,7 @@ fn finish_refused_focus(
         }
         op.dead = true;
     }
-    ep.reply_error(peer, focus_req, "REFUSED");
+    ep.reply_error(peer, &RequestId::from_str(focus_req), "REFUSED");
 }
 
 fn apply_focus_decision(

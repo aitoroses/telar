@@ -91,6 +91,49 @@ mod imp {
         done
     }
 
+    pub(in super::super) fn five_repeated_live_rows(cwd: &str) -> String {
+        (0..5_usize)
+            .map(|r| {
+                blocks_row(
+                    cwd,
+                    "s1",
+                    "u-live-rep",
+                    Some("m-live-rep"),
+                    &[format!("v{r}-{}", "R".repeat(49_900))],
+                )
+            })
+            .collect()
+    }
+
+    pub(in super::super) fn open_inline_repeated_rows(
+        cwd: &str,
+        anchor: &str,
+        base_block: usize,
+        repl: usize,
+    ) -> String {
+        let texts: Vec<String> = (0..500_usize)
+            .map(|i| format!("a-{i:03}-{}", "x".repeat(base_block)))
+            .collect();
+        let mut raw = blocks_row(cwd, "s1", anchor, None, &texts);
+        raw.push_str(&blocks_row(
+            cwd,
+            "s1",
+            anchor,
+            None,
+            &[format!("r0-{}", "x".repeat(repl))],
+        ));
+        for len in 15_000..=15_003_usize {
+            raw.push_str(&blocks_row(
+                cwd,
+                "s1",
+                "u-rep-open",
+                None,
+                &["x".repeat(len)],
+            ));
+        }
+        raw
+    }
+
     pub(in super::super) fn run_warmup_seat(
         ep: &mut ConversationEndpoint,
         clock: &ManualClock,

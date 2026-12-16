@@ -16,6 +16,7 @@ mod tests {
         ClientSock, SharedHistory, auth_seats, handshake, install_acp_routes, user_line,
     };
     use super::super::conversation_host::ConversationDriver;
+    use super::super::conversation_inbound_frame::RequestId;
     use super::super::conversation_live_ledger::live_ledger::{self, CopyMode};
     use core::slice;
     use serde_json::{Value, json};
@@ -29,8 +30,9 @@ mod tests {
     const SEAT1: &str = "s-000001";
     const SEAT2: &str = "s-000002";
     use super::rows::{
-        WARMUP_SEAT, anchor_3k, append_str, blocks_row, large_first_500_row, run_warmup_seat,
-        small_first_500_row, uniform_500_row,
+        WARMUP_SEAT, anchor_3k, append_str, blocks_row, five_repeated_live_rows,
+        large_first_500_row, open_inline_repeated_rows, run_warmup_seat, small_first_500_row,
+        uniform_500_row,
     };
     const ALLOC_CEILING: usize = 1_400_000;
     const INDEX_CONTROL_CEILING: usize = 100_000;
@@ -61,6 +63,7 @@ mod tests {
         runtime_init_bytes: usize,
     }
 
+    #[derive(Default)]
     struct DriveAcc {
         items: Vec<Value>,
         cursor: Option<Value>,
@@ -243,52 +246,38 @@ mod tests {
     }
 
     fn assert_report_bounded(tag: &str, r: &AllocReport) {
+        let (at, idx_max) = (r.peak.total, r.peak.index.shared_index);
         drop(writeln!(
             io::stdout(),
-            "alloc_proof flow={tag} peak={} working={} unique={} shared={} capacity={} scratch={} overhead={} index_max={} reducer={} turn_encode={} turn_hash={}",
-            r.peak.total_max,
-            r.peak.working,
-            r.peak.unique_payload,
-            r.peak.shared_index,
-            r.peak.capacity,
-            r.peak.scratch,
-            r.peak.overhead,
-            r.peak.index_max,
+            "alloc_proof flow={tag} peak={} working={} unique={} shared={} capacity={} scratch={} overhead={} index_max={} payload={} reducer={} turn_encode={} turn_hash={}",
+            at.total(),
+            at.working,
+            at.unique_payload,
+            at.shared_index,
+            at.capacity,
+            at.scratch,
+            at.overhead,
+            idx_max,
+            r.payload_bytes,
             r.js_stage_peak,
             r.turn_encode_max,
             r.turn_hash_max
         ));
-        assert!(r.runtime_init_bytes > 0, "{tag}: warmup init not measured");
-        assert!(r.sibling_delivered, "{tag}: ready sibling did not progress");
-        assert!(r.turn_encode_max <= TURN_ENCODE_CAP);
-        assert!(r.turn_hash_max <= TURN_HASH_CAP);
-        assert!(r.shared_anchor_bytes <= 3_000);
+        assert_eq!(at.working, at.working_sum(), "{tag}: total mismatch");
+        assert_eq!(r.peak.working.working, r.peak.working.working_sum());
+        assert_eq!(r.peak.index.working, r.peak.index.working_sum());
+        assert!(r.runtime_init_bytes > 0 && r.sibling_delivered);
+        assert!(r.turn_encode_max <= TURN_ENCODE_CAP && r.turn_hash_max <= TURN_HASH_CAP);
+        assert!(r.shared_anchor_bytes <= 3_000 && r.js_stage_peak <= JS_STAGE_CEILING);
         assert!(
-            r.js_stage_peak <= JS_STAGE_CEILING,
-            "{tag}: js_stage_peak {} > {JS_STAGE_CEILING} ({r:?})",
-            r.js_stage_peak
+            idx_max <= INDEX_CONTROL_CEILING,
+            "{tag}: index_max {idx_max}"
         );
         assert!(
-            r.peak.index_max <= INDEX_CONTROL_CEILING,
-            "{tag}: index_max {} > {INDEX_CONTROL_CEILING} ({r:?})",
-            r.peak.index_max
-        );
-        assert!(
-            r.peak.total_max <= ALLOC_CEILING && r.alloc_peak_bytes <= ALLOC_CEILING,
-            "{tag}: global alloc peak {} / {} > {ALLOC_CEILING} (working={}, unique={}, shared={}, capacity={}, scratch={}, overhead={}, payload={}, init={}, js={}, enc_max={}, hash_max={})",
-            r.peak.total_max,
-            r.alloc_peak_bytes,
-            r.peak.working,
-            r.peak.unique_payload,
-            r.peak.shared_index,
-            r.peak.capacity,
-            r.peak.scratch,
-            r.peak.overhead,
-            r.payload_bytes,
-            r.runtime_init_bytes,
-            r.js_stage_peak,
-            r.turn_encode_max,
-            r.turn_hash_max
+            at.total() <= ALLOC_CEILING && r.alloc_peak_bytes <= ALLOC_CEILING,
+            "{tag}: global alloc peak {} / {} > {ALLOC_CEILING} ({r:?})",
+            at.total(),
+            r.alloc_peak_bytes
         );
     }
 
@@ -451,35 +440,6 @@ mod tests {
         assert_report_bounded("open-two-uniform", &report);
     }
 
-    fn open_inline_repeated_rows(
-        cwd: &str,
-        anchor: &str,
-        base_block: usize,
-        repl: usize,
-    ) -> String {
-        let texts: Vec<String> = (0..500_usize)
-            .map(|i| format!("a-{i:03}-{}", "x".repeat(base_block)))
-            .collect();
-        let mut raw = blocks_row(cwd, "s1", anchor, None, &texts);
-        raw.push_str(&blocks_row(
-            cwd,
-            "s1",
-            anchor,
-            None,
-            &[format!("r0-{}", "x".repeat(repl))],
-        ));
-        for len in 15_000..=15_003_usize {
-            raw.push_str(&blocks_row(
-                cwd,
-                "s1",
-                "u-rep-open",
-                None,
-                &["x".repeat(len)],
-            ));
-        }
-        raw
-    }
-
     #[test]
     fn live_peak_ledger_alloc_open_inline_repeated_revisions() {
         let anchor = anchor_3k();
@@ -528,22 +488,74 @@ mod tests {
         assert_report_bounded("open-inline-repeated-1.31m", &report);
     }
 
+    fn pump_open_until_cursor(fx: &mut AllocEndpoint, ui: &mut ClientSock, acc: &mut DriveAcc) {
+        for _ in 0..1_200 {
+            observe::reset();
+            let _ = fx.ep.turn_clock(&fx.clock);
+            poll_open_clients_opt_out(ui, None, acc);
+            if acc.cursor.is_some() {
+                break;
+            }
+        }
+    }
+
+    fn make_report(
+        fx: &AllocEndpoint,
+        info: &allocation_counter::Report,
+        payload_bytes: usize,
+        (enc, hash, sib): (usize, usize, bool),
+    ) -> AllocReport {
+        AllocReport {
+            runtime_init_bytes: fx.runtime_init_bytes,
+            payload_bytes,
+            shared_anchor_bytes: 0,
+            alloc_peak_bytes: usize::try_from(info.bytes_max).unwrap_or(usize::MAX),
+            peak: info.peak,
+            js_stage_peak: observe::stage_retained_snapshot().1,
+            turn_encode_max: enc,
+            turn_hash_max: hash,
+            sibling_delivered: sib,
+        }
+    }
+
+    fn run_resume_500k_timeline(
+        fx: &mut AllocEndpoint,
+        (ui1, ui2): (ClientSock, &mut ClientSock),
+        append_payload: &str,
+        acc: &mut DriveAcc,
+    ) -> (Value, allocation_counter::Report) {
+        let mut ui1 = ui1;
+        let mut cur0 = None;
+        let info = allocation_counter::measure_storage(|| {
+            send_register_opt_out(&mut ui1, None, ("r-0", None));
+            pump_open_until_cursor(fx, &mut ui1, acc);
+            cur0 = acc.cursor.take();
+            acc.items.clear();
+            allocation_counter::opt_out(|| {
+                drop(ui1);
+                append_str(&fx.f1, append_payload);
+            });
+            let _ = fx.ep.turn_clock(&fx.clock);
+            fx.ep.set_client_write_cap(Some(32_768));
+            send_register_opt_out(ui2, None, ("r-res", cur0.as_ref()));
+            pump_open_until_cursor(fx, ui2, acc);
+        });
+        (cur0.expect("initial open cursor"), info)
+    }
+
+    fn connect_handshaken(fx: &mut AllocEndpoint, seat: &str) -> ClientSock {
+        let mut ui = ClientSock::connect(fx.ep.socket());
+        handshake(&mut fx.ep, &fx.clock, &mut ui, ("surface", seat), &fx.creds);
+        ui
+    }
+
     #[test]
     fn live_peak_ledger_alloc_resume_500k_single_item_through_drain() {
         let mut fx = open_warm_endpoint("alloc-resume-500k", "");
-        let mut ui1 = ClientSock::connect(fx.ep.socket());
-        handshake(
-            &mut fx.ep,
-            &fx.clock,
-            &mut ui1,
-            ("surface", SEAT1),
-            &fx.creds,
-        );
-        let (_, cur0, _) = drive_open_measured(&mut fx, &mut ui1, None, ("r-0", None), (0, 0));
-        drop(ui1);
-        let _ = fx.ep.turn_clock(&fx.clock);
-        let r0 = blocks_row(&fx.cwd, "s1", "u-r", Some("m-r"), &["a".repeat(280_000)]);
+        let ui1 = connect_handshaken(&mut fx, SEAT1);
+        let mut ui2 = connect_handshaken(&mut fx, SEAT1);
         let expected = "b".repeat(500_000);
+        let r0 = blocks_row(&fx.cwd, "s1", "u-r", Some("m-r"), &["a".repeat(280_000)]);
         let r1 = blocks_row(
             &fx.cwd,
             "s1",
@@ -551,28 +563,29 @@ mod tests {
             Some("m-r"),
             slice::from_ref(&expected),
         );
-        append_str(&fx.f1, &format!("{r0}{r1}"));
-        let mut ui2 = ClientSock::connect(fx.ep.socket());
-        handshake(
-            &mut fx.ep,
-            &fx.clock,
-            &mut ui2,
-            ("surface", SEAT1),
-            &fx.creds,
+        observe::reset_stage_retained();
+        let mut acc = DriveAcc {
+            sib_done: true,
+            ..DriveAcc::default()
+        };
+        let (cur0, info) =
+            run_resume_500k_timeline(&mut fx, (ui1, &mut ui2), &format!("{r0}{r1}"), &mut acc);
+        let cur1 = acc.cursor.expect("resume cursor");
+        assert_eq!(
+            (&cur1["epoch"], &cur1["offset"]),
+            (&cur0["epoch"], &json!(2))
         );
-        fx.ep.set_client_write_cap(Some(32_768));
-        let (items, cur1, report) = drive_open_measured(
-            &mut fx,
-            &mut ui2,
-            None,
-            ("r-res", Some(&cur0)),
-            (500_000, 0),
+        assert_eq!(
+            (acc.items.len(), &acc.items[0]["text"]),
+            (1, &json!(expected))
         );
-        assert_eq!(cur1["epoch"], cur0["epoch"]);
-        assert_eq!(cur1["offset"], json!(2));
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0]["text"], json!(expected));
-        assert_report_bounded("resume-500k", &report);
+        let r = make_report(
+            &fx,
+            &info,
+            500_000,
+            (acc.turn_encode_max, acc.turn_hash_max, true),
+        );
+        assert_report_bounded("resume-500k", &r);
     }
 
     fn assert_underreported_inline_zero_copy() {
@@ -677,6 +690,7 @@ mod tests {
             ("surface", SEAT1),
             &fx_dup.creds,
         );
+        live_ledger::record_dup_copy_bytes(0);
         live_ledger::set_inject_transient_copy(CopyMode::InjectTransient);
         let (_, _, dup_report) = drive_open_measured(
             &mut fx_dup,
@@ -686,9 +700,14 @@ mod tests {
             (1_013_000, 3_000),
         );
         live_ledger::set_inject_transient_copy(CopyMode::Clean);
+        let dup_own = live_ledger::last_dup_copy_bytes();
         assert!(
-            dup_report.alloc_peak_bytes > ALLOC_CEILING,
-            "deliberate transient duplicate must breach {ALLOC_CEILING} ({dup_report:?})"
+            dup_own > 900_000 && dup_own < ALLOC_CEILING,
+            "real duplicate payload ({dup_own}) must stay below {ALLOC_CEILING} on its own"
+        );
+        assert!(
+            dup_report.peak.total.total() > ALLOC_CEILING,
+            "real duplicate overlapping retained/outbound storage must breach {ALLOC_CEILING} (dup_own={dup_own}, {dup_report:?})"
         );
     }
 
@@ -742,59 +761,41 @@ mod tests {
         });
     }
 
-    fn drive_live_upserts_measured(
+    fn run_live_flow_timeline(
         fx: &mut AllocEndpoint,
-        ui1: &mut ClientSock,
-        ui2: &mut ClientSock,
-        want_s1: usize,
-        payload_bytes: usize,
-    ) -> (Vec<Value>, AllocReport) {
-        observe::reset_stage_retained();
-        let mut acc = DriveAcc {
-            items: Vec::new(),
-            cursor: None,
-            sib_done: false,
-            turn_encode_max: 0,
-            turn_hash_max: 0,
+        (ui1, ui2): (&mut ClientSock, &mut ClientSock),
+        live_raw: &str,
+        count: usize,
+        (open_acc, acc): (&mut DriveAcc, &mut DriveAcc),
+    ) -> allocation_counter::Report {
+        let b1 = Binding {
+            instance: String::from("acme"),
+            surface: String::from("acme/surface/chat/1"),
+            seat: String::from(SEAT1),
+            generation: String::from("gen-1"),
         };
-        let info = allocation_counter::measure_storage(|| {
+        allocation_counter::measure_storage(|| {
+            send_register_opt_out(ui1, None, ("r-open", None));
+            pump_open_until_cursor(fx, ui1, open_acc);
+            let open_cur = open_acc.cursor.clone().expect("open cursor");
             allocation_counter::opt_out(|| {
+                ui1.send(&ui1.frame("ack", &json!({ "requestId": "r-open", "cursor": open_cur })));
+            });
+            let _ = fx.ep.turn_clock(&fx.clock);
+            fx.ep.set_client_write_cap(Some(16_384));
+            allocation_counter::opt_out(|| {
+                append_str(&fx.f1, live_raw);
+                fx.hist.lock().unwrap().inject_dirty_for_test(&b1);
                 ui2.send(&ui2.frame("register", &json!({ "requestId": "r-sib-live" })));
             });
             let mut n = 0_usize;
-            while n < 1_200 && !(acc.items.len() >= want_s1 && acc.sib_done) {
+            while n < 1_200 && !(acc.items.len() >= count && acc.sib_done) {
                 observe::reset();
                 let _ = fx.ep.turn_clock(&fx.clock);
-                poll_live_clients_opt_out(ui1, ui2, &mut acc);
+                poll_live_clients_opt_out(ui1, ui2, acc);
                 n = n.saturating_add(1);
             }
-        });
-        let report = AllocReport {
-            runtime_init_bytes: fx.runtime_init_bytes,
-            payload_bytes,
-            shared_anchor_bytes: 0,
-            alloc_peak_bytes: usize::try_from(info.bytes_max).unwrap_or(usize::MAX),
-            peak: info.peak,
-            js_stage_peak: observe::stage_retained_snapshot().1,
-            turn_encode_max: acc.turn_encode_max,
-            turn_hash_max: acc.turn_hash_max,
-            sibling_delivered: acc.sib_done,
-        };
-        (acc.items, report)
-    }
-
-    fn five_repeated_live_rows(cwd: &str) -> String {
-        (0..5_usize)
-            .map(|r| {
-                blocks_row(
-                    cwd,
-                    "s1",
-                    "u-live-rep",
-                    Some("m-live-rep"),
-                    &[format!("v{r}-{}", "R".repeat(49_900))],
-                )
-            })
-            .collect()
+        })
     }
 
     fn live_flow(
@@ -812,42 +813,30 @@ mod tests {
             &[String::from("seed")],
         );
         fs::write(&fx.f1, &seed).unwrap();
-        let (mut ui1, mut ui2) = (
-            ClientSock::connect(fx.ep.socket()),
-            ClientSock::connect(fx.ep.socket()),
-        );
-        handshake(
-            &mut fx.ep,
-            &fx.clock,
-            &mut ui1,
-            ("surface", SEAT1),
-            &fx.creds,
-        );
-        handshake(
-            &mut fx.ep,
-            &fx.clock,
-            &mut ui2,
-            ("surface", SEAT2),
-            &fx.creds,
-        );
-        let (open_items, open_cur, _) =
-            drive_open_measured(&mut fx, &mut ui1, None, ("r-open", None), (4, 0));
-        assert_eq!(open_items.len(), 1);
-        ui1.send(&ui1.frame("ack", &json!({ "requestId": "r-open", "cursor": open_cur })));
-        let _ = fx.ep.turn_clock(&fx.clock);
-        fx.ep.set_client_write_cap(Some(16_384));
-        append_str(&fx.f1, &build(&fx.cwd));
-        let b1 = Binding {
-            instance: String::from("acme"),
-            surface: String::from("acme/surface/chat/1"),
-            seat: String::from(SEAT1),
-            generation: String::from("gen-1"),
+        let mut ui1 = connect_handshaken(&mut fx, SEAT1);
+        let mut ui2 = connect_handshaken(&mut fx, SEAT2);
+        let live_raw = build(&fx.cwd);
+        observe::reset_stage_retained();
+        let mut open_acc = DriveAcc {
+            sib_done: true,
+            ..DriveAcc::default()
         };
-        fx.hist.lock().unwrap().inject_dirty_for_test(&b1);
-
-        let result = drive_live_upserts_measured(&mut fx, &mut ui1, &mut ui2, count, payload);
+        let mut acc = DriveAcc::default();
+        let info = run_live_flow_timeline(
+            &mut fx,
+            (&mut ui1, &mut ui2),
+            &live_raw,
+            count,
+            (&mut open_acc, &mut acc),
+        );
+        assert_eq!(open_acc.items.len(), 1);
         assert!(fx.ep.peers.values().all(Peer::out_empty));
-        result
+        let enc = acc.turn_encode_max.max(open_acc.turn_encode_max);
+        let hash = acc.turn_hash_max.max(open_acc.turn_hash_max);
+        (
+            acc.items,
+            make_report(&fx, &info, payload, (enc, hash, acc.sib_done)),
+        )
     }
 
     fn assert_live_blocks(
@@ -969,7 +958,7 @@ mod tests {
             seat: String::from(SEAT1),
             generation: String::from("gen-1"),
         };
-        let mut pb = PageBuilder::new(&b, "r-long", "e-1", 0, total_text);
+        let mut pb = PageBuilder::new(&b, &RequestId::from_str("r-long"), "e-1", 0, total_text);
         let mut metrics = HistoryMetrics::default();
         let (mut turns, mut pages, mut total_items) = (0_usize, 0_usize, 0_usize);
         let mut done = false;

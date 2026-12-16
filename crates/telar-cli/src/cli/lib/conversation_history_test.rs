@@ -5,9 +5,12 @@ pub(super) mod tests {
     use super::super::config_update::cmd_update;
     use super::super::conversation_auth::{Binding, Credentials, Purpose, Transcript};
     use super::super::conversation_budget::TurnBudget;
-    use super::super::conversation_endpoint::{ConversationEndpoint, Paged, SnapshotSource};
+    use super::super::conversation_endpoint::{
+        ConversationEndpoint, Paged, SnapshotSource, WitnessStatus,
+    };
     use super::super::conversation_history::{NativeHistory, Routes, reinstall, set_test_route};
     use super::super::conversation_host::{Authority, ConversationDriver};
+    use super::super::conversation_inbound_frame::RequestId;
     use super::super::conversation_lifecycle::StreamOwner;
     use super::super::home::InstallationHome;
     use super::super::host::load_host_state;
@@ -19,7 +22,7 @@ pub(super) mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, MutexGuard};
     use telar_core::protocol::sha256_bytes_hex;
     use telar_core::world::{ManualClock, TimestampMs};
     use telar_powers::process::ExitCode;
@@ -295,6 +298,12 @@ pub(super) mod tests {
         pub(in super::super) held: HeldReleases,
     }
 
+    impl SharedHistory {
+        fn h(&self) -> MutexGuard<'_, NativeHistory> {
+            self.inner.lock().unwrap()
+        }
+    }
+
     impl SnapshotSource for SharedHistory {
         fn page(
             &mut self,
@@ -303,12 +312,17 @@ pub(super) mod tests {
             request: (&str, Option<&Value>),
             budget: &mut TurnBudget,
         ) -> Paged {
-            self.inner
-                .lock()
-                .unwrap()
-                .page(binding, owner, request, budget)
+            self.h().page(binding, owner, request, budget)
         }
-
+        fn page_req(
+            &mut self,
+            binding: &Binding,
+            owner: StreamOwner,
+            request: (&RequestId, Option<&Value>),
+            budget: &mut TurnBudget,
+        ) -> Paged {
+            self.h().page_req(binding, owner, request, budget)
+        }
         fn focus(
             &mut self,
             binding: &Binding,
@@ -316,12 +330,8 @@ pub(super) mod tests {
             request: &str,
             budget: &mut TurnBudget,
         ) -> Paged {
-            self.inner
-                .lock()
-                .unwrap()
-                .focus(binding, owner, request, budget)
+            self.h().focus(binding, owner, request, budget)
         }
-
         fn next(
             &mut self,
             binding: &Binding,
@@ -329,77 +339,55 @@ pub(super) mod tests {
             from: &Value,
             budget: &mut TurnBudget,
         ) -> Paged {
-            self.inner
-                .lock()
-                .unwrap()
-                .next(binding, owner, from, budget)
+            self.h().next(binding, owner, from, budget)
         }
-
         fn prepare_focus_commit(
             &mut self,
             binding: &Binding,
             owner: StreamOwner,
             request: &str,
             budget: &mut TurnBudget,
-        ) -> super::super::conversation_endpoint::WitnessStatus {
-            self.inner
-                .lock()
-                .unwrap()
+        ) -> WitnessStatus {
+            self.h()
                 .prepare_focus_commit(binding, owner, request, budget)
         }
-
         fn commit_focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) -> bool {
-            self.inner
-                .lock()
-                .unwrap()
-                .commit_focus(binding, owner, request)
+            self.h().commit_focus(binding, owner, request)
         }
-
         fn abort_focus(&mut self, binding: &Binding, owner: StreamOwner, request: &str) {
-            self.inner
-                .lock()
-                .unwrap()
-                .abort_focus(binding, owner, request);
+            self.h().abort_focus(binding, owner, request);
         }
-
         fn cleanup_displaced(&mut self) {
-            self.inner.lock().unwrap().cleanup_displaced();
+            self.h().cleanup_displaced();
         }
-
         fn revalidate_before_send(
             &mut self,
             binding: &Binding,
             owner: StreamOwner,
             focus_req: Option<&str>,
             budget: &mut TurnBudget,
-        ) -> super::super::conversation_endpoint::WitnessStatus {
-            self.inner
-                .lock()
-                .unwrap()
+        ) -> WitnessStatus {
+            self.h()
                 .revalidate_before_send(binding, owner, focus_req, budget)
         }
-
         fn changes(
             &mut self,
             binding: &Binding,
             owner: StreamOwner,
             budget: &mut TurnBudget,
         ) -> Option<super::super::conversation_endpoint::Upserts> {
-            self.inner.lock().unwrap().changes(binding, owner, budget)
+            self.h().changes(binding, owner, budget)
         }
-
         fn has_pending_work(&self, binding: &Binding, owner: StreamOwner) -> bool {
-            self.inner.lock().unwrap().has_pending_work(binding, owner)
+            self.h().has_pending_work(binding, owner)
         }
-
         fn release(&mut self, binding: &Binding, owner: StreamOwner) {
             if self.hold_gen.as_deref() == Some(binding.generation.as_str()) {
                 self.held.lock().unwrap().push((binding.clone(), owner));
                 return;
             }
-            self.inner.lock().unwrap().release(binding, owner);
+            self.h().release(binding, owner);
         }
-
         fn release_budgeted(
             &mut self,
             binding: &Binding,
@@ -410,18 +398,13 @@ pub(super) mod tests {
                 self.held.lock().unwrap().push((binding.clone(), owner));
                 return;
             }
-            self.inner
-                .lock()
-                .unwrap()
-                .release_budgeted(binding, owner, budget);
+            self.h().release_budgeted(binding, owner, budget);
         }
-
         fn service_cleanup(&mut self, active_owners: &BTreeSet<u64>) -> usize {
-            self.inner.lock().unwrap().service_cleanup(active_owners)
+            self.h().service_cleanup(active_owners)
         }
-
         fn prune_authority(&mut self, s: &BTreeSet<String>, seats: &BTreeMap<String, String>) {
-            self.inner.lock().unwrap().prune_authority(s, seats);
+            self.h().prune_authority(s, seats);
         }
     }
 

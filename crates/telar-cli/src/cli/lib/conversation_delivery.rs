@@ -5,6 +5,7 @@ use super::conversation_budget::TurnBudget;
 use super::conversation_endpoint::{ConversationEndpoint, WitnessStatus};
 use super::conversation_history_index::{HistoryMetrics, PAGE_BYTES};
 use super::conversation_history_state::UPSERT_TURN_ITEMS;
+use super::conversation_inbound_frame::RequestId;
 #[cfg(test)]
 use super::conversation_lifecycle::DeliverySeamPoint;
 use super::conversation_lifecycle::{
@@ -58,7 +59,7 @@ pub(super) struct OwnedFrameTag {
     pub(super) stamp: AuthorityStamp,
     pub(super) owner: StreamOwner,
     pub(super) purpose: Purpose,
-    pub(super) request: Option<String>,
+    pub(super) request: Option<RequestId>,
     pub(super) focus: Option<(u64, String)>,
     pub(super) witness: WitnessMode,
 }
@@ -193,7 +194,7 @@ impl Peer {
 
     pub(super) fn client_frame_tag(
         &self,
-        request: Option<String>,
+        request: Option<RequestId>,
         focus: Option<(u64, String)>,
         witness: WitnessMode,
     ) -> Option<OwnedFrameTag> {
@@ -211,11 +212,11 @@ impl Peer {
     }
 
     pub(super) fn queue_control(&mut self, line: String) -> bool {
-        self.push_frame(
-            WireFrame::from_string(line),
-            FrameOwner::Control,
-            DeliveryGate::Plain,
-        )
+        self.queue_control_frame(WireFrame::from_string(line))
+    }
+
+    pub(super) fn queue_control_frame(&mut self, frame: WireFrame) -> bool {
+        self.push_frame(frame, FrameOwner::Control, DeliveryGate::Plain)
     }
 
     pub(super) fn queue_owned(&mut self, frame: WireFrame, tag: OwnedFrameTag) -> bool {
@@ -477,7 +478,7 @@ enum DeliverStep {
         request: String,
     },
     ClientInvalid {
-        gap_req: Option<String>,
+        gap_req: Option<RequestId>,
     },
     OpAborted {
         op_id: u64,
@@ -493,7 +494,7 @@ struct Preflight {
     client_key: KeyValidity,
     witness: WitnessState,
     op_key: KeyValidity,
-    gap_req: Option<String>,
+    gap_req: Option<RequestId>,
 }
 
 pub(super) fn peer_key_valid(ep: &ConversationEndpoint, peer: &Peer) -> KeyValidity {
@@ -651,7 +652,7 @@ fn preflight_owned(
     let gap_req = (witness == WitnessState::Invalid && sent == 0)
         .then(|| peer.stage.client().and_then(|cl| cl.register_request()))
         .flatten()
-        .map(ToOwned::to_owned);
+        .cloned();
     Ok(Preflight {
         client_key,
         witness,
@@ -765,7 +766,7 @@ fn apply_client_invalid(
     ep: &mut ConversationEndpoint,
     client_id: u64,
     peer: &mut Peer,
-    gap_req: Option<String>,
+    gap_req: Option<RequestId>,
     total: &mut FlushOutcome,
 ) {
     ep.counters.writes_blocked_by_authority =

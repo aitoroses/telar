@@ -400,17 +400,20 @@ impl JsonTokenCursor {
         if self.done {
             return Ok(None);
         }
-        let b = view.read_byte(self.pos)?;
-        self.pos = self.pos.saturating_add(1);
-        match b {
+        let mut next = *self;
+        let b = view.read_byte(next.pos)?;
+        next.pos = next.pos.saturating_add(1);
+        let res = match b {
             b'"' => {
-                self.done = true;
+                next.done = true;
                 Ok(None)
             }
-            b'\\' => self.decode_escape(view),
+            b'\\' => next.decode_escape(view),
             0x00..=0x1F => Err(SourceErr::Invalid),
             other => Ok(Some(other)),
-        }
+        }?;
+        *self = next;
+        Ok(res)
     }
 
     fn decode_escape(&mut self, view: &mut SourceView<'_>) -> Result<Option<u8>, SourceErr> {

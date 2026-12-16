@@ -880,8 +880,11 @@ mod tests {
         let mut result = None;
         let report = measure_storage(|| result = Some(flow()));
         let peak = report.peak;
-        assert!(peak.working > 0 && peak.working <= 1_400_000, "{peak:?}");
-        assert!(peak.index_max <= 100_000, "{peak:?}");
+        assert!(
+            peak.working.working > 0 && peak.working.working <= 1_400_000,
+            "{peak:?}"
+        );
+        assert!(peak.index.shared_index <= 100_000, "{peak:?}");
         result.unwrap()
     }
     fn assert_allocation_sites_compact() {

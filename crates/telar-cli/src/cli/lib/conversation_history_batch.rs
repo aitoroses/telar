@@ -13,6 +13,7 @@ use super::conversation_history_stage::{
     json_value_utf8_bytes, pack_str_batch, record_js_digest_metrics, split_caps,
 };
 use super::conversation_history_state::{MAX_LOG, Stream};
+use super::conversation_inbound_frame::RequestId;
 use super::conversation_page_writer::{FrameSink, PageBuilder};
 use super::conversation_range_reduce::RangeReducerPass;
 use super::conversation_source_view::{EMPTY_SOURCE_POS, SourceErr, SourceView};
@@ -398,7 +399,7 @@ pub(super) fn exchange_max_bytes(
 pub(super) struct OpenState {
     pub(super) high_water: u64,
     pub(super) read_offset: u64,
-    pub(super) request: String,
+    pub(super) request: RequestId,
     pub(super) verify: Option<VerifyPass>,
     pub(super) deferred: Option<Box<DeferredRangeSuffix>>,
     pub(super) pending_reduce: Option<RangeReducerPass>,
@@ -406,7 +407,7 @@ pub(super) struct OpenState {
 }
 
 impl OpenState {
-    pub(super) const fn new(high_water: u64, request: String) -> Self {
+    pub(super) const fn new(high_water: u64, request: RequestId) -> Self {
         Self {
             high_water,
             read_offset: 0,
@@ -510,6 +511,7 @@ pub(super) fn adopt_verified_stamp_for_stream(s: &mut Stream, verified: FileStam
     }
     if verified != s.validated_stamp {
         s.tail_reduce = None;
+        s.invalidate_dirty_index();
         s.source_cache.reset_for_stamp(verified);
     }
     if verified.size() <= s.committed_end || s.incomplete.is_some_and(|w| w.stamp != verified) {

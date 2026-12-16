@@ -1,8 +1,8 @@
 use super::{
     Binding, ConversationEndpoint, FileStamp, HistoryMetrics, LIVE_QUEUE_LOW_WATER, OUT_BYTES,
-    PAGE_BYTES, Peer, ReadyUpsert, Stage, StreamOwner, UPSERT_TURN_ITEMS, UpsertEncodeStep,
-    UpsertEncoder, UpsertQueueOutcome, WireDirection, WireValidateJob, WitnessStatus,
-    step_ready_upsert_wire,
+    PAGE_BYTES, Peer, ReadyUpsert, RequestId, Stage, StreamOwner, UPSERT_TURN_ITEMS,
+    UpsertEncodeStep, UpsertEncoder, UpsertQueueOutcome, WireDirection, WireValidateJob,
+    WitnessStatus, step_ready_upsert_wire,
 };
 struct StreamDrainCap {
     items_rem: usize,
@@ -29,7 +29,7 @@ fn take_upsert_encoder(peer: &mut Peer, binding: &Binding) -> Option<UpsertEncod
 fn queue_ready_upsert(
     ep: &mut ConversationEndpoint,
     peer: &mut Peer,
-    request: &str,
+    request: &RequestId,
     ready: ReadyUpsert,
     cap: &mut StreamDrainCap,
 ) -> UpsertQueueOutcome {
@@ -50,7 +50,7 @@ fn queue_ready_upsert(
 fn drain_ready(
     ep: &mut ConversationEndpoint,
     peer: &mut Peer,
-    request: &str,
+    request: &RequestId,
     cap: &mut StreamDrainCap,
 ) -> Result<usize, usize> {
     let mut count = 0_usize;
@@ -98,7 +98,7 @@ const fn can_encode(peer: &Peer, cap: &StreamDrainCap) -> bool {
 fn drain_pending_upserts(
     ep: &mut ConversationEndpoint,
     peer: &mut Peer,
-    (binding, owner, request): (&Binding, StreamOwner, &str),
+    (binding, owner, request): (&Binding, StreamOwner, &RequestId),
     cap: &mut StreamDrainCap,
 ) -> usize {
     let draining = peer.out_len() >= LIVE_QUEUE_LOW_WATER;
@@ -155,7 +155,7 @@ pub(in super::super) fn stream_peer(
     peer: &mut Peer,
     binding: &Binding,
     owner: StreamOwner,
-    request: &str,
+    request: &RequestId,
 ) -> usize {
     if peer.out_len() >= OUT_BYTES / 2 {
         return 0;

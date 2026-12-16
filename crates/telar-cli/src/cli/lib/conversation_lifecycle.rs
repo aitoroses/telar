@@ -3,6 +3,7 @@ use super::conversation_budget::TurnBudget;
 use super::conversation_delivery::{Peer, WitnessMode};
 use super::conversation_endpoint::ConversationEndpoint;
 use super::conversation_host::Authority;
+use super::conversation_inbound_frame::RequestId;
 use super::conversation_upsert_encoder::{UpsertEncoder, UpsertItem};
 use super::conversation_wire::{
     Decoder, ReadyUpsert, clear_peer_all_wire, clear_peer_focus_wire, queue_activity_frame,
@@ -62,6 +63,17 @@ pub trait SnapshotSource: Send {
         request: (&str, Option<&Value>),
         budget: &mut TurnBudget,
     ) -> Paged;
+
+    fn page_req(
+        &mut self,
+        binding: &Binding,
+        owner: StreamOwner,
+        (request, from): (&RequestId, Option<&Value>),
+        budget: &mut TurnBudget,
+    ) -> Paged {
+        let owned = request.to_string_owned();
+        self.page(binding, owner, (&owned, from), budget)
+    }
     fn focus(
         &mut self,
         binding: &Binding,
@@ -431,29 +443,29 @@ pub(super) enum ClientPhase {
     Unregistered,
     PendingRoute {
         owner: StreamOwner,
-        request: String,
+        request: RequestId,
         cursor: Option<Value>,
         deadline: i64,
     },
     Paging {
         owner: StreamOwner,
-        request: String,
+        request: RequestId,
         cursor: Value,
         deadline: i64,
     },
     AwaitAck {
         owner: StreamOwner,
-        request: String,
+        request: RequestId,
         cursor: Value,
         end: u64,
     },
     VerifyingAck {
         owner: StreamOwner,
-        request: String,
+        request: RequestId,
     },
     Ready {
         owner: StreamOwner,
-        request: String,
+        request: RequestId,
         focus: Option<FocusPhase>,
     },
 }
@@ -470,7 +482,7 @@ pub(super) struct Client {
 }
 
 pub(super) type ActiveFocus<'a> = (StreamOwner, u64, &'a str);
-pub(super) type PendingRouteInfo = (Binding, StreamOwner, String, Option<Value>, i64);
+pub(super) type PendingRouteInfo = (Binding, StreamOwner, RequestId, Option<Value>, i64);
 
 impl Client {
     pub(super) const fn owner(&self) -> Option<StreamOwner> {
@@ -484,14 +496,14 @@ impl Client {
         }
     }
 
-    pub(super) const fn register_request(&self) -> Option<&str> {
+    pub(super) const fn register_request(&self) -> Option<&RequestId> {
         match &self.phase {
             ClientPhase::Unregistered => None,
             ClientPhase::PendingRoute { request, .. }
             | ClientPhase::Paging { request, .. }
             | ClientPhase::AwaitAck { request, .. }
             | ClientPhase::VerifyingAck { request, .. }
-            | ClientPhase::Ready { request, .. } => Some(request.as_str()),
+            | ClientPhase::Ready { request, .. } => Some(request),
         }
     }
 
@@ -569,7 +581,7 @@ pub(super) enum StepAction {
     RegisterAckVerify {
         binding: Binding,
         owner: StreamOwner,
-        request: String,
+        request: RequestId,
     },
     FocusPending {
         binding: Binding,
@@ -587,7 +599,7 @@ pub(super) enum StepAction {
         binding: Binding,
         owner: StreamOwner,
         op_id: u64,
-        request: String,
+        request: RequestId,
         cursor: Value,
         kind: PageKind,
         deadline: Option<i64>,
@@ -595,7 +607,7 @@ pub(super) enum StepAction {
     Stream {
         binding: Binding,
         owner: StreamOwner,
-        request: String,
+        request: RequestId,
     },
 }
 
@@ -615,7 +627,7 @@ fn next_focus_action(binding: &Binding, owner: StreamOwner, f: &FocusPhase) -> O
             binding: binding.clone(),
             owner,
             op_id: *operator,
-            request: request.clone(),
+            request: RequestId::from_str(request),
             cursor: cursor.clone(),
             kind: PageKind::Focus,
             deadline: None,
@@ -675,7 +687,7 @@ pub(super) enum AckMatch {
     Catchup {
         binding: Binding,
         owner: StreamOwner,
-        request: String,
+        request: RequestId,
     },
     Focus {
         binding: Binding,
@@ -688,7 +700,7 @@ pub(super) enum AckMatch {
 
 pub(super) fn catchup_match(
     peer: &Peer,
-    request: &str,
+    request: &RequestId,
     cursor: Option<&Value>,
     seen: u64,
 ) -> AckMatch {
@@ -716,7 +728,7 @@ pub(super) fn catchup_match(
                     end,
                 }),
             ..
-        } if r == request && Some(cur) == cursor && *end <= seen => AckMatch::Focus {
+        } if request.eq_str(r) && Some(cur) == cursor && *end <= seen => AckMatch::Focus {
             binding: c.binding.clone(),
             owner: *owner,
             op_id: *operator,
@@ -754,7 +766,7 @@ pub(super) fn pending_route_info(peer: &Peer) -> Option<PendingRouteInfo> {
 
 pub(super) fn apply_offered_page(
     peer: &mut Peer,
-    (op_id, request, kind): (u64, &str, PageKind),
+    (op_id, request, kind): (u64, &RequestId, PageKind),
     cursor: Value,
     end: Option<u64>,
     deadline: i64,
@@ -770,19 +782,22 @@ pub(super) fn apply_offered_page(
             c.phase = match end {
                 Some(end) => ClientPhase::AwaitAck {
                     owner,
-                    request: request.to_owned(),
+                    request: request.clone(),
                     cursor,
                     end,
                 },
                 None => ClientPhase::Paging {
                     owner,
-                    request: request.to_owned(),
+                    request: request.clone(),
                     cursor,
                     deadline,
                 },
             };
         }
-        PageKind::Focus => set_focus_phase(c, (op_id, request), cursor, end),
+        PageKind::Focus => {
+            let text = request.to_string_owned();
+            set_focus_phase(c, (op_id, &text), cursor, end);
+        }
     }
 }
 
@@ -940,8 +955,8 @@ pub(super) fn apply_overflow_seats(
                 .stage
                 .client()
                 .and_then(Client::register_request)
-                .unwrap_or_default()
-                .to_owned();
+                .cloned()
+                .unwrap_or_default();
             ep.retire_client_on_loss(id, &mut peer);
             ep.gap(&mut peer, &req);
             let _ = ep.flush_control(&mut peer);

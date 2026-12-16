@@ -19,16 +19,34 @@ pub(super) struct Report {
     pub(super) peak: Peak,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Peak {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Snapshot {
     pub(super) working: usize,
     pub(super) unique_payload: usize,
     pub(super) shared_index: usize,
     pub(super) capacity: usize,
     pub(super) scratch: usize,
     pub(super) overhead: usize,
-    pub(super) index_max: usize,
-    pub(super) total_max: usize,
+}
+
+impl Snapshot {
+    pub(super) const fn total(self) -> usize {
+        self.working.saturating_add(self.shared_index)
+    }
+
+    pub(super) const fn working_sum(self) -> usize {
+        self.unique_payload
+            .saturating_add(self.capacity)
+            .saturating_add(self.scratch)
+            .saturating_add(self.overhead)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Peak {
+    pub(super) total: Snapshot,
+    pub(super) working: Snapshot,
+    pub(super) index: Snapshot,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,8 +66,14 @@ struct Allocation {
 #[derive(Default)]
 struct Trace {
     live: BTreeMap<usize, Allocation>,
-    current: Peak,
+    current: Snapshot,
     peak: Peak,
+    seq: u64,
+    total_seq: u64,
+    working_seq: u64,
+    index_seq: u64,
+    prev_working: Snapshot,
+    prev_working_seq: u64,
 }
 
 impl Trace {
@@ -63,28 +87,52 @@ impl Trace {
             },
         );
         assert!(prior.is_none());
+        self.seq = self.seq.saturating_add(1);
         self.current.overhead = self.current.overhead.checked_add(n).unwrap();
         self.current.working = self.current.working.checked_add(n).unwrap();
-        self.update_peaks();
+        self.update_peaks_on_alloc();
     }
 
-    fn update_peaks(&mut self) {
-        let total = self
-            .current
-            .working
-            .saturating_add(self.current.shared_index);
-        if self.current.shared_index > self.peak.index_max {
-            self.peak.index_max = self.current.shared_index;
+    fn update_peaks_on_alloc(&mut self) {
+        if self.current.shared_index > self.peak.index.shared_index {
+            self.peak.index = self.current;
+            self.index_seq = self.seq;
         }
-        if total > self.peak.total_max {
-            self.peak.total_max = total;
+        if self.current.total() > self.peak.total.total() {
+            self.peak.total = self.current;
+            self.total_seq = self.seq;
         }
-        if self.current.working > self.peak.working {
-            let index_max = self.peak.index_max;
-            let total_max = self.peak.total_max;
-            self.peak = self.current;
-            self.peak.index_max = index_max;
-            self.peak.total_max = total_max;
+        if self.current.working > self.peak.working.working {
+            self.prev_working = self.peak.working;
+            self.prev_working_seq = self.working_seq;
+            self.peak.working = self.current;
+            self.working_seq = self.seq;
+        }
+    }
+
+    fn update_peaks_on_classify(&mut self) {
+        if self.total_seq == self.seq {
+            self.peak.total = self.current;
+        } else if self.current.total() > self.peak.total.total() {
+            self.peak.total = self.current;
+            self.total_seq = self.seq;
+        }
+        if self.working_seq == self.seq {
+            if self.current.working >= self.prev_working.working {
+                self.peak.working = self.current;
+            } else {
+                self.peak.working = self.prev_working;
+                self.working_seq = self.prev_working_seq;
+            }
+        } else if self.current.working > self.peak.working.working {
+            self.prev_working = self.peak.working;
+            self.prev_working_seq = self.working_seq;
+            self.peak.working = self.current;
+            self.working_seq = self.seq;
+        }
+        if self.current.shared_index > self.peak.index.shared_index || self.index_seq == self.seq {
+            self.peak.index = self.current;
+            self.index_seq = self.seq;
         }
     }
 
@@ -92,6 +140,7 @@ impl Trace {
         let Some(Allocation { size, used, kind }) = self.live.remove(&addr) else {
             return false;
         };
+        self.seq = self.seq.saturating_add(1);
         let slack = size.saturating_sub(used);
         let now = &mut self.current;
         match kind {
@@ -148,7 +197,7 @@ impl Trace {
                 now.shared_index = now.shared_index.checked_add(size).unwrap();
             }
         }
-        self.update_peaks();
+        self.update_peaks_on_classify();
     }
 
     fn identify<T: ?Sized>(&mut self, object: &T, kind: Kind, used: Option<usize>) {
@@ -179,10 +228,22 @@ pub(super) fn identify_scratch_slice(slice: &[u8]) {
     }
 }
 
+pub(super) fn identify_index_ptr(addr: usize) {
+    if addr != 0 {
+        identify(|t| t.classify_addr(addr, Kind::Index, None));
+    }
+}
+
 pub(super) fn identify_index(index: &HistoryIndex) {
     identify(|t| {
         index.visit_alloc_addrs(&mut |addr| t.classify_addr(addr, Kind::Index, None));
     });
+}
+
+pub(super) fn current_snapshot() -> Snapshot {
+    let mut out = Snapshot::default();
+    identify(|t| out = t.current);
+    out
 }
 
 fn identify(f: impl FnOnce(&mut Trace)) {

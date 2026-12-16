@@ -10,6 +10,7 @@ use rustix::net::{
     AddressFamily, RecvFlags, SocketAddrUnix, SocketFlags, SocketType, connect, recv, socket_with,
 };
 use rustix::process::geteuid;
+use std::collections::VecDeque;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
@@ -30,42 +31,146 @@ pub enum LineError {
     InvalidUtf8,
 }
 
+const LINE_CHUNK_CAP: usize = 8_192;
+pub type LineChunks = Vec<Vec<u8>>;
+
 #[derive(Debug, Default)]
 pub struct Lines {
-    buf: Vec<u8>,
+    chunks: VecDeque<Vec<u8>>,
+    buffered: usize,
     since_ms: Option<i64>,
+}
+
+fn valid_chunked_utf8(chunks: &[Vec<u8>]) -> bool {
+    let mut carry = [0_u8; 4];
+    let mut carry_len = 0_usize;
+    for chunk in chunks {
+        let mut slice = chunk.as_slice();
+        while carry_len > 0 && !slice.is_empty() {
+            let Some((&first, rest)) = slice.split_first() else {
+                break;
+            };
+            if let Some(slot) = carry.get_mut(carry_len) {
+                *slot = first;
+            }
+            carry_len = carry_len.saturating_add(1);
+            slice = rest;
+            match str::from_utf8(carry.get(..carry_len).unwrap_or_default()) {
+                Ok(_) => carry_len = 0,
+                Err(e) if e.error_len().is_none() && carry_len < 4 => {}
+                Err(_) => return false,
+            }
+        }
+        if slice.is_empty() {
+            continue;
+        }
+        match str::from_utf8(slice) {
+            Ok(_) => {}
+            Err(e) if e.error_len().is_none() => {
+                let tail = slice.get(e.valid_up_to()..).unwrap_or_default();
+                if tail.len() >= 4 {
+                    return false;
+                }
+                if let Some(dst) = carry.get_mut(..tail.len()) {
+                    dst.copy_from_slice(tail);
+                }
+                carry_len = tail.len();
+            }
+            Err(_) => return false,
+        }
+    }
+    carry_len == 0
 }
 
 impl Lines {
     pub fn feed(&mut self, bytes: &[u8], now_ms: i64) {
-        if self.buf.is_empty() && !bytes.is_empty() {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.buffered == 0 {
             self.since_ms = Some(now_ms);
         }
-        self.buf.extend_from_slice(bytes);
+        self.buffered = self.buffered.saturating_add(bytes.len());
+        for part in bytes.chunks(LINE_CHUNK_CAP) {
+            self.chunks.push_back(part.to_vec());
+        }
+    }
+
+    fn find_lf(&self) -> Option<(usize, usize, usize)> {
+        let mut total = 0_usize;
+        for (ci, chunk) in self.chunks.iter().enumerate() {
+            if let Some(pos) = chunk.iter().position(|b| *b == b'\n') {
+                return Some((ci, pos, total.saturating_add(pos)));
+            }
+            total = total.saturating_add(chunk.len());
+        }
+        None
+    }
+
+    pub fn next_line_chunks(
+        &mut self,
+        max: usize,
+        now_ms: i64,
+    ) -> Option<Result<LineChunks, LineError>> {
+        let Some((ci, local_pos, at)) = self.find_lf() else {
+            return (self.buffered > max).then_some(Err(LineError::Oversized));
+        };
+        if at > max {
+            return Some(Err(LineError::Oversized));
+        }
+        let mut out = Vec::with_capacity(ci.saturating_add(1));
+        for _ in 0..ci {
+            if let Some(chunk) = self.chunks.pop_front()
+                && !chunk.is_empty()
+            {
+                out.push(chunk);
+            }
+        }
+        if let Some(mut chunk) = self.chunks.pop_front() {
+            let after = local_pos.saturating_add(1);
+            if after < chunk.len() {
+                let tail = chunk.split_off(after);
+                self.chunks.push_front(tail);
+            }
+            chunk.truncate(local_pos);
+            if !chunk.is_empty() {
+                out.push(chunk);
+            }
+        }
+        self.buffered = self.buffered.saturating_sub(at.saturating_add(1));
+        self.since_ms = (self.buffered > 0).then_some(now_ms);
+        if !valid_chunked_utf8(&out) {
+            return Some(Err(LineError::InvalidUtf8));
+        }
+        Some(Ok(out))
     }
 
     pub fn next_line(&mut self, max: usize, now_ms: i64) -> Option<Result<String, LineError>> {
-        match self.buf.iter().position(|b| *b == b'\n') {
-            Some(at) if at > max => Some(Err(LineError::Oversized)),
-            Some(at) => {
-                let mut line: Vec<u8> = self.buf.drain(..=at).collect();
-                line.pop();
-                self.since_ms = (!self.buf.is_empty()).then_some(now_ms);
-                Some(String::from_utf8(line).ok().ok_or(LineError::InvalidUtf8))
-            }
-            None if self.buf.len() > max => Some(Err(LineError::Oversized)),
-            None => None,
+        let chunks = match self.next_line_chunks(max, now_ms)? {
+            Ok(c) => c,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut iter = chunks.into_iter();
+        if iter.len() <= 1 {
+            let bytes = iter.next().unwrap_or_default();
+            return Some(String::from_utf8(bytes).ok().ok_or(LineError::InvalidUtf8));
         }
+        let total: usize = iter.as_slice().iter().map(Vec::len).sum();
+        let mut flat = Vec::with_capacity(total);
+        for chunk in iter {
+            flat.extend_from_slice(&chunk);
+        }
+        Some(String::from_utf8(flat).ok().ok_or(LineError::InvalidUtf8))
     }
 
     #[must_use]
     pub const fn buffered(&self) -> usize {
-        self.buf.len()
+        self.buffered
     }
 
     #[must_use]
     pub fn has_line(&self) -> bool {
-        self.buf.contains(&b'\n')
+        self.chunks.iter().any(|c| c.contains(&b'\n'))
     }
 
     #[must_use]

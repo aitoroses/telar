@@ -12,10 +12,12 @@ use super::conversation_history_state::{
     IncompleteRecheck, IncompleteWitness, MAX_LOG, PrefixCheck, RebuildMode, ResumeStep, SeedPhase,
     StampCheck, Stream, StreamPhase,
 };
+use super::conversation_inbound_frame::RequestId;
 use super::conversation_item_encoder::{ItemEncodeStep, ItemFrameEncoder};
 use super::conversation_lifecycle::StreamOwner;
 use super::conversation_page_writer::{
     EnvelopeBuilder, EnvelopeStep, FrameSink, SnapshotEnvelope, encode_delta_from_source,
+    exact_snapshot_frame_len,
 };
 use super::conversation_range_delta::{ChangeRef, ReducedRangeChunk};
 use super::conversation_range_reduce::{RangeReduceStep, RangeReducerPass};
@@ -68,9 +70,12 @@ pub(super) struct RebuildState {
 
 pub(super) fn begin_resume(
     s: &mut Stream,
-    (binding, owner, request): (&Binding, StreamOwner, &str),
+    (binding, owner, request): (&Binding, StreamOwner, &RequestId),
     from: &Value,
 ) -> bool {
+    if exact_snapshot_frame_len(binding, request, &s.epoch) > PAGE_BYTES {
+        return false;
+    }
     let Some(from_off) = s.offset_of(from) else {
         return false;
     };
@@ -299,47 +304,43 @@ enum QueueKind {
     Suffix,
 }
 
-fn reconcile_resume_stamp(
+fn reset_dirty_resume(s: &mut Stream, r: &mut ResumeState) {
+    s.index.clear_metadata();
+    s.source_cache.clear();
+    r.scan_offset = 0;
+    r.verify_hasher = Sha256::new();
+    r.rebuild = RebuildMode::RebuildIndex;
+    r.prefix = if s.committed_end == 0 {
+        PrefixCheck::Verified
+    } else {
+        PrefixCheck::Pending
+    };
+    r.staged_log.clone_from(&s.log);
+    r.staged_sent = s.sent;
+    r.delta_encoded.clear();
+    r.delta_total_bytes = 0;
+    r.frame_sink = None;
+    r.active_encode = None;
+    r.seed_queue.clear();
+    r.suffix_encode_queue.clear();
+    r.seed_phase = if r.from_off < s.sent {
+        SeedPhase::Pending
+    } else {
+        SeedPhase::Done
+    };
+    r.deferred = None;
+    r.pending_reduce = None;
+    r.incomplete = None;
+}
+
+fn finish_resume_verify(
     s: &mut Stream,
     r: &mut ResumeState,
+    mut pass: VerifyPass,
     budget: &mut TurnBudget,
     metrics: &mut HistoryMetrics,
 ) -> StampCheck {
-    if let Some(mut pass) = r.verify.take() {
-        let expected = digest_hex(&r.verify_hasher);
-        return match pass.step(&s.at, s.file_id, &expected, (budget, metrics)) {
-            VerifyOutcome::Pending => {
-                r.verify = Some(pass);
-                StampCheck::Pending
-            }
-            VerifyOutcome::Verified(ok) => {
-                r.validated_stamp = ok;
-                s.source_cache.reset_for_stamp(ok);
-                r.high_water = r.high_water.min(ok.size());
-                StampCheck::Pending
-            }
-            VerifyOutcome::Failed => StampCheck::Failed,
-        };
-    }
-    let Some(cur) = s.at.stamp() else {
-        return StampCheck::Failed;
-    };
-    if cur.id() != s.file_id || cur.size() < r.scan_offset || cur.size() > MAX_BYTES {
-        return StampCheck::Failed;
-    }
-    if cur == r.validated_stamp {
-        return StampCheck::Clean;
-    }
-    r.deferred = None;
-    r.pending_reduce = None;
-    if r.scan_offset == 0 {
-        r.validated_stamp = cur;
-        s.source_cache.reset_for_stamp(cur);
-        r.high_water = r.high_water.min(cur.size());
-        return StampCheck::Clean;
-    }
     let expected = digest_hex(&r.verify_hasher);
-    let mut pass = VerifyPass::new(cur, r.scan_offset);
     match pass.step(&s.at, s.file_id, &expected, (budget, metrics)) {
         VerifyOutcome::Pending => {
             r.verify = Some(pass);
@@ -349,10 +350,46 @@ fn reconcile_resume_stamp(
             r.validated_stamp = ok;
             s.source_cache.reset_for_stamp(ok);
             r.high_water = r.high_water.min(ok.size());
+            if s.index.dirty {
+                reset_dirty_resume(s, r);
+            }
             StampCheck::Pending
         }
         VerifyOutcome::Failed => StampCheck::Failed,
     }
+}
+
+fn reconcile_resume_stamp(
+    s: &mut Stream,
+    r: &mut ResumeState,
+    budget: &mut TurnBudget,
+    metrics: &mut HistoryMetrics,
+) -> StampCheck {
+    if let Some(pass) = r.verify.take() {
+        return finish_resume_verify(s, r, pass, budget, metrics);
+    }
+    let Some(cur) = s.at.stamp() else {
+        return StampCheck::Failed;
+    };
+    if cur.id() != s.file_id || cur.size() < r.scan_offset || cur.size() > MAX_BYTES {
+        return StampCheck::Failed;
+    }
+    let woke = r.pending_reduce.is_some() && s.take_dirty();
+    if cur == r.validated_stamp && !woke {
+        return StampCheck::Clean;
+    }
+    r.deferred = None;
+    r.pending_reduce = None;
+    s.source_cache.clear();
+    if r.scan_offset == 0 {
+        r.validated_stamp = cur;
+        r.high_water = r.high_water.min(cur.size());
+        if s.index.dirty {
+            reset_dirty_resume(s, r);
+        }
+        return StampCheck::Clean;
+    }
+    finish_resume_verify(s, r, VerifyPass::new(cur, r.scan_offset), budget, metrics)
 }
 
 fn step_resume_hash_chunk(
@@ -799,6 +836,9 @@ fn handle_resume_stamp_change(s: &mut Stream, r: &mut ResumeState, stamp: FileSt
         r.validated_stamp = stamp;
         s.source_cache.reset_for_stamp(stamp);
         r.high_water = r.high_water.min(stamp.size());
+        if s.index.dirty {
+            reset_dirty_resume(s, r);
+        }
     }
     SuffixStep::More
 }

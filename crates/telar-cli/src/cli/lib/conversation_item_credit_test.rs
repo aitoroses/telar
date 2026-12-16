@@ -29,7 +29,7 @@ fn item_credit_exact_first_stops_before_second_prefix() {
     let cap = serde_json::to_vec(&expected[0]).unwrap().len();
     let mut builder = PageBuilder::new(
         &binding,
-        "req",
+        &super::super::conversation_inbound_frame::RequestId::from_str("req"),
         "epoch",
         0,
         items.iter().map(|i| i.text.len()).sum(),
