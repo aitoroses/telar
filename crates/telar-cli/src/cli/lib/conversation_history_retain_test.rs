@@ -617,3 +617,35 @@ mod tests {
         assert_repeated_order_pre_pull_reject(&mut fx.hist, &fx.cwd, &repeats[..4], stamp);
     }
 }
+
+#[test]
+fn live_peak_ledger_no_growth_during_fragmented_pull() {
+    use super::conversation_history_stage::apply_pull_chunk;
+    use serde_json::json;
+    let mut slots = vec![None, None];
+    let mut reserved = 0_usize;
+    let pinned = PinnedPool::default();
+    for index in 0..2 {
+        let mut addr = None;
+        for (i, n) in [220_000, 220_000, 80_000].into_iter().enumerate() {
+            let mut chunk = json!({"index":index,"id":format!("user:u:row:{index}"),"role":"user","order":index,"revision":1,"text":"x".repeat(n),"complete":i==2});
+            if i == 0 {
+                chunk["textBytes"] = json!(520_000);
+            }
+            apply_pull_chunk(
+                &mut slots,
+                chunk,
+                (&[], &pinned),
+                (&mut reserved, 1_040_000),
+            )
+            .unwrap();
+            let text = &slots[index].as_ref().unwrap().text;
+            assert!(
+                text.capacity() >= 520_000,
+                "text fragment lacks full slot reservation"
+            );
+            assert_eq!(addr.get_or_insert(text.as_ptr()), &text.as_ptr());
+        }
+    }
+    assert_eq!(reserved, 1_040_000);
+}
