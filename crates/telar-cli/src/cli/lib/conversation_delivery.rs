@@ -872,7 +872,7 @@ fn take_upsert_encoder(peer: &mut Peer, binding: &Binding) -> Option<UpsertEncod
         return Some(enc);
     }
     let (cur, item) = c.pending_upserts.pop_front()?;
-    Some(UpsertEncoder::new(binding, &cur, &item, PAGE_BYTES))
+    Some(UpsertEncoder::new(binding, cur, item, PAGE_BYTES))
 }
 
 fn queue_ready_upsert(
@@ -939,8 +939,8 @@ fn drain_pending_upserts(
             }
             UpsertEncodeStep::Ready(line) => {
                 let id = ep.decoder.next_id();
-                let job =
-                    WireValidateJob::new(id, line, binding.clone(), WireDirection::HostToClient);
+                let dir = WireDirection::HostToClient;
+                let job = WireValidateJob::from_frame(id, line, binding.clone(), dir);
                 match queue_ready_upsert(ep, peer, request, ReadyUpsert::Validating(job), cap) {
                     UpsertQueueOutcome::Queued => count = count.saturating_add(1),
                     UpsertQueueOutcome::Deferred => break,
@@ -966,11 +966,12 @@ pub(super) fn stream_peer(
         items_rem: UPSERT_TURN_ITEMS,
         bytes_rem: PAGE_BYTES,
     };
-    let mut work = drain_pending_upserts(ep, peer, (binding, request), &mut cap);
+    let target = (binding, request);
+    let mut work = drain_pending_upserts(ep, peer, target, &mut cap);
     if peer.dead || matches!(peer.stage, Stage::Closing) {
         return work.max(1);
     }
-    if cap.items_rem == 0 || cap.bytes_rem == 0 || client_has_buffered(peer) {
+    if cap.items_rem == 0 || cap.bytes_rem == 0 || client_has_buffered(peer) || !peer.out_empty() {
         return work.max(usize::from(peer.out_len() < OUT_BYTES / 2));
     }
     let Some(upserts) = ep.source.changes(binding, owner, &mut peer.budget) else {
@@ -986,12 +987,7 @@ pub(super) fn stream_peer(
     if let Stage::Client(c) = &mut peer.stage {
         c.pending_upserts.extend(upserts);
     }
-    work = work.saturating_add(drain_pending_upserts(
-        ep,
-        peer,
-        (binding, request),
-        &mut cap,
-    ));
+    work = work.saturating_add(drain_pending_upserts(ep, peer, target, &mut cap));
     let still_buffered = client_has_buffered(peer);
     work.max(usize::from(
         (still_buffered && peer.out_len() < OUT_BYTES / 2)

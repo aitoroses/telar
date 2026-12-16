@@ -2,6 +2,7 @@
 mod tests {
     use super::super::conversation_auth::Binding;
     use super::super::conversation_budget::{TURN_ENCODE_CAP, TURN_HASH_CAP, observe};
+    use super::super::conversation_delivery::Peer;
     use super::super::conversation_endpoint::ConversationEndpoint;
     use super::super::conversation_history::{NativeHistory, set_test_route};
     use super::super::conversation_history_stage::{
@@ -777,7 +778,7 @@ mod tests {
             let n = if i == 0 { 450_000 } else { 1122 };
             assert_eq!(item["text"], format!("a-{i:03}-{}", "x".repeat(n)));
         }
-        assert!(fx.ep.peers.values().all(|p| p.out_empty()));
+        assert!(fx.ep.peers.values().all(Peer::out_empty));
         assert_report_bounded("live-large-first", &report);
     }
 
@@ -830,7 +831,7 @@ mod tests {
         for (i, item) in upserts.iter().enumerate() {
             assert_eq!(item["text"], format!("v{i}-{}", "R".repeat(49_900)));
         }
-        assert!(fx.ep.peers.values().all(|p| p.out_empty()));
+        assert!(fx.ep.peers.values().all(Peer::out_empty));
         assert_report_bounded("live-repeated-slow-client", &report);
     }
 
