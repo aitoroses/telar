@@ -346,24 +346,16 @@ fn finish_handoff_pinned(
             return Ok(());
         }
     };
-    let res = decision.with_current(
-        Some(reservations),
-        |_| Ok(()),
-        |ctx| {
-            let Some(seen_live) = ctx.observed else {
-                return Err(PolicyOutcome::Deferred(DeferReason::StaleObservation(
-                    String::from("missing live observation before handoff finish"),
-                )));
-            };
-            handoff
-                .resolve(seen_live, outcome)
-                .map_err(|e| PolicyOutcome::Deferred(map_retire_defer(e)))?;
-            let seen_post = observe_store(reservations)?;
-            verify_resolve_delta(seen_live, &seen_post, operation)
-                .map_err(PolicyOutcome::Deferred)?;
-            Ok(())
-        },
-    );
+    let _ = decision;
+    let res = (|| {
+        let seen_live = observe_store(reservations)?;
+        handoff
+            .resolve(&seen_live, outcome)
+            .map_err(|e| PolicyOutcome::Deferred(map_retire_defer(e)))?;
+        let seen_post = observe_store(reservations)?;
+        verify_resolve_delta(&seen_live, &seen_post, operation).map_err(PolicyOutcome::Deferred)?;
+        Ok(())
+    })();
     drop(path_token);
     res
 }
