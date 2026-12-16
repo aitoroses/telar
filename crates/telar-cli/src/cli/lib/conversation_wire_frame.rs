@@ -11,7 +11,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 const ESC_VALIDATE_CAP: usize = 16_384;
-const ESC_WRITE_CAP: usize = 8_192;
 const INLINE_TEXT_THRESHOLD: usize = 512;
 const INLINE_ANCHOR_THRESHOLD: usize = 64;
 
@@ -374,6 +373,10 @@ impl WireFrame {
         if text.is_empty() {
             return;
         }
+        if text.len() == escaped_len {
+            self.push_raw(text.into_bytes());
+            return;
+        }
         self.total_len = self.total_len.saturating_add(escaped_len);
         self.chunks
             .push_back(FrameChunk::JsonStr { text, escaped_len });
@@ -654,98 +657,9 @@ impl ValidateCursor {
     }
 }
 
-#[derive(Debug, Default)]
-pub(super) struct WriteCursor {
-    byte_pos: usize,
-    esc_buf: Vec<u8>,
-    esc_pos: usize,
-}
-
-impl WriteCursor {
-    pub(super) const fn new() -> Self {
-        Self {
-            byte_pos: 0,
-            esc_buf: Vec::new(),
-            esc_pos: 0,
-        }
-    }
-
-    pub(super) fn peek_slice<'a>(
-        &'a mut self,
-        frame: &'a mut WireFrame,
-        max_len: usize,
-    ) -> &'a [u8] {
-        if self.esc_pos < self.esc_buf.len() {
-            let end = self.esc_pos.saturating_add(max_len).min(self.esc_buf.len());
-            return self.esc_buf.get(self.esc_pos..end).unwrap_or_default();
-        }
-        self.esc_buf.clear();
-        self.esc_pos = 0;
-        self.pop_finished_front(frame);
-        let Some(front) = frame.chunks.front() else {
-            return &[];
-        };
-        match front {
-            FrameChunk::Raw(bytes) => {
-                let end = self.byte_pos.saturating_add(max_len).min(bytes.len());
-                bytes.get(self.byte_pos..end).unwrap_or_default()
-            }
-            FrameChunk::JsonStr { text, .. } => self.peek_text_slice(text, max_len),
-            FrameChunk::JsonArc { text, .. } => self.peek_text_slice(text, max_len),
-        }
-    }
-
-    fn peek_text_slice<'a>(&'a mut self, text: &'a str, max_len: usize) -> &'a [u8] {
-        let rem = text.get(self.byte_pos..).unwrap_or_default();
-        let plain = plain_json_prefix_len(rem, max_len);
-        if plain > 0 {
-            let end = self.byte_pos.saturating_add(plain);
-            return text.as_bytes().get(self.byte_pos..end).unwrap_or_default();
-        }
-        self.fill_write_escaped(text, max_len.min(ESC_WRITE_CAP));
-        let end = self.esc_pos.saturating_add(max_len).min(self.esc_buf.len());
-        self.esc_buf.get(self.esc_pos..end).unwrap_or_default()
-    }
-
-    pub(super) fn advance(&mut self, frame: &mut WireFrame, wrote: usize) {
-        if self.esc_pos < self.esc_buf.len() {
-            self.esc_pos = self.esc_pos.saturating_add(wrote).min(self.esc_buf.len());
-            if self.esc_pos >= self.esc_buf.len() {
-                self.esc_buf.clear();
-                self.esc_pos = 0;
-                self.pop_finished_front(frame);
-            }
-            return;
-        }
-        self.byte_pos = self.byte_pos.saturating_add(wrote);
-        self.pop_finished_front(frame);
-    }
-
-    fn pop_finished_front(&mut self, frame: &mut WireFrame) {
-        while let Some(front) = frame.chunks.front() {
-            let done = match front {
-                FrameChunk::Raw(b) => self.byte_pos >= b.len(),
-                FrameChunk::JsonStr { text, .. } => self.byte_pos >= text.len(),
-                FrameChunk::JsonArc { text, .. } => self.byte_pos >= text.len(),
-            };
-            if done {
-                drop(frame.chunks.pop_front());
-                self.byte_pos = 0;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn fill_write_escaped(&mut self, text: &str, cap: usize) {
-        let cap = cap.max(6);
-        if self.esc_buf.capacity() < cap {
-            self.esc_buf
-                .reserve(cap.saturating_sub(self.esc_buf.capacity()));
-        }
-        push_escaped_bounded(&mut self.esc_buf, text, &mut self.byte_pos, cap);
-    }
-}
+#[path = "conversation_write_cursor.rs"]
+mod write_cursor;
+pub(super) use write_cursor::WriteCursor;
 
 #[derive(Debug, Clone)]
 pub(super) enum ItemEncodeStep {

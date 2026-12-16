@@ -383,6 +383,22 @@ impl Decoder {
         job: &mut WireValidateJob,
         budget: &mut TurnBudget,
     ) -> ValidateStep {
+        for _ in 0..64 {
+            let before = budget.encode_rem();
+            let step = self.validate_fragment(owner_id, job, budget);
+            if !matches!(step, ValidateStep::Pending) || budget.encode_rem() == before {
+                return step;
+            }
+        }
+        ValidateStep::Pending
+    }
+
+    fn validate_fragment(
+        &mut self,
+        owner_id: u64,
+        job: &mut WireValidateJob,
+        budget: &mut TurnBudget,
+    ) -> ValidateStep {
         let b = &job.binding;
         let dir = job.direction.as_str();
         let fixed = status_overhead(b, dir);
