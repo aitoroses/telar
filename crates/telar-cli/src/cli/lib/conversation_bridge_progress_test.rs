@@ -265,7 +265,7 @@ pub(super) mod tests {
         panic!("{fail_msg}");
     }
 
-    fn init_three_cleanup_routes(r: &CleanupRoutes, big1: &str) -> NativeHistory {
+    fn init_three_cleanup_routes(r: &CleanupRoutes, big1: &str) {
         fs::write(
             &r.f1,
             format!("{}\n", user_line("s1", &r.cwd, "u-live", big1)),
@@ -302,14 +302,14 @@ pub(super) mod tests {
             "s3",
             (&r.cwd, &r.cwd, &r.f3.display().to_string()),
         );
-        NativeHistory::new(Arc::clone(&r.routes))
     }
 
     #[test]
     fn history_bridge_cleanup_64_rejected_513_block_stages_and_live_peer() {
         let r = setup_cleanup_routes("hb-clean-64");
         let big1 = "中".repeat(70_000);
-        let mut hist = init_three_cleanup_routes(&r, &big1);
+        init_three_cleanup_routes(&r, &big1);
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&r.routes));
         let (b1, b2, b3) = (
             binding_for(SEAT1, "gen-1"),
             binding_for(SEAT2, "gen-2"),
@@ -519,7 +519,8 @@ export function call() { throw new Error("z".repeat(300000)); }
     fn history_bridge_cleanup_failed_drop_retained_and_world_reload_keeps_obligations() {
         let r = setup_cleanup_routes("hb-clean-reload");
         let big1 = "中".repeat(70_000);
-        let mut hist = init_three_cleanup_routes(&r, &big1);
+        init_three_cleanup_routes(&r, &big1);
+        let mut hist = NativeHistory::new(Arc::clone(&r.routes));
         let b1 = binding_for(SEAT1, "gen-1");
         let b3_ok = binding_for(SEAT3, "gen-3");
         verify_real_lost_drop_ack_and_recovery(&mut hist, &b1, &b3_ok);

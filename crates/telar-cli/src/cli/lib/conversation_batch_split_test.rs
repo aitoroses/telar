@@ -785,4 +785,41 @@ mod tests {
         let direct = direct_project(&mut hist, &cwd, &format!("{r0}{r1}"));
         assert_eq!(rec, direct);
     }
+
+    #[test]
+    fn history_batch_reference_split_reconnect_256_same_epoch_vs_257_fallback_before_pull() {
+        let root = scratch("batch-split-reconn-256-257").unwrap();
+        let (routes, _) = install_acp_routes(&root);
+        let tdir = root.join("transcripts");
+        fs::create_dir_all(&tdir).unwrap();
+        let cwd = tdir.display().to_string();
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
+        for (blocks, same_epoch) in [(256_usize, true), (257_usize, false)] {
+            let p = tdir.join(format!("reconn-{blocks}.jsonl"));
+            fs::write(&p, "").unwrap();
+            let seat = format!("seat-rec-{blocks}");
+            let b = binding(&seat, "g1");
+            route(&routes, (&seat, "g1"), (&cwd, &p));
+            let (empty, cur0) = collect_snapshot(&mut hist, &b, StreamOwner(1), "r-0").unwrap();
+            assert_eq!(empty.len(), 0);
+            let row = blocks_row(&cwd, "u-b", Some("m-b"), blocks, "v0");
+            if !same_epoch {
+                let probe = tdir.join("probe-257.jsonl");
+                let empty_seed = blocks_row(&cwd, "u-seed", Some("m-seed"), 1, "s");
+                fs::write(&probe, &empty_seed).unwrap();
+                assert_pre_materialization_cap_exceeded(
+                    &mut hist,
+                    (&cwd, &probe),
+                    (&empty_seed, &row),
+                );
+            }
+            hist.release(&b, StreamOwner(1));
+            append_str(&p, &row);
+            let (rec, cur1) =
+                collect_snapshot_from(&mut hist, &b, StreamOwner(2), "r-1", Some(&cur0)).unwrap();
+            assert_eq!(cur1["epoch"] == cur0["epoch"], same_epoch);
+            assert_eq!(cur1["offset"], json!(blocks));
+            assert_eq!(rec, direct_project(&mut hist, &cwd, &row));
+        }
+    }
 }
