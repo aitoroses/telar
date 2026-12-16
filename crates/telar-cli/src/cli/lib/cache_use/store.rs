@@ -201,6 +201,7 @@ enum PersistedStage {
 pub(super) fn probe_proven_unmanaged(
     inst: &CheckedInstallation<'_>,
 ) -> Result<bool, PolicyOutcome> {
+    let _pin = inst.try_pin_writers()?;
     inst.recheck()?;
     let state_power = open_verified_state_power(inst)?;
     if probe_flag(&state_power, ENROLLMENT_DIR)?
