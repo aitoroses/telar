@@ -129,8 +129,8 @@ fn lost_push_and_drop_replies_keep_ownership_until_confirmed() {
 #[test]
 fn unknown_final_status_retires_the_existing_prefix_without_recharging() {
     let entry = ENTRY.replace(
-        "  BUFS.delete(id);\n  const binding",
-        "  if (id === 1n) return 'x'.repeat(100000); BUFS.delete(id);\n  const binding",
+        "  BUFS.delete(id);\n  return next.finish();",
+        "  if (id === 1n) return 'x'.repeat(100000); BUFS.delete(id);\n  return next.finish();",
     );
     let mut decoder = Decoder::load_entry(&entry).unwrap();
     let mut job = register(1, 300_000);
@@ -162,42 +162,91 @@ fn unknown_final_status_retires_the_existing_prefix_without_recharging() {
     );
 }
 
+const DIGEST_PRELUDE: &str = r"const BUFS = new Map();
+const DIGESTS = new Map();
+const flushRun = st => { if (st[4] > 0) { st[0] = Math.imul(st[0] ^ st[3] ^ Math.imul(st[4], 0x9e3779b1), 0x01000193) >>> 0; st[1] = (st[1] + st[0] + st[4]) >>> 0; st[4] = 0; } };
+const mixStr = (st, s) => {
+  const len = s.length;
+  let i = 0;
+  while (i < len) {
+    const c = s.charCodeAt(i);
+    let end = i + 1;
+    if (end + 15 < len && s.charCodeAt(i + 15) === c) {
+      let step = 16;
+      while (end + step <= len && s.charCodeAt(end + step - 1) === c) {
+        if (s.slice(end, end + step) !== s[i].repeat(step)) break;
+        end += step;
+        step = Math.min(step * 2, 4096);
+      }
+      while (end < len && s.charCodeAt(end) === c) end += 1;
+    }
+    if (st[4] > 0 && st[3] === c) { st[4] += end - i; }
+    else { flushRun(st); st[3] = c; st[4] = end - i; }
+    i = end;
+  }
+  st[2] += len;
+};
+const finHash = st => { const copy = st.slice(); flushRun(copy); return `${copy[0]}:${copy[1]}:${copy[2]}`; };
+const hashStr = s => { const st = [0x811c9dc5, 0x9e3779b1, 0, -1, 0]; mixStr(st, s); return finHash(st); };
+const feedDigest = (id, chunk) => { let st = DIGESTS.get(id); if (!st) { st = [0x811c9dc5, 0x9e3779b1, 0, -1, 0]; DIGESTS.set(id, st); } mixStr(st, chunk); };";
+
+fn load_with_drop_wrapper(drop_wrapper: &str) -> Decoder {
+    let entry = ENTRY
+        .replace("const BUFS = new Map();", DIGEST_PRELUDE)
+        .replace(
+            "if (!next.feed(chunk)) {\n    BUFS.delete(id);",
+            "feedDigest(id, chunk);\n  if (!next.feed(chunk)) {\n    BUFS.delete(id); DIGESTS.delete(id);",
+        )
+        .replace(
+            "  BUFS.delete(id);\n  return next.finish();",
+            "  BUFS.delete(id); DIGESTS.delete(id);\n  return next.finish();",
+        )
+        .replace("export const dropBuf = id => {", drop_wrapper);
+    Decoder::load_entry(&entry).unwrap()
+}
+
 impl Decoder {
     pub(in super::super) fn with_lost_drop_before_delete() -> Self {
-        let entry = ENTRY.replace(
-            "export const dropBuf = id => {",
+        load_with_drop_wrapper(
             r#"
           const missed = new Set();
           const enabled = new Set();
           export const allowRetry = id => enabled.add(id) && 0;
           export const inspect = id => BUFS.has(id) ? (missed.has(id) ? 2 : 1) : 0;
-          export const prefixLen = id => { const s = BUFS.get(id); return typeof s === "string" ? s.length : -1; };
-          export const prefixMatches = (id, expected) => BUFS.get(id) === expected ? 1 : 0;
+          export const prefixLen = id => { const s = BUFS.get(id); return s !== undefined ? s.codeUnits : -1; };
+          export const prefixMatches = (id, expected) => {
+            const st = DIGESTS.get(id);
+            if (!st || !BUFS.has(id)) return 0;
+            return finHash(st) === hashStr(expected) ? 1 : 0;
+          };
           export const bufCount = () => BUFS.size;
           export const dropBuf = id => {
             if (!enabled.delete(id)) { missed.add(id); throw Error("not delivered"); }
             missed.delete(id);
+            DIGESTS.delete(id);
         "#,
-        );
-        Self::load_entry(&entry).unwrap()
+        )
     }
 
     pub(in super::super) fn with_lost_drop_after_delete() -> Self {
-        let entry = ENTRY.replace(
-            "export const dropBuf = id => {",
+        load_with_drop_wrapper(
             r#"
           const enabled = new Set();
           export const allowRetry = id => enabled.add(id) && 0;
           export const inspect = id => BUFS.has(id) ? 1 : 0;
-          export const prefixLen = id => { const s = BUFS.get(id); return typeof s === "string" ? s.length : -1; };
-          export const prefixMatches = (id, expected) => BUFS.get(id) === expected ? 1 : 0;
+          export const prefixLen = id => { const s = BUFS.get(id); return s !== undefined ? s.codeUnits : -1; };
+          export const prefixMatches = (id, expected) => {
+            const st = DIGESTS.get(id);
+            if (!st || !BUFS.has(id)) return 0;
+            return finHash(st) === hashStr(expected) ? 1 : 0;
+          };
           export const bufCount = () => BUFS.size;
           export const dropBuf = id => {
             BUFS.delete(id);
+            DIGESTS.delete(id);
             if (!enabled.delete(id)) throw Error("lost ack after delete");
         "#,
-        );
-        Self::load_entry(&entry).unwrap()
+        )
     }
 
     pub(in super::super) fn inspect_prefix(&mut self, id: u64) -> i32 {

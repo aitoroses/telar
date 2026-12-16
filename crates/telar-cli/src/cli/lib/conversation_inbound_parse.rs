@@ -1,10 +1,14 @@
-use super::conversation_inbound_frame::{ParsedClientFrame, ReqBuilder, RequestId};
+use super::conversation_inbound_frame::{
+    ParsedClientFrame, ReqBuilder, RequestId, SmallSink, common_prefix_len, expect_ws_byte,
+    plain_run_len, skip_ws_slice,
+};
+use super::conversation_wire::MAX_LINE;
 use core::mem;
 use serde_json::{Value, json};
 
 const SMALL_FIELD_MAX: usize = 256;
 const EPOCH_VALUE_MAX: usize = 4_096;
-const MAX_CAPTURE_BUDGET: usize = 850_000;
+const MAX_WORKING_CAPTURE: usize = 1_200_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EscState {
@@ -171,64 +175,12 @@ impl StrDec {
     }
 }
 
-fn plain_run_len(bytes: &[u8]) -> usize {
-    let mut n = 0_usize;
-    for &b in bytes {
-        if b < 0x20 || b == b'"' || b == b'\\' {
-            break;
-        }
-        n = n.saturating_add(1);
-    }
-    n
-}
-
-struct SmallSink {
-    buf: Vec<u8>,
-    max: usize,
-    overflow: bool,
-}
-
-impl SmallSink {
-    const fn new(max: usize) -> Self {
-        Self {
-            buf: Vec::new(),
-            max,
-            overflow: false,
-        }
-    }
-
-    fn push_bytes(&mut self, bytes: &[u8]) {
-        if self.overflow {
-            return;
-        }
-        if self.buf.len().saturating_add(bytes.len()) <= self.max {
-            self.buf.extend_from_slice(bytes);
-        } else {
-            self.buf.clear();
-            self.overflow = true;
-        }
-    }
-
-    fn into_string(self) -> Option<String> {
-        if self.overflow {
-            return Some(String::new());
-        }
-        String::from_utf8(self.buf).ok()
-    }
-
-    fn into_strict_string(self) -> Option<String> {
-        if self.overflow {
-            return None;
-        }
-        String::from_utf8(self.buf).ok()
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReqMode {
     Matching,
     Building,
     Overflow,
+    Failed,
 }
 
 struct ReqSink {
@@ -237,6 +189,7 @@ struct ReqSink {
     exp_chunk: usize,
     exp_off: usize,
     matched_bytes: usize,
+    total_bytes: usize,
     builder: Option<ReqBuilder>,
     max_capture: usize,
 }
@@ -248,19 +201,29 @@ impl ReqSink {
         } else {
             ReqMode::Building
         };
+        let max_capture = if retained_bytes == 0 {
+            MAX_LINE
+        } else {
+            MAX_WORKING_CAPTURE.saturating_sub(retained_bytes)
+        };
         Self {
             expected,
             mode,
             exp_chunk: 0,
             exp_off: 0,
             matched_bytes: 0,
+            total_bytes: 0,
             builder: None,
-            max_capture: MAX_CAPTURE_BUDGET.saturating_sub(retained_bytes),
+            max_capture,
         }
     }
 
     fn push_bytes(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() || self.mode == ReqMode::Overflow {
+        if bytes.is_empty() || self.mode == ReqMode::Failed {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        if self.mode == ReqMode::Overflow {
             return;
         }
         if self.mode == ReqMode::Matching {
@@ -335,15 +298,14 @@ impl ReqSink {
 
     fn diverge(&mut self, tail: &[u8]) {
         self.mode = ReqMode::Building;
-        let total = self.matched_bytes.saturating_add(tail.len());
-        if total > self.max_capture {
+        if self.matched_bytes.saturating_add(tail.len()) > self.max_capture {
             self.mode = ReqMode::Overflow;
             self.builder = None;
             return;
         }
         let mut b = ReqBuilder::default();
         if !self.copy_matched_prefix(&mut b) || b.push_bytes(tail).is_none() {
-            self.mode = ReqMode::Overflow;
+            self.mode = ReqMode::Failed;
             return;
         }
         self.builder = Some(b);
@@ -351,35 +313,33 @@ impl ReqSink {
 
     fn push_to_builder(&mut self, bytes: &[u8]) {
         let b = self.builder.get_or_insert_with(ReqBuilder::default);
-        if b.pending_byte_len().saturating_add(bytes.len()) > self.max_capture
-            || b.push_bytes(bytes).is_none()
-        {
+        if b.pending_byte_len().saturating_add(bytes.len()) > self.max_capture {
             self.builder = None;
             self.mode = ReqMode::Overflow;
+        } else if b.push_bytes(bytes).is_none() {
+            self.builder = None;
+            self.mode = ReqMode::Failed;
         }
     }
 
-    fn finish(mut self) -> RequestId {
+    fn finish(mut self) -> Result<RequestId, ()> {
         if self.mode == ReqMode::Matching
             && let Some(exp) = self.expected.take()
         {
             if self.matched_bytes == exp.byte_len() {
-                return exp;
+                return Ok(exp);
             }
             self.expected = Some(exp);
             self.diverge(&[]);
         }
-        if self.mode == ReqMode::Overflow {
-            return RequestId::empty();
+        match self.mode {
+            ReqMode::Failed => Err(()),
+            ReqMode::Overflow => Ok(RequestId::overflow(self.total_bytes)),
+            ReqMode::Matching | ReqMode::Building => self
+                .builder
+                .map_or_else(|| Ok(RequestId::empty()), |b| b.finish().ok_or(())),
         }
-        self.builder
-            .and_then(ReqBuilder::finish)
-            .unwrap_or_default()
     }
-}
-
-fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
-    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
 enum StrSink {
@@ -564,7 +524,7 @@ impl CursorParser {
         }
         let prev = mem::replace(&mut self.step, CursorStep::CommaOrEnd);
         if let CursorStep::InEpoch(_, StrSink::Small(s)) = prev {
-            self.epoch = Some(s.into_strict_string().ok_or(())?);
+            self.epoch = Some(s.into_epoch_string().ok_or(())?);
         }
         Ok(None)
     }
@@ -926,7 +886,7 @@ impl StreamClientParser {
                 self.code = Some(s.into_string().ok_or(())?);
             }
             (TopField::RequestId, TopStep::InStrVal(_, StrSink::Req(r))) => {
-                self.request_id = r.finish();
+                self.request_id = r.finish()?;
             }
             _ => {}
         }
@@ -970,31 +930,5 @@ impl StreamClientParser {
             _ => return Err(()),
         }
         Ok(())
-    }
-}
-
-fn expect_ws_byte(input: &mut &[u8], want: u8) -> Result<bool, ()> {
-    skip_ws_slice(input);
-    let Some((&b, rest)) = input.split_first() else {
-        return Ok(false);
-    };
-    if b != want {
-        return Err(());
-    }
-    *input = rest;
-    Ok(true)
-}
-
-fn skip_ws_slice(input: &mut &[u8]) {
-    let mut n = 0_usize;
-    for &b in *input {
-        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-            n = n.saturating_add(1);
-        } else {
-            break;
-        }
-    }
-    if n > 0 {
-        *input = input.get(n..).unwrap_or_default();
     }
 }

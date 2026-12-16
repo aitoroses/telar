@@ -113,6 +113,7 @@ pub(super) struct StreamFileCursor {
     cur_hasher: Sha256,
     line_ends: Vec<usize>,
     line_hashers: Vec<Sha256>,
+    chunk_cap: usize,
     done: bool,
 }
 
@@ -122,6 +123,22 @@ impl StreamFileCursor {
         stamp: FileStamp,
         (base_offset, high_water): (u64, u64),
         base_hasher: &Sha256,
+    ) -> Self {
+        Self::new_with_cap(
+            file_id,
+            stamp,
+            (base_offset, high_water),
+            base_hasher,
+            CHUNK_BYTES,
+        )
+    }
+
+    pub(super) fn new_with_cap(
+        file_id: FileIdentity,
+        stamp: FileStamp,
+        (base_offset, high_water): (u64, u64),
+        base_hasher: &Sha256,
+        chunk_cap: usize,
     ) -> Self {
         Self {
             file_id,
@@ -134,6 +151,7 @@ impl StreamFileCursor {
             cur_hasher: base_hasher.clone(),
             line_ends: Vec::new(),
             line_hashers: Vec::new(),
+            chunk_cap: chunk_cap.clamp(1, CHUNK_BYTES),
             done: false,
         }
     }
@@ -153,6 +171,7 @@ impl StreamFileCursor {
             cur_hasher: Sha256::new(),
             line_ends: Vec::new(),
             line_hashers: Vec::new(),
+            chunk_cap: CHUNK_BYTES,
             done: false,
         }
     }
@@ -255,7 +274,7 @@ impl StreamFileCursor {
         if self.line_ends.is_empty() {
             MAX_RECORD_BYTES.saturating_add(1).saturating_sub(already)
         } else {
-            CHUNK_BYTES.saturating_sub(already)
+            self.chunk_cap.saturating_sub(already)
         }
     }
     fn next_fresh_piece(
@@ -281,9 +300,10 @@ impl StreamFileCursor {
                 self.finish_fresh_empty()
             };
         }
+        let page_cap = self.chunk_cap.min(SOURCE_PAGE_BYTES);
         if already == 0
             && self.planned.is_none()
-            && rem > SOURCE_PAGE_BYTES
+            && rem > page_cap
             && let Err(step) = self.plan_cut(at, cache, rem, (budget, metrics))
         {
             return step;
@@ -292,7 +312,7 @@ impl StreamFileCursor {
         let until_cut = if let Some(n @ 1..) = self.planned {
             n.saturating_sub(already)
         } else {
-            SOURCE_PAGE_BYTES
+            page_cap
         };
         let want = max_bytes
             .min(until_cut)
@@ -323,7 +343,7 @@ impl StreamFileCursor {
         (budget, metrics): (&mut TurnBudget, &mut HistoryMetrics),
     ) -> Result<(), ReadSliceStep> {
         self.planned = Some(0);
-        let limit = rem.min(CHUNK_BYTES);
+        let limit = rem.min(self.chunk_cap);
         let mut scanned = 0_usize;
         let mut lines = 0_usize;
         while scanned < limit && lines < CHUNK_LINES {

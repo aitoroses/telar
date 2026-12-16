@@ -92,6 +92,8 @@ mod conversation_range_reduce;
 mod conversation_reopen_r1_test;
 #[cfg(test)]
 mod conversation_reopen_r2_test;
+#[cfg(test)]
+mod conversation_reopen_r3_test;
 mod conversation_requests;
 #[cfg(test)]
 mod conversation_reserve_test;

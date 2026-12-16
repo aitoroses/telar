@@ -38,6 +38,7 @@ pub type LineChunks = Vec<Vec<u8>>;
 #[derive(Debug, PartialEq, Eq)]
 pub enum LinePiece {
     Empty,
+    NeedCredit,
     Partial(Vec<u8>),
     Final(Vec<u8>),
     InvalidUtf8,
@@ -46,6 +47,7 @@ pub enum LinePiece {
 #[derive(Clone, Copy)]
 enum FrontPiece {
     Empty,
+    NeedCredit,
     InvalidUtf8,
     Final(usize),
     Partial(usize),
@@ -168,6 +170,11 @@ impl Lines {
             return false;
         };
         let need = 4_usize.saturating_sub(first.len()).min(second.len());
+        if need == 0 {
+            self.chunks.push_front(second);
+            self.chunks.push_front(first);
+            return false;
+        }
         let tail = second.split_off(need);
         first.extend_from_slice(&second);
         if !tail.is_empty() {
@@ -175,6 +182,22 @@ impl Lines {
         }
         self.chunks.push_front(first);
         true
+    }
+
+    fn classify_short_front(&self, front: &[u8], cap: usize) -> FrontPiece {
+        if front.len() < 4 && self.chunks.len() > 1 {
+            return FrontPiece::PullBoundary;
+        }
+        if front.len() <= cap {
+            return FrontPiece::Empty;
+        }
+        let probe = front.get(..front.len().min(4)).unwrap_or_default();
+        match str::from_utf8(probe) {
+            Ok(_) => FrontPiece::NeedCredit,
+            Err(e) if e.valid_up_to() > 0 => FrontPiece::NeedCredit,
+            Err(e) if e.error_len().is_some() => FrontPiece::InvalidUtf8,
+            Err(_) => FrontPiece::Empty,
+        }
     }
 
     fn classify_front(&self, max_bytes: usize) -> FrontPiece {
@@ -193,7 +216,7 @@ impl Lines {
                 FrontPiece::Final(lf)
             };
         }
-        if front.get(cap) == Some(&b'\n') && cap < max_bytes {
+        if front.get(cap) == Some(&b'\n') {
             let slice = front.get(..cap).unwrap_or_default();
             return if str::from_utf8(slice).is_err() {
                 FrontPiece::InvalidUtf8
@@ -206,8 +229,7 @@ impl Lines {
             Ok(_) => FrontPiece::Partial(cap),
             Err(e) if e.valid_up_to() > 0 => FrontPiece::Partial(e.valid_up_to()),
             Err(e) if e.error_len().is_some() => FrontPiece::InvalidUtf8,
-            Err(_) if cap < 4 => FrontPiece::PullBoundary,
-            Err(_) => FrontPiece::Empty,
+            Err(_) => self.classify_short_front(front, cap),
         }
     }
 
@@ -218,6 +240,7 @@ impl Lines {
         loop {
             match self.classify_front(max_bytes) {
                 FrontPiece::InvalidUtf8 => return LinePiece::InvalidUtf8,
+                FrontPiece::NeedCredit => return LinePiece::NeedCredit,
                 FrontPiece::Final(lf) => {
                     return LinePiece::Final(self.take_prefix_bytes(
                         lf,

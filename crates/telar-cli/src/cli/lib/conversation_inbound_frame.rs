@@ -18,6 +18,90 @@ use telar_powers::files::LinePiece;
 
 const REQ_CHUNK_BYTES: usize = 16_384;
 const STREAM_PIECE_MAX: usize = 8_192;
+const UNKNOWN_LONG_EPOCH: &str = "\0unknown-long-epoch";
+
+pub(super) struct SmallSink {
+    buf: Vec<u8>,
+    max: usize,
+    overflow: bool,
+}
+
+impl SmallSink {
+    pub(super) const fn new(max: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max,
+            overflow: false,
+        }
+    }
+
+    pub(super) fn push_bytes(&mut self, bytes: &[u8]) {
+        if self.overflow {
+            return;
+        }
+        if self.buf.len().saturating_add(bytes.len()) <= self.max {
+            self.buf.extend_from_slice(bytes);
+        } else {
+            self.buf.clear();
+            self.overflow = true;
+        }
+    }
+
+    pub(super) fn into_string(self) -> Option<String> {
+        if self.overflow {
+            return Some(String::new());
+        }
+        String::from_utf8(self.buf).ok()
+    }
+
+    pub(super) fn into_epoch_string(self) -> Option<String> {
+        if self.overflow {
+            return Some(String::from(UNKNOWN_LONG_EPOCH));
+        }
+        String::from_utf8(self.buf).ok()
+    }
+}
+
+pub(super) fn plain_run_len(bytes: &[u8]) -> usize {
+    let mut n = 0_usize;
+    for &b in bytes {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            break;
+        }
+        n = n.saturating_add(1);
+    }
+    n
+}
+
+pub(super) fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+pub(super) fn expect_ws_byte(input: &mut &[u8], want: u8) -> Result<bool, ()> {
+    skip_ws_slice(input);
+    let Some((&b, rest)) = input.split_first() else {
+        return Ok(false);
+    };
+    if b != want {
+        return Err(());
+    }
+    *input = rest;
+    Ok(true)
+}
+
+pub(super) fn skip_ws_slice(input: &mut &[u8]) {
+    let mut n = 0_usize;
+    for &b in *input {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            n = n.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    if n > 0 {
+        *input = input.get(n..).unwrap_or_default();
+    }
+}
 
 pub(super) type ReqChunk = (Arc<str>, usize);
 
@@ -39,6 +123,9 @@ impl Default for RequestId {
 
 impl PartialEq for RequestId {
     fn eq(&self, other: &Self) -> bool {
+        if self.is_overflow() || other.is_overflow() {
+            return false;
+        }
         if Arc::ptr_eq(&self.0, &other.0) {
             return true;
         }
@@ -66,6 +153,18 @@ impl RequestId {
             byte_len: 0,
             escaped_len: 0,
         }))
+    }
+
+    pub(super) fn overflow(byte_len: usize) -> Self {
+        Self(Arc::new(RequestIdInner {
+            chunks: Vec::new(),
+            byte_len,
+            escaped_len: byte_len,
+        }))
+    }
+
+    pub(super) fn is_overflow(&self) -> bool {
+        self.0.byte_len > 0 && self.0.chunks.is_empty()
     }
 
     pub(super) fn from_str(s: &str) -> Self {
@@ -121,7 +220,7 @@ impl RequestId {
     }
 
     pub(super) fn eq_str(&self, other: &str) -> bool {
-        if self.0.byte_len != other.len() {
+        if self.is_overflow() || self.0.byte_len != other.len() {
             return false;
         }
         let mut pos = 0_usize;
@@ -152,15 +251,12 @@ pub(super) struct ReqBuilder {
     escaped_len: usize,
 }
 
-fn utf8_take_len(bytes: &[u8], room: usize) -> usize {
-    let mut take = room.min(bytes.len());
-    if take >= bytes.len() {
-        return take;
-    }
-    while take > 0 && bytes.get(take).is_some_and(|b| (b & 0xC0) == 0x80) {
+fn utf8_prefix_fit(s: &str, room: usize) -> usize {
+    let mut take = room.min(s.len());
+    while take > 0 && !s.is_char_boundary(take) {
         take = take.saturating_sub(1);
     }
-    if take == 0 { bytes.len().min(4) } else { take }
+    take
 }
 
 impl ReqBuilder {
@@ -168,15 +264,23 @@ impl ReqBuilder {
         self.byte_len.saturating_add(self.cur.len())
     }
 
-    pub(super) fn push_bytes(&mut self, mut bytes: &[u8]) -> Option<()> {
-        while !bytes.is_empty() {
+    pub(super) fn push_bytes(&mut self, bytes: &[u8]) -> Option<()> {
+        let mut rem = str::from_utf8(bytes).ok()?;
+        while !rem.is_empty() {
             let room = REQ_CHUNK_BYTES.saturating_sub(self.cur.len());
-            let take = utf8_take_len(bytes, room);
-            let (head, rest) = bytes.split_at(take);
+            let mut take = utf8_prefix_fit(rem, room);
+            if take == 0 && !self.cur.is_empty() {
+                self.flush()?;
+                continue;
+            }
+            if take == 0 {
+                take = rem.chars().next().map_or(rem.len(), char::len_utf8);
+            }
+            let (head, rest) = rem.split_at(take);
             let before = self.cur.len();
-            self.cur.extend_from_slice(head);
+            self.cur.extend_from_slice(head.as_bytes());
             self.charge_tail(before)?;
-            bytes = rest;
+            rem = rest;
         }
         Some(())
     }
@@ -254,6 +358,7 @@ pub(super) fn build_error_frame(
     let req_overhead = 15_usize;
     let include_req = request.filter(|r| {
         !r.is_empty()
+            && !r.is_overflow()
             && head
                 .len()
                 .saturating_add(req_overhead)
@@ -361,6 +466,10 @@ fn step_streaming_pieces(
             LinePiece::Empty => {
                 peer.wire.inbound = Some(pending);
                 return InboundStep::NeedBytes;
+            }
+            LinePiece::NeedCredit => {
+                peer.wire.inbound = Some(pending);
+                return InboundStep::Pending;
             }
             LinePiece::InvalidUtf8 => {
                 return fail_inbound(decoder, peer, &pending, "INVALID_FRAME");

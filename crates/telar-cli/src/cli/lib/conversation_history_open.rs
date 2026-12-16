@@ -1,3 +1,4 @@
+use super::super::conversation_history_index::CHUNK_BYTES;
 #[cfg(test)]
 use super::super::conversation_history_index::MAX_RECORD_BYTES;
 #[cfg(test)]
@@ -201,6 +202,17 @@ fn step_open_reduce(
     }
 }
 
+fn open_chunk_cap(retained_req_bytes: usize) -> usize {
+    if retained_req_bytes <= 131_072 {
+        return CHUNK_BYTES;
+    }
+    768_000_usize
+        .saturating_sub(retained_req_bytes)
+        .checked_div(4)
+        .unwrap_or(0)
+        .clamp(32_768, CHUNK_BYTES)
+}
+
 pub(super) fn advance_open_chunk(
     s: &mut Stream,
     world: &mut InstallationWorld,
@@ -211,16 +223,18 @@ pub(super) fn advance_open_chunk(
     if let Some(pass) = o.pending_reduce.take() {
         return step_open_reduce(s, world, o, pass, (budget, metrics));
     }
+    let chunk_cap = open_chunk_cap(o.request.byte_len());
     let cursor = if let Some(def) = o.deferred.take()
         && def.matches(s.validated_stamp, o.read_offset)
     {
         StreamFileCursor::from_deferred(s.file_id, def)
     } else {
-        StreamFileCursor::new(
+        StreamFileCursor::new_with_cap(
             s.file_id,
             s.validated_stamp,
             (o.read_offset, o.high_water),
             &s.prefix_hasher,
+            chunk_cap,
         )
     };
     let owner_id = s.owner.map_or(0, |id| id.0);

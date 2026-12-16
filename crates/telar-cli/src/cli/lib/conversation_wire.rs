@@ -21,14 +21,15 @@ use telar_js::{JsPlugin, Limits, VerifiedModule};
 pub(super) const MAX_LINE: usize = 1_048_576;
 const CALL_BYTES: usize = size_of::<u64>() + size_of::<i32>();
 const ENTRY: &str = r#"
-import { decodeConversationFrame } from "telar/conversation.js";
+import { createConversationFrameValidator } from "telar/conversation-stream.js";
 const BUFS = new Map();
 const MAX_BUFS = 64;
 export const push = (id, chunk, instance, surface, seat, generation, direction, final) => {
   const prev = BUFS.get(id);
   if (prev === undefined && BUFS.size >= MAX_BUFS) return 1;
-  const next = (prev ?? "") + chunk;
-  if (next.length > 1048576) {
+  const binding = { instance, surface, seat, generation };
+  const next = prev ?? createConversationFrameValidator({ binding, direction });
+  if (!next.feed(chunk)) {
     BUFS.delete(id);
     return 1;
   }
@@ -37,15 +38,7 @@ export const push = (id, chunk, instance, surface, seat, generation, direction, 
     return 0;
   }
   BUFS.delete(id);
-  const binding = { instance, surface, seat, generation };
-  const r = decodeConversationFrame(next, {binding, direction});
-  if (r.ok) return 0;
-  switch (r.code) {
-    case "UNSUPPORTED_VERSION": return 2;
-    case "WRONG_DIRECTION": return 3;
-    case "STALE_BINDING": return 4;
-    default: return 1;
-  }
+  return next.finish();
 };
 export const dropBuf = id => {
   BUFS.delete(id);
@@ -261,6 +254,11 @@ impl Decoder {
             next_id: 0,
             pending_drops: VecDeque::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn memory_usage_bytes(&self) -> usize {
+        self.plugin.memory_usage_bytes()
     }
 
     pub(super) const fn next_id(&mut self) -> u64 {
