@@ -10,7 +10,8 @@ filter = "test(powers_cannot_be_constructed_without_a_grant)"
 threads-required = "num-test-threads"
 
 [test-groups]
-native-events = { max-threads = 2 }
+native-events = { max-threads = 1 }
+native-conversations = { max-threads = 1 }
 native-hosts = { max-threads = 4 }
 
 [[profile.default.overrides]]
@@ -18,10 +19,16 @@ platform = 'cfg(target_os = "macos")'
 filter = '''
   test(watch) | test(recovery_r2::real_start::) | test(recovery_r3::)
   | test(host_loop_exposes_refusal_report) | test(acp_turns::)
-  | (binary(=suite) & package(=telar-cli) & test(/^(acp_live|attach|conversation)/))
+  | (binary(=suite) & package(=telar-cli) & test(/^(acp_live|attach)/))
 '''
 priority = 99
 test-group = 'native-events'
+
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'binary(=suite) & package(=telar-cli) & test(/^conversation/)'
+priority = 99
+test-group = 'native-conversations'
 
 [[profile.default.overrides]]
 platform = 'cfg(target_os = "macos")'
