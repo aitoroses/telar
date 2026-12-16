@@ -1,5 +1,5 @@
 use super::adoption::AdoptedVersion;
-use super::engine::Engine;
+use super::engine::{Engine, ForkArtifacts};
 use super::engine_errors::EngineError;
 use super::engine_stager::pair_send_gate;
 use super::replay::load_replay_artifacts_with;
@@ -332,6 +332,7 @@ pub(super) fn open_from_checkpoint<S: TrailStore, C: Clock>(
         facts_replayed: 0,
         seen_batches,
         rehearsing: false,
+        fork_artifacts: ForkArtifacts::LoadFromStore,
     };
     let mut gate_builder = Some(send_gate);
     if head.last_seq.as_u64() > b.last_seq

@@ -45,8 +45,8 @@ use crate::seat::{
     SeatView,
 };
 use crate::trail::{
-    BatchId, Entry, Evidence, ExtensionObservation, ExtensionPoint, Fact, MemoryTrailStore,
-    OpenOrigin, Seq, SourceEvent, StepIndex, StoredEntry, TrailStore, WaitTarget, Work,
+    BatchId, Entry, Evidence, ExtensionObservation, ExtensionPoint, Fact, OpenOrigin, Seq,
+    SourceEvent, StepIndex, TrailStore, WaitTarget, Work,
 };
 use crate::world::{
     CheckEvaluator, Clock, GateError, SendGate, SendInput, SendVerdict, TimestampMs,
@@ -54,6 +54,12 @@ use crate::world::{
 use core::cell::RefCell;
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy)]
+pub(super) enum ForkArtifacts {
+    LoadFromStore,
+    InReducer,
+}
 
 pub struct Engine<S: TrailStore, C: Clock> {
     pub(super) cases: CasesSpec,
@@ -74,6 +80,7 @@ pub struct Engine<S: TrailStore, C: Clock> {
     pub(super) facts_replayed: u64,
     pub(super) seen_batches: BTreeSet<BatchId>,
     pub(super) rehearsing: bool,
+    pub(super) fork_artifacts: ForkArtifacts,
 }
 
 impl<S: TrailStore + fmt::Debug, C: Clock + fmt::Debug> fmt::Debug for Engine<S, C> {
@@ -131,6 +138,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             last_at: None,
             facts_replayed: 0,
             seen_batches: BTreeSet::new(),
+            fork_artifacts: ForkArtifacts::LoadFromStore,
             rehearsing: false,
         };
         engine_commands::adopt_initial(&mut engine, (roster_hash, slots, rules), now)?;
@@ -197,6 +205,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             last_at,
             facts_replayed,
             seen_batches,
+            fork_artifacts: ForkArtifacts::InReducer,
             rehearsing: false,
         })
     }
@@ -408,6 +417,14 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     #[must_use]
     pub fn snapshots(&self) -> BTreeMap<CaseId, CaseSnapshot> {
         self.reducer.snapshots()
+    }
+
+    pub fn iter_snapshots(&self) -> impl Iterator<Item = (&CaseId, &CaseSnapshot)> {
+        self.reducer
+            .table()
+            .cases
+            .iter()
+            .map(|(id, record)| (id, &record.snapshot))
     }
 
     #[must_use]
@@ -1045,46 +1062,6 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.next_fact = staged.next_fact;
         self.next_hook_step = staged.next_hook_step;
         Ok(committed)
-    }
-}
-
-impl<C: Clock> Engine<MemoryTrailStore, C> {
-    pub fn fork(
-        &self,
-        (suffix, known_specs): (Vec<StoredEntry>, &[CasesSpec]),
-        clock: C,
-        validators: ValidatorRegistry,
-        (evaluators, send_gate): (
-            Box<dyn CheckEvaluator>,
-            impl FnOnce(Option<&NamespacedName>) -> Result<Option<Box<dyn SendGate>>, GateError>,
-        ),
-    ) -> Result<Self, EngineError> {
-        let mut engine = Self {
-            cases: self.cases.clone(),
-            bindings: BTreeMap::new(),
-            store: self.store.clone(),
-            clock,
-            validators,
-            evaluators: RefCell::new(evaluators),
-            send_gate: None,
-            reducer: self.reducer.clone(),
-            next_case: self.next_case,
-            next_seat: self.next_seat,
-            next_batch: self.next_batch,
-            next_fact: self.next_fact,
-            next_hook_step: self.next_hook_step,
-            last_seq: self.last_seq,
-            last_at: self.last_at,
-            facts_replayed: 0,
-            seen_batches: self.seen_batches.clone(),
-            rehearsing: false,
-        };
-        if !suffix.is_empty() {
-            engine_commands::fold_onto_store(&mut engine, suffix, known_specs)?;
-        }
-        let gate = send_gate(engine.cases.hooks().send.as_ref()).map_err(EngineError::Gate)?;
-        engine.send_gate = pair_send_gate(&engine.cases, gate)?;
-        Ok(engine)
     }
 }
 

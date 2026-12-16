@@ -2,7 +2,7 @@ use super::acks::{open_clock_batch, stage_record_read};
 use super::adoption::{AdoptedVersion, AdoptionPlan};
 use super::delivery::build_send_input;
 use super::effects::{OpenDataProblem, admit_external_open_data};
-use super::engine::{Engine, NextCounters};
+use super::engine::{Engine, ForkArtifacts, NextCounters};
 use super::engine_errors::{BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability};
 use super::engine_stager::{
     HookGate, WorldCheck, check_recipients, invalid_advisory_recipients, opened_fact,
@@ -18,17 +18,21 @@ use super::{ActionOutcome, CasePhase, CheckOutcome, ReadScope, ReplayError, Worl
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, CheckId, DataMap, FactId, InstallationSpec, NamespacedName,
     NonEmptyString, ProtocolName, ProtocolSpec, RoleBinding, RoleName, RosterHash, RulesSpec,
-    SchemaName, SlotLimit, SlotName,
+    SchemaName, SlotLimit, SlotName, ValidatorRegistry,
 };
 use crate::seat::{
     Principal, SeatError, SeatHolder, SeatId, SeatIdentity, SeatKey, SeatLabels, SeatPhase,
     ValidatedSeatKey,
 };
 use crate::trail::{
-    BatchId, CheckMethod, Entry, Evidence, ExtensionObservation, Fact, OpenOrigin, Provenance, Seq,
-    SourceEvent, StoreError, StoredEntry, TrailStore, Work, WorkEvidence,
+    BatchId, CheckMethod, Entry, Evidence, ExtensionObservation, Fact, MemoryTrailStore,
+    OpenOrigin, Provenance, Seq, SourceEvent, StoreError, StoredEntry, TrailStore, Work,
+    WorkEvidence,
 };
-use crate::world::{Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs};
+use crate::world::{
+    CheckEvaluator, Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs,
+};
+use core::cell::RefCell;
 use std::collections::BTreeMap;
 
 pub(super) struct Synced {
@@ -49,7 +53,7 @@ pub(super) fn sync_from_store<S: TrailStore, C: Clock>(
     if stored.is_empty() {
         return Ok(None);
     }
-    let synced = fold_stored(engine, stored, known_specs)?;
+    let synced = fold_stored(engine, stored, Some(known_specs))?;
     if synced.cases.hooks().send != engine.cases.hooks().send {
         let gate = send_gate(synced.cases.hooks().send.as_ref()).map_err(EngineError::Gate)?;
         engine.send_gate = pair_send_gate(&synced.cases, gate)?;
@@ -59,12 +63,58 @@ pub(super) fn sync_from_store<S: TrailStore, C: Clock>(
     Ok(at)
 }
 
-pub(super) fn fold_onto_store<S: TrailStore, C: Clock>(
-    engine: &mut Engine<S, C>,
+impl<C: Clock> Engine<MemoryTrailStore, C> {
+    pub fn fork(
+        &self,
+        (suffix, known_specs): (Vec<StoredEntry>, &[CasesSpec]),
+        clock: C,
+        validators: ValidatorRegistry,
+        (evaluators, send_gate): (
+            Box<dyn CheckEvaluator>,
+            impl FnOnce(Option<&NamespacedName>) -> Result<Option<Box<dyn SendGate>>, GateError>,
+        ),
+    ) -> Result<Self, EngineError> {
+        let mut engine = Self {
+            cases: self.cases.clone(),
+            bindings: BTreeMap::new(),
+            store: self.store.clone(),
+            clock,
+            validators,
+            evaluators: RefCell::new(evaluators),
+            send_gate: None,
+            reducer: self.reducer.clone(),
+            next_case: self.next_case,
+            next_seat: self.next_seat,
+            next_batch: self.next_batch,
+            next_fact: self.next_fact,
+            next_hook_step: self.next_hook_step,
+            last_seq: self.last_seq,
+            last_at: self.last_at,
+            facts_replayed: 0,
+            seen_batches: self.seen_batches.clone(),
+            fork_artifacts: self.fork_artifacts,
+            rehearsing: false,
+        };
+        if !suffix.is_empty() {
+            fold_onto_store(&mut engine, suffix, known_specs)?;
+        }
+        let gate = send_gate(engine.cases.hooks().send.as_ref()).map_err(EngineError::Gate)?;
+        engine.send_gate = pair_send_gate(&engine.cases, gate)?;
+        Ok(engine)
+    }
+}
+
+fn fold_onto_store<C: Clock>(
+    engine: &mut Engine<MemoryTrailStore, C>,
     suffix: Vec<StoredEntry>,
     known_specs: &[CasesSpec],
 ) -> Result<(), EngineError> {
-    let synced = fold_stored(engine, suffix, known_specs)?;
+    let load = match engine.fork_artifacts {
+        ForkArtifacts::LoadFromStore => Some(known_specs),
+        ForkArtifacts::InReducer => None,
+    };
+    let synced = fold_stored(engine, suffix, load)?;
+    engine.fork_artifacts = ForkArtifacts::InReducer;
     for batch in synced.entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
         let seqs = engine.store.append_batch(batch)?;
         if !seqs.into_iter().map(Some).eq(batch.iter().map(Entry::seq)) {
@@ -75,10 +125,10 @@ pub(super) fn fold_onto_store<S: TrailStore, C: Clock>(
     Ok(())
 }
 
-pub(super) fn fold_stored<S: TrailStore, C: Clock>(
+fn fold_stored<S: TrailStore, C: Clock>(
     engine: &Engine<S, C>,
     stored: Vec<StoredEntry>,
-    known_specs: &[CasesSpec],
+    load: Option<&[CasesSpec]>,
 ) -> Result<Synced, EngineError> {
     let entries = check_and_verify_batches_since(
         stored,
@@ -86,7 +136,9 @@ pub(super) fn fold_stored<S: TrailStore, C: Clock>(
         &engine.seen_batches,
     )?;
     let mut reducer = engine.reducer.clone();
-    load_replay_artifacts_with(&engine.store, &mut reducer, known_specs)?;
+    if let Some(known_specs) = load {
+        load_replay_artifacts_with(&engine.store, &mut reducer, known_specs)?;
+    }
     let mut counters = NextCounters {
         case: engine.next_case,
         seat: engine.next_seat,
@@ -203,6 +255,7 @@ pub(super) fn adopt_spec<S: TrailStore, C: Clock>(
     let bindings = spec.roster().bindings.clone();
     let cases = spec.into_cases();
     let at = engine.clock.now_utc_ms();
+    engine.fork_artifacts = ForkArtifacts::LoadFromStore;
     engine
         .store
         .put_spec_artifact(cases.cases_hash(), cases.canonical_cases_json(), at)?;

@@ -20,7 +20,7 @@
   "crates/telar-cli/tests/suite/stuck_escalation.rs": 1120,
   "crates/telar-cli/tests/suite/watch_links_completion.rs": 1317,
   "crates/telar-core/src/case/lib/effects.rs": 1621,
-  "crates/telar-core/src/case/lib/engine.rs": 1142,
+  "crates/telar-core/src/case/lib/engine.rs": 1119,
   "crates/telar-core/src/case/lib/needs.rs": 1183,
   "crates/telar-core/src/case/lib/table_apply.rs": 1407,
   "crates/telar-core/src/protocol/lib/admit_wire.rs": 1550,

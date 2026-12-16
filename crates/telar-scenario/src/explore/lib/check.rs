@@ -1,9 +1,8 @@
 use super::world::Eng;
 
 pub(super) fn replay_diff(live: &Eng, replayed: &Eng) -> Option<String> {
-    let cases = live.snapshots();
     let pairs = [
-        (cases != replayed.snapshots(), "cases"),
+        (live.iter_snapshots().ne(replayed.iter_snapshots()), "cases"),
         (live.seats() != replayed.seats(), "seats"),
         (
             live.role_availability() != replayed.role_availability(),
@@ -21,7 +20,7 @@ pub(super) fn replay_diff(live: &Eng, replayed: &Eng) -> Option<String> {
     if let Some((_, what)) = pairs.iter().find(|(differs, _)| *differs) {
         return Some(format!("{what} differ"));
     }
-    for case in cases.keys() {
+    for (case, _) in live.iter_snapshots() {
         if live.debts(case) != replayed.debts(case) {
             return Some(format!("debts of {case} differ"));
         }
