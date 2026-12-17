@@ -4,7 +4,7 @@ mod tests {
     use std::fs;
     use telar_core::world::{Grant, GrantError, GrantIssuer, PowerKind};
     use telar_powers::clock::ClockPower;
-    use telar_powers::files::{FilesError, FilesPower};
+    use telar_powers::files::{FilesError, FilesPower, watch_publication};
     use telar_powers::network::NetworkPower;
     use telar_powers::process::ProcessPower;
     use telar_scratch::Scratch;
@@ -107,6 +107,21 @@ mod tests {
         };
         let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
         (dir, FilesPower::from_grant(grant).unwrap())
+    }
+
+    #[test]
+    fn publication_wakes_on_atomic_replacement_and_checks_the_grant() {
+        let (_dir, files) = granted_files("publication");
+        assert!(matches!(
+            watch_publication(&files, "../escape"),
+            Err(FilesError::PathEscape { .. })
+        ));
+        let wait = watch_publication(&files, "seat.ready").unwrap();
+        files.replace_string("seat.ready", "first").unwrap();
+        assert!(wait(Duration::from_secs(5)).unwrap());
+        files.replace_string("seat.ready", "second").unwrap();
+        assert!(wait(Duration::from_secs(5)).unwrap());
+        assert_eq!(files.read_to_string("seat.ready").unwrap(), "second");
     }
 
     #[test]

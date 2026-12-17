@@ -25,7 +25,7 @@ use telar_core::protocol::{CaseId, CasesSpec, NonEmptyString, data_map_to_value}
 use telar_core::seat::{SeatId, SeatKey, SeatPhase, SeatRecord};
 use telar_core::trail::{Work, WorkOutcome};
 use telar_core::world::Clock;
-use telar_powers::files::FilesError;
+use telar_powers::files::{FilesError, watch_publication};
 use telar_powers::process::{CommandRequest, ExitCode, current_pid};
 use telar_scenario::plugin::PluginHost;
 use telar_std::host::{SeatRef, SeatRunnerState, format_utc_iso};
@@ -309,18 +309,36 @@ fn hold_ready(h: &InstallationHome, sid: &SeatId, pid: u32) -> Result<bool, Stri
 }
 
 fn wait_until_ready(h: &InstallationHome, sid: &SeatId, pid: u32) -> Result<SeatGuard, String> {
-    let state_err = |e| format!("STATE_ERROR: {e}");
-    let sf = h.state_files()?;
-    let w = sf.watch(&format!("holds/{sid}.ready")).map_err(state_err)?;
-    loop {
-        if hold_ready(h, sid, pid)? {
-            match guard_seat(h, sid.as_str()) {
-                Err(e) if is_seat_busy(&e) && h.is_host_running()? => {}
-                held => return held.map_err(|e| format!("ATTACH_BLOCKED: {e}")),
+    wait_for_guard(
+        || {
+            if !hold_ready(h, sid, pid)? {
+                return Ok(None);
             }
+            match guard_seat(h, sid.as_str()) {
+                Err(e) if is_seat_busy(&e) && h.is_host_running()? => Ok(None),
+                held => held.map(Some).map_err(|e| format!("ATTACH_BLOCKED: {e}")),
+            }
+        },
+        || {
+            watch_publication(&h.state_files()?, &format!("holds/{sid}.ready"))
+                .map_err(|e| format!("STATE_ERROR: {e}"))
+        },
+    )
+}
+
+fn wait_for_guard<T, W: Fn(Duration) -> Result<bool, FilesError>>(
+    mut acquire: impl FnMut() -> Result<Option<T>, String>,
+    watch: impl FnOnce() -> Result<W, String>,
+) -> Result<T, String> {
+    if let Some(guard) = acquire()? {
+        return Ok(guard);
+    }
+    let wait = watch()?;
+    loop {
+        if let Some(guard) = acquire()? {
+            return Ok(guard);
         }
-        w.recv_timeout(Duration::from_millis(250))
-            .map_err(state_err)?;
+        wait(Duration::from_millis(250)).map_err(|e| format!("STATE_ERROR: {e}"))?;
     }
 }
 
@@ -620,7 +638,30 @@ pub(super) fn write_attach_work(
 #[cfg(test)]
 mod tests {
     use super::{CaseId, NonEmptyString, SeatKey, describe_target};
+    use core::cell::Cell;
     use telar_core::protocol::{FieldName, ProtocolName};
+
+    #[test]
+    fn ready_guard_needs_no_watcher_and_registration_cannot_miss_readiness() {
+        let registered = Cell::new(false);
+        let waited = Cell::new(false);
+        let watch = || {
+            registered.set(true);
+            Ok(|_| {
+                waited.set(true);
+                Ok(true)
+            })
+        };
+        assert_eq!(super::wait_for_guard(|| Ok(Some(1)), watch), Ok(1));
+        assert!(!registered.get());
+        let mut probes = [None, Some(2)].into_iter();
+        assert_eq!(
+            super::wait_for_guard(|| Ok(probes.next().unwrap()), watch),
+            Ok(2)
+        );
+        assert!(registered.get());
+        assert!(!waited.get());
+    }
 
     #[test]
     fn attach_options_distinguish_projects_and_ancestors_on_one_line() {

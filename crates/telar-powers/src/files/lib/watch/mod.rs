@@ -31,6 +31,8 @@ mod engine_scan;
 mod handle;
 #[cfg(not(target_os = "linux"))]
 mod non_linux;
+mod publication;
+pub use publication::watch_publication;
 
 #[cfg(target_os = "linux")]
 use self::handle::{LinuxTreeHandle, spawn_linux_tree};
