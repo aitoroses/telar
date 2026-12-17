@@ -163,7 +163,10 @@ fn submit_effects(
     let next_marker = format!("turn:{}", launch.ordinal);
     let record = launch.prior.as_ref().map(|prior| {
         let mut rec = prior.clone();
-        if rec.told_turn == prev_marker {
+        if submit.interrupted_wake {
+            rec.phase = TurnPhase::Clear;
+            rec.told_turn = next_marker;
+        } else if rec.told_turn == prev_marker {
             rec.told_turn = next_marker;
         }
         Box::new(rec)

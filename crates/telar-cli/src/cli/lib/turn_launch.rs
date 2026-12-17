@@ -2,9 +2,10 @@ use super::super::acp_client::{PreparedTurn, turn_work_id};
 use super::super::conversation_admit::{ApprovedSubmit, RequestDecision, inspect_locked};
 use super::super::conversation_auth::nonce_hex;
 use super::super::conversation_echo::capture_witness;
-use super::super::conversation_requests::{ConversationRequests, Reason};
+use super::super::conversation_requests::{ConversationRequests, Reason, bounded};
 use super::super::seat_hold::{mark_working_unless_held, with_trail};
 use super::super::seat_state::guard_seat;
+use super::super::turn_completion::load as load_completion;
 use super::super::turn_pool::{SubmitMeta, TurnMeta, TurnOrigin, WorkerTurn};
 use super::turn_identity::{check_submit_ordinal, checked_slot, hit_seam, launch_guard};
 use super::turn_pass::{
@@ -13,10 +14,11 @@ use super::turn_pass::{
 };
 use super::{
     Admission, BTreeMap, BTreeSet, CaseId, ProfileConfig, RunnerState, SeatPassCtx, SeatPassError,
-    SeatRunnerState, TurnRecord, WakeKind, build_followup_prompt, build_initial_prompt,
-    build_seat_turn, current_unproven_launch, data_map_to_value, handle_wake_failure, host_lease,
-    initial_turn_record, json, normalize_case_ids, prepare_runtime_seat_dirs, profile_session_ref,
-    read_seat_state, seat_case_strings, seat_context, trail_head_seq, write_seat_state,
+    SeatRunnerState, StuckReason, TurnPhase, TurnRecord, WakeKind, build_followup_prompt,
+    build_initial_prompt, build_seat_turn, current_unproven_launch, data_map_to_value,
+    handle_wake_failure, host_lease, initial_turn_record, json, normalize_case_ids,
+    prepare_runtime_seat_dirs, profile_session_ref, read_seat_state, seat_case_strings,
+    seat_context, trail_head_seq, write_seat_state,
 };
 
 pub(super) type RuntimeWakeMeta<'a> = (Option<&'a TurnRecord>, WakeKind, &'a str);
@@ -24,6 +26,7 @@ pub(super) type Attempts = (BTreeSet<String>, Option<(String, String)>);
 type RoutedProfiles<'a> = Vec<(usize, &'a ProfileConfig)>;
 type PreparedPlan = Option<(Option<String>, Result<PreparedTurn, String>)>;
 type ClaimedSubmit = Option<(SubmitMeta, Option<TurnRecord>)>;
+type SubmitIds = Option<(String, String)>;
 type WakeFailMeta<'a> = (Option<&'a TurnRecord>, Option<&'a str>, &'a str);
 
 pub(super) struct WakePlan<'a> {
@@ -505,18 +508,20 @@ fn launch_submit_worker(
     state: &mut SeatRunnerState,
     (meta, worker, launch): (TurnMeta, WorkerTurn, super::super::turn_pool::TurnLaunch),
 ) -> Result<(), SeatPassError> {
-    let submit_ids = match &meta.origin {
-        TurnOrigin::Submit(s) => Some((s.binding.clone(), s.request_id.clone(), s.launch.clone())),
+    let submit = match &meta.origin {
+        TurnOrigin::Submit(s) => Some(SubmitMeta {
+            binding: s.binding.clone(),
+            request_id: s.request_id.clone(),
+            launch: s.launch.clone(),
+            session: s.session.clone(),
+            witness: s.witness.clone(),
+            interrupted_wake: s.interrupted_wake,
+        }),
         TurnOrigin::Wake { .. } => None,
     };
     if let Err(err) = ctx.turns.start(meta, worker, launch) {
-        if let Some((binding, req_id, launch_id)) = submit_ids {
-            refuse_nosend_submit(
-                ctx,
-                state,
-                (&binding, &req_id, &launch_id),
-                Reason::LaunchFailed,
-            )?;
+        if let Some(submit) = &submit {
+            refuse_nosend_submit(ctx, state, submit, Reason::LaunchFailed)?;
         }
         return Err(SeatPassError::Runner(err));
     }
@@ -527,22 +532,50 @@ fn launch_submit_worker(
 pub(super) fn refuse_nosend_submit(
     ctx: &mut SeatPassCtx<'_>,
     state: &mut SeatRunnerState,
-    ids: (&super::super::conversation_auth::Binding, &str, &str),
+    submit: &SubmitMeta,
     reason: Reason,
 ) -> Result<(), SeatPassError> {
     let _guard = guard_seat(ctx.home, &ctx.seat.id)?;
     let mut note = Vec::new();
+    let ids = (
+        &submit.binding,
+        submit.request_id.as_str(),
+        submit.launch.as_str(),
+    );
     let _ =
         ConversationRequests::for_home(ctx.home).refuse_executing(ids, reason, Some(&mut note))?;
     let text = String::from_utf8_lossy(&note);
     ctx.best_effort_notes
         .extend(text.lines().map(str::to_owned));
-    if state.last_state == RunnerState::Working {
+    if !submit.interrupted_wake && state.last_state == RunnerState::Working {
         state.last_state = RunnerState::Idle;
         state.in_flight_cases.clear();
         write_seat_state(ctx.home, &ctx.seat.id, state)?;
     }
     Ok(())
+}
+
+fn is_proven_interrupted_wake(
+    home: &super::InstallationHome,
+    turns: &super::TurnPool,
+    seat: &str,
+    durable: &SeatRunnerState,
+    prior: Option<&TurnRecord>,
+) -> Result<bool, String> {
+    if durable.launch_unresolved
+        || turns.contains(seat)
+        || current_unproven_launch(durable, turns.idle_pgid(seat)).is_some()
+        || load_completion(home, seat)?.is_some()
+        || ConversationRequests::for_home(home).has_unresolved_send(seat)?
+    {
+        return Ok(false);
+    }
+    let launch = format!("turn:{}", durable.completed_turns);
+    Ok(prior.is_none_or(|p| {
+        p.phase == TurnPhase::Woken
+            && p.told_turn == launch
+            && !matches!(p.reason, Some(StuckReason::TurnExitUnproven { .. }))
+    }))
 }
 
 type ClaimCtx<'a> = (
@@ -586,6 +619,44 @@ fn begin_submit_turn(
     })
 }
 
+fn claim_origin_state(
+    home: &super::InstallationHome,
+    turns: &super::TurnPool,
+    seat: &str,
+    tb: u64,
+    prior: Option<&TurnRecord>,
+) -> Result<Option<bool>, String> {
+    let durable = read_seat_state(home, seat)?;
+    if durable.completed_turns != tb || durable.completion_conflict.is_some() {
+        return Ok(None);
+    }
+    if durable.last_state != RunnerState::Working {
+        return Ok(Some(false));
+    }
+    Ok(is_proven_interrupted_wake(home, turns, seat, &durable, prior)?.then_some(true))
+}
+
+fn canonical_submit_ids(
+    home: &super::InstallationHome,
+    tr: &super::super::draft::OpenedTrail,
+    fresh: &ApprovedSubmit,
+    (seat, tb): (&str, u64),
+    notes: &mut Vec<u8>,
+) -> Result<SubmitIds, String> {
+    let next = check_submit_ordinal(tr, seat, &fresh.session, tb)?;
+    let work_id = turn_work_id(&fresh.session, next);
+    let launch_id = format!("submit-{next}-{}", nonce_hex()?);
+    if !bounded(&work_id) || !bounded(&launch_id) {
+        let _ = ConversationRequests::for_home(home).refuse_pending_launch_failed(
+            &fresh.candidate.binding,
+            &fresh.candidate.id,
+            Some(notes),
+        )?;
+        return Ok(None);
+    }
+    Ok(Some((launch_id, work_id)))
+}
+
 fn claim_submit_locked(
     (config, home, conversation, current, turns): ClaimCtx<'_>,
     tr: &mut super::super::draft::OpenedTrail,
@@ -596,13 +667,10 @@ fn claim_submit_locked(
     if !current() || !turns.admits(seat) {
         return Ok(None);
     }
-    let durable = read_seat_state(home, seat)?;
-    if durable.completed_turns != tb
-        || durable.completion_conflict.is_some()
-        || durable.last_state == RunnerState::Working
-    {
+    let prior = checked_slot(home, seat)?;
+    let Some(interrupted_wake) = claim_origin_state(home, turns, seat, tb, prior.as_ref())? else {
         return Ok(None);
-    }
+    };
     let host = (config, home, conversation.0);
     let RequestDecision::Approved(fresh) = inspect_locked((host, conversation.1), tr, seat, notes)?
     else {
@@ -614,11 +682,11 @@ fn claim_submit_locked(
     {
         return Ok(None);
     }
-    let next = check_submit_ordinal(tr, seat, &fresh.session, tb)?;
-    let work_id = turn_work_id(&fresh.session, next);
-    let launch_id = format!("submit-{next}-{}", nonce_hex()?);
+    let Some((launch_id, work_id)) = canonical_submit_ids(home, tr, &fresh, (seat, tb), notes)?
+    else {
+        return Ok(None);
+    };
     let witness = capture_witness((config, home, tr), seat, (&fresh.profile, &fresh.session));
-    let prior = checked_slot(home, seat)?;
     hit_seam(seat, "claim")?;
     let Some(claim) = ConversationRequests::for_home(home).claim_pending(
         &fresh.candidate,
@@ -638,6 +706,7 @@ fn claim_submit_locked(
             launch: claim.launch,
             session: fresh.session,
             witness,
+            interrupted_wake,
         },
         prior,
     )))

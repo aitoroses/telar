@@ -1,5 +1,9 @@
 use crate::attach::tests::{assert_replay_ok, combined_out, mkfifo, wait_for_attach};
 use crate::conversation_kit::key_path;
+use crate::conversation_submit_cases::cases::{
+    check_interrupted_refusal_status, check_interrupted_wake, check_long_session_sibling,
+    check_partial_tail, check_same_inode_rewrite,
+};
 use crate::conversation_submit_support::support::{
     CHAT, Mode, PREFIX, PROFILE_A, PROFILE_B, SEAT, SESSION, SubmitRig, TERMINAL, assert_usd_close,
     attach_fails_with, binding, binding_for, copy_trail_files, make_idle_seat, profile_cfg,
@@ -489,32 +493,14 @@ fn check_repeat_passes(mode: Mode) {
         "submit-once-repeat",
         mode,
         vec![
+            json!({ "sessionId": SESSION, "usage": unit_usage() }),
             json!({ "sessionId": SESSION, "askQuestion": "need input?", "usage": unit_usage() }),
             json!({ "sessionId": SESSION, "usage": unit_usage() }),
             json!({ "sessionId": SESSION, "usage": unit_usage() }),
         ],
     );
-    rig.send_message_to_reviewer("unread msg stays unread");
+    assert_eq!(rig.submit("r0", "reuse check"), Ok(Receipt::Pending));
     drop(rig.pass());
-    assert_eq!(rig.prompt_events().len(), 2);
-    let turn_path = rig.state().join(format!("turns/{SEAT}.json"));
-    let before: Value = serde_json::from_str(&fs::read_to_string(&turn_path).unwrap()).unwrap();
-    assert_eq!(before["phase"], json!("asked"), "{before}");
-    assert_eq!(
-        rig.submit("r1", "follow up while asked"),
-        Ok(Receipt::Pending)
-    );
-    drop(rig.pass());
-    assert_eq!(rig.prompt_events().len(), 3);
-    let after: Value = serde_json::from_str(&fs::read_to_string(&turn_path).unwrap()).unwrap();
-    assert_eq!(after["phase"], json!("asked"), "{after}");
-    assert_eq!(after["digest"], before["digest"]);
-    for _ in 0..3 {
-        drop(rig.pass());
-    }
-    assert_eq!(rig.prompt_events().len(), 3);
-    assert_eq!(rig.works().len(), 3);
-    assert_usd_close(rig.total_usd(), 6.0);
     match mode {
         Mode::Live => {
             assert_eq!(rig.method_count("initialize"), 1);
@@ -523,13 +509,35 @@ fn check_repeat_passes(mode: Mode) {
         }
         Mode::Turn => {
             assert_eq!(rig.method_count("session/new"), 1);
-            assert_eq!(rig.method_count("session/load"), 2);
+            assert_eq!(rig.method_count("session/load"), 1);
         }
     }
-    rig.send_message_to_reviewer("new work after submit");
+    rig.send_message_to_reviewer("unread msg stays unread");
+    drop(rig.pass());
+    assert_eq!(rig.prompt_events().len(), 3);
+    let turn_path = rig.state().join(format!("turns/{SEAT}.json"));
+    let before: Value = serde_json::from_str(&fs::read_to_string(&turn_path).unwrap()).unwrap();
+    assert_eq!(before["phase"], json!("asked"), "{before}");
+    assert_eq!(
+        rig.submit("r1", "follow up while asked"),
+        Ok(Receipt::Pending)
+    );
     drop(rig.pass());
     assert_eq!(rig.prompt_events().len(), 4);
+    let after: Value = serde_json::from_str(&fs::read_to_string(&turn_path).unwrap()).unwrap();
+    assert_eq!(after["phase"], json!("asked"), "{after}");
+    assert_eq!(after["digest"], before["digest"]);
+    for _ in 0..3 {
+        drop(rig.pass());
+    }
+    assert_eq!(rig.prompt_events().len(), 4);
     assert_eq!(rig.works().len(), 4);
+    assert_usd_close(rig.total_usd(), 8.0);
+    assert_eq!(rig.method_count("session/new"), 1);
+    rig.send_message_to_reviewer("new work after submit");
+    drop(rig.pass());
+    assert_eq!(rig.prompt_events().len(), 5);
+    assert_eq!(rig.works().len(), 5);
     assert_replay_ok(&rig.w);
 }
 
@@ -927,5 +935,40 @@ fn check_echo_ambiguous(mode: Mode) {
 fn echo_ambiguous_stays_unmatched() {
     for mode in Mode::ALL {
         check_echo_ambiguous(mode);
+    }
+}
+
+#[test]
+fn order_interrupted_background_wake_runs_submit_then_resumes_work() {
+    for mode in Mode::ALL {
+        check_interrupted_wake(mode);
+    }
+}
+
+#[test]
+fn refuse_long_session_work_id_does_not_stall_sibling() {
+    for mode in Mode::ALL {
+        check_long_session_sibling(mode);
+    }
+}
+
+#[test]
+fn refuse_status_finishes_interrupted_refusal() {
+    for mode in Mode::ALL {
+        check_interrupted_refusal_status(mode);
+    }
+}
+
+#[test]
+fn echo_partial_prelaunch_tail_excluded() {
+    for mode in Mode::ALL {
+        check_partial_tail(mode);
+    }
+}
+
+#[test]
+fn echo_same_inode_rewrite_stays_unmatched() {
+    for mode in Mode::ALL {
+        check_same_inode_rewrite(mode);
     }
 }

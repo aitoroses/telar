@@ -1,5 +1,8 @@
-use super::conversation_auth::generation;
+use super::conversation_auth::{Binding, generation};
 use super::conversation_echo::{EchoInterval, EchoWitness, check_interval, check_witness};
+use super::conversation_requests::{
+    ConversationRequests, Invalidation, Reason, Receipt, Target, blocked, fault,
+};
 use super::home::InstallationHome;
 use super::turn_completion::{
     Charge, Effects, Launch, Ready, Staged, SubmitEffects, SubmitLocator, create, load, promote,
@@ -165,13 +168,21 @@ fn echo_witness_and_interval_reject_malformed_bounds() {
     let ok_witness = EchoWitness {
         source: Some(String::from(HEX64)),
         start: 10,
+        min_item_start: Some(25),
         prefix: String::from(HEX64),
     };
     assert!(check_witness(&ok_witness).is_ok());
 
+    let bad_min = EchoWitness {
+        min_item_start: Some(5),
+        ..ok_witness
+    };
+    assert!(check_witness(&bad_min).is_err());
+
     let bad_witness = EchoWitness {
         source: Some(String::from("not-hex")),
         start: 0,
+        min_item_start: None,
         prefix: String::from(HEX64),
     };
     assert!(check_witness(&bad_witness).is_err());
@@ -179,12 +190,20 @@ fn echo_witness_and_interval_reject_malformed_bounds() {
     let ok_interval = EchoInterval {
         source: String::from(HEX64),
         start: 10,
+        min_item_start: Some(20),
         end: 40,
         prefix: String::from(HEX64),
+        end_digest: Some(String::from(HEX64)),
         item_digest: Some(String::from(HEX64)),
         ambiguous: false,
     };
     assert!(check_interval(&ok_interval).is_ok());
+
+    let bad_end_digest = EchoInterval {
+        end_digest: Some(String::from("bad")),
+        ..ok_interval.clone()
+    };
+    assert!(check_interval(&bad_end_digest).is_err());
 
     let inverted = EchoInterval {
         start: 50,
@@ -198,4 +217,37 @@ fn echo_witness_and_interval_reject_malformed_bounds() {
         ..ok_interval
     };
     assert!(check_interval(&both_ambig_and_digest).is_err());
+}
+
+#[test]
+fn inspect_row_finishes_refusing_after_ack_fault_and_frees_reservation() {
+    let (_dir, home) = temp_home("inspect-ack-fault");
+    let journal = ConversationRequests::for_home(&home);
+    let binding = Binding {
+        instance: String::from("acme"),
+        surface: String::from("acme/surface/chat/1"),
+        seat: String::from("s-000001"),
+        generation: generation("telar.std/runtime/acp/1@acct-a", "sess-1"),
+    };
+    let target = Target::new("telar.std/runtime/acp/1@acct-a", "sess-1", "auth-1");
+    assert_eq!(
+        journal.record((&binding, "r1"), &target, "body", None),
+        Ok(Receipt::Pending)
+    );
+    let arm = fault::FaultGuard::arm(move |step, _, seat, _| {
+        if step == fault::Step::Ack && seat == "s-000001" {
+            return Err(blocked(seat, "interrupted before ack"));
+        }
+        Ok(())
+    });
+    assert!(
+        journal
+            .refuse_pending_with("s-000001", Invalidation::Revoked, None)
+            .is_err()
+    );
+    drop(arm);
+    assert!(journal.reserved("s-000001").unwrap());
+    let info = journal.inspect_row(&binding, "r1").unwrap().unwrap();
+    assert_eq!(info.receipt, Receipt::Refused(Reason::Revoked));
+    assert!(!journal.reserved("s-000001").unwrap());
 }

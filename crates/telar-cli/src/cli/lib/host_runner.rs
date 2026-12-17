@@ -2083,12 +2083,7 @@ fn collect_submit_nosend(
     } else {
         Reason::LaunchFailed
     };
-    refuse_nosend_submit(
-        ctx,
-        state,
-        (&submit.binding, &submit.request_id, &submit.launch),
-        reason,
-    )?;
+    refuse_nosend_submit(ctx, state, submit, reason)?;
     host_lease::release(ctx.home, &ctx.seat.id, state)?;
     if let Some(refused) = &done.refused
         && refused.starts_with("COMPLETION_CONFLICT")

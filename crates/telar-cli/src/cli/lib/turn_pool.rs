@@ -59,6 +59,7 @@ pub(super) struct SubmitMeta {
     pub launch: String,
     pub session: String,
     pub witness: Option<EchoWitness>,
+    pub interrupted_wake: bool,
 }
 
 pub(super) enum TurnOrigin {

@@ -142,26 +142,75 @@ def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
 
-def append_transcript(rows, sid):
+def base36(n):
+    if n == 0:
+        return "0"
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = []
+    while n > 0:
+        n, rem = divmod(n, 36)
+        out.append(digits[rem])
+    return "".join(reversed(out))
+
+def claude_project_dir(cwd):
+    slug = "".join(c if c.isascii() and c.isalnum() else "-" for c in cwd)
+    if len(slug) <= 200:
+        return slug
+    h = 0
+    for ch in cwd:
+        h = (h * 31 + ord(ch)) & 0xFFFFFFFF
+    if h >= 0x80000000:
+        h -= 0x100000000
+    return f"{slug[:200]}-{base36(abs(h))}"
+
+def transcript_file(sid):
     root = os.environ.get("CLAUDE_CONFIG_DIR")
-    if not root or not rows:
-        return
+    if not root:
+        return None
     cwd = os.path.realpath(os.getcwd())
-    slug = "".join(c if c.isalnum() else "-" for c in cwd)
-    d = os.path.join(root, "projects", slug)
+    d = os.path.join(root, "projects", claude_project_dir(cwd))
     os.makedirs(d, exist_ok=True)
-    path = os.path.join(d, f"{sid}.jsonl")
+    return (cwd, os.path.join(d, f"{sid}.jsonl"))
+
+def append_transcript(rows, sid):
+    info = transcript_file(sid)
+    if not info or not rows:
+        return
+    cwd, path = info
     with open(path, "a", encoding="utf-8") as out:
         for row in rows:
-            rec = {
-                "sessionId": sid,
-                "cwd": cwd,
-                "timestamp": "2026-12-14T10:00:00.000Z",
-                "type": "user",
-                "uuid": row["uuid"],
-                "message": {"role": "user", "content": row["text"]},
-            }
+            if row.get("kind") == "assistant":
+                rec = {
+                    "sessionId": sid,
+                    "cwd": cwd,
+                    "timestamp": "2026-12-14T10:00:00.000Z",
+                    "type": "assistant",
+                    "uuid": row["uuid"],
+                    "message": {
+                        "id": row.get("msgId", "msg-1"),
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": row["text"]}],
+                    },
+                }
+            else:
+                rec = {
+                    "sessionId": sid,
+                    "cwd": cwd,
+                    "timestamp": "2026-12-14T10:00:00.000Z",
+                    "type": "user",
+                    "uuid": row["uuid"],
+                    "message": {"role": "user", "content": row["text"]},
+                }
             out.write(json.dumps(rec) + "\n")
+        out.flush()
+
+def append_raw(raw_text, sid):
+    info = transcript_file(sid)
+    if not info or not raw_text:
+        return
+    _, path = info
+    with open(path, "a", encoding="utf-8") as out:
+        out.write(raw_text)
         out.flush()
 
 sid = cfg.get("sessionId", "sess-submit-1")
@@ -176,8 +225,10 @@ for raw in sys.stdin:
     if m == "initialize":
         send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
     elif m == "session/new":
+        by_seat = cfg.get("sessionBySeat", {})
+        seat_key = os.environ.get("TELAR_SEAT", "")
         s = peek_script()
-        sid = s.get("sessionId", sid)
+        sid = by_seat.get(seat_key, s.get("sessionId", sid))
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "models": {"currentModelId": "model-a"}}})
     elif m == "session/load":
         s = peek_script()
@@ -185,6 +236,8 @@ for raw in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "models": {"currentModelId": "model-a"}}})
     elif m == "session/prompt":
         s = next_script()
+        if s.get("appendRaw"):
+            append_raw(s["appendRaw"], sid)
         if s.get("appendRows"):
             append_transcript(s["appendRows"], sid)
         ready, rel = s.get("readyFifo"), s.get("releaseFifo")
@@ -248,6 +301,16 @@ for raw in sys.stdin:
         log: &Path,
         turns: &Value,
     ) -> (String, String) {
+        write_submit_acp_cfg(w, name, log, turns, &json!({}))
+    }
+
+    pub(crate) fn write_submit_acp_cfg(
+        w: &World,
+        name: &str,
+        log: &Path,
+        turns: &Value,
+        session_by_seat: &Value,
+    ) -> (String, String) {
         let exe = w.bin.join(format!("acp-{name}"));
         write_exec(&exe, SUBMIT_ACP_PY);
         let idx = w.dir.join(format!("acp-{name}.idx"));
@@ -264,6 +327,7 @@ for raw in sys.stdin:
             ],
             "telarBin": telar_bin_str(),
             "sessionId": SESSION,
+            "sessionBySeat": session_by_seat,
             "turns": turns,
         });
         let cfg = w.dir.join(format!("acp-{name}.json"));
@@ -286,11 +350,52 @@ for raw in sys.stdin:
         })
     }
 
+    pub(crate) fn base36(mut n: u32) -> String {
+        const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        if n == 0 {
+            return String::from("0");
+        }
+        let mut out = Vec::new();
+        while n > 0 {
+            let rem = usize::try_from(n % 36).unwrap();
+            out.push(DIGITS[rem]);
+            n /= 36;
+        }
+        out.reverse();
+        String::from_utf8(out).unwrap()
+    }
+
+    pub(crate) fn claude_project_dir(cwd: &str) -> String {
+        let dir: String = cwd
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        if dir.len() <= 200 {
+            return dir;
+        }
+        let mut h: i32 = 0;
+        for unit in cwd.encode_utf16() {
+            h = h.wrapping_mul(31).wrapping_add(i32::from(unit));
+        }
+        let prefix: String = dir.chars().take(200).collect();
+        format!("{prefix}-{}", base36(h.unsigned_abs()))
+    }
+
     pub(crate) fn write_config_profiles(
         w: &World,
         mode: Mode,
         profiles: &[(&str, Value)],
         extra_seating: &str,
+    ) {
+        write_config_cases(w, mode, profiles, extra_seating, 1);
+    }
+
+    pub(crate) fn write_config_cases(
+        w: &World,
+        mode: Mode,
+        profiles: &[(&str, Value)],
+        extra_seating: &str,
+        case_count: usize,
     ) {
         let list: Vec<String> = profiles
             .iter()
@@ -298,8 +403,16 @@ for raw in sys.stdin:
                 format!("{{ runtime: \"{RUNTIME_ID}\", account: \"{acct}\", cfg: {cfg} }}")
             })
             .collect();
+        let cases: Vec<String> = (1..=case_count)
+            .map(|i| {
+                format!(
+                    "{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Submit {i}\" }} }}"
+                )
+            })
+            .collect();
         let config = format!(
-            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", pollIntervalMs: 250, initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Submit\" }} }}], seating: {{ {extra_seating} roles: {{ owner: {{ manual: true }}, reviewer: {{ mode: \"{}\", surface: \"{CHAT}\", profiles: [{}] }} }} }} }} as never);\n",
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", pollIntervalMs: 250, initialCases: [{}], seating: {{ {extra_seating} roles: {{ owner: {{ manual: true }}, reviewer: {{ mode: \"{}\", surface: \"{CHAT}\", profiles: [{}] }} }} }} }} as never);\n",
+            cases.join(", "),
             mode.as_str(),
             list.join(", ")
         );
@@ -465,15 +578,16 @@ for raw in sys.stdin:
         }
 
         pub(crate) fn transcript_path(&self) -> PathBuf {
-            let work = self.state().join(format!("seat-roots/{SEAT}/work"));
-            let cwd = fs::canonicalize(work).unwrap().display().to_string();
-            let slug: String = cwd
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                .collect();
+            let cwd = self.seat_cwd();
+            let slug = claude_project_dir(&cwd);
             let dir = self.w.dir.join("claude/projects").join(slug);
             fs::create_dir_all(&dir).unwrap();
             dir.join(format!("{SESSION}.jsonl"))
+        }
+
+        pub(crate) fn seat_cwd(&self) -> String {
+            let work = self.state().join(format!("seat-roots/{SEAT}/work"));
+            fs::canonicalize(work).unwrap().display().to_string()
         }
 
         pub(crate) fn append_user_row(&self, uuid: &str, text: &str) {

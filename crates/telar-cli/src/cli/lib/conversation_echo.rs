@@ -32,6 +32,8 @@ pub(super) struct EchoWitness {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) source: Option<String>,
     pub(super) start: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) min_item_start: Option<u64>,
     pub(super) prefix: String,
 }
 
@@ -40,8 +42,12 @@ pub(super) struct EchoWitness {
 pub(super) struct EchoInterval {
     pub(super) source: String,
     pub(super) start: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) min_item_start: Option<u64>,
     pub(super) end: u64,
     pub(super) prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) end_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) item_digest: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -53,7 +59,10 @@ fn is_hex64(text: &str) -> bool {
 }
 
 pub(super) fn check_witness(w: &EchoWitness) -> Result<(), String> {
-    if !is_hex64(&w.prefix) || w.source.as_deref().is_some_and(|s| !is_hex64(s)) {
+    let ok = is_hex64(&w.prefix)
+        && w.source.as_deref().is_none_or(is_hex64)
+        && w.min_item_start.is_none_or(|m| m >= w.start);
+    if !ok {
         return Err(String::from("its launch witness is invalid"));
     }
     Ok(())
@@ -63,6 +72,8 @@ pub(super) fn check_interval(e: &EchoInterval) -> Result<(), String> {
     let ok = is_hex64(&e.source)
         && is_hex64(&e.prefix)
         && e.start <= e.end
+        && e.min_item_start.is_none_or(|m| m >= e.start && m <= e.end)
+        && e.end_digest.as_deref().is_none_or(is_hex64)
         && e.item_digest.as_deref().is_none_or(is_hex64)
         && !(e.ambiguous && e.item_digest.is_some());
     if !ok {
@@ -190,13 +201,16 @@ pub(super) fn capture_witness(
         return Some(EchoWitness {
             source: None,
             start: 0,
+            min_item_start: None,
             prefix: digest_hex(&Sha256::new()),
         });
     }
     let (stamp, start, prefix) = scan_complete_prefix(&route.at, None)?;
+    let min_item_start = (stamp.size() > start).then_some(stamp.size());
     Some(EchoWitness {
         source: Some(source_digest(stamp.id())),
         start,
+        min_item_start,
         prefix,
     })
 }
@@ -289,9 +303,9 @@ fn user_items_in_interval(
     (cfg, home): (&HostConfig, &InstallationHome),
     route: &TranscriptRoute,
     (seat, stamp): (&str, FileStamp),
-    (start, end, expected_prefix): (u64, u64, &str),
+    (start, min_start, end, expected_prefix): (u64, u64, u64, &str),
 ) -> Option<Vec<String>> {
-    if start >= end {
+    if start >= end || min_start >= end {
         return Some(Vec::new());
     }
     let mut world = InstallationWorld::open(cfg, home).ok()?;
@@ -323,7 +337,7 @@ fn user_items_in_interval(
         stamp,
         (&index, &mut cache),
         (start_order, index.next_order),
-        (start, end),
+        (min_start, end),
     )
 }
 
@@ -332,7 +346,7 @@ fn collect_user_items(
     stamp: FileStamp,
     (index, cache): (&HistoryIndex, &mut SourceCache),
     (from_order, to_order): (u64, u64),
-    (start, end): (u64, u64),
+    (min_start, end): (u64, u64),
 ) -> Option<Vec<String>> {
     let mut metrics = HistoryMetrics::default();
     let mut found = Vec::new();
@@ -342,7 +356,7 @@ fn collect_user_items(
         let mut view = SourceView::file(at, stamp, cache, &mut budget, &mut metrics);
         let (meta, raw_start, raw_len) = index.item_descriptor(&mut view, idx).ok()??;
         let raw_end = u64::from(raw_start).saturating_add(u64::from(raw_len));
-        if meta.role == CompactRole::User && u64::from(raw_start) >= start && raw_end <= end {
+        if meta.role == CompactRole::User && u64::from(raw_start) >= min_start && raw_end <= end {
             found.push(meta.id.to_string_id());
         }
     }
@@ -356,7 +370,7 @@ pub(super) fn close_interval(
     witness: &EchoWitness,
 ) -> Option<EchoInterval> {
     let route = resolve_transcript_route(host, seat, target)?;
-    let (stamp, end, _) = scan_complete_prefix(&route.at, None)?;
+    let (stamp, end, end_digest) = scan_complete_prefix(&route.at, None)?;
     let source = source_digest(stamp.id());
     if witness
         .source
@@ -365,36 +379,32 @@ pub(super) fn close_interval(
     {
         return None;
     }
-    if end < witness.start || hash_exact_prefix(&route.at, stamp, witness.start)? != witness.prefix
-    {
+    let min_start = witness.min_item_start.unwrap_or(witness.start);
+    if end < min_start || hash_exact_prefix(&route.at, stamp, witness.start)? != witness.prefix {
         return None;
     }
-    if end == witness.start {
-        return Some(EchoInterval {
-            source,
-            start: witness.start,
-            end,
-            prefix: witness.prefix.clone(),
-            item_digest: None,
-            ambiguous: false,
-        });
-    }
-    let items = user_items_in_interval(
-        (host.0, host.1),
-        &route,
-        (seat, stamp),
-        (witness.start, end, &witness.prefix),
-    );
-    let (item_digest, ambiguous) = match items.as_deref() {
-        Some([only]) => (Some(sha256_bytes_hex(only.as_bytes())), false),
-        Some([]) | None => (None, false),
-        Some(_) => (None, true),
+    let (item_digest, ambiguous) = if end == witness.start || end == min_start {
+        (None, false)
+    } else {
+        let items = user_items_in_interval(
+            (host.0, host.1),
+            &route,
+            (seat, stamp),
+            (witness.start, min_start, end, &witness.prefix),
+        );
+        match items.as_deref() {
+            Some([only]) => (Some(sha256_bytes_hex(only.as_bytes())), false),
+            Some([]) | None => (None, false),
+            Some(_) => (None, true),
+        }
     };
     Some(EchoInterval {
         source,
         start: witness.start,
+        min_item_start: witness.min_item_start,
         end,
         prefix: witness.prefix.clone(),
+        end_digest: Some(end_digest),
         item_digest,
         ambiguous,
     })
@@ -406,7 +416,13 @@ pub(super) fn lookup_native_item(
     target: (&ProfileConfig, &str),
     interval: &EchoInterval,
 ) -> Option<String> {
+    let expected_item = interval.item_digest.as_deref()?;
+    let expected_end = interval.end_digest.as_deref()?;
     if interval.ambiguous || interval.start >= interval.end {
+        return None;
+    }
+    let min_start = interval.min_item_start.unwrap_or(interval.start);
+    if min_start >= interval.end {
         return None;
     }
     let route = resolve_transcript_route(host, seat, target)?;
@@ -414,24 +430,20 @@ pub(super) fn lookup_native_item(
     if source_digest(stamp.id()) != interval.source || stamp.size() < interval.end {
         return None;
     }
-    if hash_exact_prefix(&route.at, stamp, interval.start)? != interval.prefix {
+    if hash_exact_prefix(&route.at, stamp, interval.start)? != interval.prefix
+        || hash_exact_prefix(&route.at, stamp, interval.end)? != expected_end
+    {
         return None;
     }
     let items = user_items_in_interval(
         (host.0, host.1),
         &route,
         (seat, stamp),
-        (interval.start, interval.end, &interval.prefix),
+        (interval.start, min_start, interval.end, &interval.prefix),
     )?;
-    match (&interval.item_digest, items.as_slice()) {
-        (Some(expected), _) => {
-            let mut matched = items
-                .into_iter()
-                .filter(|id| sha256_bytes_hex(id.as_bytes()) == *expected);
-            let only = matched.next()?;
-            matched.next().is_none().then_some(only)
-        }
-        (None, [only]) => Some(only.clone()),
-        (None, _) => None,
-    }
+    let mut matched = items
+        .into_iter()
+        .filter(|id| sha256_bytes_hex(id.as_bytes()) == expected_item);
+    let only = matched.next()?;
+    matched.next().is_none().then_some(only)
 }

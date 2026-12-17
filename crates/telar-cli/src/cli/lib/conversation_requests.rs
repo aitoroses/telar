@@ -570,16 +570,7 @@ impl ConversationRequests {
     }
 
     pub fn status(&self, binding: &Binding, id: &str) -> Result<Option<Receipt>, String> {
-        self.admissible(binding, id)?;
-        let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
-        let mut journal = self.load(&binding.seat)?;
-        self.finish_refusing(&mut journal, None)?;
-        journal
-            .requests
-            .iter()
-            .find(|r| r.is(binding, id))
-            .map(|r| r.confirmed(&binding.seat))
-            .transpose()
+        Ok(self.inspect_row(binding, id)?.map(|info| info.receipt))
     }
 
     pub fn candidate(&self, seat: &str) -> Result<Option<Candidate>, String> {
@@ -850,7 +841,8 @@ impl ConversationRequests {
     ) -> Result<Option<RequestRowInfo>, String> {
         self.admissible(binding, id)?;
         let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
-        let journal = self.load(&binding.seat)?;
+        let mut journal = self.load(&binding.seat)?;
+        self.finish_refusing(&mut journal, None)?;
         let Some(row) = journal.requests.iter().find(|r| r.is(binding, id)) else {
             return Ok(None);
         };
