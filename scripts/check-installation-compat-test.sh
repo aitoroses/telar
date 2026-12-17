@@ -110,6 +110,74 @@ make_fake_clock() {
   chmod +x "$dir/fake-clock-bin/date"
 }
 
+write_stub() {
+  { echo '#!/usr/bin/env bash'; cat; } >"$1"
+  chmod +x "$1"
+}
+
+group_publication() {
+  local dir="$1" failed=0 out status mode
+  fail() { echo "check-installation-compat-test: $1" >&2; failed=1; }
+  make_fake_clock "$dir"
+  echo 1000 >"$dir/fake-clock"
+  export RECORD="$dir/record"
+  write_stub "$dir/gh" <<'STUB'
+echo "$*" >>"$RECORD"
+[ "$(wc -l <"$RECORD")" -le 3 ] || exit 20
+[[ "$*" == "release view --repo example/install --json tagName,publishedAt,assets"* ]] || exit 17
+tag=v1
+published=1000
+state=new
+case "$MODE" in
+  old) published=880 ;;
+  error) echo "cannot read release" >&2; exit 18 ;;
+  ready|changed)
+    if [[ "$*" == *" -- v1" ]]; then
+      state=uploaded
+      if [ "$MODE" = changed ]; then tag=v2; fi
+    elif [ "$(wc -l <"$RECORD")" -gt 1 ]; then
+      exit 19
+    fi ;;
+esac
+jq -n --arg tag "$tag" --arg state "$state" --argjson published "$published" '
+  {tagName:$tag, publishedAt:($published | todateiso8601), assets:[
+    {name:"installation.mjs",state:"uploaded",size:5},
+    {name:"installation.d.mts",state:$state,size:10}]}'
+STUB
+  write_stub "$dir/sleep" <<'STUB'
+if [ "$1" = 5 ]; then echo waiting >>"$RECORD"; exit 0; fi
+exec /bin/sleep "$@"
+STUB
+  write_stub "$dir/telar" <<'STUB'
+echo "$*" >>"$RECORD"
+exit 23
+STUB
+  for mode in ready changed old error deadline; do
+    : >"$RECORD"
+    status=0
+    local deadline=1480
+    if [ "$mode" = deadline ]; then deadline=1004; fi
+    out="$(PATH="$dir/fake-clock-bin:$dir:$PATH" MODE="$mode" \
+      "$repo/scripts/check-installation-compat.sh" "$dir/telar" --github example/install --deadline "$deadline" 2>&1)" || status=$?
+    if [ "$mode" = ready ]; then
+      [ "$status" -eq 23 ] && [ "$(wc -l <"$RECORD")" -eq 4 ] &&
+        grep -qx 'init github:example/install@v1' "$RECORD" && [[ "$out" == *"keep it deprecated"* ]] ||
+        fail "expected one pinned wait and one real init failure: $out"
+    else
+      [ "$status" -eq 1 ] && ! grep -q '^init ' "$RECORD" || fail "$mode: expected refusal before init: $out"
+      if [ "$mode" != changed ]; then
+        [ "$(wc -l <"$RECORD")" -eq 1 ] || fail "$mode: unexpected retry"
+      fi
+      case "$mode" in
+        old|deadline) [[ "$out" == *"Verify publication"* ]] || fail "$mode: missing asset guidance" ;;
+        error) [[ "$out" == *"cannot read release"* ]] || fail "lost gh diagnostic" ;;
+        changed) [[ "$out" == *"invalid release tag"* ]] || fail "lost tag mismatch" ;;
+      esac
+    fi
+  done
+  return "$failed"
+}
+
 group_basic() {
   local dir="$1" failed=0
   fail() { echo "check-installation-compat-test: $1" >&2; failed=1; }
@@ -299,7 +367,7 @@ EOF
     'fi' \
     'if [ "${1:-}" = "release" ] && [ "${2:-}" = "view" ]; then' \
     "  touch \"$gh_view_marker\"" \
-    '  echo "v1.0.0"' \
+    '  echo "{\"tagName\":\"v1.0.0\",\"publishedAt\":\"2026-01-01T00:00:00Z\",\"assets\":[{\"name\":\"installation.mjs\",\"size\":1,\"state\":\"uploaded\"},{\"name\":\"installation.d.mts\",\"size\":2,\"state\":\"uploaded\"}]}"' \
     '  exit 0' \
     'fi' \
     'if [ "${1:-}" = "api" ] && [ "${2:-}" = "repos/example/install/tarball/v1.0.0" ]; then' \
@@ -613,7 +681,7 @@ group_timeout_build() {
 }
 
 pids=()
-for fn in group_basic group_vitest group_timeout_vitest group_timeout_scenarios group_timeout_build; do
+for fn in group_basic group_publication group_vitest group_timeout_vitest group_timeout_scenarios group_timeout_build; do
   mkdir -p "$work/$fn"
   "$fn" "$work/$fn" >"$work/$fn.log" 2>&1 &
   pids+=("$!:$fn")
@@ -630,4 +698,4 @@ for entry in "${pids[@]}"; do
 done
 [ "$failed" -eq 0 ] || exit 1
 
-echo "check-installation-compat-test: init failure, check failure, silent success, repo-dir breaking-JSON, --test-path subset, test:compat, shared-deadline, and slow-build tests pass"
+echo "check-installation-compat-test: init failure, check failure, silent success, release publication, repo-dir breaking-JSON, --test-path subset, test:compat, shared-deadline, and slow-build tests pass"
