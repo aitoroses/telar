@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.57.0](https://github.com/aitoroses/telar/compare/v6.56.0...v6.57.0) (2026-12-17)
+
+
+### Features
+
+* **host:** wake opted-in roles for replies and carry current role guidance ([e857b8f](https://github.com/aitoroses/telar/commit/e857b8ff4c0eca16fcc3a458e6463484d5389112))
+* **host:** wake opted-in roles for replies and carry current role guidance ([f116520](https://github.com/aitoroses/telar/commit/f116520ef99eb487cd3f81dd88c398024ee20cce)), closes [#832](https://github.com/aitoroses/telar/issues/832)
+
 ## [6.56.0](https://github.com/aitoroses/telar/compare/v6.55.0...v6.56.0) (2026-12-17)
 
 
