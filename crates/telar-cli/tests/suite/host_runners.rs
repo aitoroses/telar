@@ -4,7 +4,7 @@
     reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
 )]
 pub(crate) mod tests {
-    use crate::support::{parse_refusal, telar_bin, world_process};
+    use crate::support::{self, parse_refusal, telar_bin, world_process};
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -200,13 +200,13 @@ pub(crate) mod tests {
         "  }) });\nexport const { declare, call } = acme;\n",
     );
 
+    #[test]
+    fn runner_fixture_matches_init() {
+        support::assert_acme_init(INST);
+    }
+
     pub(crate) fn init(world: &World, body: &str, cast: &str) {
-        fs::write(world.dir.join("installation.ts"), INST).unwrap();
-        world
-            .telar()
-            .args(["init", "./installation.ts"])
-            .assert()
-            .code(0);
+        support::install_local_acme(world, INST);
         let cfg = format!(
             "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{{body}}}{cast});\n"
         );

@@ -11,6 +11,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+use telar_core::protocol::sha256_hex;
 use telar_core::world::{GrantIssuer, PowerKind};
 use telar_powers::files::FilesPower;
 use telar_scenario::fixture::{Applied, Stdio, apply, installation, write_trail};
@@ -283,4 +284,43 @@ pub(super) fn parse_refusal(stdout: &[u8]) -> Value {
         shown["guide"] = json!(guide);
     }
     shown
+}
+
+fn acme_documents(w: &World, module: &str) -> [(PathBuf, Value); 2] {
+    let lock = json!({
+        "format": "telar.lock/1",
+        "imports": [{"source": "./installation.ts", "sha256": sha256_hex(module)}],
+    });
+    let home = json!({
+        "format": "telar.home/1",
+        "name": "acme",
+        "configDir": w.dir.canonicalize().unwrap(),
+        "diskBudgetBytes": 53_687_091_200_u64,
+        "paused": true,
+    });
+    [
+        (w.dir.join("telar.lock"), lock),
+        (w.xdg[0].join("telar/acme/host.json"), home),
+    ]
+}
+
+pub(super) fn install_local_acme(w: &World, module: &str) {
+    fs::write(w.dir.join("installation.ts"), module).unwrap();
+    for (path, document) in acme_documents(w, module) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+    }
+}
+
+pub(super) fn assert_acme_init(module: &str) {
+    let w = World::new("acme-init");
+    fs::write(w.dir.join("installation.ts"), module).unwrap();
+    w.telar()
+        .args(["init", "./installation.ts"])
+        .assert()
+        .code(0);
+    for (path, document) in acme_documents(&w, module) {
+        let actual: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(actual, document);
+    }
 }
