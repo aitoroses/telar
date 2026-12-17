@@ -95,6 +95,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/scenario/builder.ts"),
     ),
     (
+        "scenario/cases-hash.ts",
+        include_str!("../../../../../packages/telar/src/scenario/cases-hash.ts"),
+    ),
+    (
         "scenario/templates.ts",
         include_str!("../../../../../packages/telar/src/scenario/templates.ts"),
     ),
@@ -440,10 +444,33 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn embedded_digest_matches_the_sdk_across_chunk_boundaries() {
-        use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
-        use telar_js::{JsPlugin, Limits, VerifiedModule};
+    fn embedded_scenario_hash_matches_utf8_with_a_bounded_native_call() {
+        use telar_core::protocol::sha256_bytes_hex;
 
+        let source = r#"
+          import { casesHashOf } from "telar/scenario";
+          const native = globalThis.__telar_sha256_utf8;
+          if (typeof native !== "function") throw Error("missing SHA-256");
+          const text = "é漢🙂\u0000";
+          if (native(text) !== "TEXT_HASH") throw Error("UTF-8 drift");
+          if (native("\ud800") != null) throw Error("lone surrogate accepted");
+          if (native("é".repeat(524289)) != null) throw Error("over byte limit");
+          if (native("é".repeat(524288)) == null) throw Error("at byte limit");
+          const spec = { roster: {}, z: [false, null], rules: {}, a: text };
+          if (casesHashOf(spec) !== "CASES_HASH") throw Error("cases hash drift");
+          export const declare = {};
+          export function call(frame) { return frame; }
+        "#
+        .replace("TEXT_HASH", &sha256_bytes_hex("é漢🙂\0".as_bytes()))
+        .replace(
+            "CASES_HASH",
+            &sha256_bytes_hex(r#"{"a":"é漢🙂\u0000","z":[false,null]}"#.as_bytes()),
+        );
+        load_sdk_probe(&source);
+    }
+
+    #[test]
+    fn embedded_digest_matches_the_sdk_across_chunk_boundaries() {
         let source = r#"
           import { newDigest, updateDigestUnit, digestRange } from "telar/std/claude-transcript-stage.js";
           const native = globalThis.__telar_digest_utf16;
@@ -469,6 +496,13 @@ mod tests {
           export const declare = {};
           export function call(frame) { return frame; }
         "#;
+        load_sdk_probe(source);
+    }
+
+    fn load_sdk_probe(source: &str) {
+        use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
+        use telar_js::{JsPlugin, Limits, VerifiedModule};
+
         let hash = Sha256Hex::new(sha256_bytes_hex(source.as_bytes())).unwrap();
         let module = VerifiedModule::from_bytes(source.as_bytes(), &hash).unwrap();
         JsPlugin::load_with_modules(

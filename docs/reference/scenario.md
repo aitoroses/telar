@@ -24,6 +24,11 @@ Builds a frozen [`MessageBindingDescriptor`](scenario-types.md#messagebindingdes
 import { bindSeatRef, type RoleInput, type SeatBindingDescriptor } from "telar/scenario"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof bindSeatRef, <const R extends string, const C extends string = never>(role: RoleInput<R>, opts?: { readonly case?: C | undefined; readonly scope?: string | undefined; readonly index?: number | undefined }) => SeatBindingDescriptor<Record<C, string>, R>> = true;
 ```
 Builds a frozen [`SeatBindingDescriptor`](scenario-types.md#seatbindingdescriptor) binding an engine-created seat for `role` (optionally filtered by `case`, `scope`, and `index`) to a `$alias`; see [Scenario](../learn/05-versions-and-queries.md#scenario).
+### `casesHashOf`
+```ts
+import { casesHashOf, type TelarScenarioV1 } from "telar/scenario"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof casesHashOf, (spec: TelarScenarioV1["spec"]) => string> = true;
+```
+Use `casesHashOf(built.spec)` to compute the expected `specVersion` in a trail proof from the scenario's inline compiled spec. It returns the lowercase SHA-256 hex digest of the canonical JSON after omitting the top-level `rules` and `roster`. Changes to a nested field with either name still affect the hash. A path string throws `TypeError` because this helper reads no files. The engine validates the spec and computes its own [cases version](../learn/05-versions-and-queries.md#version) on admission.
 ### `contains`
 ```ts
 import { contains } from "telar/scenario"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof contains, (substring: string) => { readonly $contains: string }> = true;

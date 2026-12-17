@@ -6,6 +6,7 @@ export {
   contains,
   scenario,
 } from "./scenario/builder.js";
+export { casesHashOf } from "./scenario/cases-hash.js";
 export {
   checkGateHappyPath,
   refusalPreservesState,

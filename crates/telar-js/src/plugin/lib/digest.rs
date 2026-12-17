@@ -1,4 +1,4 @@
-use super::{JsError, map_caught};
+use super::{JsError, map_caught, sha256_bytes_hex};
 use rquickjs::convert::List;
 use rquickjs::{CatchResultExt, Ctx, Function};
 
@@ -9,7 +9,24 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<(), JsError> {
     ctx.globals()
         .set("__telar_digest_utf16", func)
         .catch(ctx)
+        .map_err(map_caught)?;
+    let hash = Function::new(ctx.clone(), sha256_utf8)
+        .catch(ctx)
+        .map_err(map_caught)?;
+    ctx.globals()
+        .set("__telar_sha256_utf8", hash)
+        .catch(ctx)
         .map_err(map_caught)
+}
+
+fn sha256_utf8(text: rquickjs::String<'_>) -> rquickjs::Result<Option<String>> {
+    const MAX_BYTES: usize = 1024 * 1024;
+    let value = text.to_cstring()?;
+    let bytes = value.as_bytes();
+    if bytes.len() > MAX_BYTES || str::from_utf8(bytes).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(sha256_bytes_hex(bytes)))
 }
 
 type Words = List<(u32, u32, u32, u32)>;
