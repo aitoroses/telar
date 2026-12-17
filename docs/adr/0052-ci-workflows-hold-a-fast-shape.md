@@ -41,8 +41,19 @@ the same selection and cache state. Keep every proof and its timeout.
 Under [ADR 0070](0070-gates-fail-to-a-named-seat-and-prove-on-real-work-before-blocking.md),
 this signal is advisory during rollout. It preserves the recipe exit code.
 
-On macOS, tests that depend on native filesystem notifications run before
-bulk writes. Other CLI tests share four slots. SDK tests default to four
-workers on macOS, where concurrent host launches delayed short tests.
+On macOS, run filesystem watcher proofs, live attach and live host replacement
+exclusively before bulk writes. The [Nextest schedule](../../.config/nextest.toml)
+reserves separate limits for other attach tests (one at a time), conversation
+fixtures (two) and the remaining CLI tests including ACP hosts (four).
+SDK tests default to four workers on macOS, where concurrent host launches
+delayed short tests.
+
+A test waiting for a committed seat hold first observes the hold file, then
+takes and rolls back an empty write transaction. The claim writes the file
+inside its transaction, so acquiring the writer lock means the claim has
+finished. The test still checks the recorded holder and file. Tests waiting
+for host passes recheck their original predicate after subscribing and on
+each wakeup. Keep the real filesystem tests on the production watcher.
+
 Script proofs can run alongside SDK and example checks after
 Rust tests finish. Script-only edits still run just the affected scripts.
