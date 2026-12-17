@@ -344,7 +344,7 @@ pub(super) fn plugin_factory_with_declaration(
     let namespace = validate_declaration(source, declared)?;
     let factory = match first {
         Some(transport) => JsFactory::new(module, transport),
-        None => JsFactory::lazy(module),
+        None => JsFactory::lazy(module, Some(declared.clone())),
     };
     Ok((namespace, Arc::new(factory)))
 }

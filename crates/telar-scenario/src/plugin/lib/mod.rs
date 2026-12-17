@@ -517,6 +517,33 @@ impl PluginSet {
         }
     }
 
+    fn admitted_declaration(&self, ns: &Namespace) -> Option<&StdioFrame> {
+        match self.sources.get(ns)? {
+            PluginSource::Module(factory) => factory.admitted_declaration(),
+            PluginSource::Command(_) => None,
+        }
+    }
+
+    fn validate_declaration(
+        &self,
+        ns: &Namespace,
+        frame: StdioFrame,
+    ) -> Result<DeclaredPlugin, PluginError> {
+        if self
+            .admitted_declaration(ns)
+            .is_some_and(|admitted| admitted != &frame)
+        {
+            return Err(PluginError::BadDeclare {
+                message: String::from(
+                    "live module declaration differs from the admitted declaration",
+                ),
+            });
+        }
+        let empty = BTreeSet::new();
+        let granted = self.granted_capabilities.get(ns).unwrap_or(&empty);
+        DeclaredPlugin::from_declare(ns, granted, frame)
+    }
+
     pub fn insert_module(&mut self, namespace: Namespace, factory: Arc<dyn TransportFactory>) {
         self.sources
             .insert(namespace, PluginSource::Module(factory));
@@ -824,9 +851,7 @@ impl PluginHost {
             PluginSource::Module(factory) => factory.open(startup)?,
         };
         let frame = transport.declare(startup)?;
-        let empty = BTreeSet::new();
-        let granted = set.granted_capabilities.get(ns).unwrap_or(&empty);
-        let declared = DeclaredPlugin::from_declare(ns, granted, frame)?;
+        let declared = set.validate_declaration(ns, frame)?;
         self.live.insert(
             ns.clone(),
             LivePlugin {
