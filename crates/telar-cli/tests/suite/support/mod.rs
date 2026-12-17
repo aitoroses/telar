@@ -25,6 +25,45 @@ pub(super) fn files_at(dir: &Path) -> FilesPower {
     FilesPower::from_grant(grant).unwrap()
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn pass_wakeup(w: &World) -> impl Fn() {
+    use kqueue::{EventFilter, FilterFlag, Watcher};
+
+    let mut queue = Watcher::new().unwrap();
+    queue
+        .add_filename(
+            w.xdg[2].join("telar/acme"),
+            EventFilter::EVFILT_VNODE,
+            FilterFlag::NOTE_WRITE,
+        )
+        .unwrap();
+    queue.watch().unwrap();
+    move || assert!(!queue.poll_forever(None).unwrap().is_err())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn pass_wakeup(w: &World) -> impl Fn() {
+    let passes = files_at(&w.xdg[2].join("telar/acme"))
+        .watch("last-pass.json")
+        .unwrap();
+    move || {
+        passes.recv().unwrap();
+    }
+}
+
+pub(super) fn wait_on_pass<T>(w: &World, read: impl Fn() -> Option<T>) -> T {
+    if let Some(result) = read() {
+        return result;
+    }
+    let wakeup = pass_wakeup(w);
+    loop {
+        if let Some(result) = read() {
+            return result;
+        }
+        wakeup();
+    }
+}
+
 pub(super) fn wait_for_trail(w: &World, done: impl Fn(&World) -> bool) {
     if done(w) {
         return;

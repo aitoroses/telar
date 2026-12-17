@@ -10,7 +10,7 @@ pub(crate) mod tests {
     };
     use crate::attach::tests::{latest_seat_held, wait_for_trail_hold};
     use crate::host_runners::tests::World;
-    use crate::support::{files_at, telar_bin, wait_for_trail, world_process};
+    use crate::support::{files_at, telar_bin, wait_on_pass, world_process};
     use serde_json::{Value, json};
     use std::fs::{self, OpenOptions};
     use std::io::{BufRead, BufReader, Lines};
@@ -150,6 +150,12 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
     }
 
     impl Live {
+        fn wait_for_work(&self) {
+            wait_on_pass(&self.w, || {
+                (!self.w.payloads("work-recorded").is_empty()).then_some(())
+            });
+        }
+
         pub(crate) fn adapter(&self) -> u32 {
             fs::read_to_string(&self.pid)
                 .unwrap()
@@ -551,7 +557,7 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         let l = live_world("live-crash", &["note"], &script, &json!({}));
         let host = spawn_host(&l.w, telar_bin(), &["host"]);
         assert_eq!(fs::read(&spawned).unwrap(), b"");
-        wait_for_trail(&l.w, |w| !w.payloads("work-recorded").is_empty());
+        l.wait_for_work();
         drop(host);
         let adapter = l.adapter();
         assert!(!is_pgid_gone(adapter));
@@ -618,7 +624,7 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         fs::copy(telar_bin(), &exe).unwrap();
         let mut host = spawn_host(&l.w, &exe, &["host", "--all"]);
         assert_eq!(fs::read(&spawned).unwrap(), b"");
-        wait_for_trail(&l.w, |w| !w.payloads("work-recorded").is_empty());
+        l.wait_for_work();
         let adapter = l.adapter();
         let said = ["HOST_REEXEC_HELD", "alive", "gone"];
 
@@ -656,7 +662,7 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         let l = live_world("live-sigterm-zombie", &["note"], &script, &json!({}));
         let mut host = spawn_host(&l.w, telar_bin(), &["host"]);
         assert_eq!(fs::read(&spawned).unwrap(), b"");
-        wait_for_trail(&l.w, |w| !w.payloads("work-recorded").is_empty());
+        l.wait_for_work();
         let adapter = l.adapter();
         term(&host.0);
 
@@ -745,7 +751,7 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         }
         let mut host = spawn_host(&l.w, telar_bin(), args);
         assert_eq!(fs::read(&spawned).unwrap(), b"");
-        wait_for_trail(&l.w, |w| !w.payloads("work-recorded").is_empty());
+        l.wait_for_work();
         let adapter = l.adapter();
         assert!(!is_pgid_gone(adapter));
         term(&host.0);
