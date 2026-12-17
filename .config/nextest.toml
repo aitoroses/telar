@@ -1,3 +1,25 @@
+experimental = ["wrapper-scripts"]
+
+# Keep the enclosing package version out of trybuild's Cargo fingerprints.
+# ring tracks these inputs even when only the Telar release changed.
+[scripts.wrapper.trybuild]
+command = [
+  "env",
+  "-u", "CARGO_PKG_VERSION_MAJOR",
+  "-u", "CARGO_PKG_VERSION_MINOR",
+  "-u", "CARGO_PKG_VERSION_PATCH",
+  "-u", "CARGO_PKG_VERSION_PRE",
+]
+
+[[profile.default.scripts]]
+filter = '''
+  package(=telar-powers) & (
+    test(powers_cannot_be_constructed_without_a_grant)
+    | test(fresh_authority_has_no_constructor_clone_or_decode)
+  )
+'''
+run-wrapper = "trybuild"
+
 [profile.default]
 slow-timeout = { period = "15s", terminate-after = 2 }
 
