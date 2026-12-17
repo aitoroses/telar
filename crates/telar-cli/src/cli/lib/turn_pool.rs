@@ -81,7 +81,12 @@ pub(super) enum CancelReason {
     FatalDrain,
 }
 
-type Cancel = Arc<OnceLock<(CancelReason, CallDeadline)>>;
+struct Cancellation {
+    reason: CancelReason,
+    grace_ends_at: Duration,
+}
+
+type Cancel = Arc<OnceLock<Cancellation>>;
 
 pub(super) enum TurnEnd {
     Done(Box<(TurnMeta, WorkerDone)>),
@@ -177,10 +182,12 @@ struct InFlight {
 }
 
 impl InFlight {
-    fn due(&self) -> Option<Duration> {
-        match self.cancel.get().map(|(_, grace)| grace) {
+    fn due(&self, now: Duration) -> Option<Duration> {
+        match self.cancel.get() {
             None => Some(self.deadline.remaining()),
-            Some(grace) if !grace.is_expired() => Some(grace.remaining()),
+            Some(cancel) if now < cancel.grace_ends_at => {
+                Some(cancel.grace_ends_at.saturating_sub(now))
+            }
             Some(_) if !self.killed && self.group.get().is_some() => Some(POLL_STEP),
             Some(_) => None,
         }
@@ -421,13 +428,14 @@ impl TurnPool {
     }
 
     pub(super) fn cancel(&self, seat: &str, reason: CancelReason) -> bool {
-        let turn = self.turns.get(seat);
-        turn.map(|t| {
-            t.cancel
-                .get_or_init(|| (reason, CallDeadline::start(CANCEL_GRACE)))
-        })
-        .is_some()
-            || self.detached.contains(seat)
+        let Some(turn) = self.turns.get(seat) else {
+            return self.detached.contains(seat);
+        };
+        turn.cancel.get_or_init(|| Cancellation {
+            reason,
+            grace_ends_at: self.time.elapsed().saturating_add(CANCEL_GRACE),
+        });
+        true
     }
 
     #[cfg(test)]
@@ -456,7 +464,7 @@ impl TurnPool {
             if turn
                 .cancel
                 .get()
-                .is_some_and(|(_, grace)| grace.is_expired())
+                .is_some_and(|cancel| now >= cancel.grace_ends_at)
             {
                 turn.tear_down(now);
             }
@@ -464,7 +472,8 @@ impl TurnPool {
     }
 
     pub(super) fn next_due(&self) -> Option<Duration> {
-        self.turns.values().filter_map(InFlight::due).min()
+        let now = self.time.elapsed();
+        self.turns.values().filter_map(|turn| turn.due(now)).min()
     }
 
     pub(super) fn running(&self) -> Vec<(String, u64)> {
@@ -664,7 +673,7 @@ impl AcpTurnHooks for WorkerHooks {
     }
 
     fn on_cancel_sent(&mut self) {
-        self.sent = self.cancel.get().map(|(reason, _)| *reason);
+        self.sent = self.cancel.get().map(|cancel| cancel.reason);
     }
 
     fn take_open(&mut self) -> Option<OpenAdapter> {
