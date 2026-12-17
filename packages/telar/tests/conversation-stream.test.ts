@@ -108,3 +108,65 @@ describe("telar.conversation/1 frame stream", () => {
     }
   });
 });
+
+const ackWith = (offset: string) =>
+  `{"format":"telar.conversation/1","instance":"${binding.instance}","surface":"${binding.surface}","seat":"${binding.seat}","generation":"${binding.generation}","kind":"ack","requestId":"r","cursor":{"epoch":"e","offset":${offset}}}`;
+
+const streamed = (line: string, direction: ConversationDirection, chunk: number) => {
+  const stream = createConversationFrameStream({ binding, direction }, { emitRequestId: true });
+  let last: ReturnType<typeof stream.push> = { state: "pending", reqChunk: "" };
+  for (let i = 0; i < line.length || i === 0; i += chunk) {
+    const end = Math.min(line.length, i + chunk);
+    last = stream.push(line.slice(i, end), end === line.length);
+    if (last.state === "err" || end === line.length) break;
+  }
+  return last;
+};
+
+const submit = (text: string) => JSON.stringify({ ...head, kind: "submit", requestId: "r", text });
+
+describe("telar.conversation/1 stream parity with the earlier decoder", () => {
+  it("refuses a quoted cursor offset as INVALID_FRAME whatever its text", () => {
+    for (const offset of ['"abc"', '"1"', '"0"', '""']) {
+      const line = ackWith(offset);
+      expect(decode(line, "client-to-host")).toMatchObject({ ok: false, code: "INVALID_FRAME" });
+      for (const chunk of [1, 7, line.length]) {
+        expect(streamed(line, "client-to-host", chunk)).toEqual({
+          state: "err",
+          code: "INVALID_FRAME",
+        });
+      }
+    }
+  });
+
+  it("admits a literal U+007F in a valid text exactly like its escaped spelling", () => {
+    const literal = submit(String.fromCharCode(127));
+    const escaped = literal.replace(String.fromCharCode(127), "\\u007f");
+    for (const line of [literal, escaped]) {
+      expect(decode(line, "client-to-host")).toMatchObject({ ok: true });
+      for (const chunk of [1, 5, line.length]) {
+        expect(streamed(line, "client-to-host", chunk).state).toBe("ok");
+      }
+    }
+  });
+
+  it("keeps UNSUPPORTED_VERSION ahead of deep extension data", () => {
+    for (const depth of [30, 64, 65, 200, 5_000]) {
+      const deep = "[".repeat(depth) + "0" + "]".repeat(depth);
+      const line = `{"format":"telar.conversation/2","instance":"${binding.instance}","surface":"${binding.surface}","seat":"${binding.seat}","generation":"${binding.generation}","kind":"ack","requestId":"r","extra":${deep}}`;
+      expect(decode(line, "client-to-host")).toMatchObject({
+        ok: false,
+        code: "UNSUPPORTED_VERSION",
+      });
+      expect(streamed(line, "client-to-host", 4_096)).toEqual({
+        state: "err",
+        code: "UNSUPPORTED_VERSION",
+      });
+    }
+  });
+
+  it("still refuses deep data that is not syntactically one JSON object", () => {
+    const line = `{"format":"telar.conversation/2","extra":${"[".repeat(100)}0${"]".repeat(99)}}`;
+    expect(decode(line, "client-to-host")).toMatchObject({ ok: false, code: "INVALID_FRAME" });
+  });
+});

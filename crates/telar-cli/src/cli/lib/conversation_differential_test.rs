@@ -423,6 +423,46 @@ export function call(frame) {
             .collect()
     }
 
+    fn parity_rows(b: &Binding) -> Vec<Row> {
+        let h = raw_head(b);
+        let deep = format!("{}0{}", "[".repeat(200), "]".repeat(200));
+        let cases: [Case<'_>; 5] = [
+            (
+                "quoted-offset-abc",
+                format!(
+                    r#"{{{h},"kind":"ack","requestId":"a","cursor":{{"epoch":"e","offset":"abc"}}}}"#
+                ),
+                b"abc",
+            ),
+            (
+                "quoted-offset-one",
+                format!(
+                    r#"{{{h},"kind":"ack","requestId":"a","cursor":{{"epoch":"e","offset":"1"}}}}"#
+                ),
+                b"offset",
+            ),
+            (
+                "del-literal",
+                format!("{{{h},\"kind\":\"submit\",\"requestId\":\"a\",\"text\":\"\u{7f}\"}}"),
+                b"text",
+            ),
+            (
+                "del-escaped",
+                format!(r#"{{{h},"kind":"submit","requestId":"a","text":"\u007f"}}"#),
+                br"\u007f",
+            ),
+            (
+                "deep-version-2",
+                format!(
+                    r#"{{"format":"telar.conversation/2","instance":"{}","surface":"{}","seat":"{}","generation":"{}","kind":"ack","requestId":"a","extra":{deep}}}"#,
+                    b.instance, b.surface, b.seat, b.generation
+                ),
+                b"extra",
+            ),
+        ];
+        case_rows(cases)
+    }
+
     fn precedence_rows(b: &Binding) -> Vec<Row> {
         let cases: [Case<'_>; 3] = [
             (
@@ -471,6 +511,7 @@ export function call(frame) {
             .chain(lexical_rows(&b))
             .chain(number_rows(&b))
             .chain(surrogate_rows(&b))
+            .chain(parity_rows(&b))
             .chain(precedence_rows(&b))
         {
             assert_differential_row(&mut oracle, &b, &label, &line, &cuts);

@@ -517,7 +517,7 @@ mod tests {
     fn build_escaped_ack_line(
         ui: &ClientSock,
         escaped_count: usize,
-        literal_count: usize,
+        (literal_count, fill): (usize, u8),
         cursor: &Value,
     ) -> Vec<u8> {
         let mut base = ui.frame("ack", &json!({ "cursor": cursor }));
@@ -533,7 +533,7 @@ mod tests {
         for _ in 0..escaped_count {
             out.extend_from_slice(br"\u0072");
         }
-        out.resize(out.len().saturating_add(literal_count), b'r');
+        out.resize(out.len().saturating_add(literal_count), fill);
         out.extend_from_slice(b"\"}\n");
         out
     }
@@ -728,7 +728,7 @@ mod tests {
                 drive_register_for_ack(&mut fx, &mut ui, req_len, &reg_line, &mut samples);
             after_register_bytes = after_reg;
             let ack_line = allocation_counter::opt_out(|| {
-                build_escaped_ack_line(&ui, escaped_count, literal_count, &cursor)
+                build_escaped_ack_line(&ui, escaped_count, (literal_count, b'r'), &cursor)
             });
             let before_lf = ack_line
                 .get(..ack_line.len().saturating_sub(1))

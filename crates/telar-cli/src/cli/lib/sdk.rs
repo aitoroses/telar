@@ -31,6 +31,14 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/conversation-stream.ts"),
     ),
     (
+        "conversation-stream-number.ts",
+        include_str!("../../../../../packages/telar/src/conversation-stream-number.ts"),
+    ),
+    (
+        "conversation-stream-support.ts",
+        include_str!("../../../../../packages/telar/src/conversation-stream-support.ts"),
+    ),
+    (
         "evaluator.ts",
         include_str!("../../../../../packages/telar/src/evaluator.ts"),
     ),
