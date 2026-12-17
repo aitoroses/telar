@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.54.12](https://github.com/aitoroses/telar/compare/v6.54.11...v6.54.12) (2026-12-17)
+
+
+### Performance Improvements
+
+* collect module imports and value exports in one parse ([#816](https://github.com/aitoroses/telar/issues/816)) ([cf10828](https://github.com/aitoroses/telar/commit/cf1082878b4414c0496c38ddc8a8ef18befaeedf))
+* process pending transcript rows once per batch ([#818](https://github.com/aitoroses/telar/issues/818)) ([3d5e61b](https://github.com/aitoroses/telar/commit/3d5e61b77e0b386fc806a6990fbd73bce7446144))
+
 ## [6.54.11](https://github.com/aitoroses/telar/compare/v6.54.10...v6.54.11) (2026-12-17)
 
 
