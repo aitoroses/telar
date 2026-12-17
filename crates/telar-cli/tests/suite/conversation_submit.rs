@@ -1,10 +1,10 @@
 use crate::attach::tests::{assert_replay_ok, combined_out, mkfifo, wait_for_attach};
 use crate::conversation_kit::key_path;
 use crate::conversation_submit_cases::cases::{
-    check_busy_revoked_refusal, check_interrupted_refusal_status, check_interrupted_wake,
-    check_long_session_sibling, check_partial_tail, check_ready_marker_failure_and_absent_worker,
-    check_same_inode_rewrite, check_stale_working_after_failed_refusal_publish,
-    check_stale_working_clear,
+    RefusalSchedule, check_busy_refusal_schedule, check_busy_revoked_refusal,
+    check_interrupted_refusal_status, check_interrupted_wake, check_long_session_sibling,
+    check_partial_tail, check_ready_marker_failure_and_absent_worker, check_same_inode_rewrite,
+    check_stale_working_after_failed_refusal_publish, check_stale_working_clear,
 };
 use crate::conversation_submit_support::support::{
     CHAT, Mode, PREFIX, PROFILE_A, PROFILE_B, SEAT, SESSION, SubmitRig, TERMINAL, assert_usd_close,
@@ -968,6 +968,15 @@ fn refuse_status_finishes_interrupted_refusal() {
 fn refuse_revoked_during_busy_background_turn() {
     for mode in Mode::ALL {
         check_busy_revoked_refusal(mode);
+    }
+}
+
+#[test]
+fn refuse_revoked_overlap_and_control_matrix() {
+    for mode in Mode::ALL {
+        for schedule in RefusalSchedule::ALL {
+            check_busy_refusal_schedule(mode, schedule);
+        }
     }
 }
 

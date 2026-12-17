@@ -90,7 +90,11 @@ fn staged_turn(home: &InstallationHome, seat: &str, ready: &Ready) -> Result<boo
     }
 }
 
-fn submit_journal_ok(home: &InstallationHome, seat: &str, ready: &Ready) -> Result<bool, String> {
+pub(super) fn submit_journal_ok(
+    home: &InstallationHome,
+    seat: &str,
+    ready: &Ready,
+) -> Result<bool, String> {
     let LaunchOrigin::Submit(submit) = ready.launch.origin()? else {
         return Ok(true);
     };

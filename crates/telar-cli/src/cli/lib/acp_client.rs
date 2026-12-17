@@ -41,6 +41,9 @@ pub(super) trait AcpTurnHooks {
     fn on_spawn_failed(&mut self) -> Result<(), String>;
     fn on_spawn(&mut self, group: &LiveGroup) -> Result<(), String>;
     fn on_group_gone(&mut self) -> Result<(), String>;
+    fn defer_group_gone(&mut self, _pgid: u32, _err: &str) -> bool {
+        false
+    }
     fn on_session(&mut self, sid: &str) -> Result<(), String>;
     fn before_prompt(&mut self, session: &str) -> Result<(), String>;
     fn expected_session(&self) -> Option<&str> {
@@ -306,6 +309,9 @@ fn drive_acp(
         Some(open)
     };
     match unkept {
+        Some(open) if prompt.is_some() && res.is_ok() => {
+            close_acp_after_prompt(open, hooks).and(res)
+        }
         Some(open) => close_acp(open, hooks).and(res),
         None => res,
     }
@@ -346,6 +352,23 @@ fn open_acp(
 fn close_acp(open: OpenAdapter, hooks: &mut dyn AcpTurnHooks) -> Result<(), AcpFailure> {
     match open.close() {
         Some(GroupExit::Gone) => hooks.on_group_gone().map_err(AcpFailure::msg),
+        Some(GroupExit::Unproven) | None => Err(AcpFailure::msg(String::from(
+            "ACP_GROUP_ALIVE: live shutdown did not confirm group exit",
+        ))),
+    }
+}
+
+fn close_acp_after_prompt(
+    open: OpenAdapter,
+    hooks: &mut dyn AcpTurnHooks,
+) -> Result<(), AcpFailure> {
+    let pgid = open.group().pgid();
+    match open.close() {
+        Some(GroupExit::Gone) => match hooks.on_group_gone() {
+            Ok(()) => Ok(()),
+            Err(err) if hooks.defer_group_gone(pgid, &err) => Ok(()),
+            Err(err) => Err(AcpFailure::msg(err)),
+        },
         Some(GroupExit::Unproven) | None => Err(AcpFailure::msg(String::from(
             "ACP_GROUP_ALIVE: live shutdown did not confirm group exit",
         ))),

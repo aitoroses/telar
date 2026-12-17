@@ -100,6 +100,10 @@ pub(super) mod crash_seam {
             self.real.on_group_gone()
         }
 
+        fn defer_group_gone(&mut self, pgid: u32, err: &str) -> bool {
+            self.real.defer_group_gone(pgid, err)
+        }
+
         fn on_session(&mut self, sid: &str) -> Result<(), String> {
             self.real.on_session(sid)
         }
@@ -170,6 +174,10 @@ pub(super) mod crash_seam {
                 return Err(String::from("SIMULATED_HOST_CRASH"));
             }
             self.real.on_group_gone()
+        }
+
+        fn defer_group_gone(&mut self, pgid: u32, err: &str) -> bool {
+            !self.crashed && self.real.defer_group_gone(pgid, err)
         }
 
         fn on_session(&mut self, sid: &str) -> Result<(), String> {

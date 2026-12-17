@@ -11,6 +11,7 @@ use super::{
     Write, io, mint_clock_power, run_seat_turn_pass,
 };
 use std::path::Path;
+use std::sync::mpsc::Receiver;
 use telar_core::seat::SeatId;
 use telar_core::trail::{Fact, WorkOutcome};
 use telar_powers::process::{CallDeadline, StopRequest, wait_pgid_gone};
@@ -218,6 +219,10 @@ impl HostSession {
 
     pub fn wait_for_turn_until(&mut self, stop: impl Fn() -> bool) -> bool {
         self.turns.wait_for_finished_unless(&stop)
+    }
+
+    pub fn watch_worker_finish(&self) -> Receiver<()> {
+        self.turns.watch_worker_finish()
     }
 
     pub(in super::super) fn has_turns(&self) -> bool {

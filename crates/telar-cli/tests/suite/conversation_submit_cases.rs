@@ -9,17 +9,18 @@ pub(crate) mod cases {
     use crate::conversation_submit_support::support::{
         CHAT, Mode, PROFILE_A, SEAT, SESSION, SubmitRig, T0, TERMINAL, assert_usd_close,
         attach_fails_with, binding, binding_for, make_idle_seat, profile_cfg, prompt_text,
-        try_wait_for_prompt_ready, unit_usage, wait_for_prompt_ready, work_ids, write_config_cases,
-        write_submit_acp, write_submit_acp_cfg,
+        try_wait_for_prompt_ready, unit_usage, wait_for_prompt_ready, work_ids, work_outcomes,
+        write_config_cases, write_submit_acp, write_submit_acp_cfg,
     };
     use crate::host_runners::tests::World;
     use crate::support::TemporaryMode;
     use serde_json::{Value, json};
     use std::fs::{self, OpenOptions, Permissions};
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::{self, Seek, SeekFrom, Write};
     use std::iter::repeat_n;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
+    use std::sync::mpsc::Receiver;
     use telar_cli::cli::{ConversationRequests, Reason, Receipt};
     use telar_core::world::{ManualClock, TimestampMs};
 
@@ -615,5 +616,174 @@ pub(crate) mod cases {
         let published = idle.w.dir.join("already-ready.flag");
         fs::write(&published, "go\n").unwrap();
         assert_eq!(try_wait_for_prompt_ready(&mut idle, &published), Ok(()));
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum RefusalSchedule {
+        Overlap,
+        Control,
+    }
+
+    impl RefusalSchedule {
+        pub(crate) const ALL: [Self; 2] = [Self::Overlap, Self::Control];
+    }
+
+    struct RefusalOverlapWriter {
+        buf: Vec<u8>,
+        rel: PathBuf,
+        worker_done: Option<Receiver<()>>,
+        triggered: bool,
+    }
+
+    impl RefusalOverlapWriter {
+        fn release(&mut self) -> io::Result<()> {
+            self.triggered = true;
+            fs::write(&self.rel, "go\n")?;
+            self.worker_done
+                .take()
+                .map_or(Ok(()), |rx| rx.recv().map_err(io::Error::other))
+        }
+    }
+
+    impl Write for RefusalOverlapWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.buf.extend_from_slice(buf);
+            if !self.triggered && String::from_utf8_lossy(&self.buf).contains("host-refusals") {
+                self.release()?;
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn double_usage() -> Value {
+        json!({ "inputTokens": 2000, "outputTokens": 1000 })
+    }
+
+    fn start_paid_background_turn(tag: &str, mode: Mode) -> (SubmitRig, PathBuf) {
+        let mut rig = make_idle_seat(tag, mode, vec![]);
+        let (ready, rel) = (
+            rig.w.dir.join("overlap-ready.flag"),
+            rig.w.dir.join("overlap-rel.fifo"),
+        );
+        mkfifo(&rel);
+        let _acp = write_submit_acp(
+            &rig.w,
+            "a",
+            &rig.acp_log,
+            &json!([
+                { "sessionId": SESSION, "usage": unit_usage() },
+                { "sessionId": SESSION, "usage": double_usage(), "readyFile": ready, "releaseFifo": rel },
+                { "sessionId": SESSION, "usage": unit_usage() },
+            ]),
+        );
+        rig.send_message_to_reviewer("background turn paid 4 usd");
+        rig.open_async();
+        drop(rig.pass());
+        wait_for_prompt_ready(&mut rig, &ready);
+        (rig, rel)
+    }
+
+    fn run_refusal_pass_for_schedule(
+        rig: &mut SubmitRig,
+        rel: &Path,
+        schedule: RefusalSchedule,
+    ) -> String {
+        let worker_done = rig.host().watch_worker_finish();
+        match schedule {
+            RefusalSchedule::Overlap => {
+                rig.at = rig.at.checked_add(1_000).unwrap();
+                rig.clock.set(TimestampMs::new(rig.at));
+                let mut writer = RefusalOverlapWriter {
+                    buf: Vec::new(),
+                    rel: rel.to_path_buf(),
+                    worker_done: Some(worker_done),
+                    triggered: false,
+                };
+                rig.host
+                    .as_mut()
+                    .unwrap()
+                    .run_pass_with_clock(&rig.clock, &mut writer)
+                    .unwrap();
+                assert!(writer.triggered, "host-refusals locator write not seen");
+                String::from_utf8_lossy(&writer.buf).into_owned()
+            }
+            RefusalSchedule::Control => {
+                let diag = rig.pass();
+                fs::write(rel, "go\n").unwrap();
+                worker_done.recv().unwrap();
+                diag
+            }
+        }
+    }
+
+    fn assert_single_refusal_report(rig: &SubmitRig, diag: &str) {
+        assert_eq!(
+            rig.journal_receipt("r1"),
+            Some(Receipt::Refused(Reason::Revoked))
+        );
+        let reports_dir = rig.state().join("host-refusals");
+        let files: Vec<String> = fs::read_dir(&reports_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files, vec![format!("{SEAT}.0.log")]);
+        assert!(diag.contains("host-refusals"), "{diag}");
+    }
+
+    fn assert_paid_background_settled_once(rig: &mut SubmitRig, refused_text: &str) {
+        let prompts = rig.prompt_events();
+        assert!(
+            !prompts
+                .iter()
+                .any(|p| prompt_text(p).contains(refused_text)),
+            "refused text was dispatched"
+        );
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(
+            work_ids(rig),
+            vec![format!("{SESSION}:turn-1"), format!("{SESSION}:turn-2")]
+        );
+        assert_eq!(work_outcomes(rig), vec!["done", "done"]);
+        let works = rig.works();
+        assert_eq!(
+            works[1]["evidence"]["readings"]["tokens.input"],
+            json!(2000)
+        );
+        assert_eq!(
+            works[1]["evidence"]["readings"]["tokens.output"],
+            json!(1000)
+        );
+        assert_usd_close(
+            works[1]["evidence"]["readings"]["usd"].as_f64().unwrap(),
+            4.0,
+        );
+        assert_usd_close(rig.total_usd(), 6.0);
+        assert_eq!(
+            rig.status("r1").unwrap().receipt,
+            Receipt::Refused(Reason::Revoked)
+        );
+        assert_replay_ok(&rig.w);
+    }
+
+    pub(crate) fn check_busy_refusal_schedule(mode: Mode, schedule: RefusalSchedule) {
+        let tag = format!("submit-refusal-{schedule:?}");
+        let (mut rig, rel) = start_paid_background_turn(&tag, mode);
+        let refused_text = "DISTINCT_REFUSED_TEXT_NEVER_DISPATCHED";
+        assert_eq!(rig.submit("r1", refused_text), Ok(Receipt::Pending));
+        write_key(&rig.keys.host, "surface", CHAT, WRONG_KEY);
+        let diag = run_refusal_pass_for_schedule(&mut rig, &rel, schedule);
+        assert_single_refusal_report(&rig, &diag);
+        write_key(&rig.keys.host, "surface", CHAT, UI_KEY);
+        assert!(rig.host().wait_for_finished_turn());
+        drop(rig.pass());
+        rig.open_joined();
+        for _ in 0..3 {
+            drop(rig.pass());
+        }
+        assert_paid_background_settled_once(&mut rig, refused_text);
     }
 }

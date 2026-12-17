@@ -9,7 +9,7 @@ use super::crash_seam_test::crash_seam::drive_with_crash_plan as drive_runtime_t
 use super::home::InstallationHome;
 use super::host::HostMode;
 use super::host_runner::{ActiveSeatInfo, TurnGuard};
-use super::seat_state::{is_seat_local, write_seat_state, write_seat_state_while};
+use super::seat_state::{is_seat_busy, is_seat_local, write_seat_state, write_seat_state_while};
 #[cfg(test)]
 use super::turn_pool_test::write_gate::stall_write;
 use core::mem;
@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+type FinishNotify = Arc<Mutex<Option<Sender<()>>>>;
 use std::thread::{self, JoinHandle};
 use telar_core::case::Engine;
 use telar_core::protocol::CaseId;
@@ -90,6 +91,7 @@ pub(super) struct WorkerDone {
     pub adapter: Option<IdleAdapter>,
     pub refused: Option<String>,
     pub prompt_dispatched: bool,
+    pub deferred_exit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +256,7 @@ pub(super) struct TurnPool {
     recovery_pending: BTreeSet<String>,
     done_tx: Sender<()>,
     done_rx: Receiver<()>,
+    finish_notify: FinishNotify,
     new_turns: NewTurns,
     mode: HostMode,
     time: Arc<dyn Monotonic>,
@@ -271,6 +274,7 @@ impl Default for TurnPool {
             recovery_pending: BTreeSet::new(),
             done_tx,
             done_rx,
+            finish_notify: Arc::new(Mutex::new(None)),
             new_turns: NewTurns::Start,
             mode: HostMode::Loop,
             time: Arc::new(Stopwatch::start()),
@@ -308,6 +312,7 @@ impl TurnPool {
         let (cancel, group) = (Arc::new(OnceLock::new()), Arc::new(OnceLock::new()));
         let abandoned = Arc::new(AtomicBool::new(false));
         let (seat, done) = (turn.seat.clone(), self.done_tx.clone());
+        let finish_notify = Arc::clone(&self.finish_notify);
         let mut hooks = WorkerHooks {
             turn,
             cancel: Arc::clone(&cancel),
@@ -318,14 +323,23 @@ impl TurnPool {
             kept: None,
             refused: None,
             prompt_dispatched: false,
+            deferred_exit: None,
         };
         let handle = thread::Builder::new()
             .name(format!("telar-turn-{seat}"))
             .spawn(move || {
                 let call = ((&pv, &req), (sref.as_deref(), prompt.as_deref()));
                 let out = drive_runtime_turn(call.0, call.1, &mut hooks);
+                let finished = hooks.finish(out, pv);
                 done.send(()).unwrap_or_default();
-                hooks.finish(out, pv)
+                let watcher = finish_notify
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(tx) = watcher {
+                    tx.send(()).unwrap_or_default();
+                }
+                finished
             })
             .map_err(|e| format!("HOST_ERROR: cannot start the turn of {seat}: {e}"))?;
         self.launches = self.launches.wrapping_add(1);
@@ -609,6 +623,15 @@ impl TurnPool {
         out
     }
 
+    pub(super) fn watch_worker_finish(&self) -> Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        *self
+            .finish_notify
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(tx);
+        rx
+    }
+
     pub(super) fn wait(&self, step: Duration) {
         self.done_rx.recv_timeout(step).unwrap_or_default();
     }
@@ -633,6 +656,7 @@ struct WorkerHooks {
     kept: Option<OpenAdapter>,
     refused: Option<String>,
     prompt_dispatched: bool,
+    deferred_exit: Option<u32>,
 }
 
 impl WorkerHooks {
@@ -653,6 +677,7 @@ impl WorkerHooks {
             adapter,
             refused: self.refused,
             prompt_dispatched: self.prompt_dispatched,
+            deferred_exit: self.deferred_exit,
         }
     }
 
@@ -695,6 +720,23 @@ impl AcpTurnHooks for WorkerHooks {
 
     fn on_group_gone(&mut self) -> Result<(), String> {
         self.save(|s| (s.active_pgid, s.launch_unresolved) = (None, false))
+    }
+
+    fn defer_group_gone(&mut self, pgid: u32, err: &str) -> bool {
+        let matching_group = self.group.get().map(LiveGroup::pgid) == Some(pgid);
+        let resolved_active =
+            !self.turn.state.launch_unresolved && self.turn.state.active_pgid == Some(pgid);
+        let continuing = !self.abandoned.load(Ordering::SeqCst);
+        let eligible = is_seat_busy(err)
+            && self.prompt_dispatched
+            && self.refused.is_none()
+            && matching_group
+            && resolved_active
+            && continuing;
+        if eligible {
+            self.deferred_exit = Some(pgid);
+        }
+        eligible
     }
 
     fn on_session(&mut self, sid: &str) -> Result<(), String> {

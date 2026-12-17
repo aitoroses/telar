@@ -1,6 +1,6 @@
 use self::turn_identity::{
     Gate, SeatRecovery, carried_prior, checked_slot, is_reserved, recover_dispatched_turn,
-    settle_dispatched, settle_gate, stage_collected,
+    settle_collected, settle_gate, stage_collected,
 };
 pub(super) use self::turn_identity::{
     TurnGuard, attach_ok, displaced_after_settling, hold_seat_recovery, sweep_ended_seats,
@@ -2138,14 +2138,14 @@ fn collect_runtime_turn(
         (None, Err(e)) => return collect_unpaid(ctx, &mut state, owned, SeatPassError::Host(e)),
     };
     let (ready, outcome) = stage_collected(ctx, &meta, (&mut state, done.cancelled), out)?;
-    if let Some(guard) = current_unproven_launch(&state, owned) {
-        return mark_turn_exit_unproven(ctx, &state, guard);
-    }
-    let AcpTurnOutcome::Limited { reason, .. } = outcome else {
-        return settle_dispatched(ctx, &mut state, &ready);
+    let settled = settle_collected(
+        ctx,
+        (&mut state, &ready, outcome),
+        (done.deferred_exit, owned),
+    )?;
+    let Some(reason) = settled else {
+        return Ok(());
     };
-    ctx.turns.park(&ctx.seat.id)?;
-    settle_dispatched(ctx, &mut state, &ready)?;
     let TurnOrigin::Wake { digest, rec } = meta.origin else {
         return Ok(());
     };
