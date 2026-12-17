@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.54.4](https://github.com/aitoroses/telar/compare/v6.54.3...v6.54.4) (2026-12-17)
+
+
+### Performance Improvements
+
+* shorten exploration and turn waits and isolate native event tests ([#774](https://github.com/aitoroses/telar/issues/774)) ([bc4fb30](https://github.com/aitoroses/telar/commit/bc4fb30ff552d9415845f6ee737d9c73ed441e76))
+
 ## [6.54.3](https://github.com/aitoroses/telar/compare/v6.54.2...v6.54.3) (2026-12-16)
 
 
