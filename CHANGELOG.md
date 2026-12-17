@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.55.0](https://github.com/aitoroses/telar/compare/v6.54.13...v6.55.0) (2026-12-17)
+
+
+### Features
+
+* **scenario:** derive cases hashes for inline trail proofs ([#824](https://github.com/aitoroses/telar/issues/824)) ([b6d3b05](https://github.com/aitoroses/telar/commit/b6d3b05515cff45e3bbdd20b65181c61240111d4))
+
 ## [6.54.13](https://github.com/aitoroses/telar/compare/v6.54.12...v6.54.13) (2026-12-17)
 
 
