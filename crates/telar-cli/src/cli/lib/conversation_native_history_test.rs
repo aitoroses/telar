@@ -541,8 +541,7 @@ pub(super) mod tests {
         let status = ui.pull_eof_checked(raw_out);
         assert_ne!(status, PullStatus::Err, "socket read error is not EOF");
         let mut frames = Vec::new();
-        while let Some(pos) = ui.buf.iter().position(|b| *b == b'\n') {
-            let mut line: Vec<u8> = ui.buf.drain(..=pos).collect();
+        while let Some(mut line) = ui.next_line() {
             let _ = line.pop();
             frames.push(serde_json::from_slice(&line).unwrap());
         }

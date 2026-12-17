@@ -41,8 +41,7 @@ mod tests {
     fn drain_raw_lines(sock: &mut ClientSock) -> Vec<String> {
         let _ = sock.pull();
         let mut out = Vec::new();
-        while let Some(pos) = sock.buf.iter().position(|b| *b == b'\n') {
-            let mut raw: Vec<u8> = sock.buf.drain(..=pos).collect();
+        while let Some(mut raw) = sock.next_line() {
             let _ = raw.pop();
             out.push(String::from_utf8(raw).unwrap());
         }
