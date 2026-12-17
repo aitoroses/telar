@@ -71,32 +71,21 @@ type Check = (v: unknown) => boolean;
 type Shape = Readonly<Record<string, Check>>;
 const isRec = (v: unknown): v is Rec => typeof v === "object" && v !== null && !Array.isArray(v);
 const NON_ASCII = /[\u0080-\uffff]/;
-const utf8Bytes = (s: string): number | undefined => {
-  if (!NON_ASCII.test(s)) return s.length;
-  let n = 0;
-  for (let i = 0; i < s.length; i += 1) {
-    const c = s.charCodeAt(i);
-    if (c < 0x80) {
-      n += 1;
-    } else if (c < 0x800) {
-      n += 2;
-    } else if (c >= 0xd800 && c <= 0xdbff) {
-      const next = s.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        i += 1;
-        n += 4;
-      } else {
-        return undefined;
-      }
-    } else if (c >= 0xdc00 && c <= 0xdfff) {
-      return undefined;
-    } else {
-      n += 3;
-    }
+const fitsFrameSize = (line: string): boolean => {
+  if (line.length === 0 || line.length > MAX_FRAME_BYTES) return false;
+  // Each well-formed UTF-16 code unit needs at most three UTF-8 bytes.
+  if (line.length * 3 <= MAX_FRAME_BYTES || !NON_ASCII.test(line)) return true;
+  let bytes = line.length;
+  for (let i = 0; i < line.length; i += 1) {
+    const c = line.charCodeAt(i);
+    if (c < 0x80) continue;
+    // Each half of a surrogate pair contributes two bytes, one already counted.
+    bytes += c < 0x800 || (c >= 0xd800 && c <= 0xdfff) ? 1 : 2;
+    if (bytes > MAX_FRAME_BYTES) return false;
   }
-  return n;
+  return true;
 };
-const text: Check = (v) => typeof v === "string" && utf8Bytes(v) !== undefined;
+const text: Check = (v) => typeof v === "string" && v.isWellFormed();
 const id: Check = (v) => text(v) && String(v).trim().length > 0;
 const count: Check = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const oneOf =
@@ -228,11 +217,11 @@ export function decodeConversationFrame(
   line: string,
   expected: { readonly binding: ConversationBinding; readonly direction: ConversationDirection },
 ): ConversationDecoded {
-  const bytes = typeof line === "string" ? utf8Bytes(line) : undefined;
-  if (bytes === undefined) return refuse("INVALID_FRAME", "a frame is UTF-8 text");
-  if (bytes === 0 || bytes > MAX_FRAME_BYTES)
-    return refuse("INVALID_FRAME", "a frame holds 1 to 1048576 bytes");
-  if (/[\r\n]/.test(line)) return refuse("INVALID_FRAME", "a frame is one line");
+  if (typeof line !== "string" || !line.isWellFormed())
+    return refuse("INVALID_FRAME", "a frame is UTF-8 text");
+  if (!fitsFrameSize(line)) return refuse("INVALID_FRAME", "a frame holds 1 to 1048576 bytes");
+  if (line.includes("\r") || line.includes("\n"))
+    return refuse("INVALID_FRAME", "a frame is one line");
   let raw: unknown;
   try {
     raw = JSON.parse(line);
