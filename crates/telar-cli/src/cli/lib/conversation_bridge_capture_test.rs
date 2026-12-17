@@ -52,8 +52,7 @@ mod tests {
     fn pull_frames_raw(ui: &mut ClientSock, raw: &mut Vec<u8>) -> (PullStatus, Vec<Value>) {
         let status = ui.pull_eof_checked(raw);
         let mut frames = Vec::new();
-        while let Some(pos) = ui.buf.iter().position(|b| *b == b'\n') {
-            let mut line: Vec<u8> = ui.buf.drain(..=pos).collect();
+        while let Some(mut line) = ui.next_line() {
             let _ = line.pop();
             frames.push(serde_json::from_slice(&line).unwrap());
         }

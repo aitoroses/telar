@@ -34,8 +34,16 @@ pub enum LineError {
 const LINE_CHUNK_CAP: usize = 8_192;
 pub type LineChunks = Vec<Vec<u8>>;
 
+#[derive(Debug, Clone, Copy)]
+struct LineEnd {
+    chunk: usize,
+    offset: usize,
+    bytes: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct Lines {
+    first_lf: Option<LineEnd>,
     chunks: VecDeque<Vec<u8>>,
     buffered: usize,
     since_ms: Option<i64>,
@@ -90,19 +98,27 @@ impl Lines {
         if self.buffered == 0 {
             self.since_ms = Some(now_ms);
         }
+        let start = self.chunks.len();
+        let prefix = self.buffered;
         self.buffered = self.buffered.saturating_add(bytes.len());
         for part in bytes.chunks(LINE_CHUNK_CAP) {
             self.chunks.push_back(part.to_vec());
         }
+        if self.first_lf.is_none() {
+            self.first_lf = self.find_lf(start, prefix);
+        }
     }
 
-    fn find_lf(&self) -> Option<(usize, usize, usize)> {
-        let mut total = 0_usize;
-        for (ci, chunk) in self.chunks.iter().enumerate() {
-            if let Some(pos) = chunk.iter().position(|b| *b == b'\n') {
-                return Some((ci, pos, total.saturating_add(pos)));
+    fn find_lf(&self, start: usize, mut bytes: usize) -> Option<LineEnd> {
+        for (index, chunk) in self.chunks.range(start..).enumerate() {
+            if let Some(offset) = chunk.iter().position(|b| *b == b'\n') {
+                return Some(LineEnd {
+                    chunk: start.saturating_add(index),
+                    offset,
+                    bytes: bytes.saturating_add(offset),
+                });
             }
-            total = total.saturating_add(chunk.len());
+            bytes = bytes.saturating_add(chunk.len());
         }
         None
     }
@@ -112,14 +128,14 @@ impl Lines {
         max: usize,
         now_ms: i64,
     ) -> Option<Result<LineChunks, LineError>> {
-        let Some((ci, local_pos, at)) = self.find_lf() else {
+        let Some(end) = self.first_lf else {
             return (self.buffered > max).then_some(Err(LineError::Oversized));
         };
-        if at > max {
+        if end.bytes > max {
             return Some(Err(LineError::Oversized));
         }
-        let mut out = Vec::with_capacity(ci.saturating_add(1));
-        for _ in 0..ci {
+        let mut out = Vec::with_capacity(end.chunk.saturating_add(1));
+        for _ in 0..end.chunk {
             if let Some(chunk) = self.chunks.pop_front()
                 && !chunk.is_empty()
             {
@@ -127,18 +143,19 @@ impl Lines {
             }
         }
         if let Some(mut chunk) = self.chunks.pop_front() {
-            let after = local_pos.saturating_add(1);
+            let after = end.offset.saturating_add(1);
             if after < chunk.len() {
                 let tail = chunk.split_off(after);
                 self.chunks.push_front(tail);
             }
-            chunk.truncate(local_pos);
+            chunk.truncate(end.offset);
             if !chunk.is_empty() {
                 out.push(chunk);
             }
         }
-        self.buffered = self.buffered.saturating_sub(at.saturating_add(1));
+        self.buffered = self.buffered.saturating_sub(end.bytes.saturating_add(1));
         self.since_ms = (self.buffered > 0).then_some(now_ms);
+        self.first_lf = self.find_lf(0, 0);
         if !valid_chunked_utf8(&out) {
             return Some(Err(LineError::InvalidUtf8));
         }
@@ -169,8 +186,8 @@ impl Lines {
     }
 
     #[must_use]
-    pub fn has_line(&self) -> bool {
-        self.chunks.iter().any(|c| c.contains(&b'\n'))
+    pub const fn has_line(&self) -> bool {
+        self.first_lf.is_some()
     }
 
     #[must_use]
@@ -609,9 +626,44 @@ pub fn fresh_nonce() -> Result<[u8; 32], FilesError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PeerProbe, PeerRead, UnixPeer};
+    use super::{LINE_CHUNK_CAP, LineError, Lines, PeerProbe, PeerRead, UnixPeer};
     use std::io::Write;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn fragmented_lines_preserve_boundaries_across_limit_errors_and_invalid_utf8() {
+        let mut lines = Lines::default();
+        let body = "a".repeat(LINE_CHUNK_CAP * 2);
+        for part in body.as_bytes().chunks(513) {
+            lines.feed(part, 7);
+            assert!(!lines.has_line());
+            assert!(lines.next_line_chunks(body.len(), 9).is_none());
+        }
+        lines.feed(b"\xe2", 10);
+        lines.feed(b"\x82\xac\n\n\xff\nok", 11);
+        lines.feed(b"\nend", 12);
+        assert!(lines.has_line());
+        assert_eq!(
+            lines.next_line(body.len(), 13),
+            Some(Err(LineError::Oversized))
+        );
+        assert!(lines.has_line());
+        assert!(lines.stale(14, 6));
+        assert_eq!(
+            lines.next_line(body.len() + 3, 14),
+            Some(Ok(format!("{body}€")))
+        );
+        assert!(!lines.stale(15, 6));
+        assert_eq!(lines.next_line(0, 15), Some(Ok(String::new())));
+        assert_eq!(lines.next_line(1, 16), Some(Err(LineError::InvalidUtf8)));
+        assert_eq!(lines.next_line(2, 17), Some(Ok(String::from("ok"))));
+        assert!(!lines.has_line());
+        assert_eq!(lines.buffered(), 3);
+        lines.feed(b"\n", 18);
+        assert_eq!(lines.next_line(3, 18), Some(Ok(String::from("end"))));
+        assert!(!lines.has_line());
+        assert_eq!(lines.buffered(), 0);
+    }
 
     #[test]
     fn unix_peer_probe_peeks_without_consuming_and_detects_hangup_with_queued_bytes() {
