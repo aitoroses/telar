@@ -142,7 +142,11 @@ hygiene:
     source scripts/parallel.sh
     run_bg "check-feedback" bash scripts/check-test.sh
     run_bg "typos" typos
-    run_bg "taplo" taplo check
+    run_bg "taplo" find . -name '*.toml' -exec bash -c '
+        # Taplo treats arguments as globs. Preserve its own discovery for unusual paths.
+        if [[ "$*" =~ [^[:alnum:]_./\ -] ]]; then exec taplo check; fi
+        exec taplo check -- "$@"
+    ' _ {} +
     run_bg "actionlint" actionlint
     run_bg "zizmor" zizmor .github/workflows
     run_bg "ci-lint" scripts/ci-lint.sh
