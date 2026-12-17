@@ -211,6 +211,25 @@ impl Trace {
         let addr = ptr::from_ref(object).cast::<u8>().addr();
         self.classify_addr(addr, kind, used);
     }
+
+    fn push_stack_scratch(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.seq = self.seq.saturating_add(1);
+        self.current.scratch = self.current.scratch.checked_add(bytes).unwrap();
+        self.current.working = self.current.working.checked_add(bytes).unwrap();
+        self.update_peaks_on_alloc();
+    }
+
+    fn pop_stack_scratch(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.seq = self.seq.saturating_add(1);
+        self.current.scratch = self.current.scratch.checked_sub(bytes).unwrap();
+        self.current.working = self.current.working.checked_sub(bytes).unwrap();
+    }
 }
 
 #[derive(Default)]
@@ -251,6 +270,27 @@ pub(super) fn current_snapshot() -> Snapshot {
     let mut out = Snapshot::default();
     identify(|t| out = t.current);
     out
+}
+
+pub(super) struct StackScratchGuard {
+    bytes: usize,
+}
+
+impl Drop for StackScratchGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            identify(|t| t.pop_stack_scratch(self.bytes));
+        }
+    }
+}
+
+pub(super) fn charge_stack_scratch(bytes: usize) -> StackScratchGuard {
+    let mut charged = 0_usize;
+    identify(|t| {
+        t.push_stack_scratch(bytes);
+        charged = bytes;
+    });
+    StackScratchGuard { bytes: charged }
 }
 
 pub(super) fn set_phase(phase: &'static str) {

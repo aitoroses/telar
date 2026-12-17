@@ -15,8 +15,8 @@ use super::conversation_focus::{
 use super::conversation_history_index::PAGE_BYTES;
 use super::conversation_host::{Authority, ConversationDriver};
 use super::conversation_inbound_frame::{
-    InboundStep, NextLineInput, RequestId, dispatch_client_frame, queue_error_frame,
-    step_pending_inbound, take_next_peer_input,
+    ClientInboundStep, ControlLineInput, RequestId, dispatch_client_frame, queue_error_frame,
+    step_client_inbound, take_control_line,
 };
 use super::conversation_lifecycle::{
     AuthorityUpdate, Client, ClientPhase, EndpointCounters, LivePermissions, PageKind, Permissions,
@@ -28,9 +28,8 @@ use super::conversation_lifecycle::{
 use super::conversation_lifecycle::{DeliverySeamHook, DeliverySeamPoint, SeamKind};
 use super::conversation_page_writer::min_snapshot_frame_len;
 use super::conversation_wire::{
-    Decoder, PreStepWire, ValidateStep, clear_peer_all_wire, clear_peer_non_control_wire,
-    queue_initial_activity, queue_offer_frame, step_closing_peer, step_pending_control,
-    step_wire_before_action,
+    Decoder, PreStepWire, clear_peer_all_wire, clear_peer_non_control_wire, queue_initial_activity,
+    queue_offer_frame, step_closing_peer, step_pending_control, step_wire_before_action,
 };
 use super::home::files_for_dir;
 use core::time::Duration;
@@ -404,9 +403,29 @@ impl ConversationEndpoint {
                 self.on_peer_eof(id, &mut peer);
             }
         }
-        let more = !peer.dead && (peer.lines.has_line() || peer.wire.has_pending());
+        let more = !peer.dead
+            && (peer.lines.has_line()
+                || (matches!(peer.stage, Stage::Client(_)) && peer.lines.buffered() > 0)
+                || peer.wire.has_pending()
+                || self.decoder.has_pending_drops_for(peer.wire.owner_id));
         self.peers.insert(id, peer);
         work.saturating_add(usize::from(more))
+    }
+
+    fn drain_client_step(&mut self, id: u64, peer: &mut Peer, clock: &dyn Clock) -> Option<usize> {
+        let now = clock.now_utc_ms().as_i64();
+        match step_client_inbound(&mut self.decoder, peer, now) {
+            ClientInboundStep::Idle => None,
+            ClientInboundStep::Progress => Some(0),
+            ClientInboundStep::Failed(code) => {
+                self.malformed(id, peer, code);
+                Some(1)
+            }
+            ClientInboundStep::Ready(parsed) => {
+                dispatch_client_frame(self, (id, clock), peer, parsed);
+                Some(1)
+            }
+        }
     }
 
     fn drain_frames(&mut self, id: u64, peer: &mut Peer, clock: &dyn Clock) -> usize {
@@ -415,32 +434,29 @@ impl ConversationEndpoint {
             if peer.dead || matches!(peer.stage, Stage::Closing) {
                 break;
             }
-            match step_pending_inbound(&mut self.decoder, peer) {
-                InboundStep::Pending => return work.saturating_add(1),
-                InboundStep::Failed { seen, code } => {
-                    peer.seen = seen;
-                    self.malformed(id, peer, code);
-                    work = work.saturating_add(1);
-                    continue;
-                }
-                InboundStep::Ready { seen, frame } => {
-                    peer.seen = seen;
-                    dispatch_client_frame(self, (id, clock), peer, frame);
-                    work = work.saturating_add(1);
-                    continue;
-                }
-                InboundStep::None => {}
+            let Some((n, stop)) = self.drain_one(id, peer, clock) else {
+                break;
+            };
+            work = work.saturating_add(n);
+            if stop {
+                break;
             }
-            let now = clock.now_utc_ms().as_i64();
-            match take_next_peer_input(peer, now) {
-                NextLineInput::None => break,
-                NextLineInput::Invalid => self.malformed(id, peer, "INVALID_FRAME"),
-                NextLineInput::ClientFrame(frame) => self.client((id, clock), peer, frame),
-                NextLineInput::ControlLine(line) => self.handle(id, peer, &line, clock),
-            }
-            work = work.saturating_add(1);
         }
         work
+    }
+
+    fn drain_one(&mut self, id: u64, peer: &mut Peer, clock: &dyn Clock) -> Option<(usize, bool)> {
+        if matches!(peer.stage, Stage::Client(_)) {
+            let n = self.drain_client_step(id, peer, clock)?;
+            return Some((n.max(1), n == 0));
+        }
+        let now = clock.now_utc_ms().as_i64();
+        match take_control_line(peer, now) {
+            ControlLineInput::None => return None,
+            ControlLineInput::Invalid => self.malformed(id, peer, "INVALID_FRAME"),
+            ControlLineInput::Line(line) => self.handle(id, peer, &line, clock),
+        }
+        Some((1, false))
     }
 
     fn on_peer_eof(&mut self, id: u64, peer: &mut Peer) {
@@ -502,17 +518,13 @@ impl ConversationEndpoint {
         match mem::replace(&mut peer.stage, Stage::Closing) {
             Stage::Hello => handle_hello(self, peer, line),
             Stage::Proving(p) => handle_prove(self, (id, clock), peer, *p, line),
-            Stage::Client(c) => {
-                peer.stage = Stage::Client(c);
-                self.client((id, clock), peer, WireFrame::from_string(line.to_owned()));
-            }
             Stage::Operator(o) => {
                 if let Some(w) = o.waiting {
                     self.abort_client_focus(w.client, w.owner, &w.request);
                 }
                 peer.dead = true;
             }
-            Stage::Closing => peer.dead = true,
+            Stage::Client(_) | Stage::Closing => peer.dead = true,
         }
     }
 
@@ -550,20 +562,6 @@ impl ConversationEndpoint {
                     .client()
                     .is_some_and(|c| c.binding == *binding && c.is_registered())
         })
-    }
-
-    fn client(&mut self, (id, clock): (u64, &dyn Clock), peer: &mut Peer, frame: WireFrame) {
-        let Stage::Client(c) = &peer.stage else {
-            return;
-        };
-        match self
-            .decoder
-            .start_inbound_frame(peer, c.binding.clone(), frame)
-        {
-            ValidateStep::Pending => {}
-            ValidateStep::Err(code) => self.malformed(id, peer, code),
-            ValidateStep::Ok(v) => dispatch_client_frame(self, (id, clock), peer, v),
-        }
     }
 
     pub(super) fn client_error(&mut self, peer: &mut Peer, request: &RequestId, code: &str) {
@@ -809,9 +807,15 @@ impl ConversationEndpoint {
             let now = clock.now_utc_ms().as_i64();
             let age = now.saturating_sub(peer.opened);
             let unregistered = peer.stage.client().is_some_and(|c| !c.is_registered());
+            let inbound_stale = peer
+                .wire
+                .inbound
+                .as_ref()
+                .is_some_and(|p| p.stale(now, LINE_MS));
             if peer.stage.handshaking() && age > HANDSHAKE_MS
                 || unregistered && age > LINE_MS
                 || peer.lines.stale(now, LINE_MS)
+                || inbound_stale
             {
                 peer.dead = true;
             }

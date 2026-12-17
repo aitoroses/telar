@@ -2,6 +2,12 @@
 #[path = "conversation_reopen_r1_alloc_test.rs"]
 mod alloc_tests;
 #[cfg(test)]
+#[path = "conversation_differential_test.rs"]
+mod conversation_differential;
+#[cfg(test)]
+#[path = "conversation_o2_ack_ledger_test.rs"]
+mod o2_ack_ledger;
+#[cfg(test)]
 #[path = "conversation_o2_findings_test.rs"]
 mod o2_findings;
 
@@ -86,6 +92,20 @@ mod tests {
     }
 
     pub(super) fn open_fixture(label: &str, initial: &str) -> EndpointFixture {
+        open_fixture_with(label, initial, NativeHistory::new_with_manual_watch)
+    }
+
+    pub(super) fn open_fixture_rust_alloc(label: &str, initial: &str) -> EndpointFixture {
+        open_fixture_with(label, initial, |routes| {
+            NativeHistory::new_with_manual_watch(routes).with_rust_allocator()
+        })
+    }
+
+    fn open_fixture_with(
+        label: &str,
+        initial: &str,
+        make_hist: fn(super::super::conversation_history::Routes) -> NativeHistory,
+    ) -> EndpointFixture {
         let (root, sock) = (scratch(label).unwrap(), socket_dir(label).unwrap());
         let (routes, creds) = install_acp_routes(&root);
         let dir = root.join("tr");
@@ -109,7 +129,7 @@ mod tests {
             "sw",
             (&cwd, &cwd, &fw.display().to_string()),
         );
-        let hist = Arc::new(Mutex::new(NativeHistory::new_with_manual_watch(routes)));
+        let hist = Arc::new(Mutex::new(make_hist(routes)));
         let shared = Box::new(SharedHistory {
             inner: Arc::clone(&hist),
             hold_gen: None,

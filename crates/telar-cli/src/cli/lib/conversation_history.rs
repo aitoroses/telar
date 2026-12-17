@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use telar_core::protocol::data_map_to_value;
 use telar_core::seat::SeatId;
+use telar_js::RuntimeAllocator;
 use telar_std::host::SeatRef;
 
 const MAX_DEMAND: usize = 16;
@@ -63,34 +64,10 @@ fn lock(routes: &Mutex<Mailbox>) -> MutexGuard<'_, Mailbox> {
 }
 
 #[cfg(test)]
-pub(super) fn set_test_route(
-    routes: &Routes,
-    seat: &str,
-    generation: &str,
-    session: &str,
-    (cwd, root, path): (&str, &str, &str),
-) {
-    lock(routes).routes.insert(
-        seat.to_owned(),
-        Some(Route {
-            generation: generation.to_owned(),
-            profile: json!({
-                "runtime": "telar.std/runtime/acp/1",
-                "account": "acct-test",
-                "cfg": {
-                    "executable": "/bin/echo",
-                    "args": [],
-                    "env": { "CLAUDE_CONFIG_DIR": root },
-                    "transcriptLayout": "claude-project"
-                }
-            }),
-            session: session.to_owned(),
-            cwd: cwd.to_owned(),
-            root: root.to_owned(),
-            path: path.to_owned(),
-        }),
-    );
-}
+#[path = "conversation_history_route_test.rs"]
+mod route_test;
+#[cfg(test)]
+pub(super) use route_test::set_test_route;
 
 pub(super) fn reinstall(routes: &Routes, cfg: &HostConfig, home: &InstallationHome) {
     let mut m = lock(routes);
@@ -172,6 +149,7 @@ pub(super) struct NativeHistory {
     clock: u64,
     metrics: HistoryMetrics,
     watch_mode: WatchMode,
+    allocator: RuntimeAllocator,
 }
 
 #[cfg(test)]
@@ -197,6 +175,7 @@ impl NativeHistory {
             clock: 0,
             metrics: HistoryMetrics::default(),
             watch_mode: WatchMode::Real,
+            allocator: RuntimeAllocator::Default,
         }
     }
 
@@ -205,6 +184,12 @@ impl NativeHistory {
         let mut hist = Self::new(routes);
         hist.watch_mode = WatchMode::Manual;
         hist
+    }
+
+    #[cfg(test)]
+    pub(super) const fn with_rust_allocator(mut self) -> Self {
+        self.allocator = RuntimeAllocator::Rust;
+        self
     }
 
     #[cfg(test)]
@@ -429,7 +414,9 @@ impl NativeHistory {
         (version, installed): (u64, Installed),
     ) -> Option<&mut InstallationWorld> {
         if self.world.as_ref().is_none_or(|(v, _)| *v != version) {
-            let next = InstallationWorld::open(&installed.0, &installed.1).ok()?;
+            let next =
+                InstallationWorld::open_with_allocator(&installed.0, &installed.1, self.allocator)
+                    .ok()?;
             self.taint_world_if_staged();
             let _ = self.stages.advance_world_gen();
             self.world = Some((version, next));

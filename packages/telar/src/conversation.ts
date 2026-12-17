@@ -1,5 +1,10 @@
+import {
+  createStreamingJsonParser,
+  type StreamCursorMeta,
+  type StreamingJsonParser,
+} from "./conversation-stream.js";
+
 export const CONVERSATION_FORMAT = "telar.conversation/1";
-const MAX_FRAME_BYTES = 1_048_576;
 
 export interface ConversationBinding {
   readonly instance: string;
@@ -70,21 +75,6 @@ type Rec = Readonly<Record<string, unknown>>;
 type Check = (v: unknown) => boolean;
 type Shape = Readonly<Record<string, Check>>;
 const isRec = (v: unknown): v is Rec => typeof v === "object" && v !== null && !Array.isArray(v);
-const NON_ASCII = /[\u0080-\uffff]/;
-const fitsFrameSize = (line: string): boolean => {
-  if (line.length === 0 || line.length > MAX_FRAME_BYTES) return false;
-  // Each well-formed UTF-16 code unit needs at most three UTF-8 bytes.
-  if (line.length * 3 <= MAX_FRAME_BYTES || !NON_ASCII.test(line)) return true;
-  let bytes = line.length;
-  for (let i = 0; i < line.length; i += 1) {
-    const c = line.charCodeAt(i);
-    if (c < 0x80) continue;
-    // Each half of a surrogate pair contributes two bytes, one already counted.
-    bytes += c < 0x800 || (c >= 0xd800 && c <= 0xdfff) ? 1 : 2;
-    if (bytes > MAX_FRAME_BYTES) return false;
-  }
-  return true;
-};
 const text: Check = (v) => typeof v === "string" && v.isWellFormed();
 const id: Check = (v) => text(v) && String(v).trim().length > 0;
 const count: Check = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
@@ -189,22 +179,6 @@ const head: Shape = { format: text, kind: text, ...bindingShape };
 const isFrame = (raw: unknown, bodies: readonly [Shape, Shape?][]): raw is ConversationFrame =>
   isRec(raw) && bodies.some(([req, opt]) => fits(raw, { ...head, ...req }, opt));
 
-const lexicallyAmbiguous = (line: string): boolean => {
-  const open: Set<unknown>[] = [];
-  for (const [t] of line.matchAll(/"(?:[^"\\]+|\\.)*"\s*:?|[{}]|-?[0-9][0-9.eE+-]*/g)) {
-    if (/^[-0-9]/.test(t)) {
-      if (!/^(0|[1-9][0-9]*)$/.test(t)) return true;
-    } else if (t === "{") open.push(new Set());
-    else if (t === "}") open.pop();
-    else if (t.endsWith(":")) {
-      const key: unknown = JSON.parse(t.slice(0, -1).trimEnd());
-      const keys = open.at(-1);
-      if (keys?.has(key)) return true;
-      keys?.add(key);
-    }
-  }
-  return false;
-};
 const deepFreeze = <T>(v: T): T => {
   if (typeof v === "object" && v !== null) Object.values(v).forEach(deepFreeze);
   return Object.freeze(v);
@@ -213,26 +187,12 @@ const deepFreeze = <T>(v: T): T => {
 const refuse = (code: Exclude<ConversationDecoded, { ok: true }>["code"], message: string) =>
   ({ ok: false, code, message }) as const;
 
-export function decodeConversationFrame(
-  line: string,
+type DecodedRefusal = Extract<ConversationDecoded, { ok: false }>;
+
+const admitParsedObject = (
+  raw: Record<string, unknown>,
   expected: { readonly binding: ConversationBinding; readonly direction: ConversationDirection },
-): ConversationDecoded {
-  if (typeof line !== "string" || !line.isWellFormed())
-    return refuse("INVALID_FRAME", "a frame is UTF-8 text");
-  if (!fitsFrameSize(line)) return refuse("INVALID_FRAME", "a frame holds 1 to 1048576 bytes");
-  if (line.includes("\r") || line.includes("\n"))
-    return refuse("INVALID_FRAME", "a frame is one line");
-  let raw: unknown;
-  try {
-    raw = JSON.parse(line);
-  } catch {
-    return refuse("INVALID_FRAME", "a frame is one JSON object");
-  }
-  if (!isRec(raw) || lexicallyAmbiguous(line))
-    return refuse(
-      "INVALID_FRAME",
-      "a frame is one JSON object with distinct keys and integer counts",
-    );
+): { readonly ok: true; readonly frame: ConversationFrame } | DecodedRefusal => {
   const format = raw["format"];
   if (format !== CONVERSATION_FORMAT)
     return typeof format === "string" && /^telar\.conversation\/[0-9]+$/.test(format)
@@ -248,5 +208,117 @@ export function decodeConversationFrame(
   const same = want && keys.every((k) => raw[k] === want[k]);
   if (!same) return refuse("STALE_BINDING", "the frame is not for the current binding");
   if (!isFrame(raw, bodies)) return refuse("INVALID_FRAME", `${String(kind)} fields are invalid`);
-  return { ok: true, frame: deepFreeze(raw) };
+  return { ok: true, frame: raw };
+};
+
+export interface ConversationFrameStreamMeta {
+  readonly kind: string;
+  readonly code?: string;
+  readonly cursor?:
+    | { readonly epoch: string; readonly offset: number }
+    | { readonly matched: true; readonly offset: number };
+}
+
+export type ConversationFrameStreamStep =
+  | { readonly state: "pending"; readonly reqChunk: string }
+  | {
+      readonly state: "ok";
+      readonly reqChunk: string;
+      readonly meta: ConversationFrameStreamMeta | undefined;
+    }
+  | {
+      readonly state: "err";
+      readonly code: Exclude<ConversationDecoded, { ok: true }>["code"];
+    };
+
+export interface ConversationFrameStream {
+  push(chunk: string, isFinal: boolean): ConversationFrameStreamStep;
+  bytes(): number;
+}
+
+const buildStreamMeta = (
+  raw: Record<string, unknown>,
+  cursorMeta: StreamCursorMeta | undefined,
+): ConversationFrameStreamMeta => {
+  const kind = String(raw["kind"]);
+  const code = kind === "error" && typeof raw["code"] === "string" ? raw["code"] : undefined;
+  let metaCursor: ConversationFrameStreamMeta["cursor"];
+  if ((kind === "register" || kind === "ack") && cursorMeta !== undefined) {
+    metaCursor = !cursorMeta.oversized
+      ? { epoch: cursorMeta.epoch, offset: cursorMeta.offset }
+      : cursorMeta.matched
+        ? { matched: true, offset: cursorMeta.offset }
+        : { epoch: "", offset: cursorMeta.offset };
+  }
+  return {
+    kind,
+    ...(code !== undefined ? { code } : {}),
+    ...(metaCursor !== undefined ? { cursor: metaCursor } : {}),
+  };
+};
+
+export function createConversationFrameStream(
+  expected: { readonly binding: ConversationBinding; readonly direction: ConversationDirection },
+  opts: { readonly emitRequestId: boolean; readonly expectedEpoch?: string },
+): ConversationFrameStream {
+  const want = readConversationBinding(expected.binding);
+  const parser: StreamingJsonParser = createStreamingJsonParser({
+    materialize: false,
+    emitRequestId: opts.emitRequestId,
+    wantBinding: want,
+    expectedEpoch: opts.expectedEpoch,
+  });
+  return {
+    bytes(): number {
+      return parser.bytes();
+    },
+    push(chunk: string, isFinal: boolean): ConversationFrameStreamStep {
+      if (typeof chunk !== "string" || !chunk.isWellFormed()) {
+        return { state: "err", code: "INVALID_FRAME" };
+      }
+      const res = parser.feed(chunk, isFinal);
+      if (!isFinal) {
+        return res.ok
+          ? { state: "pending", reqChunk: res.reqChunk }
+          : { state: "err", code: "INVALID_FRAME" };
+      }
+      if (!res.ok || !res.root) {
+        return { state: "err", code: "INVALID_FRAME" };
+      }
+      const admitted = admitParsedObject(res.root, expected);
+      if (!admitted.ok) {
+        return { state: "err", code: admitted.code };
+      }
+      return {
+        state: "ok",
+        reqChunk: res.reqChunk,
+        meta: opts.emitRequestId ? buildStreamMeta(res.root, res.cursorMeta) : undefined,
+      };
+    },
+  };
+}
+
+export function decodeConversationFrame(
+  line: string,
+  expected: { readonly binding: ConversationBinding; readonly direction: ConversationDirection },
+): ConversationDecoded {
+  if (typeof line !== "string" || !line.isWellFormed())
+    return refuse("INVALID_FRAME", "a frame is UTF-8 text");
+  if (line.includes("\r") || line.includes("\n"))
+    return refuse("INVALID_FRAME", "a frame is one line");
+  const parser = createStreamingJsonParser({
+    materialize: true,
+    emitRequestId: false,
+    wantBinding: undefined,
+    expectedEpoch: undefined,
+  });
+  const res = parser.feed(line, true);
+  if (!res.ok || !res.root)
+    return refuse(
+      "INVALID_FRAME",
+      "a frame is one JSON object with distinct keys and integer counts",
+    );
+  const admitted = admitParsedObject(res.root, expected);
+  if (!admitted.ok) return admitted;
+  return { ok: true, frame: deepFreeze(admitted.frame) };
 }

@@ -80,6 +80,7 @@ mod conversation_lifecycle;
 mod conversation_live_ledger;
 #[cfg(test)]
 mod conversation_native_history_test;
+mod conversation_packed_id;
 #[cfg(test)]
 mod conversation_packed_layout_test;
 mod conversation_page_writer;

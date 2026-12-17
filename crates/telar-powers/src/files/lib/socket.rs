@@ -34,6 +34,12 @@ pub enum LineError {
 const LINE_CHUNK_CAP: usize = 8_192;
 pub type LineChunks = Vec<Vec<u8>>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrefixDrain {
+    Chunk(Vec<u8>),
+    LineEnd(Vec<u8>),
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LineEnd {
     chunk: usize,
@@ -98,15 +104,121 @@ impl Lines {
         if self.buffered == 0 {
             self.since_ms = Some(now_ms);
         }
+        let rest = self.coalesce_tail(bytes);
+        if rest.is_empty() {
+            return;
+        }
         let start = self.chunks.len();
         let prefix = self.buffered;
-        self.buffered = self.buffered.saturating_add(bytes.len());
-        for part in bytes.chunks(LINE_CHUNK_CAP) {
+        self.buffered = self.buffered.saturating_add(rest.len());
+        for part in rest.chunks(LINE_CHUNK_CAP) {
             self.chunks.push_back(part.to_vec());
         }
         if self.first_lf.is_none() {
             self.first_lf = self.find_lf(start, prefix);
         }
+    }
+
+    fn coalesce_tail<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
+        let chunk_idx = self.chunks.len().saturating_sub(1);
+        let Some(last) = self.chunks.back_mut() else {
+            return bytes;
+        };
+        let room = LINE_CHUNK_CAP.saturating_sub(last.len());
+        if room == 0 {
+            return bytes;
+        }
+        let take = bytes.len().min(room);
+        let old_len = last.len();
+        let prefix = self.buffered;
+        let part = bytes.get(..take).unwrap_or_default();
+        last.extend_from_slice(part);
+        self.buffered = self.buffered.saturating_add(take);
+        if self.first_lf.is_none()
+            && let Some(pos) = part.iter().position(|b| *b == b'\n')
+        {
+            self.first_lf = Some(LineEnd {
+                chunk: chunk_idx,
+                offset: old_len.saturating_add(pos),
+                bytes: prefix.saturating_add(pos),
+            });
+        }
+        bytes.get(take..).unwrap_or_default()
+    }
+
+    pub fn drain_prefix(&mut self, max_bytes: usize, now_ms: i64) -> Option<PrefixDrain> {
+        if self.buffered == 0 || max_bytes == 0 {
+            return None;
+        }
+        if let Some(end) = self.first_lf {
+            return self.drain_before_lf(end, max_bytes, now_ms);
+        }
+        let chunk = self.pop_front_capped(max_bytes)?;
+        self.buffered = self.buffered.saturating_sub(chunk.len());
+        if self.buffered == 0 {
+            self.since_ms = None;
+        }
+        Some(PrefixDrain::Chunk(chunk))
+    }
+
+    fn drain_before_lf(
+        &mut self,
+        end: LineEnd,
+        max_bytes: usize,
+        now_ms: i64,
+    ) -> Option<PrefixDrain> {
+        if end.chunk == 0 && end.offset <= max_bytes {
+            let mut chunk = self.chunks.pop_front()?;
+            let after = end.offset.saturating_add(1);
+            if after < chunk.len() {
+                let tail = chunk.split_off(after);
+                self.chunks.push_front(tail);
+            }
+            chunk.truncate(end.offset);
+            self.buffered = self.buffered.saturating_sub(end.bytes.saturating_add(1));
+            self.since_ms = (self.buffered > 0).then_some(now_ms);
+            self.first_lf = self.find_lf(0, 0);
+            return Some(PrefixDrain::LineEnd(chunk));
+        }
+        let front_len = self.chunks.front().map_or(0, Vec::len);
+        let limit = if end.chunk == 0 {
+            end.offset.min(max_bytes)
+        } else {
+            front_len.min(max_bytes)
+        };
+        let popped_whole = limit == front_len;
+        let chunk = self.pop_front_capped(limit)?;
+        let taken = chunk.len();
+        self.buffered = self.buffered.saturating_sub(taken);
+        self.first_lf = Some(if end.chunk == 0 {
+            LineEnd {
+                chunk: 0,
+                offset: end.offset.saturating_sub(taken),
+                bytes: end.bytes.saturating_sub(taken),
+            }
+        } else if popped_whole {
+            LineEnd {
+                chunk: end.chunk.saturating_sub(1),
+                offset: end.offset,
+                bytes: end.bytes.saturating_sub(taken),
+            }
+        } else {
+            LineEnd {
+                chunk: end.chunk,
+                offset: end.offset,
+                bytes: end.bytes.saturating_sub(taken),
+            }
+        });
+        Some(PrefixDrain::Chunk(chunk))
+    }
+
+    fn pop_front_capped(&mut self, max_bytes: usize) -> Option<Vec<u8>> {
+        let mut chunk = self.chunks.pop_front()?;
+        if chunk.len() > max_bytes {
+            let tail = chunk.split_off(max_bytes);
+            self.chunks.push_front(tail);
+        }
+        Some(chunk)
     }
 
     fn find_lf(&self, start: usize, mut bytes: usize) -> Option<LineEnd> {
@@ -188,6 +300,11 @@ impl Lines {
     #[must_use]
     pub const fn has_line(&self) -> bool {
         self.first_lf.is_some()
+    }
+
+    #[must_use]
+    pub const fn started_ms(&self) -> Option<i64> {
+        self.since_ms
     }
 
     #[must_use]
@@ -626,7 +743,7 @@ pub fn fresh_nonce() -> Result<[u8; 32], FilesError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LINE_CHUNK_CAP, LineError, Lines, PeerProbe, PeerRead, UnixPeer};
+    use super::{LINE_CHUNK_CAP, LineError, Lines, PeerProbe, PeerRead, PrefixDrain, UnixPeer};
     use std::io::Write;
     use std::os::unix::net::UnixStream;
 
@@ -690,5 +807,55 @@ mod tests {
         let mut drain = [0_u8; 8];
         assert_eq!(peer.read_some(&mut drain).unwrap(), PeerRead::Data(6));
         assert_eq!(peer.probe_input().unwrap(), PeerProbe::Closed);
+    }
+
+    #[test]
+    fn lines_drain_prefix_consumes_fragments_and_preserves_coalesced_lines() {
+        let mut lines = Lines::default();
+        for b in b"abcdef" {
+            lines.feed(&[*b], 10);
+        }
+        assert_eq!(lines.started_ms(), Some(10));
+        assert_eq!(lines.buffered(), 6);
+        assert_eq!(
+            lines.drain_prefix(4, 11),
+            Some(PrefixDrain::Chunk(b"abcd".to_vec()))
+        );
+        assert_eq!(lines.buffered(), 2);
+        assert_eq!(
+            lines.drain_prefix(4, 12),
+            Some(PrefixDrain::Chunk(b"ef".to_vec()))
+        );
+        assert_eq!(lines.buffered(), 0);
+        assert_eq!(lines.started_ms(), None);
+
+        lines.feed(b"gh\n\nij\nrest", 20);
+        assert_eq!(lines.started_ms(), Some(20));
+        assert_eq!(
+            lines.drain_prefix(1, 21),
+            Some(PrefixDrain::Chunk(b"g".to_vec()))
+        );
+        assert_eq!(
+            lines.drain_prefix(4, 22),
+            Some(PrefixDrain::LineEnd(b"h".to_vec()))
+        );
+        assert_eq!(
+            lines.drain_prefix(4, 23),
+            Some(PrefixDrain::LineEnd(Vec::new()))
+        );
+        assert_eq!(
+            lines.drain_prefix(4, 24),
+            Some(PrefixDrain::LineEnd(b"ij".to_vec()))
+        );
+        assert_eq!(lines.buffered(), 4);
+        assert_eq!(
+            lines.drain_prefix(2, 25),
+            Some(PrefixDrain::Chunk(b"re".to_vec()))
+        );
+        assert_eq!(
+            lines.drain_prefix(4, 26),
+            Some(PrefixDrain::Chunk(b"st".to_vec()))
+        );
+        assert_eq!(lines.buffered(), 0);
     }
 }

@@ -9,7 +9,7 @@ mod tests {
     use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
     use telar_js::{
         DEFAULT_MEMORY_BYTES, JsError, JsFilesBridge, JsHostPowers, JsPlugin, Limits, ModuleSource,
-        VerifiedModule, eval_config_module,
+        RuntimeAllocator, VerifiedModule, eval_config_module,
     };
 
     const SIMPLE_MODULE: &str = r#"export const declare = { type: "declare", v: 1, name: "simple", capabilities: [], opens: [], fills: ["input:p.go"], wraps: [] };
@@ -762,5 +762,54 @@ export function call(frame) {
             );
             assert!(err.to_string().len() <= 512, "{mode}: error not truncated");
         }
+    }
+
+    #[test]
+    fn rust_allocator_enforces_memory_limit_and_stack_limit() {
+        let src = verified(
+            r#"export const declare = { type: "declare", v: 1, name: "lim", capabilities: [], opens: [], fills: ["input:p.go"], wraps: [] };
+export function call(frame) {
+  if (frame.args.mode === "alloc") {
+    const buf = new Uint8Array(frame.args.bytes);
+    return { type: "answer", id: frame.id, value: { len: buf.byteLength } };
+  }
+  function f(n) { return f(n + 1) + 1; }
+  return { type: "answer", id: frame.id, value: f(0) };
+}"#,
+        );
+        let limits = Limits {
+            memory_bytes: 2 * 1024 * 1024,
+            max_stack_bytes: 256 * 1024,
+        };
+        let mut plugin =
+            JsPlugin::load_with_allocator(&src, limits, RuntimeAllocator::Rust, || false).unwrap();
+        let ok = plugin
+            .call_line(
+                r#"{"type":"call","id":"a-1","point":"input:p.go","args":{"mode":"alloc","bytes":65536}}"#,
+                || false,
+            )
+            .unwrap();
+        assert!(ok.contains(r#""len":65536"#), "{ok}");
+        let oom = plugin
+            .call_line(
+                r#"{"type":"call","id":"a-2","point":"input:p.go","args":{"mode":"alloc","bytes":4194304}}"#,
+                || false,
+            )
+            .unwrap_err();
+        let JsError::Runtime { message } = oom else {
+            panic!("expected Runtime OOM under RustAllocator, got {oom:?}");
+        };
+        assert!(message.contains("out of memory"), "{message}");
+
+        let stack = plugin
+            .call_line(
+                r#"{"type":"call","id":"a-3","point":"input:p.go","args":{"mode":"stack"}}"#,
+                || false,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(stack, JsError::Runtime { .. }),
+            "expected Runtime stack error under RustAllocator, got {stack:?}"
+        );
     }
 }
