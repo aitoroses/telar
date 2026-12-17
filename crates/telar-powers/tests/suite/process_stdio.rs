@@ -70,10 +70,11 @@ mod tests {
 
     #[test]
     fn process_power_enforces_timeout_and_captures_stderr() {
-        let args = sh_args("echo 'hanging plugin' >&2; sleep 30");
+        let args = sh_args("echo 'hanging plugin' >&2; echo ready; read -r line");
         let cmd = AllowedCommand::new("/bin/sh", args.clone()).unwrap();
         let power = process_power(vec![cmd]);
         let mut child = power.spawn_stdio("/bin/sh", &args).unwrap();
+        assert_eq!(child.read_line().unwrap().as_deref(), Some("ready"));
         let err = child
             .read_line_timeout(Duration::from_millis(150))
             .unwrap_err();
