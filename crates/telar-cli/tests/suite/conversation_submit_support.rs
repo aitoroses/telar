@@ -15,9 +15,6 @@ pub(crate) mod support {
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::path::{Path, PathBuf};
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
     use telar_cli::cli::{Binding, ConversationRequests, HostSession, Receipt, RequestStatus};
     use telar_core::protocol::sha256_hex;
     use telar_core::world::{ManualClock, TimestampMs};
@@ -243,11 +240,13 @@ for raw in sys.stdin:
             append_raw(s["appendRaw"], sid)
         if s.get("appendRows"):
             append_transcript(s["appendRows"], sid)
-        ready, rel = s.get("readyFifo"), s.get("releaseFifo")
+        ready, rel = s.get("readyFile"), s.get("releaseFifo")
         if ready and rel:
-            with open(ready, "w", encoding="utf-8") as w:
+            tmp = f"{ready}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as w:
                 w.write("go\n")
                 w.flush()
+            os.replace(tmp, ready)
             with open(rel, "rb") as r:
                 r.read(3)
         if s.get("answerCase"):
@@ -742,32 +741,42 @@ for raw in sys.stdin:
         }
     }
 
-    pub(crate) fn wait_for_prompt_ready(rig: &mut SubmitRig, ready: &Path) {
-        let reached = AtomicBool::new(false);
-        let body = OnceLock::new();
-        let exited = thread::scope(|scope| {
-            scope.spawn(|| {
-                let text = fs::read_to_string(ready).unwrap_or_default();
-                drop(body.set(text));
-                reached.store(true, Ordering::Release);
-            });
-            let early = rig
-                .host()
-                .wait_for_turn_until(|| reached.load(Ordering::Acquire));
-            if early && !reached.load(Ordering::Acquire) {
-                drop(OpenOptions::new().read(true).write(true).open(ready));
-            }
-            early
-        });
-        if exited && body.get().map(String::as_str) != Some("go\n") {
-            let err = rig.pass();
-            panic!(
-                "worker exited before opening ready FIFO: body={:?} err={err:?} events={:?}",
-                body.get(),
-                rig.acp_events()
-            );
+    fn ready_marker_present(ready: &Path) -> bool {
+        fs::read_to_string(ready).ok().as_deref() == Some("go\n")
+    }
+
+    pub(crate) fn try_wait_for_prompt_ready(
+        rig: &mut SubmitRig,
+        ready: &Path,
+    ) -> Result<(), String> {
+        if ready_marker_present(ready) {
+            return Ok(());
         }
-        assert_eq!(body.get().map(String::as_str), Some("go\n"));
+        let exited = rig
+            .host()
+            .wait_for_turn_until(|| ready_marker_present(ready));
+        if ready_marker_present(ready) {
+            return Ok(());
+        }
+        if exited {
+            let err = rig.pass();
+            return Err(format!(
+                "worker exited before publishing ready marker {}: err={err:?} events={:?}",
+                ready.display(),
+                rig.acp_events()
+            ));
+        }
+        Err(format!(
+            "no worker running while waiting for ready marker {}: events={:?}",
+            ready.display(),
+            rig.acp_events()
+        ))
+    }
+
+    pub(crate) fn wait_for_prompt_ready(rig: &mut SubmitRig, ready: &Path) {
+        if let Err(msg) = try_wait_for_prompt_ready(rig, ready) {
+            panic!("{msg}");
+        }
     }
 
     pub(crate) fn restore_trail_files(src: &Path, state: &Path) {

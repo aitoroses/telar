@@ -116,8 +116,7 @@ impl HostSession {
         }
         if let Some(t) = self.opened.as_mut() {
             let keys = self.conversation.keys();
-            let busy = |seat: &str| self.turns.contains(seat);
-            reconcile((&self.loaded.config, &self.home, keys), t, busy, err)?;
+            reconcile((&self.loaded.config, &self.home, keys), t, err)?;
         }
         Ok(stats)
     }

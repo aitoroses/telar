@@ -1,8 +1,9 @@
 use crate::attach::tests::{assert_replay_ok, combined_out, mkfifo, wait_for_attach};
 use crate::conversation_kit::key_path;
 use crate::conversation_submit_cases::cases::{
-    check_interrupted_refusal_status, check_interrupted_wake, check_long_session_sibling,
-    check_partial_tail, check_same_inode_rewrite, check_stale_working_after_failed_refusal_publish,
+    check_busy_revoked_refusal, check_interrupted_refusal_status, check_interrupted_wake,
+    check_long_session_sibling, check_partial_tail, check_ready_marker_failure_and_absent_worker,
+    check_same_inode_rewrite, check_stale_working_after_failed_refusal_publish,
     check_stale_working_clear,
 };
 use crate::conversation_submit_support::support::{
@@ -43,8 +44,7 @@ fn check_order_submit_first(mode: Mode) {
         mode,
         vec![json!({ "sessionId": SESSION, "usage": unit_usage() })],
     );
-    let (ready, rel) = (rig.w.dir.join("ready.fifo"), rig.w.dir.join("rel.fifo"));
-    mkfifo(&ready);
+    let (ready, rel) = (rig.w.dir.join("ready.flag"), rig.w.dir.join("rel.fifo"));
     mkfifo(&rel);
     let _acp = write_submit_acp(
         &rig.w,
@@ -52,7 +52,7 @@ fn check_order_submit_first(mode: Mode) {
         &rig.acp_log,
         &json!([
             { "sessionId": SESSION, "usage": unit_usage() },
-            { "sessionId": SESSION, "usage": unit_usage(), "readyFifo": ready, "releaseFifo": rel }
+            { "sessionId": SESSION, "usage": unit_usage(), "readyFile": ready, "releaseFifo": rel }
         ]),
     );
     assert_eq!(rig.submit("r1", "run check now"), Ok(Receipt::Pending));
@@ -140,10 +140,9 @@ fn order_terminal_first_holds_submit() {
 fn check_busy_order(mode: Mode) {
     let mut rig = make_idle_seat("submit-order-busy", mode, vec![]);
     let (ready, rel) = (
-        rig.w.dir.join("busy-ready.fifo"),
+        rig.w.dir.join("busy-ready.flag"),
         rig.w.dir.join("busy-rel.fifo"),
     );
-    mkfifo(&ready);
     mkfifo(&rel);
     let _acp = write_submit_acp(
         &rig.w,
@@ -151,7 +150,7 @@ fn check_busy_order(mode: Mode) {
         &rig.acp_log,
         &json!([
             { "sessionId": SESSION, "usage": unit_usage() },
-            { "sessionId": SESSION, "usage": unit_usage(), "readyFifo": ready, "releaseFifo": rel },
+            { "sessionId": SESSION, "usage": unit_usage(), "readyFile": ready, "releaseFifo": rel },
             { "sessionId": SESSION, "usage": unit_usage() },
             { "sessionId": SESSION, "usage": unit_usage() },
         ]),
@@ -293,9 +292,8 @@ fn once_duplicate_submit_reconnect() {
             mode,
             vec![json!({ "sessionId": SESSION, "usage": unit_usage() })],
         );
-        let ready = rig.w.dir.join("dup-ready.fifo");
+        let ready = rig.w.dir.join("dup-ready.flag");
         let rel = rig.w.dir.join("dup-rel.fifo");
-        mkfifo(&ready);
         mkfifo(&rel);
         let _acp = write_submit_acp(
             &rig.w,
@@ -306,7 +304,7 @@ fn once_duplicate_submit_reconnect() {
                 {
                     "sessionId": SESSION,
                     "usage": unit_usage(),
-                    "readyFifo": ready.display().to_string(),
+                    "readyFile": ready.display().to_string(),
                     "releaseFifo": rel.display().to_string(),
                 }
             ]),
@@ -363,9 +361,8 @@ fn check_claim_boundary(mode: Mode) {
 }
 
 fn stage_with_receipt_failure(rig: &mut SubmitRig, id: &str) -> (PathBuf, String) {
-    let ready = rig.w.dir.join(format!("{id}-ready.fifo"));
+    let ready = rig.w.dir.join(format!("{id}-ready.flag"));
     let rel = rig.w.dir.join(format!("{id}-rel.fifo"));
-    mkfifo(&ready);
     mkfifo(&rel);
     let _acp = write_submit_acp(
         &rig.w,
@@ -376,7 +373,7 @@ fn stage_with_receipt_failure(rig: &mut SubmitRig, id: &str) -> (PathBuf, String
             {
                 "sessionId": SESSION,
                 "usage": unit_usage(),
-                "readyFifo": ready.display().to_string(),
+                "readyFile": ready.display().to_string(),
                 "releaseFifo": rel.display().to_string(),
             }
         ]),
@@ -802,9 +799,8 @@ fn echo_receipt_first() {
 fn echo_projection_first() {
     for mode in Mode::ALL {
         let mut rig = make_idle_seat("submit-echo-proj", mode, vec![]);
-        let ready = rig.w.dir.join("proj-ready.fifo");
+        let ready = rig.w.dir.join("proj-ready.flag");
         let rel = rig.w.dir.join("proj-rel.fifo");
-        mkfifo(&ready);
         mkfifo(&rel);
         let _acp = write_submit_acp(
             &rig.w,
@@ -816,7 +812,7 @@ fn echo_projection_first() {
                     "sessionId": SESSION,
                     "usage": unit_usage(),
                     "appendRows": [{ "uuid": "u-proj-1", "text": "different normalized text" }],
-                    "readyFifo": ready.display().to_string(),
+                    "readyFile": ready.display().to_string(),
                     "releaseFifo": rel.display().to_string(),
                 }
             ]),
@@ -966,6 +962,18 @@ fn refuse_status_finishes_interrupted_refusal() {
     for mode in Mode::ALL {
         check_interrupted_refusal_status(mode);
     }
+}
+
+#[test]
+fn refuse_revoked_during_busy_background_turn() {
+    for mode in Mode::ALL {
+        check_busy_revoked_refusal(mode);
+    }
+}
+
+#[test]
+fn once_ready_marker_reports_early_worker_exit_and_no_worker() {
+    check_ready_marker_failure_and_absent_worker();
 }
 
 #[test]

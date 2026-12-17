@@ -5,11 +5,12 @@
 )]
 pub(crate) mod cases {
     use crate::attach::tests::{assert_replay_ok, combined_out, mkfifo, write_fake_resume};
-    use crate::conversation_kit::Keys;
+    use crate::conversation_kit::{Keys, UI_KEY, WRONG_KEY, write_key};
     use crate::conversation_submit_support::support::{
-        Mode, PROFILE_A, SEAT, SESSION, SubmitRig, T0, TERMINAL, assert_usd_close,
+        CHAT, Mode, PROFILE_A, SEAT, SESSION, SubmitRig, T0, TERMINAL, assert_usd_close,
         attach_fails_with, binding, binding_for, make_idle_seat, profile_cfg, prompt_text,
-        unit_usage, work_ids, write_config_cases, write_submit_acp, write_submit_acp_cfg,
+        try_wait_for_prompt_ready, unit_usage, wait_for_prompt_ready, work_ids, write_config_cases,
+        write_submit_acp, write_submit_acp_cfg,
     };
     use crate::host_runners::tests::World;
     use crate::support::TemporaryMode;
@@ -18,7 +19,7 @@ pub(crate) mod cases {
     use std::io::{Seek, SeekFrom, Write};
     use std::iter::repeat_n;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use telar_cli::cli::{ConversationRequests, Reason, Receipt};
     use telar_core::world::{ManualClock, TimestampMs};
 
@@ -497,5 +498,122 @@ pub(crate) mod cases {
         );
         assert_usd_close(rig.total_usd(), 4.0);
         assert_replay_ok(&rig.w);
+    }
+
+    fn start_busy_background_turn(tag: &str, mode: Mode) -> (SubmitRig, PathBuf) {
+        let mut rig = make_idle_seat(tag, mode, vec![]);
+        let (ready, rel) = (
+            rig.w.dir.join("busy-rev-ready.flag"),
+            rig.w.dir.join("busy-rev-rel.fifo"),
+        );
+        mkfifo(&rel);
+        let _acp = write_submit_acp(
+            &rig.w,
+            "a",
+            &rig.acp_log,
+            &json!([
+                { "sessionId": SESSION, "usage": unit_usage() },
+                { "sessionId": SESSION, "usage": unit_usage(), "readyFile": ready, "releaseFifo": rel },
+                { "sessionId": SESSION, "usage": unit_usage() },
+            ]),
+        );
+        rig.send_message_to_reviewer("background turn while key rotates");
+        rig.open_async();
+        drop(rig.pass());
+        wait_for_prompt_ready(&mut rig, &ready);
+        (rig, rel)
+    }
+
+    pub(crate) fn check_busy_revoked_refusal(mode: Mode) {
+        let (mut rig, rel) = start_busy_background_turn("submit-busy-revoke", mode);
+        assert_eq!(
+            rig.submit("r1", "revoked during busy background turn"),
+            Ok(Receipt::Pending)
+        );
+        write_key(&rig.keys.host, "surface", CHAT, WRONG_KEY);
+        let diag = rig.pass();
+        assert_eq!(
+            rig.journal_receipt("r1"),
+            Some(Receipt::Refused(Reason::Revoked))
+        );
+        assert!(
+            rig.state()
+                .join(format!("host-refusals/{SEAT}.0.log"))
+                .exists()
+        );
+        assert!(diag.contains("host-refusals"), "{diag}");
+        write_key(&rig.keys.host, "surface", CHAT, UI_KEY);
+        fs::write(&rel, "go\n").unwrap();
+        assert!(rig.host().wait_for_finished_turn());
+        drop(rig.pass());
+        rig.open_joined();
+        drop(rig.pass());
+        assert_eq!(rig.prompt_events().len(), 2);
+        assert_eq!(
+            work_ids(&rig),
+            vec![format!("{SESSION}:turn-1"), format!("{SESSION}:turn-2")]
+        );
+        assert_usd_close(rig.total_usd(), 4.0);
+        assert_eq!(
+            rig.status("r1").unwrap().receipt,
+            Receipt::Refused(Reason::Revoked)
+        );
+        assert_eq!(
+            rig.submit("r2", "fresh intent after restore"),
+            Ok(Receipt::Pending)
+        );
+        drop(rig.pass());
+        assert_eq!(rig.prompt_events().len(), 3);
+        assert!(prompt_text(&rig.prompt_events()[2]).contains("fresh intent after restore"));
+        assert_eq!(
+            rig.status("r2").unwrap().receipt,
+            Receipt::Settled {
+                work: format!("{SESSION}:turn-3")
+            }
+        );
+        assert_usd_close(rig.total_usd(), 6.0);
+        assert_replay_ok(&rig.w);
+    }
+
+    pub(crate) fn check_ready_marker_failure_and_absent_worker() {
+        let mut failed = make_idle_seat(
+            "submit-ready-early-fail",
+            Mode::Turn,
+            vec![json!({
+                "sessionId": SESSION,
+                "loadSessionId": "sess-wrong-999",
+                "usage": unit_usage(),
+            })],
+        );
+        let ready = failed.w.dir.join("early-fail-ready.flag");
+        assert_eq!(
+            failed.submit("r1", "fails before prompt"),
+            Ok(Receipt::Pending)
+        );
+        failed.open_async();
+        drop(failed.pass());
+        assert!(failed.host().wait_for_finished_turn());
+        assert_eq!(failed.prompt_events().len(), 1);
+        let err = try_wait_for_prompt_ready(&mut failed, &ready).unwrap_err();
+        assert!(
+            err.contains("worker exited before publishing ready marker"),
+            "{err}"
+        );
+        assert_eq!(
+            failed.status("r1").unwrap().receipt,
+            Receipt::Refused(Reason::SessionChanged)
+        );
+        let mut idle = make_idle_seat("submit-ready-no-worker", Mode::Turn, vec![]);
+        idle.open_async();
+        drop(idle.pass());
+        let missing = idle.w.dir.join("no-worker-ready.flag");
+        let err = try_wait_for_prompt_ready(&mut idle, &missing).unwrap_err();
+        assert!(
+            err.contains("no worker running while waiting for ready marker"),
+            "{err}"
+        );
+        let published = idle.w.dir.join("already-ready.flag");
+        fs::write(&published, "go\n").unwrap();
+        assert_eq!(try_wait_for_prompt_ready(&mut idle, &published), Ok(()));
     }
 }

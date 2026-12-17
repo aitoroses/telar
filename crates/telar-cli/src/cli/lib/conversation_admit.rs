@@ -263,10 +263,10 @@ pub(super) fn recheck(
 pub(super) fn reconcile(
     host: Host<'_>,
     t: &mut OpenedTrail,
-    busy: impl Fn(&str) -> bool,
     err: &mut impl Write,
 ) -> Result<(), String> {
-    let seats = match ConversationRequests::for_home(host.1).seats() {
+    let journal = ConversationRequests::for_home(host.1);
+    let seats = match journal.seats() {
         Ok(seats) => seats,
         Err(e) if is_seat_local(&e) => {
             drop(writeln!(err, "{e}"));
@@ -275,8 +275,14 @@ pub(super) fn reconcile(
         Err(e) => return Err(e),
     };
     for seat in seats {
-        if busy(&seat) {
-            continue;
+        match journal.needs_reconcile(&seat) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(e) if is_seat_local(&e) => {
+                deferred(err, &seat, &e);
+                continue;
+            }
+            Err(e) => return Err(e),
         }
         match recheck_seat(host, t, &seat, err) {
             Ok(_) => {}

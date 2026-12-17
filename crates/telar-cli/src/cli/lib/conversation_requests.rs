@@ -287,6 +287,10 @@ impl Row {
         self.active() || self.refusing().is_some()
     }
 
+    const fn needs_reconcile(&self) -> bool {
+        matches!(self.state, State::Pending { .. } | State::Refusing { .. })
+    }
+
     fn receipt(&self) -> Option<Receipt> {
         match &self.state {
             State::Pending { .. } => Some(Receipt::Pending),
@@ -938,6 +942,10 @@ impl ConversationRequests {
 
     pub(super) fn reserved(&self, seat: &str) -> Result<bool, String> {
         Ok(self.load(seat)?.requests.iter().any(Row::barrier))
+    }
+
+    pub(super) fn needs_reconcile(&self, seat: &str) -> Result<bool, String> {
+        Ok(self.load(seat)?.requests.iter().any(Row::needs_reconcile))
     }
 
     pub(super) fn seats(&self) -> Result<Vec<String>, String> {
