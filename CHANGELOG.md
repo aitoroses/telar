@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.54.10](https://github.com/aitoroses/telar/compare/v6.54.9...v6.54.10) (2026-12-17)
+
+
+### Performance Improvements
+
+* defer SDK type inputs until a project needs checking ([#809](https://github.com/aitoroses/telar/issues/809)) ([d54bf00](https://github.com/aitoroses/telar/commit/d54bf006d4ff4f8410339848ef934636bea7958d))
+
 ## [6.54.9](https://github.com/aitoroses/telar/compare/v6.54.8...v6.54.9) (2026-12-17)
 
 
