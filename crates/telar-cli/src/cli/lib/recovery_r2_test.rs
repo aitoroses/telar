@@ -318,6 +318,7 @@ for raw in sys.stdin:
                 prior: None,
                 woken: Some(woken(seat, ordinal.saturating_sub(1))),
                 submit: None,
+                interrupt: None,
             }
         }
 

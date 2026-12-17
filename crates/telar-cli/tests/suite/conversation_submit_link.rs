@@ -1,6 +1,7 @@
 use crate::attach::tests::mkfifo;
 use crate::conversation_submit_support::support::{
-    Mode, SESSION, SubmitRig, make_idle_seat, unit_usage, wait_for_prompt_ready, write_submit_acp,
+    Mode, SEAT, SESSION, SubmitRig, assert_usd_close, binding, make_idle_seat, unit_usage,
+    wait_for_prompt_ready, write_submit_acp,
 };
 use crate::support::TemporaryMode;
 use serde_json::json;
@@ -110,5 +111,156 @@ fn check_restart_unsent_launches_once(mode: Mode) {
 fn restart_unsent_launches_once() {
     for mode in Mode::ALL {
         check_restart_unsent_launches_once(mode);
+    }
+}
+
+fn check_orphaned_send_conflicts(mode: Mode) {
+    let rig = make_idle_seat("submit-link-orphan", mode, vec![]);
+    let (ready, rel) = (
+        rig.w.dir.join("prompt-ready.flag"),
+        rig.w.dir.join("prompt-rel.fifo"),
+    );
+    mkfifo(&rel);
+    let mut rig = rig;
+    let _acp = write_submit_acp(
+        &rig.w,
+        "a",
+        &rig.acp_log,
+        &json!([
+            { "sessionId": SESSION, "usage": unit_usage() },
+            { "sessionId": SESSION, "usage": unit_usage(), "readyFile": ready, "releaseFifo": rel },
+            { "sessionId": SESSION, "usage": unit_usage() },
+        ]),
+    );
+    assert_eq!(rig.submit("r-orphan", "maybe sent"), Ok(Receipt::Pending));
+    rig.open_async();
+    drop(rig.pass());
+    wait_for_prompt_ready(&mut rig, &ready);
+    assert_eq!(rig.journal_receipt("r-orphan"), Some(Receipt::Executing));
+    rig.host = None;
+    rig.open_joined();
+    kill_orphan_group(&rig.pass());
+    let mut notices = String::new();
+    for _ in 0..4 {
+        notices.push_str(&rig.pass_by(1000));
+    }
+    assert!(notices.contains("COMPLETION_CONFLICT"), "{notices}");
+    assert_eq!(rig.prompt_events().len(), 2);
+    assert_eq!(rig.works().len(), 1);
+    assert_eq!(
+        rig.journal_receipt("r-orphan"),
+        Some(Receipt::Indeterminate)
+    );
+}
+
+#[test]
+fn unprovable_attempt_conflicts_without_replay() {
+    for mode in Mode::ALL {
+        check_orphaned_send_conflicts(mode);
+    }
+}
+
+fn gated_prompt_rig(tag: &str, mode: Mode) -> (SubmitRig, PathBuf, PathBuf) {
+    let rig = make_idle_seat(tag, mode, vec![]);
+    let (ready, rel) = (
+        rig.w.dir.join("int-ready.flag"),
+        rig.w.dir.join("int-rel.fifo"),
+    );
+    mkfifo(&rel);
+    let _acp = write_submit_acp(
+        &rig.w,
+        "a",
+        &rig.acp_log,
+        &json!([
+            { "sessionId": SESSION, "usage": unit_usage() },
+            { "sessionId": SESSION, "usage": unit_usage(), "readyFile": ready, "releaseFifo": rel },
+            { "sessionId": SESSION, "usage": unit_usage() },
+        ]),
+    );
+    (rig, ready, rel)
+}
+
+fn interrupt(rig: &mut SubmitRig, id: &str, attempt: &str) -> Result<Receipt, String> {
+    let keys = rig.keys.host.clone();
+    rig.host()
+        .interrupt_request(&keys, (&binding(), id), attempt)
+}
+
+fn check_interrupt_observed_attempt(mode: Mode) {
+    let (mut rig, ready, rel) = gated_prompt_rig("submit-int-observed", mode);
+    assert_eq!(rig.submit("r-int", "interrupt me"), Ok(Receipt::Pending));
+    rig.open_async();
+    drop(rig.pass());
+    wait_for_prompt_ready(&mut rig, &ready);
+    let attempt = rig.host().running_attempt(SEAT).unwrap();
+    assert_eq!(attempt.len(), 64);
+    assert_eq!(interrupt(&mut rig, "i-1", &attempt), Ok(Receipt::Executing));
+    assert_eq!(interrupt(&mut rig, "i-1", &attempt), Ok(Receipt::Executing));
+    assert_eq!(
+        interrupt(&mut rig, "i-2", &attempt),
+        Ok(Receipt::Refused(Reason::Stale))
+    );
+    fs::write(&rel, "go\n").unwrap();
+    assert!(rig.host().wait_for_finished_turn());
+    drop(rig.pass());
+    drop(rig.pass());
+    assert_eq!(rig.method_count("session/cancel"), 1);
+    assert_eq!(rig.prompt_events().len(), 2);
+    assert_eq!(rig.works().len(), 2);
+    let work = format!("{SESSION}:turn-2");
+    assert_eq!(
+        rig.journal_receipt("r-int"),
+        Some(Receipt::Settled { work: work.clone() })
+    );
+    assert_eq!(rig.journal_receipt("i-1"), Some(Receipt::Settled { work }));
+    assert_usd_close(rig.total_usd(), 4.0);
+}
+
+#[test]
+fn interrupt_observed_attempt_cancels_once() {
+    for mode in Mode::ALL {
+        check_interrupt_observed_attempt(mode);
+    }
+}
+
+fn check_interrupt_stale(mode: Mode) {
+    let (mut rig, ready, rel) = gated_prompt_rig("submit-int-stale", mode);
+    assert_eq!(rig.submit("r-stale", "finish first"), Ok(Receipt::Pending));
+    rig.open_async();
+    drop(rig.pass());
+    wait_for_prompt_ready(&mut rig, &ready);
+    let attempt = rig.host().running_attempt(SEAT).unwrap();
+    assert_eq!(
+        interrupt(&mut rig, "i-bad", "f".repeat(64).as_str()),
+        Ok(Receipt::Refused(Reason::Stale))
+    );
+    fs::write(&rel, "go\n").unwrap();
+    assert!(rig.host().wait_for_finished_turn());
+    drop(rig.pass());
+    assert_eq!(rig.host().running_attempt(SEAT), None);
+    assert_eq!(
+        interrupt(&mut rig, "i-late", &attempt),
+        Ok(Receipt::Refused(Reason::Stale))
+    );
+    assert_eq!(
+        interrupt(&mut rig, "i-late", &attempt),
+        Ok(Receipt::Refused(Reason::Stale))
+    );
+    assert!(interrupt(&mut rig, "i-late", "e".repeat(64).as_str()).is_err());
+    assert_eq!(rig.method_count("session/cancel"), 0);
+    assert_eq!(rig.works().len(), 2);
+    assert_eq!(
+        rig.journal_receipt("r-stale"),
+        Some(Receipt::Settled {
+            work: format!("{SESSION}:turn-2")
+        })
+    );
+    assert_usd_close(rig.total_usd(), 4.0);
+}
+
+#[test]
+fn interrupt_stale_and_duplicate_touch_nothing() {
+    for mode in Mode::ALL {
+        check_interrupt_stale(mode);
     }
 }

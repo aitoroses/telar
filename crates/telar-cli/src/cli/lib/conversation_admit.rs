@@ -3,7 +3,7 @@ use super::config::{HostConfig, ProfileConfig};
 use super::conversation_auth::{Binding, Credentials, KeyError, Purpose, generation};
 use super::conversation_host::{Dispatch, Keys, admitted};
 use super::conversation_requests::{
-    Candidate, ConversationRequests, Invalidation, Reason, Receipt, Target, blocked,
+    Aim, Candidate, ConversationRequests, Interrupt, Invalidation, Reason, Receipt, Target, blocked,
 };
 use super::draft::OpenedTrail;
 use super::home::InstallationHome;
@@ -139,6 +139,37 @@ pub(super) fn admit(
         let held = live_seat_hold(tr, home, &sid)?.is_some();
         journal.record((binding, id), &target, text, held.then_some(Reason::Held))
     })
+}
+
+pub(super) fn interrupt(
+    (cfg, home, creds): (&HostConfig, &InstallationHome, &Path),
+    (t, turns): (&mut OpenedTrail, &super::turn_pool::TurnPool),
+    (binding, id): (&Binding, &str),
+    attempt: &str,
+) -> Result<Receipt, String> {
+    let journal = ConversationRequests::for_home(home);
+    journal.admissible(binding, id)?;
+    let _guard = journal.guard(&binding.seat)?;
+    let sid = SeatId::new(binding.seat.as_str()).map_err(|e| format!("STALE_BINDING: {e}"))?;
+    let keys = Keys::At(creds.to_path_buf());
+    let (target, held) = with_trail(t, cfg.spec.cases(), |tr| {
+        let target = match current_target((cfg, home, &keys), tr, binding, Scope::Admit) {
+            Check::Valid(verified) => verified.target,
+            Check::Invalid(r) => return Err(format!("STALE_BINDING: binding not current ({r:?})")),
+            Check::Uncertain(err) => return Err(err),
+            Check::Unchecked => return Err(String::from("STALE_BINDING: cannot verify binding")),
+        };
+        Ok((target, live_seat_hold(tr, home, &sid)?.is_some()))
+    })?;
+    let live = !held && turns.attempt_live(&binding.seat, attempt);
+    let aim = if live { Aim::Running } else { Aim::Gone };
+    match journal.begin_interrupt((binding, id), &target, attempt, aim)? {
+        Interrupt::Stored(receipt) => Ok(receipt),
+        Interrupt::Accepted if turns.interrupt_if_current(&binding.seat, attempt) => {
+            Ok(Receipt::Executing)
+        }
+        Interrupt::Accepted => journal.refuse_control((binding, id)),
+    }
 }
 
 pub(super) fn inspect_for_dispatch(

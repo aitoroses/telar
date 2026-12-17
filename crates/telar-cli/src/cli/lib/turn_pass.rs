@@ -206,7 +206,7 @@ pub(super) fn adopt_collected_turn(
     let (store, seat) = (ctx.trail.engine.store(), ctx.seat.id.as_str());
     let ask = find_seat_ask_since(store, seat, meta.start_seq)?;
     let flag = match cancelled {
-        Some(CancelReason::Attach) => Some("cancelled"),
+        Some(CancelReason::Attach | CancelReason::Interrupt) => Some("cancelled"),
         Some(CancelReason::SeatEnded) if seat_answered_since(ctx, meta.start_seq)? => {
             Some("settled")
         }

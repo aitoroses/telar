@@ -1,3 +1,4 @@
+use super::super::super::conversation_auth::Binding;
 use super::super::super::conversation_requests::ConversationRequests;
 use super::super::super::seat_state::{is_seat_local, read_held};
 use super::super::super::turn_completion::{
@@ -384,6 +385,33 @@ fn apply_turn(cx: &mut Settle<'_>, seat: &str, ready: &Ready) -> Result<(), Seat
     }
 }
 
+fn settle_interrupt_journal(
+    home: &InstallationHome,
+    seat: &str,
+    ready: &Ready,
+    outcome: Option<WorkOutcome>,
+) -> Result<(), SeatPassError> {
+    let Some(i) = &ready.launch.interrupt else {
+        return Ok(());
+    };
+    let outcome = outcome.ok_or_else(|| blocked(seat, "its interrupt has no outcome"))?;
+    hit(seat, "interrupt")?;
+    let binding = Binding {
+        instance: ready.launch.instance.clone(),
+        surface: i.surface.clone(),
+        seat: seat.to_owned(),
+        generation: i.generation.clone(),
+    };
+    ConversationRequests::for_home(home)
+        .settle_control(
+            (&binding, &i.request_id),
+            &i.attempt,
+            (&ready.work.id, outcome),
+        )
+        .map(drop)
+        .map_err(|e| blocked(seat, &e))
+}
+
 fn settle_submit_journal(
     home: &InstallationHome,
     seat: &str,
@@ -444,6 +472,7 @@ pub(super) fn settle(
         }
     })?;
     settle_submit_journal(cx.home, seat, ready, outcome)?;
+    settle_interrupt_journal(cx.home, seat, ready, outcome)?;
     if state.completion_conflict.take().is_some() {
         write_seat_state(cx.home, seat, state)?;
     }

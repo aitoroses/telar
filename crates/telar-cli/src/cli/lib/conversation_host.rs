@@ -1,6 +1,6 @@
 use super::attach::{SessionScope, admit_surface, pick_session_in_scope};
 use super::config::HostConfig;
-use super::conversation_auth::{Credentials, Purpose, generation, nonce_hex};
+use super::conversation_auth::{Credentials, Purpose, generation};
 use super::conversation_endpoint::ConversationEndpoint;
 use super::conversation_history::{NativeHistory, Routes, answer, reinstall};
 use super::conversation_lifecycle::{
@@ -19,7 +19,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use telar_core::protocol::sha256_bytes_hex;
 use telar_core::seat::SeatPhase;
 use telar_core::world::Clock;
 use telar_powers::process::PRIVATE_ENV;
@@ -268,7 +267,6 @@ pub(super) struct ConversationLink {
     reported: Option<String>,
     keyless: Surfaces,
     routes: Routes,
-    nonce: String,
 }
 
 impl ConversationLink {
@@ -282,7 +280,6 @@ impl ConversationLink {
                 Dispatch::ReconcileOnly
             },
             serve,
-            nonce: nonce_hex().unwrap_or_default(),
             ..Self::default()
         };
     }
@@ -314,7 +311,7 @@ impl ConversationLink {
     pub(super) fn refresh(
         &mut self,
         (cfg, home, t): (&HostConfig, &InstallationHome, &OpenedTrail),
-        attempts: &[(String, u64)],
+        attempts: &[(String, String)],
         err: &mut impl Write,
     ) {
         if !self.serve || self.keys == Keys::Off {
@@ -333,10 +330,9 @@ impl ConversationLink {
         }
         let in_flight: BTreeSet<&str> = attempts.iter().map(|(seat, _)| seat.as_str()).collect();
         let mut authority = authority(cfg, home, t, surfaces, &in_flight);
-        let running = attempts.iter().map(|(seat, n)| {
-            let id = sha256_bytes_hex(format!("{}:{seat}:{n}", self.nonce).as_bytes());
-            (seat.as_str(), id)
-        });
+        let running = attempts
+            .iter()
+            .map(|(seat, id)| (seat.as_str(), id.clone()));
         authority.activity = activity((home, t), &authority.seats, &running.collect());
         answer(&self.routes, (cfg, home, t), &authority.seats, &in_flight);
         if let Some(service) = &self.service {

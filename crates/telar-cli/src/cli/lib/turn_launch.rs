@@ -424,6 +424,7 @@ fn dispatch_wake_turn(
             digest: plan.digest.to_owned(),
             rec: Box::new(rec),
         },
+        attempt: String::new(),
     };
     launch_runtime_turn(
         ctx,
@@ -447,7 +448,7 @@ fn dispatch_submit_turn(
     let dispatch = (
         submit.binding.clone(),
         submit.request_id.clone(),
-        submit.launch.clone(),
+        submit.link.clone(),
     );
     let mut worker = make_worker(ctx, profile, state, guard, Some(expected));
     worker.dispatch = Some(dispatch);
@@ -462,6 +463,7 @@ fn dispatch_submit_turn(
         woken: Vec::new(),
         lease: state.lease.clone(),
         origin: TurnOrigin::Submit(Box::new(submit)),
+        attempt: String::new(),
     };
     launch_submit_worker(ctx, state, (meta, worker, launch))
 }
@@ -520,6 +522,7 @@ fn launch_submit_worker(
             binding: s.binding.clone(),
             request_id: s.request_id.clone(),
             launch: s.launch.clone(),
+            link: s.link.clone(),
             session: s.session.clone(),
             witness: s.witness.clone(),
             interrupted_wake: s.interrupted_wake,
@@ -733,6 +736,7 @@ fn claim_submit_locked(
             binding: fresh.candidate.binding,
             request_id: fresh.candidate.id,
             launch: claim.launch,
+            link: claim.link,
             session: fresh.session,
             witness,
             interrupted_wake,
