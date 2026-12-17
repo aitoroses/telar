@@ -24,7 +24,6 @@
   "crates/telar-core/src/case/lib/needs.rs": 1183,
   "crates/telar-core/src/case/lib/table_apply.rs": 1404,
   "crates/telar-core/src/protocol/lib/admit_wire.rs": 1550,
-  "crates/telar-core/src/protocol/lib/schema.rs": 1114,
   "crates/telar-core/tests/formal/explore.rs": 2726,
   "crates/telar-core/tests/suite/checkpoint.rs": 1061,
   "crates/telar-core/tests/suite/slots.rs": 1106,

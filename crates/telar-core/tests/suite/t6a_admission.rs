@@ -5,7 +5,7 @@ mod tests {
         Audience, CasesSpec, ExactJson, FieldProblem, InstallationSpec, JsonPointer, MaxLength,
         NamespacedName, NonEmptyString, ProblemCode, ProtocolName, SchemaName, SpecProblem,
         StateName, StoredInstallationSpec, TypeSchemaKind, ValidatorId, ValidatorRegistry,
-        ValueValidator, parse_exact_json, parse_strict_json, validate_value,
+        ValueValidator, parse_exact_json, parse_strict_json, validate_data_map, validate_value,
     };
 
     const VECTORS_JSON: &str =
@@ -24,6 +24,53 @@ mod tests {
                 )];
             }
             Vec::new()
+        }
+    }
+
+    #[test]
+    fn data_map_fields_report_the_same_problems_as_an_owned_object() {
+        let mut spec = base_spec();
+        spec["schemas"]["message"] = json!({
+            "kind": "struct",
+            "fields": {
+                "text": { "schema": { "kind": "string", "validator": "test.ns/no-bang/1" } },
+                "subject": {
+                    "schema": { "kind": "array", "item": {
+                        "kind": "string", "validator": "test.ns/no-bang/1"
+                    }},
+                    "optional": true
+                },
+                "ready": { "schema": { "kind": "boolean" } }
+            }
+        });
+        let inst = admit(&spec).unwrap();
+        let schemas = inst.cases().schemas();
+        let name = SchemaName::new("message").unwrap();
+        let mut registry = ValidatorRegistry::new();
+        registry.register("test.ns/no-bang/1", Box::new(NoBang));
+        for (raw, paths) in [
+            (r#"{"text":"ok","ready":true}"#, vec![]),
+            (
+                r#"{"text":"!","x/y~z":null}"#,
+                vec!["x~1y~0z", "ready", "text"],
+            ),
+            (
+                r#"{"text":true,"subject":0,"ready":"yes"}"#,
+                vec!["ready", "subject", "text"],
+            ),
+            (
+                r#"{"text":"ok","subject":["ok","!",false],"ready":true}"#,
+                vec!["subject/1", "subject/2"],
+            ),
+        ] {
+            let value = parse_exact_json(raw).unwrap();
+            let expected = validate_value(&schemas[&name], &value, schemas, &registry);
+            assert_eq!(
+                expected.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+                paths
+            );
+            let actual = validate_data_map(&name, value.as_object().unwrap(), schemas, &registry);
+            assert_eq!(actual, expected);
         }
     }
 
