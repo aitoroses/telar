@@ -1,6 +1,6 @@
 #[cfg(test)]
 pub(super) mod crash_seam {
-    use super::super::acp_client::{AcpRunOut, AcpTurnHooks, run_acp_turn};
+    use super::super::acp_client::{AcpRunOut, AcpTurnHooks, OpenAdapter, run_acp_turn};
     use core::mem;
     use serde_json::Value;
     use std::fs;
@@ -129,6 +129,14 @@ pub(super) mod crash_seam {
                 self.gate.hold().unwrap_or_default();
             }
             self.real.on_cancel_sent();
+        }
+
+        fn take_open(&mut self) -> Option<OpenAdapter> {
+            self.real.take_open()
+        }
+
+        fn keep_open(&mut self, open: OpenAdapter) -> Option<OpenAdapter> {
+            Some(open)
         }
     }
 

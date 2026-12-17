@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod deferred_exit_tests {
+pub(in crate::cli::lib) mod deferred_exit_tests {
     use crate::cli::lib::crash_seam_test::crash_seam::{GateAt, GroupGoneGate, set_gate_for};
     use crate::cli::lib::home::InstallationHome;
     use crate::cli::lib::host::{HostSession, ensure_trail_initialized, load_host_state};
@@ -19,13 +19,13 @@ mod deferred_exit_tests {
     use telar_powers::process::{GrantedStdioProcess, ProcessPower, StdioRequest};
     use telar_std::host::{RunnerState, StuckReason, TurnPhase};
 
-    struct SeatLockHold {
+    pub(in crate::cli::lib) struct SeatLockHold {
         release: Option<Sender<()>>,
         handle: Option<JoinHandle<()>>,
     }
 
     impl SeatLockHold {
-        fn acquire(home: &InstallationHome, seat: &str) -> Self {
+        pub(in crate::cli::lib) fn acquire(home: &InstallationHome, seat: &str) -> Self {
             let (locked_tx, locked_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
             let home = home.clone();
@@ -42,7 +42,7 @@ mod deferred_exit_tests {
             }
         }
 
-        fn release(mut self) {
+        pub(in crate::cli::lib) fn release(mut self) {
             drop(self.release.take());
             if let Some(handle) = self.handle.take() {
                 handle.join().unwrap();
@@ -59,7 +59,7 @@ mod deferred_exit_tests {
         }
     }
 
-    struct SeamReset;
+    pub(in crate::cli::lib) struct SeamReset;
 
     impl Drop for SeamReset {
         fn drop(&mut self) {
@@ -67,7 +67,7 @@ mod deferred_exit_tests {
         }
     }
 
-    fn async_session(t: &Team) -> HostSession {
+    pub(in crate::cli::lib) fn async_session(t: &Team) -> HostSession {
         let loaded = load_host_state(&t.dir).unwrap();
         ensure_trail_initialized(&loaded.config, &loaded.plugins, &t.home).unwrap();
         HostSession::from_loaded(t.dir.clone(), loaded, t.home.clone(), None)

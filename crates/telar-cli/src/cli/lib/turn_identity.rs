@@ -872,4 +872,8 @@ mod recovery_r2;
 
 #[cfg(test)]
 #[path = "deferred_exit_test.rs"]
-mod deferred_exit;
+pub(in crate::cli::lib) mod deferred_exit;
+
+#[cfg(test)]
+#[path = "deferred_grant_collect_test.rs"]
+mod deferred_grant_collect;
