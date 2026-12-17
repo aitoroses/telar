@@ -120,27 +120,30 @@ fn search(
 }
 
 fn roots(seed: &SeedTrail) -> impl Iterator<Item = Root> {
-    let entries = seed.trail.entries();
-    entries.iter().enumerate().filter_map(|(i, entry)| {
-        let len = i.saturating_add(1);
-        let next = entries.get(len);
-        if next.is_some_and(|next| next.batch_id == entry.batch_id) {
-            return None;
-        }
-        let now = if next.is_some() {
-            TimestampMs::new(entry.at_ms)
-        } else {
-            seed.now
-        };
-        Some(Root {
-            trail: seed.trail.prefix(len)?,
-            now,
-            batch: entry.batch_id.clone(),
+    let mut following = seed.trail.iter_entries().skip(1);
+    seed.trail
+        .iter_entries()
+        .enumerate()
+        .filter_map(move |(i, entry)| {
+            let len = i.saturating_add(1);
+            let next = following.next();
+            if next.is_some_and(|next| next.batch_id == entry.batch_id) {
+                return None;
+            }
+            let now = if next.is_some() {
+                TimestampMs::new(entry.at_ms)
+            } else {
+                seed.now
+            };
+            Some(Root {
+                trail: seed.trail.prefix(len)?,
+                now,
+                batch: entry.batch_id.clone(),
+            })
         })
-    })
 }
 
-fn chain_key(key: &str, entries: &[StoredEntry]) -> String {
+fn chain_key<'a>(key: &str, entries: impl IntoIterator<Item = &'a StoredEntry>) -> String {
     let field = |value: Option<&str>| value.map_or_else(|| String::from("-"), |v| format!("+{v}"));
     let entry = |e: &StoredEntry| {
         let seq = e.seq.map(|seq| seq.to_string());
@@ -161,7 +164,7 @@ fn chain_key(key: &str, entries: &[StoredEntry]) -> String {
         .join("\0")
     };
     let fold = |key: String, e: &StoredEntry| sha256_hex(&format!("{key}\0{}", entry(e)));
-    entries.iter().fold(key.to_owned(), fold)
+    entries.into_iter().fold(key.to_owned(), fold)
 }
 
 fn world_key(chain: &str, now: TimestampMs) -> String {
@@ -188,10 +191,11 @@ impl World {
 
 impl Search {
     fn start(&mut self, root: Root) {
-        let entries = root.trail.entries();
+        let entries = root.trail.iter_entries();
+        let count = entries.len();
         let (chain, seen) = &self.root_chain;
-        let key = chain_key(chain, entries.get(*seen..).unwrap_or_default());
-        self.root_chain = (key.clone(), entries.len());
+        let key = chain_key(chain, entries.skip(*seen));
+        self.root_chain = (key.clone(), count);
         let world = World::new(root.batch, Vec::new(), 0);
         let chained = self.last_root.take().map(|prev| {
             let refolded = self.seams.refold(&prev, &root.trail, root.now);
@@ -288,8 +292,8 @@ impl Search {
             self.commit(&mut live, &seat, &mut world, base);
         }
         let now = live.clock_mut().now_utc_ms();
-        let known = base.store().entries().len();
-        let fresh = live.store().entries().get(known..).unwrap_or_default();
+        let known = base.store().iter_entries().len();
+        let fresh = live.store().iter_entries().skip(known);
         let chain = chain_key(key, fresh);
         let key = world_key(&chain, now);
         if !self.visited.insert(key.clone()) {

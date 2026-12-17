@@ -1,10 +1,11 @@
 #[cfg(test)]
 mod tests {
+    use core::ptr;
     use serde_json::json;
     use telar_core::case::{CheckOutcome, Engine, replay_from_store};
     use telar_core::protocol::{
-        CasesHash, CheckId, DataMap, InstallationSpec, ProtocolName, ValidatorRegistry,
-        parse_exact_json,
+        CasesHash, CheckId, DataMap, InstallationSpec, JsonInteger, ProtocolName,
+        ValidatorRegistry, parse_exact_json,
     };
     use telar_core::trail::{MemoryTrailStore, Seq, StoreError, TrailStore};
     use telar_core::world::{CheckEvaluator, ManualClock, NoEvaluators, TimestampMs};
@@ -104,6 +105,7 @@ mod tests {
         let store = released().store().clone();
         let before = store.read_all().unwrap();
         let mut prefix = store.prefix(1).unwrap();
+        assert_eq!(prefix.entries(), &before[..1]);
         let sibling = prefix.clone();
         assert_eq!(prefix.read_spec_artifacts(), store.read_spec_artifacts());
         assert_eq!(prefix.read_rules_artifacts(), store.read_rules_artifacts());
@@ -111,9 +113,49 @@ mod tests {
         prefix
             .append_batch(&[before[1].clone().check().unwrap()])
             .unwrap();
+        let first = store.iter_entries().next().unwrap();
+        assert!(ptr::eq(first, prefix.iter_entries().next().unwrap()));
+        assert!(ptr::eq(first, sibling.iter_entries().next().unwrap()));
         assert_eq!(prefix.entries(), &before[..2]);
         assert_eq!(sibling.entries(), &before[..1]);
         assert_eq!(store.entries(), before);
+    }
+
+    #[test]
+    fn appending_to_a_unique_store_refreshes_the_slice_only_on_success() {
+        let before = released().store().read_all().unwrap();
+        let mut store = MemoryTrailStore::default();
+        let first = before[0].clone().check().unwrap();
+        store.append_batch(&[first]).unwrap();
+        assert_eq!(store.entries(), &before[..1]);
+        let second = before[1].clone().check().unwrap();
+        let duplicate = before[1].clone().check().unwrap();
+        let err = store.append_batch(&[second, duplicate]).unwrap_err();
+        assert!(matches!(err, StoreError::Constraint { .. }));
+        assert_eq!(store.read_all().unwrap(), store.entries());
+        assert_eq!(store.entries(), &before[..1]);
+        store
+            .append_batch(&[before[1].clone().check().unwrap()])
+            .unwrap();
+        assert_eq!(store.entries(), &before[..2]);
+    }
+
+    #[test]
+    fn sequence_overflow_does_not_publish_a_partial_batch() {
+        let before = released().store().read_all().unwrap();
+        let mut last = before.last().unwrap().clone();
+        last.id = String::from("boundary");
+        last.seq = JsonInteger::MAX.checked_sub(1);
+        let mut store = MemoryTrailStore::from_parts(Vec::new(), vec![last.clone()]);
+        let batch = before[..2]
+            .iter()
+            .cloned()
+            .map(|row| row.check().unwrap())
+            .collect::<Vec<_>>();
+        let err = store.append_batch(&batch).unwrap_err();
+        assert!(matches!(err, StoreError::Backend { .. }));
+        assert_eq!(store.entries(), &[last]);
+        assert_eq!(store.read_all().unwrap(), store.entries());
     }
 
     #[test]
