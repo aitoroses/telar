@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   bindCase,
   bindMessage,
+  casesHashOf,
   checkGateHappyPath,
   refusalPreservesState,
   scenario,
@@ -37,6 +38,7 @@ import {
   missedAckProtocol,
   withRungLabels,
 } from "../src/std.js";
+import { assertJsonValue } from "../src/values.js";
 import { runScenarioWithTelar } from "./telar-bin.js";
 
 function isJsonArray(value: JsonValue): value is readonly JsonValue[] {
@@ -106,6 +108,34 @@ const judgmentSpec = compile(
     },
   }),
 );
+
+describe("casesHashOf", () => {
+  it("uses the current inline cases and omits only top-level rules and roster", () => {
+    const { roster: _roster, rules: _rules, ...cases } = judgmentSpec;
+    const canonical = canonicalJcs(assertJsonValue(cases, "cases"));
+    const expected = createHash("sha256").update(canonical).digest("hex");
+    expect(casesHashOf(judgmentSpec)).toBe(expected);
+    expect(
+      casesHashOf({
+        ...judgmentSpec,
+        rules: { flag: true },
+        roster: { seating: {}, caps: {}, grants: {} },
+      }),
+    ).toBe(expected);
+    expect(casesHashOf({ ...judgmentSpec, name: "another" })).not.toBe(expected);
+    expect(() => casesHashOf("./spec.json")).toThrow("inline spec");
+  });
+
+  it("matches UTF-8 SHA-256 across padding and block boundaries", () => {
+    for (let i = 0; i < 65; i++) {
+      const name = "é漢🙂" + "a".repeat(i);
+      const spec = { ...judgmentSpec, name };
+      const { roster: _roster, rules: _rules, ...cases } = spec;
+      const canonical = canonicalJcs(assertJsonValue(cases, "cases"));
+      expect(casesHashOf(spec)).toBe(createHash("sha256").update(canonical).digest("hex"));
+    }
+  });
+});
 
 const RELEASE_INPUT = { head: "4f2a9c1" } as const;
 const RELEASE_INPUT_HASH = createHash("sha256")

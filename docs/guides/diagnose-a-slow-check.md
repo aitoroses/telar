@@ -99,6 +99,19 @@ Pick the smallest unit whose inputs stay constant. Three examples show where to 
   counts bytes on append. After transfer, reduction can release individual blocks.
   Compare retained bytes at each boundary as well as the final history.
 
+For a slow scenario generator, time the first yield of each pack separately.
+A generator may build the whole pack before returning one item. Separate
+that work from converting the result to JSON and decoding it in Rust.
+
+When expected rows need the cases version, call
+[`casesHashOf`](../reference/scenario.md#caseshashof) on the inline spec.
+The [SDK](../../packages/telar/src/scenario/cases-hash.ts) sorts the keys
+and generates canonical text. The [embedded runtime](../../crates/telar-js/src/plugin/lib/digest.rs)
+hashes up to 1 MiB of UTF-8 per call. Larger inputs and hosts without that
+helper use the portable implementation. Keep both paths in agreement with
+the engine. If a pack reuses a spec object, its contents can still change
+between yields. Caching by object identity can silently reuse an old version.
+
 ### When the Linux release spends seconds in the kernel
 
 Compare the same installation with two release builds for the same target.
