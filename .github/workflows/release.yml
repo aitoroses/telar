@@ -143,7 +143,9 @@ jobs:
             exit 1
           fi
           status=0
-          timeout --kill-after=10s "${rem}s" cargo build --locked -p telar-cli || status=$?
+          # Keep the engine optimized for scenarios and compile the CLI at normal dev speed.
+          timeout --kill-after=10s "${rem}s" cargo build --locked -p telar-cli \
+            --config 'profile.dev.package.telar-cli.opt-level=0' || status=$?
           if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
             msg="check-guild: timed out after ${rem}s during slow step \"build telar\""
             echo "$msg" >&2
