@@ -118,7 +118,6 @@ pub(super) struct AdmittedConfig {
     pub(super) module: VerifiedModule,
     pub(super) declaration: StdioFrame,
     pub(super) transport: Option<JsTransport>,
-    pub(super) raw_spec: Value,
     pub(super) spec: InstallationSpec,
     pub(super) lock: String,
     loaded_imports: Vec<LoadedImport>,
@@ -187,13 +186,7 @@ fn write_cached_host_admit(
     }
 }
 
-type AdmittedRuntime = (
-    Namespace,
-    StdioFrame,
-    Option<JsTransport>,
-    Value,
-    InstallationSpec,
-);
+type AdmittedRuntime = (Namespace, StdioFrame, Option<JsTransport>, InstallationSpec);
 
 fn admit_runtime_with_cache(
     (source, text, module): (&str, &str, &VerifiedModule),
@@ -206,7 +199,7 @@ fn admit_runtime_with_cache(
         && require_named_export(source, text, declared.as_str()).is_ok()
         && let Ok(spec) = admit_spec(&raw_spec)
     {
-        return Ok((declared, declaration, None, raw_spec, spec));
+        return Ok((declared, declaration, None, spec));
     }
     let mut transport =
         JsTransport::open(module, CallDeadline::default_call()).map_err(|err| err.to_string())?;
@@ -220,7 +213,7 @@ fn admit_runtime_with_cache(
     let spec = admit_spec(&raw_spec)?;
     admit_world(&mut transport, config, &spec).map_err(ConfigFailure::Refused)?;
     write_cached_host_admit(&key, &declaration, &raw_spec, cache);
-    Ok((declared, declaration, Some(transport), raw_spec, spec))
+    Ok((declared, declaration, Some(transport), spec))
 }
 
 fn admit_world(
@@ -268,7 +261,7 @@ pub(super) fn admitted_config_with(
     let name = config_name(&config)?;
     let disk_budget_bytes = validate_disk_budget(&config)?;
     validate_shared_caches(&config)?;
-    let (declared, declaration, transport, raw_spec, spec) =
+    let (declared, declaration, transport, spec) =
         admit_runtime_with_cache((&source, text, &module), &config, cache)?;
     refuse_disposable_caches(&config, &spec)?;
     Ok(AdmittedConfig {
@@ -280,7 +273,6 @@ pub(super) fn admitted_config_with(
         module,
         declaration,
         transport,
-        raw_spec,
         spec,
         lock,
         loaded_imports,
