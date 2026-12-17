@@ -7,7 +7,7 @@ pub use self::lib::{
     PeerRead, PeerWrite, Pending, Reservations, Reserve, ReservedPath, RetireError, RetireScope,
     RetireSelection, RetireTarget, StatementAudit, UnixEndpoint, UnixPeer, WatchChange,
     fresh_nonce, list_private_names, read_durable_private, read_private, remove_private,
-    replace_private,
+    replace_private, watch_publication,
 };
 #[cfg(any(test, feature = "fixture"))]
 pub use self::lib::{DurableFault, DurablePoint};

@@ -267,7 +267,7 @@ export class LineScanner {
           this.strPendingRawHi < 0 &&
           this.strHighSurr < 0
         ) {
-          const next = this.feedAsciiString(piece, i, allow);
+          const next = this.feedPlainString(piece, i, allow);
           if (next < 0) {
             this.failed = true;
             return false;
@@ -289,28 +289,38 @@ export class LineScanner {
     }
   }
 
-  private feedAsciiString(piece: string, start: number, allow: HashAllowance): number {
+  private feedPlainString(piece: string, start: number, allow: HashAllowance): number {
     let end = start;
     while (end < piece.length) {
       const c = piece.charCodeAt(end);
       if (c < 0x20 || c >= 0x80 || c === 0x22 || c === 0x5c) break;
       end += 1;
     }
+    if (this.strMode === StrMode.Body) {
+      const truncated = end - start > allow.remaining;
+      if (truncated) end = start + allow.remaining;
+      let bytes = end - start;
+      while (end < piece.length && bytes < allow.remaining) {
+        const c = piece.charCodeAt(end);
+        if (c < 0x80 || (c >= 0xd800 && c <= 0xdfff)) break;
+        const width = c < 0x800 ? 2 : 3;
+        if (bytes + width > allow.remaining) break;
+        bytes += width;
+        end += 1;
+      }
+      digestRange(this.bodyDigest, piece, start, end);
+      this.bodyDecoded += bytes;
+      this.bodyEscaped += bytes;
+      this.bytePos += bytes;
+      allow.remaining -= bytes;
+      allow.used += bytes;
+      return truncated ? -1 : end;
+    }
     const n = end - start;
     if (n === 0) return start;
     if (this.strMode === StrMode.Skip) {
       this.bytePos += n;
       return end;
-    }
-    if (this.strMode === StrMode.Body) {
-      const take = n <= allow.remaining ? n : allow.remaining;
-      digestRange(this.bodyDigest, piece, start, start + take);
-      allow.remaining -= take;
-      allow.used += take;
-      this.bodyDecoded += take;
-      this.bodyEscaped += take;
-      this.bytePos += take;
-      return take < n ? -1 : end;
     }
     if (this.strMode === StrMode.MatchExact) {
       if (this.strTargetMatch) {

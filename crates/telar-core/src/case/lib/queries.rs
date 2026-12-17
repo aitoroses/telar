@@ -11,10 +11,10 @@ use super::needs::{
     child_matches_need, children_need_met, parent_awaits_child, parent_need_met, slot_met,
 };
 use super::replacement::awaits_open_replacement;
-use super::steps::step_bound_blocked;
 use super::table_apply::{
     any_need_already_met, awaited_checks_for_record, std_computed_unless_ruled_out,
 };
+use super::wait_steps::WaitQuery;
 use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, Seams};
 use crate::protocol::{
     AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, ExactJson, FactId, MessageKindName,
@@ -537,14 +537,8 @@ fn child_can_move(
     if open_children.is_empty() {
         return false;
     }
-    proto
-        .steps
-        .iter()
-        .filter(|s| {
-            s.from == rec.snapshot.state
-                && !step_bound_blocked(rec, s)
-                && !step_open_child_blocked(tables, (&rec.snapshot.id, s), validators)
-        })
+    WaitQuery::Children
+        .steps(tables, proto, rec, validators)
         .any(|step| {
             let seams: Seams<'_> = (validators, &mut *evaluators);
             let Some(computed) = std_computed_unless_ruled_out(seams, spec, rec, step) else {
@@ -568,14 +562,8 @@ fn cases_can_move(
     rec: &CaseRecord,
     (validators, evaluators): Seams<'_>,
 ) -> bool {
-    proto
-        .steps
-        .iter()
-        .filter(|s| {
-            s.from == rec.snapshot.state
-                && !step_bound_blocked(rec, s)
-                && !step_open_child_blocked(tables, (&rec.snapshot.id, s), validators)
-        })
+    WaitQuery::Cases
+        .steps(tables, proto, rec, validators)
         .any(|step| {
             let seams: Seams<'_> = (validators, &mut *evaluators);
             let Some(computed) = std_computed_unless_ruled_out(seams, spec, rec, step) else {

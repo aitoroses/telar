@@ -3,8 +3,8 @@ mod tests {
     use serde_json::{Value, json};
     use std::{ptr, sync::Barrier, thread};
     use telar_scenario::loader::{
-        LoadedScenario, ScenarioInput, SpecAdmissionCache, load_scenario_from_str,
-        load_scenario_from_value_cached,
+        LoadedScenario, ScenarioInput, SpecAdmissionCache, load_pack_scenario,
+        load_scenario_from_str, load_scenario_from_value_cached,
     };
 
     const SPEC: &str = include_str!("../../../../docs/design/examples/t2-gated-check.spec.json");
@@ -197,6 +197,36 @@ mod tests {
         let errs = load_scenario_from_str(&shape_and_semantic.to_string(), None, "").unwrap_err();
         let paths: Vec<&str> = errs.iter().map(|i| i.path.as_str()).collect();
         assert_eq!(paths, vec!["spec.profile"]);
+    }
+
+    #[test]
+    fn pack_uses_the_admitted_installation_and_validates_each_scenario() {
+        let config = json!({"name":"example"});
+        let mut original = gated();
+        original["config"] = config.clone();
+        let admitted = load(&original.to_string());
+        let load_pack = |value: &Value| {
+            load_pack_scenario(value.as_object().unwrap().clone(), &admitted.spec, &config)
+        };
+        let mut pack = original.clone();
+        pack["spec"] = json!("foreign.spec.json");
+        pack["config"] = json!({"name":"foreign"});
+        let loaded = load_pack(&pack).unwrap();
+        assert!(ptr::eq(
+            admitted.spec.cases().protocols(),
+            loaded.spec.cases().protocols()
+        ));
+        assert_eq!(loaded.config, admitted.config);
+        assert_eq!(loaded.steps, admitted.steps);
+        for (field, invalid) in [
+            ("title", json!(false)),
+            ("steps", json!([{"input":{"kind":"unknown"}}])),
+        ] {
+            let mut bad = original.clone();
+            bad[field] = invalid;
+            let expected = load_scenario_from_str(&bad.to_string(), None, "").unwrap_err();
+            assert_eq!(load_pack(&bad).unwrap_err(), expected);
+        }
     }
 
     #[test]

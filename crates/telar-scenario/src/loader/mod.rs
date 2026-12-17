@@ -6,5 +6,6 @@ pub use self::lib::{
     ProcessStub, ResultExpect, RoleDebts, ScenarioInput, ScenarioSeatBinding, ScenarioStep,
     ScenarioWaitTarget, ScenarioWorld, ScriptedSeatReply, SeatDebtExpect, SpecAdmissionCache,
     StepBind, StepExpect, TrailExpect, TrailScope, UnsupportedNotice, ValidationIssue, ViewExpect,
-    WorldExpect, load_scenario, load_scenario_from_str, load_scenario_from_value_cached,
+    WorldExpect, load_pack_scenario, load_scenario, load_scenario_from_str,
+    load_scenario_from_value_cached,
 };

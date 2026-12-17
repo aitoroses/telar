@@ -70,7 +70,7 @@ normal = [
 dev = ["proptest", "serde_json", "telar-scratch", "trybuild"]
 
 [workspace.metadata.dependencies.telar-powers]
-normal = ["notify", "rusqlite", "rustix", "signal-hook", "telar-core", "tempfile", "thiserror", "ureq"]
+normal = ["kqueue", "notify", "rusqlite", "rustix", "signal-hook", "telar-core", "tempfile", "thiserror", "ureq"]
 dev = ["telar-scratch", "trybuild"]
 
 [workspace.metadata.dependencies.telar-js]

@@ -36,6 +36,7 @@ mod restage;
 mod rule_version;
 mod steps;
 mod table_apply;
+mod wait_steps;
 mod wait_withdraw;
 
 pub use self::admission::{Admission, Candidate};

@@ -117,13 +117,31 @@ impl SpecAdmissionCache {
     }
 }
 
+const ADMITTED_SPEC_PATH: &str = "cached.json";
+
+pub fn load_pack_scenario(
+    mut scenario: serde_json::Map<String, Value>,
+    spec: &InstallationSpec,
+    config: &Value,
+) -> Result<LoadedScenario, Vec<ValidationIssue>> {
+    scenario.insert(
+        String::from("spec"),
+        Value::String(String::from(ADMITTED_SPEC_PATH)),
+    );
+    scenario.insert(String::from("config"), config.clone());
+    let value = ExactJson::from_value(&Value::Object(scenario))
+        .map_err(|e| err_one(e.path(), e.detail()))?;
+    validate_scenario_shape(&value)?;
+    finish_loaded_scenario(&value, Some(spec.clone()), (None, ""), None, Vec::new())
+}
+
 fn validate_with_cached_spec(
     obj: &BTreeMap<String, ExactJson>,
 ) -> Result<(), Vec<ValidationIssue>> {
     let mut shallow = BTreeMap::new();
     for (k, v) in obj {
         let entry = if k == "spec" {
-            ExactJson::String(String::from("cached.json"))
+            ExactJson::String(String::from(ADMITTED_SPEC_PATH))
         } else {
             v.clone()
         };
@@ -177,7 +195,7 @@ fn exact_without_inline_spec(
     let mut out = BTreeMap::new();
     for (k, v) in obj {
         let exact = if k == "spec" {
-            ExactJson::String(String::from("cached.json"))
+            ExactJson::String(String::from(ADMITTED_SPEC_PATH))
         } else {
             ExactJson::from_value(v).map_err(|e| err_one(&join_prefix(k, e.path()), e.detail()))?
         };

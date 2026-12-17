@@ -4,7 +4,7 @@ use super::computed::{
     CaseEvaluator, CaseSeams, Selector, eval_std_computed, select_step, verify_check_method,
 };
 use super::delivery::{apply_delivery_fact, apply_hook_observed};
-use super::effects::{ChildOpenPolicy, PendingEffect, step_open_child_blocked};
+use super::effects::{ChildOpenPolicy, PendingEffect};
 use super::moves::apply_case_moved;
 use super::needs::{
     NeedInputs, PeerEval, UsedNeeds, cases_awaiting, cases_awaiting_slot, children_awaiting_parent,
@@ -13,7 +13,8 @@ use super::needs::{
 use super::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
 use super::reply::{apply_seat_input, check_seat_input};
 use super::rule_version::RuleVersion;
-use super::steps::{apply_step_taken_t5a, step_bound_blocked};
+use super::steps::apply_step_taken_t5a;
+use super::wait_steps::WaitQuery;
 use super::wait_withdraw::{
     apply_case_withdrawn, apply_wait_cleared, apply_wait_recorded, queue_settled_waits,
 };
@@ -1082,11 +1083,7 @@ pub(super) fn awaited_checks_for_record(
     }
     let mut seen: BTreeSet<(CheckId, ExactCheckArgs)> = BTreeSet::new();
     let mut out = Vec::new();
-    for step in proto.steps.iter().filter(|s| {
-        s.from == rec.snapshot.state
-            && !step_bound_blocked(rec, s)
-            && !step_open_child_blocked((artifacts, table), (&rec.snapshot.id, s), validators)
-    }) {
+    for step in WaitQuery::Checks(spec).steps((artifacts, table), proto, rec, validators) {
         let seams: Seams<'_> = (validators, &mut *evaluators);
         let Some(computed) = std_computed_unless_ruled_out(seams, spec, rec, step) else {
             continue;

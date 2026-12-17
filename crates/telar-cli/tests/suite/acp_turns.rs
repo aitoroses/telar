@@ -7,7 +7,7 @@ mod tests {
     };
     use crate::acp_stalls::tests::spawn_host;
     use crate::host_runners::tests::World;
-    use crate::support::wait_for_trail;
+    use crate::support::wait_on_pass;
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -301,12 +301,12 @@ mod tests {
         let (review, _) = t.review_hold.accept().unwrap();
         release(review);
 
-        wait_for_trail(w, |w| case_works(w, "c-000002").len() == 4);
+        wait_on_pass(w, || (case_works(w, "c-000002").len() == 4).then_some(()));
         assert!(passes_completed(w) >= passes_at_build_start + 3);
         assert_eq!(case_works(w, "c-000001"), Vec::<Value>::new());
 
         release(build);
-        wait_for_trail(w, |w| case_works(w, "c-000001").len() == 1);
+        wait_on_pass(w, || (case_works(w, "c-000001").len() == 1).then_some(()));
         let works = case_works(w, "c-000001");
         assert_eq!(works[0]["outcome"], json!("done"));
         assert_eq!(prompt_count(&w.dir.join("build.jsonl")), 1);

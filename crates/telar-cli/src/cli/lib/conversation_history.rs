@@ -526,12 +526,13 @@ impl NativeHistory {
             return Err(Paged::Unavailable);
         }
         let touched = self.tick();
+        let prior = self.streams.get(&stream_key(binding));
         let s = Stream::begin_open(
             (owner, binding.seat.clone()),
             route,
             (inst.0, touched),
             (epoch, request.clone()),
-            (self.stages.clone(), self.watch_mode),
+            (self.stages.clone(), self.watch_mode, prior),
         )
         .ok_or(Paged::Unavailable)?;
         Ok((s, inst))
