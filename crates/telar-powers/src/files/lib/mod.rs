@@ -40,7 +40,7 @@ pub use self::socket::{
     fresh_nonce, read_private,
 };
 use self::wal_snapshot::open_guarded_ro_snapshot_connection;
-pub use self::watch::{FileDirty, FileWatcher, WatchChange};
+pub use self::watch::{FileDirty, FileWatcher, WatchChange, watch_publication};
 
 const SQLITE_SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
 const EXECUTABLE_MODE: u32 = 0o755;
