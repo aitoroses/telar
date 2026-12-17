@@ -10,7 +10,10 @@ use super::super::{
     has_delivered_stuck_notice, host_lease, mark_runner_episode_notified, record_report,
     report_seat_failure, runner_notice_key, slice, write_seat_state,
 };
-use super::{Held, SeatHistory, conflict, is_wrapper, recovery_gate};
+use super::{
+    DEFERRED_MARK, Held, SeatHistory, checked_slot, conflict, deferred_mismatch, is_wrapper,
+    recovery_gate,
+};
 use telar_core::case::CasePhase;
 use telar_core::trail::{Work, WorkOutcome};
 use telar_std::host::{ActiveLease, StuckTarget, TurnRecord};
@@ -116,6 +119,23 @@ fn failure_unchanged(home: &InstallationHome, seat: &str, ready: &Ready) -> Resu
     Ok(held.is_some_and(|h| same_failure(h, &failure.error)) || held == failure.prior.as_ref())
 }
 
+fn deferred_still_blocked(
+    home: &InstallationHome,
+    seat: &str,
+    (state, ready): (&SeatRunnerState, &Ready),
+) -> Result<Option<String>, SeatPassError> {
+    if !state
+        .completion_conflict
+        .as_deref()
+        .is_some_and(|c| c.contains(DEFERRED_MARK))
+    {
+        return Ok(None);
+    }
+    let slot = checked_slot(home, seat).map_err(SeatPassError::Runner)?;
+    deferred_mismatch(home, seat, (state, ready, slot.as_ref()), None)
+        .map_err(|e| blocked(seat, &e))
+}
+
 fn preflight(
     home: &InstallationHome,
     seat: &str,
@@ -125,7 +145,10 @@ fn preflight(
     let n = launch.ordinal;
     let saved = state.profile_sessions.get(&launch.profile);
     let grant = (state.lease.as_ref(), launch.grant.as_ref());
-    let detail = if count != n && count.checked_add(1) != Some(n) {
+    let deferred = deferred_still_blocked(home, seat, (state, ready))?;
+    let detail = if let Some(found) = deferred {
+        found
+    } else if count != n && count.checked_add(1) != Some(n) {
         format!("the seat counts {count} but its staged turn is {n}")
     } else if !staged_turn(home, seat, ready).map_err(|e| blocked(seat, &e))? {
         String::from("its turn record is neither its launch nor its staged result")

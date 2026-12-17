@@ -279,5 +279,18 @@ mod deferred_exit_tests {
         ));
         assert_eq!(recorded(&t).charges.len(), 0);
         assert_eq!(seat_prompts(&t, SEAT), 1);
+        let lease = blocked.lease.clone();
+        let conflict = blocked.completion_conflict;
+        let after = passes(&t, &[T0 + 10_000, T0 + 20_000]);
+        assert!(after.contains("COMPLETION_CONFLICT"), "{after}");
+        let kept = t.home.read_seat_state(SEAT).unwrap();
+        assert_eq!(kept.completion_conflict, conflict);
+        assert_eq!(kept.lease, lease);
+        assert!(matches!(
+            load(&t.home, SEAT).unwrap(),
+            Some(Staged::Ready(_))
+        ));
+        assert_eq!(recorded(&t).charges.len(), 0);
+        assert_eq!(seat_prompts(&t, SEAT), 1);
     }
 }

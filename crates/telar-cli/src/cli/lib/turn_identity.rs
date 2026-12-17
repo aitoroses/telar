@@ -644,24 +644,22 @@ fn block_deferred(
     SeatPassError::Runner(err)
 }
 
-fn check_deferred_match(
+pub(super) const DEFERRED_MARK: &str = "[deferred exit]";
+
+pub(super) fn deferred_mismatch(
     home: &InstallationHome,
     seat: &str,
-    (durable, ready, slot): (&mut SeatRunnerState, &Ready, Option<&TurnRecord>),
-    expected_pgid: u32,
-) -> Result<(), SeatPassError> {
-    if let Some(existing) = durable.completion_conflict.clone() {
-        return Err(SeatPassError::Runner(existing));
-    }
+    (durable, ready, slot): (&SeatRunnerState, &Ready, Option<&TurnRecord>),
+    expected_pgid: Option<u32>,
+) -> Result<Option<String>, String> {
     let launch = &ready.launch;
-    let slot_ok = deferred_slot_matches(home, seat, ready, slot)
-        .map_err(|e| block_deferred(home, seat, durable, conflict(seat, &e)))?;
+    let slot_ok = deferred_slot_matches(home, seat, ready, slot)?;
     let saved_session = durable.profile_sessions.get(&launch.profile);
     let detail = if durable.last_state != RunnerState::Working {
         String::from("its seat state is not working for the deferred exit")
-    } else if durable.active_pgid != Some(expected_pgid) {
+    } else if expected_pgid.is_some_and(|p| durable.active_pgid != Some(p)) {
         format!(
-            "its active group {:?} does not match deferred exit {expected_pgid}",
+            "its active group {:?} does not match the deferred exit",
             durable.active_pgid
         )
     } else if durable.completed_turns.checked_add(1) != Some(launch.ordinal) {
@@ -676,9 +674,25 @@ fn check_deferred_match(
     } else if !same_grant(durable.lease.as_ref(), launch.grant.as_ref()) {
         String::from("its lease does not match the deferred exit launch")
     } else {
-        return Ok(());
+        return Ok(None);
     };
-    Err(block_deferred(home, seat, durable, conflict(seat, &detail)))
+    Ok(Some(format!("{detail} {DEFERRED_MARK}")))
+}
+
+fn check_deferred_match(
+    home: &InstallationHome,
+    seat: &str,
+    (durable, ready, slot): (&mut SeatRunnerState, &Ready, Option<&TurnRecord>),
+    expected_pgid: u32,
+) -> Result<(), SeatPassError> {
+    if let Some(existing) = durable.completion_conflict.clone() {
+        return Err(SeatPassError::Runner(existing));
+    }
+    let found = deferred_mismatch(home, seat, (durable, ready, slot), Some(expected_pgid))
+        .map_err(|e| block_deferred(home, seat, durable, conflict(seat, &e)))?;
+    found.map_or(Ok(()), |detail| {
+        Err(block_deferred(home, seat, durable, conflict(seat, &detail)))
+    })
 }
 
 enum DeferredExit {
