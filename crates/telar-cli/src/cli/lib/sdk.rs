@@ -1,5 +1,6 @@
 use super::release::{CachePolicy, telar_cache};
 use super::typescript::strip_types;
+use core::iter;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use telar_core::protocol::sha256_hex;
@@ -320,6 +321,11 @@ pub(super) fn sdk_js_modules_with(policy: CachePolicy) -> Result<&'static [Modul
         .map_err(Clone::clone)
 }
 
+pub(super) fn sdk_fingerprint() -> &'static str {
+    static KEY: OnceLock<String> = OnceLock::new();
+    KEY.get_or_init(sdk_cache_key)
+}
+
 fn sdk_cache_key() -> String {
     let mut inputs = String::from(env!("CARGO_PKG_VERSION"));
     for (specifier, entry) in SDK_ENTRYPOINTS {
@@ -332,8 +338,8 @@ fn sdk_cache_key() -> String {
 }
 
 fn load_or_build_sdk_js_modules(policy: CachePolicy) -> Result<Vec<ModuleSource>, String> {
-    let key = sdk_cache_key();
-    if let Ok((cache, entry)) = telar_cache(&["sdk-js", &key])
+    let key = sdk_fingerprint();
+    if let Ok((cache, entry)) = telar_cache(&["sdk-js", key])
         && let Ok(raw) = cache.read_to_string(&entry)
         && let Ok(cached) = serde_json::from_str::<Vec<CachedModule>>(&raw)
     {
@@ -347,7 +353,7 @@ fn load_or_build_sdk_js_modules(policy: CachePolicy) -> Result<Vec<ModuleSource>
     }
     let built = build_sdk_js_modules()?;
     if policy == CachePolicy::ReadWrite
-        && let Ok((cache, entry)) = telar_cache(&["sdk-js", &key])
+        && let Ok((cache, entry)) = telar_cache(&["sdk-js", key])
     {
         let payload: Vec<CachedModule> = built
             .iter()
@@ -393,19 +399,20 @@ pub(super) struct PathMapping {
     pub target: String,
 }
 
-pub(super) fn add_sdk_types(
-    files: &mut Vec<(String, String)>,
-    path_mappings: &mut Vec<PathMapping>,
-) {
-    for (rel, source) in SDK_FILES {
-        files.push((format!("/telar-sdk/{rel}"), (*source).to_owned()));
-    }
-    for (specifier, entry) in SDK_ENTRYPOINTS {
-        path_mappings.push(PathMapping {
+pub(super) fn with_sdk_types(entry: (String, String)) -> impl Iterator<Item = (String, String)> {
+    let sdk = SDK_FILES
+        .iter()
+        .map(|(rel, source)| (format!("/telar-sdk/{rel}"), (*source).to_owned()));
+    iter::once(entry).chain(sdk)
+}
+
+pub(super) fn sdk_type_paths() -> impl Iterator<Item = PathMapping> {
+    SDK_ENTRYPOINTS
+        .iter()
+        .map(|(specifier, entry)| PathMapping {
             specifier: (*specifier).to_owned(),
             target: format!("/telar-sdk/{entry}"),
-        });
-    }
+        })
 }
 
 pub(super) const TYPES_DIR: &str = ".telar/types";

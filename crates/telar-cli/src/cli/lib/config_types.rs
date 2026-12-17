@@ -1,6 +1,8 @@
 use super::config_modules::CollectedModule;
 use super::release::{CachePolicy, GitHubRelease, telar_cache};
-use super::sdk::{PathMapping, TYPES_DIR, add_sdk_types, materialize_sdk_types};
+use super::sdk::{
+    PathMapping, TYPES_DIR, materialize_sdk_types, sdk_fingerprint, sdk_type_paths, with_sdk_types,
+};
 use super::typescript::{TS_CONFIG, TSRS_VERSION, check_types};
 use super::{grant_for_path, normalize_lexical};
 use core::str;
@@ -38,9 +40,8 @@ pub(super) fn check_config_types(
     collected: &BTreeMap<String, CollectedModule>,
     cache_policy: CachePolicy,
 ) -> Result<(), String> {
-    let mut files = vec![(String::from("/team/telar.config.ts"), text.to_owned())];
-    let mut path_mappings = Vec::new();
-    add_sdk_types(&mut files, &mut path_mappings);
+    let mut files = Vec::new();
+    let mut path_mappings: Vec<_> = sdk_type_paths().collect();
     for (source, module) in collected {
         if let Some(release) = GitHubRelease::parse(source)? {
             let (types, _) = release.declarations_with(cache_policy)?;
@@ -55,13 +56,14 @@ pub(super) fn check_config_types(
         }
     }
     let ts_config = add_types_paths(&path_mappings)?;
-    let passed = telar_cache(&["types-passed", &types_key(&files, &ts_config)]).ok();
+    let passed = telar_cache(&["types-passed", &types_key(text, &files, &ts_config)]).ok();
     if let Some((cache, marker)) = &passed
         && cache.probe_exists(marker).unwrap_or(false)
     {
         return Ok(());
     }
-    check_types(files, ts_config)?;
+    let config = (String::from("/team/telar.config.ts"), text.to_owned());
+    check_types(with_sdk_types(config).chain(files), ts_config)?;
     if cache_policy == CachePolicy::ReadWrite
         && let Some((cache, marker)) = &passed
     {
@@ -74,8 +76,8 @@ pub(super) fn check_config_types(
     Ok(())
 }
 
-fn types_key(files: &[(String, String)], ts_config: &str) -> String {
-    let mut inputs = format!("{}\0{TSRS_VERSION}", env!("CARGO_PKG_VERSION"));
+fn types_key(text: &str, files: &[(String, String)], ts_config: &str) -> String {
+    let mut inputs = format!("{}\0{TSRS_VERSION}\0{text}", sdk_fingerprint());
     for (path, text) in files {
         inputs.extend(["\0", path, "\0", text]);
     }
@@ -133,6 +135,22 @@ mod tests {
     use super::*;
     use std::fs;
     use telar_scratch::scratch;
+
+    #[test]
+    fn type_check_key_tracks_each_project_input() {
+        let key = |config: &str, path: &str, declaration: &str, options: &str| {
+            types_key(
+                config,
+                &[(path.to_owned(), declaration.to_owned())],
+                options,
+            )
+        };
+        let base = key("team", "a.d.mts", "string", "strict");
+        assert_ne!(base, key("other", "a.d.mts", "string", "strict"));
+        assert_ne!(base, key("team", "b.d.mts", "string", "strict"));
+        assert_ne!(base, key("team", "a.d.mts", "number", "strict"));
+        assert_ne!(base, key("team", "a.d.mts", "string", "loose"));
+    }
 
     #[test]
     fn local_declarations_omit_js_body_from_typecheck_inputs() {
