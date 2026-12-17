@@ -258,7 +258,7 @@ interface CompileCtx {
   readonly roleNames: Set<string>;
   readonly classNames: Set<string>;
   readonly protocolNames: Set<string>;
-  readonly visitedContracts: Set<string>;
+  readonly loweredContracts: Set<AnyContract>;
 }
 
 function registerSchema(ctx: CompileCtx, name: string, schema: TypeSchema, path: string): void {
@@ -414,14 +414,11 @@ function lowerStructType(ctx: CompileCtx, s: AnyStructType, path: string): TypeS
 
 function lowerContract(ctx: CompileCtx, c: AnyContract, path: string): string {
   checkId(c.name, `${path}.name`);
-  if (!ctx.visitedContracts.has(c.name)) {
-    ctx.visitedContracts.add(c.name);
-    const lowered = lowerTypeDef(ctx, c.schema, `schemas.${c.name}`);
-    registerSchema(ctx, c.name, lowered, `schemas.${c.name}`);
-  } else {
-    const lowered = lowerTypeDef(ctx, c.schema, `schemas.${c.name}`);
-    registerSchema(ctx, c.name, lowered, `schemas.${c.name}`);
-  }
+  if (ctx.loweredContracts.has(c)) return c.name;
+  const schemaPath = `schemas.${c.name}`;
+  const lowered = lowerTypeDef(ctx, c.schema, schemaPath);
+  registerSchema(ctx, c.name, lowered, schemaPath);
+  ctx.loweredContracts.add(c);
   return c.name;
 }
 
@@ -2035,7 +2032,7 @@ export function compile(inst: Installation): TelarSpecV1 {
     roleNames,
     classNames,
     protocolNames,
-    visitedContracts: new Set<string>(),
+    loweredContracts: new Set<AnyContract>(),
   };
 
   const classes: Record<string, ClassDecl> = {};
