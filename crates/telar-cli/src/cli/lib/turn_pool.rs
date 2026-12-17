@@ -2,12 +2,14 @@
 use super::acp_client::run_acp_turn as drive_runtime_turn;
 use super::acp_client::{AcpRunOut, AcpTurnHooks, OpenAdapter};
 use super::config::{ProfileConfig, SeatingConfig};
+use super::conversation_auth::Binding;
+use super::conversation_echo::EchoWitness;
 #[cfg(test)]
 use super::crash_seam_test::crash_seam::drive_with_crash_plan as drive_runtime_turn;
 use super::home::InstallationHome;
 use super::host::HostMode;
 use super::host_runner::{ActiveSeatInfo, TurnGuard};
-use super::seat_state::{is_seat_local, write_seat_state, write_seat_state_while};
+use super::seat_state::{is_seat_busy, is_seat_local, write_seat_state, write_seat_state_while};
 #[cfg(test)]
 use super::turn_pool_test::write_gate::stall_write;
 use core::mem;
@@ -18,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+type FinishNotify = Arc<Mutex<Option<Sender<()>>>>;
 use std::thread::{self, JoinHandle};
 use telar_core::case::Engine;
 use telar_core::protocol::CaseId;
@@ -48,6 +51,24 @@ pub(super) struct WorkerTurn {
     pub state: SeatRunnerState,
     pub live: bool,
     pub guard: Option<TurnGuard>,
+    pub expected_session: Option<String>,
+}
+
+pub(super) struct SubmitMeta {
+    pub binding: Binding,
+    pub request_id: String,
+    pub launch: String,
+    pub session: String,
+    pub witness: Option<EchoWitness>,
+    pub interrupted_wake: bool,
+}
+
+pub(super) enum TurnOrigin {
+    Wake {
+        digest: String,
+        rec: Box<TurnRecord>,
+    },
+    Submit(Box<SubmitMeta>),
 }
 
 pub(super) struct TurnMeta {
@@ -55,13 +76,12 @@ pub(super) struct TurnMeta {
     pub profile: ProfileConfig,
     pub attempted: BTreeSet<String>,
     pub prev: Option<TurnRecord>,
-    pub digest: String,
     pub sref: Option<String>,
     pub turns_before: u64,
     pub start_seq: u64,
     pub woken: Vec<CaseId>,
     pub lease: Option<ActiveLease>,
-    pub rec: TurnRecord,
+    pub origin: TurnOrigin,
 }
 
 pub(super) struct WorkerDone {
@@ -70,6 +90,8 @@ pub(super) struct WorkerDone {
     pub cancelled: Option<CancelReason>,
     pub adapter: Option<IdleAdapter>,
     pub refused: Option<String>,
+    pub prompt_dispatched: bool,
+    pub deferred_exit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,6 +256,7 @@ pub(super) struct TurnPool {
     recovery_pending: BTreeSet<String>,
     done_tx: Sender<()>,
     done_rx: Receiver<()>,
+    finish_notify: FinishNotify,
     new_turns: NewTurns,
     mode: HostMode,
     time: Arc<dyn Monotonic>,
@@ -251,6 +274,7 @@ impl Default for TurnPool {
             recovery_pending: BTreeSet::new(),
             done_tx,
             done_rx,
+            finish_notify: Arc::new(Mutex::new(None)),
             new_turns: NewTurns::Start,
             mode: HostMode::Loop,
             time: Arc::new(Stopwatch::start()),
@@ -284,10 +308,11 @@ impl TurnPool {
         turn: WorkerTurn,
         (pv, req, deadline, sref, prompt): TurnLaunch,
     ) -> Result<(), String> {
-        let open = self.take_idle(&turn.seat, &pv);
+        let open = self.take_idle(&turn.seat, &pv, turn.expected_session.as_deref());
         let (cancel, group) = (Arc::new(OnceLock::new()), Arc::new(OnceLock::new()));
         let abandoned = Arc::new(AtomicBool::new(false));
         let (seat, done) = (turn.seat.clone(), self.done_tx.clone());
+        let finish_notify = Arc::clone(&self.finish_notify);
         let mut hooks = WorkerHooks {
             turn,
             cancel: Arc::clone(&cancel),
@@ -297,14 +322,24 @@ impl TurnPool {
             open,
             kept: None,
             refused: None,
+            prompt_dispatched: false,
+            deferred_exit: None,
         };
         let handle = thread::Builder::new()
             .name(format!("telar-turn-{seat}"))
             .spawn(move || {
                 let call = ((&pv, &req), (sref.as_deref(), prompt.as_deref()));
                 let out = drive_runtime_turn(call.0, call.1, &mut hooks);
+                let finished = hooks.finish(out, pv);
                 done.send(()).unwrap_or_default();
-                hooks.finish(out, pv)
+                let watcher = finish_notify
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(tx) = watcher {
+                    tx.send(()).unwrap_or_default();
+                }
+                finished
             })
             .map_err(|e| format!("HOST_ERROR: cannot start the turn of {seat}: {e}"))?;
         self.launches = self.launches.wrapping_add(1);
@@ -323,15 +358,31 @@ impl TurnPool {
         Ok(())
     }
 
-    fn take_idle(&mut self, seat: &str, profile: &Value) -> Option<OpenAdapter> {
-        if self.idle.get(seat)?.profile != *profile {
+    fn take_idle(
+        &mut self,
+        seat: &str,
+        profile: &Value,
+        expected_session: Option<&str>,
+    ) -> Option<OpenAdapter> {
+        let idle = self.idle.get(seat)?;
+        if idle.profile != *profile
+            || expected_session.is_some_and(|expected| idle.open.session() != expected)
+        {
             return None;
         }
         self.idle.remove(seat).map(|idle| idle.open)
     }
 
-    pub(super) fn stale_idle(&self, seat: &str, profile: &Value) -> Option<u32> {
-        let idle = self.idle.get(seat).filter(|idle| idle.profile != *profile);
+    pub(super) fn stale_idle(
+        &self,
+        seat: &str,
+        profile: &Value,
+        expected_session: Option<&str>,
+    ) -> Option<u32> {
+        let idle = self.idle.get(seat).filter(|idle| {
+            idle.profile != *profile
+                || expected_session.is_some_and(|expected| idle.open.session() != expected)
+        });
         idle.map(|idle| idle.open.group().pgid())
     }
 
@@ -503,7 +554,11 @@ impl TurnPool {
     }
 
     pub(super) fn wait_for_finished(&mut self) -> bool {
-        while !self.turns.is_empty() {
+        self.wait_for_finished_unless(&|| false)
+    }
+
+    pub(super) fn wait_for_finished_unless(&mut self, stop: &dyn Fn() -> bool) -> bool {
+        while !self.turns.is_empty() && !stop() {
             self.enforce();
             let now = self.time.elapsed();
             if self
@@ -568,6 +623,15 @@ impl TurnPool {
         out
     }
 
+    pub(super) fn watch_worker_finish(&self) -> Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        *self
+            .finish_notify
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(tx);
+        rx
+    }
+
     pub(super) fn wait(&self, step: Duration) {
         self.done_rx.recv_timeout(step).unwrap_or_default();
     }
@@ -591,6 +655,8 @@ struct WorkerHooks {
     open: Option<OpenAdapter>,
     kept: Option<OpenAdapter>,
     refused: Option<String>,
+    prompt_dispatched: bool,
+    deferred_exit: Option<u32>,
 }
 
 impl WorkerHooks {
@@ -610,6 +676,8 @@ impl WorkerHooks {
             cancelled: self.sent,
             adapter,
             refused: self.refused,
+            prompt_dispatched: self.prompt_dispatched,
+            deferred_exit: self.deferred_exit,
         }
     }
 
@@ -654,18 +722,52 @@ impl AcpTurnHooks for WorkerHooks {
         self.save(|s| (s.active_pgid, s.launch_unresolved) = (None, false))
     }
 
+    fn defer_group_gone(&mut self, pgid: u32, err: &str) -> bool {
+        let matching_group = self.group.get().map(LiveGroup::pgid) == Some(pgid);
+        let resolved_active =
+            !self.turn.state.launch_unresolved && self.turn.state.active_pgid == Some(pgid);
+        let continuing = !self.abandoned.load(Ordering::SeqCst);
+        let eligible = is_seat_busy(err)
+            && self.prompt_dispatched
+            && self.refused.is_none()
+            && matching_group
+            && resolved_active
+            && continuing;
+        if eligible {
+            self.deferred_exit = Some(pgid);
+        }
+        eligible
+    }
+
     fn on_session(&mut self, sid: &str) -> Result<(), String> {
         let key = self.turn.profile_key.clone();
         self.save(|s| drop(s.profile_sessions.insert(key, sid.to_owned())))
     }
 
     fn before_prompt(&mut self, session: &str) -> Result<(), String> {
+        if let Some(expected) = &self.turn.expected_session
+            && session != expected
+        {
+            let err = String::from(
+                "ACP_SESSION_MISMATCH: session does not match bound conversation session",
+            );
+            self.refused = Some(err.clone());
+            return Err(err);
+        }
         let Some(guard) = &self.turn.guard else {
             return Ok(());
         };
         let checked = guard.check(&self.turn.seat, session);
         self.refused = checked.as_ref().err().cloned();
         checked
+    }
+
+    fn expected_session(&self) -> Option<&str> {
+        self.turn.expected_session.as_deref()
+    }
+
+    fn on_prompt_dispatch(&mut self) {
+        self.prompt_dispatched = true;
     }
 
     fn cancel_requested(&self) -> bool {

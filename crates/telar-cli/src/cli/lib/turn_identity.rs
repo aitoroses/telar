@@ -1,20 +1,28 @@
 pub(in super::super) use self::turn_settle::displaced_after_settling;
-use self::turn_settle::{Settle, settle_saving};
+pub(super) use self::turn_settle::hit as hit_seam;
+use self::turn_settle::{Settle, settle_saving, submit_journal_ok};
 pub(super) use self::turn_stage::stage_collected;
-use super::super::acp_client::turn_work_id;
+use super::super::acp_client::{AcpTurnOutcome, turn_work_id};
+use super::super::conversation_admit::{ApprovedSubmit, RequestDecision, inspect_for_dispatch};
+use super::super::conversation_host::Dispatch;
 use super::super::conversation_requests::ConversationRequests;
-use super::super::seat_state::{deferred, guard_seat, is_seat_local, read_held};
-use super::super::turn_completion::{Ready, Staged, completion_conflict as conflict, load};
+use super::super::draft::OpenedTrail;
+use super::super::seat_state::{SeatGuard, deferred, guard_seat, is_seat_local, read_held};
+use super::super::turn_completion::{
+    LaunchOrigin, Ready, Staged, completion_conflict as conflict, load,
+};
 use super::turn_pass::mark_turn_exit_unproven;
 use super::{
     ActiveLaunchGuard, BTreeMap, BTreeSet, Engine, Fact, HostConfig, InstallationHome, ManualClock,
     NonEmptyString, RunnerOp, RunnerState, SeatId, SeatPassCtx, SeatPassError, SeatRecord,
     SeatRunnerState, SqliteTrailStore, StuckReason, TurnPhase, TurnPool, TurnRecord, WorkOutcome,
-    Write, host_lease, is_pgid_gone, is_seat_busy, is_seat_ended_in_trail, profile_session_ref,
-    read_seat_state, report_seat_failure, seat_has_runtime_provenance, write_seat_state,
+    Write, current_unproven_launch, host_lease, is_pgid_gone, is_seat_busy, is_seat_ended_in_trail,
+    profile_session_ref, read_seat_state, report_seat_failure, seat_has_runtime_provenance,
+    write_seat_state,
 };
 use std::io;
 use telar_core::trail::Work;
+use telar_std::host::ActiveLease;
 
 #[derive(Default)]
 struct SeatHistory {
@@ -100,6 +108,31 @@ impl SeatHistory {
             occupied: occupied.cloned().collect(),
         })
     }
+}
+
+pub(super) fn check_submit_ordinal(
+    tr: &OpenedTrail,
+    seat: &str,
+    session: &str,
+    completed: u64,
+) -> Result<u64, String> {
+    let sid = SeatId::new(seat).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    let guard = SeatHistory::read(tr.engine.store(), &sid)
+        .and_then(|h| h.guard(seat, completed))
+        .map_err(|e| match e {
+            SeatPassError::Runner(m) | SeatPassError::Host(m) => m,
+            SeatPassError::StuckWake => conflict(seat, "the seat is stuck"),
+        })?;
+    let record = tr.engine.seats().get(&sid);
+    for owner in [session, seat] {
+        guard.check(seat, owner)?;
+        let id = NonEmptyString::new(turn_work_id(owner, guard.next)).ok();
+        if id.is_some_and(|id| record.is_some_and(|r| r.has_work(&id))) {
+            let detail = format!("work {owner}:turn-{} is already recorded", guard.next);
+            return Err(conflict(seat, &detail));
+        }
+    }
+    Ok(guard.next)
 }
 
 pub(super) fn launch_guard(
@@ -413,7 +446,10 @@ fn open_gate(
         None => {}
     }
     restore_wrapped(stores, (sid, state.completed_turns), slot)?;
-    if let Some(rec) = rec {
+    let unresolved = ConversationRequests::for_home(stores.1)
+        .has_unresolved_send(seat)
+        .map_err(SeatPassError::Runner)?;
+    if let Some(rec) = rec.filter(|_| !unresolved) {
         recover_turn(stores, (sid, rec), state)?;
     }
     Ok(None)
@@ -571,9 +607,190 @@ pub(super) fn settle_dispatched(
     settled
 }
 
+fn same_grant(a: Option<&ActiveLease>, b: Option<&ActiveLease>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => (&a.machine, &a.case, &a.turn) == (&b.machine, &b.case, &b.turn),
+        (Some(_), None) | (None, Some(_)) => false,
+    }
+}
+
+fn deferred_slot_matches(
+    home: &InstallationHome,
+    seat: &str,
+    ready: &Ready,
+    slot: Option<&TurnRecord>,
+) -> Result<bool, String> {
+    let slot = slot.and_then(|rec| {
+        if is_wrapper(rec) {
+            rec.prior.as_deref()
+        } else {
+            Some(rec)
+        }
+    });
+    match ready.launch.origin()? {
+        LaunchOrigin::Wake(woken) => Ok(slot == Some(woken)),
+        LaunchOrigin::Submit(_) => {
+            Ok(slot == ready.launch.prior.as_ref() && submit_journal_ok(home, seat, ready)?)
+        }
+    }
+}
+
+fn block_deferred(
+    home: &InstallationHome,
+    seat: &str,
+    durable: &mut SeatRunnerState,
+    err: String,
+) -> SeatPassError {
+    if durable.completion_conflict.as_ref() != Some(&err) {
+        durable.completion_conflict = Some(err.clone());
+        if let Err(w) = write_seat_state(home, seat, durable) {
+            return SeatPassError::Host(format!("HOST_ERROR: {err}; {w}"));
+        }
+    }
+    SeatPassError::Runner(err)
+}
+
+pub(super) fn deferred_mismatch(
+    home: &InstallationHome,
+    seat: &str,
+    (durable, ready, slot): (&SeatRunnerState, &Ready, Option<&TurnRecord>),
+    expected_pgid: Option<u32>,
+) -> Result<Option<String>, String> {
+    let launch = &ready.launch;
+    let slot_ok = deferred_slot_matches(home, seat, ready, slot)?;
+    let saved_session = durable.profile_sessions.get(&launch.profile);
+    let detail = if durable.last_state != RunnerState::Working {
+        String::from("its seat state is not working for the deferred exit")
+    } else if expected_pgid.is_some_and(|p| durable.active_pgid != Some(p)) {
+        format!(
+            "its active group {:?} does not match the deferred exit",
+            durable.active_pgid
+        )
+    } else if durable.completed_turns.checked_add(1) != Some(launch.ordinal) {
+        format!(
+            "the seat counts {} but its deferred exit is turn {}",
+            durable.completed_turns, launch.ordinal
+        )
+    } else if !slot_ok {
+        String::from("its turn slot does not match the deferred exit launch")
+    } else if saved_session.is_some_and(|s| launch.session.as_ref() != Some(s)) {
+        format!("another session is saved for {}", launch.profile)
+    } else if !same_grant(durable.lease.as_ref(), launch.grant.as_ref()) {
+        String::from("its lease does not match the deferred exit launch")
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(detail))
+}
+
+fn check_deferred_match(
+    home: &InstallationHome,
+    seat: &str,
+    (durable, ready, slot): (&mut SeatRunnerState, &Ready, Option<&TurnRecord>),
+    expected_pgid: u32,
+) -> Result<(), SeatPassError> {
+    if let Some(existing) = durable.completion_conflict.clone() {
+        return Err(SeatPassError::Runner(existing));
+    }
+    let found = deferred_mismatch(home, seat, (durable, ready, slot), Some(expected_pgid))
+        .map_err(|e| block_deferred(home, seat, durable, conflict(seat, &e)))?;
+    found.map_or(Ok(()), |detail| {
+        Err(block_deferred(home, seat, durable, conflict(seat, &detail)))
+    })
+}
+
+enum DeferredExit {
+    Cleared(SeatGuard),
+    Deferred,
+    Unproven(ActiveLaunchGuard),
+}
+
+fn finish_deferred_exit(
+    ctx: &mut SeatPassCtx<'_>,
+    (state, ready): (&mut SeatRunnerState, &Ready),
+    (expected_pgid, owned): (u32, Option<u32>),
+) -> Result<DeferredExit, SeatPassError> {
+    let seat = ctx.seat.id.clone();
+    let (held, mut durable) = match read_held(ctx.home, &seat) {
+        Ok(pair) => pair,
+        Err(e) if is_seat_busy(&e) => {
+            ctx.turns.hold_recovery(&seat);
+            return Ok(DeferredExit::Deferred);
+        }
+        Err(e) => return Err(SeatPassError::Host(e)),
+    };
+    let slot = match checked_slot(ctx.home, &seat) {
+        Ok(slot) => slot,
+        Err(err) => return Err(block_deferred(ctx.home, &seat, &mut durable, err)),
+    };
+    let unproven = exit_unproven(&durable, slot.as_ref(), owned).or_else(|| {
+        (owned != Some(expected_pgid) && !is_pgid_gone(expected_pgid))
+            .then_some(ActiveLaunchGuard::LivePgid(expected_pgid))
+    });
+    if let Some(guard) = unproven {
+        *state = durable;
+        return Ok(DeferredExit::Unproven(guard));
+    }
+    check_deferred_match(
+        ctx.home,
+        &seat,
+        (&mut durable, ready, slot.as_ref()),
+        expected_pgid,
+    )?;
+    if let (Some(d), Some(cur)) = (&mut durable.lease, &state.lease) {
+        d.renew_at = d.renew_at.max(cur.renew_at);
+    }
+    if let Some(guard) = prove_exit(ctx.home, (&seat, owned), (&mut durable, slot.as_ref()))? {
+        *state = durable;
+        return Ok(DeferredExit::Unproven(guard));
+    }
+    *state = durable;
+    Ok(DeferredExit::Cleared(held))
+}
+
+pub(super) fn settle_collected(
+    ctx: &mut SeatPassCtx<'_>,
+    (state, ready, outcome): (&mut SeatRunnerState, &Ready, AcpTurnOutcome),
+    (deferred_exit, owned): (Option<u32>, Option<u32>),
+) -> Result<Option<String>, SeatPassError> {
+    let held = match deferred_exit {
+        Some(pgid) => match finish_deferred_exit(ctx, (state, ready), (pgid, owned))? {
+            DeferredExit::Cleared(guard) => Some(guard),
+            DeferredExit::Deferred => return Ok(None),
+            DeferredExit::Unproven(guard) => {
+                return mark_turn_exit_unproven(ctx, state, guard).map(|()| None);
+            }
+        },
+        None => None,
+    };
+    if let Some(guard) = current_unproven_launch(state, owned) {
+        return mark_turn_exit_unproven(ctx, state, guard).map(|()| None);
+    }
+    let limited = match outcome {
+        AcpTurnOutcome::Limited { reason, .. } => {
+            ctx.turns.park(&ctx.seat.id)?;
+            Some(reason)
+        }
+        AcpTurnOutcome::Done
+        | AcpTurnOutcome::Asked
+        | AcpTurnOutcome::Cancelled
+        | AcpTurnOutcome::Failed { .. } => None,
+    };
+    settle_dispatched(ctx, state, ready)?;
+    drop(held);
+    Ok(limited)
+}
+
+pub(super) enum SeatRecovery {
+    Free(Box<SeatRunnerState>),
+    Deferred,
+    Submit(Box<(SeatRunnerState, ApprovedSubmit)>),
+}
+
 pub(super) fn recover_dispatched_turn(
     ctx: &mut SeatPassCtx<'_>,
-) -> Result<Option<SeatRunnerState>, SeatPassError> {
+) -> Result<SeatRecovery, SeatPassError> {
     let seat = &ctx.seat.id.clone();
     let (_held, mut state) = read_held(ctx.home, seat)?;
     let settled = state.last_state != RunnerState::Working && state.lease.is_none();
@@ -585,7 +802,7 @@ pub(super) fn recover_dispatched_turn(
     let stores = (ctx.trail.engine.store(), ctx.home);
     match recovery_gate(stores, (&sid, rec, owned), &mut state)? {
         Some(Held::Unproven(guard)) => {
-            return mark_turn_exit_unproven(ctx, &state, guard).map(|()| None);
+            return mark_turn_exit_unproven(ctx, &state, guard).map(|()| SeatRecovery::Deferred);
         }
         Some(Held::Staged(ready)) => settle_dispatched(ctx, &mut state, &ready)?,
         None => {}
@@ -594,10 +811,23 @@ pub(super) fn recover_dispatched_turn(
         ctx.turns.settle_recovery(seat);
     }
     host_lease::release(ctx.home, seat, &mut state)?;
-    if ConversationRequests::for_home(ctx.home).reserved(seat)? {
-        return Ok(None);
+    if ctx.profiles.is_empty() || ctx.conversation.1 == Dispatch::ReconcileOnly {
+        return Ok(
+            if ConversationRequests::for_home(ctx.home).reserved(seat)? {
+                SeatRecovery::Deferred
+            } else {
+                SeatRecovery::Free(Box::new(state))
+            },
+        );
     }
-    Ok(Some(state))
+    let host = (ctx.config, ctx.home, ctx.conversation.0);
+    match inspect_for_dispatch(host, ctx.trail, seat)? {
+        RequestDecision::Free => Ok(SeatRecovery::Free(Box::new(state))),
+        RequestDecision::Deferred => Ok(SeatRecovery::Deferred),
+        RequestDecision::Approved(approved) => {
+            Ok(SeatRecovery::Submit(Box::new((state, *approved))))
+        }
+    }
 }
 
 pub(super) fn is_reserved(home: &InstallationHome, seat: &str) -> Result<bool, String> {
@@ -639,3 +869,11 @@ mod turn_stage;
 #[cfg(test)]
 #[path = "recovery_r2_barrier_test.rs"]
 mod recovery_r2;
+
+#[cfg(test)]
+#[path = "deferred_exit_test.rs"]
+pub(in crate::cli::lib) mod deferred_exit;
+
+#[cfg(test)]
+#[path = "deferred_grant_collect_test.rs"]
+mod deferred_grant_collect;

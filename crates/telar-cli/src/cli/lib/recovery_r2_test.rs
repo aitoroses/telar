@@ -316,7 +316,8 @@ for raw in sys.stdin:
                 session: Some(format!("sess-a-{seat}")),
                 grant: None,
                 prior: None,
-                woken: woken(seat, ordinal.saturating_sub(1)),
+                woken: Some(woken(seat, ordinal.saturating_sub(1))),
+                submit: None,
             }
         }
 
@@ -333,7 +334,7 @@ for raw in sys.stdin:
                 profile: String::from(PROFILE_A),
                 session: launch.session.clone(),
             };
-            let record = Box::new(launch.woken.clone());
+            let record = Box::new(launch.woken.clone().unwrap());
             Staged::Ready(Box::new(Ready {
                 launch,
                 work,
@@ -343,6 +344,7 @@ for raw in sys.stdin:
                 runtime: BTreeMap::new(),
                 reply: None,
                 effects: Effects::Settled { record },
+                deferred: false,
             }))
         }
 

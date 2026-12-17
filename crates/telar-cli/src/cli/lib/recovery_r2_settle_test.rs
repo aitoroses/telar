@@ -27,8 +27,8 @@ mod settle {
     use telar_core::seat::SeatId;
     use telar_core::trail::{Fact, FactId, TrailStore as _, Work, WorkOutcome};
     use telar_std::host::{
-        RunnerOp, StuckNotice, StuckReason, StuckTarget, TurnPhase, TurnRecord, format_utc_iso,
-        runner_failure_episode,
+        ActiveLease, RunnerOp, StuckNotice, StuckReason, StuckTarget, TurnPhase, TurnRecord,
+        format_utc_iso, runner_failure_episode,
     };
 
     const SESSION: &str = "sess-a-s-000001";
@@ -99,7 +99,8 @@ mod settle {
             session: Some(String::from(SESSION)),
             grant: held.lease.clone(),
             prior: Some(prior),
-            woken,
+            woken: Some(woken),
+            submit: None,
         };
         let ready = Ready {
             launch,
@@ -112,6 +113,7 @@ mod settle {
             effects: Effects::Settled {
                 record: Box::new(settled),
             },
+            deferred: false,
         };
         Launched { t, ready }
     }
@@ -252,13 +254,13 @@ mod settle {
             last_failed_at_ms: TB + 10_000,
             next_retry_at_ms: T0 + 10_000_000,
             notified_episode: None,
-            work_digest: Some(case.ready.launch.woken.digest.clone()),
+            work_digest: Some(case.ready.launch.woken.as_ref().unwrap().digest.clone()),
         };
         let reason = StuckReason::WakeFailed(String::from("ACP_FAILED: boom"));
         let record = TurnRecord {
             phase: TurnPhase::WakeFailed,
             reason: Some(reason.clone()),
-            ..case.ready.launch.woken.clone()
+            ..case.ready.launch.woken.clone().unwrap()
         };
         let case_ids = opened(&case.t)
             .engine
@@ -561,7 +563,7 @@ mod settle {
         let turn_file = state_file(&case.t, "turns", SEAT);
         let other = TurnRecord {
             told_turn: String::from("turn:7"),
-            ..case.ready.launch.woken.clone()
+            ..case.ready.launch.woken.clone().unwrap()
         };
         fs::write(&turn_file, serde_json::to_string(&other).unwrap()).unwrap();
         let detail = "its turn record is neither its launch nor its staged result";
@@ -597,7 +599,11 @@ mod settle {
     }
 
     fn leased(tag: &str) -> Leased {
-        let t = team(tag, (&[ended("end_turn", 100)], None), ("turn", 1));
+        leased_in(tag, "turn")
+    }
+
+    fn leased_in(tag: &str, mode: &str) -> Leased {
+        let t = team(tag, (&[ended("end_turn", 100)], None), (mode, 1));
         let (machine, at) = add_machine(t.dir.parent().unwrap(), &t.env, &t.dir);
         edit_config(
             &t,
@@ -622,10 +628,13 @@ mod settle {
             profiles: profiles.iter().enumerate().collect(),
         };
         let mut state = t.home.read_seat_state(SEAT).unwrap();
-        assert!(matches!(
-            host_lease::acquire(&req, &mut state),
-            Ok(Admission::Granted(0))
-        ));
+        if state.lease.is_none() {
+            let admitted = host_lease::acquire(&req, &mut state);
+            assert!(
+                matches!(admitted, Ok(Admission::Granted(0))),
+                "lease not granted in {mode} mode"
+            );
+        }
         let grant = serde_json::to_value(state.lease).unwrap();
         let mut case = launch_turn_two(t, Some(&grant));
         let profile = "telar.std/runtime/acp/1@acct-u";
@@ -664,6 +673,73 @@ mod settle {
                 case_id.as_str() == case && payload.get("kind") == Some(&kind)
             })
             .count()
+    }
+
+    fn set_last_state(t: &Team, value: &str) {
+        let seat_file = state_file(t, "seats", SEAT);
+        let mut state = read_json(&seat_file);
+        state["lastState"] = json!(value);
+        fs::write(&seat_file, state.to_string()).unwrap();
+    }
+
+    fn assert_grant_held(leased: &Leased, grant: &ActiveLease, label: &str) {
+        let t = &leased.case.t;
+        let case = &grant.case;
+        let held = t.home.read_seat_state(SEAT).unwrap();
+        assert_eq!(held.lease.as_ref(), Some(grant), "{label}");
+        assert!(held.completion_conflict.is_some(), "{label}");
+        assert_eq!(lease_phase(&leased.machine, case), "granted", "{label}");
+        assert_eq!(returns(&leased.machine, case), 0, "{label}");
+        assert!(staged_text(t, SEAT).is_some(), "{label}");
+    }
+
+    fn deferred_grant_schedule(mode: &str, step: &str) {
+        let label = format!("{mode} {step}");
+        let leased = leased_in(&format!("r2-deferred-{mode}-{step}"), mode);
+        let t = &leased.case.t;
+        let grant = leased.case.ready.launch.grant.clone().unwrap();
+        let mut ready = leased.case.ready.clone();
+        ready.deferred = true;
+        stage(t, SEAT, &Staged::Ready(Box::new(ready)));
+        set_last_state(t, "idle");
+        let before = recorded(t).charges.len();
+        let blocked = [8_000, 9_000].map(|n| try_passes(t, &[leased.at.saturating_add(n)]));
+        for err in &blocked {
+            assert!(err.contains("COMPLETION_CONFLICT"), "{label}: {err}");
+            assert_grant_held(&leased, &grant, &label);
+            assert_eq!(recorded(t).charges.len(), before, "{label}");
+        }
+        set_last_state(t, "working");
+        stop_at(SEAT, step);
+        let err = try_passes(t, &[leased.at.saturating_add(10_000)]);
+        go_on();
+        assert!(err.contains("CRASH_SEAM"), "{label}: {err}");
+        let restarts = [11_000, 12_000].map(|n| try_passes(t, &[leased.at.saturating_add(n)]));
+        for err in &restarts {
+            assert!(
+                !err.contains("CONFLICT") && !err.contains("PASS_FAILED"),
+                "{label}: {err}"
+            );
+        }
+        assert_ne!(lease_phase(&leased.machine, &grant.case), "granted");
+        assert_eq!(returns(&leased.machine, &grant.case), 1, "{label}");
+        let after = t.home.read_seat_state(SEAT).unwrap();
+        assert!(after.lease.is_none() && after.completion_conflict.is_none());
+        assert_eq!(staged_text(t, SEAT), None);
+        assert_eq!(
+            recorded(t).charges.len(),
+            before.saturating_add(1),
+            "{label}"
+        );
+    }
+
+    #[test]
+    fn a_deferred_mismatch_holds_its_grant_until_repair_then_returns_it_once() {
+        for mode in ["turn", "live"] {
+            for step in ["append", "commit", "state", "turn", "lease", "remove"] {
+                deferred_grant_schedule(mode, step);
+            }
+        }
     }
 
     #[test]

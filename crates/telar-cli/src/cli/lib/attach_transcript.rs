@@ -51,7 +51,7 @@ impl Transcript {
         Some(Self { files, rel })
     }
 
-    fn present(&self) -> Option<bool> {
+    pub(super) fn present(&self) -> Option<bool> {
         match self.files.entry_identity(&self.rel, EntryKind::RegularFile) {
             Err(FilesError::NotFound { .. }) => Some(false),
             Err(_) => None,

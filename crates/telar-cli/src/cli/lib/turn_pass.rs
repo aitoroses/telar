@@ -1,22 +1,25 @@
 use super::super::acp_client::{PreparedTurn, StartInputs, prepare_acp_turn};
 use super::super::config::ProfileConfig;
+use super::super::conversation_host::{Dispatch, Keys};
 use super::super::host::HostMode;
 use super::super::seat_hold::{is_seat_held, sweep_seat_holds};
 use super::super::seat_state::read_held;
 use super::super::turn_completion::has_slot;
-use super::super::turn_pool::{CancelReason, POLL_STEP, Parked, TurnEnd, TurnLaunch, WorkerTurn};
-use super::turn_identity::{launch_guard, withholds_hold_ready};
+use super::super::turn_pool::{
+    CancelReason, POLL_STEP, Parked, TurnEnd, TurnLaunch, TurnOrigin, WorkerTurn,
+};
+use super::turn_identity::{SeatRecovery, launch_guard, withholds_hold_ready};
+use super::turn_launch::fail_runtime_turn;
 use super::{
-    AcpRunOut, ActiveLaunchGuard, ActiveSeatInfo, BTreeSet, Clock, Fact, HostConfig,
+    AcpRunOut, ActiveLaunchGuard, ActiveSeatInfo, BTreeSet, Clock, ExactJson, Fact, HostConfig,
     InstallationHome, OpenedTrail, PendingStuckNotice, RunnerOp, RunnerRegistry, RunnerState,
     SeatId, SeatPassCtx, SeatPassError, SeatRef, SeatRunnerState, SeatWork, Seq, StuckReason,
     TrailStore, TurnGuard, TurnMeta, TurnPhase, TurnPool, TurnRecord, Value, Write,
-    collect_runtime_turn, fail_runtime_turn, find_seat_ask_since, finish_seat_pass,
-    flush_pending_stuck_notices, hold_ref_on_trail, host_lease, is_runner_backed_off,
-    migrate_legacy_stuck_notices, pass_seat, prepare_runtime_seat_dirs, profile_session_ref,
-    read_seat_state, record_unproven_exit_stuck, recover_dispatched_turn, render_refusal,
-    report_seat_failure, runtime_route, seat_case_strings, seat_context, seat_runner_id,
-    sync_and_refresh_seat,
+    collect_runtime_turn, find_seat_ask_since, finish_seat_pass, flush_pending_stuck_notices,
+    hold_ref_on_trail, host_lease, is_runner_backed_off, migrate_legacy_stuck_notices, pass_seat,
+    prepare_runtime_seat_dirs, profile_session_ref, read_seat_state, record_unproven_exit_stuck,
+    recover_dispatched_turn, render_refusal, report_seat_failure, runtime_route, seat_case_strings,
+    seat_context, seat_runner_id, sync_and_refresh_seat,
 };
 use telar_powers::process::StdioRequest;
 use telar_std::host::{
@@ -29,11 +32,17 @@ pub(super) struct PassEnv<'a> {
     pub(super) clock: &'a dyn Clock,
     pub(super) registry: &'a RunnerRegistry<'a>,
     pub(super) current: &'a dyn Fn() -> bool,
+    pub(super) conversation: (&'a Keys, Dispatch),
 }
 
 type FreshTurn = Option<Result<PreparedTurn, String>>;
 type SeatJob = (ActiveSeatInfo, Option<TurnEnd>);
-type SeatTurns<'a> = (&'a [ActiveSeatInfo], &'a mut TurnPool, &'a dyn Fn() -> bool);
+type SeatTurns<'a> = (
+    &'a [ActiveSeatInfo],
+    &'a mut TurnPool,
+    &'a dyn Fn() -> bool,
+    (&'a Keys, Dispatch),
+);
 
 pub(super) fn run_one_seat(
     env: &PassEnv<'_>,
@@ -66,8 +75,10 @@ pub(super) fn run_one_seat(
         options: &options,
         turns,
         current: env.current,
+        conversation: env.conversation,
         refused: Vec::new(),
         notes: Vec::new(),
+        best_effort_notes: Vec::new(),
         ended_under: false,
         pending_notices: Vec::new(),
     };
@@ -82,7 +93,7 @@ pub(super) fn run_one_seat(
 
 fn pass_routed_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let unrouted = ctx.profiles.is_empty() && has_slot(ctx.home, &ctx.seat.id)?;
-    if unrouted && recover_dispatched_turn(ctx)?.is_none() {
+    if unrouted && !matches!(recover_dispatched_turn(ctx)?, SeatRecovery::Free(_)) {
         return Ok(());
     }
     if ctx.config.turn_admission.enabled() {
@@ -181,6 +192,13 @@ pub(super) fn adopt_collected_turn(
     out: &mut AcpRunOut,
 ) -> Result<(), String> {
     let session = out.2.get("session").and_then(Value::as_str);
+    if let TurnOrigin::Submit(s) = &meta.origin
+        && session != Some(s.session.as_str())
+    {
+        return Err(String::from(
+            "ACP_SESSION_MISMATCH: collected submit session does not match bound session",
+        ));
+    }
     if let Some(sid) = session.filter(|sid| meta.sref.as_deref() != Some(*sid)) {
         let sid = sid.to_owned();
         hold_ref_on_trail(ctx, Some(&sid), state)?;
@@ -237,18 +255,20 @@ pub(super) fn guard_launch(
     ctx: &mut SeatPassCtx<'_>,
     state: &mut SeatRunnerState,
     profile: &Value,
+    expected_session: Option<&str>,
 ) -> Result<Option<TurnGuard>, SeatPassError> {
     let guard = launch_guard(ctx, state)?;
-    Ok(retire_stale_adapter(ctx, state, profile)?.then_some(guard))
+    Ok(retire_stale_adapter(ctx, state, profile, expected_session)?.then_some(guard))
 }
 
 fn retire_stale_adapter(
     ctx: &mut SeatPassCtx<'_>,
     state: &mut SeatRunnerState,
     profile: &Value,
+    expected_session: Option<&str>,
 ) -> Result<bool, SeatPassError> {
     let seat = ctx.seat.id.clone();
-    let Some(pgid) = ctx.turns.stale_idle(&seat, profile) else {
+    let Some(pgid) = ctx.turns.stale_idle(&seat, profile, expected_session) else {
         return Ok(true);
     };
     let (_held, durable) = read_held(ctx.home, &seat)?;
@@ -288,7 +308,7 @@ pub(in super::super) fn run_seat_turn_pass(
     home: &InstallationHome,
     clock: &dyn Clock,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
-    (seats, turns, current): SeatTurns<'_>,
+    (seats, turns, current, conversation): SeatTurns<'_>,
 ) -> Result<u64, String> {
     let registry = RunnerRegistry::new(config, home);
     let env = PassEnv {
@@ -297,6 +317,7 @@ pub(in super::super) fn run_seat_turn_pass(
         clock,
         registry: &registry,
         current,
+        conversation,
     };
     let mut pending_notices = Vec::new();
     let mut collected = BTreeSet::new();
@@ -335,10 +356,10 @@ pub(in super::super) fn run_seat_turn_pass(
 
 pub(super) fn prepare_fresh_turn(
     ctx: &SeatPassCtx<'_>,
-    (seat, profile): (&SeatRef, &ProfileConfig),
+    (seat, profile, debts): (&SeatRef, &ProfileConfig, &[ExactJson]),
     inp: StartInputs<'_>,
 ) -> Result<FreshTurn, SeatPassError> {
-    let owed = (seat, profile, ctx.seat.wake_debts.as_slice());
+    let owed = (seat, profile, debts);
     let prepared = prepare_acp_turn((ctx.registry, &ctx.trail.engine), owed, inp);
     if !(ctx.current)() {
         return Ok(None);
@@ -371,7 +392,12 @@ pub(super) fn reopen_live_seat(
     let (root, caches) = prepare_runtime_seat_dirs(ctx.home, seat, ctx.config)?;
     let timeout = ctx.config.seating.wake_timeout_ms;
     let inp = (Some(sref.as_str()), "", &root, &caches, timeout);
-    let Some(prepared) = prepare_fresh_turn(ctx, (&seat_context(ctx), profile), inp)? else {
+    let Some(prepared) = prepare_fresh_turn(
+        ctx,
+        (&seat_context(ctx), profile, &ctx.seat.wake_debts),
+        inp,
+    )?
+    else {
         return Ok(true);
     };
     let (pv, req, deadline, _) = prepared?;
@@ -383,6 +409,7 @@ pub(super) fn reopen_live_seat(
         state: state.clone(),
         live: true,
         guard: None,
+        expected_session: Some(sref.clone()),
     };
     let launch = (pv, req, deadline, Some(sref), None);
     ctx.turns.start_open(ctx.seat.clone(), worker, launch)?;

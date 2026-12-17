@@ -1,7 +1,7 @@
 use super::attach::pick_session_from;
-use super::config::HostConfig;
+use super::config::{HostConfig, ProfileConfig};
 use super::conversation_auth::{Binding, Credentials, KeyError, Purpose, generation};
-use super::conversation_host::{Keys, admitted};
+use super::conversation_host::{Dispatch, Keys, admitted};
 use super::conversation_requests::{
     Candidate, ConversationRequests, Invalidation, Reason, Receipt, Target, blocked,
 };
@@ -15,8 +15,28 @@ use telar_core::seat::{SeatId, SeatPhase};
 
 pub(super) type Host<'a> = (&'a HostConfig, &'a InstallationHome, &'a Keys);
 
+#[derive(Debug, Clone)]
+pub(super) struct ApprovedSubmit {
+    pub(super) candidate: Candidate,
+    pub(super) profile: ProfileConfig,
+    pub(super) session: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum RequestDecision {
+    Free,
+    Deferred,
+    Approved(Box<ApprovedSubmit>),
+}
+
+struct VerifiedTarget {
+    target: Target,
+    profile: ProfileConfig,
+    session: String,
+}
+
 enum Check {
-    Valid(Target),
+    Valid(Box<VerifiedTarget>),
     Unchecked,
     Invalid(Invalidation),
     Uncertain(String),
@@ -26,7 +46,7 @@ fn check_key(
     keys: &Keys,
     b: &Binding,
     surfaces: impl Iterator<Item = String>,
-    (profile, session): (&str, &str),
+    (profile, session): (ProfileConfig, String),
 ) -> Check {
     let dir = match keys {
         Keys::At(dir) => dir.as_path(),
@@ -37,11 +57,16 @@ fn check_key(
     let Ok(creds) = Credentials::open(dir) else {
         return unavail();
     };
+    let key_str = profile.key();
     match creds.distinct_key(&b.instance, (Purpose::Surface, &b.surface), surfaces) {
         Ok(key) => key
             .authority(b)
             .map_or(Check::Invalid(Invalidation::Revoked), |a| {
-                Check::Valid(Target::new(profile, session, &a))
+                Check::Valid(Box::new(VerifiedTarget {
+                    target: Target::new(&key_str, &session, &a),
+                    profile,
+                    session,
+                }))
             }),
         Err(KeyError::Invalid(_)) => Check::Invalid(Invalidation::Revoked),
         Err(KeyError::Unavailable(_)) => unavail(),
@@ -87,11 +112,10 @@ fn current_target(
     let Ok((profile, session)) = pick_session_from(cfg, t, (&sid, &role), state.as_ref()) else {
         return Check::Invalid(Invalidation::SessionChanged);
     };
-    let profile = profile.key();
-    if generation(&profile, &session) != b.generation {
+    if generation(&profile.key(), &session) != b.generation {
         return Check::Invalid(Invalidation::SessionChanged);
     }
-    check_key(keys, b, surfaces.into_iter(), (&profile, &session))
+    check_key(keys, b, surfaces.into_iter(), (profile, session))
 }
 
 pub(super) fn admit(
@@ -107,7 +131,7 @@ pub(super) fn admit(
     let keys = Keys::At(creds.to_path_buf());
     with_trail(t, cfg.spec.cases(), |tr| {
         let target = match current_target((cfg, home, &keys), tr, binding, Scope::Admit) {
-            Check::Valid(target) => target,
+            Check::Valid(verified) => verified.target,
             Check::Invalid(r) => return Err(format!("STALE_BINDING: binding not current ({r:?})")),
             Check::Uncertain(err) => return Err(err),
             Check::Unchecked => return Err(String::from("STALE_BINDING: cannot verify binding")),
@@ -117,33 +141,113 @@ pub(super) fn admit(
     })
 }
 
+pub(super) fn inspect_for_dispatch(
+    host: Host<'_>,
+    t: &mut OpenedTrail,
+    seat: &str,
+) -> Result<RequestDecision, String> {
+    let journal = ConversationRequests::for_home(host.1);
+    if !journal.reserved(seat)? {
+        return Ok(RequestDecision::Free);
+    }
+    let _guard = journal.guard(seat)?;
+    let sid = SeatId::new(seat).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    with_trail(t, host.0.spec.cases(), |tr| {
+        if journal.has_unresolved_send(seat)? {
+            return Ok(RequestDecision::Deferred);
+        }
+        let Some(found) = journal.candidate(seat)? else {
+            return Ok(if journal.reserved(seat)? {
+                RequestDecision::Deferred
+            } else {
+                RequestDecision::Free
+            });
+        };
+        let verified = match current_target(host, tr, &found.binding, Scope::Recheck) {
+            Check::Valid(now) if now.target == found.target => *now,
+            Check::Valid(_) | Check::Unchecked | Check::Invalid(_) | Check::Uncertain(_) => {
+                return Ok(RequestDecision::Deferred);
+            }
+        };
+        if live_seat_hold(tr, host.1, &sid)?.is_some() {
+            return Ok(RequestDecision::Deferred);
+        }
+        Ok(RequestDecision::Approved(Box::new(ApprovedSubmit {
+            candidate: found,
+            profile: verified.profile,
+            session: verified.session,
+        })))
+    })
+}
+
+pub(super) fn inspect_locked(
+    (host, dispatch): (Host<'_>, Dispatch),
+    tr: &mut OpenedTrail,
+    seat: &str,
+    err: &mut impl Write,
+) -> Result<RequestDecision, String> {
+    let journal = ConversationRequests::for_home(host.1);
+    let sid = SeatId::new(seat).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    journal.resume_refusals(seat, Some(err))?;
+    if journal.has_unresolved_send(seat)? {
+        return Ok(RequestDecision::Deferred);
+    }
+    let Some(found) = journal.candidate(seat)? else {
+        return Ok(if journal.reserved(seat)? {
+            RequestDecision::Deferred
+        } else {
+            RequestDecision::Free
+        });
+    };
+    let verified = match current_target(host, tr, &found.binding, Scope::Recheck) {
+        Check::Valid(now) if now.target == found.target => Some(*now),
+        Check::Valid(_) => {
+            let _ = journal.refuse_pending_with(seat, Invalidation::Revoked, Some(err))?;
+            return Ok(RequestDecision::Free);
+        }
+        Check::Unchecked => None,
+        Check::Invalid(reason) => {
+            let _ = journal.refuse_pending_with(seat, reason, Some(err))?;
+            return Ok(RequestDecision::Free);
+        }
+        Check::Uncertain(msg) => return Err(msg),
+    };
+    if live_seat_hold(tr, host.1, &sid)?.is_some() {
+        return Ok(RequestDecision::Deferred);
+    }
+    match (dispatch, verified) {
+        (Dispatch::Allow, Some(v)) => Ok(RequestDecision::Approved(Box::new(ApprovedSubmit {
+            candidate: found,
+            profile: v.profile,
+            session: v.session,
+        }))),
+        (Dispatch::ReconcileOnly, _) | (Dispatch::Allow, None) => Ok(RequestDecision::Deferred),
+    }
+}
+
+pub(super) fn inspect_seat_request(
+    (host, dispatch): (Host<'_>, Dispatch),
+    t: &mut OpenedTrail,
+    seat: &str,
+    err: &mut impl Write,
+) -> Result<RequestDecision, String> {
+    let journal = ConversationRequests::for_home(host.1);
+    let _guard = journal.guard(seat)?;
+    with_trail(t, host.0.spec.cases(), |tr| {
+        inspect_locked((host, dispatch), tr, seat, err)
+    })
+}
+
 fn recheck_seat(
     host: Host<'_>,
     t: &mut OpenedTrail,
     seat: &str,
     err: &mut impl Write,
 ) -> Result<Option<Candidate>, String> {
-    let journal = ConversationRequests::for_home(host.1);
-    let _guard = journal.guard(seat)?;
-    let sid = SeatId::new(seat).map_err(|e| format!("HOST_ERROR: {e}"))?;
-    with_trail(t, host.0.spec.cases(), |tr| {
-        journal.resume_refusals(seat, Some(err))?;
-        let Some(found) = journal.candidate(seat)? else {
-            return Ok(None);
-        };
-        let invalid = match current_target(host, tr, &found.binding, Scope::Recheck) {
-            Check::Valid(now) if now == found.target => None,
-            Check::Valid(_) => Some(Invalidation::Revoked),
-            Check::Unchecked => None,
-            Check::Invalid(reason) => Some(reason),
-            Check::Uncertain(msg) => return Err(msg),
-        };
-        if let Some(reason) = invalid {
-            let _ = journal.refuse_pending_with(seat, reason, Some(err))?;
-            return Ok(None);
-        }
-        Ok(live_seat_hold(tr, host.1, &sid)?.is_none().then_some(found))
-    })
+    match inspect_seat_request((host, Dispatch::Allow), t, seat, err)? {
+        RequestDecision::Approved(approved) => Ok(Some(approved.candidate)),
+        RequestDecision::Free | RequestDecision::Deferred => Ok(None),
+    }
 }
 
 pub(super) fn recheck(
@@ -161,7 +265,8 @@ pub(super) fn reconcile(
     t: &mut OpenedTrail,
     err: &mut impl Write,
 ) -> Result<(), String> {
-    let seats = match ConversationRequests::for_home(host.1).seats() {
+    let journal = ConversationRequests::for_home(host.1);
+    let seats = match journal.seats() {
         Ok(seats) => seats,
         Err(e) if is_seat_local(&e) => {
             drop(writeln!(err, "{e}"));
@@ -170,6 +275,15 @@ pub(super) fn reconcile(
         Err(e) => return Err(e),
     };
     for seat in seats {
+        match journal.needs_reconcile(&seat) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(e) if is_seat_local(&e) => {
+                deferred(err, &seat, &e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
         match recheck_seat(host, t, &seat, err) {
             Ok(_) => {}
             Err(e) if is_seat_local(&e) => deferred(err, &seat, &e),

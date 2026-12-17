@@ -251,9 +251,17 @@ impl Keys {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Dispatch {
+    #[default]
+    ReconcileOnly,
+    Allow,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ConversationLink {
     keys: Keys,
+    dispatch: Dispatch,
     serve: bool,
     surfaces: Option<Surfaces>,
     pub(super) service: Option<ConversationService>,
@@ -265,12 +273,27 @@ pub(super) struct ConversationLink {
 
 impl ConversationLink {
     pub(super) fn serve(&mut self, keys: Keys, mode: HostMode) {
+        let serve = mode == HostMode::Loop;
         *self = Self {
             keys,
-            serve: mode == HostMode::Loop,
+            dispatch: if serve {
+                Dispatch::Allow
+            } else {
+                Dispatch::ReconcileOnly
+            },
+            serve,
             nonce: nonce_hex().unwrap_or_default(),
             ..Self::default()
         };
+    }
+
+    pub(super) fn set_submit_authority(&mut self, keys: Keys, dispatch: Dispatch) {
+        self.keys = keys;
+        self.dispatch = dispatch;
+    }
+
+    pub(super) const fn authority_policy(&self) -> (&Keys, Dispatch) {
+        (&self.keys, self.dispatch)
     }
 
     pub(super) fn reset(&mut self) {

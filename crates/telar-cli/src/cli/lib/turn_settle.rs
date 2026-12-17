@@ -1,6 +1,7 @@
+use super::super::super::conversation_requests::ConversationRequests;
 use super::super::super::seat_state::{is_seat_local, read_held};
 use super::super::super::turn_completion::{
-    Effects, Failure, Ready, StagedNotice, remove, staged_seats,
+    Effects, Failure, LaunchOrigin, Ready, StagedNotice, remove, staged_seats,
 };
 use super::super::{
     BTreeMap, Fact, HostConfig, InstallationHome, OpenedTrail, PendingStuckNotice, RUNNER_ERRORS,
@@ -9,20 +10,22 @@ use super::super::{
     has_delivered_stuck_notice, host_lease, mark_runner_episode_notified, record_report,
     report_seat_failure, runner_notice_key, slice, write_seat_state,
 };
-use super::{Held, SeatHistory, conflict, is_wrapper, recovery_gate};
+use super::{
+    Held, SeatHistory, checked_slot, conflict, deferred_mismatch, is_wrapper, recovery_gate,
+};
 use telar_core::case::CasePhase;
-use telar_core::trail::Work;
+use telar_core::trail::{Work, WorkOutcome};
 use telar_std::host::{ActiveLease, StuckTarget, TurnRecord};
 
 #[cfg(test)]
-pub(super) use super::super::super::recovery_r2_test::recovery_r2::seam::hit;
+pub(in super::super) use super::super::super::recovery_r2_test::recovery_r2::seam::hit;
 
 #[cfg(not(test))]
 #[expect(
     clippy::unnecessary_wraps,
     reason = "tests stop settlement at each step through the same call"
 )]
-pub(super) const fn hit(_: &str, _: &str) -> Result<(), String> {
+pub(in super::super) const fn hit(_: &str, _: &str) -> Result<(), String> {
     Ok(())
 }
 
@@ -60,17 +63,50 @@ fn grant_problem(
 }
 
 fn staged_turn(home: &InstallationHome, seat: &str, ready: &Ready) -> Result<bool, String> {
-    let woken = &ready.launch.woken;
-    let result = match &ready.effects {
-        Effects::Settled { record } => Some(&**record),
-        Effects::Failed(failure) => Some(&failure.record),
-        Effects::Limited { .. } => None,
+    let current = home.read_turn(seat)?;
+    match ready.launch.origin()? {
+        LaunchOrigin::Wake(woken) => {
+            let result = match &ready.effects {
+                Effects::Settled { record } => Some(&**record),
+                Effects::Failed(failure) => Some(&failure.record),
+                Effects::Limited { .. } | Effects::Submit { .. } => None,
+            };
+            Ok(current.is_some_and(|rec| {
+                rec == *woken
+                    || result == Some(&rec)
+                    || (is_wrapper(&rec) && rec.prior.as_deref() == Some(woken))
+            }))
+        }
+        LaunchOrigin::Submit(_) => {
+            let Effects::Submit(submit) = &ready.effects else {
+                return Ok(false);
+            };
+            let prior = ready.launch.prior.as_ref();
+            let expected = submit.record.as_deref();
+            Ok(current.as_ref() == prior
+                || current.as_ref() == expected
+                || current
+                    .as_ref()
+                    .is_some_and(|rec| is_wrapper(rec) && rec.prior.as_deref() == prior))
+        }
+    }
+}
+
+pub(super) fn submit_journal_ok(
+    home: &InstallationHome,
+    seat: &str,
+    ready: &Ready,
+) -> Result<bool, String> {
+    let LaunchOrigin::Submit(submit) = ready.launch.origin()? else {
+        return Ok(true);
     };
-    Ok(home.read_turn(seat)?.is_some_and(|rec| {
-        rec == *woken
-            || result == Some(&rec)
-            || (is_wrapper(&rec) && rec.prior.as_deref() == Some(woken))
-    }))
+    let binding = submit.binding(&ready.launch.instance, seat);
+    ConversationRequests::for_home(home).has_executing_match(
+        &binding,
+        &submit.request_id,
+        &submit.launch,
+        &ready.work.id,
+    )
 }
 
 fn failure_unchanged(home: &InstallationHome, seat: &str, ready: &Ready) -> Result<bool, String> {
@@ -82,16 +118,32 @@ fn failure_unchanged(home: &InstallationHome, seat: &str, ready: &Ready) -> Resu
     Ok(held.is_some_and(|h| same_failure(h, &failure.error)) || held == failure.prior.as_ref())
 }
 
+fn deferred_blocked(
+    home: &InstallationHome,
+    seat: &str,
+    (state, ready, committed): (&SeatRunnerState, &Ready, bool),
+) -> Result<Option<String>, SeatPassError> {
+    if !ready.deferred || committed || state.completed_turns == ready.launch.ordinal {
+        return Ok(None);
+    }
+    let slot = checked_slot(home, seat).map_err(SeatPassError::Runner)?;
+    deferred_mismatch(home, seat, (state, ready, slot.as_ref()), None)
+        .map_err(|e| blocked(seat, &e))
+}
+
 fn preflight(
     home: &InstallationHome,
     seat: &str,
-    (state, ready): (&SeatRunnerState, &Ready),
+    (state, ready, committed): (&SeatRunnerState, &Ready, bool),
 ) -> Result<(), SeatPassError> {
     let (launch, count) = (&ready.launch, state.completed_turns);
     let n = launch.ordinal;
     let saved = state.profile_sessions.get(&launch.profile);
     let grant = (state.lease.as_ref(), launch.grant.as_ref());
-    let detail = if count != n && count.checked_add(1) != Some(n) {
+    let deferred = deferred_blocked(home, seat, (state, ready, committed))?;
+    let detail = if let Some(found) = deferred {
+        found
+    } else if count != n && count.checked_add(1) != Some(n) {
         format!("the seat counts {count} but its staged turn is {n}")
     } else if !staged_turn(home, seat, ready).map_err(|e| blocked(seat, &e))? {
         String::from("its turn record is neither its launch nor its staged result")
@@ -99,6 +151,8 @@ fn preflight(
         problem
     } else if !failure_unchanged(home, seat, ready).map_err(|e| blocked(seat, &e))? {
         String::from("its runner failure changed after its result was staged")
+    } else if !submit_journal_ok(home, seat, ready).map_err(|e| blocked(seat, &e))? {
+        String::from("its request journal does not match the staged submit")
     } else if saved.is_some_and(|s| launch.session.as_ref() != Some(s)) {
         format!("another session is saved for {}", launch.profile)
     } else {
@@ -206,13 +260,25 @@ fn settled_state(state: &SeatRunnerState, ready: &Ready, report: &RunnerReport) 
         next.profile_sessions
             .insert(launch.profile.clone(), session.clone());
     }
-    if let Effects::Limited { until, next_index } = ready.effects {
-        next.profile_retry_after_ms
-            .insert(launch.profile.clone(), until);
-        if let Some(lease) = &mut next.lease {
-            lease.limited_until = Some(until);
+    match &ready.effects {
+        Effects::Limited { until, next_index } => {
+            next.profile_retry_after_ms
+                .insert(launch.profile.clone(), *until);
+            if let Some(lease) = &mut next.lease {
+                lease.limited_until = Some(*until);
+            }
+            next.active_profile_index = *next_index;
         }
-        next.active_profile_index = next_index;
+        Effects::Submit(submit) => {
+            if let Some(until) = submit.limited_until {
+                next.profile_retry_after_ms
+                    .insert(launch.profile.clone(), until);
+                if let Some(lease) = &mut next.lease {
+                    lease.limited_until = Some(until);
+                }
+            }
+        }
+        Effects::Settled { .. } | Effects::Failed(_) => {}
     }
     next
 }
@@ -311,7 +377,38 @@ fn apply_turn(cx: &mut Settle<'_>, seat: &str, ready: &Ready) -> Result<(), Seat
             Ok(())
         }
         Effects::Limited { .. } => Ok(()),
+        Effects::Submit(submit) => match &submit.record {
+            Some(rec) => Ok(write_turn_once(cx.home, rec)?),
+            None => Ok(()),
+        },
     }
+}
+
+fn settle_submit_journal(
+    home: &InstallationHome,
+    seat: &str,
+    ready: &Ready,
+    outcome: Option<WorkOutcome>,
+) -> Result<(), SeatPassError> {
+    let LaunchOrigin::Submit(submit) = ready.launch.origin().map_err(|e| blocked(seat, &e))? else {
+        return Ok(());
+    };
+    let echo = match &ready.effects {
+        Effects::Submit(s) => s.echo.clone(),
+        Effects::Settled { .. } | Effects::Failed(_) | Effects::Limited { .. } => None,
+    };
+    let outcome = outcome.ok_or_else(|| blocked(seat, "its submit charge has no outcome"))?;
+    hit(seat, "receipt")?;
+    let binding = submit.binding(&ready.launch.instance, seat);
+    ConversationRequests::for_home(home)
+        .resolve_settled(
+            (&binding, &submit.request_id),
+            (&submit.launch, &ready.work.id),
+            outcome,
+            echo,
+        )
+        .map(drop)
+        .map_err(|e| blocked(seat, &e))
 }
 
 pub(super) fn settle(
@@ -321,11 +418,17 @@ pub(super) fn settle(
     ready: &Ready,
 ) -> Result<(), SeatPassError> {
     let seat = sid.as_str();
-    preflight(cx.home, seat, (state, ready))?;
     let work = ready.work.to_work().map_err(|e| blocked(seat, &e))?;
+    let committed = SeatHistory::read(cx.trail.engine.store(), sid)?
+        .turns
+        .get(&ready.launch.ordinal)
+        == Some(&work);
+    preflight(cx.home, seat, (state, ready, committed))?;
+    let outcome = work.outcome;
     commit_or_verify(cx, (sid, state.completed_turns), (ready, &work))?;
     hit(seat, "state")?;
-    let next = settled_state(state, ready, &frozen_report(ready, work));
+    let mut next = settled_state(state, ready, &frozen_report(ready, work));
+    next.completion_conflict = None;
     if next != *state {
         write_seat_state(cx.home, seat, &next)?;
         *state = next;
@@ -340,6 +443,7 @@ pub(super) fn settle(
             SeatPassError::Host(e)
         }
     })?;
+    settle_submit_journal(cx.home, seat, ready, outcome)?;
     if state.completion_conflict.take().is_some() {
         write_seat_state(cx.home, seat, state)?;
     }

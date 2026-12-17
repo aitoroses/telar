@@ -41,6 +41,10 @@ mod conversation_requests;
 mod conversation_requests_host;
 mod conversation_requests_reconcile;
 mod conversation_stream;
+#[cfg(test)]
+mod conversation_submit;
+mod conversation_submit_cases;
+mod conversation_submit_support;
 mod conversation_traces;
 mod conversation_transport;
 mod conversation_wire;

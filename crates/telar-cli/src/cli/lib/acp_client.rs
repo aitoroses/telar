@@ -41,8 +41,15 @@ pub(super) trait AcpTurnHooks {
     fn on_spawn_failed(&mut self) -> Result<(), String>;
     fn on_spawn(&mut self, group: &LiveGroup) -> Result<(), String>;
     fn on_group_gone(&mut self) -> Result<(), String>;
+    fn defer_group_gone(&mut self, _pgid: u32, _err: &str) -> bool {
+        false
+    }
     fn on_session(&mut self, sid: &str) -> Result<(), String>;
     fn before_prompt(&mut self, session: &str) -> Result<(), String>;
+    fn expected_session(&self) -> Option<&str> {
+        None
+    }
+    fn on_prompt_dispatch(&mut self) {}
     fn cancel_requested(&self) -> bool;
     fn on_cancel_sent(&mut self) {}
     fn take_open(&mut self) -> Option<OpenAdapter> {
@@ -64,6 +71,10 @@ pub(super) struct OpenAdapter {
 impl OpenAdapter {
     pub(super) const fn group(&self) -> &LiveGroup {
         &self.group
+    }
+
+    pub(super) fn session(&self) -> &str {
+        &self.session
     }
 
     pub(super) fn close(self) -> Option<GroupExit> {
@@ -272,7 +283,17 @@ fn drive_acp(
     hooks: &mut dyn AcpTurnHooks,
 ) -> Result<Value, AcpFailure> {
     let mut open = match hooks.take_open() {
-        Some(open) => open,
+        Some(open) => {
+            if let Some(expected) = hooks.expected_session()
+                && open.session != expected
+            {
+                let err = AcpFailure::msg(String::from(
+                    "ACP_SESSION_MISMATCH: live adapter session does not match bound session",
+                ));
+                return Err(close_acp(open, hooks).err().unwrap_or(err));
+            }
+            open
+        }
         None => open_acp(req, st, hooks)?,
     };
     (st.session, st.model) = (Some(open.session.clone()), open.model.clone());
@@ -288,6 +309,9 @@ fn drive_acp(
         Some(open)
     };
     match unkept {
+        Some(open) if prompt.is_some() && res.is_ok() => {
+            close_acp_after_prompt(open, hooks).and(res)
+        }
         Some(open) => close_acp(open, hooks).and(res),
         None => res,
     }
@@ -334,6 +358,23 @@ fn close_acp(open: OpenAdapter, hooks: &mut dyn AcpTurnHooks) -> Result<(), AcpF
     }
 }
 
+fn close_acp_after_prompt(
+    open: OpenAdapter,
+    hooks: &mut dyn AcpTurnHooks,
+) -> Result<(), AcpFailure> {
+    let pgid = open.group().pgid();
+    match open.close() {
+        Some(GroupExit::Gone) => match hooks.on_group_gone() {
+            Ok(()) => Ok(()),
+            Err(err) if hooks.defer_group_gone(pgid, &err) => Ok(()),
+            Err(err) => Err(AcpFailure::msg(err)),
+        },
+        Some(GroupExit::Unproven) | None => Err(AcpFailure::msg(String::from(
+            "ACP_GROUP_ALIVE: live shutdown did not confirm group exit",
+        ))),
+    }
+}
+
 fn start_session(
     open: &mut OpenAdapter,
     req: &StdioRequest,
@@ -352,6 +393,13 @@ fn start_session(
         .cwd
         .as_deref()
         .map_or_else(String::new, |d| d.display().to_string());
+    if let Some(expected) = w.hooks.expected_session()
+        && (expected.is_empty() || st.session.as_deref() != Some(expected))
+    {
+        return Err(AcpFailure::msg(String::from(
+            "ACP_SESSION_MISMATCH: bound submit requires an existing session",
+        )));
+    }
     let (m, sp) = st.session.as_ref().map_or_else(
         || ("session/new", json!({ "cwd": cwd, "mcpServers": [] })),
         |id| {
@@ -363,6 +411,13 @@ fn start_session(
     );
     let id = open.next_rpc_id();
     let sr = rpc(&mut open.process, (id, m, &sp), &mut w)?;
+    if let Some(expected) = w.hooks.expected_session()
+        && jstr(&sr, "/sessionId").is_some_and(|got| got != expected)
+    {
+        return Err(AcpFailure::msg(String::from(
+            "ACP_SESSION_MISMATCH: adapter loaded a different session than bound",
+        )));
+    }
     open.model = jstr(&sr, "/models/currentModelId").map(ToOwned::to_owned);
     if st.session.is_none() {
         let id = jstr(&sr, "/sessionId").ok_or_else(|| {
@@ -389,6 +444,7 @@ fn prompt_acp(
         text: &mut st.text,
         hooks,
     };
+    w.hooks.on_prompt_dispatch();
     rpc(&mut open.process, (id, "session/prompt", &pq), &mut w)
 }
 

@@ -1,6 +1,6 @@
 #[cfg(test)]
 pub(super) mod crash_seam {
-    use super::super::acp_client::{AcpRunOut, AcpTurnHooks, run_acp_turn};
+    use super::super::acp_client::{AcpRunOut, AcpTurnHooks, OpenAdapter, run_acp_turn};
     use core::mem;
     use serde_json::Value;
     use std::fs;
@@ -100,12 +100,24 @@ pub(super) mod crash_seam {
             self.real.on_group_gone()
         }
 
+        fn defer_group_gone(&mut self, pgid: u32, err: &str) -> bool {
+            self.real.defer_group_gone(pgid, err)
+        }
+
         fn on_session(&mut self, sid: &str) -> Result<(), String> {
             self.real.on_session(sid)
         }
 
         fn before_prompt(&mut self, session: &str) -> Result<(), String> {
             self.real.before_prompt(session)
+        }
+
+        fn expected_session(&self) -> Option<&str> {
+            self.real.expected_session()
+        }
+
+        fn on_prompt_dispatch(&mut self) {
+            self.real.on_prompt_dispatch();
         }
 
         fn cancel_requested(&self) -> bool {
@@ -117,6 +129,14 @@ pub(super) mod crash_seam {
                 self.gate.hold().unwrap_or_default();
             }
             self.real.on_cancel_sent();
+        }
+
+        fn take_open(&mut self) -> Option<OpenAdapter> {
+            self.real.take_open()
+        }
+
+        fn keep_open(&mut self, open: OpenAdapter) -> Option<OpenAdapter> {
+            Some(open)
         }
     }
 
@@ -164,12 +184,24 @@ pub(super) mod crash_seam {
             self.real.on_group_gone()
         }
 
+        fn defer_group_gone(&mut self, pgid: u32, err: &str) -> bool {
+            !self.crashed && self.real.defer_group_gone(pgid, err)
+        }
+
         fn on_session(&mut self, sid: &str) -> Result<(), String> {
             self.real.on_session(sid)
         }
 
         fn before_prompt(&mut self, session: &str) -> Result<(), String> {
             self.real.before_prompt(session)
+        }
+
+        fn expected_session(&self) -> Option<&str> {
+            self.real.expected_session()
+        }
+
+        fn on_prompt_dispatch(&mut self) {
+            self.real.on_prompt_dispatch();
         }
 
         fn cancel_requested(&self) -> bool {

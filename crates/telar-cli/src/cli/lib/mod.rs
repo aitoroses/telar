@@ -46,6 +46,7 @@ mod conversation_budget;
 mod conversation_delivery;
 #[cfg(test)]
 mod conversation_delivery_test;
+mod conversation_echo;
 #[cfg(test)]
 mod conversation_encoding_test;
 mod conversation_endpoint;
@@ -164,6 +165,8 @@ mod turn_pool;
 #[cfg(test)]
 mod turn_pool_test;
 mod turn_review;
+#[cfg(test)]
+mod turn_submit_test;
 mod typescript;
 mod upgrade;
 mod wait_withdraw;
@@ -208,6 +211,7 @@ pub use self::disposable_caches::{DisposableCache, DisposableOwner};
 use self::draft::{SeatAnswerArgs, cmd_answer};
 use self::explore::{ExploreArgs, cmd_explore};
 use self::home::{CliEnv, Terminal};
+pub use self::host::turns::RequestStatus;
 use self::host::{HostMode, cmd_host};
 pub use self::host::{HostSession, PassStats, host_once_with_clock};
 use self::multi_host::cmd_host_all;

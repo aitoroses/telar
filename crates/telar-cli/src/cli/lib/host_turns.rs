@@ -1,7 +1,9 @@
+use super::super::attach::pick_session;
 use super::super::conversation_admit::{admit, recheck, reconcile};
 use super::super::conversation_auth::Binding;
-use super::super::conversation_host::Keys;
-use super::super::conversation_requests::{Candidate, Receipt};
+use super::super::conversation_echo::lookup_native_item;
+use super::super::conversation_host::{Dispatch, Keys};
+use super::super::conversation_requests::{Candidate, ConversationRequests, Reason, Receipt};
 use super::super::exe_watch::{ExeWatch, ExecGate};
 use super::super::turn_pool::{CancelReason, NewTurns, unproven_groups};
 use super::{
@@ -9,7 +11,18 @@ use super::{
     Write, io, mint_clock_power, run_seat_turn_pass,
 };
 use std::path::Path;
+use std::sync::mpsc::Receiver;
+use telar_core::seat::SeatId;
+use telar_core::trail::{Fact, WorkOutcome};
 use telar_powers::process::{CallDeadline, StopRequest, wait_pgid_gone};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestStatus {
+    pub receipt: Receipt,
+    pub outcome: Option<WorkOutcome>,
+    pub notice: Option<String>,
+    pub native_item_id: Option<String>,
+}
 
 const STOP_POLL: Duration = Duration::from_millis(200);
 
@@ -134,6 +147,61 @@ impl HostSession {
         recheck((&self.loaded.config, &self.home, credentials), t, seat, err)
     }
 
+    pub fn enable_conversation_submit(&mut self, credentials: &Path) {
+        self.conversation
+            .set_submit_authority(Keys::At(credentials.to_path_buf()), Dispatch::Allow);
+    }
+
+    pub fn set_conversation_reconcile_only(&mut self, credentials: Option<&Path>) {
+        let keys = credentials.map_or(Keys::Unset, |dir| Keys::At(dir.to_path_buf()));
+        self.conversation
+            .set_submit_authority(keys, Dispatch::ReconcileOnly);
+    }
+
+    pub fn unset_conversation_credentials(&mut self) {
+        self.conversation
+            .set_submit_authority(Keys::Unset, Dispatch::Allow);
+    }
+
+    pub fn request_status(
+        &self,
+        binding: &Binding,
+        id: &str,
+    ) -> Result<Option<RequestStatus>, String> {
+        let Some(row) = ConversationRequests::for_home(&self.home).inspect_row(binding, id)? else {
+            return Ok(None);
+        };
+        let opened = self.opened.as_ref();
+        let outcome = match (&row.receipt, opened) {
+            (Receipt::Settled { work }, Some(t)) => {
+                checked_work_outcome(t, &binding.seat, work)?.or(row.outcome)
+            }
+            (Receipt::Settled { .. }, None) => row.outcome,
+            (
+                Receipt::Pending
+                | Receipt::Executing
+                | Receipt::Refused(_)
+                | Receipt::Indeterminate,
+                _,
+            ) => None,
+        };
+        let notice = status_notice(&row.receipt, outcome);
+        let native_item_id = match (&row.receipt, &row.echo, opened) {
+            (Receipt::Settled { .. }, Some(interval), Some(t)) => resolve_echo_item(
+                (&self.loaded.config, &self.home, t),
+                &binding.seat,
+                interval,
+            ),
+            _ => None,
+        };
+        Ok(Some(RequestStatus {
+            receipt: row.receipt,
+            outcome,
+            notice,
+            native_item_id,
+        }))
+    }
+
     pub(in super::super) fn serve_conversation(&mut self, keys: Keys, mode: HostMode) {
         self.conversation.serve(keys, mode);
     }
@@ -147,6 +215,14 @@ impl HostSession {
     #[must_use]
     pub fn wait_for_finished_turn(&mut self) -> bool {
         self.turns.wait_for_finished()
+    }
+
+    pub fn wait_for_turn_until(&mut self, stop: impl Fn() -> bool) -> bool {
+        self.turns.wait_for_finished_unless(&stop)
+    }
+
+    pub fn watch_worker_finish(&self) -> Receiver<()> {
+        self.turns.watch_worker_finish()
     }
 
     pub(in super::super) fn has_turns(&self) -> bool {
@@ -234,9 +310,84 @@ impl HostSession {
         let opened = self.opened.as_mut().ok_or("HOST_ERROR: trail not open")?;
         let loaded = &self.loaded;
         let current: &dyn Fn() -> bool = &|| loaded.fingerprint_matches();
-        let pass = (&[][..], &mut self.turns, current);
+        let pass = (
+            &[][..],
+            &mut self.turns,
+            current,
+            self.conversation.authority_policy(),
+        );
         run_seat_turn_pass(&loaded.config, &self.home, clock, (opened, err), pass).map(drop)
     }
+}
+
+fn checked_work_outcome(
+    opened: &super::OpenedTrail,
+    seat: &str,
+    work_id: &str,
+) -> Result<Option<WorkOutcome>, String> {
+    let Ok(sid) = SeatId::new(seat) else {
+        return Ok(None);
+    };
+    let entries = opened
+        .engine
+        .store()
+        .read_seat_work(&sid)
+        .map_err(|e| format!("TRAIL_ERROR: {e}"))?;
+    for entry in entries {
+        if let Fact::WorkRecorded { work, .. } = entry.fact()
+            && work.id.as_str() == work_id
+        {
+            return Ok(work.outcome);
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_echo_item(
+    (cfg, home, t): (
+        &super::HostConfig,
+        &super::InstallationHome,
+        &super::OpenedTrail,
+    ),
+    seat: &str,
+    interval: &super::super::conversation_echo::EchoInterval,
+) -> Option<String> {
+    let sid = SeatId::new(seat).ok()?;
+    let role = t.engine.seats().get(&sid)?.role().as_str().to_owned();
+    let (profile, session) = pick_session((cfg, home), t, (&sid, &role)).ok()?;
+    lookup_native_item((cfg, home, t), seat, (&profile, &session), interval)
+}
+
+fn status_notice(receipt: &Receipt, outcome: Option<WorkOutcome>) -> Option<String> {
+    match (receipt, outcome) {
+        (Receipt::Settled { .. }, Some(WorkOutcome::Failed)) => Some(String::from(
+            "the turn failed; send a fresh message on the current binding to try again",
+        )),
+        (Receipt::Settled { .. }, Some(WorkOutcome::Limited)) => Some(String::from(
+            "the profile hit a usage limit; send a fresh message on the current binding when ready",
+        )),
+        (Receipt::Refused(reason), _) => Some(refusal_notice(*reason)),
+        (Receipt::Indeterminate, _) => Some(String::from(
+            "the turn outcome is uncertain; the seat stays blocked until reconciliation resolves it",
+        )),
+        (Receipt::Pending | Receipt::Executing, _)
+        | (
+            Receipt::Settled { .. },
+            None | Some(WorkOutcome::Done | WorkOutcome::Asked | WorkOutcome::Cancelled),
+        ) => None,
+    }
+}
+
+fn refusal_notice(reason: Reason) -> String {
+    let why = match reason {
+        Reason::Held => "a terminal holds the seat",
+        Reason::SecondPending => "another request is live",
+        Reason::SeatEnded => "the seat ended",
+        Reason::Revoked => "its surface authority was revoked",
+        Reason::SessionChanged => "its session changed",
+        Reason::LaunchFailed => "its launch failed before sending",
+    };
+    format!("the request was refused ({why}); send a fresh message on the current binding")
 }
 
 impl ExecGate for HostSession {

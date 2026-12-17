@@ -1,4 +1,7 @@
 use super::acp_client::turn_work_id;
+use super::conversation_auth::{Binding, generation};
+use super::conversation_echo::{EchoInterval, check_interval};
+use super::conversation_requests::bounded;
 use super::home::{InstallationHome, RunnerErrorRecord, state_err};
 use super::sealed::{UnsealError, seal, unseal};
 use serde::{Deserialize, Serialize};
@@ -12,6 +15,32 @@ const FORMAT: &str = "telar.completion/1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct SubmitLocator {
+    pub(super) surface: String,
+    pub(super) generation: String,
+    pub(super) request_id: String,
+    pub(super) launch: String,
+    pub(super) session: String,
+}
+
+impl SubmitLocator {
+    pub(super) fn binding(&self, instance: &str, seat: &str) -> Binding {
+        Binding {
+            instance: instance.to_owned(),
+            surface: self.surface.clone(),
+            seat: seat.to_owned(),
+            generation: self.generation.clone(),
+        }
+    }
+}
+
+pub(super) enum LaunchOrigin<'a> {
+    Wake(&'a TurnRecord),
+    Submit(&'a SubmitLocator),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Launch {
     pub(super) instance: String,
     pub(super) seat: String,
@@ -21,7 +50,10 @@ pub(super) struct Launch {
     pub(super) session: Option<String>,
     pub(super) grant: Option<ActiveLease>,
     pub(super) prior: Option<TurnRecord>,
-    pub(super) woken: TurnRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) woken: Option<TurnRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) submit: Option<SubmitLocator>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,10 +95,22 @@ pub(super) struct Failure {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct SubmitEffects {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) record: Option<Box<TurnRecord>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) limited_until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) echo: Option<EchoInterval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) enum Effects {
     Settled { record: Box<TurnRecord> },
     Failed(Box<Failure>),
     Limited { until: i64, next_index: usize },
+    Submit(Box<SubmitEffects>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +124,8 @@ pub(super) struct Ready {
     pub(super) runtime: BTreeMap<String, String>,
     pub(super) reply: Option<String>,
     pub(super) effects: Effects,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) deferred: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,8 +197,19 @@ impl Launch {
         self.session.as_deref().unwrap_or(&self.seat)
     }
 
+    pub(super) fn origin(&self) -> Result<LaunchOrigin<'_>, String> {
+        match (&self.woken, &self.submit) {
+            (Some(woken), None) => Ok(LaunchOrigin::Wake(woken)),
+            (None, Some(submit)) => Ok(LaunchOrigin::Submit(submit)),
+            (Some(_), Some(_)) => Err(String::from(
+                "its completion record mixes wake and submit launch origins",
+            )),
+            (None, None) => Err(String::from("its completion record names no launch origin")),
+        }
+    }
+
     fn check(&self, home: &InstallationHome, seat: &str) -> Result<(), String> {
-        if self.seat != seat || self.woken.seat != seat {
+        if self.seat != seat {
             return Err(format!("its completion record names seat {}", self.seat));
         }
         if self.instance != home.name {
@@ -160,6 +217,32 @@ impl Launch {
         }
         if self.ordinal == 0 || self.prior.as_ref().is_some_and(|p| p.seat != seat) {
             return Err(String::from("its completion record names no launch"));
+        }
+        match self.origin()? {
+            LaunchOrigin::Wake(woken) => {
+                if woken.seat != seat {
+                    return Err(format!("its completion record names seat {}", woken.seat));
+                }
+            }
+            LaunchOrigin::Submit(submit) => {
+                let fields = [
+                    submit.surface.as_str(),
+                    submit.generation.as_str(),
+                    submit.request_id.as_str(),
+                    submit.launch.as_str(),
+                    submit.session.as_str(),
+                ];
+                if !fields.into_iter().all(bounded) {
+                    return Err(String::from("its submit launch locator is invalid"));
+                }
+                if self.session.as_deref() != Some(submit.session.as_str())
+                    || generation(&self.profile, &submit.session) != submit.generation
+                {
+                    return Err(String::from(
+                        "its submit launch session does not match its binding",
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -174,6 +257,13 @@ const fn expected(effects: &Effects) -> &'static [WorkOutcome] {
         ],
         Effects::Failed(_) => &[WorkOutcome::Failed],
         Effects::Limited { .. } => &[WorkOutcome::Limited],
+        Effects::Submit { .. } => &[
+            WorkOutcome::Done,
+            WorkOutcome::Asked,
+            WorkOutcome::Cancelled,
+            WorkOutcome::Failed,
+            WorkOutcome::Limited,
+        ],
     }
 }
 
@@ -194,17 +284,47 @@ impl Ready {
         if !expected(&self.effects).contains(&outcome) {
             return Err(format!("its {} charge has other effects", outcome.as_str()));
         }
-        let record = match &self.effects {
-            Effects::Limited { until, .. } if *until <= self.observed_ms => {
+        self.check_effects(seat, outcome)
+    }
+
+    fn check_effects(&self, seat: &str, outcome: WorkOutcome) -> Result<(), String> {
+        let origin = self.launch.origin()?;
+        let record = match (origin, &self.effects) {
+            (LaunchOrigin::Wake(_), Effects::Submit { .. }) => {
+                return Err(String::from("its wake launch carries submit effects"));
+            }
+            (
+                LaunchOrigin::Submit(_),
+                Effects::Settled { .. } | Effects::Failed(_) | Effects::Limited { .. },
+            ) => return Err(String::from("its submit launch carries wake effects")),
+            (LaunchOrigin::Wake(_), Effects::Limited { until, .. })
+                if *until <= self.observed_ms =>
+            {
                 return Err(String::from(
                     "its limited deadline is not after the observation",
                 ));
             }
-            Effects::Limited { .. } => return Ok(()),
-            Effects::Settled { record } => record,
-            Effects::Failed(failure) => &failure.record,
+            (LaunchOrigin::Wake(_), Effects::Limited { .. }) => return Ok(()),
+            (LaunchOrigin::Wake(_), Effects::Settled { record }) => Some(record.as_ref()),
+            (LaunchOrigin::Wake(_), Effects::Failed(failure)) => Some(&failure.record),
+            (LaunchOrigin::Submit(_), Effects::Submit(submit)) => {
+                let valid_limit = match (outcome == WorkOutcome::Limited, submit.limited_until) {
+                    (true, Some(until)) => until > self.observed_ms,
+                    (false, None) => true,
+                    (true, None) | (false, Some(_)) => false,
+                };
+                if !valid_limit {
+                    return Err(String::from("its submit cooldown disagrees with outcome"));
+                }
+                if let Some(interval) = &submit.echo {
+                    check_interval(interval)?;
+                }
+                submit.record.as_deref()
+            }
         };
-        if record.seat != seat {
+        if let Some(record) = record
+            && record.seat != seat
+        {
             return Err(format!("its turn record names seat {}", record.seat));
         }
         Ok(())

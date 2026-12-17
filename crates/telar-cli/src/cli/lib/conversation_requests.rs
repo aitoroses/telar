@@ -1,4 +1,5 @@
 use super::conversation_auth::{Binding, hex};
+use super::conversation_echo::{EchoInterval, EchoWitness, check_interval, check_witness};
 use super::home::{InstallationHome, files_for_dir};
 use super::sealed::{UnsealError, seal, unseal};
 use super::seat_state::guard_seat_in;
@@ -7,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use telar_core::trail::WorkOutcome;
 use telar_powers::files::{
     FilesError, FilesPower, list_private_names, read_durable_private, remove_private,
     replace_private,
@@ -21,7 +23,7 @@ const ID_MAX: usize = 128;
 const TEXT_MAX: usize = 1_048_576;
 const ROWS_MAX: usize = 256;
 const FILE_MAX: usize = 8_388_608;
-const RESERVE: usize = 1024;
+const RESERVE: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -31,6 +33,7 @@ pub enum Reason {
     SeatEnded,
     Revoked,
     SessionChanged,
+    LaunchFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +61,7 @@ impl TryFrom<Reason> for Invalidation {
             Reason::SeatEnded => Ok(Self::SeatEnded),
             Reason::Revoked => Ok(Self::Revoked),
             Reason::SessionChanged => Ok(Self::SessionChanged),
-            Reason::Held | Reason::SecondPending => Err(String::from(
+            Reason::Held | Reason::SecondPending | Reason::LaunchFailed => Err(String::from(
                 "REFUSED: admission-only reason cannot invalidate a pending request",
             )),
         }
@@ -111,15 +114,46 @@ struct Row {
     state: State,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RequestRowInfo {
+    pub(super) receipt: Receipt,
+    pub(super) outcome: Option<WorkOutcome>,
+    pub(super) echo: Option<EchoInterval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SubmitClaim {
+    pub(super) launch: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 enum State {
-    Pending { text: String },
-    Executing { launch: String },
-    Settled { launch: String, work: String },
-    Refused { reason: Reason },
-    Refusing { reason: Reason },
-    Indeterminate { launch: String },
+    Pending {
+        text: String,
+    },
+    Executing {
+        launch: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        witness: Option<EchoWitness>,
+    },
+    Settled {
+        launch: String,
+        work: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        echo: Option<EchoInterval>,
+    },
+    Refused {
+        reason: Reason,
+    },
+    Refusing {
+        reason: Reason,
+    },
+    Indeterminate {
+        launch: String,
+    },
 }
 
 fn digest(fields: &[&str]) -> String {
@@ -145,7 +179,7 @@ fn fingerprint(b: &Binding, id: &str, target: &str, text: &str) -> String {
     ])
 }
 
-fn bounded(text: &str) -> bool {
+pub(super) fn bounded(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= ID_MAX
         && text.trim() == text
@@ -168,6 +202,7 @@ fn refusal_note(seat: &str, reason: Reason) -> String {
         Reason::SessionChanged => "its session changed",
         Reason::Held => "a terminal holds the seat",
         Reason::SecondPending => "another request is live",
+        Reason::LaunchFailed => "its launch failed before sending",
     };
     format!("seat {seat}: its conversation request is refused: {why}")
 }
@@ -188,8 +223,32 @@ impl State {
     fn links(&self) -> Vec<&str> {
         match self {
             Self::Pending { .. } | Self::Refused { .. } | Self::Refusing { .. } => Vec::new(),
-            Self::Executing { launch } | Self::Indeterminate { launch } => vec![launch],
-            Self::Settled { launch, work } => vec![launch, work],
+            Self::Executing { launch, .. } | Self::Indeterminate { launch } => vec![launch],
+            Self::Settled { launch, work, .. } => vec![launch, work],
+        }
+    }
+
+    fn check_extra(&self) -> Result<(), String> {
+        match self {
+            Self::Executing {
+                witness: Some(w), ..
+            } => check_witness(w),
+            Self::Settled { outcome, echo, .. } => {
+                if let Some(raw) = outcome
+                    && WorkOutcome::parse(raw).is_none()
+                {
+                    return Err(String::from("its settled outcome is invalid"));
+                }
+                if let Some(interval) = echo {
+                    check_interval(interval)?;
+                }
+                Ok(())
+            }
+            Self::Pending { .. }
+            | Self::Executing { witness: None, .. }
+            | Self::Refused { .. }
+            | Self::Refusing { .. }
+            | Self::Indeterminate { .. } => Ok(()),
         }
     }
 }
@@ -217,8 +276,19 @@ impl Row {
         }
     }
 
+    const fn unresolved_send(&self) -> bool {
+        matches!(
+            self.state,
+            State::Executing { .. } | State::Indeterminate { .. }
+        )
+    }
+
     const fn barrier(&self) -> bool {
         self.active() || self.refusing().is_some()
+    }
+
+    const fn needs_reconcile(&self) -> bool {
+        matches!(self.state, State::Pending { .. } | State::Refusing { .. })
     }
 
     fn receipt(&self) -> Option<Receipt> {
@@ -264,6 +334,7 @@ impl Journal {
         {
             return Err(String::from("it names an invalid request"));
         }
+        row.state.check_extra()?;
         let State::Pending { text } = &row.state else {
             return Ok(());
         };
@@ -300,7 +371,10 @@ impl Journal {
             let valid = match reason {
                 Reason::Held => true,
                 Reason::SecondPending => active == 1,
-                Reason::SeatEnded | Reason::Revoked | Reason::SessionChanged => active == 0,
+                Reason::SeatEnded
+                | Reason::Revoked
+                | Reason::SessionChanged
+                | Reason::LaunchFailed => active == 0,
             };
             if !valid {
                 return Err(String::from("it holds an invalid refusal combination"));
@@ -500,16 +574,7 @@ impl ConversationRequests {
     }
 
     pub fn status(&self, binding: &Binding, id: &str) -> Result<Option<Receipt>, String> {
-        self.admissible(binding, id)?;
-        let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
-        let mut journal = self.load(&binding.seat)?;
-        self.finish_refusing(&mut journal, None)?;
-        journal
-            .requests
-            .iter()
-            .find(|r| r.is(binding, id))
-            .map(|r| r.confirmed(&binding.seat))
-            .transpose()
+        Ok(self.inspect_row(binding, id)?.map(|info| info.receipt))
     }
 
     pub fn candidate(&self, seat: &str) -> Result<Option<Candidate>, String> {
@@ -533,6 +598,7 @@ impl ConversationRequests {
     pub fn begin(&self, candidate: &Candidate, launch: &str) -> Result<Receipt, String> {
         let next = State::Executing {
             launch: launch.to_owned(),
+            witness: None,
         };
         self.step(&candidate.binding, &candidate.id, next, |row| {
             let State::Pending { text } = &row.state else {
@@ -550,19 +616,257 @@ impl ConversationRequests {
         work: Option<&str>,
     ) -> Result<Receipt, String> {
         let (launch, work) = (launch.to_owned(), work.map(ToOwned::to_owned));
-        let exec = State::Executing {
-            launch: launch.clone(),
-        };
-        let unsure = State::Indeterminate {
-            launch: launch.clone(),
-        };
-        let (next, settle) = match work {
-            Some(work) => (State::Settled { launch, work }, true),
-            None => (State::Indeterminate { launch }, false),
-        };
+        let (next, settle) = work.map_or_else(
+            || {
+                (
+                    State::Indeterminate {
+                        launch: launch.clone(),
+                    },
+                    false,
+                )
+            },
+            |work| {
+                (
+                    State::Settled {
+                        launch: launch.clone(),
+                        work,
+                        outcome: None,
+                        echo: None,
+                    },
+                    true,
+                )
+            },
+        );
         self.step(binding, id, next, |row| {
-            row.state == exec || (settle && row.state == unsure)
+            matches!(&row.state, State::Executing { launch: l, .. } if *l == launch)
+                || (settle
+                    && matches!(&row.state, State::Indeterminate { launch: l } if *l == launch))
         })
+    }
+
+    pub(super) fn claim_pending(
+        &self,
+        candidate: &Candidate,
+        (launch, work_budget): (&str, &str),
+        witness: Option<EchoWitness>,
+    ) -> Result<Option<SubmitClaim>, String> {
+        self.admissible(&candidate.binding, &candidate.id)?;
+        if !bounded(launch) || !bounded(work_budget) {
+            return Err(String::from("REFUSED: the launch or work id is invalid"));
+        }
+        if let Some(w) = &witness {
+            check_witness(w).map_err(|e| format!("REFUSED: {e}"))?;
+        }
+        let _guard = guard_seat_in(&self.state_dir, &candidate.binding.seat)?;
+        let mut journal = self.load(&candidate.binding.seat)?;
+        self.finish_refusing(&mut journal, None)?;
+        let Some(row) = journal
+            .requests
+            .iter_mut()
+            .find(|r| r.is(&candidate.binding, &candidate.id))
+        else {
+            return Ok(None);
+        };
+        let State::Pending { text } = &row.state else {
+            return Ok(None);
+        };
+        if row.target != candidate.target.0 || *text != candidate.text {
+            return Ok(None);
+        }
+        row.state = State::Executing {
+            launch: launch.to_owned(),
+            witness,
+        };
+        self.store(&journal, RESERVE)?;
+        Ok(Some(SubmitClaim {
+            launch: launch.to_owned(),
+        }))
+    }
+
+    pub(super) fn resolve_settled(
+        &self,
+        (binding, id): (&Binding, &str),
+        (launch, work): (&str, &str),
+        outcome: WorkOutcome,
+        echo: Option<EchoInterval>,
+    ) -> Result<Receipt, String> {
+        self.admissible(binding, id)?;
+        if !bounded(launch) || !bounded(work) {
+            return Err(String::from("REFUSED: the launch or work id is invalid"));
+        }
+        if let Some(interval) = &echo {
+            check_interval(interval).map_err(|e| format!("REFUSED: {e}"))?;
+        }
+        let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
+        let mut journal = self.load(&binding.seat)?;
+        self.finish_refusing(&mut journal, None)?;
+        let row = journal
+            .requests
+            .iter_mut()
+            .find(|r| r.is(binding, id))
+            .ok_or_else(|| String::from("REFUSED: no such request"))?;
+        match &row.state {
+            State::Settled {
+                launch: l, work: w, ..
+            } if l == launch && w == work => return row.confirmed(&binding.seat),
+            State::Executing { launch: l, .. } | State::Indeterminate { launch: l }
+                if l == launch => {}
+            State::Pending { .. }
+            | State::Executing { .. }
+            | State::Settled { .. }
+            | State::Refused { .. }
+            | State::Refusing { .. }
+            | State::Indeterminate { .. } => return Err(conflict()),
+        }
+        row.state = State::Settled {
+            launch: launch.to_owned(),
+            work: work.to_owned(),
+            outcome: Some(outcome.as_str().to_owned()),
+            echo,
+        };
+        let receipt = row.confirmed(&binding.seat)?;
+        self.store(&journal, 0).map(|()| receipt)
+    }
+
+    pub(super) fn refuse_pending_launch_failed(
+        &self,
+        binding: &Binding,
+        id: &str,
+        mut err: Option<&mut (dyn Write + '_)>,
+    ) -> Result<bool, String> {
+        self.admissible(binding, id)?;
+        let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
+        let mut journal = self.load(&binding.seat)?;
+        self.finish_refusing(&mut journal, err.as_deref_mut())?;
+        let Some(row) = journal
+            .requests
+            .iter_mut()
+            .find(|r| r.is(binding, id) && matches!(r.state, State::Pending { .. }))
+        else {
+            return Ok(false);
+        };
+        row.state = State::Refusing {
+            reason: Reason::LaunchFailed,
+        };
+        self.store(&journal, 0)?;
+        self.finish_refusing(&mut journal, err).map(|()| true)
+    }
+
+    pub(super) fn refuse_executing(
+        &self,
+        (binding, id, launch): (&Binding, &str, &str),
+        reason: Reason,
+        mut err: Option<&mut (dyn Write + '_)>,
+    ) -> Result<bool, String> {
+        self.admissible(binding, id)?;
+        let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
+        let mut journal = self.load(&binding.seat)?;
+        self.finish_refusing(&mut journal, err.as_deref_mut())?;
+        let row = journal
+            .requests
+            .iter_mut()
+            .find(|r| r.is(binding, id))
+            .ok_or_else(|| String::from("REFUSED: no such request"))?;
+        match &row.state {
+            State::Refused { reason: r } if *r == reason => return Ok(false),
+            State::Executing { launch: l, .. } if l == launch => {}
+            State::Pending { .. }
+            | State::Executing { .. }
+            | State::Settled { .. }
+            | State::Refused { .. }
+            | State::Refusing { .. }
+            | State::Indeterminate { .. } => return Err(conflict()),
+        }
+        row.state = State::Refusing { reason };
+        self.store(&journal, 0)?;
+        self.finish_refusing(&mut journal, err).map(|()| true)
+    }
+
+    pub(super) fn has_executing_match(
+        &self,
+        binding: &Binding,
+        id: &str,
+        launch: &str,
+        work: &str,
+    ) -> Result<bool, String> {
+        self.admissible(binding, id)?;
+        let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
+        let journal = self.load(&binding.seat)?;
+        Ok(journal.requests.iter().any(|r| {
+            r.is(binding, id)
+                && match &r.state {
+                    State::Executing { launch: l, .. } | State::Indeterminate { launch: l } => {
+                        l == launch
+                    }
+                    State::Settled {
+                        launch: l, work: w, ..
+                    } => l == launch && w == work,
+                    State::Pending { .. } | State::Refused { .. } | State::Refusing { .. } => false,
+                }
+        }))
+    }
+
+    pub(super) fn executing_witness(
+        &self,
+        binding: &Binding,
+        id: &str,
+        launch: &str,
+    ) -> Result<Option<EchoWitness>, String> {
+        self.admissible(binding, id)?;
+        let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
+        let journal = self.load(&binding.seat)?;
+        Ok(journal.requests.iter().find_map(|r| {
+            if !r.is(binding, id) {
+                return None;
+            }
+            match &r.state {
+                State::Executing {
+                    launch: l,
+                    witness: Some(w),
+                } if l == launch => Some(w.clone()),
+                State::Pending { .. }
+                | State::Executing { .. }
+                | State::Settled { .. }
+                | State::Refused { .. }
+                | State::Refusing { .. }
+                | State::Indeterminate { .. } => None,
+            }
+        }))
+    }
+
+    pub(super) fn has_unresolved_send(&self, seat: &str) -> Result<bool, String> {
+        Ok(self.load(seat)?.requests.iter().any(Row::unresolved_send))
+    }
+
+    pub(super) fn inspect_row(
+        &self,
+        binding: &Binding,
+        id: &str,
+    ) -> Result<Option<RequestRowInfo>, String> {
+        self.admissible(binding, id)?;
+        let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
+        let mut journal = self.load(&binding.seat)?;
+        self.finish_refusing(&mut journal, None)?;
+        let Some(row) = journal.requests.iter().find(|r| r.is(binding, id)) else {
+            return Ok(None);
+        };
+        let receipt = row.confirmed(&binding.seat)?;
+        let (outcome, echo) = match &row.state {
+            State::Settled { outcome, echo, .. } => (
+                outcome.as_deref().and_then(WorkOutcome::parse),
+                echo.clone(),
+            ),
+            State::Pending { .. }
+            | State::Executing { .. }
+            | State::Refused { .. }
+            | State::Refusing { .. }
+            | State::Indeterminate { .. } => (None, None),
+        };
+        Ok(Some(RequestRowInfo {
+            receipt,
+            outcome,
+            echo,
+        }))
     }
 
     fn step(
@@ -638,6 +942,10 @@ impl ConversationRequests {
 
     pub(super) fn reserved(&self, seat: &str) -> Result<bool, String> {
         Ok(self.load(seat)?.requests.iter().any(Row::barrier))
+    }
+
+    pub(super) fn needs_reconcile(&self, seat: &str) -> Result<bool, String> {
+        Ok(self.load(seat)?.requests.iter().any(Row::needs_reconcile))
     }
 
     pub(super) fn seats(&self) -> Result<Vec<String>, String> {

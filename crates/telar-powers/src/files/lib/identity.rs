@@ -29,8 +29,8 @@ impl FileIdentity {
         Self { dev, ino }
     }
 
-    #[cfg(all(target_os = "linux", test))]
-    pub(super) const fn dev_ino(self) -> (u64, u64) {
+    #[must_use]
+    pub const fn dev_ino(self) -> (u64, u64) {
         (self.dev, self.ino)
     }
 }
