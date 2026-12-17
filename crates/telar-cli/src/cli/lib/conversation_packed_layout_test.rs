@@ -361,6 +361,55 @@ mod tests {
         );
     }
     #[test]
+    fn dense_probes_share_a_page_only_when_the_turn_can_afford_it() {
+        use super::super::attach_transcript::Transcript;
+        use super::super::conversation_source_view::{SOURCE_PAGE_BYTES, SourceCache};
+        use std::fs;
+        use telar_scratch::scratch;
+        let root = scratch("dense-source").unwrap();
+        let file = root.join("source.jsonl");
+        let mut data = vec![b'x'; SOURCE_PAGE_BYTES];
+        data[512] = b'y';
+        data[800] = b'z';
+        fs::write(&file, data).unwrap();
+        let at = Transcript::locate(root.to_str().unwrap(), file.to_str().unwrap()).unwrap();
+        let stamp = at.stamp().unwrap();
+        for cap in [1_024, SOURCE_PAGE_BYTES + 512] {
+            let mut cache = SourceCache::new(1);
+            let mut metrics = HistoryMetrics::default();
+            let mut tb = TurnBudget::with_caps(cap, 0, 0);
+            let mut view = SourceView::file(&at, stamp, &mut cache, &mut tb, &mut metrics);
+            assert_eq!(view.read_byte(128), Ok(b'x'));
+            assert_eq!(view.read_byte(0), Ok(b'x'));
+            assert_eq!(view.metrics.read_bytes, 512);
+            assert_eq!(view.read_byte(512), Ok(b'y'));
+            assert_eq!(view.read_byte(800), Ok(b'z'));
+            assert_eq!(view.metrics.read_bytes, cap);
+            assert_eq!(view.budget.read_rem(), 0);
+            let last = view.read_byte(8_192);
+            if cap < SOURCE_PAGE_BYTES {
+                assert_eq!(last, Err(SourceErr::Budget));
+            } else {
+                assert_eq!(last, Ok(b'x'));
+            }
+        }
+        let mut cache = SourceCache::new(1);
+        let mut metrics = HistoryMetrics::default();
+        let mut tb = TurnBudget::fresh();
+        let mut view = SourceView::file(&at, stamp, &mut cache, &mut tb, &mut metrics);
+        for offset in [0, 256, 8_192, 8_448] {
+            assert_eq!(view.read_byte(offset), Ok(b'x'));
+        }
+        assert_eq!(view.metrics.read_bytes, 1_024);
+        fs::write(&file, vec![b'x'; SOURCE_PAGE_BYTES + 1]).unwrap();
+        assert_eq!(
+            view.read_byte(8_704),
+            Err(SourceErr::StampChanged(at.stamp().unwrap()))
+        );
+        assert_eq!(view.metrics.read_bytes, 1_024 + SOURCE_PAGE_BYTES);
+    }
+
+    #[test]
     fn cold_escape_resumes_on_every_read_boundary() {
         use super::super::attach_transcript::Transcript;
         use super::super::conversation_source_view::{
