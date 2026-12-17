@@ -17,6 +17,9 @@ pub(super) struct Report {
     pub(super) bytes_total: u64,
     pub(super) bytes_current: i64,
     pub(super) peak: Peak,
+    pub(super) peak_phase: &'static str,
+    pub(super) final_snapshot: Snapshot,
+    pub(super) final_live_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,6 +71,8 @@ struct Trace {
     live: BTreeMap<usize, Allocation>,
     current: Snapshot,
     peak: Peak,
+    phase: &'static str,
+    peak_phase: &'static str,
     seq: u64,
     total_seq: u64,
     working_seq: u64,
@@ -100,6 +105,7 @@ impl Trace {
         }
         if self.current.total() > self.peak.total.total() {
             self.peak.total = self.current;
+            self.peak_phase = self.phase;
             self.total_seq = self.seq;
         }
         if self.current.working > self.peak.working.working {
@@ -115,6 +121,7 @@ impl Trace {
             self.peak.total = self.current;
         } else if self.current.total() > self.peak.total.total() {
             self.peak.total = self.current;
+            self.peak_phase = self.phase;
             self.total_seq = self.seq;
         }
         if self.working_seq == self.seq {
@@ -246,6 +253,10 @@ pub(super) fn current_snapshot() -> Snapshot {
     out
 }
 
+pub(super) fn set_phase(phase: &'static str) {
+    identify(|t| t.phase = phase);
+}
+
 fn identify(f: impl FnOnce(&mut Trace)) {
     STACK.with(|states| {
         if let Some(t) = states
@@ -353,6 +364,9 @@ fn measure_inner(trace: Option<Trace>, f: impl FnOnce()) -> Report {
             let mut report = mem::take(&mut state.info);
             if let Some(t) = state.trace.take() {
                 report.peak = t.peak;
+                report.peak_phase = t.peak_phase;
+                report.final_snapshot = t.current;
+                report.final_live_count = t.live.len();
             }
             report
         })

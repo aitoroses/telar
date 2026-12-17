@@ -1,6 +1,9 @@
 #[cfg(test)]
 #[path = "conversation_reopen_r1_alloc_test.rs"]
 mod alloc_tests;
+#[cfg(test)]
+#[path = "conversation_o2_findings_test.rs"]
+mod o2_findings;
 
 #[cfg(test)]
 mod tests {

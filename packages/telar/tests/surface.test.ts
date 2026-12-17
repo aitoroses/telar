@@ -779,6 +779,29 @@ describe("telar.conversation/1 frames", () => {
     refused({ ...head, kind: "interrupt", requestId: "r" }, "INVALID_FRAME");
   });
 
+  it("recognizes only own root keys and refuses prototype and extra keys as INVALID_FRAME", () => {
+    const validFrames: readonly (readonly [string, ConversationDirection])[] = [
+      [JSON.stringify({ ...head, kind: "register", requestId: "€" }), "client-to-host"],
+      [JSON.stringify({ ...head, kind: "ack", requestId: "€", cursor }), "client-to-host"],
+      [JSON.stringify({ ...head, kind: "focus", requestId: "f-1" }), "host-to-client"],
+      [
+        JSON.stringify({ ...head, kind: "error", code: "CONFLICT", requestId: "€" }),
+        "host-to-client",
+      ],
+    ];
+    for (const [raw, dir] of validFrames) {
+      expect(decode(raw, dir)).toMatchObject({ ok: true });
+      const prefix = raw.slice(0, -1);
+      for (const key of ["constructor", "toString", "valueOf", "__proto__", "extra"]) {
+        for (const val of ["1", '"x"']) {
+          const res = decode(`${prefix},"${key}":${val}}`, dir);
+          expect(res).toMatchObject({ ok: false, code: "INVALID_FRAME" });
+          if (!res.ok) expect(res.message).not.toContain("€");
+        }
+      }
+    }
+  });
+
   it("refuses counter tokens that are not plain integers before they can round", () => {
     expect(decode(wire("9007199254740991"))).toMatchObject({ ok: true });
     for (const [offset, order, revision] of [
