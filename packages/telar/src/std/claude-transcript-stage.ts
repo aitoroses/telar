@@ -317,7 +317,7 @@ export const updateDigest = (
   return bytes;
 };
 
-const digestAscii: unknown = Reflect.get(globalThis, "__telar_digest_ascii");
+const digestUtf16: unknown = Reflect.get(globalThis, "__telar_digest_utf16");
 
 const isDigest = (result: unknown): result is DigestWords =>
   Array.isArray(result) &&
@@ -328,8 +328,8 @@ export const digestRange = (d: DigestState, s: string, start: number, end: numbe
   let pos = start;
   while (pos < end) {
     const stop = Math.min(pos + 16_384, end);
-    if (typeof digestAscii === "function" && stop - pos >= 128) {
-      const result: unknown = Reflect.apply(digestAscii, undefined, [
+    if (typeof digestUtf16 === "function" && stop - pos >= 128) {
+      const result: unknown = Reflect.apply(digestUtf16, undefined, [
         s.slice(pos, stop),
         d.len >>> 0,
         finishDigestWords(d),

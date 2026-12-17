@@ -32,7 +32,7 @@ use telar_core::protocol::{
 };
 use telar_js::{JsNetworkBridge, VerifiedModule};
 use telar_powers::process::{CallDeadline, ExitCode};
-use telar_scenario::loader::load_scenario_from_str;
+use telar_scenario::loader::load_pack_scenario;
 use telar_scenario::plugin::{PluginHost, PluginSet, PluginTransport, StdioFrame};
 use telar_scenario::runner::prepare_moves;
 use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
@@ -340,7 +340,7 @@ fn check_config(
     let warn_mode = warn_mode_of(transport.declaration());
     let plugins =
         ScenarioPlugins::from_transport(&admitted.source, admitted.module.clone(), transport)?;
-    let scenario_count = run_pack(&admitted.raw_spec, &admitted.config, pack, &plugins)?;
+    let scenario_count = run_pack(&admitted.spec, &admitted.config, pack, &plugins)?;
     let (delta_lines, stuck_lines) = check_trail_compatibility(
         (&admitted.name, &admitted.spec, &admitted.module),
         &admitted.config,
@@ -642,7 +642,7 @@ fn check_trail_compatibility(
 }
 
 fn run_pack(
-    spec: &Value,
+    spec: &InstallationSpec,
     config: &Value,
     pack: Value,
     plugins: &ScenarioPlugins,
@@ -652,19 +652,16 @@ fn run_pack(
     };
     let count = scenarios.len();
     for scenario in scenarios {
-        let Value::Object(mut scenario) = scenario else {
+        let Value::Object(scenario) = scenario else {
             return Err(String::from("install:pack: expected a scenario object"));
         };
-        scenario.insert(String::from("spec"), spec.clone());
-        scenario.insert(String::from("config"), config.clone());
-        let loaded = load_scenario_from_str(&Value::Object(scenario).to_string(), None, "")
-            .map_err(|issues| {
-                issues
-                    .into_iter()
-                    .map(|issue| issue.to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })?;
+        let loaded = load_pack_scenario(scenario, spec, config).map_err(|issues| {
+            issues
+                .into_iter()
+                .map(|issue| issue.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })?;
         let scoped = plugins.for_scenario(&loaded);
         let active = scoped.as_ref().unwrap_or(&plugins.default);
         let options = RunOptions::in_memory(default_validators())

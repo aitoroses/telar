@@ -2050,6 +2050,7 @@ dependencies = [
 name = "telar-powers"
 version = "6.54.5"
 dependencies = [
+ "kqueue",
  "notify",
  "rusqlite",
  "rustix",

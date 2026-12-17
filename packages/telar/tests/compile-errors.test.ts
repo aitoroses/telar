@@ -63,6 +63,34 @@ describe("compile() structural validation", () => {
     expect(() => compile(minimalInst({ root: otherProto }))).toThrow(/unknown root protocol/);
   });
 
+  it("lowers a reused contract once per compilation", () => {
+    const shape = contract("shared", { text: nonEmpty });
+    let reads = 0;
+    const shared = {
+      ...shape,
+      get schema() {
+        reads++;
+        return shape.schema;
+      },
+    };
+    const p = protocol("root", {
+      states: ["open", "mid", "done"],
+      start: "open",
+      final: ["done"],
+      data: baseData,
+      steps: [
+        step("one", { from: "open", to: "mid", needs: [answer(user, shared)] }),
+        step("two", { from: "mid", to: "done", needs: [answer(user, shared)] }),
+      ],
+    });
+    const input = minimalInst({ root: p, protocols: [p] });
+    reads = 0;
+    const first = compile(input);
+    expect(reads).toBe(1);
+    expect(compile(input)).toEqual(first);
+    expect(reads).toBe(2);
+  });
+
   it("rejects conflicting schemas with the same name", () => {
     const s1 = contract("dup", { a: nonEmpty });
     const s2 = contract("dup", { b: nonEmpty });

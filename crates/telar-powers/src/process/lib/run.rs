@@ -398,8 +398,39 @@ fn read_bounded(pipe: &mut impl Read, shared: &Mutex<Vec<u8>>, limit: usize) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn exit_signal(child: &Child) -> Option<impl FnOnce(Duration) + use<>> {
+    use kqueue::{EventFilter, FilterFlag, Watcher};
+
+    let mut queue = Watcher::new().ok()?;
+    let pid = i32::try_from(child.id()).ok()?;
+    queue
+        .add_pid(pid, EventFilter::EVFILT_PROC, FilterFlag::NOTE_EXIT)
+        .ok()?;
+    queue.watch().ok()?;
+    Some(move |remaining| drop(queue.poll(Some(remaining))))
+}
+
+#[cfg(target_os = "linux")]
+fn exit_signal(child: &Child) -> Option<impl FnOnce(Duration) + use<>> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+
+    let fd = pidfd_open(Pid::from_child(child), PidfdFlags::empty()).ok()?;
+    Some(move |remaining: Duration| {
+        if let Ok(timeout) = Timespec::try_from(remaining) {
+            let _ready = poll(&mut [PollFd::new(&fd, PollFlags::IN)], Some(&timeout));
+        }
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const fn exit_signal(_child: &Child) -> Option<fn(Duration)> {
+    None
+}
+
 fn wait_exit(child: &mut Child, deadline: Option<Instant>) -> Option<i32> {
-    let (_tx, rx) = mpsc::channel::<()>();
+    let mut signal = exit_signal(child);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status.code().unwrap_or(1)),
@@ -410,8 +441,10 @@ fn wait_exit(child: &mut Child, deadline: Option<Instant>) -> Option<i32> {
         if rem.is_zero() {
             return None;
         }
-        match rx.recv_timeout(rem.min(WAIT_POLL_STEP)) {
-            Ok(()) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+        if let Some(wait) = signal.take() {
+            wait(rem);
+        } else {
+            super::wait_step(rem.min(WAIT_POLL_STEP));
         }
     }
 }

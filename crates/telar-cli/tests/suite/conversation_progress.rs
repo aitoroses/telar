@@ -11,7 +11,7 @@ pub(crate) mod tests {
         CHAT, Keys, OPERATOR_KEY, Rig, UI_KEY, hex, history, recv, send,
     };
     use crate::host_runners::tests::World;
-    use crate::support::{telar_bin, world_process};
+    use crate::support::{telar_bin, wait_on_pass, world_process};
     use core::time::Duration;
     use serde_json::{Value, json};
     use std::fs;
@@ -120,32 +120,6 @@ pub(crate) mod tests {
             recv(&mut io)
         }
 
-        #[cfg(target_os = "macos")]
-        pub(crate) fn pass_wakeup(&self) -> impl Fn() {
-            use kqueue::{EventFilter, FilterFlag, Watcher};
-
-            let mut queue = Watcher::new().unwrap();
-            queue
-                .add_filename(
-                    self.w.xdg[2].join("telar/acme"),
-                    EventFilter::EVFILT_VNODE,
-                    FilterFlag::NOTE_WRITE,
-                )
-                .unwrap();
-            queue.watch().unwrap();
-            move || assert!(!queue.poll_forever(None).unwrap().is_err())
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        pub(crate) fn pass_wakeup(&self) -> impl Fn() {
-            let passes = files_at(&self.w.xdg[2].join("telar/acme"))
-                .watch("last-pass.json")
-                .unwrap();
-            move || {
-                passes.recv().unwrap();
-            }
-        }
-
         fn last_pass(&self) -> Option<Value> {
             let path = self.w.xdg[2].join("telar/acme/last-pass.json");
             let record: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
@@ -162,28 +136,15 @@ pub(crate) mod tests {
             }
         }
 
-        pub(crate) fn wait_on_pass<T>(&self, read: impl Fn() -> Option<T>) -> T {
-            if let Some(result) = read() {
-                return result;
-            }
-            let wakeup = self.pass_wakeup();
-            let mut result = read();
-            while result.is_none() {
-                wakeup();
-                result = read();
-            }
-            result.unwrap()
-        }
-
         pub(crate) fn bound_hello(&self, purpose: &str, seat: &str) -> String {
-            self.wait_on_pass(|| {
+            wait_on_pass(&self.w, || {
                 let reply = self.hello(purpose, seat);
                 (!reply.contains("UNKNOWN_BINDING")).then_some(reply)
             })
         }
 
         pub(crate) fn wait_works(&self, n: usize) {
-            self.wait_on_pass(|| (self.works() >= n).then_some(()));
+            wait_on_pass(&self.w, || (self.works() >= n).then_some(()));
         }
 
         pub(crate) fn wait_err(&self, needle: &str) {

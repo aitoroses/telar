@@ -22,7 +22,7 @@
   "crates/telar-core/src/case/lib/effects.rs": 1621,
   "crates/telar-core/src/case/lib/engine.rs": 1119,
   "crates/telar-core/src/case/lib/needs.rs": 1183,
-  "crates/telar-core/src/case/lib/table_apply.rs": 1407,
+  "crates/telar-core/src/case/lib/table_apply.rs": 1404,
   "crates/telar-core/src/protocol/lib/admit_wire.rs": 1550,
   "crates/telar-core/src/protocol/lib/schema.rs": 1114,
   "crates/telar-core/tests/formal/explore.rs": 2726,
@@ -38,9 +38,8 @@
   "crates/telar-view/src/build/lib.rs": 1350,
   "crates/telar-view/src/render/show.rs": 1067,
   "crates/telar-view/tests/suite/both_ways.rs": 4857,
-  "packages/telar/src/compile.ts": 2203,
+  "packages/telar/src/compile.ts": 2200,
   "packages/telar/src/install.ts": 1100,
-  "packages/telar/tests/git-workspace.test.ts": 1004,
   "packages/telar/tests/guild-conversation.test.ts": 1031,
   "packages/telar/tests/observe-http.test.ts": 2261
 }

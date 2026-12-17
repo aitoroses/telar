@@ -439,15 +439,19 @@ mod tests {
 
         let source = r#"
           import { newDigest, updateDigestUnit, digestRange } from "telar/std/claude-transcript-stage.js";
-          const native = globalThis.__telar_digest_ascii;
+          const native = globalThis.__telar_digest_utf16;
           if (typeof native !== "function") throw Error("missing block digest");
           const block = "a".repeat(16384);
-          for (const text of [block + "x", "é", "漢", "\ud800", "\udc00", "🙂"]) {
+          for (const text of [block + "x", "é".repeat(16385), "🙂".repeat(8193), "\ud800", "\udc00"]) {
             if (native(text, 0, [0, 0, 0, 0]) != null) throw Error("missing scalar fallback");
+          }
+          for (const part of ["é".repeat(16384), "漢".repeat(16384), "🙂".repeat(8192)]) {
+            if (!Array.isArray(native(part, 0, [0, 0, 0, 0]))) throw Error("unicode block declined");
           }
           const fast = newDigest(), slow = newDigest();
           const ascii = Array.from({length: 128}, (_, i) => String.fromCharCode(i)).join("");
           for (const part of ["x", ascii.slice(1), ascii, block, block + ascii,
+                              "é".repeat(16384), "漢".repeat(16384), "🙂".repeat(8192), "xé漢🙂".repeat(1024),
                               block.slice(1) + "🙂" + block, "\ud800" + block, block + "\udc00"]) {
             const text = "!" + part + "?";
             digestRange(fast, text, 1, text.length - 1);

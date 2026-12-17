@@ -10,6 +10,7 @@ pub(crate) mod tests {
     use crate::conversation_lifecycle::host::term;
     use crate::conversation_progress::tests::{Chat, connect};
     use crate::host_runners::tests::World;
+    use crate::support::wait_on_pass;
     use serde_json::{Value, json};
     use std::fs::{self, OpenOptions};
     use std::io::{BufReader, Seek, SeekFrom, Write};
@@ -145,7 +146,7 @@ pub(crate) mod tests {
 
     fn surface_as(chat: &Chat, surface: &str, key: [u8; 32]) -> (BufReader<UnixStream>, Value) {
         let nonce = hex(&[3_u8; 32]);
-        chat.wait_on_pass(|| {
+        wait_on_pass(&chat.w, || {
             let mut io = BufReader::new(connect(&chat.socket()));
             let hello = json!({ "auth": "telar.conversation-auth/1", "purpose": "surface", "surface": surface, "seat": "s-000001", "nonce": nonce });
             send(&mut io, &hello);

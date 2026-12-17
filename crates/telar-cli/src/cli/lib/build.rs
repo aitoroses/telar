@@ -1,6 +1,6 @@
 use super::config_imports::parse_imports;
 use super::configuration::{ConfigFailure, require_named_export};
-use super::installation::{plugin_factory, verify_source};
+use super::installation::{open_installation, verify_source};
 use super::refusal::cli_refusal;
 use super::sdk::{add_sdk_types, is_sdk_specifier};
 use super::typescript::{TS_CONFIG, check_types};
@@ -137,7 +137,7 @@ fn declared_name(path: &str, text: &str) -> Result<Namespace, Refusal> {
         )
     };
     let module = verify_source(path, text.as_bytes()).map_err(refused)?;
-    let (namespace, _) = plugin_factory(path, module).map_err(refused)?;
+    let (namespace, _) = open_installation(path, &module).map_err(refused)?;
     require_named_export(path, text, namespace.as_str()).map_err(|failure| match failure {
         ConfigFailure::Refused(refusal) => refusal,
         ConfigFailure::Failed(message) => refused(message),
