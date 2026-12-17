@@ -188,10 +188,7 @@ jobs:
             --test-path modules/scenarios/tests \
             --test-path tests/consult-owner-told-proof.test.ts \
             --test-path tests/trail-seats.test.ts; then
-            {
-              echo "check-guild: latest aitoroses/telar-guild release failed compatibility check against built telar ($(git rev-parse HEAD))."
-              echo "fix: keep it deprecated until guild moves to its replacement (mark any export or API the installation uses @deprecated, then remove it in a later major release)."
-            } >>"$GITHUB_STEP_SUMMARY"
+            echo "check-guild: latest aitoroses/telar-guild release failed compatibility check against built telar ($(git rev-parse HEAD))." >>"$GITHUB_STEP_SUMMARY"
             exit 1
           fi
       - name: Report check-guild commit status on workflow_dispatch
