@@ -146,6 +146,18 @@ impl SubmitLink {
         }
     }
 
+    pub(super) fn agrees(
+        &self,
+        (work, ordinal): (&str, u64),
+        (profile, session): (&str, &str),
+    ) -> bool {
+        let owned = Self::new(("", "", ordinal), (profile, session));
+        self.work == work
+            && self.ordinal == ordinal
+            && self.profile == owned.profile
+            && self.session == owned.session
+    }
+
     fn strings(&self) -> [&str; 4] {
         [&self.launch, &self.work, &self.profile, &self.session]
     }
@@ -154,6 +166,8 @@ impl SubmitLink {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Commit {
+    pub(super) work_id: String,
+    pub(super) ordinal: u64,
     pub(super) work: String,
     pub(super) outcome: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -167,6 +181,7 @@ pub(super) struct CommitInterrupt {
     pub(super) generation: String,
     pub(super) request_id: String,
     pub(super) attempt: String,
+    pub(super) sent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,6 +232,8 @@ enum State {
         attempt: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         launch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<Commit>,
     },
 }
 
@@ -306,10 +323,12 @@ impl State {
             Self::Control {
                 attempt,
                 launch: Some(launch),
+                ..
             } => vec![attempt, launch],
             Self::Control {
                 attempt,
                 launch: None,
+                ..
             } => vec![attempt],
             Self::Executing {
                 launch,
@@ -382,7 +401,7 @@ impl Row {
     const fn unresolved_send(&self) -> bool {
         matches!(
             self.state,
-            State::Executing { .. } | State::Indeterminate { .. }
+            State::Executing { .. } | State::Indeterminate { .. } | State::Control { .. }
         )
     }
 
@@ -842,7 +861,7 @@ impl ConversationRequests {
         let pending = journal
             .requests
             .iter_mut()
-            .find(|r| matches!(r.state, State::Pending { .. }));
+            .find(|r| matches!(r.state, State::Pending { .. } | State::Prepared { .. }));
         let Some(row) = pending else {
             return Ok(false);
         };

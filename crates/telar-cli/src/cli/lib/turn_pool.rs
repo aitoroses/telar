@@ -196,6 +196,8 @@ impl IdleAdapter {
     }
 }
 
+pub(super) type AttemptOwner = (String, Option<String>);
+
 struct InFlight {
     attempt: String,
     eligible: Arc<Mutex<bool>>,
@@ -551,9 +553,25 @@ impl TurnPool {
         self.turns.iter().filter_map(turn).collect()
     }
 
+    pub(super) fn attempt_owner(&self, seat: &str, attempt: &str) -> Option<AttemptOwner> {
+        let t = self.turns.get(seat)?;
+        let Job::Turn(meta) = &t.job else {
+            return None;
+        };
+        if attempt.is_empty() || t.attempt != attempt {
+            return None;
+        }
+        let session = match &meta.origin {
+            TurnOrigin::Submit(s) => Some(s.session.clone()),
+            TurnOrigin::Wake { .. } => meta.sref.clone(),
+        };
+        Some((meta.profile.key(), session))
+    }
+
     pub(super) fn attempt_live(&self, seat: &str, attempt: &str) -> bool {
         self.turns.get(seat).is_some_and(|t| {
             matches!(t.job, Job::Turn(_))
+                && !t.deadline.is_expired()
                 && !attempt.is_empty()
                 && t.attempt == attempt
                 && t.cancel.get().is_none()
@@ -565,7 +583,11 @@ impl TurnPool {
         let Some(t) = self.turns.get(seat) else {
             return false;
         };
-        if !matches!(t.job, Job::Turn(_)) || attempt.is_empty() || t.attempt != attempt {
+        if !matches!(t.job, Job::Turn(_))
+            || attempt.is_empty()
+            || t.attempt != attempt
+            || t.deadline.is_expired()
+        {
             return false;
         }
         let cancellation = Cancellation {

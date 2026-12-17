@@ -333,3 +333,58 @@ fn interrupt_wake_keeps_queued_submit() {
         check_interrupt_wake_with_queued_submit(mode);
     }
 }
+
+fn gated_wake_rig(tag: &str, mode: Mode) -> (SubmitRig, PathBuf, PathBuf) {
+    let (mut rig, ready, rel) = gated_prompt_rig(tag, mode);
+    rig.send_message_to_reviewer("background message");
+    rig.open_async();
+    drop(rig.pass());
+    wait_for_prompt_ready(&mut rig, &ready);
+    (rig, ready, rel)
+}
+
+fn check_wake_interrupt_restart_never_resends(mode: Mode) {
+    let (mut rig, _ready, _rel) = gated_wake_rig("submit-int-wake-restart", mode);
+    let attempt = rig.host().running_attempt(SEAT).unwrap();
+    assert_eq!(
+        interrupt(&mut rig, "i-wake", &attempt),
+        Ok(Receipt::Executing)
+    );
+    wait_for_cancel(&mut rig);
+    assert_eq!(rig.prompt_events().len(), 2);
+    rig.host = None;
+    rig.open_joined();
+    kill_orphan_group(&rig.pass());
+    let mut notices = String::new();
+    for _ in 0..4 {
+        notices.push_str(&rig.pass_by(1000));
+    }
+    assert!(notices.contains("COMPLETION_CONFLICT"), "{notices}");
+    assert_eq!(rig.prompt_events().len(), 2);
+    assert_eq!(rig.works().len(), 1);
+    assert_eq!(rig.journal_receipt("i-wake"), Some(Receipt::Executing));
+}
+
+#[test]
+fn interrupted_wake_restart_conflicts_without_a_second_prompt() {
+    for mode in Mode::ALL {
+        check_wake_interrupt_restart_never_resends(mode);
+    }
+}
+
+fn check_reconcile_only_session_refuses_interrupt(mode: Mode) {
+    let (mut rig, _ready, _rel) = gated_wake_rig("submit-int-reconcile-only", mode);
+    let attempt = rig.host().running_attempt(SEAT).unwrap();
+    let keys = rig.keys.host.clone();
+    rig.host().set_conversation_reconcile_only(Some(&keys));
+    assert!(interrupt(&mut rig, "i-ro", &attempt).is_err());
+    assert_eq!(rig.method_count("session/cancel"), 0);
+    assert_eq!(rig.journal_receipt("i-ro"), None);
+}
+
+#[test]
+fn reconcile_only_session_refuses_interrupt() {
+    for mode in Mode::ALL {
+        check_reconcile_only_session_refuses_interrupt(mode);
+    }
+}

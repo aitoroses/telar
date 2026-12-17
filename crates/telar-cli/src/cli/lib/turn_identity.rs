@@ -796,9 +796,6 @@ fn reconcile_unowned(
     turn_settle::repair_committed(home, store, seat, state)?;
     let journal = ConversationRequests::for_home(home);
     journal.requeue_prepared(seat)?;
-    for (binding, id, _) in journal.open_controls(seat)? {
-        journal.refuse_control((&binding, &id))?;
-    }
     if !journal.has_unresolved_send(seat)? {
         return Ok(());
     }
@@ -832,10 +829,10 @@ pub(super) fn recover_dispatched_turn(
     if full {
         ctx.turns.settle_recovery(seat);
     }
-    host_lease::release(ctx.home, seat, &mut state)?;
     if !ctx.turns.contains(seat) {
         reconcile_unowned((ctx.home, ctx.trail.engine.store()), seat, &mut state)?;
     }
+    host_lease::release(ctx.home, seat, &mut state)?;
     if ctx.profiles.is_empty() || ctx.conversation.1 == Dispatch::ReconcileOnly {
         return Ok(
             if ConversationRequests::for_home(ctx.home).reserved(seat)? {

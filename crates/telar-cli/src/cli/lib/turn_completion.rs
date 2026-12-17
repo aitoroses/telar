@@ -41,6 +41,8 @@ pub(super) struct InterruptLocator {
     pub(super) generation: String,
     pub(super) request_id: String,
     pub(super) attempt: String,
+    #[serde(default)]
+    pub(super) sent: bool,
 }
 
 pub(super) enum LaunchOrigin<'a> {

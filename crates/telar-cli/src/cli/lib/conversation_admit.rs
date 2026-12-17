@@ -145,23 +145,33 @@ pub(super) fn interrupt(
     (cfg, home, creds): (&HostConfig, &InstallationHome, &Path),
     (t, turns): (&mut OpenedTrail, &super::turn_pool::TurnPool),
     (binding, id): (&Binding, &str),
-    attempt: &str,
+    (attempt, dispatch): (&str, Dispatch),
 ) -> Result<Receipt, String> {
+    if dispatch != Dispatch::Allow {
+        return Err(String::from(
+            "REFUSED: this host session accepts no interventions",
+        ));
+    }
     let journal = ConversationRequests::for_home(home);
     journal.admissible(binding, id)?;
     let _guard = journal.guard(&binding.seat)?;
     let sid = SeatId::new(binding.seat.as_str()).map_err(|e| format!("STALE_BINDING: {e}"))?;
     let keys = Keys::At(creds.to_path_buf());
-    let (target, held) = with_trail(t, cfg.spec.cases(), |tr| {
-        let target = match current_target((cfg, home, &keys), tr, binding, Scope::Admit) {
-            Check::Valid(verified) => verified.target,
+    let (target, held, same) = with_trail(t, cfg.spec.cases(), |tr| {
+        let (target, owner) = match current_target((cfg, home, &keys), tr, binding, Scope::Admit) {
+            Check::Valid(verified) => (verified.target, (verified.profile.key(), verified.session)),
             Check::Invalid(r) => return Err(format!("STALE_BINDING: binding not current ({r:?})")),
             Check::Uncertain(err) => return Err(err),
             Check::Unchecked => return Err(String::from("STALE_BINDING: cannot verify binding")),
         };
-        Ok((target, live_seat_hold(tr, home, &sid)?.is_some()))
+        let same = turns
+            .attempt_owner(&binding.seat, attempt)
+            .is_some_and(|(profile, session)| {
+                profile == owner.0 && session.as_deref() == Some(owner.1.as_str())
+            });
+        Ok((target, live_seat_hold(tr, home, &sid)?.is_some(), same))
     })?;
-    let live = !held && turns.attempt_live(&binding.seat, attempt);
+    let live = !held && same && turns.attempt_live(&binding.seat, attempt);
     let aim = if live { Aim::Running } else { Aim::Gone };
     match journal.begin_interrupt((binding, id), &target, attempt, aim)? {
         Interrupt::Stored(receipt) => Ok(receipt),

@@ -148,7 +148,7 @@ impl HostSession {
             (&self.loaded.config, &self.home, credentials),
             (t, &self.turns),
             (binding, id),
-            attempt,
+            (attempt, self.conversation.authority_policy().1),
         )
     }
 

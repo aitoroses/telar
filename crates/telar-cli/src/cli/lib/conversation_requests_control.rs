@@ -1,9 +1,10 @@
 use super::{
-    Binding, ConversationRequests, Journal, RESERVE, ROWS_MAX, Reason, Receipt, Row, State, Target,
-    WorkOutcome, bounded, conflict, control_fingerprint, guard_seat_in,
+    Binding, Commit, ConversationRequests, Journal, RESERVE, ROWS_MAX, Reason, Receipt, Row, State,
+    Target, WorkOutcome, bounded, conflict, control_fingerprint, guard_seat_in,
 };
 
 type OpenControl = (Binding, String, String);
+type CommittedControl = (Binding, String, String, Commit);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in super::super) enum Aim {
@@ -40,6 +41,7 @@ fn control_state(journal: &Journal, attempt: &str, aim: Aim) -> State {
     State::Control {
         attempt: attempt.to_owned(),
         launch,
+        commit: None,
     }
 }
 
@@ -164,6 +166,70 @@ impl ConversationRequests {
         };
         let receipt = row.confirmed(&binding.seat)?;
         self.store(&journal, 0).map(|()| receipt)
+    }
+
+    pub(in super::super) fn commit_control(
+        &self,
+        (binding, id): (&Binding, &str),
+        commit: &Commit,
+    ) -> Result<(), String> {
+        self.admissible(binding, id)?;
+        let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
+        let mut journal = self.load(&binding.seat)?;
+        let row = journal
+            .requests
+            .iter_mut()
+            .find(|r| r.is(binding, id))
+            .ok_or_else(|| String::from("REFUSED: no such request"))?;
+        match &mut row.state {
+            State::Control { commit: held, .. } => {
+                if held.as_ref() == Some(commit) {
+                    return Ok(());
+                }
+                if held.is_some() {
+                    return Err(conflict());
+                }
+                *held = Some(commit.clone());
+            }
+            State::Settled { .. } | State::Refused { .. } => return Ok(()),
+            State::Pending { .. }
+            | State::Prepared { .. }
+            | State::Executing { .. }
+            | State::Refusing { .. }
+            | State::Indeterminate { .. } => return Err(conflict()),
+        }
+        self.store(&journal, 0)
+    }
+
+    pub(in super::super) fn committed_controls(
+        &self,
+        seat: &str,
+    ) -> Result<Vec<CommittedControl>, String> {
+        let journal = self.load(seat)?;
+        Ok(journal
+            .requests
+            .iter()
+            .filter_map(|r| match &r.state {
+                State::Control {
+                    attempt,
+                    commit: Some(commit),
+                    ..
+                } => Some((
+                    journal.binding(r),
+                    r.id.clone(),
+                    attempt.clone(),
+                    commit.clone(),
+                )),
+                State::Pending { .. }
+                | State::Prepared { .. }
+                | State::Executing { .. }
+                | State::Settled { .. }
+                | State::Refused { .. }
+                | State::Refusing { .. }
+                | State::Indeterminate { .. }
+                | State::Control { .. } => None,
+            })
+            .collect())
     }
 
     pub(in super::super) fn open_controls(&self, seat: &str) -> Result<Vec<OpenControl>, String> {

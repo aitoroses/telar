@@ -31,29 +31,22 @@ fn interrupt_locator(
     ctx: &SeatPassCtx<'_>,
     meta: &TurnMeta,
     cancelled: Option<CancelReason>,
-) -> Result<Option<InterruptLocator>, SeatPassError> {
+) -> Option<InterruptLocator> {
     if meta.attempt.is_empty() {
-        return Ok(None);
+        return None;
     }
-    let blocked = |e: String| SeatPassError::Runner(completion_conflict(&ctx.seat.id, &e));
     let journal = ConversationRequests::for_home(ctx.home);
-    let mut found = None;
-    for (binding, id, attempt) in journal.open_controls(&ctx.seat.id).map_err(blocked)? {
-        if attempt != meta.attempt {
-            continue;
-        }
-        if cancelled == Some(CancelReason::Interrupt) {
-            found = Some(InterruptLocator {
-                surface: binding.surface,
-                generation: binding.generation,
-                request_id: id,
-                attempt,
-            });
-        } else {
-            journal.refuse_control((&binding, &id)).map_err(blocked)?;
-        }
-    }
-    Ok(found)
+    let controls = journal.open_controls(&ctx.seat.id).ok()?;
+    controls
+        .into_iter()
+        .find(|(_, _, attempt)| *attempt == meta.attempt)
+        .map(|(binding, id, attempt)| InterruptLocator {
+            surface: binding.surface,
+            generation: binding.generation,
+            request_id: id,
+            attempt,
+            sent: cancelled == Some(CancelReason::Interrupt),
+        })
 }
 
 fn launched(
@@ -97,7 +90,7 @@ pub(in super::super) fn stage_collected(
     (state, cancelled): (&mut SeatRunnerState, Option<CancelReason>),
     (mut out, deferred): (AcpRunOut, bool),
 ) -> Result<Paid, SeatPassError> {
-    let interrupt = interrupt_locator(ctx, meta, cancelled)?;
+    let interrupt = interrupt_locator(ctx, meta, cancelled);
     let launch = launched(ctx, meta, state, (&out, interrupt));
     let own = create(ctx.home, &ctx.seat.id, &launch).map_err(|e| kept(ctx, state, &e))?;
     hit(&ctx.seat.id, "resolving")?;

@@ -308,10 +308,9 @@ impl ConversationRequests {
 
     pub(in super::super) fn has_executing_match(
         &self,
-        binding: &Binding,
-        id: &str,
-        launch: &str,
-        work: &str,
+        (binding, id): (&Binding, &str),
+        (launch, work): (&str, &str),
+        (ordinal, profile, session): (u64, &str, &str),
     ) -> Result<bool, String> {
         self.admissible(binding, id)?;
         let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
@@ -319,6 +318,11 @@ impl ConversationRequests {
         Ok(journal.requests.iter().any(|r| {
             r.is(binding, id)
                 && match &r.state {
+                    State::Executing {
+                        launch: l,
+                        link: Some(link),
+                        ..
+                    } => l == launch && link.agrees((work, ordinal), (profile, session)),
                     State::Executing { launch: l, .. } | State::Indeterminate { launch: l } => {
                         l == launch
                     }

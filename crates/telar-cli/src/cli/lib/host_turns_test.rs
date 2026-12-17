@@ -581,9 +581,10 @@ mod pool {
         let (team, home, cnt) = gated_team(&root, &env);
         let acp = json!({ "counter": cnt.display().to_string(), "blockUntilCancel": true });
         fs::write(team.join("acp.json"), acp.to_string()).unwrap();
-        let (sent, release) = hold_turn_at(GateAt::CancelSent);
+        let (polled, release) = hold_turn_at(GateAt::BeforeReply);
         let mut session = open_session(&team, &home);
         pass(&mut session, 1_797_069_600_000);
+        polled.recv().unwrap();
         let attempts = session.turns.attempts();
         let (running, attempt) = attempts.first().cloned().unwrap();
         let (won, caused) = if order == Order::InterruptFirst {
@@ -596,7 +597,6 @@ mod pool {
                 caused,
             )
         };
-        sent.recv().unwrap();
         release.send(()).unwrap();
         let mut session = session.join_turns();
         pass(&mut session, 1_797_069_610_000);
