@@ -123,8 +123,8 @@ impl Seams {
         let seams = (self.evaluators(), self.gate());
         let clock = ManualClock::new(now);
         let validators = (self.validators)();
-        let known = base.store().entries().len();
-        let suffix = trail.entries().get(known..).unwrap_or_default().to_vec();
+        let known = base.store().iter_entries().len();
+        let suffix = trail.iter_entries().skip(known).cloned().collect();
         base.fork((suffix, &self.known), clock, validators, seams)
     }
 }
