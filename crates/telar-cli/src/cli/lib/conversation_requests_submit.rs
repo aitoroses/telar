@@ -4,6 +4,8 @@ use super::{
     check_witness, conflict, guard_seat_in,
 };
 
+type CommittedRow = (Binding, String, SubmitLink, Commit);
+
 #[expect(
     clippy::multiple_inherent_impl,
     reason = "the file-size ceiling keeps this half of the journal in its own file"
@@ -143,9 +145,7 @@ impl ConversationRequests {
                 }
                 *held = Some(commit.clone());
             }
-            State::Settled {
-                launch: l, work: w, ..
-            } if l == launch && *w == commit.work => return Ok(()),
+            State::Settled { launch: l, .. } if l == launch => return Ok(()),
             State::Pending { .. }
             | State::Prepared { .. }
             | State::Executing { .. }
@@ -158,10 +158,7 @@ impl ConversationRequests {
         self.store(&journal, 0)
     }
 
-    pub(in super::super) fn committed(
-        &self,
-        seat: &str,
-    ) -> Result<Vec<(Binding, String, SubmitLink, Commit)>, String> {
+    pub(in super::super) fn committed(&self, seat: &str) -> Result<Vec<CommittedRow>, String> {
         let journal = self.load(seat)?;
         Ok(journal
             .requests

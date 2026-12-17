@@ -13,6 +13,7 @@ mod collect {
         staged_text, state_file, team,
     };
     use crate::cli::lib::recovery_r2_test::recovery_r2::seam::{go_on, stop_at};
+    use crate::cli::lib::seat_state::write_seat_state;
     use crate::cli::lib::turn_completion::{Ready, Staged, load, remove};
     use crate::cli::{Binding, Receipt};
     use serde_json::{Value, json};
@@ -557,7 +558,7 @@ mod collect {
             remove(&s.rig.t.home, SEAT).unwrap();
             let mut state = s.rig.t.home.read_seat_state(SEAT).unwrap();
             state.completed_turns = state.completed_turns.saturating_sub(1);
-            crate::cli::lib::seat_state::write_seat_state(&s.rig.t.home, SEAT, &state).unwrap();
+            write_seat_state(&s.rig.t.home, SEAT, &state).unwrap();
             let mut host = submit_session(&s.rig.t, &s.keys);
             let mut err = Vec::new();
             pass(

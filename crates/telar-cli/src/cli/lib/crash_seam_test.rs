@@ -1,6 +1,7 @@
 #[cfg(test)]
 pub(super) mod crash_seam {
     use super::super::acp_client::{AcpRunOut, AcpTurnHooks, OpenAdapter, run_acp_turn};
+    use core::cell::Cell;
     use core::mem;
     use serde_json::Value;
     use std::fs;
@@ -28,6 +29,7 @@ pub(super) mod crash_seam {
         GroupGone,
         Reap,
         CancelSent,
+        BeforeReply,
     }
 
     pub(in super::super) struct GroupGoneGate {
@@ -73,6 +75,7 @@ pub(super) mod crash_seam {
     struct HoldAfterGroupGone<'a> {
         real: &'a mut dyn AcpTurnHooks,
         gate: GroupGoneGate,
+        armed: Cell<bool>,
     }
 
     impl AcpTurnHooks for HoldAfterGroupGone<'_> {
@@ -117,11 +120,16 @@ pub(super) mod crash_seam {
         }
 
         fn on_prompt_dispatch(&mut self) -> Result<(), String> {
+            self.armed.set(self.gate.at == GateAt::BeforeReply);
             self.real.on_prompt_dispatch()
         }
 
         fn cancel_requested(&self) -> bool {
-            self.real.cancel_requested()
+            let seen = self.real.cancel_requested();
+            if self.armed.replace(false) {
+                self.gate.hold().unwrap_or_default();
+            }
+            seen
         }
 
         fn on_cancel_sent(&mut self) {
@@ -222,7 +230,15 @@ pub(super) mod crash_seam {
     ) -> Result<AcpRunOut, String> {
         if let Some(gate) = take_gate(&call.1.executable) {
             let ended = (gate.at == GateAt::Reap).then(|| gate.reached.clone());
-            let out = run_acp_turn(call, prompt, &mut HoldAfterGroupGone { real, gate });
+            let out = run_acp_turn(
+                call,
+                prompt,
+                &mut HoldAfterGroupGone {
+                    real,
+                    gate,
+                    armed: Cell::new(false),
+                },
+            );
             if let Some(tx) = ended {
                 tx.send(()).unwrap_or_default();
             }

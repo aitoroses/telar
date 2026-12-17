@@ -1,4 +1,4 @@
-use super::super::super::conversation_auth::Binding;
+use super::super::super::conversation_auth::{Binding, hex};
 use super::super::super::conversation_requests::{Commit, CommitInterrupt, ConversationRequests};
 use super::super::super::seat_state::{is_seat_local, read_held};
 use super::super::super::turn_completion::{
@@ -388,8 +388,7 @@ fn apply_turn(cx: &mut Settle<'_>, seat: &str, ready: &Ready) -> Result<(), Seat
 
 pub(super) fn work_digest(work: &Work) -> String {
     use sha2::{Digest, Sha256};
-    let hash = Sha256::digest(format!("{work:?}").as_bytes());
-    hash.iter().map(|b| format!("{b:02x}")).collect()
+    hex(&Sha256::digest(format!("{work:?}").as_bytes()))
 }
 
 fn commit_submit_work(
@@ -454,7 +453,7 @@ pub(super) fn repair_committed(
             let control = Binding {
                 surface: i.surface.clone(),
                 generation: i.generation.clone(),
-                ..binding.clone()
+                ..binding
             };
             journal
                 .settle_control((&control, &i.request_id), &i.attempt, (&link.work, outcome))
