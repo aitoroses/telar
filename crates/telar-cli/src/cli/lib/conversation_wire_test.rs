@@ -233,6 +233,10 @@ impl Decoder {
             .find(|ob| ob.buf_id == id)
             .map(|ob| (ob.owner_id, ob.seat.as_str()))
     }
+
+    pub(in super::super) fn memory_usage_bytes(&self) -> usize {
+        self.plugin.memory_usage_bytes()
+    }
 }
 
 impl super::ReadyUpsert {
@@ -334,4 +338,289 @@ fn focus_ack_prefix_lost_push_and_drop_before_and_after_delete() {
     after_del.allow_retry(2);
     assert_eq!(after_del.step_owner_drops(55, &mut TurnBudget::fresh()), 1);
     assert!(!after_del.has_any_pending_drops());
+}
+
+const DIRECT_DECODE_ENTRY: &str = r#"
+import { decodeConversationFrame } from "telar/conversation.js";
+export const decode = (_id, line, instance, surface, seat, generation, direction) => {
+  const binding = { instance, surface, seat, generation };
+  const r = decodeConversationFrame(line, { binding, direction });
+  if (r.ok) return 0;
+  switch (r.code) {
+    case "UNSUPPORTED_VERSION": return 2;
+    case "WRONG_DIRECTION": return 3;
+    case "STALE_BINDING": return 4;
+    default: return 1;
+  }
+};
+"#;
+
+fn direct_decode_status(
+    direct: &mut Decoder,
+    line: &str,
+    b: &Binding,
+    dir: WireDirection,
+) -> Option<&'static str> {
+    let dir_str = match dir {
+        WireDirection::ClientToHost => "client-to-host",
+        WireDirection::HostToClient => "host-to-client",
+    };
+    let fields = [
+        line,
+        &b.instance,
+        &b.surface,
+        &b.seat,
+        &b.generation,
+        dir_str,
+    ];
+    match direct.plugin.call_status("decode", 1, &fields, |_| {}) {
+        Some(0) => None,
+        Some(2) => Some("UNSUPPORTED_VERSION"),
+        Some(3) => Some("WRONG_DIRECTION"),
+        Some(4) => Some("STALE_BINDING"),
+        _ => Some("INVALID_FRAME"),
+    }
+}
+
+fn wire_validate_status(
+    wire: &mut Decoder,
+    frame: super::super::conversation_wire_frame::WireFrame,
+    b: &Binding,
+    dir: WireDirection,
+    turn_cap: usize,
+) -> Option<&'static str> {
+    let id = wire.next_id();
+    let mut job = WireValidateJob::from_frame(id, frame, b.clone(), dir);
+    for _ in 0..256 {
+        let mut budget = TurnBudget::with_caps(0, 0, turn_cap);
+        match wire.step_validate(1, &mut job, &mut budget) {
+            ValidateStep::Pending => {}
+            ValidateStep::Ok(_) => return None,
+            ValidateStep::Err(code) => return Some(code),
+        }
+    }
+    panic!("wire validation did not settle");
+}
+
+fn split_frame_raw(
+    line: &str,
+    chunk_len: usize,
+) -> super::super::conversation_wire_frame::WireFrame {
+    use super::super::conversation_wire_frame::WireFrame;
+    let mut frame = WireFrame::default();
+    for piece in line.as_bytes().chunks(chunk_len) {
+        frame.push_raw(piece.to_vec());
+    }
+    frame
+}
+
+fn parity_binding() -> Binding {
+    Binding {
+        instance: "acme".to_owned(),
+        surface: "acme/surface/chat/1".to_owned(),
+        seat: "s-000001".to_owned(),
+        generation: "gen-1".to_owned(),
+    }
+}
+
+struct ParityCase {
+    label: String,
+    dir: WireDirection,
+    line: String,
+    expect: Option<&'static str>,
+}
+
+fn parity_case(
+    label: impl Into<String>,
+    dir: WireDirection,
+    line: String,
+    expect: Option<&'static str>,
+) -> ParityCase {
+    ParityCase {
+        label: label.into(),
+        dir,
+        line,
+        expect,
+    }
+}
+
+fn frame_json(b: &Binding, kind: &str, extra: &serde_json::Value) -> String {
+    let mut obj = json!({
+        "format": "telar.conversation/1", "kind": kind,
+        "instance": b.instance, "surface": b.surface, "seat": b.seat, "generation": b.generation,
+    });
+    if let (Some(dst), Some(src)) = (obj.as_object_mut(), extra.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    obj.to_string()
+}
+
+fn valid_parity_cases(b: &Binding) -> Vec<ParityCase> {
+    let ack_esc = format!(
+        "{{\"format\":\"telar.conversation/1\",\"kind\":\"ack\",\"instance\":\"{}\",\"surface\":\"{}\",\"seat\":\"{}\",\"generation\":\"{}\",\"requestId\":\"\\u20ac\",\"cursor\":{{\"epoch\":\"ep-1\",\"offset\":2}}}}",
+        b.instance, b.surface, b.seat, b.generation
+    );
+    let snap = frame_json(
+        b,
+        "snapshot",
+        &json!({
+            "requestId": "r-1", "cursor": { "epoch": "ep-1", "offset": 1 }, "complete": true,
+            "items": [{ "id": "u:1", "order": 0, "revision": 0, "role": "user", "text": "hi€" }]
+        }),
+    );
+    vec![
+        parity_case(
+            "register-euro",
+            WireDirection::ClientToHost,
+            frame_json(b, "register", &json!({ "requestId": "€" })),
+            None,
+        ),
+        parity_case("ack-escaped", WireDirection::ClientToHost, ack_esc, None),
+        parity_case(
+            "focus",
+            WireDirection::HostToClient,
+            frame_json(b, "focus", &json!({ "requestId": "f-1" })),
+            None,
+        ),
+        parity_case("snapshot", WireDirection::HostToClient, snap, None),
+        parity_case(
+            "host-error",
+            WireDirection::HostToClient,
+            frame_json(b, "error", &json!({ "code": "CONFLICT", "requestId": "€" })),
+            None,
+        ),
+    ]
+}
+
+fn unexpected_key_parity_cases(b: &Binding) -> Vec<ParityCase> {
+    let base_reg = format!(
+        "{{\"format\":\"telar.conversation/1\",\"kind\":\"register\",\"instance\":\"{}\",\"surface\":\"{}\",\"seat\":\"{}\",\"generation\":\"{}\",\"requestId\":\"€\"",
+        b.instance, b.surface, b.seat, b.generation
+    );
+    let base_ack = format!(
+        "{{\"format\":\"telar.conversation/1\",\"kind\":\"ack\",\"instance\":\"{}\",\"surface\":\"{}\",\"seat\":\"{}\",\"generation\":\"{}\",\"requestId\":\"r-1\",\"cursor\":{{\"epoch\":\"e\",\"offset\":0}}",
+        b.instance, b.surface, b.seat, b.generation
+    );
+    let base_focus = format!(
+        "{{\"format\":\"telar.conversation/1\",\"kind\":\"focus\",\"instance\":\"{}\",\"surface\":\"{}\",\"seat\":\"{}\",\"generation\":\"{}\",\"requestId\":\"f-1\"",
+        b.instance, b.surface, b.seat, b.generation
+    );
+    let mut out = Vec::new();
+    for key in ["constructor", "toString", "valueOf", "extra", "__proto__"] {
+        let invalid = Some("INVALID_FRAME");
+        out.push(parity_case(
+            format!("reg-{key}-num"),
+            WireDirection::ClientToHost,
+            format!("{base_reg},\"{key}\":1}}"),
+            invalid,
+        ));
+        out.push(parity_case(
+            format!("reg-{key}-str"),
+            WireDirection::ClientToHost,
+            format!("{base_reg},\"{key}\":\"v\"}}"),
+            invalid,
+        ));
+        out.push(parity_case(
+            format!("ack-{key}-num"),
+            WireDirection::ClientToHost,
+            format!("{base_ack},\"{key}\":1}}"),
+            invalid,
+        ));
+        out.push(parity_case(
+            format!("focus-{key}-num"),
+            WireDirection::HostToClient,
+            format!("{base_focus},\"{key}\":1}}"),
+            invalid,
+        ));
+    }
+    out
+}
+
+fn status_parity_cases(b: &Binding) -> Vec<ParityCase> {
+    let ver = json!({
+        "format": "telar.conversation/2", "kind": "register",
+        "instance": b.instance, "surface": b.surface, "seat": b.seat, "generation": b.generation,
+        "requestId": "r-1"
+    });
+    let dir = json!({
+        "format": "telar.conversation/1", "kind": "focus",
+        "instance": b.instance, "surface": b.surface, "seat": b.seat, "generation": b.generation,
+        "requestId": "r-1"
+    });
+    let stale = json!({
+        "format": "telar.conversation/1", "kind": "register",
+        "instance": b.instance, "surface": b.surface, "seat": "s-other", "generation": b.generation,
+        "requestId": "r-1"
+    });
+    vec![
+        parity_case(
+            "unsupported-version",
+            WireDirection::ClientToHost,
+            ver.to_string(),
+            Some("UNSUPPORTED_VERSION"),
+        ),
+        parity_case(
+            "wrong-direction",
+            WireDirection::ClientToHost,
+            dir.to_string(),
+            Some("WRONG_DIRECTION"),
+        ),
+        parity_case(
+            "stale-binding",
+            WireDirection::ClientToHost,
+            stale.to_string(),
+            Some("STALE_BINDING"),
+        ),
+    ]
+}
+
+fn assert_wire_parity(direct: &mut Decoder, wire: &mut Decoder, b: &Binding, case: &ParityCase) {
+    let direct_res = direct_decode_status(direct, &case.line, b, case.dir);
+    assert_eq!(
+        direct_res, case.expect,
+        "direct mismatch for {}",
+        case.label
+    );
+    let single = wire_validate_status(
+        wire,
+        super::super::conversation_wire_frame::WireFrame::from_string(case.line.clone()),
+        b,
+        case.dir,
+        262_144,
+    );
+    assert_eq!(
+        single, direct_res,
+        "single-chunk wire mismatch for {}",
+        case.label
+    );
+    for (chunk_len, turn_cap) in [(1, 262_144), (5, 128), (7, 96)] {
+        let split = wire_validate_status(
+            wire,
+            split_frame_raw(&case.line, chunk_len),
+            b,
+            case.dir,
+            turn_cap,
+        );
+        assert_eq!(
+            split, direct_res,
+            "split chunk={chunk_len} cap={turn_cap} mismatch for {}",
+            case.label
+        );
+    }
+}
+
+#[test]
+fn o2_f1_fragmented_wire_validator_matches_adr0087_decoder_including_own_keys() {
+    let b = parity_binding();
+    let mut direct = Decoder::load_entry(DIRECT_DECODE_ENTRY).unwrap();
+    let mut wire = Decoder::load().unwrap();
+    for case in valid_parity_cases(&b)
+        .into_iter()
+        .chain(unexpected_key_parity_cases(&b))
+        .chain(status_parity_cases(&b))
+    {
+        assert_wire_parity(&mut direct, &mut wire, &b, &case);
+    }
 }
