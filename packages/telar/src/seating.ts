@@ -36,6 +36,8 @@ export interface RoleSeatingBase {
   readonly mode?: RuntimeMode | undefined;
   /** Surface plugin id where `telar attach` opens this role's seat when no `--surface` is given. */
   readonly surface?: string | undefined;
+  /** Wake on a new unread reply even without other work. Defaults to false. */
+  readonly wakeOnReply?: boolean | undefined;
   /** Role notified first when a seat of this role is stuck; overrides the seating's `onStuckRole`. */
   readonly onStuckRole?: string | undefined;
 }
@@ -96,6 +98,11 @@ function mergeOptions(defaults: unknown, team: unknown): unknown {
 
 function validateRuntimeSeating(seating: RuntimeSeating | undefined): void {
   for (const [role, entry] of Object.entries(seating?.roles ?? {})) {
+    if (entry.wakeOnReply !== undefined && typeof entry.wakeOnReply !== "boolean")
+      throw new RuntimeError(
+        "INVALID_SEATING",
+        `seating.roles.${role}.wakeOnReply must be a boolean`,
+      );
     if (entry.profile !== undefined && entry.profiles !== undefined) {
       throw new RuntimeError(
         "INVALID_SEATING",

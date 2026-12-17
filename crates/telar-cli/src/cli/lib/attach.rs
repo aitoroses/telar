@@ -437,6 +437,9 @@ pub(super) fn resume_meta(
     let mut resume = base.clone();
     if let Some(m) = resume.as_object_mut() {
         m.insert(String::from("seat"), json!(sref));
+        if let Some(guide) = reg.role_guide(&sref.role) {
+            m.insert(String::from("roleGuide"), Value::String(guide));
+        }
     }
     let mut res = reg.call_runtime(&t.engine, &sref.seat, "runtime:resume-cmd", resume)?;
     if res.is_null() {

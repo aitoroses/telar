@@ -96,6 +96,25 @@ pub struct Turn {
 
 impl Turn {
     #[must_use]
+    pub fn from_replies(work: &SeatWork, digest: String) -> Option<Self> {
+        if !work.debts.is_empty()
+            || work.unread.is_empty()
+            || !work.unread.iter().all(|item| {
+                item.get("reply")
+                    .and_then(ExactJson::as_str)
+                    .is_some_and(|id| !id.is_empty())
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            seat: work.seat.clone(),
+            cases: Vec::new(),
+            digest,
+        })
+    }
+
+    #[must_use]
     pub fn from_actionable(
         seat: String,
         role: &RoleName,

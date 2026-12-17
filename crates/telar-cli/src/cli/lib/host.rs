@@ -893,13 +893,9 @@ fn collect_active_seat_info(
         }
         let debts = engine.seat_debts(seat_id);
         let messages = engine.seat_messages(seat_id);
-        let built = build_seat_work(
-            engine,
-            seat_id.as_str(),
-            &debts,
-            &messages,
-            &BTreeMap::new(),
-        );
+        let policy = config.seating.reply_wake(record.role().as_str());
+        let identity = (seat_id.as_str(), policy);
+        let built = build_seat_work(engine, identity, &debts, &messages, &BTreeMap::new());
         out.push(ActiveSeatInfo {
             id: seat_id.as_str().to_owned(),
             role: record.role().as_str().to_owned(),
