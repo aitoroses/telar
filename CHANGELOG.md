@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.54.8](https://github.com/aitoroses/telar/compare/v6.54.7...v6.54.8) (2026-12-17)
+
+
+### Performance Improvements
+
+* share immutable trail entries across exploration branches ([#799](https://github.com/aitoroses/telar/issues/799)) ([8a333d3](https://github.com/aitoroses/telar/commit/8a333d3a1db9f83721d4d2b52471a77957c65fe7))
+
 ## [6.54.7](https://github.com/aitoroses/telar/compare/v6.54.6...v6.54.7) (2026-12-17)
 
 
