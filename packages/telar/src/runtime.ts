@@ -134,6 +134,7 @@ export interface RuntimePlugin<
     ws: string,
     context?: {
       readonly seat: RunnerSeatRef;
+      readonly roleGuide?: string;
       readonly powers: Pick<WorldPowers, "read" | "roots">;
     },
   ) => RuntimeResumeCommand | undefined;
@@ -504,7 +505,11 @@ export function defineRuntime<const Id extends RuntimeId, C>(
           return all.roots;
         },
       });
-      const context = Object.freeze({ seat, powers: view });
+      const context = Object.freeze({
+        seat,
+        powers: view,
+        ...(typeof a["roleGuide"] === "string" ? { roleGuide: a["roleGuide"] } : {}),
+      });
       return input.resumeCmd?.(profile, session, ws, context) ?? null;
     }
     if (pt === "runtime:transcript-path") {

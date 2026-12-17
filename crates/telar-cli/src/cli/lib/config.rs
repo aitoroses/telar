@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use telar_core::case::Refusal;
 use telar_core::protocol::{
-    ExactJson, InstallationSpec, JsonInteger, is_valid_instance_name, parse_exact_json,
+    ExactJson, InstallationSpec, JsonInteger, RoleName, is_valid_instance_name, parse_exact_json,
 };
 use telar_scenario::loader::{LiveInput, ScenarioInput};
 use telar_std::host::{SourceInstance, parse_sources};
@@ -18,6 +18,13 @@ const DEFAULT_POLL_TIMEOUT_MS: u64 = 30_000;
 const MIN_RUNNER_TIMEOUT_MS: u64 = 1_000;
 const MAX_RUNNER_TIMEOUT_MS: u64 = 300_000;
 pub(super) const DEFAULT_DISK_BUDGET_BYTES: u64 = 53_687_091_200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ReplyWake {
+    #[default]
+    WithWork,
+    Alone,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum SeatingMode {
@@ -51,6 +58,7 @@ pub(super) struct RoleSeatingConfig {
     pub profile_hook: Option<String>,
     pub run_mode: Option<String>,
     pub surface: Option<String>,
+    pub reply_wake: ReplyWake,
     pub on_stuck_role: Option<String>,
 }
 
@@ -92,6 +100,10 @@ impl SeatingConfig {
         self.roles
             .get(role)
             .is_some_and(|r| r.run_mode.as_deref() == Some("live"))
+    }
+
+    pub(super) fn reply_wake(&self, role: &str) -> ReplyWake {
+        self.roles.get(role).map_or_default(|r| r.reply_wake)
     }
 
     pub(super) fn role_surface(&self, role: &str) -> Option<&str> {
@@ -154,6 +166,17 @@ pub(super) struct HostConfig {
     pub disk_budget_bytes: u64,
     pub shared_caches: BTreeMap<String, SharedCacheConfig>,
     pub js_pool: Option<Arc<JsPool>>,
+}
+
+impl HostConfig {
+    pub(super) fn role_guide(&self, role: &str) -> Option<String> {
+        let role = RoleName::new(role).ok()?;
+        self.spec
+            .cases()
+            .role_guides()
+            .get(&role)
+            .map(|g| g.render_lenient(&BTreeMap::new()))
+    }
 }
 
 pub(super) fn parse_host_config_from_value(
@@ -331,12 +354,23 @@ fn parse_role_seating(role: &str, val: &ExactJson) -> Result<RoleSeatingConfig, 
         profile_hook,
         run_mode,
         surface: parse_opt_non_empty_str(val, "surface", &format!("seating.roles.{role}.surface"))?,
+        reply_wake: parse_reply_wake(role, val)?,
         on_stuck_role: parse_opt_non_empty_str(
             val,
             "onStuckRole",
             &format!("seating.roles.{role}.onStuckRole"),
         )?,
     })
+}
+
+fn parse_reply_wake(role: &str, val: &ExactJson) -> Result<ReplyWake, String> {
+    match val.get("wakeOnReply") {
+        None | Some(ExactJson::Bool(false)) => Ok(ReplyWake::WithWork),
+        Some(ExactJson::Bool(true)) => Ok(ReplyWake::Alone),
+        Some(_) => Err(format!(
+            "INVALID_CONFIG: seating.roles.{role}.wakeOnReply must be a boolean"
+        )),
+    }
 }
 
 fn parse_run_mode(

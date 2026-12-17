@@ -510,7 +510,10 @@ pub(super) fn refresh_seat_work(ctx: &mut SeatPassCtx<'_>) -> Result<(), String>
     )?;
     let built = super::build_seat_work(
         &ctx.trail.engine,
-        seat_id.as_str(),
+        (
+            seat_id.as_str(),
+            ctx.config.seating.reply_wake(&ctx.seat.role),
+        ),
         &debts,
         &messages,
         &holds,

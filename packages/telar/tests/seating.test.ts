@@ -18,6 +18,17 @@ import {
 import { ACP_RUNTIME_ID, acpRuntime } from "../src/std.js";
 
 describe("mergeSeating", () => {
+  it("inherits reply wake policy across runtime selection and respects an explicit opt-out", () => {
+    const defaults = { roles: { lead: { wakeOnReply: true } } };
+    expect(mergeSeating(defaults, { roles: { lead: { manual: true } } })?.roles?.["lead"]).toEqual({
+      wakeOnReply: true,
+      manual: true,
+    });
+    expect(
+      mergeSeating(defaults, { roles: { lead: { wakeOnReply: false } } })?.roles?.["lead"]
+        ?.wakeOnReply,
+    ).toBe(false);
+  });
   it("mergeSeating clears inherited runner or profile on role override", () => {
     const profile: Profile = {
       runtime: ACP_RUNTIME_ID,

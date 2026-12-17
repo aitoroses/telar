@@ -79,24 +79,37 @@ mod tests {
         turn(&json!({ "askQuestion": question, "waitForCancel": true }))
     }
 
-    fn install_standing(w: &World, cfg: &str) {
+    #[derive(Clone, Copy)]
+    enum Area {
+        Standing,
+        Optional,
+    }
+    fn install_area(w: &World, cfg: &str, area: Area) {
+        let optional = matches!(area, Area::Optional);
         let inst = concat!(
-            "import { answer, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from \"telar/spec\";\n",
+            "import { answer, contract, defineClass, defineInstallation, fields, guide, installation, protocol, role, step, t } from \"telar/spec\";\n",
             "import { acpRuntime } from \"telar/std\";\n",
-            "const lead = role(\"lead\", { view: \"all\" });\n",
+            "const lead = role(\"lead\", { view: \"all\", guide: guide`Preserve the accepted scope.` });\n",
             "const ops = defineClass(\"ops\", { authorized: [lead] });\n",
             "const area = protocol(\"area\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"closed\"], start: \"open\", final: [\"closed\"], standing: [\"open\"],\n",
             "  steps: [step(\"retire\", { from: \"open\", to: \"closed\", needs: [answer(lead, contract(\"empty\", {}))] })] });\n",
             "export const acme = defineInstallation({ name: \"acme\", runtimes: [acpRuntime], spec: () => installation({ name: \"acme\", roles: [lead], classes: [ops], protocols: [area], messages: [], root: area, roster: { seating: {}, caps: {}, bindings: { lead: { by: \"all\" } } } }) });\n",
             "export const { declare, call } = acme;\n",
         );
+        let inst = if optional {
+            inst.replace("standing: [\"open\"],", "")
+                .replace("needs:", "optional: true, needs:")
+        } else {
+            inst.to_owned()
+        };
         fs::write(w.dir.join("installation.ts"), inst).unwrap();
         w.telar()
             .args(["init", "./installation.ts"])
             .assert()
             .code(0);
+        let policy = if optional { "wakeOnReply: true," } else { "" };
         let config = format!(
-            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"area\", data: {{ title: \"Area\" }} }}], seating: {{ roles: {{ lead: {{ mode: \"turn\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-lead\", cfg: {cfg} }} }} }} }} }} as never);\n"
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"area\", data: {{ title: \"Area\" }} }}], seating: {{ roles: {{ lead: {{ {policy} mode: \"turn\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-lead\", cfg: {cfg} }} }} }} }} }} as never);\n"
         );
         fs::write(w.dir.join("telar.config.ts"), config).unwrap();
     }
@@ -341,11 +354,9 @@ mod tests {
             counter: w.dir.join("turn.count"),
         };
         let idle = turn(&json!({ "promptChunks": ["idle"] }));
-        agent.script_with(
-            &w,
-            &json!([ask("Retire the area?"), idle]),
-            install_standing,
-        );
+        agent.script_with(&w, &json!([ask("Retire the area?"), idle]), |w, cfg| {
+            install_area(w, cfg, Area::Standing);
+        });
         w.host_once();
         w.host_once();
         assert_eq!(
@@ -367,6 +378,37 @@ mod tests {
         w.host_once();
         assert_eq!(agent.turns(), 2);
         assert_ne!(read_turn_json(&w, "s-000001")["phase"], json!("stuck"));
+        assert_eq!(status_json(&w)["stuck"], json!([]));
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn reply_alone_wakes_an_opted_in_seat_once() {
+        let w = World::new("ask-reply-alone");
+        let agent = Agent {
+            log: w.dir.join("acp.jsonl"),
+            counter: w.dir.join("turn.count"),
+        };
+        agent.script_with(
+            &w,
+            &json!([turn(&json!({"promptChunks":["idle"]}))]),
+            |w, cfg| install_area(w, cfg, Area::Optional),
+        );
+        w.host_once();
+        assert_eq!(agent.turns(), 0);
+        w.telar()
+            .env("TELAR_SEAT", SEAT)
+            .args(["ask", "Which scope?"])
+            .assert()
+            .code(0);
+        let id = rows(&inbox(&w))[0].0.clone();
+        w.telar().args(["reply", &id, "Keep it."]).assert().code(0);
+        w.host_once();
+        w.host_once();
+        assert_eq!(agent.turns(), 1);
+        let prompts = read_acp_log(&agent.log);
+        assert!(prompts.iter().any(|e| e["method"] == "session/prompt"
+            && e.to_string().contains("Preserve the accepted scope.")));
         assert_eq!(status_json(&w)["stuck"], json!([]));
         w.telar().arg("replay").assert().code(0);
     }

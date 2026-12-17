@@ -16,7 +16,7 @@ use self::turn_pass::{
 };
 use super::acp_client::{AcpRunOut, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn};
 use super::ask::find_seat_ask_since;
-use super::config::{HostConfig, ProfileConfig, SeatingConfig, SeatingMode};
+use super::config::{HostConfig, ProfileConfig, ReplyWake, SeatingConfig, SeatingMode};
 use super::conversation_host::{Dispatch, Keys};
 use super::conversation_requests::{ConversationRequests, Reason, blocked as requests_blocked};
 use super::draft::{OpenedTrail, engine_err};
@@ -52,13 +52,12 @@ use telar_core::world::{AllowedCommand, Clock, GrantIssuer, ManualClock, PowerKi
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower, is_pgid_gone};
 use telar_scenario::explore::stranded_cases;
 use telar_std::host::{
-    RelayRefusal, RunnerOp, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
-    SeatRunnerState, SeatWork, SpillDelta, StuckNotice, StuckNoticeToken, StuckReason, StuckTarget,
-    ThreadSnapshot, ThreadStatus, Turn, TurnIdentity, TurnOutcome, TurnPhase, TurnRecord,
-    WakeFailure, WakeKind, decide_turn, fit_trail_seat, fresh_session_kind, hold_ref,
-    initial_turn_record, normalize_runner_failure, partition_holder, record_report,
-    record_turn_wake_failure, recorded_ref, resolve_stuck_role, runner_backoff_ms,
-    runner_failure_episode, short_digest, start_prompt, stuck_notice_rendered, turn_prompt,
+    RelayRefusal, RunnerOp, RunnerReport, RunnerState, SeatRef, SeatRunnerState, SeatWork,
+    SpillDelta, StuckNotice, StuckNoticeToken, StuckReason, StuckTarget, ThreadSnapshot,
+    ThreadStatus, Turn, TurnIdentity, TurnOutcome, TurnPhase, TurnRecord, WakeFailure, WakeKind,
+    decide_turn, fit_trail_seat, hold_ref, initial_turn_record, normalize_runner_failure,
+    partition_holder, record_report, record_turn_wake_failure, recorded_ref, resolve_stuck_role,
+    runner_backoff_ms, runner_failure_episode, short_digest, stuck_notice_rendered,
 };
 use telar_std::observe::{ObserverAnswer, parse_observer_answer};
 use telar_store::sqlite::SqliteTrailStore;
@@ -69,6 +68,9 @@ mod turn_identity;
 mod turn_launch;
 #[path = "turn_pass.rs"]
 mod turn_pass;
+#[path = "turn_prompt.rs"]
+mod turn_prompt;
+use self::turn_prompt::{build_followup_prompt, build_initial_prompt};
 
 #[derive(Debug, Clone)]
 pub(super) struct UnreadLine {
@@ -1624,6 +1626,11 @@ fn seat_case_strings(cases: &[CaseId]) -> Vec<String> {
 
 fn build_seat_turn(ctx: &SeatPassCtx<'_>, digest: String) -> Result<Option<Turn>, String> {
     let role = RoleName::new(&ctx.seat.role).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    if ctx.seat.cases.is_empty()
+        && ctx.config.seating.reply_wake(&ctx.seat.role) == ReplyWake::Alone
+    {
+        return Ok(Turn::from_replies(&ctx.seat.work, digest));
+    }
     let progresses: Vec<(CaseId, CaseProgress)> = ctx
         .seat
         .cases
@@ -3105,63 +3112,6 @@ fn attach_local_stuck_replies(
         .collect()
 }
 
-fn build_initial_prompt(
-    ctx: &mut SeatPassCtx<'_>,
-    digest: &str,
-    kind: WakeKind,
-) -> Result<String, String> {
-    let addr = SeatAddress {
-        installation: ctx.config.name.clone(),
-        seat: ctx.seat.id.clone(),
-    };
-    let telar_bin = current_telar_bin()?;
-    let cli = SeatCli {
-        addr: &addr,
-        telar_bin: &telar_bin,
-    };
-    let kind = fresh_session_kind(kind, &ctx.seat.work);
-    let unread = attach_local_stuck_replies(
-        ctx.home,
-        ctx.trail.engine.store(),
-        &ctx.seat.unread_lines,
-        &mut ctx.notes,
-    );
-    Ok(format!(
-        "{}\n\n{}",
-        start_prompt(cli),
-        turn_prompt(cli, kind, digest, &ctx.seat.debt_lines, &unread)
-    ))
-}
-
-fn build_followup_prompt(
-    ctx: &mut SeatPassCtx<'_>,
-    kind: WakeKind,
-    digest: &str,
-) -> Result<String, String> {
-    let addr = SeatAddress {
-        installation: ctx.config.name.clone(),
-        seat: ctx.seat.id.clone(),
-    };
-    let telar_bin = current_telar_bin()?;
-    let cli = SeatCli {
-        addr: &addr,
-        telar_bin: &telar_bin,
-    };
-    let unread = attach_local_stuck_replies(
-        ctx.home,
-        ctx.trail.engine.store(),
-        &ctx.seat.unread_lines,
-        &mut ctx.notes,
-    );
-    Ok(turn_prompt(
-        cli,
-        kind,
-        digest,
-        &ctx.seat.debt_lines,
-        &unread,
-    ))
-}
-
 pub(super) fn current_telar_bin() -> Result<String, String> {
     let exe = env::current_exe()
         .map_err(|e| format!("HOST_ERROR: cannot resolve current telar binary: {e}"))?;
@@ -3231,7 +3181,7 @@ fn collect_unread_work(
 
 pub(super) fn build_seat_work(
     engine: &Engine<SqliteTrailStore, ManualClock>,
-    seat: &str,
+    (seat, policy): (&str, ReplyWake),
     debts: &[OpenDebt],
     messages: &[SeatMessage],
     holds: &BTreeMap<String, String>,
@@ -3264,7 +3214,7 @@ pub(super) fn build_seat_work(
     let standing_only = !debt_items.is_empty()
         && unread_items.is_empty()
         && standing_debts.len() == debt_items.len();
-    if !debt_items.is_empty() || !unread_items.is_empty() {
+    if !debt_items.is_empty() || !unread_items.is_empty() || admits_reply(policy, debts, messages) {
         push_reply_work(engine, seat, (&mut unread_items, &mut unread_lines));
     }
     let work_cases = if active_cases.is_empty() {
@@ -3286,6 +3236,12 @@ pub(super) fn build_seat_work(
         unread_lines,
         wake_debts,
     }
+}
+
+fn admits_reply(policy: ReplyWake, debts: &[OpenDebt], messages: &[SeatMessage]) -> bool {
+    policy == ReplyWake::Alone
+        && debts.is_empty()
+        && !messages.iter().any(SeatMessage::is_actionable_unread)
 }
 
 fn push_reply_work(
