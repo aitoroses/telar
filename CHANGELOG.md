@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.54.5](https://github.com/aitoroses/telar/compare/v6.54.4...v6.54.5) (2026-12-17)
+
+
+### Performance Improvements
+
+* share scenario admission and streamline conversation waits ([#777](https://github.com/aitoroses/telar/issues/777)) ([407148c](https://github.com/aitoroses/telar/commit/407148c06768e940690c9258cb217f7201fdbdda))
+
 ## [6.54.4](https://github.com/aitoroses/telar/compare/v6.54.3...v6.54.4) (2026-12-17)
 
 
