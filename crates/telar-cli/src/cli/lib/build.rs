@@ -2,7 +2,7 @@ use super::config_imports::parse_imports;
 use super::configuration::{ConfigFailure, require_named_export};
 use super::installation::{open_installation, verify_source};
 use super::refusal::cli_refusal;
-use super::sdk::{add_sdk_types, is_sdk_specifier};
+use super::sdk::{is_sdk_specifier, sdk_type_paths, with_sdk_types};
 use super::typescript::{TS_CONFIG, check_types};
 use super::{Streams, grant_for_path};
 use serde_json::{Map, Value, json};
@@ -150,11 +150,8 @@ fn check_declarations(path: &str, types: &str) -> Result<(), Refusal> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("types.d.mts");
-    let mut files = vec![(format!("/team/{name}"), types.to_owned())];
-    let mut mappings = Vec::new();
-    add_sdk_types(&mut files, &mut mappings);
-    let paths: Map<String, Value> = mappings
-        .into_iter()
+    let files = with_sdk_types((format!("/team/{name}"), types.to_owned()));
+    let paths: Map<String, Value> = sdk_type_paths()
         .map(|mapping| (mapping.specifier, json!([mapping.target])))
         .collect();
     let checked = types_config(name, paths).and_then(|config| check_types(files, config));
