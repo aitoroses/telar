@@ -1,5 +1,27 @@
 # Changelog
 
+## [6.54.6](https://github.com/aitoroses/telar/compare/v6.54.5...v6.54.6) (2026-12-17)
+
+
+### Bug Fixes
+
+* subscribe only when attach waits for a seat ([5be57ef](https://github.com/aitoroses/telar/commit/5be57ef07dd08e2b6c58f0545ccd1c107e2a0370))
+
+
+### Performance Improvements
+
+* **cli:** retain the validated installation for init role discovery ([df0c0e3](https://github.com/aitoroses/telar/commit/df0c0e318100270fcaf4ee393aa03de686af1d22))
+* **core:** borrow fields and answer evidence during child admission ([#792](https://github.com/aitoroses/telar/issues/792)) ([e2d6fb7](https://github.com/aitoroses/telar/commit/e2d6fb72b53144b69f2f27aa302c88c61c307dd5))
+* **core:** restrict wait queries to steps that can contribute ([7590726](https://github.com/aitoroses/telar/commit/75907262430c5b781f95b3b132666bf439ae3681))
+* enumerate TOML files once before running Taplo ([49a0691](https://github.com/aitoroses/telar/commit/49a0691b5fbd872ea47bbecb73b66ce59a3e6ccd))
+* **history:** scan bounded string runs and hash simple escapes in batches ([#795](https://github.com/aitoroses/telar/issues/795)) ([f141004](https://github.com/aitoroses/telar/commit/f141004949c14e6071545f2d680176a50f3bbf18))
+* **host:** check admitted send hooks without booting an idle JavaScript runtime ([#794](https://github.com/aitoroses/telar/issues/794)) ([79efb64](https://github.com/aitoroses/telar/commit/79efb641eca7eab98927aa7db95dcdcf66f4d368))
+* lower each shared SDK contract once per compilation ([b53500d](https://github.com/aitoroses/telar/commit/b53500d2466dec503e65ceb31112cba0f781e2f9))
+* reduce repeated work across host, SDK and installation checks ([#791](https://github.com/aitoroses/telar/issues/791)) ([67e5908](https://github.com/aitoroses/telar/commit/67e59087dca1691cbbdfba4da4751a6bf0cd41b9))
+* reuse the admitted installation across check scenarios ([6c8d580](https://github.com/aitoroses/telar/commit/6c8d580ff3a5bd4431a0116ec2ca94f3fdd55472))
+* share a live transcript registration across focus observers ([d4adefc](https://github.com/aitoroses/telar/commit/d4adefc4038d01c3fad2911129dc824681abd866))
+* wake on child exit before falling back to timed polling ([243c77c](https://github.com/aitoroses/telar/commit/243c77c5b55c92d88a431ebf6d05babeddec5ce5))
+
 ## [6.54.5](https://github.com/aitoroses/telar/compare/v6.54.4...v6.54.5) (2026-12-17)
 
 
