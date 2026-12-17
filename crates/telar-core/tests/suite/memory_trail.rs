@@ -100,6 +100,23 @@ mod tests {
     }
 
     #[test]
+    fn prefixes_share_artifacts_but_append_independently() {
+        let store = released().store().clone();
+        let before = store.read_all().unwrap();
+        let mut prefix = store.prefix(1).unwrap();
+        let sibling = prefix.clone();
+        assert_eq!(prefix.read_spec_artifacts(), store.read_spec_artifacts());
+        assert_eq!(prefix.read_rules_artifacts(), store.read_rules_artifacts());
+        assert!(store.prefix(before.len().saturating_add(1)).is_none());
+        prefix
+            .append_batch(&[before[1].clone().check().unwrap()])
+            .unwrap();
+        assert_eq!(prefix.entries(), &before[..2]);
+        assert_eq!(sibling.entries(), &before[..1]);
+        assert_eq!(store.entries(), before);
+    }
+
+    #[test]
     fn read_since_returns_only_later_entries_in_order() {
         let store = released().store().clone();
         let all = store.read_all().unwrap();

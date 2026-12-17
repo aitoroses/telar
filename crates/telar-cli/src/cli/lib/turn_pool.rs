@@ -199,11 +199,13 @@ impl InFlight {
         Some(group.pgid())
     }
 
+    fn detach_due(&self, now: Duration) -> bool {
+        self.window
+            .is_some_and(|opened| now.saturating_sub(opened) >= DETACH_WAIT)
+    }
+
     fn detach(&self, now: Duration) -> bool {
-        let waited = self
-            .window
-            .is_some_and(|opened| now.saturating_sub(opened) >= DETACH_WAIT);
-        if !waited || self.handle.is_finished() {
+        if !self.detach_due(now) || self.handle.is_finished() {
             return false;
         }
         self.abandoned.store(true, Ordering::SeqCst);
@@ -434,8 +436,7 @@ impl TurnPool {
     }
 
     pub(super) fn join_all(&mut self) {
-        while !self.turns.is_empty() {
-            self.wait(POLL_STEP);
+        while self.wait_for_finished() {
             drop(self.take_finished());
         }
     }
@@ -490,6 +491,22 @@ impl TurnPool {
                 Job::Turn(meta) => Some((seat.as_str(), meta.lease.as_mut()?)),
                 Job::Open(_) => None,
             })
+    }
+
+    pub(super) fn wait_for_finished(&mut self) -> bool {
+        while !self.turns.is_empty() {
+            self.enforce();
+            let now = self.time.elapsed();
+            if self
+                .turns
+                .values()
+                .any(|turn| turn.handle.is_finished() || turn.detach_due(now))
+            {
+                return true;
+            }
+            self.wait(POLL_STEP);
+        }
+        false
     }
 
     pub(super) fn take_finished(&mut self) -> Vec<(ActiveSeatInfo, TurnEnd)> {

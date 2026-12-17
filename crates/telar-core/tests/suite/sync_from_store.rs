@@ -422,6 +422,32 @@ mod tests {
     }
 
     #[test]
+    fn first_fork_with_a_suffix_checks_preexisting_artifacts_even_after_an_empty_fork() {
+        let v1 = versioned_spec(2, "finish");
+        let (shared, _, _, _) = seed_store(&v1);
+        let mut artifacts = shared.snapshot().read_spec_artifacts().unwrap();
+        artifacts[0].canonical_json.push(' ');
+        let store = MemoryTrailStore::from_parts(artifacts, Vec::new());
+        let base = Engine::new(
+            v1,
+            store,
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
+        let child = fork_memory(&base, Vec::new());
+        let err = fork_onto(&child, suffix_after(&child, &shared.snapshot())).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EngineError::Replay(ReplayError::ArtifactHashMismatch { .. })
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn a_fork_keeps_the_parent_artifacts_so_its_own_trail_reopens() {
         let v1 = versioned_spec(2, "finish");
         let (shared, case_id, _, worker) = seed_store(&v1);

@@ -432,6 +432,43 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    #[test]
+    fn embedded_digest_matches_the_sdk_across_chunk_boundaries() {
+        use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
+        use telar_js::{JsPlugin, Limits, VerifiedModule};
+
+        let source = r#"
+          import { newDigest, updateDigestUnit, digestRange } from "telar/std/claude-transcript-stage.js";
+          const native = globalThis.__telar_digest_ascii;
+          if (typeof native !== "function") throw Error("missing block digest");
+          const block = "a".repeat(16384);
+          for (const text of [block + "x", "é", "漢", "\ud800", "\udc00", "🙂"]) {
+            if (native(text, 0, [0, 0, 0, 0]) != null) throw Error("missing scalar fallback");
+          }
+          const fast = newDigest(), slow = newDigest();
+          const ascii = Array.from({length: 128}, (_, i) => String.fromCharCode(i)).join("");
+          for (const part of ["x", ascii.slice(1), ascii, block, block + ascii,
+                              block.slice(1) + "🙂" + block, "\ud800" + block, block + "\udc00"]) {
+            const text = "!" + part + "?";
+            digestRange(fast, text, 1, text.length - 1);
+            for (let i = 0; i < part.length; i++) updateDigestUnit(slow, part.charCodeAt(i));
+            if (JSON.stringify(fast) !== JSON.stringify(slow)) throw Error("digest drift");
+          }
+          if (!Array.isArray(native(ascii, 0, [0, 0, 0, 0]))) throw Error("block declined");
+          export const declare = {};
+          export function call(frame) { return frame; }
+        "#;
+        let hash = Sha256Hex::new(sha256_bytes_hex(source.as_bytes())).unwrap();
+        let module = VerifiedModule::from_bytes(source.as_bytes(), &hash).unwrap();
+        JsPlugin::load_with_modules(
+            &module,
+            super::sdk_js_modules().unwrap(),
+            Limits::standard(),
+            || false,
+        )
+        .unwrap();
+    }
+
     fn collect_ts_files(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
         let mut entries: Vec<_> = fs::read_dir(dir)
             .expect("read sdk source dir")

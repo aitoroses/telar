@@ -45,6 +45,15 @@ impl MemoryTrailStore {
     }
 
     #[must_use]
+    pub fn prefix(&self, len: usize) -> Option<Self> {
+        let entries = self.entries.get(..len)?;
+        Some(Self {
+            entries: Arc::from(entries),
+            ..self.clone()
+        })
+    }
+
+    #[must_use]
     pub fn entries(&self) -> &[StoredEntry] {
         &self.entries
     }

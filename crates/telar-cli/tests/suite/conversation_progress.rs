@@ -11,7 +11,8 @@ pub(crate) mod tests {
         CHAT, Keys, OPERATOR_KEY, Rig, UI_KEY, hex, history, recv, send,
     };
     use crate::host_runners::tests::World;
-    use crate::support::telar_process;
+    use crate::support::wait_for_trail;
+    use crate::support::{telar_bin, world_process};
     use core::time::Duration;
     use serde_json::{Value, json};
     use std::fs;
@@ -65,13 +66,8 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn spawn(&self, args: &[&str], keys: Option<&Path>) -> Child {
-            let mut cmd = telar_process();
+            let mut cmd = world_process(&self.w, telar_bin());
             cmd.args(args)
-                .current_dir(&self.w.dir)
-                .env("PATH", format!("{}:/usr/bin:/bin", self.w.bin.display()))
-                .env("XDG_CONFIG_HOME", &self.w.xdg[0])
-                .env("XDG_DATA_HOME", &self.w.xdg[1])
-                .env("XDG_STATE_HOME", &self.w.xdg[2])
                 .stdout(Stdio::null())
                 .stderr(fs::File::create(self.w.dir.join("host.err")).unwrap());
             if let Some(dir) = keys {
@@ -91,8 +87,17 @@ pub(crate) mod tests {
         pub(crate) fn wait_socket(&self) {
             let socket = self.socket();
             let state = files_at(&self.w.xdg[2].join("telar/acme"));
+            if socket.exists() {
+                return;
+            }
             let mut watch = state.watch("conversation").unwrap();
+            if socket.exists() {
+                return;
+            }
             watch.add_tree(&state, ".").unwrap();
+            if socket.exists() {
+                return;
+            }
             watch.add(&files_at(&self.w.dir), "host.err").unwrap();
             let log = self.w.xdg[2].join("telar/acme/host.log");
             let stderr = self.w.dir.join("host.err");
@@ -139,23 +144,28 @@ pub(crate) mod tests {
             }
         }
 
-        pub(crate) fn bound_hello(&self, purpose: &str, seat: &str) -> String {
-            let passes = self.passes();
-            let mut reply = self.hello(purpose, seat);
-            while reply.contains("UNKNOWN_BINDING") {
-                passes.recv().unwrap();
-                reply = self.hello(purpose, seat);
+        pub(crate) fn when_bound<T>(&self, handshake: impl Fn() -> Option<T>) -> T {
+            if let Some(result) = handshake() {
+                return result;
             }
-            reply
+            let passes = self.passes();
+            let mut result = handshake();
+            while result.is_none() {
+                passes.recv().unwrap();
+                result = handshake();
+            }
+            result.unwrap()
+        }
+
+        pub(crate) fn bound_hello(&self, purpose: &str, seat: &str) -> String {
+            self.when_bound(|| {
+                let reply = self.hello(purpose, seat);
+                (!reply.contains("UNKNOWN_BINDING")).then_some(reply)
+            })
         }
 
         pub(crate) fn wait_works(&self, n: usize) {
-            let data = files_at(&self.w.xdg[1].join("telar/acme"));
-            let mut watch = data.watch("trail.sqlite").unwrap();
-            watch.add_tree(&files_at(&self.w.xdg[2]), ".").unwrap();
-            while self.works() < n {
-                watch.recv().unwrap();
-            }
+            wait_for_trail(&self.w, |_| self.works() >= n);
         }
 
         pub(crate) fn wait_err(&self, needle: &str) {

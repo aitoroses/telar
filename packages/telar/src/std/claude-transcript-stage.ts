@@ -313,22 +313,39 @@ export const updateDigest = (
 ): number => {
   const bytes = knownBytes ?? utf8ByteLen(s, start, end);
   notifyDigestObserver(bytes);
-  let { h1, h2, h3, h4, len } = d;
-  for (let idx = start; idx < end; idx += 1) {
-    const c = s.charCodeAt(idx);
-    const i = len;
-    h1 = Math.imul(h1 ^ c, 0x01000193);
-    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
-    h3 = Math.imul(h3 ^ (c ^ (i << 5)), 0xc2b2ae35);
-    h4 = Math.imul((h4 + c) ^ (h1 >>> 13), 0x27d4eb2d);
-    len += 1;
-  }
-  d.h1 = h1;
-  d.h2 = h2;
-  d.h3 = h3;
-  d.h4 = h4;
-  d.len = len;
+  digestRange(d, s, start, end);
   return bytes;
+};
+
+const digestAscii: unknown = Reflect.get(globalThis, "__telar_digest_ascii");
+
+const isDigest = (result: unknown): result is DigestWords =>
+  Array.isArray(result) &&
+  result.length === 4 &&
+  result.every((word: unknown) => typeof word === "number");
+
+export const digestRange = (d: DigestState, s: string, start: number, end: number): void => {
+  let pos = start;
+  while (pos < end) {
+    const stop = Math.min(pos + 16_384, end);
+    if (typeof digestAscii === "function" && stop - pos >= 128) {
+      const result: unknown = Reflect.apply(digestAscii, undefined, [
+        s.slice(pos, stop),
+        d.len >>> 0,
+        finishDigestWords(d),
+      ]);
+      if (isDigest(result)) {
+        d.h1 = result[0] | 0;
+        d.h2 = result[1] | 0;
+        d.h3 = result[2] | 0;
+        d.h4 = result[3] | 0;
+        d.len += stop - pos;
+        pos = stop;
+        continue;
+      }
+    }
+    for (; pos < stop; pos += 1) updateDigestUnit(d, s.charCodeAt(pos));
+  }
 };
 
 export const updateDigestBounded = (

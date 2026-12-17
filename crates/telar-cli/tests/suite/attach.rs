@@ -9,6 +9,8 @@ pub(crate) mod tests {
         write_exec, write_fake_acp,
     };
     use crate::host_runners::tests::World;
+    pub(crate) use crate::support::files_at;
+    use crate::support::wait_for_trail;
     use serde_json::{Value, json};
     use std::fs::{self, OpenOptions};
     use std::io::{Read as _, Write as _};
@@ -16,8 +18,6 @@ pub(crate) mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{self, Output};
     use std::thread;
-    use telar_core::world::{GrantIssuer, PowerKind};
-    use telar_powers::files::FilesPower;
     use telar_powers::process::is_pid_alive;
     use telar_scratch::socket_dir;
 
@@ -180,21 +180,10 @@ sys.exit(cfg.get("exitCode", 0))
             .map(ToOwned::to_owned)
     }
 
-    pub(crate) fn files_at(dir: &Path) -> FilesPower {
-        let kind = PowerKind::Files {
-            root: dir.display().to_string(),
-        };
-        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
-        FilesPower::from_grant(grant).unwrap()
-    }
-
     pub(crate) fn wait_for_trail_hold(w: &World) {
-        let files = files_at(&w.xdg[1].join("telar/acme"));
-        let mut watcher = files.watch("trail.sqlite").unwrap();
-        watcher.add_tree(&files_at(&w.xdg[2]), ".").unwrap();
-        while latest_seat_held(w).is_none() || !hold_file_path(w).exists() {
-            watcher.recv().unwrap();
-        }
+        wait_for_trail(w, |w| {
+            latest_seat_held(w).is_some() && hold_file_path(w).exists()
+        });
     }
 
     pub(crate) fn combined_out(out: &Output) -> String {

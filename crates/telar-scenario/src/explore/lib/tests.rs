@@ -198,7 +198,7 @@ fn a_world_refolded_from_its_parent_equals_the_world_opened_from_its_trail() {
         known: vec![loaded.spec.cases().clone()],
     };
     let bank = Bank::from_entries(loaded.spec.cases(), &seed.entries);
-    let roots = roots(&seed).unwrap().into_iter();
+    let roots = roots(&seed);
     let mut frontier: Vec<_> = roots
         .map(|root| (seams.open(&root.trail, root.now).unwrap(), root.now, 0))
         .collect();

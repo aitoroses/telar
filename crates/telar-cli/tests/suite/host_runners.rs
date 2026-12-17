@@ -4,7 +4,7 @@
     reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
 )]
 pub(crate) mod tests {
-    use crate::support::{parse_refusal, shared_cache_dir, telar_cmd};
+    use crate::support::{parse_refusal, telar_bin, world_process};
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -55,17 +55,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn telar(&self) -> Command {
-            let mut c = telar_cmd();
-            c.current_dir(&self.dir)
-                .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
-                .env("XDG_CONFIG_HOME", &self.xdg[0])
-                .env("XDG_DATA_HOME", &self.xdg[1])
-                .env("XDG_STATE_HOME", &self.xdg[2])
-                .env(
-                    "XDG_CACHE_HOME",
-                    shared_cache_dir(self.xdg[2].with_file_name("xdg-cache")),
-                );
-            c
+            Command::from_std(world_process(self, telar_bin()))
         }
 
         pub(crate) fn log_text(&self) -> String {

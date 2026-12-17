@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use telar_core::case::EngineError;
 use telar_core::protocol::{ValidatorRegistry, sha256_hex};
-use telar_core::trail::{MemoryTrailStore, StoredEntry, TrailStore};
+use telar_core::trail::{MemoryTrailStore, StoredEntry};
 use telar_core::world::{Clock, EvaluatorRegistry, TimestampMs};
 
 pub use self::report::ExploreReport;
@@ -105,7 +105,7 @@ fn search(
         visited: BTreeSet::new(),
         depth: options.depth,
     };
-    for root in roots(seed)? {
+    for root in roots(seed) {
         if search.report.worlds >= options.max_states {
             search.report.budget_hit = true;
             break;
@@ -119,29 +119,25 @@ fn search(
     Ok(search.report)
 }
 
-fn roots(seed: &SeedTrail) -> Result<Vec<Root>, String> {
-    let artifacts = seed.trail.read_spec_artifacts();
-    let artifacts = artifacts.map_err(|err| err.to_string())?;
-    let rules = seed.trail.read_rules_artifacts();
-    let rules = rules.map_err(|err| err.to_string())?;
-    let stored = seed.trail.read_all().map_err(|err| err.to_string())?;
-    let mut roots = Vec::new();
-    let mut prefix = Vec::with_capacity(stored.len());
-    let mut entries = stored.into_iter().peekable();
-    while let Some(entry) = entries.next() {
-        let batch = entry.batch_id.clone();
-        let at = TimestampMs::new(entry.at_ms);
-        prefix.push(entry);
-        let next = entries.peek();
-        if next.is_some_and(|next| next.batch_id == batch) {
-            continue;
+fn roots(seed: &SeedTrail) -> impl Iterator<Item = Root> {
+    let entries = seed.trail.entries();
+    entries.iter().enumerate().filter_map(|(i, entry)| {
+        let len = i.saturating_add(1);
+        let next = entries.get(len);
+        if next.is_some_and(|next| next.batch_id == entry.batch_id) {
+            return None;
         }
-        let parts = MemoryTrailStore::from_parts(artifacts.clone(), prefix.clone());
-        let trail = parts.with_rules_artifacts(rules.clone());
-        let now = if next.is_some() { at } else { seed.now };
-        roots.push(Root { trail, now, batch });
-    }
-    Ok(roots)
+        let now = if next.is_some() {
+            TimestampMs::new(entry.at_ms)
+        } else {
+            seed.now
+        };
+        Some(Root {
+            trail: seed.trail.prefix(len)?,
+            now,
+            batch: entry.batch_id.clone(),
+        })
+    })
 }
 
 fn chain_key(key: &str, entries: &[StoredEntry]) -> String {

@@ -372,7 +372,7 @@ fn covers(
 pub(super) fn seatings(eng: &Eng) -> Vec<Action> {
     let shown: Vec<OpenDebt> = shown_debts(eng).into_iter().map(|(_, d)| d).collect();
     let mut out = Vec::new();
-    for (case, _) in eng.snapshots().iter().filter(|(_, s)| is_open(s)) {
+    for (case, _) in eng.iter_snapshots().filter(|(_, s)| is_open(s)) {
         for need in eng.payable_answer_needs(case) {
             let variants: Vec<Option<&String>> = need
                 .variants()

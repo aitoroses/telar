@@ -4,15 +4,45 @@
     reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
 )]
 
+use crate::host_runners::tests::World;
 use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+use telar_core::world::{GrantIssuer, PowerKind};
+use telar_powers::files::FilesPower;
 use telar_scenario::fixture::{Applied, Stdio, apply, installation, write_trail};
 pub(super) use telar_scratch::TemporaryMode;
 use telar_scratch::{Scratch, scratch};
+
+pub(super) fn files_at(dir: &Path) -> FilesPower {
+    let kind = PowerKind::Files {
+        root: dir.display().to_string(),
+    };
+    let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+    FilesPower::from_grant(grant).unwrap()
+}
+
+pub(super) fn wait_for_trail(w: &World, done: impl Fn(&World) -> bool) {
+    if done(w) {
+        return;
+    }
+    let files = files_at(&w.xdg[1].join("telar/acme"));
+    let mut watch = files.watch("trail.sqlite").unwrap();
+    if done(w) {
+        return;
+    }
+    watch.add_tree(&files_at(&w.xdg[2]), ".").unwrap();
+    if done(w) {
+        return;
+    }
+    watch.add_tree(&files, ".").unwrap();
+    while !done(w) {
+        watch.recv().unwrap();
+    }
+}
 
 const EXPLORE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -30,6 +60,25 @@ pub(super) fn telar_process() -> process::Command {
     )]
     let mut cmd = process::Command::new(telar_bin());
     cmd.env_clear().env("PATH", "/usr/bin:/bin");
+    cmd
+}
+
+pub(super) fn world_process(w: &World, exe: &Path) -> process::Command {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "runs the compiled telar host or its re-exec probe in an isolated test world"
+    )]
+    let mut cmd = process::Command::new(exe);
+    cmd.current_dir(&w.dir)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", w.bin.display()))
+        .env("XDG_CONFIG_HOME", &w.xdg[0])
+        .env("XDG_DATA_HOME", &w.xdg[1])
+        .env("XDG_STATE_HOME", &w.xdg[2])
+        .env(
+            "XDG_CACHE_HOME",
+            shared_cache_dir(w.xdg[2].with_file_name("xdg-cache")),
+        );
     cmd
 }
 

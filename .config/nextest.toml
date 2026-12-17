@@ -2,30 +2,44 @@
 slow-timeout = { period = "15s", terminate-after = 2 }
 
 [[profile.default.overrides]]
-filter = "test(replay_grows_linearly_with_cases)"
-threads-required = "num-test-threads"
-
-[[profile.default.overrides]]
-filter = "test(powers_cannot_be_constructed_without_a_grant)"
+filter = '''
+  test(replay_grows_linearly_with_cases)
+  | test(powers_cannot_be_constructed_without_a_grant)
+  | test(fresh_authority_has_no_constructor_clone_or_decode)
+'''
+priority = -100
 threads-required = "num-test-threads"
 
 [test-groups]
+native-events = { max-threads = 1 }
+native-conversations = { max-threads = 1 }
 native-hosts = { max-threads = 4 }
-
-[[profile.default.overrides]]
-platform = 'cfg(target_os = "macos")'
-filter = 'package(=telar-cli)'
-test-group = 'native-hosts'
 
 [[profile.default.overrides]]
 platform = 'cfg(target_os = "macos")'
 filter = '''
   test(watch) | test(recovery_r2::real_start::) | test(recovery_r3::)
-  | test(host_loop_exposes_refusal_report) | test(acp_turns::)
-  | (binary(=suite) & package(=telar-cli) & test(/^(acp_live|attach|conversation)/))
+  | test(host_loop_exposes_refusal_report) | test(live_mode_attach_)
 '''
-priority = 99
+priority = 100
 threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'test(acp_turns::) | (binary(=suite) & package(=telar-cli) & test(/^(acp_live|attach)/))'
+priority = 99
+test-group = 'native-events'
+
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'binary(=suite) & package(=telar-cli) & test(/^conversation_(activity|hardening|history|lifecycle|progress|proofs|stream)::/)'
+priority = 99
+test-group = 'native-conversations'
+
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'package(=telar-cli)'
+test-group = 'native-hosts'
 
 [profile.formal]
 slow-timeout = { period = "60s" }

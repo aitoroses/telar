@@ -225,6 +225,7 @@ mod tests {
             tail.push('\n');
         }
         append_str(path, &tail);
+        hist.inject_dirty_for_test(b);
         for _ in 0..256 {
             assert!(
                 hist.changes(b, StreamOwner(1), &mut tb())
@@ -301,7 +302,7 @@ mod tests {
         (cwd, path, input_bytes): (&str, &Path, usize),
         hidden_tail: usize,
     ) -> ScalingReport {
-        let mut hist = NativeHistory::new(Arc::clone(routes));
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(routes));
         let b = binding_for(SEAT1, "gen-1");
         let mut page = drain_open_page(&mut hist, &b, StreamOwner(1), "r-1", None);
         let (first_incomplete, mut visible_rows) = (!page.complete, page.decoded_items().len());
@@ -378,7 +379,7 @@ mod tests {
         fs::write(&p2, fast).unwrap();
         route_seat(routes, (SEAT1, "gen-1", "s1"), (&cwd, &p1));
         route_seat(routes, (SEAT2, "gen-2", "s2"), (&cwd, &p2));
-        let mut hist = NativeHistory::new(Arc::clone(routes));
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(routes));
         let (b1, b2) = (binding_for(SEAT1, "gen-1"), binding_for(SEAT2, "gen-2"));
         let p1_step = hist.page(&b1, StreamOwner(1), ("r-1", None), &mut tb());
         assert_eq!(p1_step, Paged::Pending);
@@ -440,6 +441,7 @@ mod tests {
             p2,
             &format!("{}\n", user_row("s2", cwd, "u-s2-live", "s2-during-verify")),
         );
+        hist.inject_dirty_for_test(b2);
         for _ in 0..64 {
             let got = hist.changes(b2, StreamOwner(2), &mut tb()).unwrap();
             if !got.is_empty() {
@@ -486,7 +488,7 @@ mod tests {
             "s2",
             (&cwd, &cwd, &p2.display().to_string()),
         );
-        let mut hist = NativeHistory::new(Arc::clone(&routes));
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
         let (b1, b2) = (binding_for(SEAT1, "gen-1"), binding_for(SEAT2, "gen-2"));
         verify_lazy_paging_4k(&mut hist, &b1);
         assert!(matches!(
@@ -497,6 +499,7 @@ mod tests {
             &path,
             &format!("{}\n", user_row("s1", &cwd, "u-app", "after-4096")),
         );
+        hist.inject_dirty_for_test(&b1);
         let mut seat2_progressed = false;
         let mut delivered = Vec::new();
         for _ in 0..32 {
@@ -782,7 +785,7 @@ mod tests {
         fs::write(&p2, format!("{sibling}\n")).unwrap();
         route_seat(&routes, (SEAT1, "gen-1", "s1"), (&cwd, &p1));
         route_seat(&routes, (SEAT2, "gen-2", "s2"), (&cwd, &p2));
-        let mut hist = NativeHistory::new(Arc::clone(&routes));
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
         let (b1, b2) = (binding_for(SEAT1, "gen-1"), binding_for(SEAT2, "gen-2"));
         let (m0, _) = hist.metrics_snapshot();
         assert_eq!(
@@ -880,7 +883,7 @@ mod tests {
     fn proof_resume_revalidation_bounded_delta_and_oversized_yield_fallback() {
         let (_root, routes, tdir, cwd) = setup_tr("prf-res-cap");
         let (p1, p2) = seed_two_resume_files(&routes, &tdir, &cwd);
-        let mut hist = NativeHistory::new(Arc::clone(&routes));
+        let mut hist = NativeHistory::new_with_manual_watch(Arc::clone(&routes));
         let (b1, b2) = (binding_for(SEAT1, "gen-1"), binding_for(SEAT2, "gen-2"));
         let p_init = drain_open_page(&mut hist, &b1, StreamOwner(1), "r-0", None);
         drop(drain_open_page(

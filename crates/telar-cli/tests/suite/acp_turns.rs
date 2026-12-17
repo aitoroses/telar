@@ -7,13 +7,13 @@ mod tests {
     };
     use crate::acp_stalls::tests::spawn_host;
     use crate::host_runners::tests::World;
+    use crate::support::wait_for_trail;
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
     use telar_cli::cli::HostSession;
-    use telar_core::world::{GrantIssuer, ManualClock, PowerKind, TimestampMs};
-    use telar_powers::files::{FileWatcher, FilesPower};
+    use telar_core::world::{ManualClock, TimestampMs};
     use telar_scratch::{Scratch, socket_dir};
 
     #[test]
@@ -198,28 +198,6 @@ mod tests {
         assert!(w.xdg[2].join("telar/acme/runner-errors.json").exists());
     }
 
-    fn files_at(root: &Path) -> FilesPower {
-        fs::create_dir_all(root).unwrap();
-        let kind = PowerKind::Files {
-            root: root.display().to_string(),
-        };
-        FilesPower::from_grant(GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap()).unwrap()
-    }
-
-    fn home_events(w: &World) -> FileWatcher {
-        let mut watcher = files_at(&w.dir).watch("telar.config.ts").unwrap();
-        for root in [&w.xdg[1], &w.xdg[2]] {
-            watcher.add_tree(&files_at(root), ".").unwrap();
-        }
-        watcher
-    }
-
-    fn next_home_change_until(events: &FileWatcher, done: impl Fn() -> bool) {
-        while !done() {
-            events.recv().unwrap();
-        }
-    }
-
     fn passes_completed(w: &World) -> i64 {
         let path = w.xdg[2].join("telar/acme/host-passes.sqlite");
         let Ok(db) = rusqlite::Connection::open(path) else {
@@ -317,19 +295,18 @@ mod tests {
     fn a_long_turn_never_stalls_the_passes_that_wake_another_seat() {
         let t = install_build_then_review("acp-long-turn-wakes");
         let w = &t.w;
-        let events = home_events(w);
         let _host = spawn_host(w, &["host"]);
         let (build, _) = t.build_hold.accept().unwrap();
         let passes_at_build_start = passes_completed(w);
         let (review, _) = t.review_hold.accept().unwrap();
         release(review);
 
-        next_home_change_until(&events, || case_works(w, "c-000002").len() == 4);
+        wait_for_trail(w, |w| case_works(w, "c-000002").len() == 4);
         assert!(passes_completed(w) >= passes_at_build_start + 3);
         assert_eq!(case_works(w, "c-000001"), Vec::<Value>::new());
 
         release(build);
-        next_home_change_until(&events, || case_works(w, "c-000001").len() == 1);
+        wait_for_trail(w, |w| case_works(w, "c-000001").len() == 1);
         let works = case_works(w, "c-000001");
         assert_eq!(works[0]["outcome"], json!("done"));
         assert_eq!(prompt_count(&w.dir.join("build.jsonl")), 1);
@@ -349,14 +326,14 @@ mod tests {
     fn the_first_pass_after_a_config_save_starts_an_idle_seat_with_the_new_profile() {
         let t = install_build_then_review("acp-long-turn-reload");
         let w = &t.w;
-        let events = home_events(w);
         let mut session = HostSession::open(world_watch_env(w)).unwrap();
         let mut clock = ManualClock::new(TimestampMs::new(1_000));
         run_session_pass(&mut session, &mut clock, 1_000);
         let (build, _) = t.build_hold.accept().unwrap();
         let mut at = 1_000;
         while case_works(w, "c-000002").is_empty() {
-            next_home_change_until(&events, || answered_turn_ended(w, "c-000002"));
+            assert!(session.wait_for_finished_turn());
+            assert!(answered_turn_ended(w, "c-000002"));
             at += 1_000;
             run_session_pass(&mut session, &mut clock, at);
         }
