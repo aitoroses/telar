@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.54.13](https://github.com/aitoroses/telar/compare/v6.54.12...v6.54.13) (2026-12-17)
+
+
+### Performance Improvements
+
+* move streamed scenarios into installation tests once ([#820](https://github.com/aitoroses/telar/issues/820)) ([c8c2b6f](https://github.com/aitoroses/telar/commit/c8c2b6f41b3454f5a19cbee18970b568bbb277aa))
+* route native allocations through mimalloc on Linux musl ([#822](https://github.com/aitoroses/telar/issues/822)) ([7645732](https://github.com/aitoroses/telar/commit/76457320978d8fa69b2c7d7daa97068b7db1ff75))
+
 ## [6.54.12](https://github.com/aitoroses/telar/compare/v6.54.11...v6.54.12) (2026-12-17)
 
 
