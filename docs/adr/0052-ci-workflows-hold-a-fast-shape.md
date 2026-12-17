@@ -45,7 +45,8 @@ On macOS, run filesystem watcher proofs, live attach and live host replacement
 exclusively before bulk writes. The [Nextest schedule](../../.config/nextest.toml)
 reserves separate limits for other attach tests (one at a time), conversation
 fixtures (two) and the remaining CLI tests including ACP hosts (four).
-SDK tests default to four workers on macOS, where concurrent host launches
+The [SDK test configuration](../../packages/telar/vitest.config.ts) defaults to
+four workers on macOS for both direct and full checks. Concurrent host launches
 delayed short tests.
 
 A test waiting for a committed seat hold first observes the hold file, then
