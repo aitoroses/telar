@@ -116,7 +116,8 @@ impl HostSession {
         }
         if let Some(t) = self.opened.as_mut() {
             let keys = self.conversation.keys();
-            reconcile((&self.loaded.config, &self.home, keys), t, err)?;
+            let busy = |seat: &str| self.turns.contains(seat);
+            reconcile((&self.loaded.config, &self.home, keys), t, busy, err)?;
         }
         Ok(stats)
     }
@@ -214,6 +215,10 @@ impl HostSession {
     #[must_use]
     pub fn wait_for_finished_turn(&mut self) -> bool {
         self.turns.wait_for_finished()
+    }
+
+    pub fn wait_for_turn_until(&mut self, stop: impl Fn() -> bool) -> bool {
+        self.turns.wait_for_finished_unless(&stop)
     }
 
     pub(in super::super) fn has_turns(&self) -> bool {

@@ -555,27 +555,36 @@ pub(super) fn refuse_nosend_submit(
     Ok(())
 }
 
-fn is_proven_interrupted_wake(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkingKind {
+    Idle,
+    StaleWorking,
+    InterruptedWake,
+}
+
+fn classify_working_state(
     home: &super::InstallationHome,
     turns: &super::TurnPool,
     seat: &str,
     durable: &SeatRunnerState,
     prior: Option<&TurnRecord>,
-) -> Result<bool, String> {
+) -> Result<Option<WorkingKind>, String> {
     if durable.launch_unresolved
         || turns.contains(seat)
         || current_unproven_launch(durable, turns.idle_pgid(seat)).is_some()
         || load_completion(home, seat)?.is_some()
         || ConversationRequests::for_home(home).has_unresolved_send(seat)?
     {
-        return Ok(false);
+        return Ok(None);
+    }
+    if prior.is_some_and(|p| matches!(p.reason, Some(StuckReason::TurnExitUnproven { .. }))) {
+        return Ok(None);
     }
     let launch = format!("turn:{}", durable.completed_turns);
-    Ok(prior.is_none_or(|p| {
-        p.phase == TurnPhase::Woken
-            && p.told_turn == launch
-            && !matches!(p.reason, Some(StuckReason::TurnExitUnproven { .. }))
-    }))
+    if prior.is_some_and(|p| p.phase == TurnPhase::Woken && p.told_turn == launch) {
+        return Ok(Some(WorkingKind::InterruptedWake));
+    }
+    Ok(Some(WorkingKind::StaleWorking))
 }
 
 type ClaimCtx<'a> = (
@@ -622,7 +631,7 @@ fn begin_submit_turn(
 fn claim_origin_state(
     home: &super::InstallationHome,
     turns: &super::TurnPool,
-    seat: &str,
+    (seat, state): (&str, &mut SeatRunnerState),
     tb: u64,
     prior: Option<&TurnRecord>,
 ) -> Result<Option<bool>, String> {
@@ -630,10 +639,20 @@ fn claim_origin_state(
     if durable.completed_turns != tb || durable.completion_conflict.is_some() {
         return Ok(None);
     }
-    if durable.last_state != RunnerState::Working {
-        return Ok(Some(false));
+    let kind = if durable.last_state == RunnerState::Working {
+        let Some(kind) = classify_working_state(home, turns, seat, &durable, prior)? else {
+            return Ok(None);
+        };
+        kind
+    } else {
+        WorkingKind::Idle
+    };
+    if kind == WorkingKind::StaleWorking {
+        state.last_state = RunnerState::Idle;
+        state.in_flight_cases.clear();
+        write_seat_state(home, seat, state)?;
     }
-    Ok(is_proven_interrupted_wake(home, turns, seat, &durable, prior)?.then_some(true))
+    Ok(Some(kind == WorkingKind::InterruptedWake))
 }
 
 fn canonical_submit_ids(
@@ -668,7 +687,9 @@ fn claim_submit_locked(
         return Ok(None);
     }
     let prior = checked_slot(home, seat)?;
-    let Some(interrupted_wake) = claim_origin_state(home, turns, seat, tb, prior.as_ref())? else {
+    let Some(interrupted_wake) =
+        claim_origin_state(home, turns, (seat, state), tb, prior.as_ref())?
+    else {
         return Ok(None);
     };
     let host = (config, home, conversation.0);

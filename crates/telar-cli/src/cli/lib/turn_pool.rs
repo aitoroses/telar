@@ -531,7 +531,11 @@ impl TurnPool {
     }
 
     pub(super) fn wait_for_finished(&mut self) -> bool {
-        while !self.turns.is_empty() {
+        self.wait_for_finished_unless(&|| false)
+    }
+
+    pub(super) fn wait_for_finished_unless(&mut self, stop: &dyn Fn() -> bool) -> bool {
+        while !self.turns.is_empty() && !stop() {
             self.enforce();
             let now = self.time.elapsed();
             if self

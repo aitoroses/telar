@@ -9,7 +9,7 @@ pub(crate) mod cases {
     use crate::conversation_submit_support::support::{
         Mode, PROFILE_A, SEAT, SESSION, SubmitRig, T0, TERMINAL, assert_usd_close,
         attach_fails_with, binding, binding_for, make_idle_seat, profile_cfg, prompt_text,
-        unit_usage, work_ids, write_config_cases, write_submit_acp_cfg,
+        unit_usage, work_ids, write_config_cases, write_submit_acp, write_submit_acp_cfg,
     };
     use crate::host_runners::tests::World;
     use crate::support::TemporaryMode;
@@ -399,6 +399,103 @@ pub(crate) mod cases {
                 .receipt,
             Receipt::Refused(Reason::Revoked)
         );
+        assert_replay_ok(&rig.w);
+    }
+
+    pub(crate) fn check_stale_working_clear(mode: Mode) {
+        let mut rig = make_idle_seat(
+            "submit-stale-clear",
+            mode,
+            vec![
+                json!({ "sessionId": SESSION, "usage": unit_usage() }),
+                json!({ "sessionId": SESSION, "usage": unit_usage() }),
+            ],
+        );
+        rig.send_message_to_reviewer("background after stale working");
+        let seat_path = rig.state().join(format!("seats/{SEAT}.json"));
+        let mut st_json: Value =
+            serde_json::from_str(&fs::read_to_string(&seat_path).unwrap()).unwrap();
+        st_json["lastState"] = json!("working");
+        fs::write(&seat_path, st_json.to_string()).unwrap();
+        let turn_path = rig.state().join(format!("turns/{SEAT}.json"));
+        let before: Value = serde_json::from_str(&fs::read_to_string(&turn_path).unwrap()).unwrap();
+        assert_eq!(before["phase"], json!("clear"), "{before}");
+        assert_eq!(
+            rig.submit("r1", "submit over stale working"),
+            Ok(Receipt::Pending)
+        );
+        drop(rig.pass());
+        assert_eq!(rig.prompt_events().len(), 2);
+        assert!(prompt_text(&rig.prompt_events()[1]).contains("submit over stale working"));
+        assert_eq!(
+            rig.status("r1").unwrap().receipt,
+            Receipt::Settled {
+                work: format!("{SESSION}:turn-2")
+            }
+        );
+        drop(rig.pass());
+        assert_eq!(rig.prompt_events().len(), 3);
+        assert_eq!(
+            work_ids(&rig),
+            vec![
+                format!("{SESSION}:turn-1"),
+                format!("{SESSION}:turn-2"),
+                format!("{SESSION}:turn-3"),
+            ]
+        );
+        assert_usd_close(rig.total_usd(), 6.0);
+        assert_replay_ok(&rig.w);
+    }
+
+    pub(crate) fn check_stale_working_after_failed_refusal_publish() {
+        let mut rig = make_idle_seat(
+            "submit-stale-ref-pub",
+            Mode::Turn,
+            vec![json!({
+                "sessionId": SESSION,
+                "loadSessionId": "sess-wrong-999",
+                "usage": unit_usage(),
+            })],
+        );
+        let reports = rig.state().join("host-refusals");
+        fs::create_dir_all(&reports).unwrap();
+        fs::set_permissions(&reports, Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            rig.submit("r1", "wrong session first"),
+            Ok(Receipt::Pending)
+        );
+        let guard = TemporaryMode::set(&reports, 0o500).unwrap();
+        drop(rig.pass());
+        drop(guard);
+        let st1 = rig.status("r1").unwrap();
+        assert_eq!(st1.receipt, Receipt::Refused(Reason::SessionChanged));
+        let _acp = write_submit_acp(
+            &rig.w,
+            "a",
+            &rig.acp_log,
+            &json!([
+                { "sessionId": SESSION, "usage": unit_usage() },
+                { "sessionId": SESSION, "usage": unit_usage() },
+            ]),
+        );
+        assert_eq!(
+            rig.submit("r2", "fresh after refusal"),
+            Ok(Receipt::Pending)
+        );
+        drop(rig.pass());
+        assert_eq!(rig.prompt_events().len(), 2);
+        assert!(prompt_text(&rig.prompt_events()[1]).contains("fresh after refusal"));
+        assert_eq!(
+            rig.status("r2").unwrap().receipt,
+            Receipt::Settled {
+                work: format!("{SESSION}:turn-2")
+            }
+        );
+        assert_eq!(
+            work_ids(&rig),
+            vec![format!("{SESSION}:turn-1"), format!("{SESSION}:turn-2")]
+        );
+        assert_usd_close(rig.total_usd(), 4.0);
         assert_replay_ok(&rig.w);
     }
 }

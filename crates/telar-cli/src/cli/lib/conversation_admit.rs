@@ -263,6 +263,7 @@ pub(super) fn recheck(
 pub(super) fn reconcile(
     host: Host<'_>,
     t: &mut OpenedTrail,
+    busy: impl Fn(&str) -> bool,
     err: &mut impl Write,
 ) -> Result<(), String> {
     let seats = match ConversationRequests::for_home(host.1).seats() {
@@ -274,6 +275,9 @@ pub(super) fn reconcile(
         Err(e) => return Err(e),
     };
     for seat in seats {
+        if busy(&seat) {
+            continue;
+        }
         match recheck_seat(host, t, &seat, err) {
             Ok(_) => {}
             Err(e) if is_seat_local(&e) => deferred(err, &seat, &e),

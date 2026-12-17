@@ -2,13 +2,14 @@ use crate::attach::tests::{assert_replay_ok, combined_out, mkfifo, wait_for_atta
 use crate::conversation_kit::key_path;
 use crate::conversation_submit_cases::cases::{
     check_interrupted_refusal_status, check_interrupted_wake, check_long_session_sibling,
-    check_partial_tail, check_same_inode_rewrite,
+    check_partial_tail, check_same_inode_rewrite, check_stale_working_after_failed_refusal_publish,
+    check_stale_working_clear,
 };
 use crate::conversation_submit_support::support::{
     CHAT, Mode, PREFIX, PROFILE_A, PROFILE_B, SEAT, SESSION, SubmitRig, TERMINAL, assert_usd_close,
     attach_fails_with, binding, binding_for, copy_trail_files, make_idle_seat, profile_cfg,
-    prompt_text, restore_trail_files, run_once_cli, unit_usage, work_ids, work_outcomes,
-    write_config_profiles, write_submit_acp,
+    prompt_text, restore_trail_files, run_once_cli, unit_usage, wait_for_prompt_ready, work_ids,
+    work_outcomes, write_config_profiles, write_submit_acp,
 };
 use crate::support::{TemporaryMode, telar_process};
 use serde_json::{Value, json};
@@ -58,7 +59,7 @@ fn check_order_submit_first(mode: Mode) {
     assert_attach_gates(&rig);
     rig.open_async();
     drop(rig.pass());
-    assert_eq!(fs::read_to_string(&ready).unwrap(), "go\n");
+    wait_for_prompt_ready(&mut rig, &ready);
     attach_fails_with(
         &rig,
         &["attach", SEAT, "--surface", TERMINAL, "--now"],
@@ -158,7 +159,7 @@ fn check_busy_order(mode: Mode) {
     rig.send_message_to_reviewer("first background message");
     rig.open_async();
     drop(rig.pass());
-    assert_eq!(fs::read_to_string(&ready).unwrap(), "go\n");
+    wait_for_prompt_ready(&mut rig, &ready);
     assert_eq!(
         rig.submit("r1", "composer takes priority"),
         Ok(Receipt::Pending)
@@ -314,7 +315,7 @@ fn once_duplicate_submit_reconnect() {
         assert_eq!(rig.submit("r1", "one body"), Ok(Receipt::Pending));
         rig.open_async();
         drop(rig.pass());
-        assert_eq!(fs::read_to_string(&ready).unwrap(), "go\n");
+        wait_for_prompt_ready(&mut rig, &ready);
         assert_eq!(rig.submit("r1", "one body"), Ok(Receipt::Executing));
         assert_eq!(
             rig.submit("r2", "second body"),
@@ -383,7 +384,7 @@ fn stage_with_receipt_failure(rig: &mut SubmitRig, id: &str) -> (PathBuf, String
     assert_eq!(rig.submit(id, "stage test"), Ok(Receipt::Pending));
     rig.open_async();
     drop(rig.pass());
-    assert_eq!(fs::read_to_string(&ready).unwrap(), "go\n");
+    wait_for_prompt_ready(rig, &ready);
     let pre_trail = rig.w.dir.join(format!("pre-trail-{id}"));
     copy_trail_files(&rig.state(), &pre_trail);
     let pre_state = fs::read_to_string(rig.state().join(format!("seats/{SEAT}.json"))).unwrap();
@@ -826,7 +827,7 @@ fn echo_projection_first() {
         );
         rig.open_async();
         drop(rig.pass());
-        assert_eq!(fs::read_to_string(&ready).unwrap(), "go\n");
+        wait_for_prompt_ready(&mut rig, &ready);
         let raw_transcript = fs::read_to_string(rig.transcript_path()).unwrap();
         assert!(raw_transcript.contains("u-proj-1"), "{raw_transcript}");
         assert_eq!(rig.status("r1").unwrap().receipt, Receipt::Executing);
@@ -943,6 +944,14 @@ fn order_interrupted_background_wake_runs_submit_then_resumes_work() {
     for mode in Mode::ALL {
         check_interrupted_wake(mode);
     }
+}
+
+#[test]
+fn order_stale_working_clear_and_refusal_publish_recover() {
+    for mode in Mode::ALL {
+        check_stale_working_clear(mode);
+    }
+    check_stale_working_after_failed_refusal_publish();
 }
 
 #[test]
