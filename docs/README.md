@@ -31,6 +31,7 @@ Step-by-step guides for extending an installation.
 - [Write a seat runner](guides/write-a-runner.md)
 - [Declare and test a query](guides/declare-a-query.md)
 - [Give a seat a Git workspace](guides/give-a-seat-a-git-workspace.md)
+- [Diagnose a slow check](guides/diagnose-a-slow-check.md)
 
 ## Reference
 

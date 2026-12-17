@@ -4,7 +4,7 @@ set -euo pipefail
 check_notice() {
   local prefix="[notice] Optimization required. "
   if [[ ${GITHUB_ACTIONS:-} == true ]]; then prefix="::notice title=Optimization required::"; fi
-  printf '%s%s reached 60s while running %s. Every edit waits for this check. Run just test --plan and time %s. Trace repeated setup and waits. Keep coverage and compare the same scope before and after.\n' "$prefix" "$1" "$2" "$2" >&2
+  printf '%s%s reached 60s while running %s. Every edit waits for this check. Run just test --plan and time %s. Trace repeated setup and waits. Keep coverage and compare the same scope before and after. See docs/guides/diagnose-a-slow-check.md.\n' "$prefix" "$1" "$2" "$2" >&2
 }
 
 monitor_check() {

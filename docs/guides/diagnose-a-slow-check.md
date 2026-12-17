@@ -1,0 +1,82 @@
+# Diagnose a slow check
+
+Find the step that delays feedback. Show that it finishes sooner while exercising the same behavior.
+
+## What it assumes
+
+Start in the repository root with the [development tools](../../AGENTS.md) installed.
+For host tests, read about [installations](../learn/01-why-telar.md#installation),
+[seats](../learn/03-roles-seats-and-views.md#seat) and [scenarios](../learn/05-versions-and-queries.md#scenario).
+
+## 1. Identify what ran
+
+```sh
+just test --plan
+time just check
+```
+
+Save the plan and the lines that start with `[check]`. The local clock spans
+formatting, lint, the selected tests and hygiene. If the notice appears during
+hygiene, check how long the earlier steps took. The named step was active
+when the clock crossed the threshold. Another step may have used most of the time.
+
+Read the [timer decision](../adr/0052-ci-workflows-hold-a-fast-shape.md#feedback-on-slow-checks)
+before changing a limit. The notice preserves the exit status. A failed test
+still fails the run. In [CI](../../.github/workflows/ci.yml), time the command
+from the notice with its flags. Parallel jobs overlap. Queue and setup time
+appear separately in Actions.
+
+## 2. Compare equal work
+
+```sh
+time just test --all
+```
+
+Use this command on both revisions to measure the full **test** phase.
+For the whole **check**, compare `time just check` only when both plans
+select the same work. Record the base commit and any local edits.
+A clean checkout can select `none`. A Markdown edit can select Rust tests
+when code reads that file. The [planner tests](../../scripts/test-plan-test.sh)
+show which inputs trigger each path. The timer only prints this guide's path.
+[Hygiene](../../scripts/check-test.sh) checks the notice and its destination.
+Editing the guide alone leaves Rust out of the plan.
+
+Keep the machine, toolchain, worker limits and build directories fixed.
+Separate the first build from warm runs. Alternate base, change, change,
+base to expose drift. Save all four wall times and the test counts.
+A run that stopped early tells you where to debug. Leave it out of speedup calculations.
+
+## 3. Follow the expensive step
+
+| Observation | First place to look | What to preserve |
+| --- | --- | --- |
+| Cargo spends most of the run compiling | Compare Cargo's build time with the Nextest summary. Check whether a tool changed the target directory or build inputs. | Keep [seat storage checks](../../scripts/check-cargo-output.sh) and the original flags. |
+| A small edit runs the whole workspace | Trace the file through [input selection](../../scripts/test-inputs.sh) and the [dependency walk](../../scripts/test.sh). | Cover the consumer and its dependents. Unknown inputs still select everything. |
+| Small tests spend most of their time starting a host | Count CLI launches per fixture. See the [fixture helpers](../../crates/telar-cli/tests/suite/support/mod.rs). | Each world owns its state. Keep a real initialization test for each equivalent fixture. |
+| A test waits for a seat or a host pass | Observe the committed state, subscribe, then check again. Use the [scheduling decision](../adr/0052-ci-workflows-hold-a-fast-shape.md#feedback-on-slow-checks) for macOS. | A wakeup is a reason to read again. Assert the original condition and keep the real watcher tests. |
+| Rust finishes quickly but the test phase continues | Compare the SDK, examples and script timings in the [test runner](../../scripts/test.sh). | They can overlap after Nextest. Keep every failure visible to the parent process. |
+
+For a slow Rust case, look up its group in the [Nextest configuration](../../.config/nextest.toml).
+A test that occupies every thread delays the entire queue. Reproduce it alone,
+then in its group. If only the group is slow, count competing processes and
+filesystem writes before increasing concurrency.
+
+## 4. Remove repeated work
+
+Pick the smallest unit whose inputs stay constant. Three examples show where to stop.
+
+- **One parse per module.** The [module collector](../../crates/telar-cli/src/cli/lib/config_modules.rs)
+  keeps imports and exported names together. A fresh collection still reads the source and verifies pinned imports.
+- **One scan per new fragment.** The [socket reader](../../crates/telar-powers/src/files/lib/socket.rs)
+  remembers the first newline. Exercise split lines, consecutive lines and the size limit together.
+- **One count per pending row.** The [transcript stage](../../packages/telar/src/std/claude-transcript-stage.ts)
+  counts bytes on append. After transfer, reduction can release individual blocks.
+  Compare retained bytes at each boundary as well as the final history.
+
+## Complete result
+
+Include the selected plan, commits, exact command, cache state, worker limits,
+wall times, pass and skip counts, and the behavior that could have regressed.
+Report the focused test and the full test phase separately. Run `just check`
+again before review. If the full run still triggers the notice, name the
+remaining slow step.

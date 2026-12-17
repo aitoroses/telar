@@ -230,7 +230,7 @@ Run `telar context` to see which instance and seat a command will use. See the [
 
 ## Contributing
 
-Start with the [glossary](GLOSSARY.md), [architecture](docs/structure.md) and [decision records](docs/adr/). Read the [speed rules](AGENTS.md#speed) before opening a PR. Run `just check` for the affected work or `just test --all` for the full suite.
+Start with the [glossary](GLOSSARY.md), [architecture](docs/structure.md) and [decision records](docs/adr/). Read the [speed rules](AGENTS.md#speed) before opening a PR. Run `just check` for the affected work or `just test --all` for the full test suite. [Diagnose a slow check](docs/guides/diagnose-a-slow-check.md) to compare the same work locally and in CI.
 
 CI's `check (lint)` job also runs Clippy for the shipped `aarch64-apple-darwin` target, so a change that breaks only the macOS build fails before merge. Run the same check on Linux:
 
