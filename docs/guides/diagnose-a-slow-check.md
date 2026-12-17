@@ -61,6 +61,32 @@ A test that occupies every thread delays the entire queue. Reproduce it alone,
 then in its group. If only the group is slow, count competing processes and
 filesystem writes before increasing concurrency.
 
+On Linux, slow writes can dominate host tests. On a private developer
+checkout, try an executable, memory-backed filesystem with ample free
+space for disposable fixtures. Check `findmnt -T /dev/shm` and
+`df -h /dev/shm` first. Skip this experiment on a seat, in CI, with an
+assigned temporary directory, or on a small or `noexec` mount.
+
+```sh
+(
+  set -eu
+  test -z "${TMPDIR:-}${TELAR_SEAT:-}${CI:-}"
+  scratch=$(mktemp -d /dev/shm/telar-check.XXXXXX)
+  trap 'rmdir "$scratch"' EXIT
+  export TELAR_EXPLORE_LOCK="${TELAR_EXPLORE_LOCK:-/tmp/telar-explore.lock}"
+  export TMPDIR="$scratch"
+  time just check
+)
+```
+
+This keeps the [exploration lock](../../scripts/explore-lock.sh) shared
+with other runs. Leave Cargo's build directories in place. Compare test
+names and counts, then repeat on disk. A memory-backed run cannot measure
+storage durability or disk latency. If `rmdir` reports leftover fixtures,
+inspect them for unfinished workers. In a [host test](../../crates/telar-cli/src/cli/lib/host_runner_test.rs),
+`join_turns()` selects how the next pass runs. Run that pass and check the
+pool is empty before dropping the fixture.
+
 ## 4. Remove repeated work
 
 Pick the smallest unit whose inputs stay constant. Three examples show where to stop.
