@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.54.9](https://github.com/aitoroses/telar/compare/v6.54.8...v6.54.9) (2026-12-17)
+
+
+### Performance Improvements
+
+* **history:** reuse stamped pages for clustered transcript reads ([#805](https://github.com/aitoroses/telar/issues/805)) ([b88f13a](https://github.com/aitoroses/telar/commit/b88f13ae658e877012938a06e595b6158f1de702))
+
 ## [6.54.8](https://github.com/aitoroses/telar/compare/v6.54.7...v6.54.8) (2026-12-17)
 
 
