@@ -20,6 +20,7 @@ platform = 'cfg(target_os = "macos")'
 filter = '''
   test(watch) | test(recovery_r2::real_start::) | test(recovery_r3::)
   | test(host_loop_exposes_refusal_report) | test(live_mode_attach_)
+  | test(live_mode_host_all_reexecs_)
 '''
 priority = 100
 threads-required = "num-test-threads"
