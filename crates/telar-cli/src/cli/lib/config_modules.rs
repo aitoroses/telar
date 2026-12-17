@@ -1,11 +1,10 @@
-use super::config_imports::{ImportRef, exports_declare, parse_imports};
+use super::config_imports::{ImportRef, ValueExports, imported_module, parse_module};
 use super::installation::{
     CONFIG, LoadedImport, candidate_lock, prepare_module, read_module_in_with, verify_source,
 };
 use super::release::{CachePolicy, telar_cache};
 use super::sdk::{is_sdk_module_key, is_sdk_specifier, sdk_js_modules_with};
 use super::typescript::strip_types;
-use core::str;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -67,7 +66,7 @@ pub(super) fn write_cached_config_eval(
 }
 
 pub(super) struct CollectedModule {
-    bytes: Vec<u8>,
+    exports: ValueExports,
     pub(super) text: String,
     pub(super) runtime: bool,
 }
@@ -83,7 +82,7 @@ pub(super) fn local_import_hashes(
     collected
         .iter()
         .filter(|(source, _)| source.starts_with("./") || source.starts_with("../"))
-        .map(|(source, module)| (source.clone(), sha256_bytes_hex(&module.bytes)))
+        .map(|(source, module)| (source.clone(), sha256_bytes_hex(module.text.as_bytes())))
         .collect()
 }
 
@@ -95,9 +94,9 @@ pub(super) fn pinned_imports(
         .iter()
         .filter_map(|source| {
             let module = collected.get(source)?;
-            exports_declare(&module.text).then(|| LoadedImport {
+            module.exports.contains("declare").then(|| LoadedImport {
                 source: source.clone(),
-                bytes: module.bytes.clone(),
+                bytes: module.text.as_bytes().to_vec(),
             })
         })
         .collect()
@@ -125,10 +124,7 @@ pub(super) fn collect_modules_with(
 ) -> Result<BTreeMap<String, CollectedModule>, String> {
     let mut modules: BTreeMap<String, CollectedModule> = BTreeMap::new();
     let mut visited = BTreeSet::from([String::from(CONFIG)]);
-    let mut queue = VecDeque::new();
-    for item in parse_imports(CONFIG, config)? {
-        queue.push_back(item);
-    }
+    let mut queue = VecDeque::from(parse_module(CONFIG, config)?.imports);
     while let Some(item) = queue.pop_front() {
         if is_sdk_specifier(&item.source) {
             continue;
@@ -141,21 +137,18 @@ pub(super) fn collect_modules_with(
             continue;
         }
         let bytes = read_module_in_with(dir, &item.source, cache)?;
-        let text = str::from_utf8(&bytes)
-            .map_err(|err| format!("{}: {err}", item.source))?
-            .to_owned();
-        if !item.source.starts_with("github:") {
-            for child in parse_imports(&item.source, &text)? {
-                queue.push_back(ImportRef {
-                    source: child.source,
-                    runtime: item.runtime && child.runtime,
-                });
-            }
+        let text = String::from_utf8(bytes).map_err(|err| format!("{}: {err}", item.source))?;
+        let info = imported_module(&item.source, &text)?;
+        for child in info.imports {
+            queue.push_back(ImportRef {
+                source: child.source,
+                runtime: item.runtime && child.runtime,
+            });
         }
         modules.insert(
             item.source,
             CollectedModule {
-                bytes,
+                exports: info.exports,
                 text,
                 runtime: item.runtime,
             },
@@ -172,7 +165,7 @@ pub(super) fn evaluate_for_check(
     let runtime_hashes: BTreeMap<String, String> = collected
         .iter()
         .filter(|(_, module)| module.runtime)
-        .map(|(source, module)| (source.clone(), sha256_bytes_hex(&module.bytes)))
+        .map(|(source, module)| (source.clone(), sha256_bytes_hex(module.text.as_bytes())))
         .collect();
     let eval_key = config_eval_key(text, &runtime_hashes);
     let evaluated = if let Some(cached) = read_cached_config_eval(&eval_key) {
@@ -208,7 +201,7 @@ fn eval_uncached_check(
         if !module.runtime {
             continue;
         }
-        let verified = verify_source(source, &module.bytes)?;
+        let verified = verify_source(source, module.text.as_bytes())?;
         let prepared = prepare_module(source, verified)?;
         let prepared_source = prepared.source().to_owned();
         if prepared_source.contains("telar/") {
@@ -231,18 +224,28 @@ fn eval_uncached_check(
     Ok(evaluated)
 }
 
-pub(super) fn select_installation(
+pub(super) struct SelectedInstallation<'a> {
+    pub source: String,
+    pub module: VerifiedModule,
+    pub exports: &'a ValueExports,
+}
+
+pub(super) fn select_installation<'a>(
     loaded_imports: &[String],
-    collected: &BTreeMap<String, CollectedModule>,
-) -> Result<(String, VerifiedModule), String> {
+    collected: &'a BTreeMap<String, CollectedModule>,
+) -> Result<SelectedInstallation<'a>, String> {
     let mut found = Vec::new();
     for source in loaded_imports {
         let Some(module) = collected.get(source) else {
             continue;
         };
-        if exports_declare(&module.text) {
-            let prepared = prepare_module(source, verify_source(source, &module.bytes)?)?;
-            found.push((source.clone(), prepared));
+        if module.exports.contains("declare") {
+            let prepared = prepare_module(source, verify_source(source, module.text.as_bytes())?)?;
+            found.push(SelectedInstallation {
+                source: source.clone(),
+                module: prepared,
+                exports: &module.exports,
+            });
         }
     }
     let mut iter = found.into_iter();

@@ -1,4 +1,4 @@
-use super::config_imports::{exports_declare, parse_imports};
+use super::config_imports::{ImportRef, exports_declare, imported_module, parse_module};
 use super::config_modules::{config_eval_key, read_cached_config_eval, write_cached_config_eval};
 use super::grant_for_path;
 use super::home::files_for_dir;
@@ -47,6 +47,7 @@ struct LockedImport {
 struct LockedModule {
     source: String,
     verified: VerifiedModule,
+    declares: bool,
 }
 
 type InstallationPlugin = (Namespace, Arc<JsFactory>);
@@ -86,9 +87,7 @@ pub(super) fn verified_installation_in_with(
 }
 
 fn select_installation(modules: &[LockedModule]) -> Result<Option<VerifiedInstallation>, Refusal> {
-    let mut plugins = modules
-        .iter()
-        .filter(|module| exports_declare(module.verified.source()));
+    let mut plugins = modules.iter().filter(|module| module.declares);
     let Some(first) = plugins.next() else {
         return Ok(None);
     };
@@ -146,7 +145,7 @@ pub(super) fn evaluate_locked_installation_in(
         .ok_or_else(|| installation_error(format!("{CONFIG} imports no installation")))?;
     let pins: BTreeMap<String, String> = loaded
         .iter()
-        .filter(|module| exports_declare(module.verified.source()))
+        .filter(|module| module.declares)
         .map(|m| (m.source.clone(), m.verified.sha256().as_str().to_owned()))
         .collect();
     let evaluated = evaluate_loaded(&config, loaded, cache)?;
@@ -248,15 +247,19 @@ fn load_locked_modules(
 ) -> Result<Vec<LockedModule>, Refusal> {
     let mut seen = BTreeSet::from([String::from(CONFIG)]);
     let mut queue = VecDeque::new();
-    enqueue_runtime_imports(CONFIG, config, &mut seen, &mut queue)?;
+    let root = parse_module(CONFIG, config).map_err(installation_error)?;
+    enqueue_runtime_imports(root.imports, &mut seen, &mut queue);
     let mut modules = Vec::new();
     while let Some(source) = queue.pop_front() {
         let bytes = read_module_in_with(dir, &source, cache).map_err(installation_error)?;
         let verified = pinned_module(lock, &source, &bytes)?;
-        if !source.starts_with("github:") {
-            enqueue_runtime_imports(&source, verified.source(), &mut seen, &mut queue)?;
-        }
-        modules.push(LockedModule { source, verified });
+        let info = imported_module(&source, verified.source()).map_err(installation_error)?;
+        enqueue_runtime_imports(info.imports, &mut seen, &mut queue);
+        modules.push(LockedModule {
+            source,
+            verified,
+            declares: info.exports.contains("declare"),
+        });
     }
     Ok(modules)
 }
@@ -271,18 +274,15 @@ fn pinned_module(lock: &LockFile, source: &str, bytes: &[u8]) -> Result<Verified
 }
 
 fn enqueue_runtime_imports(
-    path: &str,
-    text: &str,
+    imports: Vec<ImportRef>,
     seen: &mut BTreeSet<String>,
     queue: &mut VecDeque<String>,
-) -> Result<(), Refusal> {
-    let imports = parse_imports(path, text).map_err(installation_error)?;
+) {
     for item in imports {
         if item.runtime && !is_sdk_specifier(&item.source) && seen.insert(item.source.clone()) {
             queue.push_back(item.source);
         }
     }
-    Ok(())
 }
 
 pub(super) fn installation_error(message: String) -> Refusal {
