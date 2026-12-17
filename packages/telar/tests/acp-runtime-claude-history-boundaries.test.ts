@@ -2,7 +2,15 @@ import { describe, expect, it } from "vitest";
 import { ACP_RUNTIME_ID, acpRuntime } from "../src/std.js";
 
 import { LineScanner } from "../src/std/claude-transcript-scan.js";
-import { STAGED_CHUNKS, dropStagedChunks } from "../src/std/claude-transcript-stage.js";
+import {
+  STAGED_CHUNKS,
+  dropStagedChunks,
+  utf8ByteLen,
+  jsonStrUtf8Bytes,
+  hasLoneSurrogate,
+  sliceUtf8Bounded,
+  sliceJsonBounded,
+} from "../src/std/claude-transcript-stage.js";
 
 const CWD = "/work/seat-1";
 const SESSION = "sess-1";
@@ -161,6 +169,39 @@ const reduceStagedToItems = (row: string, stageId: string, fragSize: number, sep
   }
   return [...rebuilt.entries()].toSorted((a, b) => a[0] - b[0]).map(([, entry]) => entry);
 };
+
+it("counts raw and JSON bytes across runs, controls and unmatched UTF-16 halves", () => {
+  const ascii = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)).join("");
+  for (const text of [
+    ascii,
+    "a漢é🙂".repeat(12),
+    "漢".repeat(512),
+    "é".repeat(256),
+    "\ud800🙂",
+    "🙂\udc00",
+    "x\r\n".repeat(128),
+    'x"\\\t\n',
+  ]) {
+    expect(utf8ByteLen(text)).toBe(Buffer.byteLength(text));
+    expect(jsonStrUtf8Bytes(text)).toBe(Buffer.byteLength(JSON.stringify(text)));
+    expect(hasLoneSurrogate(text)).toBe(Buffer.from(text).toString("utf8") !== text);
+    for (const end of [0, 1, 2, text.length - 1, text.length]) {
+      expect(utf8ByteLen(text, 0, end)).toBe(Buffer.byteLength(text.slice(0, end)));
+    }
+    let pos = 0,
+      raw = 0,
+      json = 0;
+    for (const ch of text) {
+      pos += ch.length;
+      raw += Buffer.byteLength(ch);
+      json += Buffer.byteLength(JSON.stringify(ch)) - 2;
+      if (pos < 8 || pos === text.length) {
+        expect(sliceUtf8Bounded(text, 0, raw)).toBe(pos);
+        expect(sliceJsonBounded(text, 0, json)).toEqual({ end: pos, used: json });
+      }
+    }
+  }
+});
 
 it("charges complete UTF-8 characters and produces the same digest across every fragment boundary", () => {
   const content = 'aé漢🙂\n"\\ß';
