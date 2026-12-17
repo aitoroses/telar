@@ -768,7 +768,17 @@ pub(super) struct WatchSource {
 }
 
 impl WatchSource {
-    pub(super) const fn real(watch: FileDirty) -> Self {
+    pub(super) fn open(at: &Transcript, prior: Option<&Self>) -> Option<Self> {
+        let active = match prior.map(|source| &source.kind) {
+            Some(WatchKind::Real(watch)) => Some(watch),
+            #[cfg(test)]
+            Some(WatchKind::Manual) => None,
+            None => None,
+        };
+        at.watch(active).map(Self::real)
+    }
+
+    const fn real(watch: FileDirty) -> Self {
         Self {
             kind: WatchKind::Real(watch),
             #[cfg(test)]

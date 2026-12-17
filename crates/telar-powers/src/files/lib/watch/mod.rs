@@ -1,12 +1,12 @@
 use super::{
-    FilesError, FilesPower, SQLITE_SIDECARS, canonical_root_dir, canonical_root_if_present,
-    check_sqlite_and_sidecars, parse_relative_path, reject_if_symlink, resolve_entry_under_root,
-    walk_existing_without_symlinks,
+    FileStamp, FilesError, FilesPower, SQLITE_SIDECARS, canonical_root_dir,
+    canonical_root_if_present, check_sqlite_and_sidecars, parse_relative_path, reject_if_symlink,
+    resolve_entry_under_root, walk_existing_without_symlinks,
 };
 use core::fmt;
 #[cfg(any(target_os = "linux", test))]
 use core::sync::atomic::AtomicU8;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use notify::event::{AccessKind, AccessMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -313,24 +313,54 @@ impl FileWatcher {
 }
 
 #[derive(Debug)]
-pub struct FileDirty {
+struct DirtyRegistration {
     _watcher: RecommendedWatcher,
-    dirty: Arc<AtomicBool>,
+    target: WatchTarget,
+    parent: Option<FileStamp>,
+    revision: Arc<AtomicU64>,
+}
+
+#[derive(Debug)]
+pub struct FileDirty {
+    registration: Arc<DirtyRegistration>,
+    observed: AtomicU64,
+}
+
+fn parent_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    meta.is_dir().then(|| FileStamp::of(&meta))
 }
 
 impl FileDirty {
     pub(super) fn for_file(root: &Path, rel: &str) -> Result<Self, FilesError> {
-        Self::build(root, rel, || {})
+        Self::build(root, rel, None, || {})
+    }
+
+    pub(super) fn alongside(&self, root: &Path, rel: &str) -> Result<Self, FilesError> {
+        Self::build(root, rel, Some(self), || {})
     }
 
     fn build(
         root: &Path,
         rel: &str,
+        prior: Option<&Self>,
         on_dirty: impl Fn() + Send + 'static,
     ) -> Result<Self, FilesError> {
-        let (parent, names) = resolve_watch_target(root, rel)?;
-        let dirty = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&dirty);
+        let target = resolve_watch_target(root, rel)?;
+        let parent = parent_stamp(&target.0);
+        if let Some(prior) = prior
+            && parent.is_some()
+            && prior.registration.parent == parent
+            && prior.registration.target == target
+        {
+            return Ok(Self {
+                registration: Arc::clone(&prior.registration),
+                observed: AtomicU64::new(prior.registration.revision.load(Ordering::Acquire)),
+            });
+        }
+        let revision = Arc::new(AtomicU64::new(0));
+        let flag = Arc::clone(&revision);
+        let names = target.1.clone();
         let cb = move |res: notify::Result<Event>| {
             if let Ok(event) = res
                 && dispatch_dirty_event(&event, &names, &flag)
@@ -340,19 +370,33 @@ impl FileDirty {
         };
         let cfg = Config::default().with_follow_symlinks(false);
         let mut w = RecommendedWatcher::new(cb, cfg).map_err(|e| watch_err(&e))?;
-        w.watch(&parent, RecursiveMode::NonRecursive)
+        w.watch(&target.0, RecursiveMode::NonRecursive)
             .map_err(|e| watch_err(&e))?;
-        Ok(Self { _watcher: w, dirty })
+        let registration = DirtyRegistration {
+            _watcher: w,
+            parent: parent.filter(|stamp| Some(*stamp) == parent_stamp(&target.0)),
+            target,
+            revision,
+        };
+        Ok(Self {
+            registration: Arc::new(registration),
+            observed: AtomicU64::new(0),
+        })
     }
 
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Acquire)
+        self.observed.load(Ordering::Acquire) != self.registration.revision.load(Ordering::Acquire)
     }
 
     #[must_use]
     pub fn take(&self) -> bool {
-        self.dirty.swap(false, Ordering::AcqRel)
+        self.observed
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |seen| {
+                let current = self.registration.revision.load(Ordering::Acquire);
+                (current != seen).then_some(current)
+            })
+            .is_ok()
     }
 }
 
@@ -429,9 +473,9 @@ const fn is_ignored_access(kind: EventKind) -> bool {
     matches!(kind, EventKind::Access(_)) && !is_close_write(kind)
 }
 
-fn dispatch_dirty_event(event: &Event, names: &[OsString], dirty: &AtomicBool) -> bool {
+fn dispatch_dirty_event(event: &Event, names: &[OsString], dirty: &AtomicU64) -> bool {
     if matches_file_event(event, names) {
-        dirty.store(true, Ordering::Release);
+        let _previous = dirty.fetch_add(1, Ordering::Release);
         true
     } else {
         false
@@ -563,6 +607,8 @@ fn watch_err(err: &notify::Error) -> FilesError {
         message: err.to_string(),
     }
 }
+
+mod dirty_test;
 
 #[cfg(test)]
 mod tests {
@@ -843,8 +889,11 @@ mod tests {
         let hook = CallbackGate {
             inner: Arc::clone(&gate.inner),
         };
-        let dirty = FileDirty::build(&dir, "history.jsonl", move || hook.pause_once()).unwrap();
-        let _initial = dirty.take();
+        let dirty =
+            FileDirty::build(&dir, "history.jsonl", None, move || hook.pause_once()).unwrap();
+        let other = FileDirty::build(&dir, "history.jsonl", Some(&dirty), || {}).unwrap();
+        assert!(Arc::ptr_eq(&dirty.registration, &other.registration));
+        let _initial = (dirty.take(), other.take());
         let mut handle = fs::OpenOptions::new().append(true).open(&file).unwrap();
         handle.write_all(b"line-1\n").unwrap();
         handle.flush().unwrap();
@@ -852,6 +901,10 @@ mod tests {
         gate.wait_entered();
         assert!(dirty.take());
         assert!(!dirty.take());
+        let late = FileDirty::build(&dir, "history.jsonl", Some(&dirty), || {}).unwrap();
+        assert!(!late.is_dirty());
+        assert!(other.take());
+        assert!(!other.take());
         gate.release();
         drop(dirty);
     }
@@ -878,7 +931,11 @@ mod tests {
             Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
                 .add_path(PathBuf::from("data/other.jsonl")),
         ] {
-            assert!(!dispatch_dirty_event(&ev, &names, &dirty.dirty));
+            assert!(!dispatch_dirty_event(
+                &ev,
+                &names,
+                &dirty.registration.revision
+            ));
         }
         assert!(!dirty.take());
         let matching = [
@@ -892,7 +949,7 @@ mod tests {
                 assert!(dispatch_dirty_event(
                     &matching[i % matching.len()],
                     &names,
-                    &dirty.dirty
+                    &dirty.registration.revision
                 ));
             }
             assert!(dirty.take());

@@ -120,16 +120,20 @@ pub(super) struct Stream {
 }
 
 impl Stream {
-    fn open_watch_for_mode(at: &Transcript, watch_mode: WatchMode) -> Option<WatchSource> {
+    fn open_watch_for_mode(
+        at: &Transcript,
+        watch_mode: WatchMode,
+        prior: Option<&WatchSource>,
+    ) -> Option<WatchSource> {
         match watch_mode {
-            WatchMode::Real => at.watch().map(WatchSource::real),
+            WatchMode::Real => WatchSource::open(at, prior),
             #[cfg(test)]
             WatchMode::Manual => Some(WatchSource::manual()),
         }
     }
 
     pub(super) fn open_watch(&self) -> Option<WatchSource> {
-        Self::open_watch_for_mode(&self.at, self.watch_mode)
+        Self::open_watch_for_mode(&self.at, self.watch_mode, None)
     }
 
     pub(super) fn begin_open(
@@ -137,10 +141,11 @@ impl Stream {
         route: Route,
         (version, touched): (u64, u64),
         (epoch, request): (String, RequestId),
-        (stages, watch_mode): (StageTracker, WatchMode),
+        (stages, watch_mode, prior): (StageTracker, WatchMode, Option<&Self>),
     ) -> Option<Self> {
         let at = Arc::new(Transcript::locate(&route.root, &route.path)?);
-        let watch = Self::open_watch_for_mode(&at, watch_mode)?;
+        let watch =
+            Self::open_watch_for_mode(&at, watch_mode, prior.and_then(|s| s.watch.as_ref()))?;
         let stamp = at.stamp()?;
         if stamp.size() > MAX_BYTES {
             return None;

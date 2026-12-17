@@ -257,6 +257,14 @@ impl FilesPower {
     pub fn watch_dirty(&self, relative_path: &str) -> Result<FileDirty, FilesError> {
         FileDirty::for_file(&self.root, relative_path)
     }
+
+    pub fn watch_dirty_alongside(
+        &self,
+        relative_path: &str,
+        active: &FileDirty,
+    ) -> Result<FileDirty, FilesError> {
+        active.alongside(&self.root, relative_path)
+    }
 }
 
 fn read_exact_up_to(file: &mut File, offset: u64, want: usize) -> Result<Vec<u8>, FilesError> {
