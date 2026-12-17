@@ -57,9 +57,11 @@ pub(super) fn load_installation_in(dir: &Path) -> Result<Option<InstallationPlug
     let Some((source, module)) = verified_installation_in(dir)? else {
         return Ok(None);
     };
-    plugin_factory(&source, module)
-        .map(Some)
-        .map_err(installation_error)
+    let (namespace, transport) = open_installation(&source, &module).map_err(installation_error)?;
+    Ok(Some((
+        namespace,
+        Arc::new(JsFactory::new(module, transport)),
+    )))
 }
 
 pub(super) fn verified_installation_in(
@@ -306,13 +308,22 @@ fn js_refusal(source: &str, err: &JsError) -> Refusal {
     }
 }
 
-pub(super) fn plugin_factory(
+pub(super) fn open_installation(
     source: &str,
-    module: VerifiedModule,
-) -> Result<InstallationPlugin, String> {
+    module: &VerifiedModule,
+) -> Result<(Namespace, JsTransport), String> {
+    let transport = JsTransport::open(module, CallDeadline::default_call())
+        .map_err(|err| format!("INSTALLATION_PLUGIN: {source}: {err}"))?;
+    let namespace = validate_declaration(source, transport.declaration())?;
+    Ok((namespace, transport))
+}
+
+fn validate_declaration(source: &str, declared: &StdioFrame) -> Result<Namespace, String> {
     let failed = |err| format!("INSTALLATION_PLUGIN: {source}: {err}");
-    let transport = JsTransport::open(&module, CallDeadline::default_call()).map_err(failed)?;
-    plugin_factory_with_transport(source, module, transport)
+    let namespace = DeclaredPlugin::installation_namespace(declared).map_err(failed)?;
+    DeclaredPlugin::from_declare(&namespace, &installation_capabilities(), declared.clone())
+        .map_err(failed)?;
+    Ok(namespace)
 }
 
 pub(super) fn plugin_factory_with_transport(
@@ -320,8 +331,8 @@ pub(super) fn plugin_factory_with_transport(
     module: VerifiedModule,
     transport: JsTransport,
 ) -> Result<InstallationPlugin, String> {
-    let declared = transport.declaration().clone();
-    plugin_factory_with_declaration(source, module, &declared, Some(transport))
+    let namespace = validate_declaration(source, transport.declaration())?;
+    Ok((namespace, Arc::new(JsFactory::new(module, transport))))
 }
 
 pub(super) fn plugin_factory_with_declaration(
@@ -330,10 +341,7 @@ pub(super) fn plugin_factory_with_declaration(
     declared: &StdioFrame,
     first: Option<JsTransport>,
 ) -> Result<InstallationPlugin, String> {
-    let failed = |err| format!("INSTALLATION_PLUGIN: {source}: {err}");
-    let namespace = DeclaredPlugin::installation_namespace(declared).map_err(failed)?;
-    DeclaredPlugin::from_declare(&namespace, &installation_capabilities(), declared.clone())
-        .map_err(failed)?;
+    let namespace = validate_declaration(source, declared)?;
     let factory = match first {
         Some(transport) => JsFactory::new(module, transport),
         None => JsFactory::lazy(module),
