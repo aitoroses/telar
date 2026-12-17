@@ -160,6 +160,39 @@ const runBoundedChunk = (rows: readonly Row[], idx: LocalIndex): ReduceOut => {
 };
 
 describe("acpRuntime claude-project history", () => {
+  it("deduplicates replay across key pages and commits aliases only for the admitted prefix", () => {
+    const a = said("a", "m1", text("one"));
+    const b = said("b", "m2", text("two"));
+    const rows = [a, a, b, a];
+    const direct = dispatchReducer(rows, { phase: "keys", line: 0 });
+    if (!isKeysOut(direct)) throw new Error("expected direct keys");
+    expect(direct.replayKeys).toHaveLength(2);
+    const [first, second] = direct.replayKeys;
+    const stage = { stageId: "paged-duplicates", line: 0 };
+    const args = { ...stage, aliases: {}, seen: [], maxChanges: 1 };
+    try {
+      const start = dispatchReducer(rows, {
+        ...stage,
+        phase: "stage",
+        reset: true,
+        final: true,
+        maxBytes: 228,
+      });
+      expect(start).toMatchObject({ keys: { replayKeys: [first], done: false } });
+      expect(dispatchReducer([], { ...stage, phase: "keys" })).toMatchObject({
+        replayKeys: [second],
+        done: true,
+      });
+      expect(dispatchReducer([], { ...args, phase: "items" })).toMatchObject({ admittedLines: 2 });
+      const result = dispatchReducer([], { ...args, phase: "reduce", items: {}, nextOrder: 0 });
+      if (!isReduceOut(result)) throw new Error("expected reduction");
+      expect(result).toMatchObject({ line: 2, nextOrder: 1, seenDelta: [first], changeCount: 1 });
+      expect(result.aliasDelta).toEqual({ "u:a": "m:m1", "m:m1": "m:m1", "um:a": "m1" });
+    } finally {
+      dispatchReducer([], { phase: "drop", stageIds: [stage.stageId], line: 0 });
+    }
+  });
+
   it("keeps both sides of a turn as visible text with native keys in append order", () => {
     const rows = [
       user("u-1", "fix the build"),

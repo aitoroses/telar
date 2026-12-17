@@ -13,6 +13,7 @@ import {
   MAX_CHUNK_KEYS,
   MAX_KEY_BYTES,
   REPLAY_DELTA,
+  REPLAY_DUPLICATE,
   REPLAY_SEEN,
   STAGED_CHUNKS,
   type StagedChunk,
@@ -131,12 +132,8 @@ const resolveStagedAnchorHandles = (
   return [prefixTagName(aTag), aH] as const;
 };
 
-const seenInList = (list: readonly DigestWords[], d: DigestWords): boolean => {
-  for (const prev of list) {
-    if (digestWordsEqual(prev, d)) return true;
-  }
-  return false;
-};
+const skipReplay = (row: StagedParsedRow): boolean =>
+  (row.replayFlags & (REPLAY_SEEN | REPLAY_DUPLICATE)) !== 0;
 
 const rowFitsBatch = (
   st: StagedChunk,
@@ -172,7 +169,6 @@ export const planStagedBatch = (
   maxIncomingBytes?: number,
 ): (CompactAnchor | undefined)[] | undefined => {
   const tentAliases = new Map(st.inAliases);
-  const batchSeen: DigestWords[] = [];
   const batchKeys = new Set<string>();
   const anchors: (CompactAnchor | undefined)[] = [];
   let admittedRows = 0;
@@ -180,21 +176,14 @@ export const planStagedBatch = (
   let batchIncomingBytes = 0;
   let sealed = false;
   for (const r of rows) {
-    if (
-      r.replayDigest !== undefined &&
-      ((r.replayFlags & REPLAY_SEEN) !== 0 || seenInList(batchSeen, r.replayDigest))
-    ) {
+    if (skipReplay(r)) {
       anchors.push(undefined);
       admittedRows += 1;
       continue;
     }
-    const rowUpdates: (readonly [number, number])[] = [];
-    const probeAliases = new Map(tentAliases);
-    const resolved = resolveStagedAnchorHandles(st, r, probeAliases, rowUpdates);
+    const resolved = resolveStagedAnchorHandles(st, r, tentAliases);
     if (resolved === undefined) return undefined;
     if (resolved === null) {
-      for (const [k, v] of rowUpdates) tentAliases.set(k, v);
-      if (r.replayDigest !== undefined) batchSeen.push(r.replayDigest);
       anchors.push(undefined);
       admittedRows += 1;
       continue;
@@ -223,11 +212,9 @@ export const planStagedBatch = (
       sealed = true;
       break;
     }
-    for (const [k, v] of rowUpdates) tentAliases.set(k, v);
     for (const ck of marginal) batchKeys.add(ck);
     batchVisibleBlocks += rowBlocks;
     batchIncomingBytes += rowIncomingBytes;
-    if (r.replayDigest !== undefined) batchSeen.push(r.replayDigest);
     anchors.push(resolved);
     admittedRows += 1;
   }
@@ -256,14 +243,6 @@ const setInItem = (
   return true;
 };
 
-const rowAlreadySeenInBatch = (rows: readonly StagedParsedRow[], idx: number, d: DigestWords) => {
-  for (let i = 0; i < idx; i += 1) {
-    const prev = rows[i]?.replayDigest;
-    if (prev && digestWordsEqual(prev, d)) return true;
-  }
-  return false;
-};
-
 export const stepStagedReduce = (
   staged: StagedChunk,
   rows: readonly StagedParsedRow[],
@@ -285,10 +264,7 @@ export const stepStagedReduce = (
     if (!r) break;
     if (!staged.reduceRowReady) {
       if (r.replayDigest !== undefined) {
-        if (
-          (r.replayFlags & REPLAY_SEEN) !== 0 ||
-          rowAlreadySeenInBatch(rows, staged.hashRow, r.replayDigest)
-        ) {
+        if (skipReplay(r)) {
           staged.reduceRowSkipped = true;
           staged.reduceRowReady = true;
         } else {
