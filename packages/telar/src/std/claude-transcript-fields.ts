@@ -33,16 +33,6 @@ export const mappedEscape = (code: number): number => {
   return -1;
 };
 
-const SINGLE_BYTE = /[\x20-\x21\x23-\x5b\x5d-\x7f]+/y;
-const DOUBLE_BYTE = /[\u0080-\u07ff]+/y;
-const TRIPLE_BYTE = /[\u0800-\ud7ff\ue000-\uffff]+/y;
-
-export const plainStringEnd = (piece: string, start: number, width: number): number => {
-  const pattern = width === 1 ? SINGLE_BYTE : width === 2 ? DOUBLE_BYTE : TRIPLE_BYTE;
-  pattern.lastIndex = start;
-  return pattern.test(piece) ? pattern.lastIndex : start;
-};
-
 const SIMPLE_ESCAPES = /(?:\\["\\bfnrt]){8,2048}/y;
 
 export const decodedEscapes = (piece: string, start: number, remaining: number): string => {
