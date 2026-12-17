@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ACP_RUNTIME_ID, acpRuntime } from "../src/std.js";
 
+import { LineScanner } from "../src/std/claude-transcript-scan.js";
 import { STAGED_CHUNKS, dropStagedChunks } from "../src/std/claude-transcript-stage.js";
 
 const CWD = "/work/seat-1";
@@ -160,6 +161,48 @@ const reduceStagedToItems = (row: string, stageId: string, fragSize: number, sep
   }
   return [...rebuilt.entries()].toSorted((a, b) => a[0] - b[0]).map(([, entry]) => entry);
 };
+
+it("charges complete UTF-8 characters and produces the same digest across every fragment boundary", () => {
+  const content = 'aé漢🙂\n"\\ß';
+  const row = JSON.stringify({
+    type: "user",
+    uuid: "row",
+    sessionId: SESSION,
+    cwd: CWD,
+    message: { role: "user", content },
+  });
+  const scan = (chunks: readonly string[], remaining: number) => {
+    const scanner = new LineScanner(SESSION, CWD, 7);
+    const allowance = { remaining, used: 0 };
+    const accepted = chunks.every((piece) => scanner.feed(piece, allowance));
+    return { accepted, allowance, pos: scanner.currentBytePos(), result: scanner.finish(1) };
+  };
+  const bytes = Buffer.byteLength(content);
+  const expected = scan([row], bytes);
+  expect(expected).toMatchObject({
+    accepted: true,
+    allowance: { used: bytes, remaining: 0 },
+    pos: 7 + Buffer.byteLength(row),
+    result: {
+      blocks: [{ decodedBytes: bytes, escapedBytes: Buffer.byteLength(JSON.stringify(content)) }],
+    },
+  });
+  for (let split = 0; split <= row.length; split += 1) {
+    expect(scan([row.slice(0, split), row.slice(split)], bytes)).toEqual(expected);
+  }
+  let used = 0;
+  for (const cp of content) {
+    const width = Buffer.byteLength(cp);
+    for (let rest = 0; rest < width; rest += 1) {
+      expect(scan([row], used + rest)).toMatchObject({
+        accepted: false,
+        allowance: { used, remaining: rest },
+        result: null,
+      });
+    }
+    used += width;
+  }
+});
 
 describe("acpRuntime claude-project history LF retention boundaries", () => {
   it("counts partial UTF-8 lines across split pairs, deferred CR and LF without counting a completed row", () => {
