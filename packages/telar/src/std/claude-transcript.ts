@@ -31,6 +31,7 @@ import {
   MAX_CHUNK_KEYS,
   MAX_KEY_BYTES,
   type ParsedVisibleRow,
+  REPLAY_DUPLICATE,
   STAGED_CHUNKS,
   type StagedChunk,
   type StagedParsedRow,
@@ -39,6 +40,7 @@ import {
   dropStagedChunks,
   feedStagedFragment,
   finishDigestWords,
+  formatDigestWords,
   hasLoneSurrogate,
   internStagedStr,
   notifyStageRetainedObserver,
@@ -476,12 +478,18 @@ function finishStagedLine(st: StagedChunk): boolean {
   return true;
 }
 
-function prepareKeys(st: StagedChunk): void {
-  let hasVisible = false;
+function prepareKeys(st: StagedChunk): boolean {
+  const rows = st.pendingRows.take();
+  if (rows.length > MAX_CHUNK_KEYS) return false;
+  const replay = new Set<string>();
   const uuids = new Set<number>();
   const primary = new Set<number>();
-  for (const row of st.pendingRows) {
-    if (row.replayDigest !== undefined) hasVisible = true;
+  for (const row of rows) {
+    if (row.replayDigest !== undefined) {
+      const key = formatDigestWords(row.replayDigest);
+      if (replay.has(key)) row.replayFlags |= REPLAY_DUPLICATE;
+      else replay.add(key);
+    }
     if (row.uuidId >= 0 && !uuids.has(row.uuidId)) {
       uuids.add(row.uuidId);
       st.keysAlias.push(["u", row.uuidId], ["um", row.uuidId]);
@@ -491,11 +499,11 @@ function prepareKeys(st: StagedChunk): void {
       st.keysAlias.push(["m", row.primaryId]);
     }
   }
-  st.parsed = st.pendingRows;
-  st.pendingRows = [];
+  st.parsed = rows;
   st.admittedLines = st.lineCount;
-  st.hasVisible = hasVisible;
+  st.hasVisible = replay.size > 0;
   st.hasAliases = st.keysAlias.length > 0;
+  return true;
 }
 
 const handleStagePhase = (
@@ -568,8 +576,7 @@ const handleStagePhase = (
     STAGED_CHUNKS.delete(input.stageId);
     return undefined;
   }
-  prepareKeys(st);
-  if (!withinStagedBudget(st)) {
+  if (!prepareKeys(st) || !withinStagedBudget(st)) {
     STAGED_CHUNKS.delete(input.stageId);
     return undefined;
   }

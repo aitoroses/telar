@@ -63,6 +63,7 @@ export interface ParsedVisibleRow {
 
 export const REPLAY_SEEN = 1;
 export const REPLAY_DELTA = 2;
+export const REPLAY_DUPLICATE = 4;
 
 export interface StagedParsedRow {
   readonly line: number;
@@ -263,13 +264,40 @@ export const notifyDigestObserver = (bytes: number): void => {
   if (typeof obs === "function") Reflect.apply(obs, undefined, [bytes]);
 };
 
+const rowBytes = (row: StagedParsedRow): number => {
+  let bytes = row.replayDigest === undefined ? 0 : 16;
+  for (const block of row.blocks) {
+    if (block !== undefined) bytes += block[3] === undefined ? block[2] : 48;
+  }
+  return bytes;
+};
+
+class PendingRows {
+  #rows: StagedParsedRow[] = [];
+  #bytes = 0;
+
+  get bytes(): number {
+    return this.#bytes;
+  }
+
+  push(row: StagedParsedRow): void {
+    this.#rows.push(row);
+    this.#bytes += rowBytes(row);
+  }
+
+  take(): StagedParsedRow[] {
+    const rows = this.#rows;
+    this.#rows = [];
+    this.#bytes = 0;
+    return rows;
+  }
+}
+
 export const measureStagedChunkBytes = (st: StagedChunk): number => {
   let bytes = st.curLineBytes + st.strPoolBytes + (st.scanner?.retainedBytes() ?? 0);
-  for (const r of st.parsed ?? st.pendingRows) {
-    if (r.replayDigest !== undefined) bytes += 16;
-    for (const blk of r.blocks) {
-      if (blk !== undefined) bytes += blk[3] !== undefined ? 48 : blk[2];
-    }
+  bytes += st.pendingRows.bytes;
+  if (st.parsed) {
+    for (const row of st.parsed) bytes += rowBytes(row);
   }
   bytes += st.pendingSeenDigests.length * 16;
   bytes += (st.inAliases.size + st.extByteLens.size + st.pendingAliasDelta.length) * 8;
@@ -434,7 +462,7 @@ export interface StagedChunk {
   curLineBytes: number;
   curDigest: DigestState;
   pendingCr: boolean;
-  pendingRows: StagedParsedRow[];
+  readonly pendingRows: PendingRows;
   parsed: StagedParsedRow[] | undefined;
   lineCount: number;
   admittedLines: number;
@@ -575,7 +603,7 @@ export const createStagedChunk = (
     curLineBytes: 0,
     curDigest: newDigest(),
     pendingCr: false,
-    pendingRows: [],
+    pendingRows: new PendingRows(),
     parsed: undefined,
     lineCount: 0,
     admittedLines: 0,
@@ -709,18 +737,6 @@ export const feedStagedFragment = (
   return allow.used;
 };
 
-const hasPriorDigest = (
-  rows: readonly StagedParsedRow[],
-  before: number,
-  d: DigestWords,
-): boolean => {
-  for (let i = 0; i < before; i += 1) {
-    const prev = rows[i]?.replayDigest;
-    if (prev && digestWordsEqual(prev, d)) return true;
-  }
-  return false;
-};
-
 export const takeKeysPage = (
   st: StagedChunk,
   maxBytes: number | undefined,
@@ -732,14 +748,14 @@ export const takeKeysPage = (
   const replayKeys: string[] = [];
   const aliasKeys: string[] = [];
   while (st.keysReplayPos < rows.length) {
-    const d = rows[st.keysReplayPos]?.replayDigest;
-    if (!d || hasPriorDigest(rows, st.keysReplayPos, d)) {
+    const row = rows[st.keysReplayPos];
+    if (!row?.replayDigest || (row.replayFlags & REPLAY_DUPLICATE) !== 0) {
       st.keysReplayPos += 1;
       continue;
     }
     const cost = 35;
     if (used + cost > cap) break;
-    replayKeys.push(formatDigestWords(d));
+    replayKeys.push(formatDigestWords(row.replayDigest));
     used += cost;
     st.keysReplayPos += 1;
   }
