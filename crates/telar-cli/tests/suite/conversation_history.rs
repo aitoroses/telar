@@ -145,7 +145,7 @@ pub(crate) mod tests {
 
     fn surface_as(chat: &Chat, surface: &str, key: [u8; 32]) -> (BufReader<UnixStream>, Value) {
         let nonce = hex(&[3_u8; 32]);
-        chat.when_bound(|| {
+        chat.wait_on_pass(|| {
             let mut io = BufReader::new(connect(&chat.socket()));
             let hello = json!({ "auth": "telar.conversation-auth/1", "purpose": "surface", "surface": surface, "seat": "s-000001", "nonce": nonce });
             send(&mut io, &hello);

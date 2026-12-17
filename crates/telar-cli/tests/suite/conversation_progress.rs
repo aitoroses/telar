@@ -11,7 +11,6 @@ pub(crate) mod tests {
         CHAT, Keys, OPERATOR_KEY, Rig, UI_KEY, hex, history, recv, send,
     };
     use crate::host_runners::tests::World;
-    use crate::support::wait_for_trail;
     use crate::support::{telar_bin, world_process};
     use core::time::Duration;
     use serde_json::{Value, json};
@@ -21,7 +20,6 @@ pub(crate) mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Child, Stdio};
     use telar_cli::cli::Page;
-    use telar_powers::files::FileWatcher;
     use telar_scratch::{Scratch, socket_dir};
 
     const LIMIT: Duration = Duration::from_secs(25);
@@ -122,10 +120,30 @@ pub(crate) mod tests {
             recv(&mut io)
         }
 
-        pub(crate) fn passes(&self) -> FileWatcher {
-            files_at(&self.w.xdg[2].join("telar/acme"))
+        #[cfg(target_os = "macos")]
+        pub(crate) fn pass_wakeup(&self) -> impl Fn() {
+            use kqueue::{EventFilter, FilterFlag, Watcher};
+
+            let mut queue = Watcher::new().unwrap();
+            queue
+                .add_filename(
+                    self.w.xdg[2].join("telar/acme"),
+                    EventFilter::EVFILT_VNODE,
+                    FilterFlag::NOTE_WRITE,
+                )
+                .unwrap();
+            queue.watch().unwrap();
+            move || assert!(!queue.poll_forever(None).unwrap().is_err())
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        pub(crate) fn pass_wakeup(&self) -> impl Fn() {
+            let passes = files_at(&self.w.xdg[2].join("telar/acme"))
                 .watch("last-pass.json")
-                .unwrap()
+                .unwrap();
+            move || {
+                passes.recv().unwrap();
+            }
         }
 
         fn last_pass(&self) -> Option<Value> {
@@ -134,38 +152,38 @@ pub(crate) mod tests {
             record.get("lastPassAt").cloned()
         }
 
-        pub(crate) fn wait_passes(&self, passes: &FileWatcher, n: usize) {
+        pub(crate) fn wait_passes(&self, wakeup: impl Fn(), n: usize) {
             let mut seen: Vec<Value> = self.last_pass().into_iter().collect();
             let target = seen.len().checked_add(n).unwrap();
             while seen.len() < target {
-                passes.recv().unwrap();
+                wakeup();
                 seen.extend(self.last_pass());
                 seen.dedup();
             }
         }
 
-        pub(crate) fn when_bound<T>(&self, handshake: impl Fn() -> Option<T>) -> T {
-            if let Some(result) = handshake() {
+        pub(crate) fn wait_on_pass<T>(&self, read: impl Fn() -> Option<T>) -> T {
+            if let Some(result) = read() {
                 return result;
             }
-            let passes = self.passes();
-            let mut result = handshake();
+            let wakeup = self.pass_wakeup();
+            let mut result = read();
             while result.is_none() {
-                passes.recv().unwrap();
-                result = handshake();
+                wakeup();
+                result = read();
             }
             result.unwrap()
         }
 
         pub(crate) fn bound_hello(&self, purpose: &str, seat: &str) -> String {
-            self.when_bound(|| {
+            self.wait_on_pass(|| {
                 let reply = self.hello(purpose, seat);
                 (!reply.contains("UNKNOWN_BINDING")).then_some(reply)
             })
         }
 
         pub(crate) fn wait_works(&self, n: usize) {
-            wait_for_trail(&self.w, |_| self.works() >= n);
+            self.wait_on_pass(|| (self.works() >= n).then_some(()));
         }
 
         pub(crate) fn wait_err(&self, needle: &str) {

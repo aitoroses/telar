@@ -29,6 +29,7 @@ ra-ap-rustc_lexer = "0.185.0"
 relative-path = "2.0.4"
 hmac = "0.12.1"
 jiff = { version = "1.0.3", default-features = false, features = ["std", "tzdb-bundle-always"] }
+kqueue = "1.2.1"
 mimalloc = { version = "0.1.52", default-features = false }
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 rquickjs = { version = "0.15.0", features = ["loader", "parallel"] }
@@ -118,7 +119,7 @@ normal = [
   "tsrs_core",
   "tsrs_vfs",
 ]
-dev = ["assert_cmd", "hmac", "predicates", "rusqlite", "serde_json", "sha2", "telar-powers", "telar-scenario", "telar-scratch", "tracking-allocator"]
+dev = ["assert_cmd", "hmac", "kqueue", "predicates", "rusqlite", "serde_json", "sha2", "telar-powers", "telar-scenario", "telar-scratch", "tracking-allocator"]
 
 [workspace.metadata.dependencies.telar-scratch]
 normal = ["tempfile"]

@@ -49,5 +49,8 @@ telar-scenario = { workspace = true, features = ["fixture"] }
 telar-scratch.workspace = true
 tracking-allocator.workspace = true
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+kqueue.workspace = true
+
 [lints]
 workspace = true
