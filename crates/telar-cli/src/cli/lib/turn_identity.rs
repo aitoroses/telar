@@ -1,8 +1,12 @@
 pub(in super::super) use self::turn_settle::displaced_after_settling;
+pub(super) use self::turn_settle::hit as hit_seam;
 use self::turn_settle::{Settle, settle_saving};
 pub(super) use self::turn_stage::stage_collected;
 use super::super::acp_client::turn_work_id;
+use super::super::conversation_admit::{ApprovedSubmit, RequestDecision, inspect_for_dispatch};
+use super::super::conversation_host::Dispatch;
 use super::super::conversation_requests::ConversationRequests;
+use super::super::draft::OpenedTrail;
 use super::super::seat_state::{deferred, guard_seat, is_seat_local, read_held};
 use super::super::turn_completion::{Ready, Staged, completion_conflict as conflict, load};
 use super::turn_pass::mark_turn_exit_unproven;
@@ -100,6 +104,31 @@ impl SeatHistory {
             occupied: occupied.cloned().collect(),
         })
     }
+}
+
+pub(super) fn check_submit_ordinal(
+    tr: &OpenedTrail,
+    seat: &str,
+    session: &str,
+    completed: u64,
+) -> Result<u64, String> {
+    let sid = SeatId::new(seat).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    let guard = SeatHistory::read(tr.engine.store(), &sid)
+        .and_then(|h| h.guard(seat, completed))
+        .map_err(|e| match e {
+            SeatPassError::Runner(m) | SeatPassError::Host(m) => m,
+            SeatPassError::StuckWake => conflict(seat, "the seat is stuck"),
+        })?;
+    let record = tr.engine.seats().get(&sid);
+    for owner in [session, seat] {
+        guard.check(seat, owner)?;
+        let id = NonEmptyString::new(turn_work_id(owner, guard.next)).ok();
+        if id.is_some_and(|id| record.is_some_and(|r| r.has_work(&id))) {
+            let detail = format!("work {owner}:turn-{} is already recorded", guard.next);
+            return Err(conflict(seat, &detail));
+        }
+    }
+    Ok(guard.next)
 }
 
 pub(super) fn launch_guard(
@@ -413,7 +442,10 @@ fn open_gate(
         None => {}
     }
     restore_wrapped(stores, (sid, state.completed_turns), slot)?;
-    if let Some(rec) = rec {
+    let unresolved = ConversationRequests::for_home(stores.1)
+        .has_unresolved_send(seat)
+        .map_err(SeatPassError::Runner)?;
+    if let Some(rec) = rec.filter(|_| !unresolved) {
         recover_turn(stores, (sid, rec), state)?;
     }
     Ok(None)
@@ -571,9 +603,15 @@ pub(super) fn settle_dispatched(
     settled
 }
 
+pub(super) enum SeatRecovery {
+    Free(Box<SeatRunnerState>),
+    Deferred,
+    Submit(Box<(SeatRunnerState, ApprovedSubmit)>),
+}
+
 pub(super) fn recover_dispatched_turn(
     ctx: &mut SeatPassCtx<'_>,
-) -> Result<Option<SeatRunnerState>, SeatPassError> {
+) -> Result<SeatRecovery, SeatPassError> {
     let seat = &ctx.seat.id.clone();
     let (_held, mut state) = read_held(ctx.home, seat)?;
     let settled = state.last_state != RunnerState::Working && state.lease.is_none();
@@ -585,7 +623,7 @@ pub(super) fn recover_dispatched_turn(
     let stores = (ctx.trail.engine.store(), ctx.home);
     match recovery_gate(stores, (&sid, rec, owned), &mut state)? {
         Some(Held::Unproven(guard)) => {
-            return mark_turn_exit_unproven(ctx, &state, guard).map(|()| None);
+            return mark_turn_exit_unproven(ctx, &state, guard).map(|()| SeatRecovery::Deferred);
         }
         Some(Held::Staged(ready)) => settle_dispatched(ctx, &mut state, &ready)?,
         None => {}
@@ -594,10 +632,23 @@ pub(super) fn recover_dispatched_turn(
         ctx.turns.settle_recovery(seat);
     }
     host_lease::release(ctx.home, seat, &mut state)?;
-    if ConversationRequests::for_home(ctx.home).reserved(seat)? {
-        return Ok(None);
+    if ctx.profiles.is_empty() || ctx.conversation.1 == Dispatch::ReconcileOnly {
+        return Ok(
+            if ConversationRequests::for_home(ctx.home).reserved(seat)? {
+                SeatRecovery::Deferred
+            } else {
+                SeatRecovery::Free(Box::new(state))
+            },
+        );
     }
-    Ok(Some(state))
+    let host = (ctx.config, ctx.home, ctx.conversation.0);
+    match inspect_for_dispatch(host, ctx.trail, seat)? {
+        RequestDecision::Free => Ok(SeatRecovery::Free(Box::new(state))),
+        RequestDecision::Deferred => Ok(SeatRecovery::Deferred),
+        RequestDecision::Approved(approved) => {
+            Ok(SeatRecovery::Submit(Box::new((state, *approved))))
+        }
+    }
 }
 
 pub(super) fn is_reserved(home: &InstallationHome, seat: &str) -> Result<bool, String> {

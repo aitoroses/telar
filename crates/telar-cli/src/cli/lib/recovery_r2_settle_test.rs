@@ -98,7 +98,8 @@ mod settle {
             session: Some(String::from(SESSION)),
             grant: held.lease.clone(),
             prior: Some(prior),
-            woken,
+            woken: Some(woken),
+            submit: None,
         };
         let ready = Ready {
             launch,
@@ -248,13 +249,13 @@ mod settle {
             last_failed_at_ms: TB + 10_000,
             next_retry_at_ms: T0 + 10_000_000,
             notified_episode: None,
-            work_digest: Some(case.ready.launch.woken.digest.clone()),
+            work_digest: Some(case.ready.launch.woken.as_ref().unwrap().digest.clone()),
         };
         let reason = StuckReason::WakeFailed(String::from("ACP_FAILED: boom"));
         let record = TurnRecord {
             phase: TurnPhase::WakeFailed,
             reason: Some(reason.clone()),
-            ..case.ready.launch.woken.clone()
+            ..case.ready.launch.woken.clone().unwrap()
         };
         let case_ids = opened(&case.t)
             .engine
@@ -554,7 +555,7 @@ mod settle {
         let turn_file = state_file(&case.t, "turns", SEAT);
         let other = TurnRecord {
             told_turn: String::from("turn:7"),
-            ..case.ready.launch.woken.clone()
+            ..case.ready.launch.woken.clone().unwrap()
         };
         fs::write(&turn_file, serde_json::to_string(&other).unwrap()).unwrap();
         let detail = "its turn record is neither its launch nor its staged result";

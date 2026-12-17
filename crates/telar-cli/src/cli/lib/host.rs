@@ -4,7 +4,7 @@ pub(super) use super::config::is_manual_role;
 use super::config::{HostConfig, parse_host_config_from_value};
 use super::configuration::admit_config_for_host;
 use super::context::refuse_seat_host;
-use super::conversation_host::ConversationLink;
+use super::conversation_host::{ConversationLink, Dispatch, Keys};
 use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, live_clock, lock_for_write, open_trail_with,
     send_gate_for_spec,
@@ -244,7 +244,7 @@ impl HostSession {
             (&self.loaded, &self.home, clock),
             (&mut self.reports, err),
             self.last_watch,
-            &mut self.turns,
+            (&mut self.turns, self.conversation.authority_policy()),
         ) {
             Ok(runner_spawns) => {
                 let facts_replayed = opened
@@ -443,7 +443,7 @@ fn execute_opened_pass(
     (loaded, home, clock): (&LoadedHost, &InstallationHome, &dyn Clock),
     (reports, err): (&mut SourceReports, &mut impl Write),
     last_watch: Option<WatchState>,
-    turns: &mut TurnPool,
+    (turns, conversation): (&mut TurnPool, (&Keys, Dispatch)),
 ) -> Result<u64, String> {
     let config = &loaded.config;
     let keep_going = adopt_and_move_for_host(opened, (&config.spec, &loaded.module, home), || {
@@ -465,7 +465,7 @@ fn execute_opened_pass(
         return Ok(displaced_spawns);
     };
     let current: &dyn Fn() -> bool = &|| loaded.fingerprint_matches();
-    let pass_turns = (seats.as_slice(), &mut *turns, current);
+    let pass_turns = (seats.as_slice(), &mut *turns, current, conversation);
     let turn_spawns = run_seat_turn_pass(config, home, clock, (opened, &mut *err), pass_turns)?;
     turns.park_unbound(&opened.engine, &config.seating)?;
     let ended_spawns = close_ended_seats(

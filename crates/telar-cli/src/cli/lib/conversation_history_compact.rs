@@ -239,7 +239,6 @@ impl CompactItemId {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn to_string_id(&self) -> String {
         match self {
             Self::Full(s) => s.as_ref().to_owned(),
