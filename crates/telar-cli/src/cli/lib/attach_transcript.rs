@@ -59,8 +59,13 @@ impl Transcript {
         }
     }
 
-    pub(super) fn watch(&self) -> Option<FileDirty> {
-        self.files.watch_dirty(&self.rel).ok()
+    pub(super) fn watch(&self, prior: Option<&FileDirty>) -> Option<FileDirty> {
+        prior
+            .map_or_else(
+                || self.files.watch_dirty(&self.rel),
+                |watch| self.files.watch_dirty_alongside(&self.rel, watch),
+            )
+            .ok()
     }
 
     pub(super) fn stamp(&self) -> Option<FileStamp> {

@@ -4,7 +4,7 @@
     reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
 )]
 pub(crate) mod tests {
-    use crate::support::{parse_refusal, telar_bin, world_process};
+    use crate::support::{self, parse_refusal, telar_bin, world_process};
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -200,13 +200,13 @@ pub(crate) mod tests {
         "  }) });\nexport const { declare, call } = acme;\n",
     );
 
+    #[test]
+    fn runner_fixture_matches_init() {
+        support::assert_acme_init(INST);
+    }
+
     pub(crate) fn init(world: &World, body: &str, cast: &str) {
-        fs::write(world.dir.join("installation.ts"), INST).unwrap();
-        world
-            .telar()
-            .args(["init", "./installation.ts"])
-            .assert()
-            .code(0);
+        support::install_local_acme(world, INST);
         let cfg = format!(
             "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{{body}}}{cast});\n"
         );
@@ -214,33 +214,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn write_agent(w: &World) {
-        let agent = format!(
-            concat!(
-                "#!/bin/sh\nset -eu\nLOG='{}'\nMODE='{}'\nFAIL='{}'\nEVENTS='{}'\n",
-                "if grep -qx \"$1-gone:$2\" \"$FAIL\" 2>/dev/null; then if [ \"$1\" = \"end\" ]; then printf 'END_GONE ref=%s seat=%s\\n' \"$2\" \"$3\" >> \"$LOG\"; rm -rf \"$LOG.ws/$3\"; fi; exit 44; fi\n",
-                "if grep -qx \"$1-err:$2\" \"$FAIL\" 2>/dev/null; then exit 42; fi\n",
-                "if grep -qx \"$1:$2\" \"$FAIL\" 2>/dev/null; then exit 1; fi\ncase \"$1\" in\n",
-                "  wake-new) cat > \"$LOG.prompt.$2\"; mkdir -p \"$LOG.ws/$2\"; printf 'WAKE_NEW seat=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"thread-%s\",\"state\":\"working\"}}\\n' \"${{2#s-00000}}\" ;;\n",
-                "  wake-resume) cat >/dev/null; printf 'WAKE_RESUME ref=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
-                "  poll) if [ -f \"$MODE.$2\" ]; then cat \"$MODE.$2\"; exit 0; fi; m=\"$(cat \"$MODE\")\"; printf 'POLL ref=%s mode=%s\\n' \"$2\" \"$m\" >> \"$LOG\"\n",
-                "    case \"$m\" in\n",
-                "      working) printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
-                "      acct-*) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"holder\":{{\"account\":\"%s\",\"runtime\":\"fake-rt\"}}}}\\n' \"$2\" \"$m\" ;;\n",
-                "      work) printf '{{\"ref\":\"%s\",\"state\":\"idle\",\"work\":[{{\"id\":\"w-1\",\"startedAt\":\"2026-11-30T10:00:00.000Z\",\"endedAt\":\"2026-11-30T10:00:05.000Z\",\"evidence\":{{\"readings\":{{\"usd\":0.42}}}}}}]}}\\n' \"$2\" ;;\n",
-                "      ended) printf '{{\"ref\":\"%s\",\"state\":\"ended\"}}\\n' \"$2\" ;;\n",
-                "      ident) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"identity\":{{\"env\":\"FAKE_THREAD\",\"value\":\"%s\"}}}}\\n' \"$2\" \"$2\" ;;\n",
-                "      ident-shared) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"identity\":{{\"env\":\"FAKE_THREAD\",\"value\":\"thread-1\"}}}}\\n' \"$2\" ;;\n",
-                "      steal) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"holder\":{{\"ref\":\"other\"}}}}\\n' \"$2\" ;;\n",
-                "    esac ;;\n",
-                "  end) printf 'END ref=%s seat=%s\\n' \"$2\" \"$3\" >> \"$LOG\"; rm -rf \"$LOG.ws/$3\" ;;\n",
-                "  events) if [ -f \"$EVENTS\" ]; then cat \"$EVENTS\"; else printf '[]\\n'; fi ;;\nesac\n"
-            ),
-            w.log.display(),
-            w.mode.display(),
-            w.fail.display(),
-            w.events.display()
-        );
-        write_exec(&w.bin.join("fake-agent"), &agent);
+        write_exec(&w.bin.join("fake-agent"), include_str!("fake-agent.sh"));
     }
 
     #[test]

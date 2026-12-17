@@ -8,8 +8,9 @@ mod settle {
         add_machine, run_pass,
     };
     use super::super::super::super::super::recovery_r2_test::recovery_r2::fixture::{
-        PROFILE_A, SEAT, SEAT_2, T0, Team, adapter_logs, charges, edit_config, ended, notices,
-        opened, passes, read_json, seat_prompts, stage, staged_text, state_file, team, try_passes,
+        PROFILE_A, Recorded, SEAT, SEAT_2, T0, Team, adapter_logs, edit_config, ended, opened,
+        passes, read_json, recorded, seat_prompts, stage, staged_text, state_file, team,
+        try_passes,
     };
     use super::super::super::super::super::recovery_r2_test::recovery_r2::seam::{go_on, stop_at};
     use super::super::super::super::super::seat_hold::with_trail;
@@ -155,7 +156,10 @@ mod settle {
         } else {
             Value::Null
         };
-        let mut charges = charges(t);
+        let Recorded {
+            mut charges,
+            notices,
+        } = recorded(t);
         let later = charges.split_off(1);
         Outcome {
             counted: charges.len().saturating_add(later.len()),
@@ -163,7 +167,7 @@ mod settle {
             seat: read_json(&state_file(t, "seats", SEAT)),
             turn: without_retry_time(read_json(&state_file(t, "turns", SEAT))),
             failure: errors.get(SEAT).cloned(),
-            notices: notices(t),
+            notices,
             stuck,
             staged: staged_text(t, SEAT),
             prompts,
@@ -449,7 +453,7 @@ mod settle {
         t.home.clear_stuck_notice(SEAT).unwrap();
         case.ready.launch.start_seq = trail_head_seq(&trail.engine).unwrap();
         drop(trail);
-        assert_eq!(notices(t), 1);
+        assert_eq!(recorded(t).notices, 1);
         stage(t, SEAT, &Staged::Ready(Box::new(case.ready.clone())));
         let err = try_passes(t, &[T0 + 120_000]);
         assert!(
@@ -457,7 +461,7 @@ mod settle {
             "{err}"
         );
         assert_eq!(staged_text(t, SEAT), None);
-        assert_eq!(notices(t), 2);
+        assert_eq!(recorded(t).notices, 2);
         assert_ne!(stuck_message(t).1, message);
     }
 
@@ -508,12 +512,15 @@ mod settle {
 
     fn assert_conflict_keeps_ready(case: &Launched, detail: &str) {
         stage(&case.t, SEAT, &Staged::Ready(Box::new(case.ready.clone())));
-        let before = (charges(&case.t), staged_text(&case.t, SEAT));
+        let before = (recorded(&case.t).charges, staged_text(&case.t, SEAT));
         for at in [T0 + 120_000, T0 + 130_000] {
             let err = try_passes(&case.t, &[at]);
             let line = format!("seat {SEAT}: COMPLETION_CONFLICT: seat {SEAT}: {detail}");
             assert!(err.contains(&line), "{err}");
-            assert_eq!((charges(&case.t), staged_text(&case.t, SEAT)), before);
+            assert_eq!(
+                (recorded(&case.t).charges, staged_text(&case.t, SEAT)),
+                before
+            );
         }
         let saved = case
             .t
@@ -761,10 +768,10 @@ mod settle {
         .unwrap();
     }
 
-    fn kept(t: &Team) -> (Vec<Work>, Value, Value) {
+    fn kept(t: &Team) -> (Recorded, Value, Value) {
         let mut seat = read_json(&state_file(t, "seats", SEAT));
         seat.as_object_mut().unwrap().remove("completionConflict");
-        (charges(t), seat, read_json(&state_file(t, "turns", SEAT)))
+        (recorded(t), seat, read_json(&state_file(t, "turns", SEAT)))
     }
 
     #[test]
@@ -837,11 +844,11 @@ mod settle {
         let held = state.as_object_mut().unwrap().remove("lease").unwrap();
         fs::write(&seat_file, state.to_string()).unwrap();
         stage(t, SEAT, &Staged::Ready(Box::new(leased.case.ready.clone())));
-        let before = charges(t);
+        let before = recorded(t).charges;
         let err = try_passes(t, &[leased.at.saturating_add(8_000)]);
         let detail = "its lease is not the grant its turn was staged with";
         assert!(err.contains(detail), "{err}");
-        assert_eq!(charges(t), before);
+        assert_eq!(recorded(t).charges, before);
         assert!(staged_text(t, SEAT).is_some());
         assert_eq!(lease_phase(&leased.machine, &case), "granted");
         let mut state = t.home.read_seat_state(SEAT).unwrap();
@@ -854,7 +861,7 @@ mod settle {
         );
         assert_eq!(staged_text(t, SEAT), None);
         assert_eq!(returns(&leased.machine, &case), 1);
-        assert_eq!(charges(t).len(), before.len().saturating_add(1));
+        assert_eq!(recorded(t).charges.len(), before.len().saturating_add(1));
     }
 
     #[test]
@@ -874,11 +881,11 @@ mod settle {
         fs::write(&errors_file, json!({ SEAT: other }).to_string()).unwrap();
         stage(t, SEAT, &Staged::Ready(Box::new(case.ready.clone())));
         open_review(t);
-        let before = (kept(t), read_json(&errors_file), notices(t));
+        let before = (kept(t), read_json(&errors_file));
         let err = try_passes(t, &[T0 + 120_000]);
         let detail = "its runner failure changed after its result was staged";
         assert!(err.contains(detail), "{err}");
-        assert_eq!((kept(t), read_json(&errors_file), notices(t)), before);
+        assert_eq!((kept(t), read_json(&errors_file)), before);
         assert!(staged_text(t, SEAT).is_some());
         let saved = t.home.read_seat_state(SEAT).unwrap().completion_conflict;
         assert!(saved.is_some_and(|c| c.contains(detail)));

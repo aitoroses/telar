@@ -11,6 +11,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+use telar_core::protocol::sha256_hex;
 use telar_core::world::{GrantIssuer, PowerKind};
 use telar_powers::files::FilesPower;
 use telar_scenario::fixture::{Applied, Stdio, apply, installation, write_trail};
@@ -25,22 +26,56 @@ pub(super) fn files_at(dir: &Path) -> FilesPower {
     FilesPower::from_grant(grant).unwrap()
 }
 
-pub(super) fn wait_for_trail(w: &World, done: impl Fn(&World) -> bool) {
-    if done(w) {
+pub(super) fn pass_wakeup(w: &World) -> impl Fn() {
+    entry_wakeup(&w.xdg[2].join("telar/acme/last-pass.json"))
+}
+
+#[cfg(target_os = "macos")]
+fn entry_wakeup(path: &Path) -> impl Fn() + use<> {
+    use kqueue::{EventFilter, FilterFlag, Watcher};
+
+    let mut queue = Watcher::new().unwrap();
+    queue
+        .add_filename(
+            path.parent().unwrap(),
+            EventFilter::EVFILT_VNODE,
+            FilterFlag::NOTE_WRITE,
+        )
+        .unwrap();
+    queue.watch().unwrap();
+    move || assert!(!queue.poll_forever(None).unwrap().is_err())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn entry_wakeup(path: &Path) -> impl Fn() + use<> {
+    let events = files_at(path.parent().unwrap())
+        .watch(path.file_name().unwrap().to_str().unwrap())
+        .unwrap();
+    move || {
+        events.recv().unwrap();
+    }
+}
+
+pub(super) fn wait_on_pass<T>(w: &World, read: impl Fn() -> Option<T>) -> T {
+    if let Some(result) = read() {
+        return result;
+    }
+    let wakeup = pass_wakeup(w);
+    loop {
+        if let Some(result) = read() {
+            return result;
+        }
+        wakeup();
+    }
+}
+
+pub(super) fn wait_for_entry(path: &Path) {
+    if path.exists() {
         return;
     }
-    let files = files_at(&w.xdg[1].join("telar/acme"));
-    let mut watch = files.watch("trail.sqlite").unwrap();
-    if done(w) {
-        return;
-    }
-    watch.add_tree(&files_at(&w.xdg[2]), ".").unwrap();
-    if done(w) {
-        return;
-    }
-    watch.add_tree(&files, ".").unwrap();
-    while !done(w) {
-        watch.recv().unwrap();
+    let wakeup = entry_wakeup(path);
+    while !path.exists() {
+        wakeup();
     }
 }
 
@@ -249,4 +284,43 @@ pub(super) fn parse_refusal(stdout: &[u8]) -> Value {
         shown["guide"] = json!(guide);
     }
     shown
+}
+
+fn acme_documents(w: &World, module: &str) -> [(PathBuf, Value); 2] {
+    let lock = json!({
+        "format": "telar.lock/1",
+        "imports": [{"source": "./installation.ts", "sha256": sha256_hex(module)}],
+    });
+    let home = json!({
+        "format": "telar.home/1",
+        "name": "acme",
+        "configDir": w.dir.canonicalize().unwrap(),
+        "diskBudgetBytes": 53_687_091_200_u64,
+        "paused": true,
+    });
+    [
+        (w.dir.join("telar.lock"), lock),
+        (w.xdg[0].join("telar/acme/host.json"), home),
+    ]
+}
+
+pub(super) fn install_local_acme(w: &World, module: &str) {
+    fs::write(w.dir.join("installation.ts"), module).unwrap();
+    for (path, document) in acme_documents(w, module) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+    }
+}
+
+pub(super) fn assert_acme_init(module: &str) {
+    let w = World::new("acme-init");
+    fs::write(w.dir.join("installation.ts"), module).unwrap();
+    w.telar()
+        .args(["init", "./installation.ts"])
+        .assert()
+        .code(0);
+    for (path, document) in acme_documents(&w, module) {
+        let actual: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(actual, document);
+    }
 }

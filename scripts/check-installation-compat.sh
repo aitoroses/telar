@@ -171,35 +171,52 @@ run_bounded() {
   return "$rc"
 }
 
+report_failure() {
+  echo "$1" >&2
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    echo "$1" >>"$GITHUB_STEP_SUMMARY"
+  fi
+}
+
+resolve_release() {
+  local data="$work/release.json" errors="$work/release.err" info current published ready now
+  local args=(release view --repo "$repo" --json tagName,publishedAt,assets)
+  while true; do
+    if ! run_bounded "release-tag" "$errors" bash -c 'dest="$1"; shift; exec gh "$@" >"$dest"' _ "$data" "${args[@]}"; then
+      cat "$errors" >&2
+      echo "check-installation-compat: could not resolve release for $source_label" >&2
+      exit 1
+    fi
+    info="$(jq -er '
+      [.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $files |
+      select(.tagName | type == "string" and length > 0) |
+      [.tagName, (.publishedAt | fromdateiso8601),
+       ((["installation.mjs", "installation.d.mts"] - $files) == [])] | @tsv
+    ' "$data")"
+    IFS=$'\t' read -r current published ready <<<"$info"
+    if [ -z "$current" ] || { [ -n "$tag" ] && [ "$current" != "$tag" ]; }; then
+      echo "check-installation-compat: invalid release tag for $source_label" >&2
+      exit 1
+    fi
+    if [ -z "$tag" ]; then
+      tag="$current"
+      source="github:${repo}@${tag}"
+      source_label="$source"
+      args+=(-- "$tag")
+    fi
+    if [ "$ready" = true ]; then return; fi
+    now="$(date +%s)"
+    if ((now >= published + 120 || now + 5 >= deadline_epoch)); then
+      report_failure "check-installation-compat: $source_label is missing installation assets. Verify publication of installation.mjs and installation.d.mts before checking compatibility."
+      exit 1
+    fi
+    echo "check-installation-compat: waiting for $source_label installation assets" >&2
+    sleep 5
+  done
+}
+
 if [ -n "$repo" ]; then
-  tag_log="$work/release-tag.log"
-  tag_err="$work/release-tag.err"
-  tag_status=0
-  run_bounded "release-tag" "$tag_log" \
-    bash -c 'gh release view --repo "$1" --json tagName --jq .tagName 2>"$2"' _ "$repo" "$tag_err" || tag_status=$?
-  if [ "$tag_status" -eq 124 ]; then
-    if [ -s "$tag_err" ]; then
-      cat "$tag_err" >&2
-    fi
-    exit 1
-  fi
-  if [ "$tag_status" -ne 0 ]; then
-    if [ -s "$tag_err" ]; then
-      cat "$tag_err" >&2
-    fi
-    if [ -s "$tag_log" ]; then
-      cat "$tag_log" >&2
-    fi
-    echo "check-installation-compat: could not resolve latest release tag for $repo" >&2
-    exit 1
-  fi
-  tag="$(tr -d '\r\n' <"$tag_log")"
-  if [ -z "$tag" ]; then
-    echo "check-installation-compat: could not resolve latest release tag for $repo" >&2
-    exit 1
-  fi
-  source="github:${repo}@${tag}"
-  source_label="$source"
+  resolve_release
 fi
 
 if [[ "$source" != github:* ]]; then
@@ -255,7 +272,7 @@ run_telar_step() {
 fail_compat() {
   local step="$1" status="$2"
   echo "check-installation-compat: $source_label failed during telar $step against built telar." >&2
-  echo "fix: keep it deprecated until guild moves to its replacement (mark any export or API the installation uses @deprecated, then remove it in a later major release)." >&2
+  report_failure "fix: keep it deprecated until guild moves to its replacement (mark any export or API the installation uses @deprecated, then remove it in a later major release)."
   exit "$status"
 }
 

@@ -1,5 +1,98 @@
 # Changelog
 
+## [6.55.0](https://github.com/aitoroses/telar/compare/v6.54.13...v6.55.0) (2026-12-17)
+
+
+### Features
+
+* **scenario:** derive cases hashes for inline trail proofs ([#824](https://github.com/aitoroses/telar/issues/824)) ([b6d3b05](https://github.com/aitoroses/telar/commit/b6d3b05515cff45e3bbdd20b65181c61240111d4))
+
+## [6.54.13](https://github.com/aitoroses/telar/compare/v6.54.12...v6.54.13) (2026-12-17)
+
+
+### Performance Improvements
+
+* move streamed scenarios into installation tests once ([#820](https://github.com/aitoroses/telar/issues/820)) ([c8c2b6f](https://github.com/aitoroses/telar/commit/c8c2b6f41b3454f5a19cbee18970b568bbb277aa))
+* route native allocations through mimalloc on Linux musl ([#822](https://github.com/aitoroses/telar/issues/822)) ([7645732](https://github.com/aitoroses/telar/commit/76457320978d8fa69b2c7d7daa97068b7db1ff75))
+
+## [6.54.12](https://github.com/aitoroses/telar/compare/v6.54.11...v6.54.12) (2026-12-17)
+
+
+### Performance Improvements
+
+* collect module imports and value exports in one parse ([#816](https://github.com/aitoroses/telar/issues/816)) ([cf10828](https://github.com/aitoroses/telar/commit/cf1082878b4414c0496c38ddc8a8ef18befaeedf))
+* process pending transcript rows once per batch ([#818](https://github.com/aitoroses/telar/issues/818)) ([3d5e61b](https://github.com/aitoroses/telar/commit/3d5e61b77e0b386fc806a6990fbd73bce7446144))
+
+## [6.54.11](https://github.com/aitoroses/telar/compare/v6.54.10...v6.54.11) (2026-12-17)
+
+
+### Performance Improvements
+
+* avoid recounting UTF-8 bytes for every decoded conversation field ([#814](https://github.com/aitoroses/telar/issues/814)) ([fb4fa00](https://github.com/aitoroses/telar/commit/fb4fa005d6c5199c39e3c9291f2ceea4a1f69c98))
+* scan only newly arrived bytes for fragmented socket lines ([#812](https://github.com/aitoroses/telar/issues/812)) ([c8efae4](https://github.com/aitoroses/telar/commit/c8efae4abf44bb5c32b4e16ab395edfb22ff9abe))
+
+
+### Refactoring
+
+* measure cancellation grace and detach on one monotonic clock ([#815](https://github.com/aitoroses/telar/issues/815)) ([f0e6ab3](https://github.com/aitoroses/telar/commit/f0e6ab3940bd0ad342a754197d7cfaf94334b2a2))
+
+## [6.54.10](https://github.com/aitoroses/telar/compare/v6.54.9...v6.54.10) (2026-12-17)
+
+
+### Performance Improvements
+
+* defer SDK type inputs until a project needs checking ([#809](https://github.com/aitoroses/telar/issues/809)) ([d54bf00](https://github.com/aitoroses/telar/commit/d54bf006d4ff4f8410339848ef934636bea7958d))
+
+## [6.54.9](https://github.com/aitoroses/telar/compare/v6.54.8...v6.54.9) (2026-12-17)
+
+
+### Performance Improvements
+
+* **history:** reuse stamped pages for clustered transcript reads ([#805](https://github.com/aitoroses/telar/issues/805)) ([b88f13a](https://github.com/aitoroses/telar/commit/b88f13ae658e877012938a06e595b6158f1de702))
+
+## [6.54.8](https://github.com/aitoroses/telar/compare/v6.54.7...v6.54.8) (2026-12-17)
+
+
+### Performance Improvements
+
+* share immutable trail entries across exploration branches ([#799](https://github.com/aitoroses/telar/issues/799)) ([8a333d3](https://github.com/aitoroses/telar/commit/8a333d3a1db9f83721d4d2b52471a77957c65fe7))
+
+## [6.54.7](https://github.com/aitoroses/telar/compare/v6.54.6...v6.54.7) (2026-12-17)
+
+
+### Performance Improvements
+
+* **history:** share UTF-8 run counting across transcript budgets ([#796](https://github.com/aitoroses/telar/issues/796)) ([0b5ce91](https://github.com/aitoroses/telar/commit/0b5ce9178254cf4070abc89c316be8df9f746136))
+
+## [6.54.6](https://github.com/aitoroses/telar/compare/v6.54.5...v6.54.6) (2026-12-17)
+
+
+### Bug Fixes
+
+* subscribe only when attach waits for a seat ([5be57ef](https://github.com/aitoroses/telar/commit/5be57ef07dd08e2b6c58f0545ccd1c107e2a0370))
+
+
+### Performance Improvements
+
+* **cli:** retain the validated installation for init role discovery ([df0c0e3](https://github.com/aitoroses/telar/commit/df0c0e318100270fcaf4ee393aa03de686af1d22))
+* **core:** borrow fields and answer evidence during child admission ([#792](https://github.com/aitoroses/telar/issues/792)) ([e2d6fb7](https://github.com/aitoroses/telar/commit/e2d6fb72b53144b69f2f27aa302c88c61c307dd5))
+* **core:** restrict wait queries to steps that can contribute ([7590726](https://github.com/aitoroses/telar/commit/75907262430c5b781f95b3b132666bf439ae3681))
+* enumerate TOML files once before running Taplo ([49a0691](https://github.com/aitoroses/telar/commit/49a0691b5fbd872ea47bbecb73b66ce59a3e6ccd))
+* **history:** scan bounded string runs and hash simple escapes in batches ([#795](https://github.com/aitoroses/telar/issues/795)) ([f141004](https://github.com/aitoroses/telar/commit/f141004949c14e6071545f2d680176a50f3bbf18))
+* **host:** check admitted send hooks without booting an idle JavaScript runtime ([#794](https://github.com/aitoroses/telar/issues/794)) ([79efb64](https://github.com/aitoroses/telar/commit/79efb641eca7eab98927aa7db95dcdcf66f4d368))
+* lower each shared SDK contract once per compilation ([b53500d](https://github.com/aitoroses/telar/commit/b53500d2466dec503e65ceb31112cba0f781e2f9))
+* reduce repeated work across host, SDK and installation checks ([#791](https://github.com/aitoroses/telar/issues/791)) ([67e5908](https://github.com/aitoroses/telar/commit/67e59087dca1691cbbdfba4da4751a6bf0cd41b9))
+* reuse the admitted installation across check scenarios ([6c8d580](https://github.com/aitoroses/telar/commit/6c8d580ff3a5bd4431a0116ec2ca94f3fdd55472))
+* share a live transcript registration across focus observers ([d4adefc](https://github.com/aitoroses/telar/commit/d4adefc4038d01c3fad2911129dc824681abd866))
+* wake on child exit before falling back to timed polling ([243c77c](https://github.com/aitoroses/telar/commit/243c77c5b55c92d88a431ebf6d05babeddec5ce5))
+
+## [6.54.5](https://github.com/aitoroses/telar/compare/v6.54.4...v6.54.5) (2026-12-17)
+
+
+### Performance Improvements
+
+* share scenario admission and streamline conversation waits ([#777](https://github.com/aitoroses/telar/issues/777)) ([407148c](https://github.com/aitoroses/telar/commit/407148c06768e940690c9258cb217f7201fdbdda))
+
 ## [6.54.4](https://github.com/aitoroses/telar/compare/v6.54.3...v6.54.4) (2026-12-17)
 
 

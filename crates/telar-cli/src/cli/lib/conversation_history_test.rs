@@ -120,6 +120,7 @@ pub(super) mod tests {
     pub(in super::super) struct ClientSock {
         io: UnixStream,
         pub(in super::super) buf: Vec<u8>,
+        scanned: usize,
         binding: Value,
     }
 
@@ -134,6 +135,7 @@ pub(super) mod tests {
             Self {
                 io,
                 buf: Vec::new(),
+                scanned: 0,
                 binding: Value::Null,
             }
         }
@@ -168,11 +170,21 @@ pub(super) mod tests {
             read_sock_eof(&mut self.io, raw, &mut self.buf)
         }
 
+        pub(in super::super) fn next_line(&mut self) -> Option<Vec<u8>> {
+            let suffix = &self.buf[self.scanned..];
+            let Some(offset) = suffix.iter().position(|&b| b == b'\n') else {
+                self.scanned = self.buf.len();
+                return None;
+            };
+            let at = self.scanned.saturating_add(offset);
+            self.scanned = 0;
+            Some(self.buf.drain(..=at).collect())
+        }
+
         pub(in super::super) fn drain(&mut self) -> (bool, Vec<Value>) {
             let open = self.pull();
             let mut out = Vec::new();
-            while let Some(at) = self.buf.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = self.buf.drain(..=at).collect();
+            while let Some(line) = self.next_line() {
                 out.push(serde_json::from_slice(&line).unwrap());
             }
             (open, out)

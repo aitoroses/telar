@@ -5,13 +5,39 @@ use super::{
 use crate::protocol::{CasesHash, RulesSpec, sha256_hex};
 use crate::world::TimestampMs;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+#[derive(Debug, Default)]
+struct History {
+    rows: Vec<Arc<StoredEntry>>,
+    contiguous: OnceLock<Vec<StoredEntry>>,
+}
+
+impl History {
+    const fn new(rows: Vec<Arc<StoredEntry>>) -> Self {
+        Self {
+            rows,
+            contiguous: OnceLock::new(),
+        }
+    }
+
+    fn extend(&mut self, stored: Vec<Arc<StoredEntry>>) {
+        self.contiguous.take();
+        self.rows.extend(stored);
+    }
+}
+
+impl Clone for History {
+    fn clone(&self) -> Self {
+        Self::new(self.rows.clone())
+    }
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct MemoryTrailStore {
     artifacts: Arc<BTreeMap<String, StoredSpecArtifact>>,
     rules: Arc<BTreeMap<String, StoredRulesArtifact>>,
-    entries: Arc<[StoredEntry]>,
+    history: Arc<History>,
 }
 
 impl MemoryTrailStore {
@@ -29,7 +55,7 @@ impl MemoryTrailStore {
         Self {
             artifacts: Arc::new(artifacts),
             rules: Arc::new(BTreeMap::new()),
-            entries: Arc::from(entries),
+            history: Arc::new(History::new(entries.into_iter().map(Arc::new).collect())),
         }
     }
 
@@ -46,16 +72,22 @@ impl MemoryTrailStore {
 
     #[must_use]
     pub fn prefix(&self, len: usize) -> Option<Self> {
-        let entries = self.entries.get(..len)?;
+        let rows = self.history.rows.get(..len)?;
         Some(Self {
-            entries: Arc::from(entries),
+            history: Arc::new(History::new(rows.to_vec())),
             ..self.clone()
         })
     }
 
     #[must_use]
     pub fn entries(&self) -> &[StoredEntry] {
-        &self.entries
+        self.history
+            .contiguous
+            .get_or_init(|| self.iter_entries().cloned().collect())
+    }
+
+    pub fn iter_entries(&self) -> impl ExactSizeIterator<Item = &StoredEntry> {
+        self.history.rows.iter().map(AsRef::as_ref)
     }
 }
 
@@ -113,13 +145,20 @@ impl TrailStore for MemoryTrailStore {
     }
 
     fn append_batch(&mut self, entries: &[Entry]) -> Result<Vec<Seq>, StoreError> {
-        let mut ids: BTreeSet<&str> = self.entries.iter().map(|e| e.id.as_str()).collect();
-        if let Some(dup) = entries.iter().find(|e| !ids.insert(e.id().as_str())) {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut available: BTreeSet<_> = entries.iter().map(|e| e.id().as_str()).collect();
+        let mut last = 0;
+        for row in self.iter_entries() {
+            available.remove(row.id.as_str());
+            last = last.max(row.seq.unwrap_or(0));
+        }
+        if let Some(dup) = entries.iter().find(|e| !available.remove(e.id().as_str())) {
             return Err(StoreError::Constraint {
                 message: format!("UNIQUE constraint failed: fact id {}", dup.id()),
             });
         }
-        let mut last = self.entries.iter().filter_map(|e| e.seq).max().unwrap_or(0);
         let mut stored = Vec::with_capacity(entries.len());
         let mut seqs = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -130,31 +169,29 @@ impl TrailStore for MemoryTrailStore {
             last = seq.as_u64();
             let mut row = entry.to_stored();
             row.seq = Some(seq.as_u64());
-            stored.push(row);
+            stored.push(Arc::new(row));
             seqs.push(seq);
         }
-        let mut next = Vec::with_capacity(self.entries.len().saturating_add(stored.len()));
-        next.extend_from_slice(&self.entries);
-        next.extend(stored);
-        self.entries = Arc::from(next);
+        if !stored.is_empty() {
+            Arc::make_mut(&mut self.history).extend(stored);
+        }
         Ok(seqs)
     }
 
     fn read_all(&self) -> Result<Vec<StoredEntry>, StoreError> {
-        Ok(self.entries.to_vec())
+        Ok(self.iter_entries().cloned().collect())
     }
 
     fn read_since(&self, after: Seq) -> Result<Vec<StoredEntry>, StoreError> {
         let after = after.as_u64();
         let later = self
-            .entries
-            .iter()
+            .iter_entries()
             .filter(|e| e.seq.is_some_and(|s| s > after));
         Ok(later.cloned().collect())
     }
 
     fn head_meta(&self) -> Result<Option<TrailHeadMeta>, StoreError> {
-        let by_seq = || self.entries.iter().filter_map(|e| e.seq.map(|s| (s, e)));
+        let by_seq = || self.iter_entries().filter_map(|e| e.seq.map(|s| (s, e)));
         let (Some((_, first)), Some((_, last))) = (
             by_seq().min_by_key(|(s, _)| *s),
             by_seq().max_by_key(|(s, _)| *s),
@@ -166,8 +203,7 @@ impl TrailStore for MemoryTrailStore {
 
     fn fact_digest_at(&self, seq: Seq) -> Result<Option<String>, StoreError> {
         Ok(self
-            .entries
-            .iter()
+            .iter_entries()
             .find(|e| e.seq == Some(seq.as_u64()))
             .map(StoredEntry::row_digest))
     }

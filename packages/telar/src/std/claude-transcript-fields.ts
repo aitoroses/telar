@@ -33,6 +33,17 @@ export const mappedEscape = (code: number): number => {
   return -1;
 };
 
+const SIMPLE_ESCAPES = /(?:\\["\\bfnrt]){8,2048}/y;
+
+export const decodedEscapes = (piece: string, start: number, remaining: number): string => {
+  if (remaining < 8 || piece.charCodeAt(start + 2) !== 0x5c) return "";
+  SIMPLE_ESCAPES.lastIndex = start;
+  if (!SIMPLE_ESCAPES.test(piece)) return "";
+  const stop = Math.min(SIMPLE_ESCAPES.lastIndex, start + 2 * Math.floor(remaining));
+  const decoded: unknown = JSON.parse('"' + piece.slice(start, stop) + '"');
+  return typeof decoded === "string" ? decoded : "";
+};
+
 export const escapedLenForCp = (cp: number): number => {
   if (cp === 0x08 || cp === 0x09 || cp === 0x0a || cp === 0x0c || cp === 0x0d) return 2;
   if (cp === 0x22 || cp === 0x5c) return 2;

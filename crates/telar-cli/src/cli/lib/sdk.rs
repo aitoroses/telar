@@ -1,5 +1,6 @@
 use super::release::{CachePolicy, telar_cache};
 use super::typescript::strip_types;
+use core::iter;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use telar_core::protocol::sha256_hex;
@@ -92,6 +93,10 @@ const SDK_FILES: &[(&str, &str)] = &[
     (
         "scenario/builder.ts",
         include_str!("../../../../../packages/telar/src/scenario/builder.ts"),
+    ),
+    (
+        "scenario/cases-hash.ts",
+        include_str!("../../../../../packages/telar/src/scenario/cases-hash.ts"),
     ),
     (
         "scenario/templates.ts",
@@ -320,6 +325,11 @@ pub(super) fn sdk_js_modules_with(policy: CachePolicy) -> Result<&'static [Modul
         .map_err(Clone::clone)
 }
 
+pub(super) fn sdk_fingerprint() -> &'static str {
+    static KEY: OnceLock<String> = OnceLock::new();
+    KEY.get_or_init(sdk_cache_key)
+}
+
 fn sdk_cache_key() -> String {
     let mut inputs = String::from(env!("CARGO_PKG_VERSION"));
     for (specifier, entry) in SDK_ENTRYPOINTS {
@@ -332,8 +342,8 @@ fn sdk_cache_key() -> String {
 }
 
 fn load_or_build_sdk_js_modules(policy: CachePolicy) -> Result<Vec<ModuleSource>, String> {
-    let key = sdk_cache_key();
-    if let Ok((cache, entry)) = telar_cache(&["sdk-js", &key])
+    let key = sdk_fingerprint();
+    if let Ok((cache, entry)) = telar_cache(&["sdk-js", key])
         && let Ok(raw) = cache.read_to_string(&entry)
         && let Ok(cached) = serde_json::from_str::<Vec<CachedModule>>(&raw)
     {
@@ -347,7 +357,7 @@ fn load_or_build_sdk_js_modules(policy: CachePolicy) -> Result<Vec<ModuleSource>
     }
     let built = build_sdk_js_modules()?;
     if policy == CachePolicy::ReadWrite
-        && let Ok((cache, entry)) = telar_cache(&["sdk-js", &key])
+        && let Ok((cache, entry)) = telar_cache(&["sdk-js", key])
     {
         let payload: Vec<CachedModule> = built
             .iter()
@@ -393,19 +403,20 @@ pub(super) struct PathMapping {
     pub target: String,
 }
 
-pub(super) fn add_sdk_types(
-    files: &mut Vec<(String, String)>,
-    path_mappings: &mut Vec<PathMapping>,
-) {
-    for (rel, source) in SDK_FILES {
-        files.push((format!("/telar-sdk/{rel}"), (*source).to_owned()));
-    }
-    for (specifier, entry) in SDK_ENTRYPOINTS {
-        path_mappings.push(PathMapping {
+pub(super) fn with_sdk_types(entry: (String, String)) -> impl Iterator<Item = (String, String)> {
+    let sdk = SDK_FILES
+        .iter()
+        .map(|(rel, source)| (format!("/telar-sdk/{rel}"), (*source).to_owned()));
+    iter::once(entry).chain(sdk)
+}
+
+pub(super) fn sdk_type_paths() -> impl Iterator<Item = PathMapping> {
+    SDK_ENTRYPOINTS
+        .iter()
+        .map(|(specifier, entry)| PathMapping {
             specifier: (*specifier).to_owned(),
             target: format!("/telar-sdk/{entry}"),
-        });
-    }
+        })
 }
 
 pub(super) const TYPES_DIR: &str = ".telar/types";
@@ -433,21 +444,48 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn embedded_digest_matches_the_sdk_across_chunk_boundaries() {
-        use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
-        use telar_js::{JsPlugin, Limits, VerifiedModule};
+    fn embedded_scenario_hash_matches_utf8_with_a_bounded_native_call() {
+        use telar_core::protocol::sha256_bytes_hex;
 
         let source = r#"
+          import { casesHashOf } from "telar/scenario";
+          const native = globalThis.__telar_sha256_utf8;
+          if (typeof native !== "function") throw Error("missing SHA-256");
+          const text = "é漢🙂\u0000";
+          if (native(text) !== "TEXT_HASH") throw Error("UTF-8 drift");
+          if (native("\ud800") != null) throw Error("lone surrogate accepted");
+          if (native("é".repeat(524289)) != null) throw Error("over byte limit");
+          if (native("é".repeat(524288)) == null) throw Error("at byte limit");
+          const spec = { roster: {}, z: [false, null], rules: {}, a: text };
+          if (casesHashOf(spec) !== "CASES_HASH") throw Error("cases hash drift");
+          export const declare = {};
+          export function call(frame) { return frame; }
+        "#
+        .replace("TEXT_HASH", &sha256_bytes_hex("é漢🙂\0".as_bytes()))
+        .replace(
+            "CASES_HASH",
+            &sha256_bytes_hex(r#"{"a":"é漢🙂\u0000","z":[false,null]}"#.as_bytes()),
+        );
+        load_sdk_probe(&source);
+    }
+
+    #[test]
+    fn embedded_digest_matches_the_sdk_across_chunk_boundaries() {
+        let source = r#"
           import { newDigest, updateDigestUnit, digestRange } from "telar/std/claude-transcript-stage.js";
-          const native = globalThis.__telar_digest_ascii;
+          const native = globalThis.__telar_digest_utf16;
           if (typeof native !== "function") throw Error("missing block digest");
           const block = "a".repeat(16384);
-          for (const text of [block + "x", "é", "漢", "\ud800", "\udc00", "🙂"]) {
+          for (const text of [block + "x", "é".repeat(16385), "🙂".repeat(8193), "\ud800", "\udc00"]) {
             if (native(text, 0, [0, 0, 0, 0]) != null) throw Error("missing scalar fallback");
+          }
+          for (const part of ["é".repeat(16384), "漢".repeat(16384), "🙂".repeat(8192)]) {
+            if (!Array.isArray(native(part, 0, [0, 0, 0, 0]))) throw Error("unicode block declined");
           }
           const fast = newDigest(), slow = newDigest();
           const ascii = Array.from({length: 128}, (_, i) => String.fromCharCode(i)).join("");
           for (const part of ["x", ascii.slice(1), ascii, block, block + ascii,
+                              "é".repeat(16384), "漢".repeat(16384), "🙂".repeat(8192), "xé漢🙂".repeat(1024),
                               block.slice(1) + "🙂" + block, "\ud800" + block, block + "\udc00"]) {
             const text = "!" + part + "?";
             digestRange(fast, text, 1, text.length - 1);
@@ -458,6 +496,13 @@ mod tests {
           export const declare = {};
           export function call(frame) { return frame; }
         "#;
+        load_sdk_probe(source);
+    }
+
+    fn load_sdk_probe(source: &str) {
+        use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
+        use telar_js::{JsPlugin, Limits, VerifiedModule};
+
         let hash = Sha256Hex::new(sha256_bytes_hex(source.as_bytes())).unwrap();
         let module = VerifiedModule::from_bytes(source.as_bytes(), &hash).unwrap();
         JsPlugin::load_with_modules(

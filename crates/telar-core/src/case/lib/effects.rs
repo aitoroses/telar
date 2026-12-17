@@ -742,6 +742,7 @@ pub(super) enum OpenChildInput<'a> {
     PreAnswer,
 }
 
+#[derive(Clone)]
 enum EvaluatedChildData {
     Complete(DataMap),
     Partial {
@@ -846,7 +847,7 @@ enum CandidateFit {
 
 fn check_candidate_spec(
     target: &ChildOpenTarget<'_>,
-    evaluated: &EvaluatedChildData,
+    evaluated: EvaluatedChildData,
     cases: &BTreeMap<CaseId, CaseRecord>,
     (cand, validators): (&CasesSpec, &ValidatorRegistry),
     fit: CandidateFit,
@@ -872,17 +873,16 @@ fn check_candidate_spec(
     }
     match evaluated {
         EvaluatedChildData::Complete(raw_data) => {
-            let admitted =
-                admit_child_open_data(child_proto, raw_data.clone(), cases, (cand, validators))
-                    .map_err(EffectProblem::ChildOpen)?
-                    .into_inner();
+            let admitted = admit_child_open_data(child_proto, raw_data, cases, (cand, validators))
+                .map_err(EffectProblem::ChildOpen)?
+                .into_inner();
             let scope = resolve_scope_field(&admitted, target.scope_field)?;
             Ok(Some((cand.cases_hash().clone(), admitted, scope)))
         }
         EvaluatedChildData::Partial { known, deferred } => {
             check_partial_child_data(
                 child_proto,
-                (known, deferred),
+                (&known, &deferred),
                 cases,
                 (cand, validators),
                 target.scope_field,
@@ -892,27 +892,9 @@ fn check_candidate_spec(
     }
 }
 
-fn try_adopt_child_open(
-    target: &ChildOpenTarget<'_>,
-    raw_data: &DataMap,
-    cases: &BTreeMap<CaseId, CaseRecord>,
-    (adopted, validators): (&CasesSpec, &ValidatorRegistry),
-) -> Option<ResolvedChildOpen> {
-    let evaluated = EvaluatedChildData::Complete(raw_data.clone());
-    check_candidate_spec(
-        target,
-        &evaluated,
-        cases,
-        (adopted, validators),
-        CandidateFit::Adopted,
-    )
-    .ok()
-    .flatten()
-}
-
 fn resolve_child_for_candidates(
     target: &ChildOpenTarget<'_>,
-    evaluated: &EvaluatedChildData,
+    evaluated: EvaluatedChildData,
     cases: &BTreeMap<CaseId, CaseRecord>,
     (attach_spec, validators): (&CasesSpec, &ValidatorRegistry),
     policy: ChildOpenPolicy<'_>,
@@ -922,7 +904,7 @@ fn resolve_child_for_candidates(
         && adopted.cases_hash() != attach_spec.cases_hash()
         && let Ok(resolved) = check_candidate_spec(
             target,
-            evaluated,
+            evaluated.clone(),
             cases,
             (adopted, validators),
             CandidateFit::Adopted,
@@ -962,7 +944,13 @@ pub(super) fn resolve_miss_open(
             continue;
         }
         tried.push(spec.cases_hash());
-        if let Some(resolved) = try_adopt_child_open(target, &raw_data, cases, (spec, validators)) {
+        if let Ok(Some(resolved)) = check_candidate_spec(
+            target,
+            EvaluatedChildData::Complete(raw_data.clone()),
+            cases,
+            (spec, validators),
+            CandidateFit::Adopted,
+        ) {
             return Ok(resolved);
         }
     }
@@ -1205,13 +1193,18 @@ fn eval_arg(
     case: (&CaseId, &DataMap),
     ans: Option<&BatchAnswer>,
 ) -> Result<ExactJson, String> {
-    eval_arg_with(arg, case, ans, ans.map(CausalMeta::from_answer))
+    eval_arg_with(
+        arg,
+        case,
+        ans.map(|a| &a.evidence),
+        ans.map(CausalMeta::from_answer),
+    )
 }
 
 fn eval_arg_with(
     arg: &ArgValue,
     (case_id, data): (&CaseId, &DataMap),
-    ans: Option<&BatchAnswer>,
+    ans: Option<&AnswerEvidence>,
     causal: Option<CausalMeta<'_>>,
 ) -> Result<ExactJson, String> {
     let text = |value: &str| ExactJson::String(value.to_owned());
@@ -1236,15 +1229,7 @@ fn eval_arg_with(
 fn eval_arg_map(
     map: &BTreeMap<String, ArgValue>,
     case: (&CaseId, &DataMap),
-    ans: Option<&BatchAnswer>,
-) -> Result<DataMap, String> {
-    eval_arg_map_with(map, case, ans, ans.map(CausalMeta::from_answer))
-}
-
-fn eval_arg_map_with(
-    map: &BTreeMap<String, ArgValue>,
-    case: (&CaseId, &DataMap),
-    ans: Option<&BatchAnswer>,
+    ans: Option<&AnswerEvidence>,
     causal: Option<CausalMeta<'_>>,
 ) -> Result<DataMap, String> {
     map.iter()
@@ -1257,13 +1242,18 @@ fn eval_record_source(
     case: (&CaseId, &DataMap),
     ans: Option<&BatchAnswer>,
 ) -> Result<ExactJson, String> {
-    eval_record_source_with(source, case, ans, ans.map(CausalMeta::from_answer))
+    eval_record_source_with(
+        source,
+        case,
+        ans.map(|a| &a.evidence),
+        ans.map(CausalMeta::from_answer),
+    )
 }
 
 fn eval_record_source_with(
     source: &RecordDataSource,
     case: (&CaseId, &DataMap),
-    ans: Option<&BatchAnswer>,
+    ans: Option<&AnswerEvidence>,
     causal: Option<CausalMeta<'_>>,
 ) -> Result<ExactJson, String> {
     match source {
@@ -1272,9 +1262,9 @@ fn eval_record_source_with(
             .cloned()
             .ok_or_else(|| format!("missing answer field {f:?}")),
         RecordDataSource::Value(arg) => eval_arg_with(arg, case, ans, causal),
-        RecordDataSource::ValueMap(map) => Ok(ExactJson::Object(eval_arg_map_with(
-            map, case, ans, causal,
-        )?)),
+        RecordDataSource::ValueMap(map) => {
+            Ok(ExactJson::Object(eval_arg_map(map, case, ans, causal)?))
+        }
     }
 }
 
@@ -1327,21 +1317,23 @@ fn eval_child_data(
     case: (&CaseId, &DataMap),
     input: OpenChildInput<'_>,
 ) -> Result<EvaluatedChildData, EffectProblem> {
-    match input {
-        OpenChildInput::Full(ans) => eval_arg_map(data_map, case, ans)
-            .map(EvaluatedChildData::Complete)
-            .map_err(EffectProblem::Unjustified),
+    let placeholder;
+    let (answer, causal) = match input {
+        OpenChildInput::PreAnswer => return eval_pre_answer_data(data_map, case),
+        OpenChildInput::Full(ans) => (ans.map(|a| &a.evidence), ans.map(CausalMeta::from_answer)),
         OpenChildInput::Answer(evidence) => {
-            let ans = BatchAnswer {
-                fact: FactId::from_counter(1),
-                evidence: evidence.clone(),
+            placeholder = FactId::from_counter(1);
+            let meta = CausalMeta {
+                fact: &placeholder,
+                seat_id: &evidence.seat_id,
+                role: &evidence.role,
             };
-            eval_arg_map(data_map, case, Some(&ans))
-                .map(EvaluatedChildData::Complete)
-                .map_err(EffectProblem::Unjustified)
+            (Some(evidence), Some(meta))
         }
-        OpenChildInput::PreAnswer => eval_pre_answer_data(data_map, case),
-    }
+    };
+    eval_arg_map(data_map, case, answer, causal)
+        .map(EvaluatedChildData::Complete)
+        .map_err(EffectProblem::Unjustified)
 }
 
 fn eval_pre_answer_data(
@@ -1384,13 +1376,8 @@ pub(super) fn resolve_open_child(
         for_role,
         scope_field,
     };
-    let resolved = resolve_child_for_candidates(
-        &target,
-        &evaluated,
-        cases,
-        (attach_spec, validators),
-        policy,
-    )?;
+    let resolved =
+        resolve_child_for_candidates(&target, evaluated, cases, (attach_spec, validators), policy)?;
     Ok(match resolved {
         Some((spec_version, data, scope)) => OpenChildResolution::Resolved(ResolvedOpenChild {
             attach_parent_id,
@@ -1409,10 +1396,6 @@ pub(super) fn step_open_child_problem(
     validators: &ValidatorRegistry,
     policy: Option<ChildOpenPolicy<'_>>,
 ) -> Option<EffectProblem> {
-    let rec = table.cases.get(case_id)?;
-    let spec = artifacts.get(&rec.snapshot.spec_version)?;
-    let proto = spec.protocols().get(&rec.snapshot.protocol)?;
-    let policy = policy.unwrap_or_else(|| table.child_open_policy(artifacts));
     for effect in &step.then {
         let EffectSpec::OpenChild {
             protocol,
@@ -1424,6 +1407,10 @@ pub(super) fn step_open_child_problem(
         else {
             continue;
         };
+        let rec = table.cases.get(case_id)?;
+        let spec = artifacts.get(&rec.snapshot.spec_version)?;
+        let proto = spec.protocols().get(&rec.snapshot.protocol)?;
+        let policy = policy.unwrap_or_else(|| table.child_open_policy(artifacts));
         let req = OpenChildRequest {
             case_id,
             spec,
@@ -1542,13 +1529,17 @@ fn build_emit_message(
     let causal = ctx.batch_answer.map(CausalMeta::from_answer);
     build_emit_message_with(
         (ctx.case_id, &step.name, from_role),
-        (ctx.case_data, ctx.batch_answer, causal),
+        (ctx.case_data, ctx.batch_answer.map(|a| &a.evidence), causal),
         emit,
         (spec, validators),
     )
 }
 
-type EvalEnv<'a> = (&'a DataMap, Option<&'a BatchAnswer>, Option<CausalMeta<'a>>);
+type EvalEnv<'a> = (
+    &'a DataMap,
+    Option<&'a AnswerEvidence>,
+    Option<CausalMeta<'a>>,
+);
 
 fn build_emit_message_with(
     (case_id, step, from_role): (&CaseId, &StepName, Option<RoleName>),
@@ -1560,7 +1551,7 @@ fn build_emit_message_with(
         .messages()
         .get(kind)
         .ok_or_else(|| format!("unknown message kind {kind}"))?;
-    let payload = eval_arg_map_with(payload_map, (case_id, case_data), ans, causal)?;
+    let payload = eval_arg_map(payload_map, (case_id, case_data), ans, causal)?;
     let errs = validate_data_map(&decl.payload_schema, &payload, spec.schemas(), validators);
     if !errs.is_empty() {
         return Err(join_display(errs));
@@ -1591,7 +1582,7 @@ fn build_call_action(
     let causal = ctx.batch_answer.map(CausalMeta::from_answer);
     build_call_action_with(
         (ctx.case_id, &step.name),
-        (ctx.case_data, ctx.batch_answer, causal),
+        (ctx.case_data, ctx.batch_answer.map(|a| &a.evidence), causal),
         action_args,
         (spec, validators),
     )
@@ -1607,7 +1598,7 @@ fn build_call_action_with(
         .actions()
         .get(action)
         .ok_or_else(|| format!("unknown action {action}"))?;
-    let evaluated = eval_arg_map_with(args, (case_id, case_data), ans, causal)?;
+    let evaluated = eval_arg_map(args, (case_id, case_data), ans, causal)?;
     let errs = validate_data_map(&decl.input_schema, &evaluated, spec.schemas(), validators);
     if !errs.is_empty() {
         return Err(join_display(errs));

@@ -1,3 +1,25 @@
+experimental = ["wrapper-scripts"]
+
+# Keep the enclosing package version out of trybuild's Cargo fingerprints.
+# ring tracks these inputs even when only the Telar release changed.
+[scripts.wrapper.trybuild]
+command = [
+  "env",
+  "-u", "CARGO_PKG_VERSION_MAJOR",
+  "-u", "CARGO_PKG_VERSION_MINOR",
+  "-u", "CARGO_PKG_VERSION_PATCH",
+  "-u", "CARGO_PKG_VERSION_PRE",
+]
+
+[[profile.default.scripts]]
+filter = '''
+  package(=telar-powers) & (
+    test(powers_cannot_be_constructed_without_a_grant)
+    | test(fresh_authority_has_no_constructor_clone_or_decode)
+  )
+'''
+run-wrapper = "trybuild"
+
 [profile.default]
 slow-timeout = { period = "15s", terminate-after = 2 }
 
@@ -12,7 +34,7 @@ threads-required = "num-test-threads"
 
 [test-groups]
 native-events = { max-threads = 1 }
-native-conversations = { max-threads = 1 }
+native-conversations = { max-threads = 2 }
 native-hosts = { max-threads = 4 }
 
 [[profile.default.overrides]]
@@ -20,13 +42,14 @@ platform = 'cfg(target_os = "macos")'
 filter = '''
   test(watch) | test(recovery_r2::real_start::) | test(recovery_r3::)
   | test(host_loop_exposes_refusal_report) | test(live_mode_attach_)
+  | test(live_mode_host_all_reexecs_)
 '''
 priority = 100
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
 platform = 'cfg(target_os = "macos")'
-filter = 'test(acp_turns::) | (binary(=suite) & package(=telar-cli) & test(/^(acp_live|attach)/))'
+filter = 'binary(=suite) & package(=telar-cli) & test(/^attach/)'
 priority = 99
 test-group = 'native-events'
 
@@ -35,6 +58,12 @@ platform = 'cfg(target_os = "macos")'
 filter = 'binary(=suite) & package(=telar-cli) & test(/^conversation_(activity|hardening|history|lifecycle|progress|proofs|stream)::/)'
 priority = 99
 test-group = 'native-conversations'
+
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'binary(=suite) & package(=telar-cli) & test(/^(acp_live|acp_turns::)/)'
+priority = 99
+test-group = 'native-hosts'
 
 [[profile.default.overrides]]
 platform = 'cfg(target_os = "macos")'

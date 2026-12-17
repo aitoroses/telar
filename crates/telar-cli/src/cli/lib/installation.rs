@@ -1,4 +1,4 @@
-use super::config_imports::{exports_declare, parse_imports};
+use super::config_imports::{ImportRef, exports_declare, imported_module, parse_module};
 use super::config_modules::{config_eval_key, read_cached_config_eval, write_cached_config_eval};
 use super::grant_for_path;
 use super::home::files_for_dir;
@@ -47,6 +47,7 @@ struct LockedImport {
 struct LockedModule {
     source: String,
     verified: VerifiedModule,
+    declares: bool,
 }
 
 type InstallationPlugin = (Namespace, Arc<JsFactory>);
@@ -57,9 +58,11 @@ pub(super) fn load_installation_in(dir: &Path) -> Result<Option<InstallationPlug
     let Some((source, module)) = verified_installation_in(dir)? else {
         return Ok(None);
     };
-    plugin_factory(&source, module)
-        .map(Some)
-        .map_err(installation_error)
+    let (namespace, transport) = open_installation(&source, &module).map_err(installation_error)?;
+    Ok(Some((
+        namespace,
+        Arc::new(JsFactory::new(module, transport)),
+    )))
 }
 
 pub(super) fn verified_installation_in(
@@ -84,9 +87,7 @@ pub(super) fn verified_installation_in_with(
 }
 
 fn select_installation(modules: &[LockedModule]) -> Result<Option<VerifiedInstallation>, Refusal> {
-    let mut plugins = modules
-        .iter()
-        .filter(|module| exports_declare(module.verified.source()));
+    let mut plugins = modules.iter().filter(|module| module.declares);
     let Some(first) = plugins.next() else {
         return Ok(None);
     };
@@ -144,7 +145,7 @@ pub(super) fn evaluate_locked_installation_in(
         .ok_or_else(|| installation_error(format!("{CONFIG} imports no installation")))?;
     let pins: BTreeMap<String, String> = loaded
         .iter()
-        .filter(|module| exports_declare(module.verified.source()))
+        .filter(|module| module.declares)
         .map(|m| (m.source.clone(), m.verified.sha256().as_str().to_owned()))
         .collect();
     let evaluated = evaluate_loaded(&config, loaded, cache)?;
@@ -246,15 +247,19 @@ fn load_locked_modules(
 ) -> Result<Vec<LockedModule>, Refusal> {
     let mut seen = BTreeSet::from([String::from(CONFIG)]);
     let mut queue = VecDeque::new();
-    enqueue_runtime_imports(CONFIG, config, &mut seen, &mut queue)?;
+    let root = parse_module(CONFIG, config).map_err(installation_error)?;
+    enqueue_runtime_imports(root.imports, &mut seen, &mut queue);
     let mut modules = Vec::new();
     while let Some(source) = queue.pop_front() {
         let bytes = read_module_in_with(dir, &source, cache).map_err(installation_error)?;
         let verified = pinned_module(lock, &source, &bytes)?;
-        if !source.starts_with("github:") {
-            enqueue_runtime_imports(&source, verified.source(), &mut seen, &mut queue)?;
-        }
-        modules.push(LockedModule { source, verified });
+        let info = imported_module(&source, verified.source()).map_err(installation_error)?;
+        enqueue_runtime_imports(info.imports, &mut seen, &mut queue);
+        modules.push(LockedModule {
+            source,
+            verified,
+            declares: info.exports.contains("declare"),
+        });
     }
     Ok(modules)
 }
@@ -269,18 +274,15 @@ fn pinned_module(lock: &LockFile, source: &str, bytes: &[u8]) -> Result<Verified
 }
 
 fn enqueue_runtime_imports(
-    path: &str,
-    text: &str,
+    imports: Vec<ImportRef>,
     seen: &mut BTreeSet<String>,
     queue: &mut VecDeque<String>,
-) -> Result<(), Refusal> {
-    let imports = parse_imports(path, text).map_err(installation_error)?;
+) {
     for item in imports {
         if item.runtime && !is_sdk_specifier(&item.source) && seen.insert(item.source.clone()) {
             queue.push_back(item.source);
         }
     }
-    Ok(())
 }
 
 pub(super) fn installation_error(message: String) -> Refusal {
@@ -306,13 +308,22 @@ fn js_refusal(source: &str, err: &JsError) -> Refusal {
     }
 }
 
-pub(super) fn plugin_factory(
+pub(super) fn open_installation(
     source: &str,
-    module: VerifiedModule,
-) -> Result<InstallationPlugin, String> {
+    module: &VerifiedModule,
+) -> Result<(Namespace, JsTransport), String> {
+    let transport = JsTransport::open(module, CallDeadline::default_call())
+        .map_err(|err| format!("INSTALLATION_PLUGIN: {source}: {err}"))?;
+    let namespace = validate_declaration(source, transport.declaration())?;
+    Ok((namespace, transport))
+}
+
+fn validate_declaration(source: &str, declared: &StdioFrame) -> Result<Namespace, String> {
     let failed = |err| format!("INSTALLATION_PLUGIN: {source}: {err}");
-    let transport = JsTransport::open(&module, CallDeadline::default_call()).map_err(failed)?;
-    plugin_factory_with_transport(source, module, transport)
+    let namespace = DeclaredPlugin::installation_namespace(declared).map_err(failed)?;
+    DeclaredPlugin::from_declare(&namespace, &installation_capabilities(), declared.clone())
+        .map_err(failed)?;
+    Ok(namespace)
 }
 
 pub(super) fn plugin_factory_with_transport(
@@ -320,8 +331,8 @@ pub(super) fn plugin_factory_with_transport(
     module: VerifiedModule,
     transport: JsTransport,
 ) -> Result<InstallationPlugin, String> {
-    let declared = transport.declaration().clone();
-    plugin_factory_with_declaration(source, module, &declared, Some(transport))
+    let namespace = validate_declaration(source, transport.declaration())?;
+    Ok((namespace, Arc::new(JsFactory::new(module, transport))))
 }
 
 pub(super) fn plugin_factory_with_declaration(
@@ -330,13 +341,10 @@ pub(super) fn plugin_factory_with_declaration(
     declared: &StdioFrame,
     first: Option<JsTransport>,
 ) -> Result<InstallationPlugin, String> {
-    let failed = |err| format!("INSTALLATION_PLUGIN: {source}: {err}");
-    let namespace = DeclaredPlugin::installation_namespace(declared).map_err(failed)?;
-    DeclaredPlugin::from_declare(&namespace, &installation_capabilities(), declared.clone())
-        .map_err(failed)?;
+    let namespace = validate_declaration(source, declared)?;
     let factory = match first {
         Some(transport) => JsFactory::new(module, transport),
-        None => JsFactory::lazy(module),
+        None => JsFactory::lazy(module, Some(declared.clone())),
     };
     Ok((namespace, Arc::new(factory)))
 }

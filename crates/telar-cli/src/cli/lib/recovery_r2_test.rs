@@ -43,7 +43,7 @@ pub(super) mod recovery_r2 {
         use std::path::{Path, PathBuf};
         use telar_core::protocol::{canonicalize_json, sha256_hex};
         use telar_core::seat::SeatId;
-        use telar_core::trail::{Entry, Fact, TrailStore as _, Work, WorkOutcome};
+        use telar_core::trail::{Fact, TrailStore as _, Work, WorkOutcome};
         use telar_core::world::{ManualClock, TimestampMs};
         use telar_powers::process::ExitCode;
         use telar_scratch::{Scratch, scratch};
@@ -347,29 +347,32 @@ for raw in sys.stdin:
             }))
         }
 
-        fn seat_work(e: &Entry) -> Option<Work> {
-            let Fact::WorkRecorded { seat_id, work } = e.fact() else {
-                return None;
-            };
-            (seat_id.as_str() == SEAT).then(|| work.clone())
+        #[derive(Debug, Default, PartialEq, Eq)]
+        pub(in super::super::super) struct Recorded {
+            pub(in super::super::super) charges: Vec<Work>,
+            pub(in super::super::super) notices: usize,
         }
 
-        pub(in super::super::super) fn charges(t: &Team) -> Vec<Work> {
-            let opened = open_home_trail(&t.home, TrailMode::ReadOnly).unwrap();
-            let entries = opened.engine.store().read_all().unwrap();
-            let checked = entries.into_iter().filter_map(|raw| raw.check().ok());
-            checked.filter_map(|e| seat_work(&e)).collect()
+        fn observe(records: &mut Recorded, fact: &Fact) {
+            if let Fact::WorkRecorded { seat_id, work } = fact
+                && seat_id.as_str() == SEAT
+            {
+                records.charges.push(work.clone());
+            }
+            if let Fact::MessageRecorded { message_kind, .. } = fact
+                && message_kind.as_str() == "stuck-notice"
+            {
+                records.notices = records.notices.saturating_add(1);
+            }
         }
 
-        pub(in super::super::super) fn notices(t: &Team) -> usize {
+        pub(in super::super::super) fn recorded(t: &Team) -> Recorded {
             let opened = open_home_trail(&t.home, TrailMode::ReadOnly).unwrap();
-            let entries = opened.engine.store().read_all().unwrap();
-            let checked = entries.into_iter().filter_map(|raw| raw.check().ok());
-            checked
-                .filter(|e| {
-                    matches!(e.fact(), Fact::MessageRecorded { message_kind, .. } if message_kind.as_str() == "stuck-notice")
-                })
-                .count()
+            let mut records = Recorded::default();
+            for raw in opened.engine.store().read_all().unwrap() {
+                observe(&mut records, raw.check().unwrap().fact());
+            }
+            records
         }
 
         pub(in super::super::super) fn try_passes(t: &Team, at_ms: &[i64]) -> String {

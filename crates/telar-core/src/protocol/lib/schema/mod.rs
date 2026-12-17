@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod containers;
+use containers::{check_arr_val, check_struct_val, check_union_val};
+
 pub type DataMap = BTreeMap<String, ExactJson>;
 
 #[must_use]
@@ -610,6 +613,20 @@ pub fn validate_data_map(
     schemas: &BTreeMap<SchemaName, TypeSchema>,
     validators: &ValidatorRegistry,
 ) -> Vec<ValueError> {
+    if let Some(TypeSchemaKind::Struct {
+        fields,
+        validator: None,
+    }) = schemas.get(schema_name).map(|schema| &schema.kind)
+    {
+        let ctx = ValCtx {
+            schemas,
+            validators,
+            allowed_variants: None,
+        };
+        let mut out = Vec::new();
+        containers::check_fields(ctx, fields, data, &FieldPath::Root, (None, &mut out));
+        return legacy_errors(out);
+    }
     validate_value(
         &TypeSchema::new(TypeSchemaKind::Ref(schema_name.clone())),
         &ExactJson::Object(data.clone()),
@@ -625,7 +642,13 @@ pub fn validate_value(
     schemas: &BTreeMap<SchemaName, TypeSchema>,
     validators: &ValidatorRegistry,
 ) -> Vec<ValueError> {
-    check_value_problems(schema, value, schemas, validators, None)
+    legacy_errors(check_value_problems(
+        schema, value, schemas, validators, None,
+    ))
+}
+
+fn legacy_errors(problems: Vec<FieldProblem>) -> Vec<ValueError> {
+    problems
         .into_iter()
         .map(|p| ValueError::new(pointer_to_legacy_path(&p.path), p.message.as_str()))
         .collect()
@@ -649,7 +672,7 @@ pub fn check_value_problems(
         validators,
         allowed_variants,
     };
-    check_val(ctx, schema, value, &JsonPointer::root(), &mut out);
+    check_val(ctx, schema, value, &FieldPath::Root, &mut out);
     out
 }
 
@@ -670,9 +693,25 @@ impl ValCtx<'_> {
     }
 }
 
+enum FieldPath<'a> {
+    Root,
+    Field(&'a Self, &'a str),
+    Index(&'a Self, usize),
+}
+
+impl FieldPath<'_> {
+    fn pointer(&self) -> JsonPointer {
+        match self {
+            Self::Root => JsonPointer::root(),
+            Self::Field(parent, field) => parent.pointer().child(field),
+            Self::Index(parent, index) => parent.pointer().index(*index),
+        }
+    }
+}
+
 fn push_prob(
     out: &mut Vec<FieldProblem>,
-    path: &JsonPointer,
+    path: &FieldPath<'_>,
     code: ProblemCode,
     msg: impl Into<String>,
     fix: impl Into<String>,
@@ -681,14 +720,14 @@ fn push_prob(
     let f = fix.into();
     let message = NonEmptyString::fallback_non_empty(&m, "invalid value");
     let fix_text = NonEmptyString::fallback_non_empty(&f, "provide a valid value");
-    out.push(FieldProblem::new(path.clone(), code, message, fix_text));
+    out.push(FieldProblem::new(path.pointer(), code, message, fix_text));
 }
 
 fn check_val(
     ctx: ValCtx<'_>,
     schema: &TypeSchema,
     value: &ExactJson,
-    path: &JsonPointer,
+    path: &FieldPath<'_>,
     out: &mut Vec<FieldProblem>,
 ) {
     match &schema.kind {
@@ -732,7 +771,7 @@ fn check_str_val(
     ctx: ValCtx<'_>,
     kind: &TypeSchemaKind,
     value: &ExactJson,
-    path: &JsonPointer,
+    path: &FieldPath<'_>,
     out: &mut Vec<FieldProblem>,
 ) {
     let TypeSchemaKind::String {
@@ -784,11 +823,11 @@ fn run_validator(
     ctx: ValCtx<'_>,
     vid: &ValidatorId,
     value: &ExactJson,
-    path: &JsonPointer,
+    path: &FieldPath<'_>,
     out: &mut Vec<FieldProblem>,
 ) {
     match ctx.validators.get(vid.as_str()) {
-        Some(v) => out.extend(v.check(value, path)),
+        Some(v) => out.extend(v.check(value, &path.pointer())),
         None => push_prob(
             out,
             path,
@@ -802,7 +841,7 @@ fn run_validator(
 fn check_num_val(
     kind: &TypeSchemaKind,
     value: &ExactJson,
-    path: &JsonPointer,
+    path: &FieldPath<'_>,
     out: &mut Vec<FieldProblem>,
 ) {
     let TypeSchemaKind::Number {
@@ -848,7 +887,7 @@ fn check_num_bounds(
     num: &JsonNumber,
     (min, max): (Option<&JsonNumber>, Option<&JsonNumber>),
     (emin, emax): (Option<&JsonNumber>, Option<&JsonNumber>),
-    path: &JsonPointer,
+    path: &FieldPath<'_>,
     out: &mut Vec<FieldProblem>,
 ) {
     if let Some(lo) = min
@@ -900,7 +939,7 @@ fn check_num_bounds(
 fn check_lit_val(
     lit: &LiteralValue,
     value: &ExactJson,
-    path: &JsonPointer,
+    path: &FieldPath<'_>,
     out: &mut Vec<FieldProblem>,
 ) {
     let (ok, expected) = match lit {
@@ -927,7 +966,7 @@ fn check_lit_val(
 fn check_enum_val(
     values: &[String],
     value: &ExactJson,
-    path: &JsonPointer,
+    path: &FieldPath<'_>,
     out: &mut Vec<FieldProblem>,
 ) {
     let Some(s) = value.as_str() else {
@@ -948,167 +987,5 @@ fn check_enum_val(
             format!("value {s:?} not in enum"),
             format!("choose one of: {}", values.join(", ")),
         );
-    }
-}
-
-fn check_arr_val(
-    ctx: ValCtx<'_>,
-    kind: &TypeSchemaKind,
-    value: &ExactJson,
-    path: &JsonPointer,
-    out: &mut Vec<FieldProblem>,
-) {
-    let TypeSchemaKind::Array { item, non_empty } = kind else {
-        return;
-    };
-    let Some(arr) = value.as_array() else {
-        push_prob(
-            out,
-            path,
-            ProblemCode::WrongType,
-            "expected array",
-            "provide an array",
-        );
-        return;
-    };
-    if *non_empty && arr.is_empty() {
-        push_prob(
-            out,
-            path,
-            ProblemCode::TooShort,
-            "expected non-empty array",
-            "provide at least one item",
-        );
-    }
-    for (idx, elem) in arr.iter().enumerate() {
-        check_val(ctx.without_variants(), item, elem, &path.index(idx), out);
-    }
-}
-
-fn check_struct_val(
-    ctx: ValCtx<'_>,
-    kind: &TypeSchemaKind,
-    value: &ExactJson,
-    path: &JsonPointer,
-    (union_tag, out): (Option<&str>, &mut Vec<FieldProblem>),
-) {
-    let TypeSchemaKind::Struct { fields, validator } = kind else {
-        return;
-    };
-    let Some(obj) = value.as_object() else {
-        push_prob(
-            out,
-            path,
-            ProblemCode::WrongType,
-            "expected object",
-            "provide an object",
-        );
-        return;
-    };
-    for key in obj.keys() {
-        if !fields.contains_key(key) && union_tag != Some(key.as_str()) {
-            push_prob(
-                out,
-                &path.child(key),
-                ProblemCode::UnknownField,
-                format!("unknown field {key:?}"),
-                format!("remove unknown field {key:?}"),
-            );
-        }
-    }
-    let inner_ctx = ctx.without_variants();
-    for (name, field) in fields {
-        let fpath = path.child(name);
-        match obj.get(name) {
-            Some(val) => check_val(inner_ctx, &field.schema, val, &fpath, out),
-            None if !field.optional => push_prob(
-                out,
-                &fpath,
-                ProblemCode::Missing,
-                format!("missing field {name:?}"),
-                format!("add required field {name:?}"),
-            ),
-            None => {}
-        }
-    }
-    if let Some(vid) = validator {
-        run_validator(ctx, vid, value, path, out);
-    }
-}
-
-fn allowed_union_variants<'a>(
-    variants: &'a BTreeMap<String, TypeSchema>,
-    allowed_variants: Option<&'a [String]>,
-) -> Vec<&'a str> {
-    allowed_variants.map_or_else(
-        || variants.keys().map(String::as_str).collect(),
-        |list| {
-            let mut v: Vec<&str> = list
-                .iter()
-                .map(String::as_str)
-                .filter(|name| variants.contains_key(*name))
-                .collect();
-            v.sort_unstable();
-            v.dedup();
-            v
-        },
-    )
-}
-
-fn check_union_val(
-    ctx: ValCtx<'_>,
-    kind: &TypeSchemaKind,
-    value: &ExactJson,
-    path: &JsonPointer,
-    out: &mut Vec<FieldProblem>,
-) {
-    let TypeSchemaKind::Union { tag, variants } = kind else {
-        return;
-    };
-    let Some(obj) = value.as_object() else {
-        push_prob(
-            out,
-            path,
-            ProblemCode::WrongType,
-            "expected union object",
-            "provide an object",
-        );
-        return;
-    };
-    let allowed = allowed_union_variants(variants, ctx.allowed_variants);
-    let allowed_str = allowed.join(", ");
-    let tag_path = path.child(tag);
-    let Some(tag_val) = obj.get(tag).and_then(ExactJson::as_str) else {
-        push_prob(
-            out,
-            &tag_path,
-            ProblemCode::WrongVariant,
-            format!("missing or non-string union tag {tag:?}"),
-            format!("set {tag:?} to one of: {allowed_str}"),
-        );
-        return;
-    };
-    if !allowed.contains(&tag_val) {
-        push_prob(
-            out,
-            &tag_path,
-            ProblemCode::WrongVariant,
-            format!("variant {tag_val:?} is not allowed; allowed: {allowed_str}"),
-            format!("set {tag:?} to one of: {allowed_str}"),
-        );
-        return;
-    }
-    let Some(variant) = variants.get(tag_val) else {
-        return;
-    };
-    let resolved = if let TypeSchemaKind::Ref(target) = &variant.kind {
-        ctx.schemas.get(target).unwrap_or(variant)
-    } else {
-        variant
-    };
-    if matches!(resolved.kind, TypeSchemaKind::Struct { .. }) {
-        check_struct_val(ctx, &resolved.kind, value, path, (Some(tag.as_str()), out));
-    } else {
-        check_val(ctx.without_variants(), variant, value, path, out);
     }
 }

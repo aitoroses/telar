@@ -30,5 +30,7 @@ read() {
 }
 GITHUB_ACTIONS=true monitor_check 'just check' </dev/null 2>"$work/notice"
 grep -q '^::notice title=Optimization required::just check reached 60s.*Every edit waits.*time just test --all' "$work/notice"
+grep -Fq 'See docs/guides/diagnose-a-slow-check.md.' "$work/notice"
+test -s docs/guides/diagnose-a-slow-check.md
 [[ $(wc -l <"$work/notice") -eq 1 ]]
 echo "check feedback: cumulative notice, exact flags, short run and exit status verified"

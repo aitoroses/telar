@@ -198,6 +198,7 @@ pub(crate) mod host {
     use crate::conversation_kit::{Asked, Keys, Pages, Released, authority, key_path, private_dir};
     use crate::conversation_progress::tests::{Chat, connect};
     use crate::host_runners::tests::World;
+    use crate::support::pass_wakeup;
     use serde_json::{Value, json};
     use std::fs;
     use std::io::Read;
@@ -369,13 +370,13 @@ pub(crate) mod host {
         assert!(offer.starts_with("{\"binding\""), "{offer}");
         let config = chat.w.dir.join("telar.config.ts");
         let text = fs::read_to_string(&config).unwrap();
-        let passes = chat.passes();
+        let wakeup = pass_wakeup(&chat.w);
         fs::write(
             &config,
             text.replace("pollIntervalMs: 250", "pollIntervalMs: 200"),
         )
         .unwrap();
-        chat.wait_passes(&passes, 3);
+        chat.wait_passes(wakeup, 3);
         let offer = chat.bound_hello("operator", "s-000001");
         assert!(offer.starts_with("{\"binding\""), "{offer}");
         let refused = chat.bound_hello("surface", "s-000001");

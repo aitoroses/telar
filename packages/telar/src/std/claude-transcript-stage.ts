@@ -63,6 +63,7 @@ export interface ParsedVisibleRow {
 
 export const REPLAY_SEEN = 1;
 export const REPLAY_DELTA = 2;
+export const REPLAY_DUPLICATE = 4;
 
 export interface StagedParsedRow {
   readonly line: number;
@@ -166,24 +167,20 @@ export const parseDigestHex = (s: string): DigestWords | undefined => {
 export const digestWordsEqual = (a: DigestWords, b: DigestWords): boolean =>
   a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
 
-const NON_PRINTABLE_ASCII = /[^\x20-\x7e]/;
-const NEEDS_JSON_SLOW = /[^\x20-\x7e]|["\\]/;
+const SINGLE_BYTE = /[\x20-\x21\x23-\x5b\x5d-\x7f]+/y;
+const DOUBLE_BYTE = /[\u0080-\u07ff]+/y;
+const TRIPLE_BYTE = /[\u0800-\ud7ff\ue000-\uffff]+/y;
 
-export const hasLoneSurrogate = (s: string): boolean => {
-  if (!NON_PRINTABLE_ASCII.test(s)) return false;
-  for (let i = 0; i < s.length; i += 1) {
-    const c = s.charCodeAt(i);
-    if (c >= 0xd800 && c <= 0xdbff) {
-      if (i + 1 >= s.length) return true;
-      const lo = s.charCodeAt(i + 1);
-      if (lo < 0xdc00 || lo > 0xdfff) return true;
-      i += 1;
-    } else if (c >= 0xdc00 && c <= 0xdfff) {
-      return true;
-    }
-  }
-  return false;
+export const plainStringEnd = (piece: string, start: number, width: number): number => {
+  const pattern = width === 1 ? SINGLE_BYTE : width === 2 ? DOUBLE_BYTE : TRIPLE_BYTE;
+  pattern.lastIndex = start;
+  return pattern.test(piece) ? pattern.lastIndex : start;
 };
+
+const NON_ASCII = /[\u0080-\uffff]/;
+const NEEDS_JSON_SLOW = /[^\x20-\x7f]|["\\]/;
+
+export const hasLoneSurrogate = (s: string): boolean => !s.isWellFormed();
 
 export const utf8CharBytes = (c: number, hasPair: boolean): number => {
   if (hasPair) return 4;
@@ -211,41 +208,44 @@ export const jsonCharBytes = (c: number, hasPair: boolean): number => {
   return 3;
 };
 
-export const utf8ByteLen = (s: string, start = 0, end: number = s.length): number => {
-  if (end <= start) return 0;
-  const sub = start === 0 && end === s.length ? s : s.slice(start, end);
-  if (!NON_PRINTABLE_ASCII.test(sub)) return sub.length;
+// Limit run probes on mixed text and dense escapes to one per 32 code units.
+const RUN_STRIDE = 32;
+
+const countBytes = (text: string, json: boolean): number => {
   let bytes = 0;
-  for (let i = 0; i < sub.length; i += 1) {
-    const c = sub.charCodeAt(i);
-    const hasPair =
+  let i = 0;
+  let nextRun = 0;
+  while (i < text.length) {
+    const c = text.charCodeAt(i);
+    if (i >= nextRun && i + RUN_STRIDE <= text.length) {
+      const width = c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+      const end = plainStringEnd(text, i, width);
+      nextRun = i + RUN_STRIDE;
+      if (end > i) {
+        bytes += (end - i) * width;
+        i = end;
+        continue;
+      }
+    }
+    const pair =
       c >= 0xd800 &&
       c <= 0xdbff &&
-      i + 1 < sub.length &&
-      sub.charCodeAt(i + 1) >= 0xdc00 &&
-      sub.charCodeAt(i + 1) <= 0xdfff;
-    bytes += utf8CharBytes(c, hasPair);
-    if (hasPair) i += 1;
+      text.charCodeAt(i + 1) >= 0xdc00 &&
+      text.charCodeAt(i + 1) <= 0xdfff;
+    bytes += json ? jsonCharBytes(c, pair) : utf8CharBytes(c, pair);
+    i += pair ? 2 : 1;
   }
   return bytes;
 };
 
-export const jsonStrUtf8Bytes = (s: string): number => {
-  if (!NEEDS_JSON_SLOW.test(s)) return s.length + 2;
-  let bytes = 2;
-  for (let i = 0; i < s.length; i += 1) {
-    const c = s.charCodeAt(i);
-    const hasPair =
-      c >= 0xd800 &&
-      c <= 0xdbff &&
-      i + 1 < s.length &&
-      s.charCodeAt(i + 1) >= 0xdc00 &&
-      s.charCodeAt(i + 1) <= 0xdfff;
-    bytes += jsonCharBytes(c, hasPair);
-    if (hasPair) i += 1;
-  }
-  return bytes;
+export const utf8ByteLen = (s: string, start = 0, end: number = s.length): number => {
+  if (end <= start) return 0;
+  const sub = start === 0 && end === s.length ? s : s.slice(start, end);
+  return NON_ASCII.test(sub) ? countBytes(sub, false) : sub.length;
 };
+
+export const jsonStrUtf8Bytes = (s: string): number =>
+  2 + (NEEDS_JSON_SLOW.test(s) ? countBytes(s, true) : s.length);
 
 export const roleCode = (role: ConversationItem["role"]): string => (role === "user" ? "u" : "a");
 
@@ -264,13 +264,40 @@ export const notifyDigestObserver = (bytes: number): void => {
   if (typeof obs === "function") Reflect.apply(obs, undefined, [bytes]);
 };
 
+const rowBytes = (row: StagedParsedRow): number => {
+  let bytes = row.replayDigest === undefined ? 0 : 16;
+  for (const block of row.blocks) {
+    if (block !== undefined) bytes += block[3] === undefined ? block[2] : 48;
+  }
+  return bytes;
+};
+
+class PendingRows {
+  #rows: StagedParsedRow[] = [];
+  #bytes = 0;
+
+  get bytes(): number {
+    return this.#bytes;
+  }
+
+  push(row: StagedParsedRow): void {
+    this.#rows.push(row);
+    this.#bytes += rowBytes(row);
+  }
+
+  take(): StagedParsedRow[] {
+    const rows = this.#rows;
+    this.#rows = [];
+    this.#bytes = 0;
+    return rows;
+  }
+}
+
 export const measureStagedChunkBytes = (st: StagedChunk): number => {
   let bytes = st.curLineBytes + st.strPoolBytes + (st.scanner?.retainedBytes() ?? 0);
-  for (const r of st.parsed ?? st.pendingRows) {
-    if (r.replayDigest !== undefined) bytes += 16;
-    for (const blk of r.blocks) {
-      if (blk !== undefined) bytes += blk[3] !== undefined ? 48 : blk[2];
-    }
+  bytes += st.pendingRows.bytes;
+  if (st.parsed) {
+    for (const row of st.parsed) bytes += rowBytes(row);
   }
   bytes += st.pendingSeenDigests.length * 16;
   bytes += (st.inAliases.size + st.extByteLens.size + st.pendingAliasDelta.length) * 8;
@@ -317,7 +344,7 @@ export const updateDigest = (
   return bytes;
 };
 
-const digestAscii: unknown = Reflect.get(globalThis, "__telar_digest_ascii");
+const digestUtf16: unknown = Reflect.get(globalThis, "__telar_digest_utf16");
 
 const isDigest = (result: unknown): result is DigestWords =>
   Array.isArray(result) &&
@@ -328,8 +355,8 @@ export const digestRange = (d: DigestState, s: string, start: number, end: numbe
   let pos = start;
   while (pos < end) {
     const stop = Math.min(pos + 16_384, end);
-    if (typeof digestAscii === "function" && stop - pos >= 128) {
-      const result: unknown = Reflect.apply(digestAscii, undefined, [
+    if (typeof digestUtf16 === "function" && stop - pos >= 128) {
+      const result: unknown = Reflect.apply(digestUtf16, undefined, [
         s.slice(pos, stop),
         d.len >>> 0,
         finishDigestWords(d),
@@ -404,7 +431,7 @@ export const sliceJsonBounded = (
 export const sliceUtf8Bounded = (text: string, start: number, maxUtf8Bytes: number): number => {
   if (maxUtf8Bytes <= 0 || start >= text.length) return start;
   const fastEnd = Math.min(text.length, start + maxUtf8Bytes);
-  if (!NON_PRINTABLE_ASCII.test(text.slice(start, fastEnd))) return fastEnd;
+  if (!NON_ASCII.test(text.slice(start, fastEnd))) return fastEnd;
   let pos = start;
   let used = 0;
   while (pos < text.length) {
@@ -435,7 +462,7 @@ export interface StagedChunk {
   curLineBytes: number;
   curDigest: DigestState;
   pendingCr: boolean;
-  pendingRows: StagedParsedRow[];
+  readonly pendingRows: PendingRows;
   parsed: StagedParsedRow[] | undefined;
   lineCount: number;
   admittedLines: number;
@@ -576,7 +603,7 @@ export const createStagedChunk = (
     curLineBytes: 0,
     curDigest: newDigest(),
     pendingCr: false,
-    pendingRows: [],
+    pendingRows: new PendingRows(),
     parsed: undefined,
     lineCount: 0,
     admittedLines: 0,
@@ -710,18 +737,6 @@ export const feedStagedFragment = (
   return allow.used;
 };
 
-const hasPriorDigest = (
-  rows: readonly StagedParsedRow[],
-  before: number,
-  d: DigestWords,
-): boolean => {
-  for (let i = 0; i < before; i += 1) {
-    const prev = rows[i]?.replayDigest;
-    if (prev && digestWordsEqual(prev, d)) return true;
-  }
-  return false;
-};
-
 export const takeKeysPage = (
   st: StagedChunk,
   maxBytes: number | undefined,
@@ -733,14 +748,14 @@ export const takeKeysPage = (
   const replayKeys: string[] = [];
   const aliasKeys: string[] = [];
   while (st.keysReplayPos < rows.length) {
-    const d = rows[st.keysReplayPos]?.replayDigest;
-    if (!d || hasPriorDigest(rows, st.keysReplayPos, d)) {
+    const row = rows[st.keysReplayPos];
+    if (!row?.replayDigest || (row.replayFlags & REPLAY_DUPLICATE) !== 0) {
       st.keysReplayPos += 1;
       continue;
     }
     const cost = 35;
     if (used + cost > cap) break;
-    replayKeys.push(formatDigestWords(d));
+    replayKeys.push(formatDigestWords(row.replayDigest));
     used += cost;
     st.keysReplayPos += 1;
   }

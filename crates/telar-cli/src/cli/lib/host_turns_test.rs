@@ -362,6 +362,24 @@ mod pool {
         pgid
     }
 
+    fn advance_stalled_write(session: &mut HostSession) {
+        let (time, _reads) = HeldTime::install(session, 0);
+        let at = |ms| time.now_ms.store(ms, Ordering::SeqCst);
+        let pool = &mut session.turns;
+        at(10_000);
+        pool.cancel_all(CancelReason::FatalDrain);
+        assert_eq!(pool.next_due(), Some(Duration::from_secs(2)));
+        at(11_999);
+        pool.cancel_all(CancelReason::FatalDrain);
+        assert_eq!(pool.next_due(), Some(Duration::from_millis(1)));
+        assert!(pool.take_finished().is_empty());
+        at(12_000);
+        assert!(pool.take_finished().is_empty());
+        at(12_999);
+        assert!(pool.take_finished().is_empty());
+        at(13_000);
+    }
+
     fn assert_stalled_write_detaches(label: &str, at: SeatWrite) -> Stalled {
         let root = scratch(label).unwrap();
         let env = test_cli_env(&root);
@@ -374,6 +392,11 @@ mod pool {
         let after_teardown = matches!(at, SeatWrite::GroupGone);
         if !after_teardown {
             held.recv().unwrap();
+            if matches!(at, SeatWrite::Session) {
+                advance_stalled_write(&mut session);
+            } else {
+                drop(HeldTime::install(&mut session, detach_step_ms()));
+            }
         }
         assert!(hold_host_lock(&home).is_err());
 

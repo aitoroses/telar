@@ -187,8 +187,7 @@ mod tests {
 
     fn parse_next_line_error(ui: &mut ClientSock) -> Option<(Value, usize)> {
         let _ = ui.pull();
-        while let Some(at) = ui.buf.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = ui.buf.drain(..=at).collect();
+        while let Some(line) = ui.next_line() {
             let line_no_lf = line.len().saturating_sub(1);
             let val: Value = serde_json::from_slice(&line).unwrap();
             if val["kind"] == json!("error") {

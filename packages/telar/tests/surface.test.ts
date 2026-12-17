@@ -719,16 +719,17 @@ describe("telar.conversation/1 frames", () => {
 
   it("refuses malformed encodings and sizes as INVALID_FRAME", () => {
     const ok = JSON.stringify({ ...head, kind: "submit", requestId: "r", text: "" });
-    const sized = (bytes: number) => {
-      const shell = JSON.stringify({ ...head, kind: "submit", requestId: "r", text: "" });
-      const room = bytes - shell.length;
-      const text = "€".repeat(Math.floor(room / 3)) + "a".repeat(room % 3);
-      return JSON.stringify({ ...head, kind: "submit", requestId: "r", text });
-    };
-    expect(decode(sized(1_048_576), "client-to-host")).toMatchObject({ ok: true });
+    const room = 1_048_576 - Buffer.byteLength(ok);
+    for (const unit of ["€", "aé€🚀"]) {
+      const width = Buffer.byteLength(unit);
+      const text = unit.repeat(Math.floor(room / width)) + "a".repeat(room % width);
+      const frame = JSON.stringify({ ...head, kind: "submit", requestId: "r", text });
+      expect(Buffer.byteLength(frame)).toBe(1_048_576);
+      expect(decode(frame, "client-to-host")).toMatchObject({ ok: true });
+      refused({ ...head, kind: "submit", requestId: "r", text: text + "a" }, "INVALID_FRAME");
+    }
     for (const raw of [
       "",
-      sized(1_048_577),
       ok.replace("{", "{\n"),
       `${ok}\n`,
       `${ok.slice(0, -1)},\n"x":1}`,

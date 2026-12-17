@@ -37,6 +37,10 @@ pub trait PluginTransport: Send + UnwindSafe + RefUnwindSafe {
 }
 
 pub trait TransportFactory: Send + Sync + UnwindSafe + RefUnwindSafe {
+    fn admitted_declaration(&self) -> Option<&StdioFrame> {
+        None
+    }
+
     fn open(&self, deadline: CallDeadline) -> Result<Box<dyn PluginTransport>, PluginError>;
 }
 

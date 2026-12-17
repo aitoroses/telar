@@ -17,6 +17,7 @@ mod tests {
             fs::write(file, text).unwrap();
         }
         git(&dir, &["init", "--quiet"]);
+        git(&dir, &["config", "--local", "core.fsmonitor", "false"]);
         git(&dir, &[&["add", "--"], tracked].concat());
         dir
     }

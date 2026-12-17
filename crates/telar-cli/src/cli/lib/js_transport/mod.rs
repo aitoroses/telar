@@ -720,13 +720,15 @@ impl PluginTransport for PooledJsTransport {
 }
 
 pub(super) struct JsFactory {
+    admitted: Option<StdioFrame>,
     pool: Arc<JsPool>,
     stub_world: Option<StubWorld>,
 }
 
 impl JsFactory {
-    pub(super) fn lazy(module: VerifiedModule) -> Self {
+    pub(super) fn lazy(module: VerifiedModule, admitted: Option<StdioFrame>) -> Self {
         Self {
+            admitted,
             pool: Arc::new(JsPool::empty(module)),
             stub_world: None,
         }
@@ -734,6 +736,7 @@ impl JsFactory {
 
     pub(super) fn new(module: VerifiedModule, first: JsTransport) -> Self {
         Self {
+            admitted: None,
             pool: Arc::new(JsPool::with_transport(module, first)),
             stub_world: None,
         }
@@ -750,12 +753,17 @@ impl JsFactory {
     ) -> Self {
         Self {
             pool,
+            admitted: None,
             stub_world: Some(StubWorld { roster, stubs }),
         }
     }
 }
 
 impl TransportFactory for JsFactory {
+    fn admitted_declaration(&self) -> Option<&StdioFrame> {
+        self.admitted.as_ref()
+    }
+
     fn open(&self, deadline: CallDeadline) -> Result<Box<dyn PluginTransport>, PluginError> {
         let transport = match &self.stub_world {
             Some(stub) => {
@@ -883,7 +891,7 @@ mod tests {
     fn lazy_js_factory_defers_vm_boot_until_first_open() {
         let broken =
             module("for (;;) {} export const declare = {}; export function call(f) { return f; }");
-        let lazy = JsFactory::lazy(broken);
+        let lazy = JsFactory::lazy(broken, None);
         assert!(lazy.pool().idle.lock().unwrap().is_empty());
         let deadline = CallDeadline::start(Duration::from_millis(20));
         assert!(matches!(
@@ -905,7 +913,7 @@ mod tests {
               return { type: "answer", id: f.id, value: { mode } };
             }"#,
         );
-        let factory = JsFactory::lazy(module);
+        let factory = JsFactory::lazy(module, None);
         let set_call =
             decode_wire_frame(r#"{"type":"call","id":"s1","point":"input:probe.set"}"#).unwrap();
         let read_call =
@@ -957,7 +965,7 @@ mod tests {
               return { type: "answer", id: f.id, value: { mode } };
             }"#,
         );
-        let factory = JsFactory::lazy(module);
+        let factory = JsFactory::lazy(module, None);
         let fail_call =
             decode_wire_frame(r#"{"type":"call","id":"f1","point":"hook:probe.fail"}"#).unwrap();
         let read_call =
@@ -985,3 +993,5 @@ mod tests {
         second.shutdown().unwrap();
     }
 }
+
+mod declared_test;

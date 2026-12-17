@@ -96,6 +96,34 @@ afterEach(() => {
   dropStagedChunks([...STAGED_CHUNKS.keys()]);
 });
 
+it.each([false, true])(
+  "charges each pending row once before and after planning, ranges %s",
+  (ranges) => {
+    const stageId = "pending-rows";
+    const row = makeManyBlockRow(2, false).replaceAll('"text":"a"', '"text":"界"');
+    const rowBytes = 16 + 2 * (ranges ? 48 : 3);
+    for (let i = 0; i < 3; i += 1) {
+      const reducer = {
+        phase: "stage",
+        line: 0,
+        stageId,
+        reset: i === 0,
+        final: i === 2,
+        ...(ranges ? { baseOffset: 0 } : {}),
+      };
+      acpRuntime.dispatch("runtime:history", {
+        profile,
+        session: SESSION,
+        transcript: i === 2 ? "" : row,
+        context: { cwd: CWD, reducer },
+      });
+      const st = STAGED_CHUNKS.get(stageId);
+      if (!st) throw new Error("expected staged rows");
+      expect(measureStagedChunkBytes(st)).toBe("u-many".length + Math.min(i + 1, 2) * rowBytes);
+    }
+  },
+);
+
 describe("reopen round 1 TS defects (findings 3 and 5)", () => {
   it("finding 3a: bounds scanner descriptors and reports scanner storage before LF on 32,000-block hidden row", () => {
     const hiddenRow = makeManyBlockRow(32_000, true);

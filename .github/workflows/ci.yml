@@ -165,7 +165,9 @@ jobs:
             exit 1
           fi
           status=0
-          timeout --kill-after=10s "${rem}s" cargo build --locked -p telar-cli || status=$?
+          # Keep the engine optimized for scenarios and compile the CLI at normal dev speed.
+          timeout --kill-after=10s "${rem}s" cargo build --locked -p telar-cli \
+            --config 'profile.dev.package.telar-cli.opt-level=0' || status=$?
           if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
             msg="check-guild: timed out after ${rem}s during slow step \"build telar\""
             echo "$msg" >&2
@@ -186,10 +188,7 @@ jobs:
             --test-path modules/scenarios/tests \
             --test-path tests/consult-owner-told-proof.test.ts \
             --test-path tests/trail-seats.test.ts; then
-            {
-              echo "check-guild: latest aitoroses/telar-guild release failed compatibility check against built telar ($(git rev-parse HEAD))."
-              echo "fix: keep it deprecated until guild moves to its replacement (mark any export or API the installation uses @deprecated, then remove it in a later major release)."
-            } >>"$GITHUB_STEP_SUMMARY"
+            echo "check-guild: latest aitoroses/telar-guild release failed compatibility check against built telar ($(git rev-parse HEAD))." >>"$GITHUB_STEP_SUMMARY"
             exit 1
           fi
       - name: Report check-guild commit status on workflow_dispatch

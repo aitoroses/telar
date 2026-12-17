@@ -227,6 +227,12 @@ impl<'a> SourceView<'a> {
         }
     }
 
+    fn dense_probes(&self, offset: u64) -> bool {
+        self.samples
+            .iter()
+            .all(|(start, bytes)| !bytes.is_empty() && offset.abs_diff(*start) <= 1_024)
+    }
+
     pub(super) fn read_byte(&mut self, offset: u64) -> Result<u8, SourceErr> {
         match &self.backing {
             #[cfg(test)]
@@ -250,6 +256,13 @@ impl<'a> SourceView<'a> {
                         .and_then(|i| bytes.get(i))
                 }) {
                     return Ok(*b);
+                }
+                if self.budget.read_rem() >= SOURCE_PAGE_BYTES && self.dense_probes(offset) {
+                    return self
+                        .read_chunk(offset)?
+                        .first()
+                        .copied()
+                        .ok_or(SourceErr::Invalid);
                 }
                 let rem = usize::try_from(stamp.size().saturating_sub(offset))
                     .unwrap_or(usize::MAX)

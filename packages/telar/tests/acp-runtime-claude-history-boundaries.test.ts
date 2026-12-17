@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { ACP_RUNTIME_ID, acpRuntime } from "../src/std.js";
 
-import { STAGED_CHUNKS, dropStagedChunks } from "../src/std/claude-transcript-stage.js";
+import { LineScanner } from "../src/std/claude-transcript-scan.js";
+import {
+  STAGED_CHUNKS,
+  dropStagedChunks,
+  utf8ByteLen,
+  jsonStrUtf8Bytes,
+  hasLoneSurrogate,
+  sliceUtf8Bounded,
+  sliceJsonBounded,
+} from "../src/std/claude-transcript-stage.js";
 
 const CWD = "/work/seat-1";
 const SESSION = "sess-1";
@@ -160,6 +169,118 @@ const reduceStagedToItems = (row: string, stageId: string, fragSize: number, sep
   }
   return [...rebuilt.entries()].toSorted((a, b) => a[0] - b[0]).map(([, entry]) => entry);
 };
+
+it("counts raw and JSON bytes across runs, controls and unmatched UTF-16 halves", () => {
+  const ascii = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)).join("");
+  for (const text of [
+    ascii,
+    "a漢é🙂".repeat(12),
+    "漢".repeat(512),
+    "é".repeat(256),
+    "\ud800🙂",
+    "🙂\udc00",
+    "x\r\n".repeat(128),
+    'x"\\\t\n',
+  ]) {
+    expect(utf8ByteLen(text)).toBe(Buffer.byteLength(text));
+    expect(jsonStrUtf8Bytes(text)).toBe(Buffer.byteLength(JSON.stringify(text)));
+    expect(hasLoneSurrogate(text)).toBe(Buffer.from(text).toString("utf8") !== text);
+    for (const end of [0, 1, 2, text.length - 1, text.length]) {
+      expect(utf8ByteLen(text, 0, end)).toBe(Buffer.byteLength(text.slice(0, end)));
+    }
+    let pos = 0,
+      raw = 0,
+      json = 0;
+    for (const ch of text) {
+      pos += ch.length;
+      raw += Buffer.byteLength(ch);
+      json += Buffer.byteLength(JSON.stringify(ch)) - 2;
+      if (pos < 8 || pos === text.length) {
+        expect(sliceUtf8Bounded(text, 0, raw)).toBe(pos);
+        expect(sliceJsonBounded(text, 0, json)).toEqual({ end: pos, used: json });
+      }
+    }
+  }
+});
+
+it("charges complete UTF-8 characters and produces the same digest across every fragment boundary", () => {
+  const content = 'aé漢🙂\n"\\ß';
+  const row = JSON.stringify({
+    type: "user",
+    uuid: "row",
+    sessionId: SESSION,
+    cwd: CWD,
+    message: { role: "user", content },
+  });
+  const scan = (chunks: readonly string[], remaining: number) => {
+    const scanner = new LineScanner(SESSION, CWD, 7);
+    const allowance = { remaining, used: 0 };
+    const accepted = chunks.every((piece) => scanner.feed(piece, allowance));
+    return { accepted, allowance, pos: scanner.currentBytePos(), result: scanner.finish(1) };
+  };
+  const bytes = Buffer.byteLength(content);
+  const expected = scan([row], bytes);
+  expect(expected).toMatchObject({
+    accepted: true,
+    allowance: { used: bytes, remaining: 0 },
+    pos: 7 + Buffer.byteLength(row),
+    result: {
+      blocks: [{ decodedBytes: bytes, escapedBytes: Buffer.byteLength(JSON.stringify(content)) }],
+    },
+  });
+  for (let split = 0; split <= row.length; split += 1) {
+    expect(scan([row.slice(0, split), row.slice(split)], bytes)).toEqual(expected);
+  }
+  let used = 0;
+  for (const cp of content) {
+    const width = Buffer.byteLength(cp);
+    for (let rest = 0; rest < width; rest += 1) {
+      expect(scan([row], used + rest)).toMatchObject({
+        accepted: false,
+        allowance: { used, remaining: rest },
+        result: null,
+      });
+    }
+    used += width;
+  }
+});
+
+it("matches single-unit scanning for long runs, escaped delimiters and incomplete escapes", () => {
+  const session = "α漢🙂";
+  const prefix = JSON.stringify({
+    type: "user",
+    uuid: "字".repeat(512),
+    sessionId: session,
+    cwd: CWD,
+    message: { role: "user", content: "" },
+  }).slice(0, -3);
+  const escapes = String.raw`\n\b\f\r\t\"\\`.repeat(300);
+  const scan = (chunks: Iterable<string>, remaining: number) => {
+    const scanner = new LineScanner(session, CWD, 7);
+    const allowance = { remaining, used: 0 };
+    let accepted = true;
+    for (const piece of chunks) {
+      if (!scanner.feed(piece, allowance)) {
+        accepted = false;
+        break;
+      }
+    }
+    return { accepted, allowance, pos: scanner.currentBytePos(), result: scanner.finish(1) };
+  };
+  for (const suffix of ['漢é🙂"', '\\u0041\\/"', '\\x"', "\\", '\u001f"']) {
+    const row = prefix + escapes + suffix + "}}";
+    for (const budget of [7, 8, 2047, 2048, 2100, 2102, 4096]) {
+      const expected = scan(row.split(""), budget);
+      if (budget === 4096)
+        expect(expected.result !== null).toBe(
+          suffix.endsWith('🙂"') || suffix.startsWith("\\u0041"),
+        );
+      expect(scan([row], budget)).toEqual(expected);
+      const cut = prefix.length + 4095;
+      expect(scan([row.slice(0, cut), row.slice(cut)], budget)).toEqual(expected);
+    }
+  }
+});
 
 describe("acpRuntime claude-project history LF retention boundaries", () => {
   it("counts partial UTF-8 lines across split pairs, deferred CR and LF without counting a completed row", () => {

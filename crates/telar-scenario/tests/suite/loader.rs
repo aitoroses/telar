@@ -1,9 +1,10 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use std::{ptr, sync::Barrier, thread};
     use telar_scenario::loader::{
-        LoadedScenario, ScenarioInput, SpecAdmissionCache, load_scenario_from_str,
-        load_scenario_from_value_cached,
+        LoadedScenario, ScenarioInput, SpecAdmissionCache, load_pack_scenario,
+        load_scenario_from_str, load_scenario_from_value_cached,
     };
 
     const SPEC: &str = include_str!("../../../../docs/design/examples/t2-gated-check.spec.json");
@@ -199,6 +200,57 @@ mod tests {
     }
 
     #[test]
+    fn pack_uses_the_admitted_installation_and_validates_each_scenario() {
+        let config = json!({"name":"example"});
+        let mut original = gated();
+        original["config"] = config.clone();
+        let admitted = load(&original.to_string());
+        let load_pack = |value: &Value| {
+            load_pack_scenario(value.as_object().unwrap().clone(), &admitted.spec, &config)
+        };
+        let mut pack = original.clone();
+        pack["spec"] = json!("foreign.spec.json");
+        pack["config"] = json!({"name":"foreign"});
+        let loaded = load_pack(&pack).unwrap();
+        assert!(ptr::eq(
+            admitted.spec.cases().protocols(),
+            loaded.spec.cases().protocols()
+        ));
+        assert_eq!(loaded.config, admitted.config);
+        assert_eq!(loaded.steps, admitted.steps);
+        for (field, invalid) in [
+            ("title", json!(false)),
+            ("steps", json!([{"input":{"kind":"unknown"}}])),
+        ] {
+            let mut bad = original.clone();
+            bad[field] = invalid;
+            let expected = load_scenario_from_str(&bad.to_string(), None, "").unwrap_err();
+            assert_eq!(load_pack(&bad).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn concurrent_scenarios_share_one_admitted_spec() {
+        let cache = SpecAdmissionCache::new();
+        let scenario = gated();
+        let gate = Barrier::new(4);
+        let load = || {
+            gate.wait();
+            load_scenario_from_value_cached(&scenario, &cache)
+                .unwrap()
+                .spec
+        };
+        thread::scope(|scope| {
+            let workers = [scope.spawn(load), scope.spawn(load), scope.spawn(load)];
+            let spec = load();
+            for worker in workers {
+                let other = worker.join().unwrap();
+                assert!(ptr::eq(spec.cases().protocols(), other.cases().protocols()));
+            }
+        });
+    }
+
+    #[test]
     fn spec_admission_cache_deduplicates_valid_specs_and_still_refuses_invalid() {
         let cache = SpecAdmissionCache::new();
         let first_val = gated();
@@ -223,5 +275,9 @@ mod tests {
         bad_spec["spec"]["profile"] = json!("bogus");
         let errs = load_scenario_from_value_cached(&bad_spec, &cache).unwrap_err();
         assert_eq!(errs[0].path, "spec.profile");
+        assert_eq!(
+            load_scenario_from_value_cached(&bad_spec, &cache).unwrap_err(),
+            errs
+        );
     }
 }

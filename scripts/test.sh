@@ -196,9 +196,6 @@ if [ -z "$packages" ] || [[ " $packages " == *" telar-cli "* ]]; then
   load_metadata
   TELAR="$(jq -r .target_directory <<<"$metadata")/debug/telar"
   export TELAR
-  if [[ $OSTYPE == darwin* ]]; then
-    export VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-4}"
-  fi
   run_bg sdk pnpm --dir packages/telar test
   run_bg examples bash -euo pipefail -c 'examples/score/check.sh && scripts/outside.sh'
 fi
