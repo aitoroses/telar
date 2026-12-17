@@ -1,5 +1,18 @@
 # Changelog
 
+## [6.54.11](https://github.com/aitoroses/telar/compare/v6.54.10...v6.54.11) (2026-12-17)
+
+
+### Performance Improvements
+
+* avoid recounting UTF-8 bytes for every decoded conversation field ([#814](https://github.com/aitoroses/telar/issues/814)) ([fb4fa00](https://github.com/aitoroses/telar/commit/fb4fa005d6c5199c39e3c9291f2ceea4a1f69c98))
+* scan only newly arrived bytes for fragmented socket lines ([#812](https://github.com/aitoroses/telar/issues/812)) ([c8efae4](https://github.com/aitoroses/telar/commit/c8efae4abf44bb5c32b4e16ab395edfb22ff9abe))
+
+
+### Refactoring
+
+* measure cancellation grace and detach on one monotonic clock ([#815](https://github.com/aitoroses/telar/issues/815)) ([f0e6ab3](https://github.com/aitoroses/telar/commit/f0e6ab3940bd0ad342a754197d7cfaf94334b2a2))
+
 ## [6.54.10](https://github.com/aitoroses/telar/compare/v6.54.9...v6.54.10) (2026-12-17)
 
 
