@@ -13,14 +13,19 @@ set -euo pipefail
 state="$FAKE_GH_STATE"
 args=("$@")
 flag() {
-  local i
+  local i value prefix=${2:-}
   for ((i = 0; i < ${#args[@]} - 1; i++)); do
     if [ "${args[$i]}" = "$1" ]; then
-      printf '%s\n' "${args[$((i + 1))]}"
+      value="${args[$((i + 1))]}"
+      if [[ "$value" == "$prefix"* ]]; then printf '%s\n' "${value#"$prefix"}"; fi
     fi
   done
 }
-read_or() { if [ -e "$1" ]; then cat "$1"; else printf '%s\n' "$2"; fi; }
+read_value() {
+  local value
+  if [ "$#" -gt 1 ] && [ ! -e "$1" ]; then value=$2; else value=$(<"$1") || return 1; fi
+  printf '%s\n' "$value"
+}
 hook() {
   if [ -e "$state/before.$1" ]; then
     mv "$state/before.$1" "$state/ran.$1"
@@ -38,18 +43,18 @@ case "$1 $2" in
     ;;
   "pr view")
     case "$(flag --json)" in
-      headRefOid) cat "$state/head" ;;
+      headRefOid) read_value "$state/head" ;;
       headRefName,headRefOid)
-        printf '%s\t%s\n' "$(read_or "$state/branch" release-please--branches--main--components--telar)" "$(cat "$state/head")"
+        printf '%s\t%s\n' "$(read_value "$state/branch" release-please--branches--main--components--telar)" "$(<"$state/head")"
         hook after_initial_pr_view
         ;;
       headRefOid,title)
         jq -nc \
-          --arg h "$(cat "$state/head")" \
-          --arg t "$(read_or "$state/title" "chore(main): release 3.1.0")" \
+          --arg h "$(<"$state/head")" \
+          --arg t "$(read_value "$state/title" "chore(main): release 3.1.0")" \
           '{headRefOid: $h, title: $t}'
         ;;
-      mergeCommit) cat "$state/merged" ;;
+      mergeCommit) read_value "$state/merged" ;;
       *) exit 2 ;;
     esac
     ;;
@@ -59,15 +64,15 @@ case "$1 $2" in
     ;;
   "run list")
     case "$(flag --workflow)" in
-      release.yml) branch="$(flag --branch)"; read_or "$state/active.${branch//\//_}" 0 ;;
+      release.yml) branch="$(flag --branch)"; read_value "$state/active.${branch//\//_}" 0 ;;
       ci.yml)
         branch="$(flag --branch)"
         if [ "$branch" != main ]; then
           commit="$(flag --commit)"
           if [ -n "$commit" ] && [ -e "$state/runs.${branch//\//_}.$commit" ]; then
-            runs="$(cat "$state/runs.${branch//\//_}.$commit")"
+            runs="$(<"$state/runs.${branch//\//_}.$commit")"
           else
-            runs="$(read_or "$state/runs.${branch//\//_}" '[]')"
+            runs="$(read_value "$state/runs.${branch//\//_}" '[]')"
           fi
           event="$(flag --event)"
           if [ -n "$event" ]; then
@@ -77,7 +82,7 @@ case "$1 $2" in
           exit 0
         fi
         [ -z "$(flag --event)" ] || exit 2
-        read_or "$state/ci.$(flag --commit)" ""
+        read_value "$state/ci.$(flag --commit)" ""
         ;;
       *) exit 2 ;;
     esac
@@ -108,9 +113,9 @@ case "$1 $2" in
         ;;
       POST\ */statuses/*)
         sha="${4##*/}"
-        status_state="$(flag -f | sed -n 's/^state=//p')"
-        status_context="$(flag -f | sed -n 's/^context=//p')"
-        status_url="$(flag -f | sed -n 's/^target_url=//p')"
+        status_state="$(flag -f state=)"
+        status_context="$(flag -f context=)"
+        status_url="$(flag -f target_url=)"
         echo "status $sha $status_context $status_state $status_url" >>"$state/calls"
         ;;
       *) echo "fake gh: unexpected api -X call: $*" >&2; exit 2 ;;
@@ -123,7 +128,7 @@ case "$1 $2" in
         case "$query" in
           *state=closed*base=main*sort=updated*direction=desc*per_page=100*)
             if [ -e "$state/pulls.closed.json" ]; then
-              payload="$(cat "$state/pulls.closed.json")"
+              payload="$(<"$state/pulls.closed.json")"
             elif [ -e "$state/pending" ]; then
               payload="$(jq -R -s 'split("\n") | map(select(length > 0) | {merged_at: "2026-12-09T00:00:00Z", merge_commit_sha: ., labels: [{name: "autorelease: pending"}]})' "$state/pending")"
             else
@@ -132,7 +137,7 @@ case "$1 $2" in
             ;;
           *state=open*base=main*sort=updated*direction=desc*per_page=100*)
             if [ -e "$state/pulls.open.json" ]; then
-              payload="$(cat "$state/pulls.open.json")"
+              payload="$(<"$state/pulls.open.json")"
             else
               payload='[]'
             fi
@@ -149,32 +154,32 @@ case "$1 $2" in
         ;;
       api\ */git/refs)
         hook create
-        ref="$(flag -f | sed -n 's/^ref=//p')"
+        ref="$(flag -f ref=)"
         if grep -qxF "$ref" "$state/refs"; then
           echo "Reference already exists" >&2
           exit 1
         fi
-        echo "create $ref $(flag -f | sed -n 's/^sha=//p')" >>"$state/calls"
+        echo "create $ref $(flag -f sha=)" >>"$state/calls"
         echo "$ref" >>"$state/refs"
         ;;
       api\ */compare/*)
         range="${2##*/}"
         base_ref="${range%...*}"
         head_ref="${range#*...}"
-        if [ "$head_ref" = main ] && [ -e "$state/main" ]; then head_ref="$(cat "$state/main")"; fi
+        if [ "$head_ref" = main ] && [ -e "$state/main" ]; then head_ref="$(<"$state/main")"; fi
         base="$(position "$base_ref")"
         head="$(position "$head_ref")"
         if [ -z "$base" ] || [ -z "$head" ]; then exit 1; fi
         if [ "$head" -gt "$base" ]; then echo ahead; elif [ "$head" -lt "$base" ]; then echo behind; else echo identical; fi
         ;;
-      api\ */commits/main) cat "$state/main" ;;
+      api\ */commits/main) read_value "$state/main" ;;
       api\ */commits/*/status)
         sha="${2%/status}"
         sha="${sha##*/}"
-        payload="$(read_or "$state/status.$sha" '{"state":"pending","statuses":[]}')"
+        payload="$(read_value "$state/status.$sha" '{"state":"pending","statuses":[]}')"
         jq -r "$(flag --jq)" <<<"$payload"
         ;;
-      api\ */commits/*) cat "$state/parent.${2##*/}" ;;
+      api\ */commits/*) read_value "$state/parent.${2##*/}" ;;
       api\ */contents/.release-please-manifest.json\?ref=*)
         ref="${2##*?ref=}"
         if [ -e "$state/fail.manifest.$ref" ]; then exit 1; fi
@@ -183,7 +188,7 @@ case "$1 $2" in
           printf '\n'
           exit 0
         fi
-        version="$(cat "$state/manifest.$ref")"
+        version="$(<"$state/manifest.$ref")"
         printf '{"." : "%s"}\n' "$version" | base64 | tr -d '\n'
         printf '\n'
         ;;
@@ -251,10 +256,19 @@ pr_merge=6666666666666666666666666666666666666666
 merged_calls="status $pr_head pr-title success $run_url"$'\n'"merge 7 $pr_head"
 release_branch="release-please--branches--main--components--telar"
 
-calls() { cat "$state/calls"; }
-out() { sed -n "s/^$1=//p" "$sec/output"; }
+calls() {
+  local text
+  text=$(<"$state/calls") || return 1
+  if [ -n "$text" ]; then printf '%s\n' "$text"; fi
+}
+out() {
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ "$line" == "$1="* ]]; then printf '%s\n' "${line#*=}"; fi
+  done <"$sec/output"
+}
 outcome_is() {
-  [ "$(out outcome)" = "$1" ] && [ "$(out outcome | wc -l)" = 1 ] && [ "release: $(out reason)" = "$(cat "$sec/summary")" ]
+  [ "$(out outcome)" = "$1" ] && [ "$(out outcome | wc -l)" = 1 ] && [ "release: $(out reason)" = "$(<"$sec/summary")" ]
 }
 report_on() {
   EVENT="$1" RUN_HEAD="$2" OUTCOME="$(out outcome)" REASON="$(out reason)" PR_HEAD="$(out head)" "$report_step" >"$sec/report"
@@ -808,7 +822,7 @@ section_head() {
     fail "AD: merge step stopped with exit $?"
   [ "$(calls)" = "$merged_calls" ] || fail "AD: expected pr-title success then merge after race, got: $(calls)"
   [ "$(out commit)" = "$pr_merge" ] || fail "AD: expected commit=$pr_merge, got: $(cat "$sec/output")"
-  [ "$(cat "$state/main")" = "$next" ] || fail "AD: expected main to advance during merge"
+  [ "$(<"$state/main")" = "$next" ] || fail "AD: expected main to advance during merge"
   : >"$state/calls"
   : >"$sec/summary"
   MAJOR_COMPAT=true MAJOR_COMPAT_SHA="$parent" "$cut" "$pr_merge" || fail "AD: dispatch step stopped with exit $?"
