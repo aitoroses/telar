@@ -370,6 +370,8 @@ impl Peer {
     pub(super) fn read(&mut self, now: i64) -> usize {
         let mut total = 0_usize;
         let mut chunk = [0_u8; 8192];
+        #[cfg(test)]
+        let _scratch = super::conversation_allocation_test::charge_stack_scratch(chunk.len());
         while total < READ_BUDGET && !self.dead {
             let want = chunk.len().min(READ_BUDGET.saturating_sub(total));
             let Some(buf) = chunk.get_mut(..want) else {

@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use telar_core::protocol::data_map_to_value;
 use telar_core::seat::SeatId;
+use telar_js::RuntimeAllocator;
 use telar_std::host::SeatRef;
 
 const MAX_DEMAND: usize = 16;
@@ -429,7 +430,12 @@ impl NativeHistory {
         (version, installed): (u64, Installed),
     ) -> Option<&mut InstallationWorld> {
         if self.world.as_ref().is_none_or(|(v, _)| *v != version) {
-            let next = InstallationWorld::open(&installed.0, &installed.1).ok()?;
+            let next = InstallationWorld::open_with_allocator(
+                &installed.0,
+                &installed.1,
+                RuntimeAllocator::Rust,
+            )
+            .ok()?;
             self.taint_world_if_staged();
             let _ = self.stages.advance_world_gen();
             self.world = Some((version, next));

@@ -8,6 +8,7 @@ use core::fmt;
 use core::str;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use rquickjs::allocator::RustAllocator;
 use rquickjs::context::intrinsic;
 use rquickjs::function::Args;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
@@ -41,6 +42,13 @@ type PureIntrinsics = (
     intrinsic::Promise,
     intrinsic::WeakRef,
 );
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RuntimeAllocator {
+    #[default]
+    Default,
+    Rust,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -385,10 +393,35 @@ impl JsPlugin {
         Self::load_with_modules(module, &[], limits, startup_expired)
     }
 
+    pub fn load_with_allocator(
+        module: &VerifiedModule,
+        limits: Limits,
+        allocator: RuntimeAllocator,
+        startup_expired: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self, JsError> {
+        Self::load_with_modules_and_allocator(module, &[], limits, allocator, startup_expired)
+    }
+
     pub fn load_with_modules(
         module: &VerifiedModule,
         modules: &[ModuleSource],
         limits: Limits,
+        startup_expired: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self, JsError> {
+        Self::load_with_modules_and_allocator(
+            module,
+            modules,
+            limits,
+            RuntimeAllocator::Default,
+            startup_expired,
+        )
+    }
+
+    pub fn load_with_modules_and_allocator(
+        module: &VerifiedModule,
+        modules: &[ModuleSource],
+        limits: Limits,
+        allocator: RuntimeAllocator,
         startup_expired: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Self, JsError> {
         let host = JsHostPowers {
@@ -398,7 +431,13 @@ impl JsPlugin {
             network_bridge: None,
             read_bridge: None,
         };
-        Self::load_with_host(module, modules, host, limits, startup_expired)
+        Self::load_with_host_and_allocator(
+            module,
+            modules,
+            host,
+            (limits, allocator),
+            startup_expired,
+        )
     }
 
     pub fn load_with_host(
@@ -408,7 +447,23 @@ impl JsPlugin {
         limits: Limits,
         startup_expired: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Self, JsError> {
-        let runtime = new_runtime(limits)?;
+        Self::load_with_host_and_allocator(
+            module,
+            modules,
+            host,
+            (limits, RuntimeAllocator::Default),
+            startup_expired,
+        )
+    }
+
+    pub fn load_with_host_and_allocator(
+        module: &VerifiedModule,
+        modules: &[ModuleSource],
+        host: JsHostPowers,
+        (limits, allocator): (Limits, RuntimeAllocator),
+        startup_expired: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self, JsError> {
+        let runtime = new_runtime(limits, allocator)?;
         if !modules.is_empty() {
             let map: BTreeMap<String, String> = modules
                 .iter()
@@ -656,8 +711,12 @@ fn init_plugin_contexts(
     })
 }
 
-fn new_runtime(limits: Limits) -> Result<Runtime, JsError> {
-    let runtime = Runtime::new().map_err(|error| runtime_error(&error))?;
+fn new_runtime(limits: Limits, allocator: RuntimeAllocator) -> Result<Runtime, JsError> {
+    let runtime = match allocator {
+        RuntimeAllocator::Default => Runtime::new(),
+        RuntimeAllocator::Rust => Runtime::new_with_alloc(RustAllocator),
+    }
+    .map_err(|error| runtime_error(&error))?;
     runtime.set_memory_limit(limits.memory_bytes);
     runtime.set_max_stack_size(limits.max_stack_bytes);
     Ok(runtime)

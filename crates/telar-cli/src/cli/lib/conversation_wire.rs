@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
 use telar_core::world::Clock;
-use telar_js::{JsPlugin, Limits, VerifiedModule};
+use telar_js::{JsPlugin, Limits, RuntimeAllocator, VerifiedModule};
 
 pub(super) const MAX_LINE: usize = 1_048_576;
 const CALL_BYTES: usize = size_of::<u64>() + size_of::<i32>();
@@ -237,8 +237,14 @@ impl Decoder {
         let module = VerifiedModule::from_bytes(entry.as_bytes(), &hash)
             .map_err(|e| unavailable(e.to_string()))?;
         let modules = sdk_js_modules().map_err(unavailable)?;
-        let plugin = JsPlugin::load_with_modules(&module, modules, Limits::standard(), || false)
-            .map_err(|e| unavailable(e.to_string()))?;
+        let plugin = JsPlugin::load_with_modules_and_allocator(
+            &module,
+            modules,
+            Limits::standard(),
+            RuntimeAllocator::Rust,
+            || false,
+        )
+        .map_err(|e| unavailable(e.to_string()))?;
         Ok(Self {
             plugin,
             next_id: 0,

@@ -776,10 +776,11 @@ type WorldTransport = (JsTransport, Option<Arc<super::js_transport::JsPool>>);
 fn acquire_world_transport(
     config: &HostConfig,
     bridges: HostBridges,
+    allocator: telar_js::RuntimeAllocator,
 ) -> Result<WorldTransport, String> {
     if let Some(pool) = &config.js_pool {
         let transport = pool
-            .acquire_powers(bridges, CallDeadline::default_call())
+            .acquire_powers_with_allocator(bridges, CallDeadline::default_call(), allocator)
             .map_err(|e| format!("RUNNER_ERROR: {e}"))?;
         return Ok((transport, Some(Arc::clone(pool))));
     }
@@ -790,13 +791,26 @@ fn acquire_world_transport(
             "RUNNER_ERROR: no installation module found to fill runner points",
         ));
     };
-    let transport = JsTransport::open_with_powers(&module, bridges, CallDeadline::default_call())
-        .map_err(|e| format!("RUNNER_ERROR: {e}"))?;
+    let transport = JsTransport::open_with_powers_and_allocator(
+        &module,
+        bridges,
+        CallDeadline::default_call(),
+        allocator,
+    )
+    .map_err(|e| format!("RUNNER_ERROR: {e}"))?;
     Ok((transport, None))
 }
 
 impl InstallationWorld {
     pub(super) fn open(config: &HostConfig, home: &InstallationHome) -> Result<Self, String> {
+        Self::open_with_allocator(config, home, telar_js::RuntimeAllocator::Default)
+    }
+
+    pub(super) fn open_with_allocator(
+        config: &HostConfig,
+        home: &InstallationHome,
+        allocator: telar_js::RuntimeAllocator,
+    ) -> Result<Self, String> {
         let granted = home.state_dir.join(GRANTED_ROOTS_DIR);
         create_granted_roots(config, &granted)?;
         let roots = WorldRoots {
@@ -819,7 +833,7 @@ impl InstallationWorld {
             network: Some(dyn_network(Arc::clone(&network_bridge))),
             read: Some(dyn_read(Arc::clone(&reader))),
         };
-        let (transport, pool) = acquire_world_transport(config, bridges)?;
+        let (transport, pool) = acquire_world_transport(config, bridges, allocator)?;
         let reader = declares_read(transport.declaration()).then_some(reader);
         Ok(Self {
             transport: Some(transport),

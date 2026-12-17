@@ -14,7 +14,10 @@ mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
     use serde_json::{Value, json};
     use std::fs;
+    use std::io::{self, Write};
     use std::sync::Arc;
+    use telar_core::protocol::{Sha256Hex, sha256_bytes_hex};
+    use telar_js::{JsPlugin, Limits, RuntimeAllocator, VerifiedModule};
 
     const SIMULTANEOUS_CEILING_BYTES: usize = 1_400_000;
 
@@ -760,22 +763,48 @@ mod tests {
         );
     }
 
-    fn assert_clean_ack_overrun(clean: &AckTrace) {
+    fn log_ack_trace(label: &str, t: &AckTrace) {
+        let released = t.peak_bytes.saturating_sub(t.final_bytes);
+        drop(writeln!(
+            io::stderr(),
+            "o2_f4[{label}] baseline={} after_register={} pre_lf_buffered={} pre_lf_bytes={} post_accept={} post_live={} peak={} peak_phase={} released={} residual={} between_turns_max={} js_between_turns_max_delta={}",
+            t.baseline_bytes,
+            t.after_register_bytes,
+            t.pre_lf_buffered,
+            t.pre_lf_bytes,
+            t.post_accept_bytes,
+            t.post_live_bytes,
+            t.peak_bytes,
+            t.peak_phase,
+            released,
+            t.final_bytes,
+            t.between_turns_max,
+            t.js_between_turns_max_delta,
+        ));
+    }
+
+    fn assert_clean_ack_ceiling(clean: &AckTrace) {
+        log_ack_trace("clean", clean);
         assert_eq!(clean.baseline_bytes, 0);
         assert!(clean.after_register_bytes >= 400_000);
-        assert!(clean.pre_lf_buffered > 1_040_000);
-        assert!(clean.pre_lf_bytes > SIMULTANEOUS_CEILING_BYTES);
-        assert!(clean.peak_bytes > SIMULTANEOUS_CEILING_BYTES);
-        assert_eq!(clean.peak_phase, "ack_lf_and_accept");
-        assert!(clean.peak_bytes > clean.between_turns_max);
+        assert!(
+            clean.peak_bytes <= SIMULTANEOUS_CEILING_BYTES,
+            "combined Rust+QuickJS peak {} > {SIMULTANEOUS_CEILING_BYTES} (phase={}, pre_lf={}, post_accept={}, released={}, residual={})",
+            clean.peak_bytes,
+            clean.peak_phase,
+            clean.pre_lf_bytes,
+            clean.post_accept_bytes,
+            clean.peak_bytes.saturating_sub(clean.final_bytes),
+            clean.final_bytes,
+        );
         assert!(clean.post_accept_bytes >= 400_000);
         assert!(clean.post_live_bytes >= 400_000);
         assert!(clean.final_bytes < 16_384);
-        assert!(clean.peak_bytes.saturating_sub(clean.final_bytes) > SIMULTANEOUS_CEILING_BYTES);
-        assert!(clean.js_between_turns_max_delta > 0);
+        assert!(clean.peak_bytes.saturating_sub(clean.final_bytes) >= 400_000);
     }
 
     fn assert_transient_copy_control(clean: &AckTrace, injected: &AckTrace, copy_bytes: usize) {
+        log_ack_trace("injected", injected);
         assert!(
             injected.seam_live_before.abs_diff(clean.seam_live_before) < 4_096,
             "seam baseline drifted: clean={} injected={}",
@@ -790,6 +819,7 @@ mod tests {
             injected.seam_live_during
         );
         assert!(injected.peak_bytes >= injected.seam_live_during);
+        assert!(injected.peak_bytes > SIMULTANEOUS_CEILING_BYTES);
         assert!(injected.peak_bytes >= clean.peak_bytes.saturating_add(300_000));
         assert!(
             injected.between_turns_max.abs_diff(clean.between_turns_max) < 4_096,
@@ -802,9 +832,15 @@ mod tests {
     }
 
     #[test]
-    fn o2_f4_continuous_ack_storage_measurement_and_transient_copy_control() {
+    fn o2_f4_combined_ack_ceiling() {
         let clean = run_ack_lifetime_trace("f4-clean", (128_000, 272_000), TransientMode::Clean);
-        assert_clean_ack_overrun(&clean);
+        assert_clean_ack_ceiling(&clean);
+    }
+
+    #[test]
+    fn o2_f4_transient_copy_control() {
+        let clean = run_ack_lifetime_trace("f4-ctrl", (128_000, 272_000), TransientMode::Clean);
+        assert_clean_ack_ceiling(&clean);
         let copy_bytes = 1_000_000_usize;
         let injected = run_ack_lifetime_trace(
             "f4-probe",
@@ -812,5 +848,84 @@ mod tests {
             TransientMode::InjectCopy(copy_bytes),
         );
         assert_transient_copy_control(&clean, &injected, copy_bytes);
+    }
+
+    fn run_js_pulse_once(
+        plugin: &mut JsPlugin,
+        rust_live_bytes: usize,
+        pulse: usize,
+    ) -> (usize, usize, usize) {
+        let req = format!(r#"{{"type":"call","id":"q","point":"p","args":{{"pulse":{pulse}}}}}"#);
+        let mut post_call = 0_usize;
+        let report = allocation_counter::measure_storage(|| {
+            let held = vec![0x33_u8; rust_live_bytes];
+            allocation_counter::identify_payload_slice(&held);
+            black_box(&held);
+            let out = plugin.call_line(&req, || false).unwrap();
+            black_box(&out);
+            drop(out);
+            plugin.run_gc();
+            post_call = allocation_counter::current_snapshot().total();
+            drop(held);
+        });
+        (
+            report.peak.total.total(),
+            post_call,
+            report.final_snapshot.total(),
+        )
+    }
+
+    #[test]
+    fn rust_allocator_js_pulse_reaches_combined_ledger() {
+        let src = r#"export const declare = { type: "declare", v: 1, name: "pulse", fills: [] };
+export function call(frame) {
+  if (frame.args.pulse > 0) {
+    const buf = new Uint8Array(frame.args.pulse);
+    buf[0] = 7;
+    buf[buf.length - 1] = 9;
+    return { type: "answer", id: frame.id, value: buf[0] + buf[buf.length - 1] };
+  }
+  return { type: "answer", id: frame.id, value: 0 };
+}"#;
+        let hash = Sha256Hex::new(sha256_bytes_hex(src.as_bytes())).unwrap();
+        let module = VerifiedModule::from_bytes(src.as_bytes(), &hash).unwrap();
+        let mut plugin = JsPlugin::load_with_allocator(
+            &module,
+            Limits::standard(),
+            RuntimeAllocator::Rust,
+            || false,
+        )
+        .unwrap();
+        drop(
+            plugin
+                .call_line(
+                    r#"{"type":"call","id":"w","point":"p","args":{"pulse":0}}"#,
+                    || false,
+                )
+                .unwrap(),
+        );
+        plugin.run_gc();
+
+        let (rust_live_bytes, js_pulse_bytes) = (250_000_usize, 600_000_usize);
+        let (clean_peak, clean_post, clean_final) =
+            run_js_pulse_once(&mut plugin, rust_live_bytes, 0);
+        let (pulse_peak, pulse_post, pulse_final) =
+            run_js_pulse_once(&mut plugin, rust_live_bytes, js_pulse_bytes);
+        assert!(
+            pulse_peak >= rust_live_bytes.saturating_add(js_pulse_bytes),
+            "JS pulse missed overlap with live Rust bytes: pulse_peak={pulse_peak} clean_peak={clean_peak}"
+        );
+        assert!(
+            pulse_peak >= clean_peak.saturating_add(js_pulse_bytes.saturating_sub(32_768)),
+            "JS pulse delta too small: pulse_peak={pulse_peak} clean_peak={clean_peak}"
+        );
+        assert!(
+            pulse_post.abs_diff(clean_post) < 4_096,
+            "post-call live bytes drifted: clean_post={clean_post} pulse_post={pulse_post}"
+        );
+        assert!(
+            pulse_final.abs_diff(clean_final) < 4_096,
+            "final live bytes drifted: clean_final={clean_final} pulse_final={pulse_final}"
+        );
     }
 }

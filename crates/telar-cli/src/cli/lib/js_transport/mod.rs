@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use telar_core::protocol::RosterSpec;
 use telar_js::plugin::{
     JsError, JsFilesBridge, JsHostPowers, JsNetworkBridge, JsPlugin, JsProcessBridge, JsReadBridge,
-    Limits, VerifiedModule,
+    Limits, RuntimeAllocator, VerifiedModule,
 };
 use telar_powers::process::{CallDeadline, ProcessError};
 use telar_scenario::loader::{NetworkStub, ProcessStub};
@@ -133,6 +133,7 @@ pub(super) struct JsTransport {
     reuses: u32,
     tainted: bool,
     last_wire_bytes: (usize, usize),
+    allocator: RuntimeAllocator,
 }
 
 #[cfg(test)]
@@ -184,6 +185,15 @@ impl JsTransport {
         bridges: HostBridges,
         deadline: CallDeadline,
     ) -> Result<Self, PluginError> {
+        Self::open_with_powers_and_allocator(module, bridges, deadline, RuntimeAllocator::Default)
+    }
+
+    pub(super) fn open_with_powers_and_allocator(
+        module: &VerifiedModule,
+        bridges: HostBridges,
+        deadline: CallDeadline,
+        allocator: RuntimeAllocator,
+    ) -> Result<Self, PluginError> {
         let startup_error = |err| {
             js_error(&err, deadline, |message| PluginError::BadDeclare {
                 message,
@@ -201,11 +211,14 @@ impl JsTransport {
             network_bridge: bridges.network,
             read_bridge: bridges.read,
         };
-        let mut plugin =
-            JsPlugin::load_with_host(module, sdk, host, Limits::standard(), move || {
-                deadline.is_expired()
-            })
-            .map_err(startup_error)?;
+        let mut plugin = JsPlugin::load_with_host_and_allocator(
+            module,
+            sdk,
+            host,
+            (Limits::standard(), allocator),
+            move || deadline.is_expired(),
+        )
+        .map_err(startup_error)?;
         let declaration = decode_wire_frame(&plugin.declare_line().map_err(startup_error)?)?;
         #[cfg(test)]
         plugin
@@ -227,6 +240,7 @@ impl JsTransport {
             reuses: 0,
             tainted: false,
             last_wire_bytes: (0, 0),
+            allocator,
         })
     }
 
@@ -608,19 +622,37 @@ impl JsPool {
         bridges: HostBridges,
         deadline: CallDeadline,
     ) -> Result<JsTransport, PluginError> {
-        let cached = self
-            .idle
-            .lock()
-            .map_err(|err| PluginError::BadDeclare {
-                message: err.to_string(),
-            })?
-            .pop();
+        self.acquire_powers_with_allocator(bridges, deadline, RuntimeAllocator::Default)
+    }
+
+    pub(super) fn acquire_powers_with_allocator(
+        &self,
+        bridges: HostBridges,
+        deadline: CallDeadline,
+        allocator: RuntimeAllocator,
+    ) -> Result<JsTransport, PluginError> {
+        let mut idle = self.idle.lock().map_err(|err| PluginError::BadDeclare {
+            message: err.to_string(),
+        })?;
+        let cached = match allocator {
+            RuntimeAllocator::Default => idle.pop(),
+            RuntimeAllocator::Rust => idle
+                .iter()
+                .rposition(|t| t.allocator == RuntimeAllocator::Rust)
+                .map(|idx| idle.remove(idx)),
+        };
+        drop(idle);
         match cached {
             Some(mut transport) => {
                 transport.rebind_powers(bridges)?;
                 Ok(transport)
             }
-            None => JsTransport::open_with_powers(&self.module, bridges, deadline),
+            None => JsTransport::open_with_powers_and_allocator(
+                &self.module,
+                bridges,
+                deadline,
+                allocator,
+            ),
         }
     }
 
