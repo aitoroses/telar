@@ -811,6 +811,9 @@ pub(super) fn recover_dispatched_turn(
         ctx.turns.settle_recovery(seat);
     }
     host_lease::release(ctx.home, seat, &mut state)?;
+    if !ctx.turns.contains(seat) {
+        ConversationRequests::for_home(ctx.home).requeue_prepared(seat)?;
+    }
     if ctx.profiles.is_empty() || ctx.conversation.1 == Dispatch::ReconcileOnly {
         return Ok(
             if ConversationRequests::for_home(ctx.home).reserved(seat)? {

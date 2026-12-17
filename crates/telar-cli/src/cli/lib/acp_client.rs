@@ -49,7 +49,9 @@ pub(super) trait AcpTurnHooks {
     fn expected_session(&self) -> Option<&str> {
         None
     }
-    fn on_prompt_dispatch(&mut self) {}
+    fn on_prompt_dispatch(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     fn cancel_requested(&self) -> bool;
     fn on_cancel_sent(&mut self) {}
     fn take_open(&mut self) -> Option<OpenAdapter> {
@@ -444,7 +446,7 @@ fn prompt_acp(
         text: &mut st.text,
         hooks,
     };
-    w.hooks.on_prompt_dispatch();
+    w.hooks.on_prompt_dispatch().map_err(AcpFailure::msg)?;
     rpc(&mut open.process, (id, "session/prompt", &pq), &mut w)
 }
 

@@ -121,6 +121,35 @@ pub(super) struct RequestRowInfo {
     pub(super) echo: Option<EchoInterval>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SubmitLink {
+    pub(super) launch: String,
+    pub(super) work: String,
+    pub(super) ordinal: u64,
+    pub(super) profile: String,
+    pub(super) session: String,
+}
+
+impl SubmitLink {
+    pub(super) fn new(
+        (launch, work, ordinal): (&str, &str, u64),
+        (profile, session): (&str, &str),
+    ) -> Self {
+        Self {
+            launch: launch.to_owned(),
+            work: work.to_owned(),
+            ordinal,
+            profile: digest(&["telar.conversation-link/1", "profile", profile]),
+            session: digest(&["telar.conversation-link/1", "session", session]),
+        }
+    }
+
+    fn strings(&self) -> [&str; 4] {
+        [&self.launch, &self.work, &self.profile, &self.session]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SubmitClaim {
     pub(super) launch: String,
@@ -132,10 +161,18 @@ enum State {
     Pending {
         text: String,
     },
+    Prepared {
+        text: String,
+        link: SubmitLink,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        witness: Option<EchoWitness>,
+    },
     Executing {
         launch: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         witness: Option<EchoWitness>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<SubmitLink>,
     },
     Settled {
         launch: String,
@@ -223,6 +260,12 @@ impl State {
     fn links(&self) -> Vec<&str> {
         match self {
             Self::Pending { .. } | Self::Refused { .. } | Self::Refusing { .. } => Vec::new(),
+            Self::Prepared { link, .. } => link.strings().to_vec(),
+            Self::Executing {
+                launch,
+                link: Some(link),
+                ..
+            } => [vec![launch.as_str()], link.strings().to_vec()].concat(),
             Self::Executing { launch, .. } | Self::Indeterminate { launch } => vec![launch],
             Self::Settled { launch, work, .. } => vec![launch, work],
         }
@@ -230,7 +273,10 @@ impl State {
 
     fn check_extra(&self) -> Result<(), String> {
         match self {
-            Self::Executing {
+            Self::Prepared {
+                witness: Some(w), ..
+            }
+            | Self::Executing {
                 witness: Some(w), ..
             } => check_witness(w),
             Self::Settled { outcome, echo, .. } => {
@@ -245,6 +291,7 @@ impl State {
                 Ok(())
             }
             Self::Pending { .. }
+            | Self::Prepared { witness: None, .. }
             | Self::Executing { witness: None, .. }
             | Self::Refused { .. }
             | Self::Refusing { .. }
@@ -261,7 +308,10 @@ impl Row {
     const fn active(&self) -> bool {
         matches!(
             self.state,
-            State::Pending { .. } | State::Executing { .. } | State::Indeterminate { .. }
+            State::Pending { .. }
+                | State::Prepared { .. }
+                | State::Executing { .. }
+                | State::Indeterminate { .. }
         )
     }
 
@@ -269,6 +319,7 @@ impl Row {
         match self.state {
             State::Refusing { reason } => Some(reason),
             State::Pending { .. }
+            | State::Prepared { .. }
             | State::Executing { .. }
             | State::Settled { .. }
             | State::Refused { .. }
@@ -293,7 +344,7 @@ impl Row {
 
     fn receipt(&self) -> Option<Receipt> {
         match &self.state {
-            State::Pending { .. } => Some(Receipt::Pending),
+            State::Pending { .. } | State::Prepared { .. } => Some(Receipt::Pending),
             State::Executing { .. } => Some(Receipt::Executing),
             State::Settled { work, .. } => Some(Receipt::Settled { work: work.clone() }),
             State::Refused { reason } => Some(Receipt::Refused(*reason)),
@@ -335,7 +386,7 @@ impl Journal {
             return Err(String::from("it names an invalid request"));
         }
         row.state.check_extra()?;
-        let State::Pending { text } = &row.state else {
+        let (State::Pending { text } | State::Prepared { text, .. }) = &row.state else {
             return Ok(());
         };
         let sealed = fingerprint(&self.binding(row), &row.id, &row.target, text);
@@ -599,6 +650,7 @@ impl ConversationRequests {
         let next = State::Executing {
             launch: launch.to_owned(),
             witness: None,
+            link: None,
         };
         self.step(&candidate.binding, &candidate.id, next, |row| {
             let State::Pending { text } = &row.state else {
@@ -647,11 +699,11 @@ impl ConversationRequests {
     pub(super) fn claim_pending(
         &self,
         candidate: &Candidate,
-        (launch, work_budget): (&str, &str),
+        link: SubmitLink,
         witness: Option<EchoWitness>,
     ) -> Result<Option<SubmitClaim>, String> {
         self.admissible(&candidate.binding, &candidate.id)?;
-        if !bounded(launch) || !bounded(work_budget) {
+        if !link.strings().into_iter().all(bounded) || link.ordinal == 0 {
             return Err(String::from("REFUSED: the launch or work id is invalid"));
         }
         if let Some(w) = &witness {
@@ -673,14 +725,75 @@ impl ConversationRequests {
         if row.target != candidate.target.0 || *text != candidate.text {
             return Ok(None);
         }
-        row.state = State::Executing {
-            launch: launch.to_owned(),
+        let launch = link.launch.clone();
+        row.state = State::Prepared {
+            text: text.clone(),
+            link,
             witness,
         };
         self.store(&journal, RESERVE)?;
-        Ok(Some(SubmitClaim {
-            launch: launch.to_owned(),
-        }))
+        Ok(Some(SubmitClaim { launch }))
+    }
+
+    pub(super) fn publish_dispatch(
+        &self,
+        (binding, id, launch): (&Binding, &str, &str),
+    ) -> Result<(), String> {
+        self.admissible(binding, id)?;
+        let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
+        let mut journal = self.load(&binding.seat)?;
+        let row = journal
+            .requests
+            .iter_mut()
+            .find(|r| r.is(binding, id))
+            .ok_or_else(|| String::from("REFUSED: no such request"))?;
+        let (link, witness) = match &row.state {
+            State::Prepared {
+                link, witness: w, ..
+            } if link.launch == launch => (link.clone(), w.clone()),
+            State::Pending { .. }
+            | State::Prepared { .. }
+            | State::Executing { .. }
+            | State::Settled { .. }
+            | State::Refused { .. }
+            | State::Refusing { .. }
+            | State::Indeterminate { .. } => {
+                return Err(String::from(
+                    "REFUSED: the request is not prepared for this launch",
+                ));
+            }
+        };
+        row.state = State::Executing {
+            launch: link.launch.clone(),
+            witness,
+            link: Some(link),
+        };
+        let Err(err) = self.store(&journal, 0) else {
+            return Ok(());
+        };
+        let published = self.load(&binding.seat).is_ok_and(|j| {
+            j.requests.iter().any(|r| {
+                r.is(binding, id)
+                    && matches!(&r.state, State::Executing { launch: l, link: Some(_), .. } if l == launch)
+            })
+        });
+        if published { Ok(()) } else { Err(err) }
+    }
+
+    pub(super) fn requeue_prepared(&self, seat: &str) -> Result<bool, String> {
+        let _guard = self.guard(seat)?;
+        let mut journal = self.load(seat)?;
+        let mut moved = false;
+        for row in &mut journal.requests {
+            if let State::Prepared { text, .. } = &row.state {
+                row.state = State::Pending { text: text.clone() };
+                moved = true;
+            }
+        }
+        if moved {
+            self.store(&journal, 0)?;
+        }
+        Ok(moved)
     }
 
     pub(super) fn resolve_settled(
@@ -712,6 +825,7 @@ impl ConversationRequests {
             State::Executing { launch: l, .. } | State::Indeterminate { launch: l }
                 if l == launch => {}
             State::Pending { .. }
+            | State::Prepared { .. }
             | State::Executing { .. }
             | State::Settled { .. }
             | State::Refused { .. }
@@ -770,7 +884,9 @@ impl ConversationRequests {
         match &row.state {
             State::Refused { reason: r } if *r == reason => return Ok(false),
             State::Executing { launch: l, .. } if l == launch => {}
+            State::Prepared { link, .. } if link.launch == launch => {}
             State::Pending { .. }
+            | State::Prepared { .. }
             | State::Executing { .. }
             | State::Settled { .. }
             | State::Refused { .. }
@@ -801,7 +917,10 @@ impl ConversationRequests {
                     State::Settled {
                         launch: l, work: w, ..
                     } => l == launch && w == work,
-                    State::Pending { .. } | State::Refused { .. } | State::Refusing { .. } => false,
+                    State::Pending { .. }
+                    | State::Prepared { .. }
+                    | State::Refused { .. }
+                    | State::Refusing { .. } => false,
                 }
         }))
     }
@@ -823,8 +942,10 @@ impl ConversationRequests {
                 State::Executing {
                     launch: l,
                     witness: Some(w),
+                    ..
                 } if l == launch => Some(w.clone()),
                 State::Pending { .. }
+                | State::Prepared { .. }
                 | State::Executing { .. }
                 | State::Settled { .. }
                 | State::Refused { .. }
@@ -857,6 +978,7 @@ impl ConversationRequests {
                 echo.clone(),
             ),
             State::Pending { .. }
+            | State::Prepared { .. }
             | State::Executing { .. }
             | State::Refused { .. }
             | State::Refusing { .. }

@@ -410,6 +410,7 @@ pub(super) fn reopen_live_seat(
         live: true,
         guard: None,
         expected_session: Some(sref.clone()),
+        dispatch: None,
     };
     let launch = (pv, req, deadline, Some(sref), None);
     ctx.turns.start_open(ctx.seat.clone(), worker, launch)?;

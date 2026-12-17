@@ -233,6 +233,12 @@ for raw in sys.stdin:
     elif m == "session/load":
         s = peek_script()
         sid = s.get("loadSessionId", params.get("sessionId", sid))
+        lready, lrel = s.get("loadReadyFile"), s.get("loadReleaseFifo")
+        if lready and lrel and not os.path.exists(lready):
+            with open(lready, "w", encoding="utf-8") as w:
+                w.write("go\n")
+            with open(lrel, "rb") as r:
+                r.read(3)
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "models": {"currentModelId": "model-a"}}})
     elif m == "session/prompt":
         s = next_script()

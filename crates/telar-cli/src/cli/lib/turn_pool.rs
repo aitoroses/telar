@@ -4,6 +4,7 @@ use super::acp_client::{AcpRunOut, AcpTurnHooks, OpenAdapter};
 use super::config::{ProfileConfig, SeatingConfig};
 use super::conversation_auth::Binding;
 use super::conversation_echo::EchoWitness;
+use super::conversation_requests::ConversationRequests;
 #[cfg(test)]
 use super::crash_seam_test::crash_seam::drive_with_crash_plan as drive_runtime_turn;
 use super::home::InstallationHome;
@@ -52,6 +53,7 @@ pub(super) struct WorkerTurn {
     pub live: bool,
     pub guard: Option<TurnGuard>,
     pub expected_session: Option<String>,
+    pub dispatch: Option<(Binding, String, String)>,
 }
 
 pub(super) struct SubmitMeta {
@@ -766,8 +768,16 @@ impl AcpTurnHooks for WorkerHooks {
         self.turn.expected_session.as_deref()
     }
 
-    fn on_prompt_dispatch(&mut self) {
+    fn on_prompt_dispatch(&mut self) -> Result<(), String> {
+        if let Some((binding, id, launch)) = &self.turn.dispatch {
+            let journal = ConversationRequests::for_home(&self.turn.home);
+            if let Err(e) = journal.publish_dispatch((binding, id, launch)) {
+                self.refused = Some(e.clone());
+                return Err(e);
+            }
+        }
         self.prompt_dispatched = true;
+        Ok(())
     }
 
     fn cancel_requested(&self) -> bool {
