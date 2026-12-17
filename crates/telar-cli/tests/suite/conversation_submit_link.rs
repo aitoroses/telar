@@ -1,3 +1,4 @@
+use crate::acp_runtime::tests::read_acp_log;
 use crate::attach::tests::mkfifo;
 use crate::conversation_submit_support::support::{
     Mode, SEAT, SESSION, SubmitRig, assert_usd_close, binding, make_idle_seat, unit_usage,
@@ -128,7 +129,7 @@ fn check_orphaned_send_conflicts(mode: Mode) {
         &rig.acp_log,
         &json!([
             { "sessionId": SESSION, "usage": unit_usage() },
-            { "sessionId": SESSION, "usage": unit_usage(), "readyFile": ready, "releaseFifo": rel },
+            { "sessionId": SESSION, "usage": unit_usage(), "readyFile": ready, "releaseFifo": rel, "watchCancel": true },
             { "sessionId": SESSION, "usage": unit_usage() },
         ]),
     );
@@ -173,11 +174,21 @@ fn gated_prompt_rig(tag: &str, mode: Mode) -> (SubmitRig, PathBuf, PathBuf) {
         &rig.acp_log,
         &json!([
             { "sessionId": SESSION, "usage": unit_usage() },
-            { "sessionId": SESSION, "usage": unit_usage(), "readyFile": ready, "releaseFifo": rel },
+            { "sessionId": SESSION, "usage": unit_usage(), "readyFile": ready, "releaseFifo": rel, "watchCancel": true },
             { "sessionId": SESSION, "usage": unit_usage() },
         ]),
     );
     (rig, ready, rel)
+}
+
+fn wait_for_cancel(rig: &mut SubmitRig) {
+    let log = rig.acp_log.clone();
+    let seen = move || {
+        read_acp_log(&log)
+            .iter()
+            .any(|e| e["method"] == "session/cancel")
+    };
+    assert!(rig.host().wait_for_turn_until(seen) || rig.method_count("session/cancel") == 1);
 }
 
 fn interrupt(rig: &mut SubmitRig, id: &str, attempt: &str) -> Result<Receipt, String> {
@@ -195,6 +206,7 @@ fn check_interrupt_observed_attempt(mode: Mode) {
     let attempt = rig.host().running_attempt(SEAT).unwrap();
     assert_eq!(attempt.len(), 64);
     assert_eq!(interrupt(&mut rig, "i-1", &attempt), Ok(Receipt::Executing));
+    wait_for_cancel(&mut rig);
     assert_eq!(interrupt(&mut rig, "i-1", &attempt), Ok(Receipt::Executing));
     assert_eq!(
         interrupt(&mut rig, "i-2", &attempt),
@@ -262,5 +274,62 @@ fn check_interrupt_stale(mode: Mode) {
 fn interrupt_stale_and_duplicate_touch_nothing() {
     for mode in Mode::ALL {
         check_interrupt_stale(mode);
+    }
+}
+
+fn check_interrupt_wake_with_queued_submit(mode: Mode) {
+    let mut rig = make_idle_seat("submit-int-wake", mode, vec![]);
+    let (ready, rel) = (
+        rig.w.dir.join("wake-ready.flag"),
+        rig.w.dir.join("wake-rel.fifo"),
+    );
+    mkfifo(&rel);
+    let _acp = write_submit_acp(
+        &rig.w,
+        "a",
+        &rig.acp_log,
+        &json!([
+            { "sessionId": SESSION, "usage": unit_usage() },
+            { "sessionId": SESSION, "usage": unit_usage(), "readyFile": ready, "releaseFifo": rel, "watchCancel": true },
+            { "sessionId": SESSION, "usage": unit_usage() },
+        ]),
+    );
+    rig.send_message_to_reviewer("background message");
+    rig.open_async();
+    drop(rig.pass());
+    wait_for_prompt_ready(&mut rig, &ready);
+    assert_eq!(
+        rig.submit("r-queued", "queued behind"),
+        Ok(Receipt::Pending)
+    );
+    let attempt = rig.host().running_attempt(SEAT).unwrap();
+    assert_eq!(
+        interrupt(&mut rig, "i-wake", &attempt),
+        Ok(Receipt::Executing)
+    );
+    wait_for_cancel(&mut rig);
+    assert_eq!(rig.journal_receipt("r-queued"), Some(Receipt::Pending));
+    fs::write(&rel, "go\n").unwrap();
+    assert!(rig.host().wait_for_finished_turn());
+    drop(rig.pass());
+    assert_eq!(rig.method_count("session/cancel"), 1);
+    assert_eq!(rig.works().len(), 2);
+    assert!(matches!(
+        rig.journal_receipt("i-wake"),
+        Some(Receipt::Settled { .. })
+    ));
+    rig.open_joined();
+    drop(rig.pass());
+    assert!(matches!(
+        rig.journal_receipt("r-queued"),
+        Some(Receipt::Settled { .. })
+    ));
+    assert_eq!(rig.method_count("session/cancel"), 1);
+}
+
+#[test]
+fn interrupt_wake_keeps_queued_submit() {
+    for mode in Mode::ALL {
+        check_interrupt_wake_with_queued_submit(mode);
     }
 }

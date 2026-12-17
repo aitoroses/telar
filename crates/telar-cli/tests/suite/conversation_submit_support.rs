@@ -142,6 +142,28 @@ def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
 
+def wait_release_watching(rel):
+    import select
+    fd = os.open(rel, os.O_RDONLY | os.O_NONBLOCK)
+    keep = os.open(rel, os.O_WRONLY | os.O_NONBLOCK)
+    while True:
+        ready, _, _ = select.select([fd, 0], [], [])
+        if 0 in ready:
+            chunk = os.read(0, 65536).decode("utf-8")
+            for line in chunk.splitlines():
+                if line.strip():
+                    msg = json.loads(line)
+                    log({"method": msg.get("method"), "params": msg.get("params", {})})
+        if fd in ready:
+            try:
+                if os.read(fd, 3):
+                    break
+            except BlockingIOError:
+                pass
+    os.close(keep)
+    os.close(fd)
+
+
 def base36(n):
     if n == 0:
         return "0"
@@ -253,8 +275,11 @@ for raw in sys.stdin:
                 w.write("go\n")
                 w.flush()
             os.replace(tmp, ready)
-            with open(rel, "rb") as r:
-                r.read(3)
+            if s.get("watchCancel"):
+                wait_release_watching(rel)
+            else:
+                with open(rel, "rb") as r:
+                    r.read(3)
         if s.get("answerCase"):
             ans = cfg["answerFile"]
             with open(ans, "w", encoding="utf-8") as af:
