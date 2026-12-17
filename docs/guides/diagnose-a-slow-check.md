@@ -73,6 +73,36 @@ Pick the smallest unit whose inputs stay constant. Three examples show where to 
   counts bytes on append. After transfer, reduction can release individual blocks.
   Compare retained bytes at each boundary as well as the final history.
 
+### When the Linux release spends seconds in the kernel
+
+Compare the same installation with two release builds for the same target.
+On Linux, run `/usr/bin/time -v /absolute/path/to/telar test` from the
+installation directory. Repeat with `explore --depth 2`. Check system CPU
+time, voluntary context switches and peak resident memory alongside wall time.
+More workers can make contention worse.
+
+The [CLI](../../crates/telar-cli/src/main.rs) uses mimalloc for Rust.
+Native code such as QuickJS also calls C allocation functions. The
+[static musl build](../../crates/telar-cli/Cargo.toml) routes both through
+mimalloc to avoid contention between workers. A GNU build on the same
+host exercises a different allocator path. Compare peak memory too, since
+the allocator can keep more pages resident.
+
+Keep QuickJS memory accounting enabled. Run the
+[streaming pack test](../../crates/telar-cli/tests/suite/test_cli.rs) with
+the release target on a matching runner. The oversized single reply must
+still fail and the streamed pack must still pass. For example, on x86-64
+Linux with the musl target and compiler installed, run the following from
+the repository root after the [Cargo output check](../../AGENTS.md#cargo-output).
+Look for `override` in the feature list and one passing test.
+
+```sh
+target=x86_64-unknown-linux-musl
+cargo tree --locked -p telar-cli --target "$target" -e features -i mimalloc
+cargo test --locked --release -p telar-cli --target "$target" --test suite \
+  test_cli::tests::streaming_pack_above_quickjs_limit_passes_telar_test -- --exact
+```
+
 ## Complete result
 
 Include the selected plan, commits, exact command, cache state, worker limits,

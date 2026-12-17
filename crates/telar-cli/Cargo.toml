@@ -37,6 +37,9 @@ tsrs_compiler.workspace = true
 tsrs_core.workspace = true
 tsrs_vfs.workspace = true
 
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+mimalloc = { workspace = true, features = ["override"] }
+
 [dev-dependencies]
 assert_cmd.workspace = true
 hmac.workspace = true
