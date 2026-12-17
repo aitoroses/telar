@@ -204,6 +204,43 @@ it("charges complete UTF-8 characters and produces the same digest across every 
   }
 });
 
+it("matches single-unit scanning for long runs, escaped delimiters and incomplete escapes", () => {
+  const session = "α漢🙂";
+  const prefix = JSON.stringify({
+    type: "user",
+    uuid: "字".repeat(512),
+    sessionId: session,
+    cwd: CWD,
+    message: { role: "user", content: "" },
+  }).slice(0, -3);
+  const escapes = String.raw`\n\b\f\r\t\"\\`.repeat(300);
+  const scan = (chunks: Iterable<string>, remaining: number) => {
+    const scanner = new LineScanner(session, CWD, 7);
+    const allowance = { remaining, used: 0 };
+    let accepted = true;
+    for (const piece of chunks) {
+      if (!scanner.feed(piece, allowance)) {
+        accepted = false;
+        break;
+      }
+    }
+    return { accepted, allowance, pos: scanner.currentBytePos(), result: scanner.finish(1) };
+  };
+  for (const suffix of ['漢é🙂"', '\\u0041\\/"', '\\x"', "\\", '\u001f"']) {
+    const row = prefix + escapes + suffix + "}}";
+    for (const budget of [7, 8, 2047, 2048, 2100, 2102, 4096]) {
+      const expected = scan(row.split(""), budget);
+      if (budget === 4096)
+        expect(expected.result !== null).toBe(
+          suffix.endsWith('🙂"') || suffix.startsWith("\\u0041"),
+        );
+      expect(scan([row], budget)).toEqual(expected);
+      const cut = prefix.length + 4095;
+      expect(scan([row.slice(0, cut), row.slice(cut)], budget)).toEqual(expected);
+    }
+  }
+});
+
 describe("acpRuntime claude-project history LF retention boundaries", () => {
   it("counts partial UTF-8 lines across split pairs, deferred CR and LF without counting a completed row", () => {
     const stageId = "line-byte-count";

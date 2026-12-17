@@ -6,6 +6,8 @@ import {
   hexVal,
   hiddenBit,
   mappedEscape,
+  plainStringEnd,
+  decodedEscapes,
   escapedLenForCp,
   feedCodePoint,
 } from "./claude-transcript-fields.js";
@@ -267,7 +269,7 @@ export class LineScanner {
           this.strPendingRawHi < 0 &&
           this.strHighSurr < 0
         ) {
-          const next = this.feedPlainString(piece, i, allow);
+          const next = this.feedStringRun(piece, i, allow);
           if (next < 0) {
             this.failed = true;
             return false;
@@ -289,65 +291,67 @@ export class LineScanner {
     }
   }
 
-  private feedPlainString(piece: string, start: number, allow: HashAllowance): number {
-    let end = start;
-    while (end < piece.length) {
-      const c = piece.charCodeAt(end);
-      if (c < 0x20 || c >= 0x80 || c === 0x22 || c === 0x5c) break;
-      end += 1;
+  private accountBody(decoded: number, escaped: number, allow: HashAllowance): void {
+    this.bodyDecoded += decoded;
+    this.bodyEscaped += escaped;
+    this.bytePos += escaped;
+    allow.remaining -= decoded;
+    allow.used += decoded;
+  }
+
+  private feedStringRun(piece: string, start: number, allow: HashAllowance): number {
+    const first = piece.charCodeAt(start);
+    if (first === 0x5c && this.strMode === StrMode.Body) {
+      const decoded = decodedEscapes(piece, start, allow.remaining);
+      const n = decoded.length;
+      if (n === 0) return start;
+      digestRange(this.bodyDigest, decoded, 0, n);
+      this.accountBody(n, 2 * n, allow);
+      return start + 2 * n;
     }
+    if (first < 0x20 || first === 0x22 || first === 0x5c) return start;
+    const width = first < 0x80 ? 1 : first < 0x800 ? 2 : 3;
+    let end = plainStringEnd(piece, start, width);
+    if (end === start) return start;
     if (this.strMode === StrMode.Body) {
-      const truncated = end - start > allow.remaining;
-      if (truncated) end = start + allow.remaining;
-      let bytes = end - start;
+      const truncated = (end - start) * width > allow.remaining;
+      if (truncated) end = start + Math.floor(allow.remaining / width);
+      let bytes = (end - start) * width;
       while (end < piece.length && bytes < allow.remaining) {
         const c = piece.charCodeAt(end);
         if (c < 0x80 || (c >= 0xd800 && c <= 0xdfff)) break;
-        const width = c < 0x800 ? 2 : 3;
-        if (bytes + width > allow.remaining) break;
-        bytes += width;
+        const extra = c < 0x800 ? 2 : 3;
+        if (bytes + extra > allow.remaining) break;
+        bytes += extra;
         end += 1;
       }
       digestRange(this.bodyDigest, piece, start, end);
-      this.bodyDecoded += bytes;
-      this.bodyEscaped += bytes;
-      this.bytePos += bytes;
-      allow.remaining -= bytes;
-      allow.used += bytes;
-      return truncated ? -1 : end;
+      this.accountBody(bytes, bytes, allow);
+      return truncated && width === 1 ? -1 : end;
     }
     const n = end - start;
-    if (n === 0) return start;
-    if (this.strMode === StrMode.Skip) {
-      this.bytePos += n;
-      return end;
-    }
+    const bytes = n * width;
     if (this.strMode === StrMode.MatchExact) {
       if (this.strTargetMatch) {
-        if (this.strTargetPos + n > this.strTarget.length) {
-          this.strTargetMatch = false;
-        } else {
-          for (let k = 0; k < n; k += 1) {
-            if (piece.charCodeAt(start + k) !== this.strTarget.charCodeAt(this.strTargetPos + k)) {
-              this.strTargetMatch = false;
-              break;
-            }
-          }
-          if (this.strTargetMatch) this.strTargetPos += n;
-        }
+        this.strTargetMatch =
+          this.strTargetPos + n <= this.strTarget.length &&
+          this.strTarget.startsWith(piece.slice(start, end), this.strTargetPos);
+        if (this.strTargetMatch) this.strTargetPos += n;
       }
-      this.bytePos += n;
-      return end;
-    }
-    if (!this.strOverflow) {
-      if (this.strBufBytes + n <= this.strBufCap) {
+    } else if (this.strMode !== StrMode.Skip && !this.strOverflow) {
+      if (this.strBufBytes + bytes <= this.strBufCap) {
         this.strBuf += piece.slice(start, end);
-        this.strBufBytes += n;
+        this.strBufBytes += bytes;
       } else {
+        if (width > 1) {
+          const fits = Math.floor((this.strBufCap - this.strBufBytes) / width);
+          this.strBuf += piece.slice(start, start + fits);
+          this.strBufBytes += fits * width;
+        }
         this.strOverflow = true;
       }
     }
-    this.bytePos += n;
+    this.bytePos += bytes;
     return end;
   }
 
