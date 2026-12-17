@@ -1,4 +1,4 @@
-use super::config_imports::parse_imports;
+use super::config_imports::{ValueExports, parse_module};
 use super::configuration::{ConfigFailure, require_named_export};
 use super::installation::{open_installation, verify_source};
 use super::refusal::cli_refusal;
@@ -52,9 +52,9 @@ fn build(args: &BuildArgs) -> Result<String, Refusal> {
     let module = read_input(&args.module)?;
     sdk_stamp(&args.module, &module)?;
     let types = read_input(&args.types)?;
-    only_sdk_imports(&args.module, &module)?;
+    let exports = only_sdk_imports(&args.module, &module)?;
     only_sdk_imports(&args.types, &types)?;
-    let name = declared_name(&args.module, &module)?;
+    let name = declared_name(&args.module, &module, &exports)?;
     check_declarations(&args.types, &types)?;
     let bundle = canonical_bundle(&name, &module, &types).map_err(write_refusal)?;
     let target = Path::new(&args.out).join(format!("{name}.telar.json"));
@@ -106,7 +106,7 @@ fn read_input(path: &str) -> Result<String, Refusal> {
         })
 }
 
-fn only_sdk_imports(path: &str, text: &str) -> Result<(), Refusal> {
+fn only_sdk_imports(path: &str, text: &str) -> Result<ValueExports, Refusal> {
     let refused = |message: String| {
         cli_refusal(
             "BUILD_IMPORT",
@@ -117,18 +117,22 @@ fn only_sdk_imports(path: &str, text: &str) -> Result<(), Refusal> {
             ),
         )
     };
-    let imports = parse_imports(path, text)
+    let info = parse_module(path, text)
         .map_err(|message| refused(message.replace("CONFIG_IMPORT: ", "")))?;
-    if let Some(item) = imports.iter().find(|item| !is_sdk_specifier(&item.source)) {
+    if let Some(item) = info
+        .imports
+        .iter()
+        .find(|item| !is_sdk_specifier(&item.source))
+    {
         return Err(refused(format!(
             "{path} imports {:?}, which is not the telar SDK",
             item.source
         )));
     }
-    Ok(())
+    Ok(info.exports)
 }
 
-fn declared_name(path: &str, text: &str) -> Result<Namespace, Refusal> {
+fn declared_name(path: &str, text: &str, exports: &ValueExports) -> Result<Namespace, Refusal> {
     let refused = |message: String| {
         cli_refusal(
             "BUILD_MODULE",
@@ -138,7 +142,7 @@ fn declared_name(path: &str, text: &str) -> Result<Namespace, Refusal> {
     };
     let module = verify_source(path, text.as_bytes()).map_err(refused)?;
     let (namespace, _) = open_installation(path, &module).map_err(refused)?;
-    require_named_export(path, text, namespace.as_str()).map_err(|failure| match failure {
+    require_named_export(path, exports, namespace.as_str()).map_err(|failure| match failure {
         ConfigFailure::Refused(refusal) => refusal,
         ConfigFailure::Failed(message) => refused(message),
     })?;

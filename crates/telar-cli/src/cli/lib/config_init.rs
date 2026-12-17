@@ -1,5 +1,6 @@
 use super::Streams;
 use super::config::{DEFAULT_DISK_BUDGET_BYTES, parse_seating};
+use super::config_imports::value_exports;
 use super::config_modules::{collect_modules, evaluate_for_check};
 use super::config_types::{add_types_paths, write_editor_types};
 use super::configuration::{ConfigFailure, admit_spec, installation_call, require_named_export};
@@ -74,7 +75,7 @@ fn init(source: &str, cwd: &Path) -> Result<Namespace, ConfigFailure> {
     let lock = candidate_lock([(source, bytes.as_slice())])?;
     let (namespace, mut transport) = open_installation(source, &module)?;
     let text = str::from_utf8(&bytes).map_err(|err| format!("{source}: {err}"))?;
-    require_named_export(source, text, namespace.as_str())?;
+    require_named_export(source, &value_exports(text), namespace.as_str())?;
     let name = serde_json::to_string(namespace.as_str()).map_err(|err| err.to_string())?;
     let specifier = serde_json::to_string(source).map_err(|err| err.to_string())?;
     let minimal = format!(

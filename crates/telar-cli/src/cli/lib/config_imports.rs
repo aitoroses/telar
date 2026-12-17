@@ -1,12 +1,13 @@
 use super::sdk::is_sdk_specifier;
 use oxc::allocator::Allocator;
 use oxc::ast::ast::{
-    BindingPattern, Declaration, ImportDeclaration, ImportDeclarationSpecifier, ModuleExportName,
-    Statement, StringLiteral,
+    Declaration, ImportDeclaration, ImportDeclarationSpecifier, ModuleExportName, Statement,
+    StringLiteral,
 };
 use oxc::parser::Parser;
 use oxc::span::SourceType;
 use relative_path::RelativePath;
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ImportRef {
@@ -19,7 +20,24 @@ struct RawImport {
     runtime: bool,
 }
 
-pub(super) fn parse_imports(path: &str, text: &str) -> Result<Vec<ImportRef>, String> {
+pub(super) type ValueExports = BTreeSet<String>;
+
+pub(super) struct ModuleInfo {
+    pub imports: Vec<ImportRef>,
+    pub exports: ValueExports,
+}
+
+pub(super) fn imported_module(path: &str, text: &str) -> Result<ModuleInfo, String> {
+    if path.starts_with("github:") {
+        return Ok(ModuleInfo {
+            imports: Vec::new(),
+            exports: value_exports(text),
+        });
+    }
+    parse_module(path, text)
+}
+
+pub(super) fn parse_module(path: &str, text: &str) -> Result<ModuleInfo, String> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, text, SourceType::ts().with_module(true)).parse();
     if let Some(err) = parsed.diagnostics.first() {
@@ -35,24 +53,23 @@ pub(super) fn parse_imports(path: &str, text: &str) -> Result<Vec<ImportRef>, St
             });
         }
     }
-    Ok(refs)
+    Ok(ModuleInfo {
+        imports: refs,
+        exports: collect_exports(&parsed.program.body),
+    })
 }
 
 pub(super) fn exports_declare(text: &str) -> bool {
-    exports_value(text, "declare")
+    value_exports(text).contains("declare")
 }
 
-pub(super) fn exports_value(text: &str, name: &str) -> bool {
+pub(super) fn value_exports(text: &str) -> ValueExports {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, text, SourceType::ts().with_module(true)).parse();
     if !parsed.diagnostics.is_empty() {
-        return false;
+        return ValueExports::new();
     }
-    parsed
-        .program
-        .body
-        .iter()
-        .any(|statement| statement_exports(statement, name))
+    collect_exports(&parsed.program.body)
 }
 
 fn statement_import(statement: &Statement<'_>) -> Result<Option<RawImport>, String> {
@@ -122,23 +139,34 @@ fn resolve_specifier(base: &str, specifier: &str) -> Result<String, String> {
     }
 }
 
-fn statement_exports(statement: &Statement<'_>, name: &str) -> bool {
-    if let Statement::ExportDeclaration(export) = statement {
-        return !export.export_kind().is_type() && declaration_binds(&export.declaration, name);
+fn collect_exports(body: &[Statement<'_>]) -> ValueExports {
+    let mut names = ValueExports::new();
+    for statement in body {
+        if let Statement::ExportDeclaration(export) = statement
+            && !export.export_kind().is_type()
+        {
+            declaration_names(&export.declaration, &mut names);
+        }
+        let specs = if let Statement::ExportNamedDeclaration(export) = statement
+            && !export.export_kind.is_type()
+        {
+            &export.specifiers
+        } else if let Statement::ExportFromDeclaration(export) = statement
+            && !export.export_kind.is_type()
+        {
+            &export.specifiers
+        } else {
+            continue;
+        };
+        names.extend(
+            specs
+                .iter()
+                .filter(|spec| !spec.export_kind.is_type())
+                .filter_map(|spec| export_name(&spec.exported))
+                .map(str::to_owned),
+        );
     }
-    if let Statement::ExportNamedDeclaration(export) = statement {
-        return !export.export_kind.is_type()
-            && export.specifiers.iter().any(|spec| {
-                !spec.export_kind.is_type() && export_name(&spec.exported) == Some(name)
-            });
-    }
-    if let Statement::ExportFromDeclaration(export) = statement {
-        return !export.export_kind.is_type()
-            && export.specifiers.iter().any(|spec| {
-                !spec.export_kind.is_type() && export_name(&spec.exported) == Some(name)
-            });
-    }
-    false
+    names
 }
 
 fn export_name<'a>(name: &'a ModuleExportName<'a>) -> Option<&'a str> {
@@ -149,48 +177,79 @@ fn export_name<'a>(name: &'a ModuleExportName<'a>) -> Option<&'a str> {
     }
 }
 
-fn declaration_binds(decl: &Declaration<'_>, name: &str) -> bool {
+fn declaration_names(decl: &Declaration<'_>, names: &mut ValueExports) {
     match decl {
-        Declaration::VariableDeclaration(vars) => vars
-            .declarations
-            .iter()
-            .any(|d| binding_pattern_binds(&d.id, name)),
-        Declaration::FunctionDeclaration(func) => {
-            func.id.as_ref().is_some_and(|id| id.name == name)
+        Declaration::VariableDeclaration(vars) => {
+            for binding in &vars.declarations {
+                names.extend(
+                    binding
+                        .id
+                        .get_binding_identifiers()
+                        .into_iter()
+                        .map(|id| id.name.to_string()),
+                );
+            }
         }
-        Declaration::ClassDeclaration(class) => class.id.as_ref().is_some_and(|id| id.name == name),
+        Declaration::FunctionDeclaration(func) => {
+            names.extend(func.id.iter().map(|id| id.name.to_string()));
+        }
+        Declaration::ClassDeclaration(class) => {
+            names.extend(class.id.iter().map(|id| id.name.to_string()));
+        }
         Declaration::TSTypeAliasDeclaration(_)
         | Declaration::TSInterfaceDeclaration(_)
         | Declaration::TSEnumDeclaration(_)
         | Declaration::TSExternalModuleDeclaration(_)
         | Declaration::TSNamespaceDeclaration(_)
         | Declaration::TSGlobalDeclaration(_)
-        | Declaration::TSImportEqualsDeclaration(_) => false,
+        | Declaration::TSImportEqualsDeclaration(_) => {}
     }
 }
 
-fn binding_pattern_binds(pattern: &BindingPattern<'_>, name: &str) -> bool {
-    match pattern {
-        BindingPattern::BindingIdentifier(id) => id.name == name,
-        BindingPattern::ObjectPattern(obj) => {
-            obj.properties
-                .iter()
-                .any(|prop| binding_pattern_binds(&prop.value, name))
-                || obj
-                    .rest
-                    .as_ref()
-                    .is_some_and(|rest| binding_pattern_binds(&rest.argument, name))
-        }
-        BindingPattern::ArrayPattern(arr) => {
-            arr.elements
-                .iter()
-                .flatten()
-                .any(|element| binding_pattern_binds(element, name))
-                || arr
-                    .rest
-                    .as_ref()
-                    .is_some_and(|rest| binding_pattern_binds(&rest.argument, name))
-        }
-        BindingPattern::AssignmentPattern(assign) => binding_pattern_binds(&assign.left, name),
+#[cfg(test)]
+mod tests {
+    use super::{imported_module, parse_module, value_exports};
+
+    #[test]
+    fn imports_and_named_values_come_from_the_same_module() {
+        let text = r#"
+            export type { OnlyType } from "./types.ts";
+            export { original as declare, type OtherType } from "./runtime.ts";
+            export { local as "quoted", type LocalType };
+            export const { a: [first = 1, ...tail], ...rest } = value, local = 2;
+            export class C {}
+            export function f() {}
+            export interface NotAValue {}
+            export default local;
+        "#;
+        let info = parse_module("./team.ts", text).unwrap();
+        let refs: Vec<_> = info
+            .imports
+            .iter()
+            .map(|item| (item.source.as_str(), item.runtime))
+            .collect();
+        assert_eq!(refs, [("./types.ts", false), ("./runtime.ts", true)]);
+        let names: Vec<_> = info.exports.iter().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "C", "declare", "f", "first", "local", "quoted", "rest", "tail"
+            ]
+        );
+        assert_eq!(info.exports, value_exports(text));
+    }
+
+    #[test]
+    fn a_release_is_opaque_but_its_value_exports_are_visible() {
+        let text = r#"import "external"; export const declare = 1;"#;
+        let info = imported_module("github:org/repo@v1", text).unwrap();
+        assert_eq!(info.imports, []);
+        assert!(info.exports.contains("declare"));
+        assert!(imported_module("./team.ts", text).is_err());
+        assert_eq!(
+            value_exports("export const declare = ;"),
+            super::ValueExports::new()
+        );
+        assert!(!value_exports("export type { declare };").contains("declare"));
     }
 }

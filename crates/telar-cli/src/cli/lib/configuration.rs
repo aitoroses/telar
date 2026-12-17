@@ -1,8 +1,8 @@
 use super::config::{parse_disk_budget_bytes_from_value, parse_shared_caches_from_value};
-use super::config_imports::exports_value;
+use super::config_imports::ValueExports;
 use super::config_modules::{
-    collect_modules_with, evaluate_for_check, local_import_hashes, lock_for, pinned_imports,
-    select_installation,
+    SelectedInstallation, collect_modules_with, evaluate_for_check, local_import_hashes, lock_for,
+    pinned_imports, select_installation,
 };
 use super::config_types::check_config_types;
 use super::disposable_caches::check_disposable_caches;
@@ -93,10 +93,10 @@ pub(super) fn admit_config_for_host(dir: &Path) -> Result<HostAdmitted, Refusal>
 
 pub(super) fn require_named_export(
     source: &str,
-    text: &str,
+    exports: &ValueExports,
     name: &str,
 ) -> Result<(), ConfigFailure> {
-    if exports_value(text, name) {
+    if exports.contains(name) {
         return Ok(());
     }
     let quoted = serde_json::to_string(name).map_err(|err| err.to_string())?;
@@ -189,14 +189,19 @@ fn write_cached_host_admit(
 type AdmittedRuntime = (Namespace, StdioFrame, Option<JsTransport>, InstallationSpec);
 
 fn admit_runtime_with_cache(
-    (source, text, module): (&str, &str, &VerifiedModule),
+    selected: &SelectedInstallation<'_>,
     config: &Value,
     cache: CachePolicy,
 ) -> Result<AdmittedRuntime, ConfigFailure> {
+    let SelectedInstallation {
+        source,
+        exports,
+        module,
+    } = selected;
     let key = host_admit_key(module, config);
     if let Some((declaration, raw_spec)) = read_cached_host_admit(&key)
         && let Ok(declared) = DeclaredPlugin::installation_namespace(&declaration)
-        && require_named_export(source, text, declared.as_str()).is_ok()
+        && require_named_export(source, exports, declared.as_str()).is_ok()
         && let Ok(spec) = admit_spec(&raw_spec)
     {
         return Ok((declared, declaration, None, spec));
@@ -206,7 +211,7 @@ fn admit_runtime_with_cache(
     let declaration = transport.declaration().clone();
     let declared = DeclaredPlugin::installation_namespace(&declaration)
         .map_err(|err| format!("INSTALLATION_PLUGIN: {source}: {err}"))?;
-    require_named_export(source, text, declared.as_str())?;
+    require_named_export(source, exports, declared.as_str())?;
     admit_configuration(&mut transport, config)?;
     let mut raw_spec = installation_call(&mut transport, "install:spec", config)?;
     merge_config_slots(config, &mut raw_spec)?;
@@ -253,24 +258,21 @@ pub(super) fn admitted_config_with(
     let loaded_imports = pinned_imports(&collected, &evaluated.loaded_imports);
     let local_imports = local_import_hashes(&collected);
     let lock = lock_for(&loaded_imports)?;
-    let (source, module) = select_installation(&evaluated.loaded_imports, &collected)?;
-    let text = collected
-        .get(&source)
-        .map_or("", |collected_module| collected_module.text.as_str());
+    let selected = select_installation(&evaluated.loaded_imports, &collected)?;
     let config = evaluated.config;
     let name = config_name(&config)?;
     let disk_budget_bytes = validate_disk_budget(&config)?;
     validate_shared_caches(&config)?;
     let (declared, declaration, transport, spec) =
-        admit_runtime_with_cache((&source, text, &module), &config, cache)?;
+        admit_runtime_with_cache(&selected, &config, cache)?;
     refuse_disposable_caches(&config, &spec)?;
     Ok(AdmittedConfig {
         name,
         disk_budget_bytes,
         declared,
         config,
-        source,
-        module,
+        source: selected.source,
+        module: selected.module,
         declaration,
         transport,
         spec,
