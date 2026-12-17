@@ -761,7 +761,9 @@ export default machine.config({
         session_pass(&mut gated.session, 1_797_069_605_000);
         assert_seat_state_kept(&root);
         gated.release.send(()).unwrap();
-        drop(gated.session.join_turns());
+        let mut session = gated.session.join_turns();
+        session_pass(&mut session, 1_797_069_610_000);
+        assert!(!session.has_turns());
     }
 
     #[test]
