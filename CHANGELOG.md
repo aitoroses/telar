@@ -1,5 +1,22 @@
 # Changelog
 
+## [6.56.0](https://github.com/aitoroses/telar/compare/v6.55.0...v6.56.0) (2026-12-17)
+
+
+### Features
+
+* **host:** run queued conversation submit as one paid ACP turn ([070096c](https://github.com/aitoroses/telar/commit/070096c2240fce0b5fc3ab20d14f410a0bccf953))
+
+
+### Bug Fixes
+
+* **host:** address Part 10.5 review findings ([070096c](https://github.com/aitoroses/telar/commit/070096c2240fce0b5fc3ab20d14f410a0bccf953))
+* **host:** keep a deferred-exit launch conflict across guarded recovery ([070096c](https://github.com/aitoroses/telar/commit/070096c2240fce0b5fc3ab20d14f410a0bccf953))
+* **host:** normalize stale working on submit claim and skip busy seats in reconcile ([070096c](https://github.com/aitoroses/telar/commit/070096c2240fce0b5fc3ab20d14f410a0bccf953))
+* **host:** reconcile pending submits during busy turns and use persistent ready marker ([070096c](https://github.com/aitoroses/telar/commit/070096c2240fce0b5fc3ab20d14f410a0bccf953))
+* **host:** settle a deferred background group exit once during refusal handling ([070096c](https://github.com/aitoroses/telar/commit/070096c2240fce0b5fc3ab20d14f410a0bccf953))
+* **host:** stage the deferred exit with its result and classify committed work at recovery ([070096c](https://github.com/aitoroses/telar/commit/070096c2240fce0b5fc3ab20d14f410a0bccf953))
+
 ## [6.55.0](https://github.com/aitoroses/telar/compare/v6.54.13...v6.55.0) (2026-12-17)
 
 
