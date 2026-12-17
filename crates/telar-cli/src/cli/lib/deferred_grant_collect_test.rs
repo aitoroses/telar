@@ -500,6 +500,14 @@ mod collect {
             .to_exact_json()
             .to_value();
         assert_eq!(ev["readings"]["tokens.input"], json!(2000), "{label} {n}");
+        assert_eq!(
+            rec.charges[1].outcome,
+            Some(WorkOutcome::Done),
+            "{label} {n}"
+        );
+        assert_eq!(ev["readings"]["tokens.output"], json!(200), "{label} {n}");
+        let usd = ev["readings"]["usd"].as_f64().unwrap();
+        assert!((usd - 0.076).abs() < 1e-9, "{label} {n}: {usd}");
     }
 
     #[test]
