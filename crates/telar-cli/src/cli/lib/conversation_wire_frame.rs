@@ -1,7 +1,8 @@
 #[cfg(test)]
 use super::conversation_budget::observe;
 use super::conversation_budget::{SettleMode, TurnBudget};
-use super::conversation_inbound_frame::RequestId;
+use super::conversation_inbound_frame::{ReqData, RequestId};
+use super::conversation_packed_id::PackedBlock;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -97,6 +98,7 @@ pub(super) enum FrameChunk {
     Raw(Vec<u8>),
     JsonStr { text: String, escaped_len: usize },
     JsonArc { text: Arc<str>, escaped_len: usize },
+    JsonPacked(Arc<PackedBlock>),
 }
 
 impl FrameChunk {
@@ -105,22 +107,24 @@ impl FrameChunk {
             Self::Raw(b) => b.len(),
             Self::JsonStr { text, .. } => text.len(),
             Self::JsonArc { text, .. } => text.len(),
+            Self::JsonPacked(block) => block.units(),
         }
     }
 
     fn as_text(&self) -> Option<&str> {
         match self {
-            Self::Raw(_) => None,
+            Self::Raw(_) | Self::JsonPacked(_) => None,
             Self::JsonStr { text, .. } => Some(text.as_str()),
             Self::JsonArc { text, .. } => Some(text.as_ref()),
         }
     }
 
     #[cfg(test)]
-    const fn wire_len(&self) -> usize {
+    fn wire_len(&self) -> usize {
         match self {
             Self::Raw(b) => b.len(),
             Self::JsonStr { escaped_len, .. } | Self::JsonArc { escaped_len, .. } => *escaped_len,
+            Self::JsonPacked(block) => block.escaped_len(),
         }
     }
 
@@ -130,6 +134,7 @@ impl FrameChunk {
             Self::Raw(b) => b.len(),
             Self::JsonStr { text, .. } => text.len(),
             Self::JsonArc { text, .. } => text.len(),
+            Self::JsonPacked(block) => block.utf8_len(),
         }
     }
 
@@ -139,6 +144,7 @@ impl FrameChunk {
             Self::Raw(b) => (b.as_ptr().addr(), b.len()),
             Self::JsonStr { text, .. } => (text.as_ptr().addr(), text.len()),
             Self::JsonArc { text, .. } => (text.as_ptr().addr(), text.len()),
+            Self::JsonPacked(block) => (block.storage().as_ptr().addr(), block.storage().len()),
         }
     }
 }
@@ -166,8 +172,11 @@ impl WireFrame {
     }
 
     pub(super) fn push_request_id(&mut self, req: &RequestId) {
-        for (text, escaped_len) in req.chunks() {
-            self.push_json_arc(Arc::clone(text), *escaped_len);
+        for (data, escaped_len) in req.chunks() {
+            match data {
+                ReqData::Text(text) => self.push_json_arc(Arc::clone(text), *escaped_len),
+                ReqData::Packed(block) => self.push_json_packed(Arc::clone(block)),
+            }
         }
     }
 
@@ -205,6 +214,14 @@ impl WireFrame {
         self.total_len = self.total_len.saturating_add(escaped_len);
         self.chunks
             .push_back(FrameChunk::JsonArc { text, escaped_len });
+    }
+
+    pub(super) fn push_json_packed(&mut self, block: Arc<PackedBlock>) {
+        if block.units() == 0 {
+            return;
+        }
+        self.total_len = self.total_len.saturating_add(block.escaped_len());
+        self.chunks.push_back(FrameChunk::JsonPacked(block));
     }
 
     pub(super) fn prepend_raw(&mut self, bytes: Vec<u8>) {
@@ -247,6 +264,10 @@ impl WireFrame {
                 FrameChunk::Raw(b) => out.extend_from_slice(&b),
                 FrameChunk::JsonStr { text, .. } => push_json_escaped_str(&mut out, &text),
                 FrameChunk::JsonArc { text, .. } => push_json_escaped_str(&mut out, &text),
+                FrameChunk::JsonPacked(block) => {
+                    let mut pos = 0;
+                    block.push_escaped_bounded(&mut out, &mut pos, usize::MAX);
+                }
             }
         }
         String::from_utf8(out).unwrap_or_default()
@@ -286,6 +307,10 @@ impl WireFrame {
                 FrameChunk::Raw(b) => out.extend_from_slice(b),
                 FrameChunk::JsonStr { text, .. } => push_json_escaped_str(&mut out, text),
                 FrameChunk::JsonArc { text, .. } => push_json_escaped_str(&mut out, text),
+                FrameChunk::JsonPacked(block) => {
+                    let mut pos = 0;
+                    block.push_escaped_bounded(&mut out, &mut pos, usize::MAX);
+                }
             }
         }
         String::from_utf8(out).unwrap_or_default()
@@ -389,6 +414,8 @@ impl ValidateCursor {
                 self.copy_raw_into_buf(frame, bytes, room)?;
             } else if let Some(text) = chunk.as_text() {
                 self.copy_escaped_into_buf(text, room);
+            } else if let FrameChunk::JsonPacked(block) = chunk {
+                self.copy_packed_into_buf(block, room);
             }
             if self.esc_buf.len() == before {
                 break;
@@ -451,6 +478,14 @@ impl ValidateCursor {
             self.byte_pos = 0;
         }
         Some(())
+    }
+
+    fn copy_packed_into_buf(&mut self, block: &PackedBlock, room: usize) {
+        block.push_escaped_bounded(&mut self.esc_buf, &mut self.byte_pos, room);
+        if self.byte_pos >= block.units() {
+            self.seg_idx = self.seg_idx.saturating_add(1);
+            self.byte_pos = 0;
+        }
     }
 
     fn copy_escaped_into_buf(&mut self, text: &str, room: usize) {
@@ -577,6 +612,8 @@ impl WriteCursor {
                 self.byte_pos = end;
             } else if let Some(text) = front.as_text() {
                 push_escaped_bounded(&mut self.esc_buf, text, &mut self.byte_pos, room);
+            } else if let FrameChunk::JsonPacked(block) = front {
+                block.push_escaped_bounded(&mut self.esc_buf, &mut self.byte_pos, room);
             }
             self.pop_finished_front(frame);
             if self.esc_buf.len() == before {

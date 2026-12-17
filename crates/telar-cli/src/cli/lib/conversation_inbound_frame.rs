@@ -4,12 +4,14 @@ use super::conversation_delivery::Peer;
 use super::conversation_endpoint::ConversationEndpoint;
 use super::conversation_focus::run_ack;
 use super::conversation_lifecycle::{ClientPhase, FocusPhase};
+use super::conversation_packed_id::{PackedBlock, PackedChars, Packer};
 use super::conversation_wire::{
     ChunkFinal, ClientPushOutcome, Decoder, FrameEncodeJob, MAX_LINE, client_status_overhead,
     step_pending_control,
 };
 use super::conversation_wire_frame::{WireFrame, json_escaped_body_len, push_json_escaped_str};
 use core::mem;
+use core::str::Chars;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -20,7 +22,45 @@ const REQ_CHUNK_BYTES: usize = 16_384;
 const STREAM_CHUNK_MAX: usize = 16_384;
 const MAX_META_REPLY_BYTES: usize = 2_560;
 
-pub(super) type ReqChunk = (Arc<str>, usize);
+#[derive(Debug, Clone)]
+pub(super) enum ReqData {
+    Text(Arc<str>),
+    Packed(Arc<PackedBlock>),
+}
+
+pub(super) type ReqChunk = (ReqData, usize);
+
+pub(super) enum ReqDataChars<'a> {
+    Text(Chars<'a>),
+    Packed(PackedChars<'a>),
+}
+
+impl Iterator for ReqDataChars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        match self {
+            Self::Text(it) => it.next(),
+            Self::Packed(it) => it.next(),
+        }
+    }
+}
+
+impl ReqData {
+    fn utf8_len(&self) -> usize {
+        match self {
+            Self::Text(s) => s.len(),
+            Self::Packed(b) => b.utf8_len(),
+        }
+    }
+
+    fn chars(&self) -> ReqDataChars<'_> {
+        match self {
+            Self::Text(s) => ReqDataChars::Text(s.chars()),
+            Self::Packed(b) => ReqDataChars::Packed(b.chars()),
+        }
+    }
+}
 
 #[derive(Debug)]
 struct RequestIdInner {
@@ -46,15 +86,7 @@ impl PartialEq for RequestId {
         if self.0.byte_len != other.0.byte_len {
             return false;
         }
-        let mut ai = self.0.chunks.iter().flat_map(|(s, _)| s.as_bytes());
-        let mut bi = other.0.chunks.iter().flat_map(|(s, _)| s.as_bytes());
-        loop {
-            match (ai.next(), bi.next()) {
-                (Some(a), Some(b)) if a == b => {}
-                (None, None) => return true,
-                _ => return false,
-            }
-        }
+        self.chars().eq(other.chars())
     }
 }
 
@@ -90,27 +122,32 @@ impl RequestId {
         &self.0.chunks
     }
 
+    fn chars(&self) -> impl Iterator<Item = char> + '_ {
+        self.0.chunks.iter().flat_map(|(data, _)| data.chars())
+    }
+
+    fn text_at(&self, idx: usize) -> Option<&Arc<str>> {
+        match self.0.chunks.get(idx) {
+            Some((ReqData::Text(text), _)) => Some(text),
+            Some((ReqData::Packed(_), _)) | None => None,
+        }
+    }
+
+    fn has_packed(&self) -> bool {
+        self.0
+            .chunks
+            .iter()
+            .any(|(data, _)| matches!(data, ReqData::Packed(_)))
+    }
+
     pub(super) fn to_string_owned(&self) -> String {
         let mut out = String::with_capacity(self.0.byte_len);
-        for (chunk, _) in &self.0.chunks {
-            out.push_str(chunk);
-        }
+        out.extend(self.chars());
         out
     }
 
     pub(super) fn eq_str(&self, other: &str) -> bool {
-        if self.0.byte_len != other.len() {
-            return false;
-        }
-        let mut pos = 0_usize;
-        for (chunk, _) in &self.0.chunks {
-            let end = pos.saturating_add(chunk.len());
-            if other.as_bytes().get(pos..end) != Some(chunk.as_bytes()) {
-                return false;
-            }
-            pos = end;
-        }
-        pos == other.len()
+        self.0.byte_len == other.len() && self.chars().eq(other.chars())
     }
 }
 
@@ -122,7 +159,7 @@ struct CandidateCursor {
 
 impl CandidateCursor {
     fn normalize(&mut self) {
-        while let Some((chunk, _)) = self.candidate.chunks().get(self.chunk_idx) {
+        while let Some(chunk) = self.candidate.text_at(self.chunk_idx) {
             if self.byte_off >= chunk.len() {
                 self.chunk_idx = self.chunk_idx.saturating_add(1);
                 self.byte_off = 0;
@@ -150,17 +187,21 @@ pub(super) struct ReqBuilder {
     cur_esc: usize,
     byte_len: usize,
     escaped_len: usize,
+    packer: Option<Packer>,
 }
 
 impl ReqBuilder {
     pub(super) fn new(candidate: Option<RequestId>) -> Self {
-        let state = candidate.map_or(ReqSinkState::Building, |candidate| {
-            ReqSinkState::Matching(CandidateCursor {
-                candidate,
-                chunk_idx: 0,
-                byte_off: 0,
-            })
-        });
+        let state =
+            candidate
+                .filter(|c| !c.has_packed())
+                .map_or(ReqSinkState::Building, |candidate| {
+                    ReqSinkState::Matching(CandidateCursor {
+                        candidate,
+                        chunk_idx: 0,
+                        byte_off: 0,
+                    })
+                });
         Self {
             state,
             chunks: Vec::new(),
@@ -168,6 +209,7 @@ impl ReqBuilder {
             cur_esc: 0,
             byte_len: 0,
             escaped_len: 0,
+            packer: None,
         }
     }
 
@@ -189,7 +231,7 @@ impl ReqBuilder {
                 return;
             };
             cursor.normalize();
-            let Some((cand_chunk, _)) = cursor.candidate.chunks().get(cursor.chunk_idx) else {
+            let Some(cand_chunk) = cursor.candidate.text_at(cursor.chunk_idx) else {
                 self.diverge_at_candidate_end(fragment.get(pos..).unwrap_or_default());
                 return;
             };
@@ -214,6 +256,7 @@ impl ReqBuilder {
             return;
         };
         self.retain_complete_chunks(&cursor.candidate, cursor.candidate.chunks().len());
+        self.start_packing();
         self.push_building(tail);
     }
 
@@ -223,7 +266,7 @@ impl ReqBuilder {
             return;
         };
         self.retain_complete_chunks(&cursor.candidate, cursor.chunk_idx);
-        if let Some((cand_chunk, _)) = cursor.candidate.chunks().get(cursor.chunk_idx) {
+        if let Some(cand_chunk) = cursor.candidate.text_at(cursor.chunk_idx) {
             let mut shared_end = cursor.byte_off.saturating_add(diff);
             while shared_end > 0 && !cand_chunk.is_char_boundary(shared_end) {
                 shared_end = shared_end.saturating_sub(1);
@@ -231,6 +274,7 @@ impl ReqBuilder {
             let shared = cand_chunk.get(..shared_end).unwrap_or_default();
             self.push_building(shared);
         }
+        self.start_packing();
         let mut frag_div = pos.saturating_add(diff);
         while frag_div > 0 && !fragment.is_char_boundary(frag_div) {
             frag_div = frag_div.saturating_sub(1);
@@ -239,14 +283,23 @@ impl ReqBuilder {
     }
 
     fn retain_complete_chunks(&mut self, candidate: &RequestId, count: usize) {
-        for (chunk, esc) in candidate.chunks().iter().take(count) {
-            self.byte_len = self.byte_len.saturating_add(chunk.len());
+        for (data, esc) in candidate.chunks().iter().take(count) {
+            self.byte_len = self.byte_len.saturating_add(data.utf8_len());
             self.escaped_len = self.escaped_len.saturating_add(*esc);
-            self.chunks.push((Arc::clone(chunk), *esc));
+            self.chunks.push((data.clone(), *esc));
         }
     }
 
+    fn start_packing(&mut self) {
+        self.flush();
+        self.packer = Some(Packer::new());
+    }
+
     fn push_building(&mut self, mut text: &str) {
+        if let Some(packer) = &mut self.packer {
+            packer.push_str(text);
+            return;
+        }
         while !text.is_empty() {
             if self.cur.len() >= REQ_CHUNK_BYTES {
                 self.flush();
@@ -282,7 +335,7 @@ impl ReqBuilder {
         let esc = mem::take(&mut self.cur_esc);
         self.byte_len = self.byte_len.saturating_add(bytes);
         self.escaped_len = self.escaped_len.saturating_add(esc);
-        self.chunks.push((arc, esc));
+        self.chunks.push((ReqData::Text(arc), esc));
     }
 
     pub(super) fn finish(mut self) -> RequestId {
@@ -294,13 +347,21 @@ impl ReqBuilder {
             }
             self.retain_complete_chunks(&cursor.candidate, cursor.chunk_idx);
             if cursor.byte_off > 0
-                && let Some((cand_chunk, _)) = cursor.candidate.chunks().get(cursor.chunk_idx)
+                && let Some(cand_chunk) = cursor.candidate.text_at(cursor.chunk_idx)
             {
                 let prefix = cand_chunk.get(..cursor.byte_off).unwrap_or_default();
                 self.push_building(prefix);
             }
         }
         self.flush();
+        if let Some(packer) = self.packer.take() {
+            for block in packer.finish() {
+                self.byte_len = self.byte_len.saturating_add(block.utf8_len());
+                self.escaped_len = self.escaped_len.saturating_add(block.escaped_len());
+                self.chunks
+                    .push((ReqData::Packed(Arc::clone(&block)), block.escaped_len()));
+            }
+        }
         RequestId(Arc::new(RequestIdInner {
             chunks: self.chunks,
             byte_len: self.byte_len,

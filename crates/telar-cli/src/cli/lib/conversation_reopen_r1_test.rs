@@ -5,6 +5,9 @@ mod alloc_tests;
 #[path = "conversation_differential_test.rs"]
 mod conversation_differential;
 #[cfg(test)]
+#[path = "conversation_o2_ack_ledger_test.rs"]
+mod o2_ack_ledger;
+#[cfg(test)]
 #[path = "conversation_o2_findings_test.rs"]
 mod o2_findings;
 
