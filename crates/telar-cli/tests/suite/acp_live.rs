@@ -51,8 +51,10 @@ if cfg.get("spawnFifo"):
     open(cfg["spawnFifo"], "w").close()
 if fresh and cfg.get("zombieKeeper"):
     zk = cfg["zombieKeeper"]
-    keeper = subprocess.Popen([sys.executable, "-c", KEEPER_PY, str(os.getpgid(0)), zk["release"], zk["reaped"]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-    keeper.stdout.readline()
+    keeper = subprocess.Popen([sys.executable, "-c", KEEPER_PY, str(os.getpgid(0)), zk["release"], zk["reaped"]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    ready = keeper.stdout.readline()
+    if ready != b"joined\n":
+        raise RuntimeError(f"keeper did not join the adapter group: {ready!r}")
 session, prompts = cfg.get("sessionId", "sess-live"), 0
 for raw in sys.stdin:
     msg = json.loads(raw)

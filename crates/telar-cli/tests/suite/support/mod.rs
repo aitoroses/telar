@@ -25,14 +25,18 @@ pub(super) fn files_at(dir: &Path) -> FilesPower {
     FilesPower::from_grant(grant).unwrap()
 }
 
-#[cfg(target_os = "macos")]
 pub(super) fn pass_wakeup(w: &World) -> impl Fn() {
+    entry_wakeup(&w.xdg[2].join("telar/acme/last-pass.json"))
+}
+
+#[cfg(target_os = "macos")]
+fn entry_wakeup(path: &Path) -> impl Fn() + use<> {
     use kqueue::{EventFilter, FilterFlag, Watcher};
 
     let mut queue = Watcher::new().unwrap();
     queue
         .add_filename(
-            w.xdg[2].join("telar/acme"),
+            path.parent().unwrap(),
             EventFilter::EVFILT_VNODE,
             FilterFlag::NOTE_WRITE,
         )
@@ -42,12 +46,12 @@ pub(super) fn pass_wakeup(w: &World) -> impl Fn() {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn pass_wakeup(w: &World) -> impl Fn() {
-    let passes = files_at(&w.xdg[2].join("telar/acme"))
-        .watch("last-pass.json")
+fn entry_wakeup(path: &Path) -> impl Fn() + use<> {
+    let events = files_at(path.parent().unwrap())
+        .watch(path.file_name().unwrap().to_str().unwrap())
         .unwrap();
     move || {
-        passes.recv().unwrap();
+        events.recv().unwrap();
     }
 }
 
@@ -64,22 +68,13 @@ pub(super) fn wait_on_pass<T>(w: &World, read: impl Fn() -> Option<T>) -> T {
     }
 }
 
-pub(super) fn wait_for_trail(w: &World, done: impl Fn(&World) -> bool) {
-    if done(w) {
+pub(super) fn wait_for_entry(path: &Path) {
+    if path.exists() {
         return;
     }
-    let files = files_at(&w.xdg[1].join("telar/acme"));
-    let mut watch = files.watch("trail.sqlite").unwrap();
-    if done(w) {
-        return;
-    }
-    watch.add_tree(&files_at(&w.xdg[2]), ".").unwrap();
-    if done(w) {
-        return;
-    }
-    watch.add_tree(&files, ".").unwrap();
-    while !done(w) {
-        watch.recv().unwrap();
+    let wakeup = entry_wakeup(path);
+    while !path.exists() {
+        wakeup();
     }
 }
 

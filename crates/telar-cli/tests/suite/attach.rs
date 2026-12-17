@@ -10,7 +10,7 @@ pub(crate) mod tests {
     };
     use crate::host_runners::tests::World;
     pub(crate) use crate::support::files_at;
-    use crate::support::wait_for_trail;
+    use crate::support::wait_for_entry;
     use serde_json::{Value, json};
     use std::fs::{self, OpenOptions};
     use std::io::{Read as _, Write as _};
@@ -181,9 +181,15 @@ sys.exit(cfg.get("exitCode", 0))
     }
 
     pub(crate) fn wait_for_trail_hold(w: &World) {
-        wait_for_trail(w, |w| {
-            latest_seat_held(w).is_some() && hold_file_path(w).exists()
-        });
+        let hold = hold_file_path(w);
+        wait_for_entry(hold.parent().unwrap());
+        wait_for_entry(&hold);
+        let trail = files_at(&w.xdg[1].join("telar/acme"))
+            .open_sqlite("trail.sqlite")
+            .unwrap();
+        trail.begin_write().unwrap();
+        trail.rollback_write().unwrap();
+        assert!(latest_seat_held(w).is_some() && hold.exists());
     }
 
     pub(crate) fn combined_out(out: &Output) -> String {
