@@ -5,11 +5,15 @@ mod tests {
         ClientSock, PullStatus, handshake, user_line,
     };
     use super::super::super::conversation_host::ConversationDriver;
-    use super::super::super::conversation_inbound_frame::{RequestId, build_error_frame};
+    use super::super::super::conversation_inbound_frame::{
+        PendingClientLine, RequestId, build_error_frame,
+    };
     use super::super::super::conversation_lifecycle::{DeliverySeamPoint, SeamKind, Stage};
     use super::super::super::conversation_wire::MAX_LINE;
     use super::super::super::conversation_wire_frame::WireFrame;
-    use super::super::tests::{EndpointFixture, SEAT1, append_str, open_fixture, seat1_binding};
+    use super::super::tests::{
+        EndpointFixture, SEAT1, append_str, open_fixture_rust_alloc, seat1_binding,
+    };
     use core::hint::black_box;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use serde_json::{Value, json};
@@ -97,7 +101,7 @@ mod tests {
     }
 
     fn open_tiny_fixture(label: &str) -> EndpointFixture {
-        let fx = open_fixture(label, "");
+        let fx = open_fixture_rust_alloc(label, "");
         fs::write(
             &fx.f1,
             format!("{}\n", user_line("s1", &fx.cwd, "u-0", "hello")),
@@ -534,12 +538,20 @@ mod tests {
         out
     }
 
-    fn client_buffered_bytes(fx: &EndpointFixture) -> usize {
+    fn client_prefix_progress(fx: &EndpointFixture) -> (usize, usize) {
         fx.ep
             .peers
             .values()
             .find(|p| matches!(p.stage, Stage::Client(_)))
-            .map_or(0, |p| p.lines.buffered())
+            .map_or((0, 0), |p| {
+                let raw_buf = p.lines.buffered();
+                let consumed = p
+                    .wire
+                    .inbound
+                    .as_ref()
+                    .map_or(0, PendingClientLine::wire_bytes);
+                (raw_buf, consumed.saturating_add(raw_buf))
+            })
     }
 
     fn pump_bytes_sampled(
@@ -618,14 +630,16 @@ mod tests {
         for _ in 0..64 {
             let _ = fx.ep.turn_clock(&fx.clock);
             let _ = samples.sample(fx);
-            if client_buffered_bytes(fx) == before_lf.len() {
+            let (raw_buf, accounted) = client_prefix_progress(fx);
+            if raw_buf == 0 && accounted == before_lf.len() {
                 break;
             }
         }
-        let buffered = client_buffered_bytes(fx);
-        assert_eq!(buffered, before_lf.len());
+        let (raw_buf, accounted) = client_prefix_progress(fx);
+        assert_eq!(raw_buf, 0, "raw prefix still buffered before LF");
+        assert_eq!(accounted, before_lf.len(), "prefix bytes not accounted");
         assert_eq!(fx.ep.counters().ack_accepted, 0);
-        (buffered, allocation_counter::current_snapshot().total())
+        (accounted, allocation_counter::current_snapshot().total())
     }
 
     fn drive_lf_accept_and_live(
@@ -680,6 +694,13 @@ mod tests {
         }
         assert!(fx.ep.peers.is_empty());
         assert!(!fx.ep.decoder.has_any_pending_drops());
+        fx.ep.decoder.run_gc();
+        if let Some(world) = fx.hist.lock().unwrap().world_for_test_mut()
+            && let Some(tr) = world.transport.as_ref()
+        {
+            tr.run_gc();
+        }
+        let _ = samples.sample(fx);
     }
 
     fn run_ack_lifetime_trace(

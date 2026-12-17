@@ -1,6 +1,8 @@
 mod bounded_json;
 mod digest;
+mod invoke;
 pub use self::bounded_json::BoundedProduction;
+use self::invoke::{discard_exception, invoke_call, invoke_call_bounded, invoke_status_bounded};
 
 use crate::config::ModuleSource;
 use core::error::Error as StdError;
@@ -15,8 +17,8 @@ use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::promise::PromiseState;
 use rquickjs::{
-    BigInt, CatchResultExt, CaughtError, Context, Ctx, Error, Function, Module, Object, Persistent,
-    Runtime, Value,
+    Array, BigInt, CatchResultExt, CaughtError, Context, Ctx, Error, Function, Module, Object,
+    Persistent, Runtime, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe};
@@ -42,6 +44,13 @@ type PureIntrinsics = (
     intrinsic::Promise,
     intrinsic::WeakRef,
 );
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireStatusReply {
+    pub code: i32,
+    pub meta: Option<String>,
+    pub reply_bytes: usize,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RuntimeAllocator {
@@ -633,8 +642,19 @@ impl JsPlugin {
         export: &'static str,
         id: u64,
         fields: &[&str],
-        mut observe: impl FnMut(usize),
+        observe: impl FnMut(usize),
     ) -> Option<i32> {
+        self.call_status_bounded((export, id), (fields, 0), |_| true, observe)
+            .map(|r| r.code)
+    }
+
+    pub fn call_status_bounded(
+        &mut self,
+        call: (&'static str, u64),
+        (fields, max_reply_bytes): (&[&str], usize),
+        mut on_payload: impl FnMut(&str) -> bool,
+        mut observe: impl FnMut(usize),
+    ) -> Option<WireStatusReply> {
         with_interrupt(
             &mut self.runtime,
             || false,
@@ -645,7 +665,13 @@ impl JsPlugin {
                 });
                 let Some(ns) = saved else { return Ok(None) };
                 Ok(self.context.with(|ctx| {
-                    let result = invoke_status(&ctx, &ns, (export, id), fields, &mut observe);
+                    let result = invoke_status_bounded(
+                        &ctx,
+                        &ns,
+                        call,
+                        (fields, max_reply_bytes),
+                        (&mut on_payload, &mut observe),
+                    );
                     discard_exception(&ctx, result).flatten()
                 }))
             },
@@ -936,101 +962,6 @@ fn read_declare(
     let line = stringify_value(ctx, value)?;
     drop(validate_declare_capabilities(&line, allowed)?);
     Ok(line)
-}
-
-fn invoke_call(
-    ctx: &Ctx<'_>,
-    saved: &Persistent<Object<'static>>,
-    line: &str,
-) -> Result<String, JsError> {
-    let ns = saved.clone().restore(ctx).catch(ctx).map_err(map_caught)?;
-    let raw: Value<'_> = ns.get("call").catch(ctx).map_err(map_caught)?;
-    let Some(func) = raw.into_function() else {
-        return Err(JsError::MissingExport { name: "call" });
-    };
-    let arg = ctx.json_parse(line).catch(ctx).map_err(map_caught)?;
-    let reply: Value<'_> = func.call((arg,)).catch(ctx).map_err(map_caught)?;
-    stringify_value(ctx, reply)
-}
-
-fn invoke_call_bounded(
-    ctx: &Ctx<'_>,
-    (saved, saved_helpers): (&Persistent<Object<'static>>, &Persistent<Object<'static>>),
-    line: &str,
-    max_reply_bytes: usize,
-) -> bounded_json::BoundedOutcome {
-    let mut prod = BoundedProduction::default();
-    let helpers = match bounded_json::Helpers::restore(ctx, saved_helpers) {
-        Ok(h) => h,
-        Err(err) => {
-            let err = bounded_json::bound_js_error_to(err, max_reply_bytes);
-            prod.error_message = bounded_json::error_message_bytes(&err);
-            return (prod.error_message, prod, Err(err));
-        }
-    };
-    let ns = match saved.clone().restore(ctx) {
-        Ok(ns) => ns,
-        Err(err) => {
-            let err = helpers.map_quick_err(ctx, &err, max_reply_bytes, &mut prod);
-            return (prod.total_produced(), prod, Err(err));
-        }
-    };
-    let raw: Value<'_> = match ns.get("call") {
-        Ok(v) => v,
-        Err(err) => {
-            let err = helpers.map_quick_err(ctx, &err, max_reply_bytes, &mut prod);
-            return (prod.total_produced(), prod, Err(err));
-        }
-    };
-    let Some(func) = raw.into_function() else {
-        return (0, prod, Err(JsError::MissingExport { name: "call" }));
-    };
-    let arg = match ctx.json_parse(line) {
-        Ok(v) => v,
-        Err(err) => {
-            let err = helpers.map_quick_err(ctx, &err, max_reply_bytes, &mut prod);
-            return (prod.total_produced(), prod, Err(err));
-        }
-    };
-    let reply: Value<'_> = match func.call((arg,)) {
-        Ok(v) => v,
-        Err(err) => {
-            let err = helpers.map_quick_err(ctx, &err, max_reply_bytes, &mut prod);
-            return (prod.total_produced(), prod, Err(err));
-        }
-    };
-    bounded_json::encode_js_value_bounded(ctx, &helpers, &reply, max_reply_bytes)
-}
-
-fn discard_exception<T>(ctx: &Ctx<'_>, result: Result<T, Error>) -> Option<T> {
-    if matches!(result, Err(Error::Exception)) {
-        drop(ctx.catch());
-    }
-    result.ok()
-}
-
-fn invoke_status(
-    ctx: &Ctx<'_>,
-    saved: &Persistent<Object<'static>>,
-    (export, id): (&'static str, u64),
-    fields: &[&str],
-    observe: &mut impl FnMut(usize),
-) -> Result<Option<i32>, Error> {
-    let ns = saved.clone().restore(ctx)?;
-    let func: Function<'_> = ns.get(export)?;
-    let mut args = Args::new(ctx.clone(), fields.len().saturating_add(1));
-    args.push_arg(BigInt::from_u64(ctx.clone(), id)?)?;
-    observe(size_of_val(&id));
-    for field in fields {
-        args.push_arg(*field)?;
-        observe(field.len());
-    }
-    let reply: Value<'_> = func.call_arg(args)?;
-    let status = reply.as_int();
-    if let Some(code) = status {
-        observe(size_of_val(&code));
-    }
-    Ok(status)
 }
 
 const _: fn() = || {

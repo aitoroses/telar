@@ -365,14 +365,14 @@ mod tests {
         let bytes = wire.as_bytes();
         let (mut off, mut staged) = (0_usize, false);
         for step in 0..256_usize {
-            if off < bytes.len() {
-                let end = off.saturating_add(4_096).min(bytes.len());
+            if off < bytes.len().saturating_sub(1) {
+                let end = off.saturating_add(4_096).min(bytes.len().saturating_sub(1));
                 ui.send_raw_nonblocking(&bytes[off..end], &mut off);
             }
             observe::reset();
             let _ = fx.ep.turn_clock(&fx.clock);
             assert_seats_bounded("r3-f2-partial", step);
-            if observe::seat_bytes(SEAT1).encode > 200_000 {
+            if off >= 65_536 && observe::seat_bytes(SEAT1).encode > 0 {
                 staged = true;
                 break;
             }

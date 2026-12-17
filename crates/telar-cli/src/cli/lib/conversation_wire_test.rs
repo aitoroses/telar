@@ -1,5 +1,8 @@
 use super::super::conversation_budget::observe;
-use super::{Binding, Decoder, ENTRY, TurnBudget, ValidateStep, WireDirection, WireValidateJob};
+use super::{
+    Binding, Decoder, ENTRY, TurnBudget, ValidateRaw, ValidateStep, WireDirection, WireValidateJob,
+    map_error_code,
+};
 use serde_json::json;
 
 #[test]
@@ -97,18 +100,22 @@ fn register(id: u64, n: usize) -> WireValidateJob {
 #[test]
 fn lost_push_and_drop_replies_keep_ownership_until_confirmed() {
     let entry = ENTRY.replace(
-        "BUFS.set(id, next);",
-        "BUFS.set(id, next); throw new Error('x'.repeat(100000));",
+        "  if (step.state === \"pending\") {",
+        "  if (step.state === \"pending\") { throw new Error('x'.repeat(100000));",
     );
-    let entry = entry.replace("const BUFS", "let missed = false; const BUFS")
-        .replace("export const dropBuf = id => {", "export const dropBuf = id => { if (!missed) { missed=true; BUFS.delete(id); throw Error('lost'); } missed=false;");
+    let entry = entry
+        .replace("const JOBS", "let missed = false; const JOBS")
+        .replace(
+            "export const dropBuf = id => {",
+            "export const dropBuf = id => { if (!missed) { missed=true; JOBS.delete(id); throw Error('lost'); } missed=false;",
+        );
     let mut decoder = Decoder::load_entry(&entry).unwrap();
     for cycle in 1..=66 {
         let mut job = register(cycle, 300_000);
         let mut turn = TurnBudget::fresh();
         observe::reset();
         let reply = decoder.step_validate(7, &mut job, &mut turn);
-        assert!(matches!(reply, ValidateStep::Err(_)));
+        assert!(matches!(reply, ValidateStep::Err));
         assert_eq!(decoder.pending_drops.len(), 1, "lost ownership at {cycle}");
         assert_eq!(turn.encode_rem(), 0);
         assert_eq!(observe::seat_bytes("_unscoped").encode, 262_144 - 4);
@@ -129,8 +136,8 @@ fn lost_push_and_drop_replies_keep_ownership_until_confirmed() {
 #[test]
 fn unknown_final_status_retires_the_existing_prefix_without_recharging() {
     let entry = ENTRY.replace(
-        "  BUFS.delete(id);\n  const binding",
-        "  if (id === 1n) return 'x'.repeat(100000); BUFS.delete(id);\n  const binding",
+        "  if (isFinal) JOBS.delete(id);",
+        "  if (isFinal && id === 1n) return 'x'.repeat(100000); if (isFinal) JOBS.delete(id);",
     );
     let mut decoder = Decoder::load_entry(&entry).unwrap();
     let mut job = register(1, 300_000);
@@ -143,8 +150,8 @@ fn unknown_final_status_retires_the_existing_prefix_without_recharging() {
     observe::reset();
     let mut second = TurnBudget::fresh();
     assert!(matches!(
-        decoder.step_validate(7, &mut job, &mut second),
-        ValidateStep::Err("INVALID_FRAME")
+        decoder.step_validate_raw(7, &mut job, &mut second),
+        ValidateRaw::Err(e) if e.code == 1
     ));
     assert_eq!(decoder.pending_drops.len(), 1);
     let measured = observe::seat_bytes("_unscoped").encode;
@@ -164,39 +171,67 @@ fn unknown_final_status_retires_the_existing_prefix_without_recharging() {
 
 impl Decoder {
     pub(in super::super) fn with_lost_drop_before_delete() -> Self {
-        let entry = ENTRY.replace(
-            "export const dropBuf = id => {",
-            r#"
+        let entry = ENTRY
+            .replace(
+                "const JOBS = new Map();",
+                "const JOBS = new Map(); const SEEN = new Map();",
+            )
+            .replace(
+                "  const step = job.push(chunk, isFinal);",
+                "  SEEN.set(id, (SEEN.get(id) ?? '') + chunk);\n  const step = job.push(chunk, isFinal);",
+            )
+            .replace(
+                "  if (isFinal) JOBS.delete(id);",
+                "  if (isFinal) { JOBS.delete(id); SEEN.delete(id); }",
+            )
+            .replace(
+                "export const dropBuf = id => {",
+                r#"
           const missed = new Set();
           const enabled = new Set();
           export const allowRetry = id => enabled.add(id) && 0;
-          export const inspect = id => BUFS.has(id) ? (missed.has(id) ? 2 : 1) : 0;
-          export const prefixLen = id => { const s = BUFS.get(id); return typeof s === "string" ? s.length : -1; };
-          export const prefixMatches = (id, expected) => BUFS.get(id) === expected ? 1 : 0;
-          export const bufCount = () => BUFS.size;
+          export const inspect = id => JOBS.has(id) ? (missed.has(id) ? 2 : 1) : 0;
+          export const prefixLen = id => { const j = JOBS.get(id); return j !== undefined ? j.bytes() : -1; };
+          export const prefixMatches = (id, expected) => JOBS.has(id) && SEEN.get(id) === expected ? 1 : 0;
+          export const bufCount = () => JOBS.size;
           export const dropBuf = id => {
             if (!enabled.delete(id)) { missed.add(id); throw Error("not delivered"); }
             missed.delete(id);
+            SEEN.delete(id);
         "#,
-        );
+            );
         Self::load_entry(&entry).unwrap()
     }
 
     pub(in super::super) fn with_lost_drop_after_delete() -> Self {
-        let entry = ENTRY.replace(
-            "export const dropBuf = id => {",
-            r#"
+        let entry = ENTRY
+            .replace(
+                "const JOBS = new Map();",
+                "const JOBS = new Map(); const SEEN = new Map();",
+            )
+            .replace(
+                "  const step = job.push(chunk, isFinal);",
+                "  SEEN.set(id, (SEEN.get(id) ?? '') + chunk);\n  const step = job.push(chunk, isFinal);",
+            )
+            .replace(
+                "  if (isFinal) JOBS.delete(id);",
+                "  if (isFinal) { JOBS.delete(id); SEEN.delete(id); }",
+            )
+            .replace(
+                "export const dropBuf = id => {",
+                r#"
           const enabled = new Set();
           export const allowRetry = id => enabled.add(id) && 0;
-          export const inspect = id => BUFS.has(id) ? 1 : 0;
-          export const prefixLen = id => { const s = BUFS.get(id); return typeof s === "string" ? s.length : -1; };
-          export const prefixMatches = (id, expected) => BUFS.get(id) === expected ? 1 : 0;
-          export const bufCount = () => BUFS.size;
+          export const inspect = id => JOBS.has(id) ? 1 : 0;
+          export const prefixLen = id => { const j = JOBS.get(id); return j !== undefined ? j.bytes() : -1; };
+          export const prefixMatches = (id, expected) => JOBS.has(id) && SEEN.get(id) === expected ? 1 : 0;
+          export const bufCount = () => JOBS.size;
           export const dropBuf = id => {
-            BUFS.delete(id);
+            JOBS.delete(id);
+            SEEN.delete(id);
             if (!enabled.delete(id)) throw Error("lost ack after delete");
         "#,
-        );
+            );
         Self::load_entry(&entry).unwrap()
     }
 
@@ -236,6 +271,10 @@ impl Decoder {
 
     pub(in super::super) fn memory_usage_bytes(&self) -> usize {
         self.plugin.memory_usage_bytes()
+    }
+
+    pub(in super::super) fn run_gc(&self) {
+        self.plugin.run_gc();
     }
 }
 
@@ -304,15 +343,15 @@ fn focus_ack_prefix_credit_boundary_11_vs_12_and_completion_first() {
 #[test]
 fn focus_ack_prefix_lost_push_and_drop_before_and_after_delete() {
     let entry = ENTRY.replace(
-        "BUFS.set(id, next);",
-        "BUFS.set(id, next); throw new Error('lost after store');",
+        "  if (step.state === \"pending\") {",
+        "  if (step.state === \"pending\") { throw new Error('lost after store');",
     );
     let mut lost_push = Decoder::load_entry(&entry).unwrap();
     let mut job = register(1, 300_000);
     let mut budget = TurnBudget::fresh();
     assert!(matches!(
         lost_push.step_validate(42, &mut job, &mut budget),
-        ValidateStep::Err(_)
+        ValidateStep::Err
     ));
     assert_eq!(lost_push.pending_owner(1), Some((42, "s-000001")));
     assert_eq!(lost_push.step_owner_drops(99, &mut TurnBudget::fresh()), 0);
@@ -393,10 +432,10 @@ fn wire_validate_status(
     let mut job = WireValidateJob::from_frame(id, frame, b.clone(), dir);
     for _ in 0..256 {
         let mut budget = TurnBudget::with_caps(0, 0, turn_cap);
-        match wire.step_validate(1, &mut job, &mut budget) {
-            ValidateStep::Pending => {}
-            ValidateStep::Ok(_) => return None,
-            ValidateStep::Err(code) => return Some(code),
+        match wire.step_validate_raw(1, &mut job, &mut budget) {
+            ValidateRaw::Pending => {}
+            ValidateRaw::Ok(_) => return None,
+            ValidateRaw::Err(e) => return Some(map_error_code(e.code)),
         }
     }
     panic!("wire validation did not settle");

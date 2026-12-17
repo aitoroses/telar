@@ -5,7 +5,7 @@ use super::conversation_budget::observe::{self, SeatGuard};
 use super::conversation_delivery::{OwnedFrameTag, Peer, WitnessMode};
 use super::conversation_endpoint::{ConversationEndpoint, Page};
 use super::conversation_history_index::HistoryMetrics;
-use super::conversation_inbound_frame::RequestId;
+use super::conversation_inbound_frame::{PendingClientLine, RequestId};
 use super::conversation_json_writer::{JsonWriter, WriteStep};
 use super::conversation_lifecycle::{PageKind, Stage, apply_offered_page};
 use super::conversation_wire_frame::{ValidateCursor, WireFrame};
@@ -20,34 +20,42 @@ use telar_js::{JsPlugin, Limits, RuntimeAllocator, VerifiedModule};
 pub(super) const MAX_LINE: usize = 1_048_576;
 const CALL_BYTES: usize = size_of::<u64>() + size_of::<i32>();
 const ENTRY: &str = r#"
-import { decodeConversationFrame } from "telar/conversation.js";
-const BUFS = new Map();
-const MAX_BUFS = 64;
-export const push = (id, chunk, instance, surface, seat, generation, direction, final) => {
-  const prev = BUFS.get(id);
-  if (prev === undefined && BUFS.size >= MAX_BUFS) return 1;
-  const next = (prev ?? "") + chunk;
-  if (next.length > 1048576) {
-    BUFS.delete(id);
-    return 1;
-  }
-  if (final === "0") {
-    BUFS.set(id, next);
-    return 0;
-  }
-  BUFS.delete(id);
-  const binding = { instance, surface, seat, generation };
-  const r = decodeConversationFrame(next, {binding, direction});
-  if (r.ok) return 0;
-  switch (r.code) {
+import { createConversationFrameStream } from "telar/conversation.js";
+const JOBS = new Map();
+const MAX_JOBS = 64;
+const statusCode = code => {
+  switch (code) {
     case "UNSUPPORTED_VERSION": return 2;
     case "WRONG_DIRECTION": return 3;
     case "STALE_BINDING": return 4;
     default: return 1;
   }
 };
+export const push = (id, chunk, instance, surface, seat, generation, direction, final, emit, expectedEpoch) => {
+  let job = JOBS.get(id);
+  if (job === undefined) {
+    if (JOBS.size >= MAX_JOBS) return 1;
+    const binding = { instance, surface, seat, generation };
+    job = createConversationFrameStream({ binding, direction }, { emitRequestId: emit === "1", expectedEpoch });
+    JOBS.set(id, job);
+  }
+  const isFinal = final === "1";
+  const step = job.push(chunk, isFinal);
+  if (isFinal) JOBS.delete(id);
+  if (step.state === "err") {
+    JOBS.delete(id);
+    return statusCode(step.code);
+  }
+  if (step.state === "pending") {
+    return step.reqChunk ? [0, step.reqChunk] : 0;
+  }
+  if (step.meta !== undefined) {
+    return [0, step.reqChunk, JSON.stringify(step.meta)];
+  }
+  return step.reqChunk ? [0, step.reqChunk] : 0;
+};
 export const dropBuf = id => {
-  BUFS.delete(id);
+  JOBS.delete(id);
   return 0;
 };
 "#;
@@ -108,10 +116,21 @@ impl WireValidateJob {
     }
 }
 
+struct ValidateErr {
+    #[cfg(test)]
+    code: i32,
+}
+
+enum ValidateRaw {
+    Pending,
+    Ok(WireFrame),
+    Err(ValidateErr),
+}
+
 pub(super) enum ValidateStep {
     Pending,
     Ok(WireFrame),
-    Err(&'static str),
+    Err,
 }
 
 pub(super) enum FrameEncodeJob {
@@ -147,9 +166,26 @@ impl FrameEncodeJob {
     }
 }
 
-pub(super) struct PendingInbound {
-    pub(super) job: WireValidateJob,
-    pub(super) seen: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChunkFinal {
+    More,
+    Final,
+}
+
+impl ChunkFinal {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::More => "0",
+            Self::Final => "1",
+        }
+    }
+}
+
+pub(super) enum ClientPushOutcome {
+    Pending,
+    Ok(Option<String>),
+    Err(&'static str),
+    Fault,
 }
 
 pub(super) struct PendingOffer {
@@ -176,7 +212,7 @@ pub(super) struct PendingFocusLead {
 pub(super) struct PeerWireState {
     pub(super) drain_before_next: bool,
     pub(super) owner_id: u64,
-    pub(super) inbound: Option<PendingInbound>,
+    pub(super) inbound: Option<PendingClientLine>,
     pub(super) control: VecDeque<FrameEncodeJob>,
     pub(super) activities: VecDeque<(FrameEncodeJob, OwnedFrameTag)>,
     pub(super) offer: Option<Box<PendingOffer>>,
@@ -187,8 +223,7 @@ pub(super) struct PeerWireState {
 
 impl PeerWireState {
     pub(super) fn has_pending(&self) -> bool {
-        self.inbound.is_some()
-            || !self.control.is_empty()
+        !self.control.is_empty()
             || !self.activities.is_empty()
             || self.offer.is_some()
             || self.focus_lead.is_some()
@@ -206,13 +241,16 @@ struct WireDropObligation {
     buf_id: u64,
 }
 
+const DECODER_GC_HEADROOM: usize = 65_536;
+
 pub(super) struct Decoder {
     plugin: JsPlugin,
+    base_mem_bytes: usize,
     next_id: u64,
     pending_drops: VecDeque<WireDropObligation>,
 }
 
-fn status_overhead(b: &Binding, dir: &str) -> usize {
+fn status_overhead(b: &Binding, dir: &str, expected_epoch: &str) -> usize {
     [
         b.instance.len(),
         b.surface.len(),
@@ -220,9 +258,24 @@ fn status_overhead(b: &Binding, dir: &str) -> usize {
         b.generation.len(),
         dir.len(),
         1,
+        1,
+        expected_epoch.len(),
     ]
     .into_iter()
     .fold(CALL_BYTES, usize::saturating_add)
+}
+
+pub(super) fn client_status_overhead(b: &Binding, expected_epoch: &str) -> usize {
+    status_overhead(b, WireDirection::ClientToHost.as_str(), expected_epoch)
+}
+
+const fn map_error_code(code: i32) -> &'static str {
+    match code {
+        2 => "UNSUPPORTED_VERSION",
+        3 => "WRONG_DIRECTION",
+        4 => "STALE_BINDING",
+        _ => "INVALID_FRAME",
+    }
 }
 
 impl Decoder {
@@ -245,11 +298,22 @@ impl Decoder {
             || false,
         )
         .map_err(|e| unavailable(e.to_string()))?;
+        plugin.run_gc();
+        let base_mem_bytes = plugin.memory_usage_bytes();
         Ok(Self {
             plugin,
+            base_mem_bytes,
             next_id: 0,
             pending_drops: VecDeque::new(),
         })
+    }
+
+    fn maybe_gc(&self) {
+        if self.plugin.memory_usage_bytes()
+            > self.base_mem_bytes.saturating_add(DECODER_GC_HEADROOM)
+        {
+            self.plugin.run_gc();
+        }
     }
 
     pub(super) const fn next_id(&mut self) -> u64 {
@@ -257,19 +321,23 @@ impl Decoder {
         self.next_id
     }
 
-    pub(super) fn retire_job(&mut self, owner_id: u64, seat: &str, job: &mut WireValidateJob) {
-        if !job.staged {
-            return;
-        }
-        job.staged = false;
+    pub(super) fn retire_id(&mut self, owner_id: u64, seat: &str, buf_id: u64) {
         #[cfg(not(test))]
         let _ = seat;
         self.pending_drops.push_back(WireDropObligation {
             owner_id,
             #[cfg(test)]
             seat: seat.to_owned(),
-            buf_id: job.id,
+            buf_id,
         });
+    }
+
+    pub(super) fn retire_job(&mut self, owner_id: u64, seat: &str, job: &mut WireValidateJob) {
+        if !job.staged {
+            return;
+        }
+        job.staged = false;
+        self.retire_id(owner_id, seat, job.id);
     }
 
     pub(super) fn retire_encode_job(
@@ -362,26 +430,76 @@ impl Decoder {
         work
     }
 
-    pub(super) fn start_inbound_frame(
+    fn finish_client_push_reply(
         &mut self,
-        peer: &mut Peer,
-        binding: Binding,
-        frame: WireFrame,
-    ) -> ValidateStep {
-        let mut job = WireValidateJob::from_frame(
-            self.next_id(),
-            frame,
-            binding,
-            WireDirection::ClientToHost,
-        );
-        let step = self.step_validate(peer.wire.owner_id, &mut job, &mut peer.budget);
-        if matches!(step, ValidateStep::Pending) {
-            peer.wire.inbound = Some(PendingInbound {
-                job,
-                seen: peer.seen,
-            });
+        owner_id: u64,
+        pending: &mut PendingClientLine,
+        finality: ChunkFinal,
+        reply: telar_js::WireStatusReply,
+    ) -> ClientPushOutcome {
+        match reply.code {
+            0 if finality == ChunkFinal::Final => {
+                pending.staged = false;
+                self.maybe_gc();
+                ClientPushOutcome::Ok(reply.meta)
+            }
+            0 => {
+                pending.staged = true;
+                self.maybe_gc();
+                ClientPushOutcome::Pending
+            }
+            code @ 1..=4 => {
+                pending.staged = false;
+                self.maybe_gc();
+                ClientPushOutcome::Err(map_error_code(code))
+            }
+            _ => {
+                pending.staged = false;
+                self.retire_id(owner_id, &pending.binding.seat, pending.id);
+                ClientPushOutcome::Fault
+            }
         }
-        step
+    }
+
+    pub(super) fn push_client_chunk(
+        &mut self,
+        owner_id: u64,
+        pending: &mut PendingClientLine,
+        (chunk, finality): (&str, ChunkFinal),
+        budget: &mut TurnBudget,
+    ) -> ClientPushOutcome {
+        let b = &pending.binding;
+        let dir = WireDirection::ClientToHost.as_str();
+        let req_bytes =
+            status_overhead(b, dir, &pending.expected_epoch).saturating_add(chunk.len());
+        budget.charge_encode(req_bytes);
+        let reply_cap = budget.encode_rem();
+        let fields = [
+            chunk,
+            &b.instance,
+            &b.surface,
+            &b.seat,
+            &b.generation,
+            dir,
+            finality.as_str(),
+            "1",
+            &pending.expected_epoch,
+        ];
+        let Some(reply) = self.plugin.call_status_bounded(
+            ("push", pending.id),
+            (&fields, reply_cap),
+            |frag| {
+                pending.req_builder.push_str(frag);
+                true
+            },
+            observe_transport,
+        ) else {
+            pending.staged = false;
+            self.retire_id(owner_id, &pending.binding.seat, pending.id);
+            return ClientPushOutcome::Fault;
+        };
+        budget.charge_encode(reply.reply_bytes.saturating_sub(size_of::<i32>()));
+        self.finish_client_push_reply(owner_id, pending, finality, reply)
     }
 
     pub(super) fn step_validate(
@@ -390,14 +508,65 @@ impl Decoder {
         job: &mut WireValidateJob,
         budget: &mut TurnBudget,
     ) -> ValidateStep {
+        match self.step_validate_raw(owner_id, job, budget) {
+            ValidateRaw::Pending => ValidateStep::Pending,
+            ValidateRaw::Ok(frame) => ValidateStep::Ok(frame),
+            ValidateRaw::Err(_) => ValidateStep::Err,
+        }
+    }
+
+    fn step_validate_raw(
+        &mut self,
+        owner_id: u64,
+        job: &mut WireValidateJob,
+        budget: &mut TurnBudget,
+    ) -> ValidateRaw {
         for _ in 0..64 {
             let before = budget.encode_rem();
             let step = self.validate_fragment(owner_id, job, budget);
-            if !matches!(step, ValidateStep::Pending) || budget.encode_rem() == before {
+            if !matches!(step, ValidateRaw::Pending) || budget.encode_rem() == before {
                 return step;
             }
         }
-        ValidateStep::Pending
+        ValidateRaw::Pending
+    }
+
+    fn finish_validate_reply(
+        &mut self,
+        owner_id: u64,
+        job: &mut WireValidateJob,
+        reply: Option<i32>,
+        finality: ChunkFinal,
+    ) -> ValidateRaw {
+        match reply {
+            Some(0) if finality == ChunkFinal::Final => {
+                self.maybe_gc();
+                ValidateRaw::Ok(mem::take(&mut job.frame))
+            }
+            Some(0) => {
+                self.maybe_gc();
+                ValidateRaw::Pending
+            }
+            Some(code @ 1..=4) => {
+                job.staged = false;
+                self.maybe_gc();
+                #[cfg(not(test))]
+                let _ = code;
+                ValidateRaw::Err(ValidateErr {
+                    #[cfg(test)]
+                    code,
+                })
+            }
+            _ => {
+                job.staged = true;
+                let seat = job.binding.seat.clone();
+                self.retire_job(owner_id, &seat, job);
+                ValidateRaw::Err(ValidateErr {
+                    #[cfg(test)]
+                    code: 1,
+                })
+            }
+        }
     }
 
     fn validate_fragment(
@@ -405,15 +574,19 @@ impl Decoder {
         owner_id: u64,
         job: &mut WireValidateJob,
         budget: &mut TurnBudget,
-    ) -> ValidateStep {
+    ) -> ValidateRaw {
         let b = &job.binding;
         let dir = job.direction.as_str();
-        let fixed = status_overhead(b, dir);
+        let fixed = status_overhead(b, dir, "");
         let room = budget.encode_rem().saturating_sub(fixed);
         let Some((chunk, done)) = job.cursor.next_chunk(&job.frame, room, budget) else {
-            return ValidateStep::Pending;
+            return ValidateRaw::Pending;
         };
-        let take = chunk.len();
+        let finality = if done {
+            ChunkFinal::Final
+        } else {
+            ChunkFinal::More
+        };
         let fields = [
             chunk,
             &b.instance,
@@ -421,32 +594,16 @@ impl Decoder {
             &b.seat,
             &b.generation,
             dir,
-            if done { "1" } else { "0" },
+            finality.as_str(),
+            "0",
+            "",
         ];
-        budget.charge_encode(fixed.saturating_add(take));
+        budget.charge_encode(fixed.saturating_add(chunk.len()));
         let reply = self
             .plugin
             .call_status("push", job.id, &fields, observe_transport);
         job.staged = !done;
-        match reply {
-            Some(0) if done => ValidateStep::Ok(mem::take(&mut job.frame)),
-            Some(0) => ValidateStep::Pending,
-            Some(code @ 1..=4) => {
-                job.staged = false;
-                ValidateStep::Err(match code {
-                    2 => "UNSUPPORTED_VERSION",
-                    3 => "WRONG_DIRECTION",
-                    4 => "STALE_BINDING",
-                    _ => "INVALID_FRAME",
-                })
-            }
-            _ => {
-                job.staged = true;
-                let seat = job.binding.seat.clone();
-                self.retire_job(owner_id, &seat, job);
-                ValidateStep::Err("INVALID_FRAME")
-            }
-        }
+        self.finish_validate_reply(owner_id, job, reply, finality)
     }
 
     fn step_encoding_phase(
@@ -465,12 +622,12 @@ impl Decoder {
         let bytes = match writer.step(budget, &mut metrics) {
             WriteStep::Pending => return Some(ValidateStep::Pending),
             WriteStep::Overflow | WriteStep::SoftLimit => {
-                return Some(ValidateStep::Err("INVALID_FRAME"));
+                return Some(ValidateStep::Err);
             }
             WriteStep::Done(bytes) => bytes,
         };
         let Ok(line) = String::from_utf8(bytes) else {
-            return Some(ValidateStep::Err("INVALID_FRAME"));
+            return Some(ValidateStep::Err);
         };
         let val = WireValidateJob::new(*id, line, binding.clone(), WireDirection::HostToClient);
         *job = FrameEncodeJob::Validating(val);
@@ -500,7 +657,7 @@ impl Decoder {
             let mut budget = TurnBudget::fresh();
             match self.step_encode(0, &mut job, &mut budget) {
                 ValidateStep::Ok(frame) => return Some(frame.into_single_string()),
-                ValidateStep::Err(_) => return None,
+                ValidateStep::Err => return None,
                 ValidateStep::Pending => {}
             }
         }
@@ -532,8 +689,11 @@ pub(super) fn retire_peer_ready_upsert(decoder: &mut Decoder, peer: &mut Peer) {
 pub(super) fn clear_peer_non_control_wire(decoder: &mut Decoder, peer: &mut Peer) {
     let owner_id = peer.wire.owner_id;
     let seat = peer_wire_seat(peer);
-    if let Some(mut p) = peer.wire.inbound.take() {
-        decoder.retire_job(owner_id, &seat, &mut p.job);
+    if let Some(mut p) = peer.wire.inbound.take()
+        && p.staged
+    {
+        p.staged = false;
+        decoder.retire_id(owner_id, &seat, p.id);
     }
     while let Some((mut j, _)) = peer.wire.activities.pop_front() {
         decoder.retire_encode_job(owner_id, &seat, &mut j);
@@ -579,372 +739,13 @@ pub(super) fn clear_peer_focus_wire(decoder: &mut Decoder, peer: &mut Peer, requ
     }
 }
 
-pub(super) fn step_pending_control(ep: &mut ConversationEndpoint, peer: &mut Peer) -> usize {
-    let mut work = 0_usize;
-    while !peer.dead {
-        let Some(mut job) = peer.wire.control.pop_front() else {
-            break;
-        };
-        work = work.saturating_add(1);
-        match ep
-            .decoder
-            .step_encode(peer.wire.owner_id, &mut job, &mut peer.budget)
-        {
-            ValidateStep::Pending => {
-                peer.wire.control.push_front(job);
-                break;
-            }
-            ValidateStep::Ok(frame) => {
-                let _ = peer.queue_control_frame(frame);
-            }
-            ValidateStep::Err(_) => {}
-        }
-    }
-    work
-}
-
-pub(super) fn queue_activity_frame(
-    ep: &mut ConversationEndpoint,
-    peer: &mut Peer,
-    binding: &Binding,
-    activity: &Value,
-    tag: OwnedFrameTag,
-) {
-    let id = ep.decoder.next_id();
-    if let Some(job) = FrameEncodeJob::from_body(id, binding, "activity", activity) {
-        peer.wire.activities.push_back((job, tag));
-    }
-}
-
-pub(super) fn step_pending_activities(ep: &mut ConversationEndpoint, peer: &mut Peer) -> usize {
-    let mut work = 0_usize;
-    while !peer.dead {
-        let Some((mut job, tag)) = peer.wire.activities.pop_front() else {
-            break;
-        };
-        work = work.saturating_add(1);
-        match ep
-            .decoder
-            .step_encode(peer.wire.owner_id, &mut job, &mut peer.budget)
-        {
-            ValidateStep::Pending => {
-                peer.wire.activities.push_front((job, tag));
-                break;
-            }
-            ValidateStep::Ok(line) => {
-                let _ = peer.queue_owned(line, tag);
-            }
-            ValidateStep::Err(_) => {}
-        }
-    }
-    work
-}
-
-pub(super) fn queue_offer_frame(
-    ep: &mut ConversationEndpoint,
-    peer: &mut Peer,
-    (op_id, request, kind): (u64, &RequestId, PageKind),
-    page: Page,
-    deadline: i64,
-) -> usize {
-    let Some((binding, _owner)) = peer
-        .stage
-        .client()
-        .and_then(|c| Some((c.binding.clone(), c.owner()?)))
-    else {
-        return 0;
-    };
-    let id = ep.decoder.next_id();
-    peer.wire.drain_before_next = page.encoded_line.is_some() && !page.complete;
-    let job = if let Some(pre) = page.encoded_line {
-        FrameEncodeJob::from_pre_encoded(id, binding, *pre)
-    } else {
-        let req_str = request.to_string_owned();
-        let body = json!({
-            "requestId": req_str,
-            "cursor": page.cursor,
-            "items": page.items,
-            "complete": page.complete
-        });
-        let Some(job) = FrameEncodeJob::from_body(id, &binding, "snapshot", &body) else {
-            ep.gap(peer, request);
-            return 1;
-        };
-        job
-    };
-    peer.wire.offer = Some(Box::new(PendingOffer {
-        #[cfg(test)]
-        lease: page.lease,
-        job,
-        op_id,
-        request: request.clone(),
-        kind,
-        cursor: page.cursor,
-        complete: page.complete,
-        deadline,
-    }));
-    step_pending_offer(ep, peer, None)
-}
-
-pub(super) fn step_pending_offer(
-    ep: &mut ConversationEndpoint,
-    peer: &mut Peer,
-    clock: Option<&dyn Clock>,
-) -> usize {
-    let Some(mut offer) = peer.wire.offer.take() else {
-        return 0;
-    };
-    if let Some(clk) = clock
-        && offer.deadline > 0
-        && clk.now_utc_ms().as_i64() > offer.deadline
-    {
-        let seat = peer_wire_seat(peer);
-        ep.decoder
-            .retire_encode_job(peer.wire.owner_id, &seat, &mut offer.job);
-        ep.gap(peer, &offer.request);
-        return 1;
-    }
-    #[cfg(test)]
-    if let (Some(lease), FrameEncodeJob::Validating(job)) = (&offer.lease, &offer.job) {
-        lease.validating(&job.frame);
-    }
-    match ep
-        .decoder
-        .step_encode(peer.wire.owner_id, &mut offer.job, &mut peer.budget)
-    {
-        ValidateStep::Pending => {
-            peer.wire.offer = Some(offer);
-        }
-        ValidateStep::Err(_) => {
-            ep.gap(peer, &offer.request);
-        }
-        ValidateStep::Ok(line) => {
-            let finish = || finish_validated_offer(ep, peer, &mut offer, line);
-            #[cfg(test)]
-            super::conversation_live_ledger::live_ledger::measure_loop_alloc(finish);
-            #[cfg(not(test))]
-            finish();
-        }
-    }
-    1
-}
-
-fn finish_validated_offer(
-    ep: &mut ConversationEndpoint,
-    peer: &mut Peer,
-    offer: &mut PendingOffer,
-    frame: WireFrame,
-) {
-    if !ep.peer_authorized(peer) {
-        peer.clear_out();
-        peer.dead = true;
-        ep.release_peer(peer);
-        return;
-    }
-    let focus =
-        (offer.kind == PageKind::Focus).then(|| (offer.op_id, offer.request.to_string_owned()));
-    let Some(tag) = peer.client_frame_tag(Some(offer.request.clone()), focus, WitnessMode::Check)
-    else {
-        return;
-    };
-    let end = if offer.complete {
-        let Some(end) = peer.queue_boundary_owned(frame, tag) else {
-            return;
-        };
-        Some(end)
-    } else {
-        if !peer.queue_owned(frame, tag) {
-            return;
-        }
-        None
-    };
-    #[cfg(test)]
-    if let Some(lease) = offer.lease.take() {
-        lease.queued(peer);
-    }
-    apply_offered_page(
-        peer,
-        (offer.op_id, &offer.request, offer.kind),
-        mem::take(&mut offer.cursor),
-        end,
-        offer.deadline,
-    );
-}
-
-pub(super) fn queue_focus_lead_frame(
-    ep: &mut ConversationEndpoint,
-    peer: &mut Peer,
-    (op_id, binding, request): (u64, &Binding, &str),
-    tag: OwnedFrameTag,
-    first: Page,
-) {
-    let id = ep.decoder.next_id();
-    let body = json!({ "requestId": request });
-    let Some(job) = FrameEncodeJob::from_body(id, binding, "focus", &body) else {
-        return;
-    };
-    peer.wire.focus_lead = Some(Box::new(PendingFocusLead {
-        job,
-        tag,
-        op_id,
-        request: request.to_owned(),
-        first,
-    }));
-    let _ = step_pending_focus_lead(ep, peer);
-}
-
-pub(super) enum ReadyUpsert {
-    Validating(WireValidateJob),
-    Validated(WireFrame),
-}
-
-pub(super) enum UpsertQueueOutcome {
-    Queued,
-    Deferred,
-    Failed,
-}
-
-pub(super) fn step_ready_upsert_wire(
-    ep: &mut ConversationEndpoint,
-    peer: &mut Peer,
-    request: &RequestId,
-    ready: ReadyUpsert,
-    (items_rem, bytes_rem, out_limit, turn_items): (usize, usize, usize, usize),
-) -> (UpsertQueueOutcome, usize) {
-    let line = match ready {
-        ReadyUpsert::Validated(line) => line,
-        ReadyUpsert::Validating(mut job) => {
-            if peer.out_len().saturating_add(job.line_len()) >= out_limit {
-                let seat = peer_wire_seat(peer);
-                ep.decoder.retire_job(peer.wire.owner_id, &seat, &mut job);
-                ep.gap(peer, request);
-                return (UpsertQueueOutcome::Failed, 0);
-            }
-            match ep
-                .decoder
-                .step_validate(peer.wire.owner_id, &mut job, &mut peer.budget)
-            {
-                ValidateStep::Pending => {
-                    if let Stage::Client(c) = &mut peer.stage {
-                        c.ready_upsert = Some(ReadyUpsert::Validating(job));
-                    }
-                    return (UpsertQueueOutcome::Deferred, 0);
-                }
-                ValidateStep::Err(_) => {
-                    ep.gap(peer, request);
-                    return (UpsertQueueOutcome::Failed, 0);
-                }
-                ValidateStep::Ok(line) => line,
-            }
-        }
-    };
-    let len = line.len();
-    if len > bytes_rem && items_rem < turn_items {
-        if let Stage::Client(c) = &mut peer.stage {
-            c.ready_upsert = Some(ReadyUpsert::Validated(line));
-        }
-        return (UpsertQueueOutcome::Deferred, 0);
-    }
-    if peer.out_len().saturating_add(len) >= out_limit {
-        ep.gap(peer, request);
-        return (UpsertQueueOutcome::Failed, 0);
-    }
-    let Some(tag) = peer.client_frame_tag(None, None, WitnessMode::Check) else {
-        return (UpsertQueueOutcome::Deferred, 0);
-    };
-    let _ = peer.queue_owned(line, tag);
-    #[cfg(test)]
-    observe::record_live_upsert_queued(len);
-    (UpsertQueueOutcome::Queued, len)
-}
-
-pub(super) fn queue_initial_activity(ep: &mut ConversationEndpoint, peer: &mut Peer) {
-    let Some(tag) = peer.client_frame_tag(None, None, WitnessMode::Skip) else {
-        return;
-    };
-    let (binding, shown) = {
-        let Stage::Client(c) = &mut peer.stage else {
-            return;
-        };
-        let shown = ep
-            .perms
-            .activity
-            .get(&c.binding.seat)
-            .cloned()
-            .unwrap_or_else(|| json!({ "state": "idle" }));
-        if c.activity.replace(shown.clone()).as_ref() == Some(&shown) {
-            return;
-        }
-        (c.binding.clone(), shown)
-    };
-    queue_activity_frame(ep, peer, &binding, &shown, tag);
-}
-
-pub(super) fn step_closing_peer(ep: &mut ConversationEndpoint, peer: &mut Peer) -> usize {
-    let drop_work = ep
-        .decoder
-        .step_owner_drops(peer.wire.owner_id, &mut peer.budget);
-    let mut work = drop_work.saturating_add(step_pending_control(ep, peer));
-    let fl = ep.flush_control(peer);
-    work = work.saturating_add(fl.sent);
-    let more = !peer.dead
-        && (peer.wire.has_pending_control()
-            || ep.decoder.has_pending_drops_for(peer.wire.owner_id));
-    work.saturating_add(usize::from(more))
-}
-
-pub(super) enum PreStepWire {
-    Stop(usize),
-    Continue(usize),
-}
-
-pub(super) fn step_wire_before_action(
-    ep: &mut ConversationEndpoint,
-    peer: &mut Peer,
-    clock: &dyn Clock,
-) -> PreStepWire {
-    let drop_work = ep
-        .decoder
-        .step_owner_drops(peer.wire.owner_id, &mut peer.budget);
-    if ep.decoder.has_pending_drops_for(peer.wire.owner_id) {
-        return PreStepWire::Stop(drop_work);
-    }
-    let work = drop_work.saturating_add(step_pending_activities(ep, peer));
-    if !peer.wire.activities.is_empty() || peer.dead {
-        return PreStepWire::Stop(work);
-    }
-    if peer.wire.focus_lead.is_some() {
-        return PreStepWire::Stop(work.saturating_add(step_pending_focus_lead(ep, peer)));
-    }
-    if peer.wire.offer.is_some() {
-        return PreStepWire::Stop(work.saturating_add(step_pending_offer(ep, peer, Some(clock))));
-    }
-    PreStepWire::Continue(work)
-}
-
-pub(super) fn step_pending_focus_lead(ep: &mut ConversationEndpoint, peer: &mut Peer) -> usize {
-    let Some(mut lead) = peer.wire.focus_lead.take() else {
-        return 0;
-    };
-    match ep
-        .decoder
-        .step_encode(peer.wire.owner_id, &mut lead.job, &mut peer.budget)
-    {
-        ValidateStep::Pending => {
-            peer.wire.focus_lead = Some(lead);
-            1
-        }
-        ValidateStep::Err(_) => 1,
-        ValidateStep::Ok(line) => {
-            if peer.queue_owned(line, lead.tag) {
-                let req = RequestId::from_str(&lead.request);
-                let _ =
-                    queue_offer_frame(ep, peer, (lead.op_id, &req, PageKind::Focus), lead.first, 0);
-            }
-            1
-        }
-    }
-}
+#[path = "conversation_wire_steps.rs"]
+mod steps;
+pub(super) use steps::{
+    PreStepWire, ReadyUpsert, UpsertQueueOutcome, queue_activity_frame, queue_focus_lead_frame,
+    queue_initial_activity, queue_offer_frame, step_closing_peer, step_pending_control,
+    step_ready_upsert_wire, step_wire_before_action,
+};
 
 #[cfg(test)]
 #[path = "conversation_wire_test.rs"]

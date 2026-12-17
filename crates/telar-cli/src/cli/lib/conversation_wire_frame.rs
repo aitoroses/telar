@@ -165,35 +165,6 @@ impl WireFrame {
         Self { chunks, total_len }
     }
 
-    pub(super) fn from_chunks(raw_chunks: Vec<Vec<u8>>) -> Self {
-        let mut out = Self::default();
-        for chunk in raw_chunks {
-            out.push_raw(chunk);
-        }
-        out
-    }
-
-    pub(super) fn pop_raw_front(&mut self) -> Option<Vec<u8>> {
-        match self.chunks.pop_front()? {
-            FrameChunk::Raw(b) => {
-                self.total_len = self.total_len.saturating_sub(b.len());
-                Some(b)
-            }
-            FrameChunk::JsonStr { text, escaped_len } => {
-                self.total_len = self.total_len.saturating_sub(escaped_len);
-                let mut out = Vec::with_capacity(escaped_len);
-                push_json_escaped_str(&mut out, &text);
-                Some(out)
-            }
-            FrameChunk::JsonArc { text, escaped_len } => {
-                self.total_len = self.total_len.saturating_sub(escaped_len);
-                let mut out = Vec::with_capacity(escaped_len);
-                push_json_escaped_str(&mut out, &text);
-                Some(out)
-            }
-        }
-    }
-
     pub(super) fn push_request_id(&mut self, req: &RequestId) {
         for (text, escaped_len) in req.chunks() {
             self.push_json_arc(Arc::clone(text), *escaped_len);
