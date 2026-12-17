@@ -22,7 +22,7 @@
   "crates/telar-core/src/case/lib/effects.rs": 1621,
   "crates/telar-core/src/case/lib/engine.rs": 1119,
   "crates/telar-core/src/case/lib/needs.rs": 1183,
-  "crates/telar-core/src/case/lib/table_apply.rs": 1407,
+  "crates/telar-core/src/case/lib/table_apply.rs": 1404,
   "crates/telar-core/src/protocol/lib/admit_wire.rs": 1550,
   "crates/telar-core/src/protocol/lib/schema.rs": 1114,
   "crates/telar-core/tests/formal/explore.rs": 2726,

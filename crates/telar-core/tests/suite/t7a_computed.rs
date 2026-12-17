@@ -211,6 +211,21 @@ mod tests {
     }
 
     #[test]
+    fn awaited_checks_only_evaluate_steps_with_observations() {
+        let calls = Rc::new(Cell::new(0));
+        let mut eng = engine_with(
+            &[step("reply", "left", &[ANSWER, &cmp("cmp.gt")])],
+            Box::new(Counting(Rc::clone(&calls))),
+        );
+        let case = eng.open_case(&proto(), data("5")).unwrap().case_id;
+        calls.set(0);
+        assert_eq!(eng.case_awaited_checks(&case), Vec::<AwaitedCheck>::new());
+        assert_eq!(calls.get(), 0);
+        assert_eq!(eng.debts(&case).len(), 1);
+        assert!(calls.get() > 0);
+    }
+
+    #[test]
     fn answer_step_needs_its_computed_check_at_submission() {
         let mut eng = engine(&[step("reply", "left", &[ANSWER, &cmp("cmp.gt")])]);
         let lead = RoleName::new("lead").unwrap();
