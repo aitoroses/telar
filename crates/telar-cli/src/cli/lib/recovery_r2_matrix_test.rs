@@ -2,8 +2,8 @@
 mod matrix {
     use super::super::super::super::super::host::load_host_state;
     use super::super::super::super::super::recovery_r2_test::recovery_r2::fixture::{
-        PROFILE_A, SEAT, T0, Team, charges, edit_config, ended, notices, opened, read_json,
-        seat_prompts, staged_text, state_file, team, try_passes,
+        PROFILE_A, SEAT, T0, Team, edit_config, ended, opened, read_json, recorded, seat_prompts,
+        staged_text, state_file, team, try_passes,
     };
     use super::super::super::super::super::recovery_r2_test::recovery_r2::seam::{go_on, stop_at};
     use super::super::super::super::super::seat_hold::with_trail;
@@ -33,8 +33,8 @@ mod matrix {
         );
     }
 
-    fn priced(t: &Team) -> Vec<Value> {
-        let rows = charges(t).into_iter().map(|w: Work| {
+    fn priced(charges: Vec<Work>) -> Vec<Value> {
+        let rows = charges.into_iter().map(|w| {
             let evidence = w.evidence.map(|e| e.to_exact_json().to_json_string());
             let cases: Vec<String> = w.cases.iter().map(|c| c.as_str().to_owned()).collect();
             let text = |s: Option<NonEmptyString>| s.map(|s| s.as_str().to_owned());
@@ -68,26 +68,27 @@ mod matrix {
     }
 
     fn settled(t: &Team) -> Value {
+        let facts = recorded(t);
         let errors = t.home.state_dir.join("runner-errors.json");
         let failure = errors.exists().then(|| read_json(&errors)[SEAT].clone());
         json!({
-            "charges": priced(t),
+            "charges": priced(facts.charges),
             "seat": read_json(&state_file(t, "seats", SEAT)),
             "turn": read_json(&state_file(t, "turns", SEAT)),
             "failure": failure,
-            "notices": notices(t),
+            "notices": facts.notices,
             "staged": staged_text(t, SEAT),
             "prompts": seat_prompts(t, SEAT),
         })
     }
 
     fn blocked(t: &Team, detail: &str, prompts: usize) {
-        let before = (priced(t), staged_text(t, SEAT));
+        let before = (priced(recorded(t).charges), staged_text(t, SEAT));
         for at in [T0 + 60_000, T0 + 600_000, T0 + 3_600_000] {
             let err = try_passes(t, &[at]);
             let line = format!("seat {SEAT}: COMPLETION_CONFLICT: seat {SEAT}: {detail}");
             assert!(err.contains(&line), "{err}");
-            assert_eq!((priced(t), staged_text(t, SEAT)), before);
+            assert_eq!((priced(recorded(t).charges), staged_text(t, SEAT)), before);
             assert_eq!(seat_prompts(t, SEAT), prompts);
         }
         let seat = read_json(&state_file(t, "seats", SEAT));
@@ -107,7 +108,7 @@ mod matrix {
         let resolving = staged["body"]["resolving"].as_object().unwrap();
         assert!(!resolving.contains_key("phase"), "{staged}");
         blocked(&t, "its paid result is still resolving", 1);
-        assert_eq!(priced(&t).len(), 0);
+        assert_eq!(priced(recorded(&t).charges).len(), 0);
     }
 
     #[test]
@@ -127,7 +128,7 @@ mod matrix {
         assert!(err.contains("outcome failed"), "{err}");
         blocked(&t, "its paid result is still resolving", 1);
         assert!(staged_text(&t, SEAT).unwrap().contains("\"resolving\""));
-        assert_eq!(priced(&t).len(), 0);
+        assert_eq!(priced(recorded(&t).charges).len(), 0);
     }
 
     #[test]
@@ -142,7 +143,7 @@ mod matrix {
         let err = try_passes(&t, &[T0]);
         assert!(err.contains("another completion record is staged"), "{err}");
         blocked(&t, "its completion record is unreadable", 1);
-        assert_eq!(priced(&t).len(), 0);
+        assert_eq!(priced(recorded(&t).charges).len(), 0);
     }
 
     fn base(tag: &str, a: &[Value], b: Option<&[Value]>) -> Value {
@@ -286,7 +287,7 @@ mod matrix {
             s["profileSessions"][PROFILE_A] = json!("sess-other");
         });
         blocked(&t, &format!("another session is saved for {PROFILE_A}"), 1);
-        assert_eq!(priced(&t).len(), 0);
+        assert_eq!(priced(recorded(&t).charges).len(), 0);
     }
 
     #[test]
@@ -320,6 +321,6 @@ mod matrix {
         .unwrap();
         let detail = "turn 1 is counted or used but not committed";
         blocked(&t, detail, 1);
-        assert_eq!(priced(&t).len(), 1);
+        assert_eq!(priced(recorded(&t).charges).len(), 1);
     }
 }
