@@ -4,7 +4,8 @@
     reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
 )]
 pub(crate) mod tests {
-    use crate::{host_runners::tests::World, support::telar_bin};
+    use crate::host_runners::tests::World;
+    use crate::support::{assert_acme_init, install_local_acme, telar_bin};
     use core::time::Duration;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -255,7 +256,7 @@ for raw in sys.stdin:
         Two,
     }
 
-    pub(crate) fn install_acp_reviewer(w: &World, steps_kind: Steps, cfg_json: &str) {
+    fn reviewer_module(steps_kind: Steps) -> String {
         let steps = match steps_kind {
             Steps::Two => {
                 r#"states: ["open", "mid", "done"], start: "open", final: ["done"], steps: [step("step1", { from: "open", to: "mid", needs: [answer(reviewer, empty)] }), step("step2", { from: "mid", to: "done", needs: [answer(reviewer, empty)] })]"#
@@ -264,18 +265,38 @@ for raw in sys.stdin:
                 r#"states: ["open", "done"], start: "open", final: ["done"], steps: [step("finish", { from: "open", to: "done", needs: [answer(reviewer, empty)] })]"#
             }
         };
-        let inst = format!(
+        format!(
             "import {{ answer, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t }} from \"telar/spec\";\nimport {{ acpRuntime }} from \"telar/std\";\nconst reviewer = role(\"reviewer\", {{ view: \"all\" }});\nconst ops = defineClass(\"ops\", {{ authorized: [reviewer] }});\nconst empty = contract(\"empty\", {{}});\nconst review = protocol(\"review\", {{ data: fields({{ title: t.string({{ nonEmpty: true }}) }}), {steps} }});\nexport const acme = defineInstallation({{ name: \"acme\", runtimes: [acpRuntime], spec: () => installation({{ name: \"acme\", roles: [reviewer], classes: [ops], protocols: [review], root: review, roster: {{ seating: {{}}, caps: {{}}, bindings: {{ reviewer: {{ by: \"case\" }} }} }} }}) }});\nexport const {{ declare, call }} = acme;\n"
-        );
-        fs::write(w.dir.join("installation.ts"), inst).unwrap();
-        w.telar()
-            .args(["init", "./installation.ts"])
-            .assert()
-            .code(0);
+        )
+    }
+
+    fn install_reviewer(w: &World, steps_kind: Steps, seating: &str) {
+        install_local_acme(w, &reviewer_module(steps_kind));
         let config = format!(
-            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Review PR\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-rev\", cfg: {cfg_json} }} }} }} }} }} as never);\n"
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Review PR\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", {seating} }} }} }} }} as never);\n"
         );
         fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+    }
+
+    pub(crate) fn install_acp_reviewer(w: &World, steps_kind: Steps, cfg_json: &str) {
+        install_reviewer(
+            w,
+            steps_kind,
+            &format!(
+                "profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-rev\", cfg: {cfg_json} }}"
+            ),
+        );
+    }
+
+    pub(crate) fn install_acp_reviewer_profiles(w: &World, steps_kind: Steps, profiles_json: &str) {
+        install_reviewer(w, steps_kind, &format!("profiles: {profiles_json}"));
+    }
+
+    #[test]
+    fn reviewer_fixtures_match_init_for_both_protocols() {
+        for steps in [Steps::One, Steps::Two] {
+            assert_acme_init(&reviewer_module(steps));
+        }
     }
 
     pub(crate) fn read_acp_log(path: &Path) -> Vec<Value> {
@@ -1597,29 +1618,6 @@ for raw in sys.stdin:
         let cfg_path = w.dir.join(format!("fake-acp-{name}.json"));
         fs::write(&cfg_path, serde_json::to_string_pretty(cfg).unwrap()).unwrap();
         (exe.display().to_string(), cfg_path.display().to_string())
-    }
-
-    pub(crate) fn install_acp_reviewer_profiles(w: &World, steps_kind: Steps, profiles_json: &str) {
-        let steps = match steps_kind {
-            Steps::Two => {
-                r#"states: ["open", "mid", "done"], start: "open", final: ["done"], steps: [step("step1", { from: "open", to: "mid", needs: [answer(reviewer, empty)] }), step("step2", { from: "mid", to: "done", needs: [answer(reviewer, empty)] })]"#
-            }
-            Steps::One => {
-                r#"states: ["open", "done"], start: "open", final: ["done"], steps: [step("finish", { from: "open", to: "done", needs: [answer(reviewer, empty)] })]"#
-            }
-        };
-        let inst = format!(
-            "import {{ answer, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t }} from \"telar/spec\";\nimport {{ acpRuntime }} from \"telar/std\";\nconst reviewer = role(\"reviewer\", {{ view: \"all\" }});\nconst ops = defineClass(\"ops\", {{ authorized: [reviewer] }});\nconst empty = contract(\"empty\", {{}});\nconst review = protocol(\"review\", {{ data: fields({{ title: t.string({{ nonEmpty: true }}) }}), {steps} }});\nexport const acme = defineInstallation({{ name: \"acme\", runtimes: [acpRuntime], spec: () => installation({{ name: \"acme\", roles: [reviewer], classes: [ops], protocols: [review], root: review, roster: {{ seating: {{}}, caps: {{}}, bindings: {{ reviewer: {{ by: \"case\" }} }} }} }}) }});\nexport const {{ declare, call }} = acme;\n"
-        );
-        fs::write(w.dir.join("installation.ts"), inst).unwrap();
-        w.telar()
-            .args(["init", "./installation.ts"])
-            .assert()
-            .code(0);
-        let config = format!(
-            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Review PR\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profiles: {profiles_json} }} }} }} }} as never);\n"
-        );
-        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
     }
 
     fn two_profile_json(
