@@ -200,6 +200,17 @@ mod tests {
     }
 
     #[test]
+    fn short_command_keeps_exit_code_and_both_outputs() {
+        let args = sh_args("printf exact; printf detail >&2; exit 23");
+        let power = process_power(vec![AllowedCommand::new("/bin/sh", args.clone()).unwrap()]);
+        let request = CommandRequest::new("/bin/sh", args);
+        let got = power.run_command(&request).unwrap();
+        assert_eq!(got.exit_code(), 23);
+        assert_eq!(got.stdout(), "exact");
+        assert_eq!(got.stderr(), "detail");
+    }
+
+    #[test]
     fn run_command_with_deadline_refuses_expired_launch_and_caps_wait() {
         let dir = scratch("powers-cmd-deadline").unwrap();
         let marker = dir.join("spawned");

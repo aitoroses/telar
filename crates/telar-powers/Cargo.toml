@@ -17,6 +17,9 @@ tempfile.workspace = true
 thiserror.workspace = true
 ureq.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+kqueue.workspace = true
+
 [features]
 fixture = []
 
