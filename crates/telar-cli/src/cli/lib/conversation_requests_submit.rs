@@ -1,7 +1,7 @@
 use super::{
-    Binding, Candidate, ConversationRequests, EchoInterval, EchoWitness, RESERVE, Reason, Receipt,
-    State, SubmitClaim, SubmitLink, WorkOutcome, Write, bounded, check_interval, check_witness,
-    conflict, guard_seat_in,
+    Binding, Candidate, Commit, ConversationRequests, EchoInterval, EchoWitness, RESERVE, Reason,
+    Receipt, State, SubmitClaim, SubmitLink, WorkOutcome, Write, bounded, check_interval,
+    check_witness, conflict, guard_seat_in,
 };
 
 #[expect(
@@ -81,6 +81,7 @@ impl ConversationRequests {
             launch: link.launch.clone(),
             witness,
             link: Some(link),
+            commit: None,
         };
         let Err(err) = self.store(&journal, 0) else {
             return Ok(());
@@ -110,6 +111,82 @@ impl ConversationRequests {
             self.store(&journal, 0)?;
         }
         Ok(moved)
+    }
+
+    pub(in super::super) fn commit_work(
+        &self,
+        (binding, id, launch): (&Binding, &str, &str),
+        commit: &Commit,
+    ) -> Result<(), String> {
+        self.admissible(binding, id)?;
+        if !bounded(&commit.work) || WorkOutcome::parse(&commit.outcome).is_none() {
+            return Err(String::from("REFUSED: the commitment is invalid"));
+        }
+        let _guard = guard_seat_in(&self.state_dir, &binding.seat)?;
+        let mut journal = self.load(&binding.seat)?;
+        let row = journal
+            .requests
+            .iter_mut()
+            .find(|r| r.is(binding, id))
+            .ok_or_else(|| String::from("REFUSED: no such request"))?;
+        match &mut row.state {
+            State::Executing {
+                launch: l,
+                commit: held,
+                ..
+            } if l == launch => {
+                if held.as_ref() == Some(commit) {
+                    return Ok(());
+                }
+                if held.is_some() {
+                    return Err(conflict());
+                }
+                *held = Some(commit.clone());
+            }
+            State::Settled {
+                launch: l, work: w, ..
+            } if l == launch && *w == commit.work => return Ok(()),
+            State::Pending { .. }
+            | State::Prepared { .. }
+            | State::Executing { .. }
+            | State::Settled { .. }
+            | State::Refused { .. }
+            | State::Refusing { .. }
+            | State::Indeterminate { .. }
+            | State::Control { .. } => return Err(conflict()),
+        }
+        self.store(&journal, 0)
+    }
+
+    pub(in super::super) fn committed(
+        &self,
+        seat: &str,
+    ) -> Result<Vec<(Binding, String, SubmitLink, Commit)>, String> {
+        let journal = self.load(seat)?;
+        Ok(journal
+            .requests
+            .iter()
+            .filter_map(|r| match &r.state {
+                State::Executing {
+                    link: Some(link),
+                    commit: Some(commit),
+                    ..
+                } => Some((
+                    journal.binding(r),
+                    r.id.clone(),
+                    link.clone(),
+                    commit.clone(),
+                )),
+                State::Pending { .. }
+                | State::Prepared { .. }
+                | State::Executing { .. }
+                | State::Settled { .. }
+                | State::Refused { .. }
+                | State::Refusing { .. }
+                | State::Indeterminate { .. }
+                | State::Control { .. } => None,
+            })
+            .collect())
     }
 
     pub(in super::super) fn requeue_prepared(&self, seat: &str) -> Result<bool, String> {

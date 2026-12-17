@@ -13,7 +13,7 @@ mod collect {
         staged_text, state_file, team,
     };
     use crate::cli::lib::recovery_r2_test::recovery_r2::seam::{go_on, stop_at};
-    use crate::cli::lib::turn_completion::{Ready, Staged, load};
+    use crate::cli::lib::turn_completion::{Ready, Staged, load, remove};
     use crate::cli::{Binding, Receipt};
     use serde_json::{Value, json};
     use std::fs;
@@ -523,6 +523,54 @@ mod collect {
             for n in [10_000, 20_000] {
                 assert_submit_settled(&s, &ready, (n, &label));
             }
+        }
+    }
+
+    #[test]
+    fn a_committed_only_submit_repairs_from_its_commitment() {
+        let _reset = SeamReset;
+        for mode in MODES {
+            let label = format!("{mode} repair");
+            let (s, mut host, lock) = submit_start(mode);
+            let ready = collect_under_lock(&s, &mut host, &label);
+            drop(close(&s.rig.t, host, &mut Vec::new()));
+            lock.release();
+            stop_at_receipt(&s, &label);
+            remove(&s.rig.t.home, SEAT).unwrap();
+            assert_eq!(staged_text(&s.rig.t, SEAT), None, "{label}");
+            for n in [10_000, 20_000] {
+                assert_submit_settled(&s, &ready, (n, &label));
+            }
+        }
+    }
+
+    #[test]
+    fn a_committed_only_submit_with_unproven_effects_blocks_the_seat() {
+        let _reset = SeamReset;
+        for mode in MODES {
+            let label = format!("{mode} unproven");
+            let (s, mut host, lock) = submit_start(mode);
+            let _ready = collect_under_lock(&s, &mut host, &label);
+            drop(close(&s.rig.t, host, &mut Vec::new()));
+            lock.release();
+            stop_at_receipt(&s, &label);
+            remove(&s.rig.t.home, SEAT).unwrap();
+            let mut state = s.rig.t.home.read_seat_state(SEAT).unwrap();
+            state.completed_turns = state.completed_turns.saturating_sub(1);
+            crate::cli::lib::seat_state::write_seat_state(&s.rig.t.home, SEAT, &state).unwrap();
+            let mut host = submit_session(&s.rig.t, &s.keys);
+            let mut err = Vec::new();
+            pass(
+                &s.rig.t,
+                (&mut host, s.rig.at.saturating_add(10_000)),
+                &mut err,
+            );
+            let status = host.request_status(&s.binding, REQUEST).unwrap().unwrap();
+            assert_eq!(status.receipt, Receipt::Executing, "{label}");
+            let stderr = close(&s.rig.t, host, &mut err);
+            assert!(stderr.contains("COMPLETION_CONFLICT"), "{label}: {stderr}");
+            assert_eq!(seat_prompts(&s.rig.t, SEAT), 2, "{label}");
+            assert_eq!(recorded(&s.rig.t).charges.len(), 2, "{label}");
         }
     }
 }

@@ -151,6 +151,24 @@ impl SubmitLink {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Commit {
+    pub(super) work: String,
+    pub(super) outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) interrupt: Option<CommitInterrupt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CommitInterrupt {
+    pub(super) surface: String,
+    pub(super) generation: String,
+    pub(super) request_id: String,
+    pub(super) attempt: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SubmitClaim {
     pub(super) launch: String,
@@ -175,6 +193,8 @@ enum State {
         witness: Option<EchoWitness>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         link: Option<SubmitLink>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<Commit>,
     },
     Settled {
         launch: String,
@@ -689,6 +709,7 @@ impl ConversationRequests {
             launch: launch.to_owned(),
             witness: None,
             link: None,
+            commit: None,
         };
         self.step(&candidate.binding, &candidate.id, next, |row| {
             let State::Pending { text } = &row.state else {

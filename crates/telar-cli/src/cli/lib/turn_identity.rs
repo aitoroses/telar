@@ -789,10 +789,11 @@ pub(super) enum SeatRecovery {
 }
 
 fn reconcile_unowned(
-    home: &InstallationHome,
+    (home, store): (&InstallationHome, &SqliteTrailStore),
     seat: &str,
     state: &mut SeatRunnerState,
 ) -> Result<(), SeatPassError> {
+    turn_settle::repair_committed(home, store, seat, state)?;
     let journal = ConversationRequests::for_home(home);
     journal.requeue_prepared(seat)?;
     for (binding, id, _) in journal.open_controls(seat)? {
@@ -833,7 +834,7 @@ pub(super) fn recover_dispatched_turn(
     }
     host_lease::release(ctx.home, seat, &mut state)?;
     if !ctx.turns.contains(seat) {
-        reconcile_unowned(ctx.home, seat, &mut state)?;
+        reconcile_unowned((ctx.home, ctx.trail.engine.store()), seat, &mut state)?;
     }
     if ctx.profiles.is_empty() || ctx.conversation.1 == Dispatch::ReconcileOnly {
         return Ok(

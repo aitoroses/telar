@@ -1,5 +1,5 @@
 use super::super::super::conversation_auth::Binding;
-use super::super::super::conversation_requests::ConversationRequests;
+use super::super::super::conversation_requests::{Commit, CommitInterrupt, ConversationRequests};
 use super::super::super::seat_state::{is_seat_local, read_held};
 use super::super::super::turn_completion::{
     Effects, Failure, LaunchOrigin, Ready, StagedNotice, remove, staged_seats,
@@ -17,6 +17,7 @@ use super::{
 use telar_core::case::CasePhase;
 use telar_core::trail::{Work, WorkOutcome};
 use telar_std::host::{ActiveLease, StuckTarget, TurnRecord};
+use telar_store::sqlite::SqliteTrailStore;
 
 #[cfg(test)]
 pub(in super::super) use super::super::super::recovery_r2_test::recovery_r2::seam::hit;
@@ -385,6 +386,84 @@ fn apply_turn(cx: &mut Settle<'_>, seat: &str, ready: &Ready) -> Result<(), Seat
     }
 }
 
+pub(super) fn work_digest(work: &Work) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(format!("{work:?}").as_bytes());
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn commit_submit_work(
+    home: &InstallationHome,
+    seat: &str,
+    ready: &Ready,
+    work: &Work,
+) -> Result<(), SeatPassError> {
+    let LaunchOrigin::Submit(submit) = ready.launch.origin().map_err(|e| blocked(seat, &e))? else {
+        return Ok(());
+    };
+    let Some(outcome) = work.outcome else {
+        return Ok(());
+    };
+    let interrupt = ready.launch.interrupt.as_ref().map(|i| CommitInterrupt {
+        surface: i.surface.clone(),
+        generation: i.generation.clone(),
+        request_id: i.request_id.clone(),
+        attempt: i.attempt.clone(),
+    });
+    let commit = Commit {
+        work: work_digest(work),
+        outcome: outcome.as_str().to_owned(),
+        interrupt,
+    };
+    let binding = submit.binding(&ready.launch.instance, seat);
+    ConversationRequests::for_home(home)
+        .commit_work((&binding, &submit.request_id, &submit.launch), &commit)
+        .map_err(|e| blocked(seat, &e))
+}
+
+pub(super) fn repair_committed(
+    home: &InstallationHome,
+    store: &SqliteTrailStore,
+    seat: &str,
+    state: &SeatRunnerState,
+) -> Result<(), SeatPassError> {
+    let journal = ConversationRequests::for_home(home);
+    let sid = SeatId::new(seat).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    for (binding, id, link, commit) in journal.committed(seat).map_err(|e| blocked(seat, &e))? {
+        let history = SeatHistory::read(store, &sid)?;
+        let Some(work) = history.turns.get(&link.ordinal) else {
+            continue;
+        };
+        let proven = work.id.as_str() == link.work
+            && work_digest(work) == commit.work
+            && history.later_than(seat, link.ordinal).is_ok()
+            && state.completed_turns == link.ordinal
+            && state.lease.is_none()
+            && state.last_state != RunnerState::Working;
+        let outcome = WorkOutcome::parse(&commit.outcome);
+        let (true, Some(outcome)) = (proven, outcome) else {
+            return Err(blocked(
+                seat,
+                "its committed work does not match its recorded commitment or effects",
+            ));
+        };
+        journal
+            .resolve_settled((&binding, &id), (&link.launch, &link.work), outcome, None)
+            .map_err(|e| blocked(seat, &e))?;
+        if let Some(i) = &commit.interrupt {
+            let control = Binding {
+                surface: i.surface.clone(),
+                generation: i.generation.clone(),
+                ..binding.clone()
+            };
+            journal
+                .settle_control((&control, &i.request_id), &i.attempt, (&link.work, outcome))
+                .map_err(|e| blocked(seat, &e))?;
+        }
+    }
+    Ok(())
+}
+
 fn settle_interrupt_journal(
     home: &InstallationHome,
     seat: &str,
@@ -453,6 +532,7 @@ pub(super) fn settle(
         == Some(&work);
     preflight(cx.home, seat, (state, ready, committed))?;
     let outcome = work.outcome;
+    commit_submit_work(cx.home, seat, ready, &work)?;
     commit_or_verify(cx, (sid, state.completed_turns), (ready, &work))?;
     hit(seat, "state")?;
     let mut next = settled_state(state, ready, &frozen_report(ready, work));
