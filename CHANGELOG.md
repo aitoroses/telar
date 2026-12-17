@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.54.7](https://github.com/aitoroses/telar/compare/v6.54.6...v6.54.7) (2026-12-17)
+
+
+### Performance Improvements
+
+* **history:** share UTF-8 run counting across transcript budgets ([#796](https://github.com/aitoroses/telar/issues/796)) ([0b5ce91](https://github.com/aitoroses/telar/commit/0b5ce9178254cf4070abc89c316be8df9f746136))
+
 ## [6.54.6](https://github.com/aitoroses/telar/compare/v6.54.5...v6.54.6) (2026-12-17)
 
 
