@@ -13,7 +13,7 @@ use self::steps::{extract_data_map, join, parse_live_input, parse_steps};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use telar_core::protocol::{
     ActionId, ExactJson, InstallationSpec, JsonInteger, PatternMatcher, RoleName, SchemaName,
     StoredInstallationSpec, is_identifier, parse_exact_json, spec_schema_value,
@@ -90,11 +90,12 @@ fn join_prefix(prefix: &str, path: &str) -> String {
     }
 }
 
-type SpecCacheMap = HashMap<[u8; 32], InstallationSpec>;
+type SpecSlot = Arc<Mutex<Option<InstallationSpec>>>;
+type SpecCacheMap = HashMap<[u8; 32], SpecSlot>;
 
 #[derive(Debug, Default)]
 pub struct SpecAdmissionCache {
-    by_hash: RwLock<SpecCacheMap>,
+    by_hash: Mutex<SpecCacheMap>,
 }
 
 impl SpecAdmissionCache {
@@ -103,14 +104,16 @@ impl SpecAdmissionCache {
         Self::default()
     }
 
-    fn get(&self, key: &[u8; 32]) -> Option<InstallationSpec> {
-        self.by_hash.read().ok()?.get(key).cloned()
+    fn slot(&self, key: [u8; 32]) -> SpecSlot {
+        let mut slots = self.by_hash.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(slots.entry(key).or_default())
     }
 
-    fn insert(&self, key: [u8; 32], spec: InstallationSpec) {
-        if let Ok(mut guard) = self.by_hash.write() {
-            guard.insert(key, spec);
-        }
+    fn get(&self, key: [u8; 32]) -> Option<InstallationSpec> {
+        self.slot(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -145,24 +148,23 @@ pub fn load_scenario_from_value_cached(
     if let Some(obj) = raw.as_object()
         && let Some(spec_val @ Value::Object(_)) = obj.get("spec")
     {
-        let key = value_content_hash(spec_val);
-        let cached_spec = cache.get(&key);
         let shallow = exact_without_inline_spec(obj)?;
-        if let Some(spec) = cached_spec {
-            validate_scenario_shape(&shallow)?;
-            return finish_loaded_scenario(
-                &shallow,
-                Some(spec),
-                (None, ""),
-                Some(cache),
-                Vec::new(),
-            );
-        }
-        let spec_exact = ExactJson::from_value(spec_val)
-            .map_err(|e| err_one(&join_prefix("spec", e.path()), e.detail()))?;
-        validate_scenario_shape(&shallow)?;
+        let shape = validate_scenario_shape(&shallow);
+        let slot = cache.slot(value_content_hash(spec_val));
         let mut issues = Vec::new();
-        let spec = admit_spec_exact(spec_exact, "spec", Some((cache, key)), &mut issues);
+        let spec = {
+            let mut cached = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            let fresh = cached
+                .is_none()
+                .then(|| ExactJson::from_value(spec_val))
+                .transpose()
+                .map_err(|e| err_one(&join_prefix("spec", e.path()), e.detail()))?;
+            shape?;
+            if let Some(exact) = fresh {
+                *cached = admit_spec_exact(exact, "spec", &mut issues);
+            }
+            cached.clone()
+        };
         return finish_loaded_scenario(&shallow, spec, (None, ""), Some(cache), issues);
     }
     let value = ExactJson::from_value(raw).map_err(|e| err_one(e.path(), e.detail()))?;
@@ -184,27 +186,21 @@ fn exact_without_inline_spec(
     Ok(ExactJson::Object(out))
 }
 
-type CacheEntry<'a> = (&'a SpecAdmissionCache, [u8; 32]);
-
 fn admit_spec_exact(
     spec_exact: ExactJson,
     path: &str,
-    cache_entry: Option<CacheEntry<'_>>,
     issues: &mut Vec<ValidationIssue>,
 ) -> Option<InstallationSpec> {
-    let admitted =
-        StoredInstallationSpec::from_exact(spec_exact)
-            .admit()
-            .map_err(|ps| {
-                issues.extend(ps.into_iter().map(|p| {
+    StoredInstallationSpec::from_exact(spec_exact)
+        .admit()
+        .map_err(|ps| {
+            issues.extend(
+                ps.into_iter().map(|p| {
                     ValidationIssue::coded(&join(path, &p.path), p.kind.code(), p.message)
-                }));
-            })
-            .ok()?;
-    if let Some((spec_cache, key)) = cache_entry {
-        spec_cache.insert(key, admitted.clone());
-    }
-    Some(admitted)
+                }),
+            );
+        })
+        .ok()
 }
 
 fn load_scenario_exact(
@@ -216,7 +212,7 @@ fn load_scenario_exact(
     let cached_spec = cache.and_then(|spec_cache| {
         let spec_obj = value.as_object()?.get("spec")?;
         matches!(spec_obj, ExactJson::Object(_))
-            .then(|| spec_cache.get(&spec_obj.content_hash()))
+            .then(|| spec_cache.get(spec_obj.content_hash()))
             .flatten()
     });
     if cached_spec.is_some()
@@ -464,36 +460,24 @@ pub(super) fn admit_spec_value(
     cache: Option<&SpecAdmissionCache>,
     issues: &mut Vec<ValidationIssue>,
 ) -> Option<InstallationSpec> {
-    let (spec_exact, cache_key) = match raw {
-        ExactJson::String(rel) => (load_relative_spec(rel, path, source, issues)?, None),
+    match raw {
+        ExactJson::String(rel) => {
+            let exact = load_relative_spec(rel, path, source, issues)?;
+            admit_spec_exact(exact, path, issues)
+        }
         v @ ExactJson::Object(_) => {
-            if let Some(spec_cache) = cache {
-                let key = v.content_hash();
-                if let Some(cached) = spec_cache.get(&key) {
-                    return Some(cached);
-                }
-                (v.clone(), Some(key))
-            } else {
-                (v.clone(), None)
+            let Some(cache) = cache else {
+                return admit_spec_exact(v.clone(), path, issues);
+            };
+            let slot = cache.slot(v.content_hash());
+            let mut cached = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if cached.is_none() {
+                *cached = admit_spec_exact(v.clone(), path, issues);
             }
+            cached.clone()
         }
-        ExactJson::Null | ExactJson::Bool(_) | ExactJson::Number(_) | ExactJson::Array(_) => {
-            return None;
-        }
-    };
-    let admitted =
-        StoredInstallationSpec::from_exact(spec_exact)
-            .admit()
-            .map_err(|ps| {
-                issues.extend(ps.into_iter().map(|p| {
-                    ValidationIssue::coded(&join(path, &p.path), p.kind.code(), p.message)
-                }));
-            })
-            .ok()?;
-    if let (Some(spec_cache), Some(key)) = (cache, cache_key) {
-        spec_cache.insert(key, admitted.clone());
+        ExactJson::Null | ExactJson::Bool(_) | ExactJson::Number(_) | ExactJson::Array(_) => None,
     }
-    Some(admitted)
 }
 
 fn join_relative_path(base_dir: &str, rel: &str) -> Option<String> {

@@ -1998,6 +1998,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "hmac",
+ "kqueue",
  "mimalloc",
  "oxc",
  "predicates",
