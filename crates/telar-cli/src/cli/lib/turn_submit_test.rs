@@ -80,6 +80,7 @@ fn sample_ready(launch: Launch, effects: Effects) -> Ready {
         observed_ms: 1_000,
         served: Vec::new(),
         effects,
+        deferred: false,
     }
 }
 

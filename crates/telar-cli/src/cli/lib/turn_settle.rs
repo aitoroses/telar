@@ -11,8 +11,7 @@ use super::super::{
     report_seat_failure, runner_notice_key, slice, write_seat_state,
 };
 use super::{
-    DEFERRED_MARK, Held, SeatHistory, checked_slot, conflict, deferred_mismatch, is_wrapper,
-    recovery_gate,
+    Held, SeatHistory, checked_slot, conflict, deferred_mismatch, is_wrapper, recovery_gate,
 };
 use telar_core::case::CasePhase;
 use telar_core::trail::{Work, WorkOutcome};
@@ -119,16 +118,12 @@ fn failure_unchanged(home: &InstallationHome, seat: &str, ready: &Ready) -> Resu
     Ok(held.is_some_and(|h| same_failure(h, &failure.error)) || held == failure.prior.as_ref())
 }
 
-fn deferred_still_blocked(
+fn deferred_blocked(
     home: &InstallationHome,
     seat: &str,
-    (state, ready): (&SeatRunnerState, &Ready),
+    (state, ready, committed): (&SeatRunnerState, &Ready, bool),
 ) -> Result<Option<String>, SeatPassError> {
-    if !state
-        .completion_conflict
-        .as_deref()
-        .is_some_and(|c| c.contains(DEFERRED_MARK))
-    {
+    if !ready.deferred || committed || state.completed_turns == ready.launch.ordinal {
         return Ok(None);
     }
     let slot = checked_slot(home, seat).map_err(SeatPassError::Runner)?;
@@ -139,13 +134,13 @@ fn deferred_still_blocked(
 fn preflight(
     home: &InstallationHome,
     seat: &str,
-    (state, ready): (&SeatRunnerState, &Ready),
+    (state, ready, committed): (&SeatRunnerState, &Ready, bool),
 ) -> Result<(), SeatPassError> {
     let (launch, count) = (&ready.launch, state.completed_turns);
     let n = launch.ordinal;
     let saved = state.profile_sessions.get(&launch.profile);
     let grant = (state.lease.as_ref(), launch.grant.as_ref());
-    let deferred = deferred_still_blocked(home, seat, (state, ready))?;
+    let deferred = deferred_blocked(home, seat, (state, ready, committed))?;
     let detail = if let Some(found) = deferred {
         found
     } else if count != n && count.checked_add(1) != Some(n) {
@@ -423,12 +418,17 @@ pub(super) fn settle(
     ready: &Ready,
 ) -> Result<(), SeatPassError> {
     let seat = sid.as_str();
-    preflight(cx.home, seat, (state, ready))?;
     let work = ready.work.to_work().map_err(|e| blocked(seat, &e))?;
+    let committed = SeatHistory::read(cx.trail.engine.store(), sid)?
+        .turns
+        .get(&ready.launch.ordinal)
+        == Some(&work);
+    preflight(cx.home, seat, (state, ready, committed))?;
     let outcome = work.outcome;
     commit_or_verify(cx, (sid, state.completed_turns), (ready, &work))?;
     hit(seat, "state")?;
-    let next = settled_state(state, ready, &frozen_report(ready, work));
+    let mut next = settled_state(state, ready, &frozen_report(ready, work));
+    next.completion_conflict = None;
     if next != *state {
         write_seat_state(cx.home, seat, &next)?;
         *state = next;

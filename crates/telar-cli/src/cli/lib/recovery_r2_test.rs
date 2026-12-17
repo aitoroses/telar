@@ -344,6 +344,7 @@ for raw in sys.stdin:
                 runtime: BTreeMap::new(),
                 reply: None,
                 effects: Effects::Settled { record },
+                deferred: false,
             }))
         }
 

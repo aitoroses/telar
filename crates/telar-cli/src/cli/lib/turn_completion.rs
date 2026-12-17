@@ -124,6 +124,8 @@ pub(super) struct Ready {
     pub(super) runtime: BTreeMap<String, String>,
     pub(super) reply: Option<String>,
     pub(super) effects: Effects,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) deferred: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -621,6 +621,13 @@ fn deferred_slot_matches(
     ready: &Ready,
     slot: Option<&TurnRecord>,
 ) -> Result<bool, String> {
+    let slot = slot.and_then(|rec| {
+        if is_wrapper(rec) {
+            rec.prior.as_deref()
+        } else {
+            Some(rec)
+        }
+    });
     match ready.launch.origin()? {
         LaunchOrigin::Wake(woken) => Ok(slot == Some(woken)),
         LaunchOrigin::Submit(_) => {
@@ -643,8 +650,6 @@ fn block_deferred(
     }
     SeatPassError::Runner(err)
 }
-
-pub(super) const DEFERRED_MARK: &str = "[deferred exit]";
 
 pub(super) fn deferred_mismatch(
     home: &InstallationHome,
@@ -676,7 +681,7 @@ pub(super) fn deferred_mismatch(
     } else {
         return Ok(None);
     };
-    Ok(Some(format!("{detail} {DEFERRED_MARK}")))
+    Ok(Some(detail))
 }
 
 fn check_deferred_match(

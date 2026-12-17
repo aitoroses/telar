@@ -65,12 +65,12 @@ pub(in super::super) fn stage_collected(
     ctx: &mut SeatPassCtx<'_>,
     meta: &TurnMeta,
     (state, cancelled): (&mut SeatRunnerState, Option<CancelReason>),
-    mut out: AcpRunOut,
+    (mut out, deferred): (AcpRunOut, bool),
 ) -> Result<Paid, SeatPassError> {
     let launch = launched(ctx, meta, state, &out);
     let own = create(ctx.home, &ctx.seat.id, &launch).map_err(|e| kept(ctx, state, &e))?;
     hit(&ctx.seat.id, "resolving")?;
-    let resolved = resolve(ctx, meta, (state, cancelled), (launch, &mut out))
+    let resolved = resolve(ctx, meta, (state, cancelled), (launch, &mut out, deferred))
         .and_then(|paid| promote(ctx.home, &ctx.seat.id, &own, &paid.0).map(|()| paid));
     let still = |e: String| format!("its paid result is still resolving: {e}");
     let paid = resolved.map_err(|e| kept(ctx, state, &still(e)))?;
@@ -89,7 +89,7 @@ fn resolve(
     ctx: &mut SeatPassCtx<'_>,
     meta: &TurnMeta,
     (state, cancelled): (&mut SeatRunnerState, Option<CancelReason>),
-    (launch, out): (Launch, &mut AcpRunOut),
+    (launch, out, deferred): (Launch, &mut AcpRunOut, bool),
 ) -> Result<Paid, String> {
     adopt_collected_turn(ctx, meta, (state, cancelled), out)?;
     let served = served_runtime_turn_cases(ctx, meta.start_seq, &meta.woken)?;
@@ -117,6 +117,7 @@ fn resolve(
         runtime: applied.runtime_state,
         reply: rep.last_reply.clone(),
         effects,
+        deferred,
     };
     Ok((Box::new(ready), outcome))
 }

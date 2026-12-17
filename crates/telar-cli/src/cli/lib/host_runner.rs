@@ -2131,7 +2131,7 @@ fn collect_runtime_turn(
         }
     }
     let out = match (done.refused, done.out) {
-        (None, Ok(out)) => out,
+        (None, Ok(out)) => (out, done.deferred_exit.is_some()),
         (Some(refused), _) => {
             return collect_unpaid(ctx, &mut state, owned, SeatPassError::Runner(refused));
         }

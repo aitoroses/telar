@@ -293,4 +293,71 @@ mod deferred_exit_tests {
         assert_eq!(recorded(&t).charges.len(), 0);
         assert_eq!(seat_prompts(&t, SEAT), 1);
     }
+
+    fn set_last_state(t: &Team, value: &str) {
+        let seat_path = state_file(t, "seats", SEAT);
+        let mut st = read_json(&seat_path);
+        st["lastState"] = json!(value);
+        fs::write(&seat_path, st.to_string()).unwrap();
+    }
+
+    #[test]
+    fn busy_collection_with_mismatch_stays_staged_across_restart_until_repaired() {
+        let (t, mut session, lock, _pgid) = start_deferred_turn("deferred-busy-mismatch");
+        set_last_state(&t, "idle");
+        let lease = t.home.read_seat_state(SEAT).unwrap().lease;
+        let mut err = Vec::new();
+        pass(&t, (&mut session, T0 + 1_000), &mut err);
+        drop(close(&t, session, &mut err));
+        lock.release();
+        let after = passes(&t, &[T0 + 10_000, T0 + 20_000]);
+        assert!(after.contains("COMPLETION_CONFLICT"), "{after}");
+        let kept = t.home.read_seat_state(SEAT).unwrap();
+        assert!(kept.completion_conflict.is_some());
+        assert_eq!(kept.lease, lease);
+        assert!(matches!(
+            load(&t.home, SEAT).unwrap(),
+            Some(Staged::Ready(_))
+        ));
+        assert_eq!(recorded(&t).charges.len(), 0);
+        assert_eq!(seat_prompts(&t, SEAT), 1);
+        set_last_state(&t, "working");
+        let repaired = passes(&t, &[T0 + 30_000, T0 + 40_000]);
+        assert!(!repaired.contains("FAILED"), "{repaired}");
+        assert_single_done_turn_with_2000_tokens(&t);
+        assert!(
+            t.home
+                .read_seat_state(SEAT)
+                .unwrap()
+                .completion_conflict
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn repaired_mismatch_interrupted_at_each_step_settles_once() {
+        let _reset = SeamReset;
+        for step in ["append", "commit", "state", "turn", "lease", "remove"] {
+            let (t, mut session, lock, _pgid) =
+                start_deferred_turn(&format!("deferred-repair-{step}"));
+            lock.release();
+            set_last_state(&t, "idle");
+            let mut err = Vec::new();
+            pass(&t, (&mut session, T0 + 1_000), &mut err);
+            assert_eq!(recorded(&t).charges.len(), 0);
+            set_last_state(&t, "working");
+            stop_at(SEAT, step);
+            let clock = ManualClock::new(TimestampMs::new(T0 + 2_000));
+            let res = session.run_loaded_pass_with_clock(&clock, &mut err);
+            go_on();
+            assert!(res.is_err(), "expected crash seam stop at {step}");
+            drop(close(&t, session, &mut err));
+            let after = passes(&t, &[T0 + 10_000, T0 + 20_000, T0 + 30_000]);
+            assert!(!after.contains("FAILED"), "{step}: {after}");
+            assert_single_done_turn_with_2000_tokens(&t);
+            let state = t.home.read_seat_state(SEAT).unwrap();
+            assert!(state.completion_conflict.is_none(), "{step}");
+            assert!(state.lease.is_none(), "{step}");
+        }
+    }
 }

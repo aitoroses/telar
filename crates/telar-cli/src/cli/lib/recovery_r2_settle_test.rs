@@ -113,6 +113,7 @@ mod settle {
             effects: Effects::Settled {
                 record: Box::new(settled),
             },
+            deferred: false,
         };
         Launched { t, ready }
     }
