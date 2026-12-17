@@ -88,6 +88,20 @@ struct TestStreamReply {
     test: Option<InstallationTest>,
 }
 
+impl TestStreamReply {
+    fn decode(mut value: Value) -> Result<Self, serde_json::Error> {
+        let scenario = value
+            .get_mut("test")
+            .and_then(|test| test.get_mut("scenario"))
+            .map(Value::take);
+        let mut reply: Self = serde_json::from_value(value)?;
+        if let (Some(test), Some(scenario)) = (&mut reply.test, scenario) {
+            test.scenario = scenario;
+        }
+        Ok(reply)
+    }
+}
+
 pub(super) struct LoadedTests {
     pub(super) name: String,
     pub(super) tests: Vec<InstallationTest>,
@@ -374,7 +388,7 @@ fn pull_test_stream(
     let mut tests = Vec::new();
     let mut reply = first;
     loop {
-        let step: TestStreamReply = serde_json::from_value(reply)
+        let step = TestStreamReply::decode(reply)
             .map_err(|err| test_refusal(format!("install:test: {err}")))?;
         match (step.done, step.test) {
             (true, None) => {
@@ -715,9 +729,59 @@ fn same_value(left: &Value, right: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{InstallationTest, TestReport, run_in_order};
+    use super::{InstallationTest, TestReport, TestStreamReply, run_in_order};
     use serde_json::json;
     use std::sync::{Condvar, Mutex};
+
+    #[test]
+    fn stream_moves_the_scenario_and_still_decodes_the_proofs() {
+        let scenario = json!({"id": "sample", "steps": [null, {"answer": [42, true]}]});
+        let reply = json!({"done": false, "test": {
+            "scenario": scenario,
+            "failsWith": "refused",
+            "proofs": [{"query": "v", "sql": "select 1", "params": {}, "rows": [1]}]
+        }});
+        let original = reply["test"]["scenario"]["steps"]
+            .as_array()
+            .unwrap()
+            .as_ptr();
+        let step = TestStreamReply::decode(reply).unwrap();
+        assert!(!step.done);
+        let test = step.test.unwrap();
+        assert_eq!(test.scenario, scenario);
+        assert_eq!(
+            test.scenario["steps"].as_array().unwrap().as_ptr(),
+            original
+        );
+        assert_eq!(test.fails_with.as_deref(), Some("refused"));
+        assert_eq!(test.proofs[0].view, "v");
+    }
+
+    #[test]
+    fn stream_preserves_missing_fields_nulls_and_invalid_envelope_errors() {
+        for invalid in [
+            json!({"done": false, "test": {}}),
+            json!({"done": false, "test": {"scenario": {}, "proofs": [null]}}),
+            json!({"done": false, "test": {"scenario": {}, "extra": true}}),
+            json!({"done": false, "test": {"scenario": {}}, "extra": true}),
+            json!({"done": "false", "test": {"scenario": {}}}),
+        ] {
+            let expected = serde_json::from_value::<TestStreamReply>(invalid.clone()).unwrap_err();
+            let actual = TestStreamReply::decode(invalid).unwrap_err();
+            assert_eq!(actual.to_string(), expected.to_string());
+        }
+        let null = json!({"done": false, "test": {"scenario": null}});
+        assert!(
+            TestStreamReply::decode(null)
+                .unwrap()
+                .test
+                .unwrap()
+                .scenario
+                .is_null()
+        );
+        let end = TestStreamReply::decode(json!({"done": true})).unwrap();
+        assert!(end.done && end.test.is_none());
+    }
 
     fn synthetic(count: usize) -> Vec<InstallationTest> {
         (0..count)
