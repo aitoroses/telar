@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.59.0](https://github.com/aitoroses/telar/compare/v6.58.0...v6.59.0) (2026-12-19)
+
+
+### Features
+
+* **cli:** continue isolated interviews across local ACP clients ([4fd0fc0](https://github.com/aitoroses/telar/commit/4fd0fc0142d4ace15c9f2fa49b5fd1d2cbb0c51b))
+* **cli:** continue isolated interviews across local ACP clients ([ec859f5](https://github.com/aitoroses/telar/commit/ec859f5f41340e246f0e59b17d8669b2ead886e5))
+
 ## [6.58.0](https://github.com/aitoroses/telar/compare/v6.57.0...v6.58.0) (2026-12-19)
 
 
