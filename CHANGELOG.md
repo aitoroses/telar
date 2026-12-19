@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.58.0](https://github.com/aitoroses/telar/compare/v6.57.0...v6.58.0) (2026-12-19)
+
+
+### Features
+
+* **cli:** interview a closed session in isolation ([636767d](https://github.com/aitoroses/telar/commit/636767d916db4370c5e25f6efc2fc82910f6ad63))
+* **cli:** interview a closed session in isolation ([da83c8d](https://github.com/aitoroses/telar/commit/da83c8d3ca2b6b7f2984e3ba0eef478f09a82834))
+
 ## [6.57.0](https://github.com/aitoroses/telar/compare/v6.56.0...v6.57.0) (2026-12-17)
 
 
