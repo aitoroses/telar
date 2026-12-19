@@ -197,7 +197,8 @@ The command hands the terminal to the active seat's native session and returns t
 
 ### `telar interview`
 
-Ask one question about a closed seat's completed work. Run from an operator
+Ask one question about the work of a [closed seat](../learn/03-roles-seats-and-views.md#seat).
+Run from an operator
 shell with the project's permission. Take the seat and the work fact from
 the same recorded turn. Provide a UTF-8 question file or use standard input.
 
