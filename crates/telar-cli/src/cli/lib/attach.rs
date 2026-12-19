@@ -80,10 +80,12 @@ pub(super) fn cmd_attach<O: Write, E: Write>(
 type Target = (InstallationHome, PathBuf, SeatId);
 pub(super) type Admitted = (String, Option<String>);
 
-fn resolve_target(raw: &str, cli: &CliEnv) -> Result<Target, String> {
+pub(super) fn resolve_target(raw: &str, cli: &CliEnv, verb: &str) -> Result<Target, String> {
     let rr = |r| render_refusal(&r);
     if seat_address(cli).map_err(rr)?.is_some() {
-        return Err("SEAT_VIEW_REFUSED: unset TELAR_SEAT to attach".into());
+        return Err(format!(
+            "SEAT_VIEW_REFUSED: ask the operator to run telar {verb}"
+        ));
     }
     let mut env = cli.clone();
     let seat = raw.split_once('/').map_or(raw, |(i, s)| {
@@ -343,7 +345,7 @@ fn wait_for_guard<T, W: Fn(Duration) -> Result<bool, FilesError>>(
 }
 
 fn run_attach<E: Write>(args: &AttachArgs, env: &CliEnv, err: &mut E) -> Result<ExitCode, String> {
-    let (home, dir, sid) = resolve_target(&args.seat, env)?;
+    let (home, dir, sid) = resolve_target(&args.seat, env, "attach")?;
     let loaded = load_host_state(&dir)?;
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(&loaded.plugins))));
     let mut trail = open_trail_with(&home, TrailMode::ReadWriteLazy, plugins, None)?;

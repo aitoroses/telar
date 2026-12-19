@@ -14,6 +14,7 @@ use telar_core::case::Engine;
 use telar_core::protocol::{
     CaseId, ExactJson, NonEmptyString, data_map_to_value, parse_exact_json,
 };
+use telar_core::seat::SeatId;
 use telar_core::trail::{ReadingsScope, TrailStore, Work, WorkEvidence, WorkOutcome};
 use telar_core::world::{Clock, TimestampMs};
 use telar_powers::process::{GrantedStdioProcess, GroupExit, LinePoll, LiveGroup, StdioRequest};
@@ -635,6 +636,18 @@ fn parse_turn_outcome(val: &Value, outcome: WorkOutcome) -> AcpTurnOutcome {
             reason: jstr(val, "/reason").unwrap_or("failed").to_owned(),
         },
     }
+}
+
+pub(super) fn acp_ordinal(seat: &SeatId, work: &Work) -> Option<u64> {
+    work.profile.as_ref()?;
+    work.outcome?;
+    let (_, raw) = work.id.as_str().rsplit_once(":turn-")?;
+    let n = raw.parse::<u64>().ok().filter(|n| *n > 0)?;
+    let owner = work
+        .session
+        .as_ref()
+        .map_or(seat.as_str(), NonEmptyString::as_str);
+    (turn_work_id(owner, n) == work.id.as_str()).then_some(n)
 }
 
 pub(super) fn turn_work_id(owner: &str, n: u64) -> String {

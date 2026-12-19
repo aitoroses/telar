@@ -2,7 +2,7 @@ pub(in super::super) use self::turn_settle::displaced_after_settling;
 pub(super) use self::turn_settle::hit as hit_seam;
 use self::turn_settle::{Settle, settle_saving, submit_journal_ok};
 pub(super) use self::turn_stage::stage_collected;
-use super::super::acp_client::{AcpTurnOutcome, turn_work_id};
+use super::super::acp_client::{AcpTurnOutcome, acp_ordinal, turn_work_id};
 use super::super::conversation_admit::{ApprovedSubmit, RequestDecision, inspect_for_dispatch};
 use super::super::conversation_host::Dispatch;
 use super::super::conversation_requests::ConversationRequests;
@@ -46,18 +46,6 @@ impl TurnGuard {
         }
         Ok(())
     }
-}
-
-fn acp_ordinal(seat: &SeatId, work: &Work) -> Option<u64> {
-    work.profile.as_ref()?;
-    work.outcome?;
-    let (_, raw) = work.id.as_str().rsplit_once(":turn-")?;
-    let n = raw.parse::<u64>().ok().filter(|n| *n > 0)?;
-    let owner = work
-        .session
-        .as_ref()
-        .map_or(seat.as_str(), NonEmptyString::as_str);
-    (turn_work_id(owner, n) == work.id.as_str()).then_some(n)
 }
 
 impl SeatHistory {

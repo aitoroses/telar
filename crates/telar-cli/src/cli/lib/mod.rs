@@ -124,6 +124,7 @@ mod host_runner;
 #[cfg(test)]
 mod host_runner_test;
 mod installation;
+mod interview;
 mod js_transport;
 mod lock_schema;
 mod multi_host;
@@ -275,6 +276,7 @@ enum Command {
     Retire(String),
     Upgrade(String),
     Attach(AttachArgs),
+    Interview(interview::InterviewArgs),
     Completion(CompletionShell),
     Build(BuildArgs),
     Context,
@@ -387,6 +389,7 @@ const fn format_of(command: &Command) -> Format {
         Command::Case(cmd) => cmd.format,
         Command::Cases(cmd) => cmd.format,
         Command::Ask(args) => args.format(),
+        Command::Interview(args) => args.format(),
         Command::Reply(args) => args.format(),
         Command::QueryAll(args) | Command::InConfig(ConfigVerb::Query(args)) => args.format(),
         Command::Home
@@ -455,6 +458,7 @@ fn into_command(verb: Option<Verb>) -> Command {
         | Verb::Explore(_)
         | Verb::Upgrade { .. }
         | Verb::Attach(_)
+        | Verb::Interview(_)
         | Verb::Completion { .. }) => into_act_command(verb),
     }
 }
@@ -484,6 +488,7 @@ fn into_act_command(verb: Verb) -> Command {
         Verb::Explore(args) => Command::InConfig(ConfigVerb::Explore(args)),
         Verb::Upgrade { version } => Command::Upgrade(version),
         Verb::Attach(args) => Command::Attach(args),
+        Verb::Interview(args) => Command::Interview(args),
         Verb::Completion { shell } => Command::Completion(shell),
         Verb::Check { .. } | Verb::Host { .. } | Verb::Status { .. } | Verb::Query { .. } => {
             Command::Home
@@ -651,6 +656,7 @@ fn dispatch<O: Write, E: Write>(
         Command::Retire(instance) => cmd_retire(&instance, cli_env, streams),
         Command::Upgrade(version) => cmd_upgrade(&version, cli_env, streams),
         Command::Attach(attach_args) => cmd_attach(&attach_args, cli_env, streams),
+        Command::Interview(args) => interview::run(&args, cli_env, streams),
         Command::Completion(shell) => cmd_completion(shell, streams.out),
         Command::Context => print_line(describe(cli_env), streams),
         Command::Answer(answer_cmd) => cmd_answer(&answer_cmd, cli_env, streams),
@@ -811,6 +817,7 @@ fn validate_instance_flag_target(command: &Command, instance: &str) -> Result<()
         )),
         Command::Case(cmd) => qualifier_conflict(&cmd.query, instance),
         Command::Attach(cmd) => qualifier_conflict(slice::from_ref(&cmd.seat), instance),
+        Command::Interview(cmd) => qualifier_conflict(slice::from_ref(&cmd.seat), instance),
         Command::Cases(cmd) => cmd
             .filter
             .under
