@@ -19,7 +19,10 @@ use telar_core::trail::Fact;
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::PluginHost;
 
+mod acp;
+mod adapters;
 mod claude;
+mod isolation;
 
 #[derive(Args)]
 pub(super) struct InterviewArgs {
@@ -44,6 +47,7 @@ impl InterviewArgs {
 }
 
 struct Source {
+    profile: String,
     session: String,
     config: Value,
 }
@@ -87,6 +91,7 @@ fn select(trail: &OpenedTrail, cfg: &HostConfig, sid: &SeatId, id: &str) -> Resu
         return Err("ambiguous profile".into());
     }
     Ok(Source {
+        profile: key.to_owned(),
         session,
         config: data_map_to_value(&p.cfg),
     })
@@ -120,7 +125,18 @@ fn ask(args: &InterviewArgs, env: &CliEnv, err: &mut impl Write) -> Result<Strin
         return Err("wait for the closed seat to finish cleanup".into());
     }
     let user = env.home.as_deref().ok_or("missing home")?;
-    claude::interview(&home.state_files()?, user, &source, question)
+    if !cfg!(target_os = "linux")
+        || !isolation::safe_path(user, "/home")
+        || user.split('/').count() != 3
+    {
+        return Err("interview requires a Linux user service under /home".into());
+    }
+    let state = home.state_files()?;
+    if source.config.get("transcriptLayout").is_some() {
+        claude::interview(&state, user, &source, question)
+    } else {
+        acp::interview(&state, user, &source, question)
+    }
 }
 
 pub(super) fn run<O: Write, E: Write>(

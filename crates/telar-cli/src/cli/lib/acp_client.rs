@@ -38,6 +38,9 @@ pub(super) enum AcpTurnOutcome {
 }
 
 pub(super) trait AcpTurnHooks {
+    fn interviewing(&self) -> bool {
+        false
+    }
     fn on_before_spawn(&mut self) -> Result<(), String>;
     fn on_spawn_failed(&mut self) -> Result<(), String>;
     fn on_spawn(&mut self, group: &LiveGroup) -> Result<(), String>;
@@ -363,6 +366,14 @@ fn close_acp_after_prompt(
     open: OpenAdapter,
     hooks: &mut dyn AcpTurnHooks,
 ) -> Result<(), AcpFailure> {
+    if hooks.interviewing() {
+        return match open.process.close_stdin_and_wait_timeout(CLOSE_WAIT) {
+            Ok(exit) if exit.group_gone() && exit.exit_code() == 0 => Ok(()),
+            _ => Err(AcpFailure::msg(
+                "interview client did not exit cleanly".into(),
+            )),
+        };
+    }
     let pgid = open.group().pgid();
     match open.close() {
         Some(GroupExit::Gone) => match hooks.on_group_gone() {
@@ -376,6 +387,21 @@ fn close_acp_after_prompt(
     }
 }
 
+fn initialize_acp(open: &mut OpenAdapter, w: &mut PromptWatch<'_>) -> Result<(), AcpFailure> {
+    let init = json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false }, "clientInfo": { "name": "telar", "version": env!("CARGO_PKG_VERSION") } });
+    let id = open.next_rpc_id();
+    let capabilities = rpc(&mut open.process, (id, "initialize", &init), w)?;
+    if w.hooks.interviewing()
+        && capabilities
+            .pointer("/agentCapabilities/loadSession")
+            .and_then(Value::as_bool)
+            != Some(true)
+    {
+        return Err(AcpFailure::msg("ACP session loading unavailable".into()));
+    }
+    Ok(())
+}
+
 fn start_session(
     open: &mut OpenAdapter,
     req: &StdioRequest,
@@ -387,9 +413,7 @@ fn start_session(
         text: &mut st.text,
         hooks,
     };
-    let init = json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false }, "clientInfo": { "name": "telar", "version": env!("CARGO_PKG_VERSION") } });
-    let id = open.next_rpc_id();
-    drop(rpc(&mut open.process, (id, "initialize", &init), &mut w)?);
+    initialize_acp(open, &mut w)?;
     let cwd = req
         .cwd
         .as_deref()
@@ -525,23 +549,50 @@ fn rpc(
             continue;
         };
         if let (Some(rid), Some(rm)) = (msg.get("id"), jstr(&msg, "/method")) {
-            let reply = server_reply(rid, rm, msg.get("params")).to_string();
+            let reply = if w.hooks.interviewing() {
+                server_reply(rid, rm, None)
+            } else {
+                server_reply(rid, rm, msg.get("params"))
+            }
+            .to_string();
             p.write_line_until_teardown(&reply).map_err(io)?;
+            if w.hooks.interviewing() {
+                return Err(AcpFailure::msg(
+                    "interview cannot grant client powers".into(),
+                ));
+            }
         } else if msg.get("id") == Some(&want) {
             if let Some(e) = msg.get("error") {
                 return Err(format_rpc_failure(e));
             }
             return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
-        } else if jstr(&msg, "/method") == Some("session/update")
-            && jstr(&msg, "/params/update/sessionUpdate") == Some("agent_message_chunk")
-            && let Some(chunk) = jstr(&msg, "/params/update/content/text")
-        {
-            w.text.push_str(chunk);
+        } else if jstr(&msg, "/method") == Some("session/update") {
+            receive_update(&msg, w)?;
         }
     }
     Err(AcpFailure::msg(format!(
         "ACP_EOF: child exited waiting for {m}"
     )))
+}
+
+fn receive_update(msg: &Value, w: &mut PromptWatch<'_>) -> Result<(), AcpFailure> {
+    let kind = jstr(msg, "/params/update/sessionUpdate");
+    if w.hooks.interviewing() {
+        let Some(id) = w.session_id else {
+            return Ok(());
+        };
+        if jstr(msg, "/params/sessionId") != Some(id)
+            || matches!(kind, Some("tool_call" | "tool_call_update"))
+        {
+            return Err(AcpFailure::msg("invalid interview update".into()));
+        }
+    }
+    if kind == Some("agent_message_chunk")
+        && let Some(chunk) = jstr(msg, "/params/update/content/text")
+    {
+        w.text.push_str(chunk);
+    }
+    Ok(())
 }
 
 fn server_reply(rid: &Value, method: &str, params: Option<&Value>) -> Value {
@@ -559,6 +610,68 @@ fn server_reply(rid: &Value, method: &str, params: Option<&Value>) -> Value {
         |x| json!({ "outcome": "selected", "optionId": x }),
     );
     json!({ "jsonrpc": "2.0", "id": rid, "result": { "outcome": out } })
+}
+
+struct Interview<'a>(&'a str);
+
+impl AcpTurnHooks for Interview<'_> {
+    fn interviewing(&self) -> bool {
+        true
+    }
+    fn expected_session(&self) -> Option<&str> {
+        Some(self.0)
+    }
+    fn on_before_spawn(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn on_spawn_failed(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn on_spawn(&mut self, _: &LiveGroup) -> Result<(), String> {
+        Ok(())
+    }
+    fn on_group_gone(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn on_session(&mut self, _: &str) -> Result<(), String> {
+        Err("cannot start an interview in a new session".into())
+    }
+    fn before_prompt(&mut self, session: &str) -> Result<(), String> {
+        if self.0 != session {
+            return Err("interview session changed".into());
+        }
+        Ok(())
+    }
+    fn cancel_requested(&self) -> bool {
+        false
+    }
+}
+
+pub(super) fn interview_session(
+    req: &StdioRequest,
+    session: &str,
+    question: &str,
+) -> Result<String, String> {
+    let mut state = AcpState {
+        session: Some(session.to_owned()),
+        model: None,
+        text: String::new(),
+    };
+    let prompt = format!(
+        "Retrospective interview only. Delivery is closed. Use only your memory of this conversation. No actions, tools, commands or file access. Omit private details. Answer briefly.\nQuestion: {question}"
+    );
+    let result = drive_acp(req, Some(&prompt), &mut state, &mut Interview(session))
+        .map_err(|_error| "isolated ACP session could not be loaded or answered")?;
+    let answer: String = state
+        .text
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .collect();
+    if jstr(&result, "/stopReason") != Some("end_turn") || answer.is_empty() {
+        return Err("no completed ACP answer".into());
+    }
+    Ok(answer)
 }
 
 struct ResolvedOutcome<'a> {

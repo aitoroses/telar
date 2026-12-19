@@ -2,46 +2,25 @@ use super::super::attach_transcript::{Transcript, physical_dir};
 use super::super::home::files_for_dir;
 use super::super::host_runner::granted_process;
 use super::Source;
+use super::isolation::{
+    INVALID, MAX_HISTORY, RUNNER, STORAGE, Sandbox, safe_path, session_id, stage,
+};
 use core::time::Duration;
 use serde_json::{Value, json};
 use std::path::Path;
 use telar_powers::files::{FilesError, FilesPower, read_private, replace_private};
 use telar_powers::process::CommandRequest;
 
-const MAX_HISTORY: u64 = 64 * 1024 * 1024;
-const RUNNER: &str = "/usr/bin/systemd-run";
 const UNAVAILABLE: &str =
     "requires an isolated Linux user service and a signed-in Claude project profile";
-const INVALID: &str = "expected one readable native transcript for this session";
-const STORAGE: &str = "cannot establish private interview storage";
-
 struct Client {
     binary: String,
     profile: String,
     projects: String,
 }
 
-fn session_id(id: &str) -> bool {
-    id.len() == 36
-        && id.bytes().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        })
-}
-
-fn safe_path(path: &str, user: &str) -> bool {
-    Path::new(path).starts_with(user)
-        && path != user
-        && path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
-}
-
 fn client(user: &str, config: &Value) -> Result<Client, String> {
-    if !cfg!(target_os = "linux")
-        || !user.starts_with("/home/")
-        || user.split('/').count() != 3
-        || config.get("transcriptLayout") != Some(&json!("claude-project"))
+    if config.get("transcriptLayout") != Some(&json!("claude-project"))
         || config.get("resumeCmd") != Some(&json!(["claude", "--resume", "{session}"]))
     {
         return Err(UNAVAILABLE.into());
@@ -102,37 +81,6 @@ fn seed(files: &FilesPower, name: &str, source: Vec<u8>) -> Result<Vec<u8>, Stri
     }
 }
 
-const CHECK: &str = r#"
-test "$(findmnt -rn -M /home -o FSTYPE)" = tmpfs
-test "$(findmnt -rn -M /mnt -o FSTYPE)" = tmpfs
-test ! -w /home
-test ! -w "$CLAUDE_CONFIG_DIR"
-test ! -e "$1"
-test "$CLAUDE_CONFIG_DIR/projects" -ef "$2"
-test -w "$2"
-mountpoint -q "$2"
-mountpoint -q /tmp
-shift 2
-exec "$@"
-"#;
-
-const PROPERTIES: &[&str] = &[
-    "NoNewPrivileges=yes",
-    "ProtectSystem=strict",
-    "TemporaryFileSystem=/home:ro",
-    "TemporaryFileSystem=/mnt:ro",
-    "PrivateTmp=yes",
-    "PrivateDevices=yes",
-    "WorkingDirectory=/tmp",
-    "UMask=0077",
-    "RuntimeMaxSec=100s",
-    "KillMode=control-group",
-    "InaccessiblePaths=-/run/user -/media -/opt -/srv -/Users -/root",
-    "RestrictSUIDSGID=yes",
-    "CapabilityBoundingSet=",
-    "ProtectProc=invisible",
-];
-
 const OPTIONS: &[&str] = &[
     "--print",
     "--output-format",
@@ -159,65 +107,28 @@ const OPTIONS: &[&str] = &[
     "--resume",
 ];
 
-fn service(id: &str) -> Vec<String> {
-    let mut args = vec![format!("--unit=telar-interview-{id}")];
-    args.extend(
-        [
-            "--user",
-            "--expand-environment=no",
-            "--pipe",
-            "--quiet",
-            "--wait",
-            "--collect",
-        ]
-        .map(String::from),
-    );
-    args.extend(PROPERTIES.iter().map(|p| format!("--property={p}")));
-    args
-}
-
 fn arguments(client: &Client, private: &str, id: &str) -> Vec<String> {
     let Client {
         binary,
         profile,
         projects,
     } = client;
-    let mut args = service(id);
-    args.extend([
-        format!("--property=BindReadOnlyPaths={binary}"),
-        format!("--property=BindReadOnlyPaths={profile}"),
-        format!("--property=BindPaths={private}:{projects}"),
-    ]);
-    args.extend(
-        [
-            "--",
-            "/usr/bin/env",
-            "-i",
-            "HOME=/tmp",
-            "TMPDIR=/tmp",
-            "PATH=/usr/bin:/bin",
-            "LANG=C.UTF-8",
-            "DISABLE_AUTOUPDATER=1",
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
-        ]
-        .map(String::from),
-    );
-    args.push(format!("CLAUDE_CONFIG_DIR={profile}"));
-    args.extend(
-        [
-            "/bin/sh",
-            "-ec",
-            CHECK,
-            "interview",
-            private,
-            projects,
-            binary,
-        ]
-        .map(String::from),
-    );
-    args.extend(OPTIONS.iter().copied().map(String::from));
-    args.push(id.into());
-    args
+    let mut command = vec![binary.clone()];
+    command.extend(OPTIONS.iter().copied().map(String::from));
+    command.push(id.into());
+    Sandbox {
+        id,
+        private,
+        destination: projects,
+        read_only: vec![binary.clone(), profile.clone()],
+        env: vec![
+            "DISABLE_AUTOUPDATER=1".into(),
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1".into(),
+            format!("CLAUDE_CONFIG_DIR={profile}"),
+        ],
+        command,
+    }
+    .arguments()
 }
 
 fn answer(stdout: &str, id: &str) -> Option<String> {
@@ -279,7 +190,7 @@ pub(super) fn interview(
     let private = state
         .ensure_subroot(&format!("interviews/{id}/projects"))
         .map_err(|_error| STORAGE)?;
-    let path = private
+    private
         .to_str()
         .filter(|s| {
             safe_path(s, user)
@@ -290,19 +201,22 @@ pub(super) fn interview(
     let name = format!("{id}.jsonl");
     let history = files_for_dir(&private.join("-tmp"))?;
     let before = seed(&history, &name, original(&client.projects, &name)?)?;
-    let args = arguments(&client, path, id);
-    let power = granted_process(RUNNER, &args).map_err(|_error| UNAVAILABLE)?;
-    let request = CommandRequest::new(RUNNER, args)
-        .with_stdin(format!("Interview question: {question}\n"))
-        .with_timeout(Duration::from_secs(110));
-    let out = power.run_command(&request).map_err(|_error| UNAVAILABLE)?;
-    if out.exit_code() != 0 {
-        return Err(UNAVAILABLE.into());
-    }
-    let after = read_private(&history, &name, MAX_HISTORY).map_err(|_error| STORAGE)?;
-    persisted(&before, &after, id)
-        .and_then(|()| answer(out.stdout(), id))
-        .ok_or_else(|| "no verified answer from the recorded session".into())
+    let (text, after) = stage(&history, &format!("-tmp/{name}"), &before, |path| {
+        let args = arguments(&client, path, id);
+        let power = granted_process(RUNNER, &args).map_err(|_error| UNAVAILABLE)?;
+        let request = CommandRequest::new(RUNNER, args)
+            .with_stdin(format!("Interview question: {question}\n"))
+            .with_timeout(Duration::from_secs(110));
+        let out = power.run_command(&request).map_err(|_error| UNAVAILABLE)?;
+        if out.exit_code() != 0 {
+            return Err(UNAVAILABLE.into());
+        }
+        answer(out.stdout(), id)
+            .ok_or_else(|| "no verified answer from the recorded session".into())
+    })?;
+    persisted(&before, &after, id).ok_or("no verified answer from the recorded session")?;
+    replace_private(&history, &name, &after).map_err(|_error| STORAGE)?;
+    Ok(text)
 }
 
 #[cfg(test)]

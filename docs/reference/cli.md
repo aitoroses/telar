@@ -209,30 +209,40 @@ printf '%s\n' 'What told you the work was ready?' | telar interview s-000012 f-0
 Use the same pair for a follow-up. The work fact selects the **whole native
 session**, including later work in it. The first call seeds a private copy.
 Later questions and answers stay in that copy. The original remains intact.
-The client sends context to its provider. Each call can incur a charge.
-It requests one Sonnet turn with a USD 1 client budget and a 100-second
-service limit. Provider billing can exceed a client-side budget.
+Each call can send context to a provider and incur a charge. The service
+limit is 100 seconds. Claude requests one Sonnet turn with a USD 1 client
+budget. ACP uses the isolated client's model selection and has no dollar cap.
 
 Text output is the answer. JSON returns `seat`, `work` and `recollection`.
 Verify the answer against independent evidence before recording a redacted
 summary. Telar writes no question, answer or work charge to the trail.
-The private transcript remains under
-`$XDG_STATE_HOME/telar/<instance>/interviews/<session>/projects/-tmp/`
-until the operator removes the session directory while no interview is running.
+Keep questions within 4,096 bytes and histories within 64 MiB.
 
-The supported client is native Claude Code on Linux under `/home`, with
-a systemd user manager, private mounts and a working login. The recorded
-profile must still select `claude-project`, specify `CLAUDE_CONFIG_DIR`
-and use `["claude", "--resume", "{session}"]`. The client at
-`~/.local/bin/claude` must resolve under `~/.local/share/claude/versions/`.
-Use a dedicated profile directory. The trusted client sees that directory
-read-only, with the original projects tree replaced by the private copy.
-Model tools, hooks and custom commands are disabled. The client needs network
-access. Keep questions within 4,096 bytes and histories within 64 MiB.
+Use a Linux account under `/home` with a systemd user manager, private
+mounts and a working provider login. The recorded profile must still
+exist. Telar chooses the client from that profile. No schedule is needed.
+
+| Profile | Isolated continuation |
+| --- | --- |
+| Claude Code | `claude-project`, dedicated `CLAUDE_CONFIG_DIR` and `["claude", "--resume", "{session}"]`. The native client under `~/.local/share/claude/versions/` runs with tools and hooks disabled. Its read-only profile has the projects tree replaced by a private copy. |
+| Codex | `npx -y @agentclientprotocol/codex-acp@<version>` with one matching cached package, the bundled Linux Codex binary and Node LTS under mise. Telar copies the unique dated rollout from `~/.codex/sessions` and requests read-only mode with shell, web search and apps disabled. |
+| Antigravity | `~/.local/bin/agy acp` from the standard installation. Telar copies a settled database from `~/.gemini/antigravity-cli/conversations` and requests sandbox mode without default customizations. |
+| Standalone ACP | An absolute executable under the user's home, no arguments and an absolute `transcriptDir` under that home. The adapter must work with a clean environment and load and update only `<session>.jsonl` in the mounted directory. |
+
+ACP requires `session/load`. Only use trusted clients that store continuation
+state locally and can answer without tools. The client has network access.
+Telar grants no filesystem, terminal or permission requests over ACP. It
+rejects reported tool use during the answer. These checks cannot constrain
+a provider that updates a remote session by ID. Work environment settings
+are omitted. Codex and Antigravity use read-only native login mounts.
 
 On `INTERVIEW_REFUSED`, check the seat, source, login and isolation support.
-If any is unavailable, use recorded evidence and document the gap. A failed
-client may already have written to the private copy or incurred a charge.
+If unavailable, use recorded evidence and document the gap. A failed
+client may have incurred a charge. Telar discards the working copy on
+failure. Private histories stay under
+`$XDG_STATE_HOME/telar/<instance>/interviews/` until removed by the operator
+while idle. Claude uses the session directory. ACP uses a directory keyed
+by the profile and session and refuses a changed original.
 See [ADR 0095](../adr/0095-isolated-interviews.md).
 
 ### `telar host`
