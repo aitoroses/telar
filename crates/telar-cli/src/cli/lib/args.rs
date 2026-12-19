@@ -178,6 +178,8 @@ pub(super) enum Verb {
         after_help = "Examples:\n  telar attach s-000001\n  telar attach s-000001 --now\n  telar attach acme/s-000001 --surface telar.std/surface/terminal/1"
     )]
     Attach(AttachArgs),
+    #[command(about = "Ask one question of a closed session in isolation")]
+    Interview(super::interview::InterviewArgs),
     #[command(
         about = "Run one installation, or supervise all non-paused registered instances",
         after_help = "Examples:\n  telar host\n  telar host --once\n  telar host --all"

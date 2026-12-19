@@ -25,6 +25,31 @@ mod tests {
 
     use telar_scratch::socket_dir;
 
+    #[test]
+    fn interview_refuses_an_active_seat_without_holding_or_resuming_it() {
+        let (w, _, _) = blocking_resume_world("interview-active", "working");
+        let question = w.dir.join("question");
+        fs::write(&question, "What happened?").unwrap();
+        let before = w.payloads("work-recorded");
+        let run = || {
+            let mut cmd = w.telar();
+            cmd.args(["interview", "s-000001", "f-000001"])
+                .arg(&question)
+                .arg("--json");
+            cmd
+        };
+        let out = run().output().unwrap();
+        assert!(!out.status.success());
+        assert!(combined_out(&out).contains("require a closed seat"));
+        let out = run().env("TELAR_SEAT", "acme/s-000001").output().unwrap();
+        assert!(!out.status.success());
+        assert!(combined_out(&out).contains("SEAT_VIEW_REFUSED"));
+        assert!(combined_out(&out).contains("ask the operator"));
+        assert_eq!(w.payloads("work-recorded"), before);
+        assert!(!w.dir.join("resume.jsonl").exists());
+        assert_eq!(latest_seat_held(&w), None);
+    }
+
     fn failover_profiles(w: &World, hold: &Path) -> (Value, Value) {
         let turns = json!([
             { "sessionId": "limited", "stopReason": "rate_limited", "retryAfter": "2099-01-01T00:00:00Z", "reason": "quota exhausted" },

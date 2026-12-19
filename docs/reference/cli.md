@@ -195,6 +195,45 @@ Use `telar attach reviewer` when one active seat has that role. To choose the in
 
 The command hands the terminal to the active seat's native session and returns the seat to the host when that session exits ([ADR 0074](../adr/0074-surface-plugins-and-interactive-seats-amend-the-verb-set.md)). It asks the installation's surface port to admit `--surface`; with no `--surface` it uses the role's `seating.roles.<role>.surface`, and with neither the port resolves to `telar.std/surface/terminal/1` ([Surface plugins](runners.md#surface-plugins)). On a [live seat](host.md#live-mode-runtime-seats) the host closes the open adapter before it marks the hold ready, and reopens it on the same session after the release. In the trail write that would take the hold, it first refuses with `ATTACH_BLOCKED` while a completion record exists for the seat ([Staged completion](host.md#staged-completion)), before it looks for a live holder, so the hold already on the seat stays as it was. Otherwise it takes the hold in that one write. If a host is running, it waits until that host has finished the seat's turn and marked the hold ready. It then checks that the seat's last turn proved its exit, passes the seat's workspace (the same `work` directory a background turn uses, see [Seat workspace roots](host.md#seat-workspace-roots-and-shared-caches)) to `runtime:resume-cmd` and `surface:attach`, with the held seat as the runtime's [resume `context`](runners.md#runtime-plugins), and runs the returned command with inherited stdin, stdout and stderr, `TELAR_SEAT=<instance>/<seat>`, and the surface's `cwd` (by default the seat's workspace). While the command runs, `telar attach` catches `SIGINT` and `SIGQUIT`, so Ctrl-C reaches the native tool, which runs with default dispositions. When the native process exits, it reads the transcript from `runtime:transcript-path`, calls [`runtime:since`](runners.md#runtime-plugins), records one `work-recorded` with outcome `done`, the profile, the session, the evidence readings and the seat's cases ([Work and its cost](trail.md#work-and-its-cost)), clears the seat's stale turn record, runner failure and stuck notice, and releases the hold. The `work-recorded` and the release are stamped with the time after the native process exits, never the time attach started. It exits `0` once it has recorded and released, whatever the native process's exit status. `--now` asks the host to cancel the running turn instead of waiting. There is no release verb: the hold, its liveness and `--now` live in [Holds and `telar attach`](host.md#holds-and-telar-attach). Refused under `TELAR_SEAT` with `SEAT_VIEW_REFUSED`. Refuses with `UNKNOWN_SEAT`, `SEAT_CLOSED`, `ATTACH_UNSUPPORTED` (the role has no runtime profile, its runtime has no resume command, or the surface is a [conversation surface](runners.md#conversation-surfaces), which is refused before any hold, so `--now` cancels nothing), `NO_SESSION` (the seat has no session to resume yet), `SEAT_HELD` (a live holder already holds the seat, or the hold was cleared while attach waited), `ATTACH_BLOCKED` (a completion record exists for the seat, checked before the hold and so ahead of `SEAT_HELD`; or the seat's last turn has an unresolved launch or a live ACP process group), `INVALID_SURFACE` (a surface `cfg` its plugin refuses), `UNKNOWN_SURFACE` (a `--surface` the installation does not declare), or `ATTACH_FAILED` (the command could not start, for example its executable or its interpreter is missing, or it is not executable; attach then records no work and releases the hold). See [Seat](../learn/03-roles-seats-and-views.md#seat).
 
+### `telar interview`
+
+Ask one question about a closed seat's completed work. Run from an operator
+shell with the project's permission. Take the seat and the work fact from
+the same recorded turn. Provide a UTF-8 question file or use standard input.
+
+```sh
+printf '%s\n' 'What told you the work was ready?' | telar interview s-000012 f-000345 - --json
+```
+
+Use the same pair for a follow-up. The work fact selects the **whole native
+session**, including later work in it. The first call seeds a private copy.
+Later questions and answers stay in that copy. The original remains intact.
+The client sends context to its provider. Each call can incur a charge.
+It requests one Sonnet turn with a USD 1 client budget and a 100-second
+service limit. Provider billing can exceed a client-side budget.
+
+Text output is the answer. JSON returns `seat`, `work` and `recollection`.
+Verify the answer against independent evidence before recording a redacted
+summary. Telar writes no question, answer or work charge to the trail.
+The private transcript remains under
+`$XDG_STATE_HOME/telar/<instance>/interviews/<session>/projects/-tmp/`
+until the operator removes the session directory while no interview is running.
+
+The supported client is native Claude Code on Linux under `/home`, with
+a systemd user manager, private mounts and a working login. The recorded
+profile must still select `claude-project`, specify `CLAUDE_CONFIG_DIR`
+and use `["claude", "--resume", "{session}"]`. The client at
+`~/.local/bin/claude` must resolve under `~/.local/share/claude/versions/`.
+Use a dedicated profile directory. The trusted client sees that directory
+read-only, with the original projects tree replaced by the private copy.
+Model tools, hooks and custom commands are disabled. The client needs network
+access. Keep questions within 4,096 bytes and histories within 64 MiB.
+
+On `INTERVIEW_REFUSED`, check the seat, source, login and isolation support.
+If any is unavailable, use recorded evidence and document the gap. A failed
+client may already have written to the private copy or incurred a charge.
+See [ADR 0095](../adr/0095-isolated-interviews.md).
+
 ### `telar host`
 
 ```sh

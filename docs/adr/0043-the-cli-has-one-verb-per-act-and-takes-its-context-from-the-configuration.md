@@ -12,6 +12,7 @@ The context comes from `telar.config.ts` in the working directory, the installat
 
 | Who | Verb | Act |
 |---|---|---|
+| Operator | `telar interview <seat> <work> <question> [--json]` | Ask a closed session one question in isolation ([ADR 0095](0095-isolated-interviews.md)) |
 | Team | `telar init <installation>` | Writes a starting `telar.config.ts`, `telar.lock` and `tsconfig.json` |
 | Team, CI | `telar check` | Locks the imports, checks the types, runs the installation's admission and telar's admission of the generated spec, runs the installation's pack against this configuration on a fake world, and replays |
 | Operator | `telar check` | Verifies `telar.lock`, types, spec admission, scenarios, and open-case compatibility against an existing trail (printing any version delta) (amended 2026-12-01, D2; replaces `telar adopt`) |

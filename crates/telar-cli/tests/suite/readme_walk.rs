@@ -397,6 +397,7 @@ mod tests {
                 "update",
                 "check",
                 "attach",
+                "interview",
                 "host",
                 "status",
                 "query",
