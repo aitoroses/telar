@@ -106,7 +106,7 @@ fn standalone_transcript_clients_get_only_the_selected_file_and_no_work_environm
 
 #[test]
 fn codex_requires_one_matching_rollout_and_the_recorded_adapter_version() {
-    let dir = scratch("rollouts").unwrap();
+    let dir = scratch("work-rollouts").unwrap();
     let files = files_for_dir(&dir).unwrap();
     let user = dir.to_str().unwrap();
     let id = "01234567-89ab-cdef-0123-456789abcdef";
@@ -129,7 +129,15 @@ fn codex_requires_one_matching_rollout_and_the_recorded_adapter_version() {
     let mut cfg = json!({"executable":"npx","args":["-y","@agentclientprotocol/codex-acp@1.0.0"],"env":{"CODEX_CONFIG":"work"}});
     let adapter = resolve(user, &cfg, id).unwrap();
     assert_eq!(adapter.file, format!("2000/01/01/rollout-first-{id}.jsonl"));
-    assert!(!adapter.env.iter().any(|e| e.contains("work")));
+    let configs: Vec<_> = adapter
+        .env
+        .iter()
+        .filter_map(|s| s.strip_prefix("CODEX_CONFIG="))
+        .collect();
+    assert_eq!(configs.len(), 1);
+    let config: serde_json::Value = serde_json::from_str(configs[0]).unwrap();
+    assert_eq!(config["sandbox_mode"], "read-only");
+    assert_eq!(config["features"]["shell_tool"], false);
     cfg["args"] = json!(["-y", "@agentclientprotocol/codex-acp@2.0.0"]);
     assert!(resolve(user, &cfg, id).is_err());
     files
