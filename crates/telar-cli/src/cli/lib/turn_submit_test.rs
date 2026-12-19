@@ -54,6 +54,7 @@ fn sample_submit_launch() -> Launch {
             launch: String::from("submit-2-abc"),
             session: String::from(session),
         }),
+        interrupt: None,
     }
 }
 

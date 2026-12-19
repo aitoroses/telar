@@ -1,7 +1,10 @@
-use super::super::super::conversation_requests::ConversationRequests;
+use super::super::super::conversation_auth::{Binding, hex};
+use super::super::super::conversation_requests::{
+    Commit, CommitInterrupt, ConversationRequests, SubmitLink,
+};
 use super::super::super::seat_state::{is_seat_local, read_held};
 use super::super::super::turn_completion::{
-    Effects, Failure, LaunchOrigin, Ready, StagedNotice, remove, staged_seats,
+    Effects, Failure, InterruptLocator, LaunchOrigin, Ready, StagedNotice, remove, staged_seats,
 };
 use super::super::{
     BTreeMap, Fact, HostConfig, InstallationHome, OpenedTrail, PendingStuckNotice, RUNNER_ERRORS,
@@ -13,9 +16,12 @@ use super::super::{
 use super::{
     Held, SeatHistory, checked_slot, conflict, deferred_mismatch, is_wrapper, recovery_gate,
 };
+use sha2::{Digest, Sha256};
 use telar_core::case::CasePhase;
+use telar_core::protocol::CaseId;
 use telar_core::trail::{Work, WorkOutcome};
 use telar_std::host::{ActiveLease, StuckTarget, TurnRecord};
+use telar_store::sqlite::SqliteTrailStore;
 
 #[cfg(test)]
 pub(in super::super) use super::super::super::recovery_r2_test::recovery_r2::seam::hit;
@@ -101,11 +107,11 @@ pub(super) fn submit_journal_ok(
         return Ok(true);
     };
     let binding = submit.binding(&ready.launch.instance, seat);
+    let session = ready.launch.session.as_deref().unwrap_or_default();
     ConversationRequests::for_home(home).has_executing_match(
-        &binding,
-        &submit.request_id,
-        &submit.launch,
-        &ready.work.id,
+        (&binding, &submit.request_id),
+        (&submit.launch, &ready.work.id),
+        (ready.launch.ordinal, &ready.launch.profile, session),
     )
 }
 
@@ -384,6 +390,214 @@ fn apply_turn(cx: &mut Settle<'_>, seat: &str, ready: &Ready) -> Result<(), Seat
     }
 }
 
+pub(super) fn work_digest(work: &Work) -> String {
+    let evidence = work
+        .evidence
+        .as_ref()
+        .map(|e| e.to_exact_json().to_value().to_string());
+    let cases: Vec<&str> = work.cases.iter().map(CaseId::as_str).collect();
+    let fields = [
+        work.id.as_str().to_owned(),
+        work.started_at.as_str().to_owned(),
+        work.ended_at.as_str().to_owned(),
+        evidence.unwrap_or_default(),
+        cases.join(","),
+        work.outcome.map_or("", WorkOutcome::as_str).to_owned(),
+        work.profile.as_ref().map_or("", |p| p.as_str()).to_owned(),
+        work.session.as_ref().map_or("", |p| p.as_str()).to_owned(),
+    ];
+    let mut hash = Sha256::new();
+    for field in &fields {
+        hash.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    hex(&hash.finalize())
+}
+
+fn commit_submit_work(
+    home: &InstallationHome,
+    seat: &str,
+    ready: &Ready,
+    work: &Work,
+) -> Result<(), SeatPassError> {
+    let Some(outcome) = work.outcome else {
+        return Ok(());
+    };
+    let interrupt = ready.launch.interrupt.as_ref();
+    let commit = Commit {
+        work_id: work.id.as_str().to_owned(),
+        ordinal: ready.launch.ordinal,
+        work: work_digest(work),
+        outcome: outcome.as_str().to_owned(),
+        interrupt: interrupt.map(|i| CommitInterrupt {
+            surface: i.surface.clone(),
+            generation: i.generation.clone(),
+            request_id: i.request_id.clone(),
+            attempt: i.attempt.clone(),
+            sent: i.sent,
+        }),
+    };
+    let journal = ConversationRequests::for_home(home);
+    if let LaunchOrigin::Submit(submit) = ready.launch.origin().map_err(|e| blocked(seat, &e))? {
+        let binding = submit.binding(&ready.launch.instance, seat);
+        journal
+            .commit_work((&binding, &submit.request_id, &submit.launch), &commit)
+            .map_err(|e| blocked(seat, &e))?;
+    }
+    if let Some(i) = interrupt {
+        let binding = interrupt_binding(&ready.launch.instance, seat, i);
+        journal
+            .commit_control((&binding, &i.request_id), &commit)
+            .map_err(|e| blocked(seat, &e))?;
+    }
+    Ok(())
+}
+
+fn interrupt_binding(instance: &str, seat: &str, i: &InterruptLocator) -> Binding {
+    Binding {
+        instance: instance.to_owned(),
+        surface: i.surface.clone(),
+        seat: seat.to_owned(),
+        generation: i.generation.clone(),
+    }
+}
+
+fn apply_control(
+    journal: &ConversationRequests,
+    (binding, id): (&Binding, &str),
+    (attempt, sent): (&str, bool),
+    (work, outcome): (&str, WorkOutcome),
+) -> Result<(), String> {
+    if sent {
+        journal
+            .settle_control((binding, id), attempt, (work, outcome))
+            .map(drop)
+    } else {
+        journal.refuse_control((binding, id)).map(drop)
+    }
+}
+
+struct Commitment {
+    submit: Option<(Binding, String, SubmitLink)>,
+    commit: Commit,
+    control: Option<Binding>,
+}
+
+fn gather_commitments(
+    journal: &ConversationRequests,
+    seat: &str,
+) -> Result<Vec<Commitment>, String> {
+    let mut items = Vec::new();
+    for (binding, id, link, commit) in journal.committed(seat)? {
+        let control = commit.interrupt.as_ref().map(|i| Binding {
+            surface: i.surface.clone(),
+            generation: i.generation.clone(),
+            ..binding.clone()
+        });
+        items.push(Commitment {
+            submit: Some((binding, id, link)),
+            commit,
+            control,
+        });
+    }
+    for (binding, id, attempt, commit) in journal.committed_controls(seat)? {
+        let covered = items.iter().any(|c| {
+            c.commit
+                .interrupt
+                .as_ref()
+                .is_some_and(|i| i.request_id == id && i.attempt == attempt)
+        });
+        if !covered {
+            items.push(Commitment {
+                submit: None,
+                commit,
+                control: Some(binding),
+            });
+        }
+    }
+    Ok(items)
+}
+
+fn proves_commitment(
+    (history, seat): (&SeatHistory, &str),
+    state: &SeatRunnerState,
+    item: &Commitment,
+) -> Option<WorkOutcome> {
+    let commit = &item.commit;
+    let work = history.turns.get(&commit.ordinal)?;
+    let linked = item.submit.as_ref().is_none_or(|(_, _, link)| {
+        let expected = (commit.work_id.as_str(), commit.ordinal);
+        (link.work.as_str(), link.ordinal) == expected
+    });
+    let proven = linked
+        && work.id.as_str() == commit.work_id
+        && work_digest(work) == commit.work
+        && history.later_than(seat, commit.ordinal).is_ok()
+        && state.completed_turns == commit.ordinal
+        && state.lease.is_none()
+        && state.last_state != RunnerState::Working;
+    proven
+        .then(|| WorkOutcome::parse(&commit.outcome))
+        .flatten()
+}
+
+pub(super) fn repair_committed(
+    home: &InstallationHome,
+    store: &SqliteTrailStore,
+    seat: &str,
+    state: &SeatRunnerState,
+) -> Result<(), SeatPassError> {
+    let journal = ConversationRequests::for_home(home);
+    let sid = SeatId::new(seat).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    let fail = |e: String| blocked(seat, &e);
+    for item in gather_commitments(&journal, seat).map_err(fail)? {
+        let history = SeatHistory::read(store, &sid)?;
+        if !history.turns.contains_key(&item.commit.ordinal) {
+            continue;
+        }
+        let Some(outcome) = proves_commitment((&history, seat), state, &item) else {
+            return Err(blocked(
+                seat,
+                "its committed work does not match its recorded commitment or effects",
+            ));
+        };
+        let work_id = item.commit.work_id.as_str();
+        if let (Some(i), Some(binding)) = (&item.commit.interrupt, &item.control) {
+            let call = (binding, i.request_id.as_str());
+            apply_control(&journal, call, (&i.attempt, i.sent), (work_id, outcome))
+                .map_err(fail)?;
+        }
+        if let Some((binding, id, link)) = &item.submit {
+            journal
+                .resolve_settled((binding, id), (&link.launch, &link.work), outcome, None)
+                .map_err(fail)?;
+        }
+    }
+    Ok(())
+}
+
+fn settle_interrupt_journal(
+    home: &InstallationHome,
+    seat: &str,
+    ready: &Ready,
+    outcome: Option<WorkOutcome>,
+) -> Result<(), SeatPassError> {
+    let Some(i) = &ready.launch.interrupt else {
+        return Ok(());
+    };
+    let outcome = outcome.ok_or_else(|| blocked(seat, "its interrupt has no outcome"))?;
+    hit(seat, "interrupt")?;
+    let binding = interrupt_binding(&ready.launch.instance, seat, i);
+    let journal = ConversationRequests::for_home(home);
+    apply_control(
+        &journal,
+        (&binding, &i.request_id),
+        (&i.attempt, i.sent),
+        (&ready.work.id, outcome),
+    )
+    .map_err(|e| blocked(seat, &e))
+}
+
 fn settle_submit_journal(
     home: &InstallationHome,
     seat: &str,
@@ -425,6 +639,7 @@ pub(super) fn settle(
         == Some(&work);
     preflight(cx.home, seat, (state, ready, committed))?;
     let outcome = work.outcome;
+    commit_submit_work(cx.home, seat, ready, &work)?;
     commit_or_verify(cx, (sid, state.completed_turns), (ready, &work))?;
     hit(seat, "state")?;
     let mut next = settled_state(state, ready, &frozen_report(ready, work));
@@ -443,6 +658,7 @@ pub(super) fn settle(
             SeatPassError::Host(e)
         }
     })?;
+    settle_interrupt_journal(cx.home, seat, ready, outcome)?;
     settle_submit_journal(cx.home, seat, ready, outcome)?;
     if state.completion_conflict.take().is_some() {
         write_seat_state(cx.home, seat, state)?;

@@ -34,6 +34,17 @@ impl SubmitLocator {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct InterruptLocator {
+    pub(super) surface: String,
+    pub(super) generation: String,
+    pub(super) request_id: String,
+    pub(super) attempt: String,
+    #[serde(default)]
+    pub(super) sent: bool,
+}
+
 pub(super) enum LaunchOrigin<'a> {
     Wake(&'a TurnRecord),
     Submit(&'a SubmitLocator),
@@ -54,6 +65,8 @@ pub(super) struct Launch {
     pub(super) woken: Option<TurnRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) submit: Option<SubmitLocator>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) interrupt: Option<InterruptLocator>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +230,12 @@ impl Launch {
         }
         if self.ordinal == 0 || self.prior.as_ref().is_some_and(|p| p.seat != seat) {
             return Err(String::from("its completion record names no launch"));
+        }
+        if let Some(i) = &self.interrupt {
+            let fields = [&i.surface, &i.generation, &i.request_id, &i.attempt];
+            if !fields.into_iter().map(String::as_str).all(bounded) {
+                return Err(String::from("its interrupt locator is invalid"));
+            }
         }
         match self.origin()? {
             LaunchOrigin::Wake(woken) => {

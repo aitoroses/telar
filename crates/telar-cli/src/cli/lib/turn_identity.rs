@@ -776,6 +776,25 @@ pub(super) enum SeatRecovery {
     Submit(Box<(SeatRunnerState, ApprovedSubmit)>),
 }
 
+fn reconcile_unowned(
+    (home, store): (&InstallationHome, &SqliteTrailStore),
+    seat: &str,
+    state: &mut SeatRunnerState,
+) -> Result<(), SeatPassError> {
+    turn_settle::repair_committed(home, store, seat, state)?;
+    let journal = ConversationRequests::for_home(home);
+    journal.requeue_prepared(seat)?;
+    if !journal.has_unresolved_send(seat)? {
+        return Ok(());
+    }
+    journal.indeterminate_orphans(seat)?;
+    let detail = "a prompt may have been sent but no result was recorded";
+    let err = conflict(seat, detail);
+    state.completion_conflict = Some(err.clone());
+    write_seat_state(home, seat, state)?;
+    Err(SeatPassError::Runner(err))
+}
+
 pub(super) fn recover_dispatched_turn(
     ctx: &mut SeatPassCtx<'_>,
 ) -> Result<SeatRecovery, SeatPassError> {
@@ -797,6 +816,9 @@ pub(super) fn recover_dispatched_turn(
     }
     if full {
         ctx.turns.settle_recovery(seat);
+    }
+    if !ctx.turns.contains(seat) {
+        reconcile_unowned((ctx.home, ctx.trail.engine.store()), seat, &mut state)?;
     }
     host_lease::release(ctx.home, seat, &mut state)?;
     if ctx.profiles.is_empty() || ctx.conversation.1 == Dispatch::ReconcileOnly {

@@ -44,6 +44,8 @@ mod conversation_stream;
 #[cfg(test)]
 mod conversation_submit;
 mod conversation_submit_cases;
+#[cfg(test)]
+mod conversation_submit_link;
 mod conversation_submit_support;
 mod conversation_traces;
 mod conversation_transport;

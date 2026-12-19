@@ -1,5 +1,5 @@
 use super::super::attach::pick_session;
-use super::super::conversation_admit::{admit, recheck, reconcile};
+use super::super::conversation_admit::{admit, interrupt, recheck, reconcile};
 use super::super::conversation_auth::Binding;
 use super::super::conversation_echo::lookup_native_item;
 use super::super::conversation_host::{Dispatch, Keys};
@@ -135,6 +135,29 @@ impl HostSession {
             (binding, id),
             text,
         )
+    }
+
+    pub fn interrupt_request(
+        &mut self,
+        credentials: &Path,
+        (binding, id): (&Binding, &str),
+        attempt: &str,
+    ) -> Result<Receipt, String> {
+        let t = self.opened.as_mut().ok_or("HOST_ERROR: trail not open")?;
+        interrupt(
+            (&self.loaded.config, &self.home, credentials),
+            (t, &self.turns),
+            (binding, id),
+            (attempt, self.conversation.authority_policy().1),
+        )
+    }
+
+    #[must_use]
+    pub fn running_attempt(&self, seat: &str) -> Option<String> {
+        self.turns
+            .attempts()
+            .into_iter()
+            .find_map(|(s, id)| (s == seat).then_some(id))
     }
 
     pub fn launch_request(
@@ -386,6 +409,7 @@ fn refusal_notice(reason: Reason) -> String {
         Reason::Revoked => "its surface authority was revoked",
         Reason::SessionChanged => "its session changed",
         Reason::LaunchFailed => "its launch failed before sending",
+        Reason::Stale => "its interrupt no longer names the running attempt",
     };
     format!("the request was refused ({why}); send a fresh message on the current binding")
 }

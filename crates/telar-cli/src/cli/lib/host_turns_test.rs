@@ -568,4 +568,91 @@ mod pool {
         let outcomes = cancelled_turn_outcomes("host-ended-answered", CancelReason::SeatEnded, 2);
         assert_eq!(outcomes, vec![Some(WorkOutcome::Done)]);
     }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Order {
+        InterruptFirst,
+        CauseFirst,
+    }
+
+    fn interrupt_race(name: &str, cause: CancelReason, order: Order) -> (bool, bool, usize) {
+        let root = scratch(name).unwrap();
+        let env = test_cli_env(&root);
+        let (team, home, cnt) = gated_team(&root, &env);
+        let acp = json!({ "counter": cnt.display().to_string(), "blockUntilCancel": true });
+        fs::write(team.join("acp.json"), acp.to_string()).unwrap();
+        let (polled, release) = hold_turn_at(GateAt::BeforeReply);
+        let mut session = open_session(&team, &home);
+        pass(&mut session, 1_797_069_600_000);
+        polled.recv().unwrap();
+        let attempts = session.turns.attempts();
+        let (running, attempt) = attempts.first().cloned().unwrap();
+        let (won, caused) = if order == Order::InterruptFirst {
+            let won = session.turns.interrupt_if_current(&running, &attempt);
+            (won, session.turns.cancel(&running, cause))
+        } else {
+            let caused = session.turns.cancel(&running, cause);
+            (
+                session.turns.interrupt_if_current(&running, &attempt),
+                caused,
+            )
+        };
+        release.send(()).unwrap();
+        let mut session = session.join_turns();
+        pass(&mut session, 1_797_069_610_000);
+        (won, caused, work_outcomes(&home).len())
+    }
+
+    #[test]
+    fn an_earlier_cancel_cause_keeps_the_slot_against_an_interrupt() {
+        let causes = [
+            CancelReason::Ask,
+            CancelReason::Deadline,
+            CancelReason::SeatEnded,
+            CancelReason::Attach,
+            CancelReason::FatalDrain,
+        ];
+        for (n, cause) in causes.into_iter().enumerate() {
+            let (won, via, total) =
+                interrupt_race(&format!("host-int-after-{n}"), cause, Order::CauseFirst);
+            assert!(!won && via, "{cause:?}");
+            assert_eq!(total, 1, "{cause:?}");
+        }
+    }
+
+    #[test]
+    fn an_interrupt_keeps_the_slot_against_a_later_cancel_cause() {
+        let causes = [
+            CancelReason::Ask,
+            CancelReason::Deadline,
+            CancelReason::SeatEnded,
+            CancelReason::Attach,
+            CancelReason::FatalDrain,
+        ];
+        for (n, cause) in causes.into_iter().enumerate() {
+            let (won, via, total) =
+                interrupt_race(&format!("host-int-first-{n}"), cause, Order::InterruptFirst);
+            assert!(won && via, "{cause:?}");
+            assert_eq!(total, 1, "{cause:?}");
+        }
+    }
+
+    #[test]
+    fn a_reply_that_wins_after_the_interrupt_slot_is_set_sends_no_cancel() {
+        let root = scratch("host-int-before-reply").unwrap();
+        let env = test_cli_env(&root);
+        let (team, home, _cnt) = gated_team(&root, &env);
+        let (polled, release) = hold_turn_at(GateAt::BeforeReply);
+        let mut session = open_session(&team, &home);
+        pass(&mut session, 1_797_069_600_000);
+        polled.recv().unwrap();
+        let (seat, attempt) = session.turns.attempts().first().cloned().unwrap();
+        assert!(session.turns.interrupt_if_current(&seat, &attempt));
+        release.send(()).unwrap();
+        let mut session = session.join_turns();
+        pass(&mut session, 1_797_069_610_000);
+        let outcomes = work_outcomes(&home);
+        assert_eq!(outcomes.len(), 1);
+        assert_ne!(outcomes[0], Some(WorkOutcome::Cancelled));
+    }
 }
