@@ -10,7 +10,7 @@ Use the tools in [mise.toml](mise.toml) and the pinned Rust toolchain. Install t
 
 ### Verification example
 
-Tie each required numeric bound to an observation or checked invariant at the same revision. `just formal exited 0` alone does not show a bound. If the `just formal` recipe (`justfile` lines 111-120) ran at that revision, with the fixed Layout configuration and `Safe` checked, then `Safe` in `formal/conversation-bridge/Layout.tla` (lines 22-26) enforces `Work <= 1400000`, so cite that with no rerun. The claim stays open for a tighter requirement than the checked ceiling, an exact peak or runtime measurement, a skipped check, or evidence from another revision.
+For each numeric claim, cite the evidence at that revision. For example, check which configuration and invariant `just formal` ran. A passing `Work <= 1400000` check proves that ceiling. For a tighter model bound, a short derivation from the definitions covering every relevant state also suffices. A runtime peak needs a measurement. Reuse valid evidence and request only what’s missing.
 
 ### Cargo output
 
