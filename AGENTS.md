@@ -6,7 +6,11 @@ Never patch around missing engine ergonomics with ad-hoc external CLIs or wrappe
 
 ## Start here
 
-Use the tools in [mise.toml](mise.toml) and the pinned Rust toolchain. Install the TypeScript dependencies with `pnpm --dir packages/telar install --frozen-lockfile`. Start with [the glossary](GLOSSARY.md) and the rules below. Build the CLI with `.claude/skills/verify/scripts/verify.sh build`. Run `just test --plan` to see the affected suite and `just check` before review. Include the command, revision and result with the change.
+Use the tools in [mise.toml](mise.toml) and the pinned Rust toolchain. Install the TypeScript dependencies with `pnpm --dir packages/telar install --frozen-lockfile`. Start with [the glossary](GLOSSARY.md) and the rules below. Build the CLI with `.claude/skills/verify/scripts/verify.sh build`. Run `just test --plan` to see the affected suite and `just check` before review. Include the command, revision and result with the change; see [Verification example](#verification-example).
+
+### Verification example
+
+Tie each required numeric bound to an observation or checked invariant at the same revision. `just formal exited 0` alone does not show a bound. If the `just formal` recipe (`justfile` lines 111-120) ran at that revision, with the fixed Layout configuration and `Safe` checked, then `Safe` in `formal/conversation-bridge/Layout.tla` (lines 22-26) enforces `Work <= 1400000`, so cite that with no rerun. The claim stays open for a tighter requirement than the checked ceiling, an exact peak or runtime measurement, a skipped check, or evidence from another revision.
 
 ### Cargo output
 
@@ -58,7 +62,7 @@ A spec issue, written with `to-spec` and approved by the User, is the input. Its
 | A Rust test fails at 30 s, half its 60 s limit; `just formal`'s deep runs keep SLOW at 60 s with no termination | `just test`: `.config/nextest.toml` (`slow-timeout`, `[profile.formal]`) | [ADR 0052](docs/adr/0052-ci-workflows-hold-a-fast-shape.md) |
 | Reach a seat by role: `telar send <case>` as your seat or manual role, never a stored thread id or a provider call | The verb (T1); `telar case <id>` shows seat and thread ids for diagnosis only | [ADR 0058](docs/adr/0058-telar-send-and-telar-upgrade-amend-the-verb-set.md) |
 | One install path: `telar upgrade <version>`, which verifies, checks and replays before the swap; the host re-executes on its own | The verb and the host (T2) | [ADR 0058](docs/adr/0058-telar-send-and-telar-upgrade-amend-the-verb-set.md) |
-| A claim carries its evidence: the command and what it showed | Judgment: the reviewer | none (existing practice) |
+| A claim carries its evidence: the command and what it showed ([example](#verification-example)) | Judgment: the reviewer | none (existing practice) |
 
 ## Speed
 
