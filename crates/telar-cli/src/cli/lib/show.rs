@@ -30,7 +30,7 @@ use std::num::NonZeroUsize;
 use std::thread;
 use telar_core::case::{
     AwaitedCheck, CasePhase, CaseSnapshot, Engine, OpenDebt, Refusal, ReplayedWorld, SeatDoc,
-    SeatMessage, SeatProjection,
+    SeatDelivery, SeatMessage, SeatProjection,
 };
 use telar_core::protocol::{
     CaseId, CasesSpec, DisplaySectionSpec, FactId, RoleName, ValidatorRegistry, ViewKind,
@@ -608,20 +608,28 @@ fn record_read(
     message: &FactId,
     err: &mut impl Write,
 ) -> Result<String, String> {
-    let messages = opened.engine.seat_messages(seat_id).into_iter();
-    let case_id = (messages.map(|m| (m.case_id, m.message)))
-        .find_map(|(case_id, id)| (&id == message).then_some(case_id))
+    let delivery = opened
+        .engine
+        .seat_messages(seat_id)
+        .into_iter()
+        .find(|m| &m.message == message)
         .ok_or_else(|| format!("UNKNOWN_MESSAGE: {message} was never sent to seat {seat_id}"))?;
+    let case_id = delivery.case_id;
     let entries =
         (opened.engine.record_read(&case_id, seat_id, message)).map_err(|e| engine_err(&e))?;
     opened.commit()?;
     if !any_seat_unread(&opened.engine, message) {
         home.remove_stuck_notice_reply_best_effort(message.as_str(), err);
     }
-    Ok(format!(
+    let mut receipt = format!(
         "READ_RECORDED {case_id} {seat_id} {message} ({} entries)",
         entries.len()
-    ))
+    );
+    if let SeatDelivery::Delivered { rendered, .. } = delivery.delivery {
+        receipt.push('\n');
+        receipt.push_str(&rendered);
+    }
+    Ok(receipt)
 }
 
 fn binding_value(binding: &SeatKey) -> Value {

@@ -185,11 +185,14 @@ mod tests {
             .code(1)
             .stdout(contains("UNKNOWN_MESSAGE"));
         assert_eq!(open_engine(&home).open_receipts().len(), 2);
-        read(&home, READER_1, BRIEF_1)
-            .code(0)
-            .stdout(contains(format!(
-                "READ_RECORDED {READING_1} {READER_1} {BRIEF_1}"
-            )));
+        for _ in 0..2 {
+            read(&home, READER_1, BRIEF_1)
+                .code(0)
+                .stdout(contains(format!(
+                    "READ_RECORDED {READING_1} {READER_1} {BRIEF_1}"
+                )))
+                .stdout(contains("\nread the head blind\n"));
+        }
         drop(show(&home, None));
         let receipts = open_engine(&home).open_receipts();
         assert_eq!(receipts.len(), 1);

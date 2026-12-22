@@ -67,7 +67,7 @@ The host gives your seat `TELAR_SEAT`. Every verb below reads it. If `TELAR_SEAT
    - `digest`: SHA-256 hash over `debts`, `unread` and unread reply ids only (stable across waiting-case and optional-step changes).
    - `cases` and `guide` (`--full` only): the cases visible under your view (without full `data`) and your seat guide. Use `telar case <id> --data` when you need full case data.
 
-2. Mark each message listed under `unread`, and each reply listed under `replies`, as read.
+2. Read each message under `unread`. The receipt is followed by the full message. If the output was cut off, repeat the command with the same message id. For a reply under `replies`, read the answer in `telar show --full` before recording the read. Replies can only be marked read once.
 
    ```sh
    telar read "$MESSAGE"
