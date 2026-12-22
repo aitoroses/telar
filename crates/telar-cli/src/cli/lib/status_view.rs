@@ -3,7 +3,7 @@ use super::args::Format;
 use super::case_moves::pinned_rows;
 use super::case_view::{emit, layout, now};
 use super::context::{Context, authorize_cross_instance};
-use super::disk::{DiskInspect, disk_check, overlap_disk};
+use super::disk::{DiskInspect, DiskLaunch, disk_check, overlap_disk};
 use super::draft::{TrailMode, close_plugins, open_trail_from};
 use super::home::{
     CliEnv, ErrorRecord, GateFaultMap, HostLastError, InstallationHome, LastPassRecord, PauseState,
@@ -81,12 +81,6 @@ type Entries = Vec<RegisteredEntry>;
 enum LockState {
     Held,
     Free,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TrailHealth {
-    Ok,
-    Error,
 }
 
 #[derive(Default)]
@@ -475,24 +469,20 @@ pub(super) fn inspect_instance(
         .map(|s| s.strip_prefix("github:").unwrap_or(&s).to_owned())
         .collect();
     let install_version = first_install_version(&imports);
-    let (trail, (disk_inspect, disk_err)) = overlap_disk(&reg.home, reg.disk_budget_bytes, || {
-        inspect_trail(reg, opts, counts, err)
-    });
+    let (trail, (disk_inspect, disk_err)) =
+        overlap_disk(&reg.home, reg.disk_budget_bytes, |launch| {
+            inspect_trail(reg, opts, counts, err, launch)
+        });
     let live_err = trail.as_ref().err().cloned().or(disk_err);
     let probe = probe_host(reg, live_err, opts.now);
     let telar_version = probe.last_pass.as_ref().and_then(|p| p.version.clone());
     let cli_version = mismatched_cli_version(telar_version.as_deref());
     let last_pass_at = probe.last_pass.map(|p| p.last_pass_at);
-    let trail_health = if trail.is_ok() {
-        TrailHealth::Ok
-    } else {
-        TrailHealth::Error
-    };
+    let checks = (opts.check_mode == CheckMode::Check)
+        .then(|| build_instance_checks(probe.host, &trail, &disk_inspect));
     let data = trail.unwrap_or_else(|_| empty_trail_inspect());
     let hint =
         (probe.host == "stopped" && data.has_waiting_work).then(|| STOPPED_HOST_HINT.to_owned());
-    let checks = (opts.check_mode == CheckMode::Check)
-        .then(|| build_instance_checks(probe.host, trail_health, &data, &disk_inspect));
     StatusInstanceInput {
         name: reg.home.name.clone(),
         host: probe.host.to_owned(),
@@ -520,11 +510,12 @@ pub(super) fn inspect_instance(
 
 fn build_instance_checks(
     host: &str,
-    trail_health: TrailHealth,
-    data: &TrailInspect,
+    trail: &Result<TrailInspect, StatusErrorDoc>,
     disk: &DiskInspect,
 ) -> Vec<StatusCheckDoc> {
-    let trail_ok = trail_health == TrailHealth::Ok;
+    let empty = empty_trail_inspect();
+    let data = trail.as_ref().unwrap_or(&empty);
+    let trail_ok = trail.is_ok();
     let stuck_count = data
         .cases
         .iter()
@@ -592,21 +583,21 @@ fn probe_host(
         Ok(true) => LockState::Held,
         Ok(false) => LockState::Free,
         Err(msg) => {
-            probe_err = Some(status_err("STATE_ERROR", msg));
+            probe_err = Some(state_err(msg));
             LockState::Free
         }
     };
     let last_pass = match reg.home.read_last_pass() {
         Ok(rec) => rec,
         Err(msg) => {
-            probe_err.get_or_insert_with(|| status_err("STATE_ERROR", msg));
+            probe_err.get_or_insert_with(|| state_err(msg));
             None
         }
     };
     let persisted = match reg.home.read_last_error() {
         Ok(err) => err.map(host_last_to_err),
         Err(msg) => {
-            probe_err.get_or_insert_with(|| status_err("STATE_ERROR", msg));
+            probe_err.get_or_insert_with(|| state_err(msg));
             None
         }
     };
@@ -656,6 +647,7 @@ fn inspect_trail(
     opts: InspectOpts,
     counts: &mut SinceCounts,
     err: &mut impl Write,
+    launch: &mut DiskLaunch<'_, '_>,
 ) -> Result<TrailInspect, StatusErrorDoc> {
     let has_trail = reg
         .home
@@ -672,7 +664,10 @@ fn inspect_trail(
     }
     let opened = open_trail_from(&reg.home, TrailMode::Inspect, InstallationSource::None)
         .map_err(|raw| split_error_code(&raw))?;
-    let res = inspect_engine(&opened.engine, &reg.home, opts.cutoff, counts, err);
+    if let Some(cut) = opts.cutoff {
+        accumulate_since(&opened.engine, cut, counts);
+    }
+    let res = inspect_engine(&opened.engine, &reg.home, err, launch);
     close_plugins(&opened.plugins, err).map_err(|e| status_err("TRAIL_ERROR", e.to_string()))?;
     res
 }
@@ -680,25 +675,18 @@ fn inspect_trail(
 fn inspect_engine(
     engine: &TrailEngine,
     home: &InstallationHome,
-    cutoff: Option<TimestampMs>,
-    counts: &mut SinceCounts,
     err: &mut impl Write,
+    launch: &mut DiskLaunch<'_, '_>,
 ) -> Result<TrailInspect, StatusErrorDoc> {
-    if let Some(cut) = cutoff {
-        accumulate_since(engine, cut, counts);
-    }
     let unobs_map = home.read_unobservable(err);
     let waiting_map = home.read_waiting_checks(err);
     let pins = home.read_case_pins(err);
     let check_err_map = home.read_check_errors(err);
     let runner_err_map = home.read_runner_errors(err);
-    let seat_err_map: BTreeMap<String, ErrorRecord> = home
-        .read_state_map(SEAT_KEY_ERRORS)
-        .map_err(|msg| status_err("STATE_ERROR", msg))?;
+    let seat_err_map: BTreeMap<String, ErrorRecord> =
+        home.read_state_map(SEAT_KEY_ERRORS).map_err(state_err)?;
     let active_ids = active_seat_ids(engine);
-    let turns = home
-        .read_turns(&active_ids)
-        .map_err(|msg| status_err("STATE_ERROR", msg))?;
+    let turns = home.read_turns(&active_ids).map_err(state_err)?;
     let seats = activity::read_seats(home, engine);
     let coverage = activity::by_case(engine, &seats, &turns);
     let faults = combine_gate_faults(&unobs_map, &check_err_map);
@@ -707,7 +695,8 @@ fn inspect_engine(
     merge_active_gate_notices(engine, home, &mut stranded);
     let holds = home
         .read_state_map::<String>(super::turn_admission::FILE)
-        .map_err(|msg| status_err("STATE_ERROR", msg))?;
+        .map_err(state_err)?;
+    launch.start();
     let maps = StatusCaseMaps {
         holds: &holds,
         home,
@@ -1101,6 +1090,10 @@ fn first_install_version(imports: &[String]) -> Option<String> {
 fn mismatched_cli_version(version: Option<&str>) -> Option<String> {
     let cli = env!("CARGO_PKG_VERSION");
     (version != Some(cli)).then(|| cli.to_owned())
+}
+
+fn state_err(message: String) -> StatusErrorDoc {
+    status_err("STATE_ERROR", message)
 }
 
 fn status_err(code: &str, message: String) -> StatusErrorDoc {

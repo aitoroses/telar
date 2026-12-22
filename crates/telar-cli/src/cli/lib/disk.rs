@@ -85,25 +85,48 @@ fn resolve_disk_budget(disk_budget_bytes: Option<u64>) -> DiskBudgetState {
 
 type DiskOutcome = (DiskInspect, Option<StatusErrorDoc>);
 
+pub(super) struct DiskLaunch<'scope, 'env> {
+    scope: &'scope thread::Scope<'scope, 'env>,
+    home: &'env InstallationHome,
+    budget_bytes: Option<u64>,
+    worker: Option<thread::ScopedJoinHandle<'scope, DiskOutcome>>,
+}
+
+impl<'env> DiskLaunch<'_, 'env> {
+    pub(super) fn start(&mut self) {
+        let (Some(budget_bytes), None) = (self.budget_bytes, &self.worker) else {
+            return;
+        };
+        let home: &'env InstallationHome = self.home;
+        self.worker = thread::Builder::new()
+            .spawn_scoped(self.scope, move || {
+                inspect_disk(home, resolve_disk_budget(Some(budget_bytes)))
+            })
+            .ok();
+    }
+
+    fn finish(self) -> DiskOutcome {
+        self.worker.map_or_else(
+            || inspect_disk(self.home, resolve_disk_budget(self.budget_bytes)),
+            |worker| worker.join().unwrap_or_else(|panic| resume_unwind(panic)),
+        )
+    }
+}
+
 pub(super) fn overlap_disk<T>(
     home: &InstallationHome,
-    disk_budget_bytes: Option<u64>,
-    caller: impl FnOnce() -> T,
+    budget_bytes: Option<u64>,
+    caller: impl FnOnce(&mut DiskLaunch<'_, '_>) -> T,
 ) -> (T, DiskOutcome) {
-    let Some(budget_bytes) = disk_budget_bytes else {
-        let out = caller();
-        return (out, inspect_disk(home, resolve_disk_budget(None)));
-    };
-    let budget = move || resolve_disk_budget(Some(budget_bytes));
     thread::scope(|scope| {
-        let worker =
-            thread::Builder::new().spawn_scoped(scope, move || inspect_disk(home, budget()));
-        let out = caller();
-        let disk = worker.ok().map_or_else(
-            || inspect_disk(home, budget()),
-            |worker| worker.join().unwrap_or_else(|panic| resume_unwind(panic)),
-        );
-        (out, disk)
+        let mut launch = DiskLaunch {
+            scope,
+            home,
+            budget_bytes,
+            worker: None,
+        };
+        let out = caller(&mut launch);
+        (out, launch.finish())
     })
 }
 

@@ -1,9 +1,9 @@
 #[cfg(test)]
 mod tests {
     use super::super::disk::{
-        MeasuredDisk, ReclaimCandidate, ReclaimClass, ReclaimPlan, ReclaimRefusal,
+        DiskInspect, MeasuredDisk, ReclaimCandidate, ReclaimClass, ReclaimPlan, ReclaimRefusal,
         SEAT_TEMP_UNREADABLE_REASON, is_managed_seat_temp_descendant, measure_disk_usage,
-        plan_reclaim,
+        overlap_disk, plan_reclaim,
     };
     use super::super::home::{CliEnv, InstallationHome, Terminal};
     use std::ffi::OsStr;
@@ -441,5 +441,46 @@ mod tests {
                 reason: String::from(SEAT_TEMP_UNREADABLE_REASON),
             })
         );
+    }
+
+    fn measured_total(disk: &DiskInspect) -> u64 {
+        match disk {
+            DiskInspect::Measured(DiskInput::Complete(d)) => d.total_bytes,
+            DiskInspect::Measured(DiskInput::LowerBound(_))
+            | DiskInspect::Unverified(_)
+            | DiskInspect::Unreadable(_) => u64::MAX,
+        }
+    }
+
+    #[test]
+    fn disk_scan_launched_after_a_state_write_counts_that_write() {
+        let (_root, home) = isolated_home("disk-overlap-started");
+        let ((), (disk, err)) = overlap_disk(&home, Some(1000), |launch| {
+            fs::write(home.state_dir.join("turn.json"), vec![0_u8; 70]).unwrap();
+            launch.start();
+        });
+        assert!(err.is_none());
+        assert_eq!(measured_total(&disk), 70);
+    }
+
+    #[test]
+    fn disk_scan_never_launched_runs_after_the_caller_and_counts_its_writes() {
+        let (_root, home) = isolated_home("disk-overlap-unlaunched");
+        let ((), (disk, err)) = overlap_disk(&home, Some(1000), |_| {
+            fs::write(home.state_dir.join("turn.json"), vec![0_u8; 70]).unwrap();
+        });
+        assert!(err.is_none());
+        assert_eq!(measured_total(&disk), 70);
+    }
+
+    #[test]
+    fn disk_without_a_budget_is_unverified_even_when_launched() {
+        let (_root, home) = isolated_home("disk-overlap-no-budget");
+        let ((), (disk, err)) = overlap_disk(&home, None, |launch| {
+            launch.start();
+            launch.start();
+        });
+        assert!(err.is_none());
+        assert!(matches!(disk, DiskInspect::Unverified(_)));
     }
 }
