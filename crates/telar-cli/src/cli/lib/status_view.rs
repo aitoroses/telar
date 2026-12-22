@@ -15,7 +15,6 @@ use super::installation::locked_hashes;
 use super::plugins::InstallationSource;
 use super::refusal::cli_refusal;
 use super::seat_hold::{held_seat_docs, seat_case_id};
-use super::seat_identity::{is_manual_seat, merged_seat_holder};
 use super::show::{StuckDetail, stranded_map_with_detail};
 use super::status_surface::status_needs_host;
 use super::watch::{
@@ -27,13 +26,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::Path;
 use telar_core::case::{CasePhase, CaseProgress, Engine, Refusal};
-use telar_core::protocol::{CaseId, RoleName, data_map_to_value};
+use telar_core::protocol::{CaseId, data_map_to_value};
 use telar_core::seat::SeatId;
 use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_std::host::{
-    CaseSeatStatus, CaseStatus, RunnerState, StuckReason, TurnRecord, classify_case_status,
-    holder_rotations, pending_reads_summary,
+    CaseSeatStatus, CaseStatus, StuckReason, TurnRecord, classify_case_status,
+    pending_reads_summary,
 };
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{
@@ -700,7 +699,8 @@ fn inspect_engine(
     let turns = home
         .read_turns(&active_ids)
         .map_err(|msg| status_err("STATE_ERROR", msg))?;
-    let replies = read_active_replies(home, &active_ids);
+    let seats = activity::read_seats(home, engine);
+    let coverage = activity::by_case(engine, &seats, &turns);
     let faults = combine_gate_faults(&unobs_map, &check_err_map);
     let transient = transient_gate_errors(&check_err_map);
     let mut stranded = stranded_map(engine, &faults);
@@ -712,7 +712,7 @@ fn inspect_engine(
         holds: &holds,
         home,
         turns: &turns,
-        replies: &replies,
+        coverage: &coverage,
         stranded: &stranded,
         waiting: &waiting_map,
         transient: &transient,
@@ -729,7 +729,7 @@ fn inspect_engine(
         seat_key_errors: build_seat_key_error_docs(&seat_err_map),
         runner_errors: build_runner_error_docs(&active_ids, &runner_err_map),
         pinned: build_pinned_docs(engine, &pins),
-        rotated_seats: build_rotated_docs(home, engine),
+        rotated_seats: seats.rotated,
         held_seats: held_seat_docs(engine.seats().values()),
         inbox,
         has_waiting_work,
@@ -791,21 +791,6 @@ fn merge_active_gate_notices(
     }
 }
 
-fn read_active_replies(
-    home: &InstallationHome,
-    active: &BTreeSet<String>,
-) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for sid in active {
-        if let Ok(state) = home.read_seat_state(sid)
-            && let Some(reply) = state.last_reply
-        {
-            out.insert(sid.clone(), reply);
-        }
-    }
-    out
-}
-
 fn accumulate_since(engine: &TrailEngine, cutoff: TimestampMs, counts: &mut SinceCounts) {
     let cut = cutoff.as_i64();
     let bump = |n: &mut usize, hit: bool| *n = n.saturating_add(usize::from(hit));
@@ -827,7 +812,7 @@ struct StatusCaseMaps<'a> {
     holds: &'a BTreeMap<String, String>,
     home: &'a InstallationHome,
     turns: &'a BTreeMap<String, TurnRecord>,
-    replies: &'a BTreeMap<String, String>,
+    coverage: &'a BTreeMap<CaseId, activity::Coverage<'a>>,
     stranded: &'a BTreeMap<CaseId, String>,
     waiting: &'a WaitingCheckMap,
     transient: &'a BTreeMap<String, ErrorRecord>,
@@ -840,21 +825,19 @@ fn collect_cases(
     maps: &StatusCaseMaps<'_>,
 ) -> Vec<StatusCaseInput> {
     let instance = home.name.as_str();
-    let manual_roles = collect_manual_roles(home, engine);
     let mut out = Vec::new();
-    for (cid, snap) in engine.snapshots() {
+    for (cid, snap) in engine.iter_snapshots() {
         if snap.phase() != CasePhase::Open {
             continue;
         }
-        let Some(progress) = engine.case_progress(&cid) else {
+        let Some(progress) = engine.case_progress(cid) else {
             continue;
         };
         let last_step_at = engine
-            .case_last_step_at(&cid)
+            .case_last_step_at(cid)
             .unwrap_or_else(|| progress_since(&progress));
-        let (kind, running_turn_started_at) =
-            classify_for_status(engine, &cid, &progress, &manual_roles, maps);
-        let (title, _) = case_title_with_spec(engine.spec_for_case(&cid), &snap);
+        let (kind, running_turn_started_at) = classify_for_status(engine, cid, &progress, maps);
+        let (title, _) = case_title_with_spec(engine.spec_for_case(cid), snap);
         out.push(StatusCaseInput {
             case: cid.as_str().to_owned(),
             instance: instance.to_owned(),
@@ -878,31 +861,25 @@ const fn progress_since(progress: &CaseProgress) -> TimestampMs {
 }
 
 fn find_runner_failed_status(
-    engine: &TrailEngine,
-    cid: &CaseId,
+    seats: &[CaseSeatStatus<'_>],
     progress: &CaseProgress,
     runner_errors: &BTreeMap<String, RunnerErrorRecord>,
-    replies: &BTreeMap<String, String>,
 ) -> Option<StatusCaseKind> {
     let CaseProgress::Actionable { roles, .. } = progress else {
         return None;
     };
-    for (sid, rec) in engine.seats() {
-        if rec.as_active().is_none()
-            || !roles.contains(rec.role())
-            || !seat_covers_case(engine, sid, cid)
+    for seat in seats {
+        if roles.contains(&seat.role)
+            && let Some(err) = runner_errors.get(seat.seat).filter(|e| e.is_stuck())
         {
-            continue;
-        }
-        if let Some(err) = runner_errors.get(sid.as_str()).filter(|e| e.is_stuck()) {
             return Some(StatusCaseKind::Stuck {
-                role: Some(rec.role().as_str().to_owned()),
+                role: Some(seat.role.as_str().to_owned()),
                 reason: format!(
                     "runner failed ({}): {}; inspect host.log or telar case <id>",
                     err.operation.as_str(),
                     status_runner_error_code(&err.code)
                 ),
-                last_reply: replies.get(sid.as_str()).cloned(),
+                last_reply: seat.last_reply.map(str::to_owned),
             });
         }
     }
@@ -929,7 +906,6 @@ fn classify_for_status(
     engine: &TrailEngine,
     cid: &CaseId,
     progress: &CaseProgress,
-    manual_roles: &BTreeSet<RoleName>,
     maps: &StatusCaseMaps<'_>,
 ) -> (StatusCaseKind, Option<TimestampMs>) {
     if let Some(why) = maps.stranded.get(cid) {
@@ -942,23 +918,43 @@ fn classify_for_status(
             None,
         );
     }
-    if let Some(stuck) =
-        find_runner_failed_status(engine, cid, progress, maps.runner_errors, maps.replies)
-    {
+    let empty = activity::Coverage::default();
+    let coverage = maps.coverage.get(cid).unwrap_or(&empty);
+    let seats = &coverage.owing;
+    if let Some(stuck) = find_runner_failed_status(seats, progress, maps.runner_errors) {
         return (stuck, None);
     }
     if let Some(stuck) = progress_warning(engine, cid, progress, maps) {
         return (stuck, None);
     }
-    let seats = case_seat_statuses(engine, cid, maps.turns, maps.replies);
-    let status = classify_case_status(progress, |role| manual_roles.contains(role), &seats);
+    let status = classify_case_status(progress, |role| coverage.manual.contains(role), seats);
+    if matches!(status, CaseStatus::Idle { .. }) && !coverage.working.is_empty() {
+        return (
+            StatusCaseKind::Running {
+                roles: coverage.working.iter().cloned().collect(),
+            },
+            coverage.started,
+        );
+    }
     let running_turn_started_at = status.running_since();
-    if activity::can_wait(&status, &seats)
+    if activity::can_wait(&status, seats)
         && let Some(reason) = maps.holds.get(cid.as_str())
     {
         return (StatusCaseKind::waiting(reason.clone()), None);
     }
-    let kind = match status {
+    (
+        status_kind(engine, cid, status, maps),
+        running_turn_started_at,
+    )
+}
+
+fn status_kind(
+    engine: &TrailEngine,
+    cid: &CaseId,
+    status: CaseStatus,
+    maps: &StatusCaseMaps<'_>,
+) -> StatusCaseKind {
+    match status {
         CaseStatus::YourTurn(a) => your_turn_case_kind(maps.home, engine, cid, &a.roles),
         CaseStatus::Running(a) => StatusCaseKind::Running {
             roles: a.roles.iter().map(|r| r.as_str().to_owned()).collect(),
@@ -979,33 +975,7 @@ fn classify_for_status(
             reason: reason.status_text(retry_at_ms),
             last_reply,
         },
-    };
-    (kind, running_turn_started_at)
-}
-
-fn case_seat_statuses<'a>(
-    engine: &'a TrailEngine,
-    cid: &CaseId,
-    turns: &'a BTreeMap<String, TurnRecord>,
-    replies: &'a BTreeMap<String, String>,
-) -> Vec<CaseSeatStatus<'a>> {
-    let mut out = Vec::new();
-    for (sid, rec) in engine.seats() {
-        if rec.as_active().is_none() || !seat_covers_case(engine, sid, cid) {
-            continue;
-        }
-        let turn = turns
-            .get(sid.as_str())
-            .filter(|t| t.cases.is_empty() || t.cases.iter().any(|c| c == cid.as_str()));
-        out.push(CaseSeatStatus {
-            role: rec.role().clone(),
-            seat: sid.as_str(),
-            runner_state: RunnerState::Idle,
-            turn,
-            last_reply: replies.get(sid.as_str()).map(String::as_str),
-        });
     }
-    out
 }
 
 pub(super) fn seat_covers_case(engine: &TrailEngine, sid: &SeatId, cid: &CaseId) -> bool {
@@ -1017,17 +987,6 @@ pub(super) fn seat_covers_case(engine: &TrailEngine, sid: &SeatId, cid: &CaseId)
             .seat_messages(sid)
             .iter()
             .any(|m| &m.case_id == cid && m.is_actionable_unread())
-}
-
-fn collect_manual_roles(home: &InstallationHome, engine: &TrailEngine) -> BTreeSet<RoleName> {
-    engine
-        .seats()
-        .iter()
-        .filter(|(id, rec)| {
-            rec.as_active().is_some() && is_manual_seat(home, id.as_str(), rec.holder())
-        })
-        .map(|(_, rec)| rec.role().clone())
-        .collect()
 }
 
 fn build_unobservable_docs(
@@ -1118,11 +1077,10 @@ fn build_runner_error_docs(
 }
 
 fn build_pinned_docs(engine: &TrailEngine, pins: &super::home::CasePins) -> Vec<StatusPinnedDoc> {
-    let snaps = engine.snapshots();
     pinned_rows(engine, pins)
         .into_iter()
         .map(|row| {
-            let snap = snaps.get(&row.case);
+            let snap = engine.snapshot(&row.case);
             StatusPinnedDoc {
                 case: row.case.as_str().to_owned(),
                 protocol: snap.map_or_else(String::new, |s| s.protocol().as_str().to_owned()),
@@ -1130,23 +1088,6 @@ fn build_pinned_docs(engine: &TrailEngine, pins: &super::home::CasePins) -> Vec<
                 version: row.version.as_str().to_owned(),
                 why: row.why,
             }
-        })
-        .collect()
-}
-
-fn build_rotated_docs(home: &InstallationHome, engine: &TrailEngine) -> Vec<StatusRotatedDoc> {
-    engine
-        .seats()
-        .iter()
-        .filter(|(_, rec)| rec.as_active().is_some())
-        .filter_map(|(id, rec)| {
-            let holder = merged_seat_holder(Some(home), id.as_str(), rec.holder());
-            let rotations = holder_rotations(&holder)?;
-            Some(StatusRotatedDoc {
-                role: rec.role().as_str().to_owned(),
-                case: seat_case_id(rec),
-                rotations,
-            })
         })
         .collect()
 }

@@ -1,5 +1,128 @@
 use super::{CaseSeatStatus, CaseStatus, StatusCaseInput, StatusCaseKind, TrailEngine};
-use telar_std::host::TurnPhase;
+use super::{InstallationHome, StatusRotatedDoc, seat_case_id};
+use std::collections::{BTreeMap, BTreeSet};
+use telar_core::case::{OpenDebt, SeatMessage};
+use telar_core::protocol::{CaseId, RoleName};
+use telar_core::seat::SeatId;
+use telar_core::world::TimestampMs;
+use telar_std::host::{
+    RunnerState, SeatRunnerState, TurnPhase, TurnRecord, holder_rotations, merge_seat_holder,
+};
+
+pub(super) struct Seats {
+    states: BTreeMap<SeatId, SeatRunnerState>,
+    manual: BTreeSet<SeatId>,
+    pub(super) rotated: Vec<StatusRotatedDoc>,
+}
+
+pub(super) fn read_seats(home: &InstallationHome, engine: &TrailEngine) -> Seats {
+    let mut seats = Seats {
+        states: BTreeMap::new(),
+        manual: BTreeSet::new(),
+        rotated: Vec::new(),
+    };
+    for (id, rec) in engine.seats() {
+        if rec.as_active().is_none() {
+            continue;
+        }
+        let state = home.read_seat_state(id.as_str()).unwrap_or_default();
+        let holder = merge_seat_holder(rec.holder(), &state.runtime_state);
+        if holder
+            .get("runner")
+            .is_some_and(|runner| runner == "manual")
+        {
+            seats.manual.insert(id.clone());
+        }
+        if let Some(rotations) = holder_rotations(&holder) {
+            seats.rotated.push(StatusRotatedDoc {
+                role: rec.role().as_str().to_owned(),
+                case: seat_case_id(rec),
+                rotations,
+            });
+        }
+        seats.states.insert(id.clone(), state);
+    }
+    seats
+}
+
+#[derive(Default)]
+pub(super) struct Coverage<'a> {
+    pub(super) owing: Vec<CaseSeatStatus<'a>>,
+    pub(super) manual: BTreeSet<RoleName>,
+    pub(super) working: BTreeSet<String>,
+    pub(super) started: Option<TimestampMs>,
+}
+
+pub(super) fn by_case<'a>(
+    engine: &TrailEngine,
+    seats: &'a Seats,
+    turns: &'a BTreeMap<String, TurnRecord>,
+) -> BTreeMap<CaseId, Coverage<'a>> {
+    let mut cases = BTreeMap::<CaseId, Coverage<'a>>::new();
+    for (id, state) in &seats.states {
+        let Some(rec) = engine.seats().get(id) else {
+            continue;
+        };
+        let turn = turns.get(id.as_str());
+        let debts = engine
+            .seat_debts(id)
+            .into_iter()
+            .filter(OpenDebt::is_waiting)
+            .map(|d| d.case_id().clone());
+        let messages = engine
+            .seat_messages(id)
+            .into_iter()
+            .filter(SeatMessage::is_actionable_unread)
+            .map(|m| m.case_id);
+        let mut owing = debts.collect::<BTreeSet<_>>();
+        owing.extend(messages);
+        for cid in owing {
+            let active =
+                turn.filter(|t| t.cases.is_empty() || t.cases.iter().any(|c| c == cid.as_str()));
+            let entry = cases.entry(cid).or_default();
+            if seats.manual.contains(id) {
+                entry.manual.insert(rec.role().clone());
+            }
+            entry.owing.push(CaseSeatStatus {
+                role: rec.role().clone(),
+                seat: id.as_str(),
+                runner_state: state.last_state,
+                turn: active,
+                last_reply: state.last_reply.as_deref(),
+            });
+        }
+        index_working(&mut cases, state, turn, rec.role());
+    }
+    cases
+}
+
+fn index_working(
+    cases: &mut BTreeMap<CaseId, Coverage<'_>>,
+    state: &SeatRunnerState,
+    turn: Option<&TurnRecord>,
+    role: &RoleName,
+) {
+    let Some(live) = turn.filter(|t| {
+        !t.standing_only && t.phase == TurnPhase::Woken && state.last_state == RunnerState::Working
+    }) else {
+        return;
+    };
+    for case in &state.in_flight_cases {
+        if live.cases.contains(case)
+            && let Ok(cid) = CaseId::new(case)
+        {
+            let entry = cases.entry(cid).or_default();
+            if entry.owing.iter().any(|seat| seat.seat == live.seat) {
+                continue;
+            }
+            entry.working.insert(role.as_str().to_owned());
+            if let Some(at) = live.started_at_ms.map(TimestampMs::new) {
+                entry.started = Some(entry.started.map_or(at, |prior| prior.min(at)));
+            }
+        }
+    }
+}
+
 pub(super) fn can_wait(status: &CaseStatus, seats: &[CaseSeatStatus<'_>]) -> bool {
     !matches!(status, CaseStatus::YourTurn(_))
         && !seats
@@ -33,5 +156,38 @@ pub(super) fn status_runner_error_code(code: &str) -> &'static str {
         "INVALID_RUNNER" => "INVALID_RUNNER",
         "UNKNOWN_RUNNER" => "UNKNOWN_RUNNER",
         _ => "RUNNER_ERROR",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CaseId, RoleName, RunnerState, SeatRunnerState, TurnRecord, index_working};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn work_after_reading_requires_a_matching_active_turn() {
+        let role = RoleName::new("lead").unwrap();
+        let state = SeatRunnerState {
+            last_state: RunnerState::Working,
+            in_flight_cases: vec![String::from("c-000001"), String::from("c-000002")],
+            ..SeatRunnerState::default()
+        };
+        let turn: TurnRecord = serde_json::from_value(serde_json::json!({
+            "seat":"s-000001", "thread":"t", "digest":"d", "toldTurn":"turn-1",
+            "phase":"woken", "cases":["c-000002", "c-000003"], "startedAtMs":123
+        }))
+        .unwrap();
+        let mut cases = BTreeMap::new();
+        index_working(&mut cases, &state, None, &role);
+        assert!(cases.is_empty());
+        index_working(&mut cases, &SeatRunnerState::default(), Some(&turn), &role);
+        assert!(cases.is_empty());
+        index_working(&mut cases, &state, Some(&turn), &role);
+        assert_eq!(cases.len(), 1);
+        let active = &cases[&CaseId::new("c-000002").unwrap()];
+        assert!(active.working.contains("lead"));
+        assert_eq!(active.started.unwrap().as_i64(), 123);
+        assert!(active.owing.is_empty());
+        assert!(active.manual.is_empty());
     }
 }

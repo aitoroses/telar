@@ -16,4 +16,6 @@ Keep the structured case references from the same observation that produces each
 
 ## Consequences
 
+When several idle cases appear as a count, their titles disappear. Show the idle case at the end of a dependency chain with its title and state, even for one dependent. A state of idle identifies the absence of a current action. It says nothing about whether an operator may close the case. Keep any recorded activity visible until the working seat and its turn cease to agree on the case.
+
 The complete text retains the field coverage of ADR 0066. The shorter text is a projection of the same document. Its counts are derived from rows. The presentation references stay out of `telar.status/2`. JSON, checks, scheduling, trail data and surface plugins are unchanged.

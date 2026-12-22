@@ -1,5 +1,5 @@
-use super::lib::{Line, Span};
-use super::status::{GROUP_LABEL_WIDTH, push_case_id_spans, waiting_line};
+use super::lib::{Line, Span, Style};
+use super::status::{GROUP_LABEL_WIDTH, push_case_id_spans, sourced, waiting_line};
 use crate::doc::StatusDoc;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -42,6 +42,12 @@ fn visible_roots<'a>(
                 .iter()
                 .enumerate()
                 .map(|(i, r)| ("yourTurn", i, (r.instance.as_deref(), r.case.as_str()))),
+        )
+        .chain(
+            doc.idle
+                .iter()
+                .enumerate()
+                .map(|(i, r)| ("idle", i, (r.instance.as_deref(), r.case.as_str()))),
         )
         .chain(
             doc.waiting
@@ -111,14 +117,21 @@ pub(super) fn count_line(label: &str, count: usize) -> Line {
     vec![
         Span::label(label),
         Span::gap(GROUP_LABEL_WIDTH.saturating_sub(label.len()).max(2)),
-        Span::label(&format!("{count} cases")),
+        Span::label(&format!(
+            "{count} {}",
+            if count == 1 { "case" } else { "cases" }
+        )),
     ]
 }
 
-fn dependency_line(roots: &Roots<'_>, count: usize) -> Line {
+fn dependency_line(doc: &StatusDoc, roots: &Roots<'_>, count: usize) -> Line {
     let mut line = vec![
         Span::gap(2),
-        Span::label(&format!("{count} cases depend on ")),
+        Span::label(&if count == 1 {
+            String::from("1 case depends on ")
+        } else {
+            format!("{count} cases depend on ")
+        }),
     ];
     for (i, root) in roots.iter().enumerate() {
         if i > 0 {
@@ -126,6 +139,16 @@ fn dependency_line(roots: &Roots<'_>, count: usize) -> Line {
         }
         let base = format!("/{}/{}", root.section, root.index);
         push_case_id_spans(root.key.0, root.key.1, &base, &mut line);
+        if root.section == "idle"
+            && let Some(idle) = doc.idle.get(root.index)
+        {
+            line.push(Span::label(" (idle) "));
+            line.push(sourced(
+                super::truncate_cell(&idle.title, 88),
+                Style::Plain,
+                format!("{base}/title"),
+            ));
+        }
         if root.section == "yourTurn" {
             line.push(Span::label(&format!(
                 " (your turn #{})",
@@ -137,12 +160,15 @@ fn dependency_line(roots: &Roots<'_>, count: usize) -> Line {
 }
 
 pub(super) fn render_waiting(doc: &StatusDoc, lines: &mut Vec<Line>) -> bool {
-    if doc.waiting.len() < 2 || !doc.waiting.iter().any(|row| !row.targets.is_empty()) {
+    if !doc.waiting.iter().any(|row| !row.targets.is_empty()) {
         return false;
     }
     let mut groups: Vec<_> = prerequisites(doc)
         .into_iter()
-        .filter(|(_, rows)| rows.len() > 1)
+        .filter(|(roots, rows)| {
+            rows.len() > 1
+                || (doc.idle.len() > 1 && roots.iter().any(|root| root.section == "idle"))
+        })
         .collect();
     if groups.is_empty() {
         return false;
@@ -151,7 +177,7 @@ pub(super) fn render_waiting(doc: &StatusDoc, lines: &mut Vec<Line>) -> bool {
     let mut grouped = BTreeSet::new();
     lines.push(count_line("waiting", doc.waiting.len()));
     for (roots, rows) in groups {
-        lines.push(dependency_line(&roots, rows.len()));
+        lines.push(dependency_line(doc, &roots, rows.len()));
         grouped.extend(rows);
     }
     for (i, row) in doc.waiting.iter().enumerate() {

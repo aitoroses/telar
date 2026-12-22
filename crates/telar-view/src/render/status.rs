@@ -71,7 +71,7 @@ fn render_status(doc: &StatusDoc, layout: &Layout, detail: Detail) -> Vec<Line> 
     lines
 }
 
-const fn sourced(text: String, style: Style, pointer: String) -> Span {
+pub(super) const fn sourced(text: String, style: Style, pointer: String) -> Span {
     Span {
         text,
         style,
