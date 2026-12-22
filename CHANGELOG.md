@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.59.3](https://github.com/aitoroses/telar/compare/v6.59.2...v6.59.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* print the delivered text after a message read receipt ([5a9df52](https://github.com/aitoroses/telar/commit/5a9df5207d638f9d186d04eec6d6e119aff6e9ce))
+* print the delivered text after a message read receipt ([e0b5914](https://github.com/aitoroses/telar/commit/e0b591405678a88c67458f51a849244f72a2214c))
+
 ## [6.59.2](https://github.com/aitoroses/telar/compare/v6.59.1...v6.59.2) (2026-12-22)
 
 
