@@ -375,7 +375,7 @@ pub(super) enum Verb {
         json: bool,
     },
     #[command(
-        about = "Print a message and record the read",
+        about = "Record a read and print the delivered message, even on a repeat read",
         after_help = "Examples:\n  telar read f-000123\n  telar read f-000123 --seat s-000001"
     )]
     Read {

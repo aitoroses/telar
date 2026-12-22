@@ -441,7 +441,9 @@ Refuses with `NO_SEAT`, `UNKNOWN_SEAT`, `INVALID_SEAT`, `AMBIGUOUS_SEAT`, `SEAT_
 telar read <message> [--seat <seat>]
 ```
 
-Records a `message-read` fact on the trail for delivered message fact id `<message>` (`f-...`) and prints `READ_RECORDED <case> <seat> <message> (<n> entries)`. Satisfies a `read` acknowledgment. When `<message>` is the id of an unread reply to this seat's own question ([`telar reply`](#telar-reply)), it instead records `extension-observed` at `input:telar.reply-read` and prints `READ_RECORDED <question> <seat> <reply> (1 entries)`. A second read of a reply, or a read from another seat, refuses with `UNKNOWN_MESSAGE` and writes nothing. A question id is never a receipt. Refuses with `INVALID_MESSAGE`, `UNKNOWN_MESSAGE`, `MESSAGE_NOT_DELIVERED`, `NO_SEAT`, `UNKNOWN_SEAT`, `AMBIGUOUS_SEAT`, `SEAT_VIEW_REFUSED`, or `TRAIL_ERROR`. See [Message](../learn/03-roles-seats-and-views.md#message) and [Acknowledgment](../learn/03-roles-seats-and-views.md#acknowledgment).
+For a delivered message, the first line is `READ_RECORDED <case> <seat> <message> (<n> entries)`. The full message follows. Each successful read records a `message-read` fact on the trail and satisfies a `read` acknowledgment if one is due. If you missed the text, run the same command with the same seat and message id. You can read it again after it leaves `telar show`.
+
+When `<message>` is the id of an unread reply to this seat's own question ([`telar reply`](#telar-reply)), it instead records `extension-observed` at `input:telar.reply-read` and prints `READ_RECORDED <question> <seat> <reply> (1 entries)`. A second read of a reply, or a read from another seat, refuses with `UNKNOWN_MESSAGE` and writes nothing. A question id is never a receipt. Refuses with `INVALID_MESSAGE`, `UNKNOWN_MESSAGE`, `MESSAGE_NOT_DELIVERED`, `NO_SEAT`, `UNKNOWN_SEAT`, `AMBIGUOUS_SEAT`, `SEAT_VIEW_REFUSED`, or `TRAIL_ERROR`. See [Message](../learn/03-roles-seats-and-views.md#message) and [Acknowledgment](../learn/03-roles-seats-and-views.md#acknowledgment).
 
 ### `telar answer`
 

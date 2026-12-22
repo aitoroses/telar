@@ -26,7 +26,7 @@ telar read "$MESSAGE"
 READ_RECORDED c-000001 s-000001 f-000002 (1 entries)
 ```
 
-[`telar read`](../reference/cli.md#telar-read) records the read on the [trail](../learn/01-why-telar.md#trail) and prints `READ_RECORDED` (the message text is already in [`telar show`](../reference/cli.md#telar-show)). That read also satisfies a `read` [acknowledgment](../learn/03-roles-seats-and-views.md#acknowledgment).
+The first line above is the receipt. The full message follows. If your terminal clipped the text, repeat `telar read "$MESSAGE"` from the same seat. Each read appears on the [trail](../learn/01-why-telar.md#trail). The first read satisfies a `read` [acknowledgment](../learn/03-roles-seats-and-views.md#acknowledgment).
 
 ## 3. Print a draft for an open debt
 
