@@ -1,0 +1,201 @@
+use super::{
+    CaseCmd, CaseMode, Connection, DataMap, ENGINE_CHECKPOINT, ExitCode, Format,
+    InstallationSource, PagerMode, Path, PhaseFilter, ProtocolName, SeatId, Streams, TimestampMs,
+    TrailMode, WatchMode, base_cases_cmd, cmd_case, fs, open_trail_from, run_counted_cases,
+    run_counted_status, setup_section_home, sha256_hex, status_specs, test_env, with_fixed_now,
+};
+use telar_view::build::StoryMode;
+
+#[test]
+fn inspect_many_specs_preserves_checkpoint_replay_and_first_refusal() {
+    let (root, home) = setup_section_home("cli-inspect-history", 2);
+    let trail = home.share_dir.join("trail.sqlite");
+    let open = |mode| open_trail_from(&home, mode, InstallationSource::None);
+    let canonical = open(TrailMode::ReadOnly)
+        .unwrap()
+        .engine
+        .cases_spec()
+        .canonical_cases_json()
+        .to_owned();
+    let insert = |hash: &str, json: &str| {
+        Connection::open(&trail)
+            .unwrap()
+            .execute(
+                "INSERT INTO spec_artifacts (cases_hash, canonical_json, stored_at_ms) VALUES (?1, ?2, 0)",
+                [hash, json],
+            )
+            .unwrap();
+    };
+    for name in ["previous", "earlier"] {
+        let json = canonical.replace("sec-open", name);
+        insert(&sha256_hex(&json), &json);
+    }
+    let status = || run_counted_status(&root, None, &status_specs()[0]);
+    with_fixed_now(TimestampMs::new(1_000), || {
+        let (warm, counts) = status();
+        assert_eq!((counts.checkpoint_restores, counts.facts_replayed), (1, 0));
+        let checkpoint = home.state_dir.join(ENGINE_CHECKPOINT);
+        let bytes = fs::read(&checkpoint).unwrap();
+        fs::remove_file(&checkpoint).unwrap();
+        let (cold, counts) = status();
+        assert!(counts.facts_replayed > 0);
+        assert_eq!(warm, cold);
+        fs::write(checkpoint, bytes).unwrap();
+    });
+
+    let refusal = |mode| open(mode).err().unwrap();
+    insert(&sha256_hex("{}"), "{}");
+    let invalid = refusal(TrailMode::ReadOnly);
+    assert!(invalid.contains(&sha256_hex("{}")), "{invalid}");
+    assert_eq!(refusal(TrailMode::Inspect), invalid);
+
+    let bad = "0".repeat(64);
+    insert(&bad, &canonical);
+    let serial = refusal(TrailMode::ReadOnly);
+    assert!(serial.contains(&bad), "{serial}");
+    assert_eq!(refusal(TrailMode::Inspect), serial);
+}
+
+#[test]
+fn orphaned_nonempty_wal_without_shm_stays_readonly_and_reads_new_case() {
+    let (root, home) = setup_section_home("cli-f1c2-orphan-wal", 5);
+    let mut rw = open_trail_from(&home, TrailMode::ReadWrite, InstallationSource::None).unwrap();
+    rw.engine
+        .store()
+        .handle()
+        .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+        .unwrap();
+    let opened = rw
+        .engine
+        .open_case(&ProtocolName::new("work").unwrap(), DataMap::new())
+        .unwrap();
+    rw.commit().unwrap();
+    let trail_path = home.share_dir.join("trail.sqlite");
+    let wal_path = home.share_dir.join("trail.sqlite-wal");
+    let (db_bytes, wal_bytes) = (fs::read(&trail_path).unwrap(), fs::read(&wal_path).unwrap());
+    assert_ne!(wal_bytes.len(), 0);
+    drop(rw);
+    fs::write(&trail_path, &db_bytes).unwrap();
+    fs::write(&wal_path, &wal_bytes).unwrap();
+    let shm = home.share_dir.join("trail.sqlite-shm");
+    if shm.exists() {
+        fs::remove_file(&shm).unwrap();
+    }
+    let inspected = open_trail_from(&home, TrailMode::Inspect, InstallationSource::None).unwrap();
+    let db_paths: Vec<String> = inspected
+        .engine
+        .store()
+        .handle()
+        .query_rows("PRAGMA database_list", &[], |row| row.get(2))
+        .unwrap();
+    assert_eq!(db_paths, vec![String::new()]);
+    assert!(inspected.engine.snapshot(&opened.case_id).is_some());
+    drop(inspected);
+    let (cases_out, c) = run_counted_cases(
+        &root,
+        None,
+        &base_cases_cmd(PhaseFilter::Open, Format::Json, None),
+    );
+    assert_eq!((c.trail_opens, c.facts_replayed), (1, 0));
+    assert!(cases_out.contains(opened.case_id.as_str()));
+    assert!(!shm.exists());
+    assert_eq!(fs::read(&trail_path).unwrap(), db_bytes);
+    assert_eq!(fs::read(&wal_path).unwrap(), wal_bytes);
+}
+
+#[test]
+fn live_nonempty_wal_inspect_stays_on_disk_and_reads_new_case() {
+    let (root, home) = setup_section_home("cli-f1c2-live-wal", 20);
+    let mut rw = open_trail_from(&home, TrailMode::ReadWrite, InstallationSource::None).unwrap();
+    rw.engine
+        .store()
+        .handle()
+        .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+        .unwrap();
+    let opened = rw
+        .engine
+        .open_case(&ProtocolName::new("work").unwrap(), DataMap::new())
+        .unwrap();
+    rw.commit().unwrap();
+    assert!(home.share_dir.join("trail.sqlite-shm").exists());
+    assert!(
+        fs::metadata(home.share_dir.join("trail.sqlite-wal"))
+            .unwrap()
+            .len()
+            > 0
+    );
+
+    let inspected = open_trail_from(&home, TrailMode::Inspect, InstallationSource::None).unwrap();
+    let db_paths: Vec<String> = inspected
+        .engine
+        .store()
+        .handle()
+        .query_rows("PRAGMA database_list", &[], |row| row.get(2))
+        .unwrap();
+    let expected = home.share_dir.join("trail.sqlite").canonicalize().unwrap();
+    assert_eq!(db_paths, vec![expected.to_string_lossy().into_owned()]);
+    assert!(inspected.engine.snapshot(&opened.case_id).is_some());
+    drop(inspected);
+
+    let (cases_out, c) = run_counted_cases(
+        &root,
+        None,
+        &base_cases_cmd(PhaseFilter::Open, Format::Json, None),
+    );
+    assert_eq!((c.trail_opens, c.facts_replayed), (1, 0));
+    assert!(cases_out.contains(opened.case_id.as_str()));
+    drop(rw);
+}
+
+#[test]
+fn unmigrated_trail_story_stays_readonly_and_rw_restores_seat_closed_index() {
+    let (root, home) = setup_section_home("cli-f1c2-unmigrated-idx", 5);
+    let mut rw = open_trail_from(&home, TrailMode::ReadWrite, InstallationSource::None).unwrap();
+    let sid = SeatId::new("s-000001").unwrap();
+    rw.engine.close_seat(&sid).unwrap();
+    rw.commit().unwrap();
+    drop(rw);
+
+    let trail = home.share_dir.join("trail.sqlite");
+    let conn = Connection::open(&trail).unwrap();
+    conn.execute_batch("DROP INDEX idx_facts_seat_closed_seat_seq;")
+        .unwrap();
+    let has_index = |path: &Path| -> bool {
+        let db = Connection::open(path).unwrap();
+        let n: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_facts_seat_closed_seat_seq'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        n == 1
+    };
+    assert!(!has_index(&trail));
+
+    let env = test_env(&root, None);
+    let cmd = CaseCmd {
+        query: vec![String::from("c-000001")],
+        mode: CaseMode::Story(StoryMode::Folded),
+        fields: Vec::new(),
+        pager: PagerMode::Never,
+        watch: WatchMode::Once,
+        format: Format::Json,
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut streams = Streams {
+        out: &mut out,
+        err: &mut err,
+        format: Format::Json,
+    };
+    assert_eq!(
+        cmd_case(&cmd, &env, &mut streams).unwrap(),
+        ExitCode::SUCCESS
+    );
+    assert!(!has_index(&trail));
+
+    let rw2 = open_trail_from(&home, TrailMode::ReadWrite, InstallationSource::None).unwrap();
+    rw2.commit().unwrap();
+    drop(rw2);
+    assert!(has_index(&trail));
+}

@@ -7,7 +7,9 @@ use core::slice;
 use serde_json::{Map, Value, json};
 use std::cell::{Cell, RefCell};
 use std::io::{self, Read, Write};
+use std::num::NonZeroUsize;
 use std::rc::Rc;
+use std::thread;
 use telar_core::case::{
     AdmittedAnswer, DebtSubject, Engine, EngineError, OpenDebt, ReadScope, answer_instructions,
 };
@@ -16,7 +18,7 @@ use telar_core::protocol::{
     JsonPointer, NamespacedName, RoleName, parse_exact_json,
 };
 use telar_core::seat::SeatId;
-use telar_core::trail::TrailStore;
+use telar_core::trail::{StoredSpecArtifact, TrailStore};
 use telar_core::world::{
     Clock, GateError, GrantIssuer, ManualClock, PowerKind, SendGate, SendInput, SendVerdict,
     TimestampMs,
@@ -274,6 +276,37 @@ pub(super) fn open_trail_with(
     })
 }
 
+pub(super) fn decode_specs_parallel(artifacts: &[StoredSpecArtifact]) -> Vec<CasesSpec> {
+    if artifacts.len() <= 2 {
+        return Vec::new();
+    }
+    let decode = |raw: &StoredSpecArtifact| {
+        let checked = raw.clone().check().ok()?;
+        CasesSpec::from_canonical_json(checked.canonical_json()).ok()
+    };
+    let workers = thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .clamp(1, 8)
+        .min(artifacts.len());
+    if workers == 1 {
+        return Vec::new();
+    }
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in artifacts.chunks(artifacts.len().div_ceil(workers)) {
+            if let Ok(handle) = thread::Builder::new().spawn_scoped(scope, move || {
+                chunk.iter().filter_map(decode).collect::<Vec<_>>()
+            }) {
+                handles.push(handle);
+            }
+        }
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    })
+}
+
 type OpenedEngine = (Engine<SqliteTrailStore, ManualClock>, Option<u64>);
 
 fn open_engine_with_checkpoint(
@@ -284,6 +317,15 @@ fn open_engine_with_checkpoint(
 ) -> Result<OpenedEngine, String> {
     let trail_path = home.trail_path_str()?;
     let (mut store, clock, known) = open_trail_store(&trail_path, mode, live)?;
+    let prepared = if matches!(mode, TrailMode::Inspect) && known.is_empty() {
+        store
+            .read_spec_artifacts()
+            .ok()
+            .map(|rows| decode_specs_parallel(&rows))
+    } else {
+        None
+    };
+    let known = prepared.as_deref().unwrap_or(known);
     let evaluators = || Box::new(RunEvaluators::new(default_evaluators(), Rc::clone(plugins)));
     let gate = |hook: Option<&NamespacedName>| mode_send_gate(mode, hook, plugins);
     if let Some(ckpt) = home.read_engine_checkpoint() {
