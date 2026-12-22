@@ -289,7 +289,7 @@ When a case waits for several others, the summary drops each closed prerequisite
 
 In both one-shot and `--watch` output, two or more cases form a group when their dependencies lead to the same set of up to four visible prerequisites in the same instance. A question number refers to its position under `your turn`. Checks, messages, retry notes, mixed waits, cycles and incomplete chains keep their own lines. JSON always includes the full lists.
 
-Several waiting cases can lead to a single idle case. The summary shows its ID, an `(idle)` label and a short title. When the idle list is collapsed, even a single dependent shows that destination. For example, `3 cases depend on c-000005 (idle) Confirm the rollout` means there are three dependent cases and no current action recorded on their common prerequisite. Inspect `telar case c-000005` for ownership, the last decision and available steps. An old title alone cannot tell you whether the work is obsolete.
+Several waiting cases can lead to a single idle case. The summary shows its ID, an `(idle)` label, a short title and the case's recorded state. When the idle list is collapsed, even a single dependent shows that destination. For example, `3 cases depend on c-000005 (idle) Confirm the rollout  observing` means there are three dependent cases and no current action recorded on their common prerequisite, which sits in the recorded state `observing`. The state is a recorded value only: it does not say who acts next or whether the work should close. Inspect `telar case c-000005` for ownership, the last decision and available steps. An old title alone cannot tell you whether the work is obsolete.
 
 Each status document carries:
 
