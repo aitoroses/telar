@@ -1,5 +1,5 @@
 {
-  "crates/telar-cli/src/cli/lib/case_view.rs": 1149,
+  "crates/telar-cli/src/cli/lib/case_view.rs": 1140,
   "crates/telar-cli/src/cli/lib/home.rs": 1966,
   "crates/telar-cli/src/cli/lib/host.rs": 1054,
   "crates/telar-cli/src/cli/lib/host_runner.rs": 3277,
@@ -15,7 +15,7 @@
   "crates/telar-cli/tests/suite/host_runners.rs": 4509,
   "crates/telar-cli/tests/suite/multi_instance_cli.rs": 1414,
   "crates/telar-cli/tests/suite/show_parity.rs": 1233,
-  "crates/telar-cli/tests/suite/status_cli.rs": 1305,
+  "crates/telar-cli/tests/suite/status_cli.rs": 1297,
   "crates/telar-cli/tests/suite/stuck_escalation.rs": 1060,
   "crates/telar-cli/tests/suite/watch_links_completion.rs": 1317,
   "crates/telar-core/src/case/lib/effects.rs": 1612,

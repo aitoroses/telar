@@ -211,16 +211,8 @@ mod tests {
             .collect()
     }
 
-    fn status_json(home: &Home) -> Value {
-        let out = home
-            .telar()
-            .args(["status", "--json"])
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone();
-        serde_json::from_slice(&out).unwrap()
+    pub(super) fn status_json(home: &Home) -> Value {
+        run_json(home.telar().args(["status", "--json"]))
     }
 
     #[test]
@@ -337,7 +329,7 @@ export const { declare, call } = acme;
 "#
     }
 
-    fn setup_parity_home(tag: &str, cases_ts: &str) -> Home {
+    pub(super) fn setup_parity_home(tag: &str, cases_ts: &str) -> Home {
         let home = Home::new(tag, "acme");
         fs::write(
             home.config.join("installation.ts"),
@@ -356,12 +348,11 @@ export const { declare, call } = acme;
         home
     }
 
-    fn run_json(cmd: &mut Command) -> Value {
-        let out = cmd.assert().success().get_output().stdout.clone();
-        serde_json::from_slice(&out).unwrap()
+    pub(super) fn run_json(cmd: &mut Command) -> Value {
+        serde_json::from_slice(&cmd.assert().success().get_output().stdout).unwrap()
     }
 
-    fn group_has(status: &Value, group: &str, case_id: &str) -> bool {
+    pub(super) fn group_has(status: &Value, group: &str, case_id: &str) -> bool {
         status
             .get(group)
             .and_then(Value::as_array)
@@ -377,11 +368,11 @@ export const { declare, call } = acme;
             .unwrap()
     }
 
-    fn json_i64(v: &Value) -> i64 {
+    pub(super) fn json_i64(v: &Value) -> i64 {
         serde_json::from_value(v.clone()).unwrap()
     }
 
-    fn seat_for_case_role(home: &Home, case_id: &str, role: &str) -> String {
+    pub(super) fn seat_for_case_role(home: &Home, case_id: &str, role: &str) -> String {
         for idx in 1..=12 {
             let sid = format!("s-{idx:06}");
             let out = home.seat(&sid).args(["show", "--json"]).output().unwrap();
@@ -505,8 +496,7 @@ export const { declare, call } = acme;
             .assert()
             .success();
         home.telar().args(["host", "--once"]).assert().success();
-        let turns_dir = home.state_dir().join("turns");
-        let turn_path = fs::read_dir(&turns_dir)
+        let turn_path = fs::read_dir(home.state_dir().join("turns"))
             .unwrap()
             .filter_map(Result::ok)
             .map(|e| e.path())
@@ -536,7 +526,7 @@ export const { declare, call } = acme;
         assert_eq!(one_running["stateSince"], expected_iso);
     }
 
-    fn run_stdout(cmd: &mut Command) -> String {
+    pub(super) fn run_stdout(cmd: &mut Command) -> String {
         String::from_utf8(cmd.assert().success().get_output().stdout.clone()).unwrap()
     }
 
@@ -1303,3 +1293,5 @@ export const { declare, call } = homekit;
         assert_eq!(real_files_under(&home.root), before);
     }
 }
+#[path = "status_running_cli.rs"]
+mod running;

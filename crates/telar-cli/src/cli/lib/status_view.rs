@@ -928,12 +928,12 @@ fn classify_for_status(
         return (stuck, None);
     }
     let status = classify_case_status(progress, |role| coverage.manual.contains(role), seats);
-    if matches!(status, CaseStatus::Idle { .. }) && !coverage.working.is_empty() {
+    if let Some(working) = coverage.working.promoting(&status) {
         return (
             StatusCaseKind::Running {
-                roles: coverage.working.iter().cloned().collect(),
+                roles: working.roles.iter().cloned().collect(),
             },
-            coverage.started,
+            working.started,
         );
     }
     let running_turn_started_at = status.running_since();
@@ -1052,7 +1052,7 @@ fn build_seat_key_error_docs(errors: &BTreeMap<String, ErrorRecord>) -> Vec<Stat
 }
 
 #[path = "status_activity.rs"]
-mod activity;
+pub(super) mod activity;
 use activity::status_runner_error_code;
 fn build_runner_error_docs(
     active_ids: &BTreeSet<String>,

@@ -3,11 +3,12 @@ use super::{InstallationHome, StatusRotatedDoc, seat_case_id};
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{OpenDebt, SeatMessage};
 use telar_core::protocol::{CaseId, RoleName};
-use telar_core::seat::SeatId;
+use telar_core::seat::{SeatId, SeatRecord};
 use telar_core::world::TimestampMs;
 use telar_std::host::{
     RunnerState, SeatRunnerState, TurnPhase, TurnRecord, holder_rotations, merge_seat_holder,
 };
+use telar_view::doc::CaseStatusDoc;
 
 pub(super) struct Seats {
     states: BTreeMap<SeatId, SeatRunnerState>,
@@ -49,8 +50,28 @@ pub(super) fn read_seats(home: &InstallationHome, engine: &TrailEngine) -> Seats
 pub(super) struct Coverage<'a> {
     pub(super) owing: Vec<CaseSeatStatus<'a>>,
     pub(super) manual: BTreeSet<RoleName>,
-    pub(super) working: BTreeSet<String>,
-    pub(super) started: Option<TimestampMs>,
+    pub(super) working: Working,
+}
+
+#[derive(Default)]
+pub(in super::super) struct Working {
+    pub(in super::super) roles: BTreeSet<String>,
+    pub(in super::super) started: Option<TimestampMs>,
+}
+
+impl Working {
+    pub(in super::super) fn add(&mut self, role: &RoleName, turn: &TurnRecord) {
+        self.roles.insert(role.as_str().to_owned());
+        let at = turn.started_at_ms.map(TimestampMs::new);
+        self.started = match (self.started, at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+
+    pub(in super::super) fn promoting(&self, status: &CaseStatus) -> Option<&Self> {
+        (matches!(status, CaseStatus::Idle { .. }) && !self.roles.is_empty()).then_some(self)
+    }
 }
 
 pub(super) fn by_case<'a>(
@@ -102,24 +123,77 @@ fn index_working(
     turn: Option<&TurnRecord>,
     role: &RoleName,
 ) {
-    let Some(live) = turn.filter(|t| {
-        !t.standing_only && t.phase == TurnPhase::Woken && state.last_state == RunnerState::Working
-    }) else {
-        return;
-    };
     for case in &state.in_flight_cases {
-        if live.cases.contains(case)
+        if let Some(live) = live_turn(state, turn, case)
             && let Ok(cid) = CaseId::new(case)
         {
             let entry = cases.entry(cid).or_default();
             if entry.owing.iter().any(|seat| seat.seat == live.seat) {
                 continue;
             }
-            entry.working.insert(role.as_str().to_owned());
-            if let Some(at) = live.started_at_ms.map(TimestampMs::new) {
-                entry.started = Some(entry.started.map_or(at, |prior| prior.min(at)));
-            }
+            entry.working.add(role, live);
         }
+    }
+}
+
+pub(in super::super) fn live_turn<'t>(
+    state: &SeatRunnerState,
+    turn: Option<&'t TurnRecord>,
+    case: &str,
+) -> Option<&'t TurnRecord> {
+    let live = turn.filter(|t| {
+        !t.standing_only && t.phase == TurnPhase::Woken && state.last_state == RunnerState::Working
+    })?;
+    let on_case = |cases: &[String]| cases.iter().any(|c| c == case);
+    (on_case(&state.in_flight_cases) && on_case(&live.cases)).then_some(live)
+}
+
+pub(in super::super) type SeatTurns<'a> = (
+    &'a BTreeMap<String, SeatRunnerState>,
+    &'a BTreeMap<String, TurnRecord>,
+);
+pub(in super::super) fn read_case_states(
+    home: &InstallationHome,
+    active: &BTreeSet<String>,
+) -> BTreeMap<String, SeatRunnerState> {
+    active
+        .iter()
+        .filter_map(|sid| Some((sid.clone(), home.read_seat_state(sid).ok()?)))
+        .collect()
+}
+
+pub(in super::super) fn case_replies(
+    states: &BTreeMap<String, SeatRunnerState>,
+) -> BTreeMap<String, String> {
+    states
+        .iter()
+        .filter_map(|(sid, state)| Some((sid.clone(), state.last_reply.clone()?)))
+        .collect()
+}
+
+pub(in super::super) fn case_activity(
+    seats: &BTreeMap<SeatId, SeatRecord>,
+    cid: &CaseId,
+    (states, turns): SeatTurns<'_>,
+    owing: &[CaseSeatStatus<'_>],
+) -> Working {
+    let mut working = Working::default();
+    for (sid, state) in states {
+        let rec = SeatId::new(sid).ok().and_then(|id| seats.get(&id));
+        if let (Some(rec), Some(live)) = (rec, live_turn(state, turns.get(sid), cid.as_str()))
+            && !owing.iter().any(|s| s.seat == sid)
+        {
+            working.add(rec.role(), live);
+        }
+    }
+    working
+}
+
+pub(in super::super) fn running_doc(working: &Working) -> CaseStatusDoc {
+    CaseStatusDoc {
+        kind: String::from("running"),
+        roles: working.roles.iter().cloned().collect(),
+        ..CaseStatusDoc::default()
     }
 }
 
@@ -185,8 +259,8 @@ mod tests {
         index_working(&mut cases, &state, Some(&turn), &role);
         assert_eq!(cases.len(), 1);
         let active = &cases[&CaseId::new("c-000002").unwrap()];
-        assert!(active.working.contains("lead"));
-        assert_eq!(active.started.unwrap().as_i64(), 123);
+        assert!(active.working.roles.contains("lead"));
+        assert_eq!(active.working.started.unwrap().as_i64(), 123);
         assert!(active.owing.is_empty());
         assert!(active.manual.is_empty());
     }

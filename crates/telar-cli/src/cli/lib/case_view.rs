@@ -9,6 +9,7 @@ use super::query::{SectionTarget, cache_for, evaluate_sections};
 use super::refusal::cli_refusal;
 use super::seat_identity::{is_manual_seat, merged_seat_holder};
 use super::show::{StuckDetail, append_missing_note, case_gate_status_on_engine};
+use super::status_view::activity::{case_activity, case_replies, read_case_states, running_doc};
 use super::watch::{
     StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, case_key,
     open_context_watcher, run_loop, run_loop_with, story_key,
@@ -538,7 +539,8 @@ fn refine_case_status(
     }
     let scoped_ids = scoped_active_seat_ids(engine.seats(), viewer_seat);
     let turns = home.read_turns(&scoped_ids).unwrap_or_default();
-    let replies = read_case_replies(home, &scoped_ids);
+    let seat_states = read_case_states(home, &scoped_ids);
+    let replies = case_replies(&seat_states);
     let manual_roles = world_manual_roles(home, engine.seats());
     let cov = |s: &SeatId| {
         let u = matches!(progress, CaseProgress::Actionable { unread_messages: u, .. } if u.iter().any(|x| x.unread_seats.contains(s)));
@@ -546,6 +548,10 @@ fn refine_case_status(
     };
     let seats = build_case_seat_statuses(engine.seats(), cid, viewer_seat, (&turns, &replies), cov);
     let status = classify_case_status(progress, |role| manual_roles.contains(role), &seats);
+    let working = case_activity(engine.seats(), cid, (&seat_states, &turns), &seats);
+    if let Some(working) = working.promoting(&status) {
+        return Some((running_doc(working), working.started));
+    }
     let running_turn_started_at = status.running_since();
     Some((
         case_status_to_doc(
@@ -625,21 +631,6 @@ fn scoped_active_seat_ids(seats: &Seats, viewer_seat: Option<&SeatId>) -> BTreeS
         .filter(|(_, rec)| rec.as_active().is_some())
         .map(|(id, _)| id.as_str().to_owned())
         .collect()
-}
-
-fn read_case_replies(
-    home: &InstallationHome,
-    active: &BTreeSet<String>,
-) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for sid in active {
-        if let Ok(state) = home.read_seat_state(sid)
-            && let Some(reply) = state.last_reply
-        {
-            out.insert(sid.clone(), reply);
-        }
-    }
-    out
 }
 
 fn build_case_seat_statuses<'a>(

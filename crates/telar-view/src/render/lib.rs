@@ -1,6 +1,7 @@
 use super::view as render_view;
 use crate::doc::{CaseDoc, StateTime, StoryDoc};
 use crate::layout::{Layout, Toggle};
+use core::iter::once;
 use core::mem;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -371,6 +372,10 @@ impl Writer<'_> {
             .push(head.into_iter().chain(spaced(spans)).collect());
     }
 
+    fn present(&self, pointer: &str) -> bool {
+        self.doc.pointer(pointer).is_some_and(|v| !v.is_null())
+    }
+
     fn items(&self, pointer: &str) -> usize {
         self.doc
             .pointer(pointer)
@@ -531,21 +536,21 @@ fn was(state: Span) -> [Span; 4] {
 
 fn render_empty_waiting(w: &mut Writer<'_>, status_kind: Option<&str>) {
     match status_kind {
-        Some("waiting")
-            if w.doc
-                .pointer("/status/missing")
-                .is_some_and(|v| !v.is_null()) =>
-        {
+        Some("waiting") if w.present("/status/missing") => {
             w.row("waiting on", vec![w.value("/status/missing", Style::Plain)]);
-            if w.doc
-                .pointer("/status/reason")
-                .is_some_and(|v| !v.is_null())
-            {
+            if w.present("/status/reason") {
                 w.row("note", vec![w.value("/status/reason", Style::Dim)]);
             }
         }
         Some("stuck") => render_stuck_status(w, "waiting on"),
         Some("idle") => render_idle_status(w, "waiting on"),
+        Some("running") => {
+            let kind = w.value("/status/kind", Style::Plain);
+            let roles = (0..w.items("/status/roles"))
+                .map(|i| w.value(&format!("/status/roles/{i}"), Style::Plain));
+            let spans = once(kind).chain(roles).collect();
+            w.row("status", spans);
+        }
         _ => w.row("waiting on", vec![Span::label("none")]),
     }
 }
@@ -595,12 +600,9 @@ fn waiting(w: &mut Writer<'_>) {
 }
 
 fn render_stuck_status(w: &mut Writer<'_>, label: &str) {
-    let has_role = w.doc.pointer("/status/role").is_some_and(|v| !v.is_null());
-    let has_seat = w.doc.pointer("/status/seat").is_some_and(|v| !v.is_null());
-    let has_thread = w
-        .doc
-        .pointer("/status/thread")
-        .is_some_and(|v| !v.is_null());
+    let has_role = w.present("/status/role");
+    let has_seat = w.present("/status/seat");
+    let has_thread = w.present("/status/thread");
     let mut spans = vec![Span::label(if has_role || has_seat || has_thread {
         "stuck on"
     } else {
@@ -625,10 +627,7 @@ fn render_stuck_status(w: &mut Writer<'_>, label: &str) {
     }
     push_stuck_reason(w, &mut spans);
     w.row(label, spans);
-    if w.doc
-        .pointer("/status/lastReply")
-        .is_some_and(|v| !v.is_null())
-    {
+    if w.present("/status/lastReply") {
         w.row(
             label,
             vec![
@@ -926,7 +925,7 @@ fn next_steps(w: &mut Writer<'_>) {
 }
 
 fn cost(w: &mut Writer<'_>) {
-    let has_usd = w.doc.pointer("/cost/usd").is_some_and(|v| !v.is_null());
+    let has_usd = w.present("/cost/usd");
     let known = w.doc.pointer("/cost/known") == Some(&Value::Bool(true));
     let mut spans = if has_usd {
         if known {
@@ -937,7 +936,7 @@ fn cost(w: &mut Writer<'_>) {
     } else {
         vec![Span::label("unknown")]
     };
-    if w.doc.pointer("/cost/reason").is_some_and(|v| !v.is_null()) {
+    if w.present("/cost/reason") {
         if has_usd && !known {
             spans.extend([
                 Span::label("("),
