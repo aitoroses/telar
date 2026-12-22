@@ -188,94 +188,7 @@ mod tests {
         fs::set_permissions(path, perms).unwrap();
     }
 
-    const INST: &str = concat!(
-        "import { ack, answer, check, contract, defineClass, defineInstallation, defineRunner, emit, fields, guide, installation, message, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
-        "const w = role(\"worker\", { view: \"all\" });\n",
-        "const c = role(\"chief\", { view: \"all\" });\n",
-        "const u = role(\"user\", { view: \"all\" });\n",
-        "const ops = defineClass(\"ops\", { authorized: [w, c, u] });\n",
-        "const empty = contract(\"empty\", {});\n",
-        "const gate = check(\"gate.done\", { input: empty });\n",
-        "const ping = message(\"ping\", { payload: empty, template: () => guide`ping`, ack: ack.none() });\n",
-        "const work = protocol(\"work\", {\n",
-        "  data: fields({ title: t.string({ nonEmpty: true }) }),\n",
-        "  states: [\"open\", \"waiting\", \"done\"],\n",
-        "  start: \"open\",\n",
-        "  final: [\"done\"],\n",
-        "  steps: [\n",
-        "    step(\"submit\", { from: \"open\", to: \"waiting\", needs: [answer(w, empty)] }),\n",
-        "    step(\"finish\", { from: \"waiting\", to: \"done\", needs: [gate({})] }),\n",
-        "  ],\n",
-        "});\n",
-        "const desk = protocol(\"desk\", {\n",
-        "  data: fields({ title: t.string({ nonEmpty: true }) }),\n",
-        "  states: [\"open\", \"done\"],\n",
-        "  start: \"open\",\n",
-        "  final: [\"done\"],\n",
-        "  steps: [step(\"close\", { from: \"open\", to: \"done\", needs: [answer(c, empty)], optional: true })],\n",
-        "});\n",
-        "const closemsg = protocol(\"closemsg\", {\n",
-        "  data: fields({ title: t.string({ nonEmpty: true }) }),\n",
-        "  states: [\"open\", \"done\"],\n",
-        "  start: \"open\",\n",
-        "  final: [\"done\"],\n",
-        "  steps: [step(\"notify\", { from: \"open\", to: \"done\", needs: [answer(c, empty)], then: [emit(ping, { to: w, payload: {} })] })],\n",
-        "});\n",
-        "const openmsg = protocol(\"openmsg\", {\n",
-        "  data: fields({ title: t.string({ nonEmpty: true }) }),\n",
-        "  states: [\"open\", \"notified\", \"done\"],\n",
-        "  start: \"open\",\n",
-        "  final: [\"done\"],\n",
-        "  steps: [\n",
-        "    step(\"notify\", { from: \"open\", to: \"notified\", needs: [answer(c, empty)], then: [emit(ping, { to: w, payload: {} })] }),\n",
-        "    step(\"finish\", { from: \"notified\", to: \"done\", optional: true, needs: [answer(c, empty)] }),\n",
-        "  ],\n",
-        "});\n",
-        "const twostep = protocol(\"twostep\", {\n",
-        "  data: fields({ title: t.string({ nonEmpty: true }) }),\n",
-        "  states: [\"one\", \"two\", \"done\"],\n",
-        "  start: \"one\",\n",
-        "  final: [\"done\"],\n",
-        "  steps: [\n",
-        "    step(\"first\", { from: \"one\", to: \"two\", needs: [answer(w, empty)] }),\n",
-        "    step(\"second\", { from: \"two\", to: \"done\", needs: [answer(w, empty)] }),\n",
-        "  ],\n",
-        "});\n",
-        "const schema: StandardSchema<Record<string, never>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: () => ({ value: {} }) } };\n",
-        "const fake = defineRunner({\n",
-        "  id: \"acme/runner/fake/1\",\n",
-        "  options: schema,\n",
-        "  wake({ seat, prompt, ref }, p) {\n",
-        "    const args = ref ? [\"wake-resume\", ref, seat.role] : [\"wake-new\", seat.seat, seat.role];\n",
-        "    const out = p.process({ executable: \"fake-agent\", args, stdin: prompt });\n",
-        "    if (out.exitCode !== 0) throw new Error(out.stderr.trim() || \"wake failed\");\n",
-        "    const j = JSON.parse(out.stdout);\n",
-        "    return { ref: j.ref, state: j.state, ...(j.lastReply ? { lastReply: j.lastReply } : {}), holder: { runner: \"fake\", thread: j.ref } };\n",
-        "  },\n",
-        "  poll({ ref }, p) {\n",
-        "    const out = p.process({ executable: \"fake-agent\", args: [\"poll\", ref] });\n",
-        "    return JSON.parse(out.stdout);\n",
-        "  },\n",
-        "  end({ ref }, p) { p.process({ executable: \"fake-agent\", args: [\"end\", ref] }); },\n",
-        "});\n",
-        "export const acme = defineInstallation({\n",
-        "  name: \"acme\",\n",
-        "  capabilities: [\"process\"],\n",
-        "  runners: [fake],\n",
-        "  spec: ({ name }) => installation({\n",
-        "    name,\n",
-        "    roles: [w, c, u],\n",
-        "    classes: [ops],\n",
-        "    root: work,\n",
-        "    protocols: [work, desk, closemsg, openmsg, twostep],\n",
-        "    checks: [gate],\n",
-        "    messages: [ping],\n",
-        "    roster: { seating: {}, caps: {}, bindings: { worker: { by: \"all\" }, chief: { by: \"all\" }, user: { by: \"all\" } }, grants: { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] } } },\n",
-        "  }),\n",
-        "});\n",
-        "export const { declare, call } = acme;\n",
-    );
-
+    const INST: &str = include_str!("../fixtures/stuck-installation.ts");
     fn write_fake_agent(world: &StuckWorld) {
         let script = format!(
             concat!(
@@ -409,6 +322,33 @@ mod tests {
         world.answer_empty("s-000001", "c-000001");
         assert_eq!(world.host_once_stderr(), "");
         assert_eq!(world.stuck_notices(), json!({}));
+    }
+
+    #[test]
+    fn reciprocal_unread_notices_do_not_keep_waking_each_other() {
+        let world = setup_world("reciprocal-stalls", r#"onStuckRole: "chief","#);
+        let config = world.dir.join("telar.config.ts");
+        let seating = fs::read_to_string(&config).unwrap().replace(
+            "chief: { manual: false }",
+            r#"chief: { manual: false, onStuckRole: "worker" }"#,
+        );
+        fs::write(config, seating).unwrap();
+        assert_eq!(world.host_once_stderr(), "");
+        fs::write(&world.mode, "idle").unwrap();
+        assert!(world.host_once_stderr().contains("target=role:chief"));
+        assert_eq!(world.host_once_stderr(), "");
+        assert!(world.host_once_stderr().contains("target=role:worker"));
+        let before = world.log_text();
+        assert_eq!(world.host_once_stderr(), "");
+        assert_eq!(world.log_text(), before);
+        assert_eq!(world.stuck_notice_ids("s-000001").len(), 1);
+        let original = world.stuck_notice_ids("s-000002");
+        assert_eq!(original.len(), 1);
+
+        world.read_message("s-000002", &original[0]);
+        assert_eq!(world.host_once_stderr(), "");
+        assert!(world.log_text().contains("wake-resume thread-1 worker"));
+        world.telar().args(["replay"]).assert().code(0);
     }
 
     #[test]

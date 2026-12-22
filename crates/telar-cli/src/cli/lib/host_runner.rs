@@ -5,6 +5,7 @@ use self::turn_identity::{
 pub(super) use self::turn_identity::{
     TurnGuard, attach_ok, displaced_after_settling, hold_seat_recovery, sweep_ended_seats,
 };
+use self::turn_inbox::collect_unread_work;
 use self::turn_launch::{
     fail_all_profiles_limited, launch_submit_turn, refuse_nosend_submit, run_runtime_turn,
     start_next_profile,
@@ -64,6 +65,8 @@ use telar_store::sqlite::SqliteTrailStore;
 
 #[path = "turn_identity.rs"]
 mod turn_identity;
+#[path = "turn_inbox.rs"]
+mod turn_inbox;
 #[path = "turn_launch.rs"]
 mod turn_launch;
 #[path = "turn_pass.rs"]
@@ -3128,57 +3131,6 @@ fn read_seat_state(home: &InstallationHome, seat: &str) -> Result<SeatRunnerStat
     home.read_seat_state(seat)
 }
 
-fn is_self_stuck_notice(
-    engine: &Engine<SqliteTrailStore, ManualClock>,
-    msg: &SeatMessage,
-    seat: &str,
-) -> bool {
-    if msg.message_kind.as_str() != "stuck-notice" {
-        return false;
-    }
-    let Ok(entries) = engine.store().read_case(&msg.case_id) else {
-        return false;
-    };
-    entries.into_iter().any(|stored| {
-        stored.id.as_str() == msg.message.as_str()
-            && stored.check().is_ok_and(|entry| {
-                matches!(
-                    entry.fact(),
-                    Fact::MessageRecorded { payload, .. }
-                        if matches!(
-                            payload.get("seat"),
-                            Some(ExactJson::String(target_seat)) if target_seat == seat
-                        )
-                )
-            })
-    })
-}
-
-fn collect_unread_work(
-    engine: &Engine<SqliteTrailStore, ManualClock>,
-    seat: &str,
-    messages: &[SeatMessage],
-    holds: &BTreeMap<String, String>,
-    (cases, active_cases): (&mut BTreeSet<CaseId>, &mut BTreeSet<CaseId>),
-) -> (Vec<ExactJson>, Vec<UnreadLine>) {
-    let mut unread_items = Vec::new();
-    let mut unread_lines = Vec::new();
-    for msg in messages {
-        if holds.contains_key(msg.case_id.as_str()) || !msg.is_actionable_unread() {
-            continue;
-        }
-        if let SeatDelivery::Delivered { rendered, .. } = &msg.delivery {
-            unread_lines.push(format_unread_line(msg, rendered));
-            if !is_self_stuck_notice(engine, msg, seat) {
-                cases.insert(msg.case_id.clone());
-                active_cases.insert(msg.case_id.clone());
-                unread_items.push(unread_exact_json(msg, rendered));
-            }
-        }
-    }
-    (unread_items, unread_lines)
-}
-
 pub(super) fn build_seat_work(
     engine: &Engine<SqliteTrailStore, ManualClock>,
     (seat, policy): (&str, ReplyWake),
@@ -3308,36 +3260,6 @@ fn debt_exact_json(engine: &Engine<SqliteTrailStore, ManualClock>, debt: &OpenDe
         map.insert(String::from("seatLabel"), ExactJson::Object(lmap));
     }
     ExactJson::Object(map)
-}
-
-fn unread_exact_json(msg: &SeatMessage, rendered: &str) -> ExactJson {
-    let text = |value: &str| ExactJson::String(value.to_owned());
-    let mut map = BTreeMap::new();
-    map.insert(String::from("case"), text(msg.case_id.as_str()));
-    map.insert(String::from("kind"), text(msg.message_kind.as_str()));
-    map.insert(String::from("message"), text(msg.message.as_str()));
-    map.insert(String::from("text"), ExactJson::String(rendered.to_owned()));
-    ExactJson::Object(map)
-}
-
-fn format_unread_line(msg: &SeatMessage, rendered: &str) -> UnreadLine {
-    let text = if msg.message_kind.as_str() == "stuck-notice" {
-        format!(
-            "- unread {} {} on case {}: {}",
-            msg.message_kind, msg.message, msg.case_id, rendered
-        )
-    } else {
-        format!(
-            "- unread {} {} on case {}",
-            msg.message_kind, msg.message, msg.case_id
-        )
-    };
-    UnreadLine {
-        case_id: Some(msg.case_id.clone()),
-        message: msg.message.clone(),
-        kind: msg.message_kind.as_str().to_owned(),
-        text,
-    }
 }
 
 fn describe_debt(debt: &OpenDebt) -> String {
