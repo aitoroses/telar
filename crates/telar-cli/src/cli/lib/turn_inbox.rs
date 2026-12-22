@@ -49,10 +49,10 @@ fn is_passive_stuck_notice(
     let Ok(other) = SeatId::new(other) else {
         return false;
     };
-    if !engine
+    if engine
         .seats()
         .get(&other)
-        .is_some_and(|s| s.as_active().is_some())
+        .is_none_or(|s| s.as_active().is_none())
         || !engine.seat_matches_binding(&other)
     {
         return false;
