@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.60.0](https://github.com/aitoroses/telar/compare/v6.59.4...v6.60.0) (2026-12-22)
+
+
+### Features
+
+* **view:** show the recorded state of idle prerequisites in grouped status lines ([#852](https://github.com/aitoroses/telar/issues/852)) ([8f62f94](https://github.com/aitoroses/telar/commit/8f62f94d5f284dc136312d776b1471134572e7bc))
+
 ## [6.59.4](https://github.com/aitoroses/telar/compare/v6.59.3...v6.59.4) (2026-12-22)
 
 
