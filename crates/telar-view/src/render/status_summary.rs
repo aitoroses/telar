@@ -148,6 +148,12 @@ fn dependency_line(doc: &StatusDoc, roots: &Roots<'_>, count: usize) -> Line {
                 Style::Plain,
                 format!("{base}/title"),
             ));
+            line.push(Span::gap(2));
+            line.push(sourced(
+                idle.state.clone(),
+                Style::State,
+                format!("{base}/state"),
+            ));
         }
         if root.section == "yourTurn" {
             line.push(Span::label(&format!(

@@ -23,6 +23,14 @@ mod tests {
         cases.push(row);
     }
 
+    fn set_state(inputs: &mut StatusInputs, id: &str, state: &str) {
+        for case in &mut inputs.instances[0].cases {
+            if case.case == id {
+                state.clone_into(&mut case.state);
+            }
+        }
+    }
+
     fn summary(inputs: &StatusInputs) -> String {
         render::plain(&render::status_summary(
             &status(inputs),
@@ -83,6 +91,45 @@ mod tests {
         assert!(
             render::plain(&render::status(&doc, &layout_80(inputs.now))).contains("Work c-000006")
         );
+    }
+
+    #[test]
+    fn idle_prerequisites_with_equal_titles_show_their_own_recorded_state() {
+        let mut inputs = fixture();
+        let mut idle = inputs.instances[0].cases[4].clone();
+        idle.case = String::from("c-000008");
+        inputs.instances[0].cases.push(idle);
+        wait(&mut inputs, "c-000006", &["c-000005"]);
+        wait(&mut inputs, "c-000007", &["c-000006"]);
+        wait(&mut inputs, "c-000010", &["c-000005"]);
+        wait(&mut inputs, "c-000009", &["c-000008"]);
+        for (first, second) in [("talking", "observing"), ("observing", "talking")] {
+            set_state(&mut inputs, "c-000005", first);
+            set_state(&mut inputs, "c-000008", second);
+            let doc = status(&inputs);
+            let text = summary(&inputs);
+            let lines = render::status_summary(&doc, &layout_80(inputs.now));
+            assert!(
+                text.contains(&format!(
+                    "3 cases depend on c-000005 (idle) Idle room  {first}"
+                )),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!(
+                    "1 case depends on c-000008 (idle) Idle room  {second}"
+                )),
+                "{text}"
+            );
+            let sources: Vec<_> = lines
+                .iter()
+                .flat_map(|line| line.iter())
+                .filter(|span| span.style == render::Style::State)
+                .filter_map(|span| span.source.as_deref().map(|s| (s, span.text.as_str())))
+                .collect();
+            assert!(sources.contains(&("/idle/0/state", first)), "{sources:?}");
+            assert!(sources.contains(&("/idle/1/state", second)), "{sources:?}");
+        }
     }
 
     #[test]
