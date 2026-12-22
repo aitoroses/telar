@@ -3,7 +3,7 @@ use super::args::Format;
 use super::case_moves::pinned_rows;
 use super::case_view::{emit, layout, now};
 use super::context::{Context, authorize_cross_instance};
-use super::disk::{DiskInspect, disk_check, inspect_disk, resolve_disk_budget};
+use super::disk::{DiskInspect, disk_check, overlap_disk};
 use super::draft::{TrailMode, close_plugins, open_trail_from};
 use super::home::{
     CliEnv, ErrorRecord, GateFaultMap, HostLastError, InstallationHome, LastPassRecord, PauseState,
@@ -470,14 +470,14 @@ pub(super) fn inspect_instance(
     counts: &mut SinceCounts,
     err: &mut impl Write,
 ) -> StatusInstanceInput {
-    let budget = resolve_disk_budget(reg.disk_budget_bytes);
     let imports: Vec<String> = locked_hashes(&reg.config_dir)
         .into_keys()
         .map(|s| s.strip_prefix("github:").unwrap_or(&s).to_owned())
         .collect();
     let install_version = first_install_version(&imports);
-    let trail = inspect_trail(reg, opts, counts, err);
-    let (disk_inspect, disk_err) = inspect_disk(&reg.home, budget);
+    let (trail, (disk_inspect, disk_err)) = overlap_disk(&reg.home, reg.disk_budget_bytes, || {
+        inspect_trail(reg, opts, counts, err)
+    });
     let live_err = trail.as_ref().err().cloned().or(disk_err);
     let probe = probe_host(reg, live_err, opts.now);
     let telar_version = probe.last_pass.as_ref().and_then(|p| p.version.clone());

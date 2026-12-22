@@ -2,7 +2,9 @@ use super::home::{InstallationHome, SEAT_ROOTS_DIR};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt::Display;
+use std::panic::resume_unwind;
 use std::path::{Component, Path};
+use std::thread;
 use telar_core::seat::SeatId;
 use telar_powers::files::DirSize;
 use telar_view::build::{DiskInput, DiskLowerBoundInput, DiskUsageInput};
@@ -54,7 +56,7 @@ pub(super) fn is_managed_seat_temp_descendant(rel: &Path) -> bool {
     has_child
 }
 
-pub(super) enum DiskBudgetState {
+enum DiskBudgetState {
     Configured(u64),
     Unverified(String),
 }
@@ -74,14 +76,38 @@ impl DiskInspect {
     }
 }
 
-pub(super) fn resolve_disk_budget(disk_budget_bytes: Option<u64>) -> DiskBudgetState {
+fn resolve_disk_budget(disk_budget_bytes: Option<u64>) -> DiskBudgetState {
     disk_budget_bytes.map_or_else(
         || DiskBudgetState::Unverified(String::from("host.json has no recorded diskBudgetBytes")),
         DiskBudgetState::Configured,
     )
 }
 
-pub(super) fn inspect_disk(
+type DiskOutcome = (DiskInspect, Option<StatusErrorDoc>);
+
+pub(super) fn overlap_disk<T>(
+    home: &InstallationHome,
+    disk_budget_bytes: Option<u64>,
+    caller: impl FnOnce() -> T,
+) -> (T, DiskOutcome) {
+    let Some(budget_bytes) = disk_budget_bytes else {
+        let out = caller();
+        return (out, inspect_disk(home, resolve_disk_budget(None)));
+    };
+    let budget = move || resolve_disk_budget(Some(budget_bytes));
+    thread::scope(|scope| {
+        let worker =
+            thread::Builder::new().spawn_scoped(scope, move || inspect_disk(home, budget()));
+        let out = caller();
+        let disk = worker.ok().map_or_else(
+            || inspect_disk(home, budget()),
+            |worker| worker.join().unwrap_or_else(|panic| resume_unwind(panic)),
+        );
+        (out, disk)
+    })
+}
+
+fn inspect_disk(
     home: &InstallationHome,
     budget: DiskBudgetState,
 ) -> (DiskInspect, Option<StatusErrorDoc>) {
