@@ -1,6 +1,5 @@
 {
   "crates/telar-cli/src/cli/lib/case_view.rs": 1149,
-  "crates/telar-cli/src/cli/lib/case_view_test.rs": 1145,
   "crates/telar-cli/src/cli/lib/home.rs": 1966,
   "crates/telar-cli/src/cli/lib/host.rs": 1054,
   "crates/telar-cli/src/cli/lib/host_runner.rs": 3277,

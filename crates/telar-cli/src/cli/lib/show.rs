@@ -3,8 +3,8 @@ use super::args::Format;
 use super::case_view::{PagerMode, emit, emit_paged, layout, now};
 use super::context::Context;
 use super::draft::{
-    OpenedTrail, TrailMode, close_plugins, engine_err, open_home_trail, open_seat_trail,
-    open_trail_from,
+    OpenedTrail, TrailMode, close_plugins, decode_specs_parallel, engine_err, open_home_trail,
+    open_seat_trail, open_trail_from,
 };
 use super::home::{
     CliEnv, ErrorRecord, GateFaultMap, InstallationHome, UnobservableMap, WaitingCheckMap,
@@ -26,18 +26,14 @@ use super::watch::{
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
-use std::num::NonZeroUsize;
-use std::thread;
 use telar_core::case::{
     AwaitedCheck, CasePhase, CaseSnapshot, Engine, OpenDebt, Refusal, ReplayedWorld, SeatDelivery,
     SeatDoc, SeatMessage, SeatProjection,
 };
 use telar_core::protocol::{
-    CaseId, CasesSpec, DisplaySectionSpec, FactId, RoleName, ValidatorRegistry, ViewKind,
-    data_map_to_value,
+    CaseId, DisplaySectionSpec, FactId, RoleName, ValidatorRegistry, ViewKind, data_map_to_value,
 };
 use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase, SeatRecord};
-use telar_core::trail::StoredSpecArtifact;
 use telar_core::world::{CheckEvaluator, ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_scenario::explore::{StrandedSource, stranded_case, stranded_cases};
@@ -380,32 +376,6 @@ fn target_seats(
         .filter(|(id, r)| r.as_active().is_some() && is_manual_seat(home, id.as_str(), r.holder()))
         .map(|(id, _)| id.clone())
         .collect())
-}
-
-fn decode_specs_parallel(artifacts: &[StoredSpecArtifact]) -> Vec<CasesSpec> {
-    if artifacts.len() <= 2 {
-        return Vec::new();
-    }
-    let decode = |raw: &StoredSpecArtifact| {
-        let sp = CasesSpec::from_canonical_json(&raw.canonical_json).ok()?;
-        (sp.cases_hash().as_str() == raw.cases_hash
-            && sp.canonical_cases_json() == raw.canonical_json)
-            .then_some(sp)
-    };
-    let workers = thread::available_parallelism()
-        .map_or(4, NonZeroUsize::get)
-        .clamp(1, 8)
-        .min(artifacts.len());
-    thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for chunk in artifacts.chunks(artifacts.len().div_ceil(workers)) {
-            handles.push(scope.spawn(move || chunk.iter().filter_map(decode).collect::<Vec<_>>()));
-        }
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap_or_default())
-            .collect()
-    })
 }
 
 fn attach_unobservable_from(
