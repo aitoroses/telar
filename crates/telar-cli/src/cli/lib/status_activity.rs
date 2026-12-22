@@ -123,8 +123,11 @@ fn index_working(
     turn: Option<&TurnRecord>,
     role: &RoleName,
 ) {
+    let Some(live) = live_turn(state, turn) else {
+        return;
+    };
     for case in &state.in_flight_cases {
-        if let Some(live) = live_turn(state, turn, case)
+        if live.cases.contains(case)
             && let Ok(cid) = CaseId::new(case)
         {
             let entry = cases.entry(cid).or_default();
@@ -139,13 +142,10 @@ fn index_working(
 pub(in super::super) fn live_turn<'t>(
     state: &SeatRunnerState,
     turn: Option<&'t TurnRecord>,
-    case: &str,
 ) -> Option<&'t TurnRecord> {
-    let live = turn.filter(|t| {
+    turn.filter(|t| {
         !t.standing_only && t.phase == TurnPhase::Woken && state.last_state == RunnerState::Working
-    })?;
-    let on_case = |cases: &[String]| cases.iter().any(|c| c == case);
-    (on_case(&state.in_flight_cases) && on_case(&live.cases)).then_some(live)
+    })
 }
 
 pub(in super::super) type SeatTurns<'a> = (
@@ -180,7 +180,10 @@ pub(in super::super) fn case_activity(
     let mut working = Working::default();
     for (sid, state) in states {
         let rec = SeatId::new(sid).ok().and_then(|id| seats.get(&id));
-        if let (Some(rec), Some(live)) = (rec, live_turn(state, turns.get(sid), cid.as_str()))
+        let case = cid.as_str();
+        if let (Some(rec), Some(live)) = (rec, live_turn(state, turns.get(sid)))
+            && state.in_flight_cases.iter().any(|c| c == case)
+            && live.cases.iter().any(|c| c == case)
             && !owing.iter().any(|s| s.seat == sid)
         {
             working.add(rec.role(), live);

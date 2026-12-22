@@ -1293,5 +1293,5 @@ export const { declare, call } = homekit;
         assert_eq!(real_files_under(&home.root), before);
     }
 }
-#[path = "status_running_cli.rs"]
+#[path = "status_cli/running.rs"]
 mod running;
