@@ -1,5 +1,14 @@
 # Changelog
 
+## [6.59.2](https://github.com/aitoroses/telar/compare/v6.59.1...v6.59.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* exclude inactive escalation targets from the read dependency ([fb28331](https://github.com/aitoroses/telar/commit/fb283314c6d316ddaab2182d57fa1cefaed0b458))
+* stop reciprocal unread stall notices from waking both seats repeatedly ([d7cbba1](https://github.com/aitoroses/telar/commit/d7cbba1fe05b1d3db401b2e0de914212592b47a8))
+* stop reciprocal unread stall notices from waking both seats repeatedly ([0294041](https://github.com/aitoroses/telar/commit/0294041448ba03336e545595130e0b90c427c63e))
+
 ## [6.59.1](https://github.com/aitoroses/telar/compare/v6.59.0...v6.59.1) (2026-12-22)
 
 
