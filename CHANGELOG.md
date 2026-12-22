@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.59.1](https://github.com/aitoroses/telar/compare/v6.59.0...v6.59.1) (2026-12-22)
+
+
+### Performance Improvements
+
+* **cli:** index seat activity once and surface idle status dependencies ([#841](https://github.com/aitoroses/telar/issues/841)) ([f0c5470](https://github.com/aitoroses/telar/commit/f0c5470ab09d002cc9c480228fbf177649b2eae8))
+
 ## [6.59.0](https://github.com/aitoroses/telar/compare/v6.58.0...v6.59.0) (2026-12-19)
 
 
