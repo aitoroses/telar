@@ -9,7 +9,7 @@ use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use telar_core::case::{Engine, ReadSnapshot, replay_view_from_store_with};
 use telar_core::protocol::ViewKind;
-use telar_core::seat::{Principal, SeatKey};
+use telar_core::seat::{Principal, SeatKey, SeatRecord};
 use telar_core::trail::TrailStore;
 use telar_core::world::{Clock, ManualClock};
 use telar_scenario::runner::{
@@ -240,6 +240,13 @@ fn principal_reads_host_passes(
     let Some(seat) = engine.seats().get(seat_id) else {
         return false;
     };
+    role_has_all_view(engine, seat)
+}
+
+pub(super) fn role_has_all_view(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    seat: &SeatRecord,
+) -> bool {
     let spec = engine.cases_spec();
     if !spec
         .roles()

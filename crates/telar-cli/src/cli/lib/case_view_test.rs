@@ -22,45 +22,28 @@ pub(super) fn fixed_now() -> Option<TimestampMs> {
 }
 
 pub(super) fn note_trail_open() {
-    COUNTERS.with(|c| {
-        let mut s = c.borrow_mut();
-        s.trail_opens = s.trail_opens.saturating_add(1);
-    });
+    COUNTERS.with_borrow_mut(|s| s.trail_opens = s.trail_opens.saturating_add(1));
 }
 
 pub(super) fn note_checkpoint_restore() {
-    COUNTERS.with(|c| {
-        let mut s = c.borrow_mut();
-        s.checkpoint_restores = s.checkpoint_restores.saturating_add(1);
-    });
+    COUNTERS.with_borrow_mut(|s| s.checkpoint_restores = s.checkpoint_restores.saturating_add(1));
 }
 
 pub(super) fn note_engine_replayed(replayed: u64) {
-    COUNTERS.with(|c| {
-        let mut s = c.borrow_mut();
-        s.facts_replayed = s.facts_replayed.saturating_add(replayed);
-    });
+    COUNTERS.with_borrow_mut(|s| s.facts_replayed = s.facts_replayed.saturating_add(replayed));
 }
 
 pub(super) fn note_case_rows(rows: usize) {
-    COUNTERS.with(|c| {
-        let mut s = c.borrow_mut();
-        s.case_rows = s.case_rows.saturating_add(rows);
-    });
+    COUNTERS.with_borrow_mut(|s| s.case_rows = s.case_rows.saturating_add(rows));
 }
 
 pub(super) fn note_status_sql(stmts: u64) {
-    COUNTERS.with(|c| {
-        let mut s = c.borrow_mut();
-        s.status_sql_stmts = s.status_sql_stmts.saturating_add(stmts);
-    });
+    COUNTERS.with_borrow_mut(|s| s.status_sql_stmts = s.status_sql_stmts.saturating_add(stmts));
 }
 
 pub(super) fn note_completion_sql(stmts: u64) {
-    COUNTERS.with(|c| {
-        let mut s = c.borrow_mut();
-        s.completion_sql_stmts = s.completion_sql_stmts.saturating_add(stmts);
-    });
+    COUNTERS
+        .with_borrow_mut(|s| s.completion_sql_stmts = s.completion_sql_stmts.saturating_add(stmts));
 }
 
 pub(super) fn note_section_delta(before: (i64, i64), after: (i64, i64)) {
@@ -473,6 +456,17 @@ export const call = demo.call;
         f()
     }
 
+    fn assert_warm_authorization(root: &Path) {
+        let env = test_env(root, Some("sec-open/s-000001"));
+        COUNTERS.with(|c| *c.borrow_mut() = CaseCounters::default());
+        super::super::context::authorize_cross_instance(&env).unwrap();
+        COUNTERS.with(|c| {
+            let auth = c.borrow();
+            assert_eq!(auth.checkpoint_restores, 1);
+            assert_eq!(auth.facts_replayed, 0);
+        });
+    }
+
     fn status_specs() -> [StatusCmd; 2] {
         [Format::Json, Format::Text].map(|format| StatusCmd {
             scope: StatusScope::Single,
@@ -539,6 +533,7 @@ export const call = demo.call;
                 })
                 .collect()
         });
+        assert_warm_authorization(&root);
         let statuses = status_specs();
         let warm_status: Vec<String> = with_fixed_now(render_at, || {
             statuses

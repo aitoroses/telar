@@ -64,6 +64,28 @@ mod tests {
     }
 
     #[test]
+    fn shared_idle_prerequisite_stays_named_when_other_idle_cases_are_counted() {
+        let mut inputs = fixture();
+        let mut idle = inputs.instances[0].cases[4].clone();
+        idle.case = String::from("c-000008");
+        idle.title = String::from("Separate follow-up");
+        inputs.instances[0].cases.push(idle);
+        wait(&mut inputs, "c-000006", &["c-000005"]);
+        wait(&mut inputs, "c-000007", &["c-000006"]);
+        wait(&mut inputs, "c-000009", &["c-000008"]);
+        let text = summary(&inputs);
+        assert!(text.contains("2 cases depend on c-000005 (idle)"), "{text}");
+        assert!(text.contains("Idle room"), "{text}");
+        assert!(text.contains("Separate follow-up"), "{text}");
+        assert!(text.contains("1 case depends on c-000008 (idle)"), "{text}");
+        assert!(!text.contains("Work c-"));
+        let doc = status(&inputs);
+        assert!(
+            render::plain(&render::status(&doc, &layout_80(inputs.now))).contains("Work c-000006")
+        );
+    }
+
+    #[test]
     fn a_waiting_prerequisite_stays_visible_with_its_dependents_counted_once() {
         let mut inputs = fixture();
         wait(&mut inputs, "c-000006", &["c-000004"]);

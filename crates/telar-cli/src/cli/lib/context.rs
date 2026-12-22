@@ -1,18 +1,17 @@
 use super::config::config_instance_name;
+use super::draft::{TrailMode, open_trail_from};
 use super::home::{CliEnv, InstallationHome, PauseState, RegisteredEntry, files_for_dir};
 use super::installation::CONFIG;
-use super::query::open_readonly_store;
+use super::plugins::InstallationSource;
+use super::read_model::role_has_all_view;
 use super::refusal::cli_refusal;
-use super::{default_evaluators, default_validators};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
-use telar_core::case::{Refusal, ReplayedWorld, replay_from_store_with};
-use telar_core::protocol::{CasesSpec, ExactJson, ViewKind, parse_exact_json};
-use telar_core::seat::{SeatId, SeatKey, SeatRecord};
-use telar_core::trail::{Entry, Fact, TrailStore};
+use telar_core::case::Refusal;
+use telar_core::protocol::{ExactJson, parse_exact_json};
+use telar_core::seat::SeatId;
 use telar_powers::files::FilesPower;
 use telar_std::host::SeatAddress;
-use telar_store::sqlite::SqliteTrailStore;
 
 const CONTEXT_FILE: &str = "context.json";
 const CONTEXT_FORMAT: &str = "telar.context/1";
@@ -347,69 +346,14 @@ fn seat_has_all_view(address: &SeatAddress, cli_env: &CliEnv) -> bool {
     let Ok(seat_id) = SeatId::new(&address.seat) else {
         return false;
     };
-    let Ok(store) = open_readonly_store(&home) else {
+    let Ok(opened) = open_trail_from(&home, TrailMode::Inspect, InstallationSource::None) else {
         return false;
     };
-    let Ok(world) =
-        replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
-    else {
-        return false;
-    };
-    let Some(seat) = world.seats().get(&seat_id) else {
-        return false;
-    };
-    if seat.as_active().is_none() {
-        return false;
-    }
-    let Some(spec) = active_cases_spec(&store, world.entries()) else {
-        return false;
-    };
-    role_has_all_view(&spec, &world, seat)
-}
-
-fn active_cases_spec(store: &SqliteTrailStore, entries: &[Entry]) -> Option<CasesSpec> {
-    let active_hash = entries
-        .iter()
-        .rev()
-        .find(|entry| matches!(entry.fact(), Fact::SpecAdopted { .. }))
-        .or_else(|| entries.last())
-        .map(Entry::spec_version)?;
-    let artifacts = store.read_spec_artifacts().ok()?;
-    for raw in artifacts {
-        let Ok(checked) = raw.check() else {
-            continue;
-        };
-        if checked.cases_hash() != active_hash {
-            continue;
-        }
-        let Ok(spec) = CasesSpec::from_canonical_json(checked.canonical_json()) else {
-            return None;
-        };
-        if spec.cases_hash() == active_hash {
-            return Some(spec);
-        }
-    }
-    None
-}
-
-fn role_has_all_view(spec: &CasesSpec, world: &ReplayedWorld, seat: &SeatRecord) -> bool {
-    let base_all = spec
-        .roles()
-        .get(seat.role())
-        .is_some_and(|policy| policy.kind() == ViewKind::All);
-    if !base_all {
-        return false;
-    }
-    let anchor = match seat.binding() {
-        SeatKey::Case { case_id } | SeatKey::Ancestor { case_id, .. } => Some(case_id),
-        SeatKey::All | SeatKey::Field { .. } => None,
-    };
-    anchor
-        .and_then(|cid| world.cases().get(cid))
-        .is_none_or(|snapshot| {
-            spec.effective_role_view(snapshot.protocol(), seat.role())
-                .is_some_and(|policy| policy.kind() == ViewKind::All)
-        })
+    opened
+        .engine
+        .seats()
+        .get(&seat_id)
+        .is_some_and(|seat| seat.as_active().is_some() && role_has_all_view(&opened.engine, seat))
 }
 
 fn config_root_files(cli_env: &CliEnv) -> Result<FilesPower, Refusal> {
