@@ -29,8 +29,8 @@ use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::thread;
 use telar_core::case::{
-    AwaitedCheck, CasePhase, CaseSnapshot, Engine, OpenDebt, Refusal, ReplayedWorld, SeatDoc,
-    SeatDelivery, SeatMessage, SeatProjection,
+    AwaitedCheck, CasePhase, CaseSnapshot, Engine, OpenDebt, Refusal, ReplayedWorld, SeatDelivery,
+    SeatDoc, SeatMessage, SeatProjection,
 };
 use telar_core::protocol::{
     CaseId, CasesSpec, DisplaySectionSpec, FactId, RoleName, ValidatorRegistry, ViewKind,
