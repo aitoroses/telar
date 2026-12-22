@@ -268,7 +268,10 @@ out() {
   done <"$sec/output"
 }
 outcome_is() {
-  [ "$(out outcome)" = "$1" ] && [ "$(out outcome | wc -l)" = 1 ] && [ "release: $(out reason)" = "$(<"$sec/summary")" ]
+  [ "$(out outcome)" = "$1" ] || return 1
+  local count
+  count=$(out outcome | wc -l) || return "$?"
+  [ "$count" -eq 1 ] && [ "release: $(out reason)" = "$(<"$sec/summary")" ]
 }
 report_on() {
   EVENT="$1" RUN_HEAD="$2" OUTCOME="$(out outcome)" REASON="$(out reason)" PR_HEAD="$(out head)" "$report_step" >"$sec/report"
