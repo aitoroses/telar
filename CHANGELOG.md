@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.59.4](https://github.com/aitoroses/telar/compare/v6.59.3...v6.59.4) (2026-12-22)
+
+
+### Performance Improvements
+
+* **cli:** prepare historical case specs in parallel for inspection ([5a978d8](https://github.com/aitoroses/telar/commit/5a978d8594e2daa578ed4377b89452c77443e800))
+* **cli:** prepare historical case specs in parallel for inspection ([ea6dbd7](https://github.com/aitoroses/telar/commit/ea6dbd7a56f2332a9caed57fd44d6082b579bc28))
+
 ## [6.59.3](https://github.com/aitoroses/telar/compare/v6.59.2...v6.59.3) (2026-12-22)
 
 
