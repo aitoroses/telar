@@ -4,9 +4,9 @@ mod tests {
     use assert_cmd::assert::Assert;
     use predicates::prelude::PredicateBooleanExt;
     use predicates::str::contains;
-    use std::env::current_exe;
+    use std::env::{current_exe, var_os};
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use telar_scratch::{Scratch, scratch};
 
     fn repository(name: &str, files: &[(&str, &str)], tracked: &[&str]) -> Scratch {
@@ -168,8 +168,7 @@ libc = "0.2"
                 "tools/stray/Cargo.toml: stray has no entry in [workspace.metadata.dependencies]",
             ))
             .stdout(contains("crates: 3 dependency breaks: 6"));
-        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-        check(Path::new(root))
+        check(&workspace_root())
             .code(0)
             .stdout(contains("crates: 10 dependency breaks: 0"));
     }
@@ -202,10 +201,17 @@ libc = "0.2"
             .stdout(contains("stray test binaries: 4"));
     }
 
-    const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    fn workspace_root() -> PathBuf {
+        let package = var_os("CARGO_MANIFEST_DIR").unwrap();
+        Path::new(&package)
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .to_path_buf()
+    }
 
     fn sample(name: &str, source: &str) -> Scratch {
-        let root = Path::new(ROOT);
+        let root = workspace_root();
         let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
         let lints = manifest
             .find("[workspace.lints.rust]")
@@ -293,7 +299,7 @@ libc = "0.2"
                 "crates/demo/src/b.rs",
             ],
         );
-        let root = Path::new(ROOT);
+        let root = workspace_root();
         fs::create_dir_all(dir.join("scripts")).unwrap();
         fs::create_dir_all(dir.join("rules")).unwrap();
         fs::create_dir_all(dir.join("utils")).unwrap();
@@ -309,7 +315,7 @@ libc = "0.2"
     }
 
     fn install_wall_clock_rules(dir: &Path) {
-        let root = Path::new(ROOT);
+        let root = workspace_root();
         for sub in ["scripts", "rules", "utils"] {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
