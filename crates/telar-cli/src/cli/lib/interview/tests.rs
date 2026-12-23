@@ -1,5 +1,7 @@
+use super::super::InterviewArgs;
 use super::{
-    Client, answer, arguments, files_for_dir, original, persisted, safe_path, seed, session_id,
+    Client, answer, arguments, files_for_dir, original, persisted, response, safe_path, seed,
+    session_id,
 };
 use serde_json::json;
 use telar_powers::files::replace_private;
@@ -85,10 +87,13 @@ fn isolated_service_has_fixed_authority_and_no_tools() {
 fn only_one_successful_response_from_the_requested_session_counts() {
     let success = json!({"session_id":SESSION, "subtype":"success", "num_turns":1, "permission_denials":[], "is_error":false, "result":"hello\u{1b}"});
     assert_eq!(
-        answer(&success.to_string(), SESSION).as_deref(),
-        Some("hello")
+        response(0, &success.to_string(), SESSION)
+            .unwrap()
+            .recollection,
+        "hello"
     );
-    assert!(answer(&success.to_string(), "other").is_none());
+    assert!(answer(&success, "other").is_none());
+    assert!(response(1, &success.to_string(), SESSION).is_err());
     for (field, value) in [
         ("num_turns", json!(2)),
         ("permission_denials", json!([{}])),
@@ -98,8 +103,60 @@ fn only_one_successful_response_from_the_requested_session_counts() {
     ] {
         let mut bad = success.clone();
         bad[field] = value;
-        assert!(answer(&bad.to_string(), SESSION).is_none());
+        assert!(answer(&bad, SESSION).is_none());
     }
+}
+
+#[test]
+fn include_only_known_costs_on_the_verified_reply() {
+    let args = InterviewArgs {
+        seat: "s-1".into(),
+        work: "f-1".into(),
+        question: "-".into(),
+        json: true,
+    };
+    let mut result = json!({"session_id":SESSION, "subtype":"success", "num_turns":1, "permission_denials":[], "is_error":false, "result":"hello"});
+    let mut expected = json!({"seat":"s-1", "work":"f-1", "recollection":"hello"});
+    for invalid in [json!(null), json!("1.00"), json!(-1), json!(false)] {
+        result["total_cost_usd"] = invalid;
+        assert_eq!(answer(&result, SESSION).unwrap().json(&args), expected);
+    }
+    for amount in [0.0, 0.123] {
+        result["total_cost_usd"] = json!(amount);
+        expected["usd"] = json!(amount);
+        assert_eq!(answer(&result, SESSION).unwrap().json(&args), expected);
+    }
+}
+
+#[test]
+fn interview_errors_use_only_fixed_labels_from_the_requested_session() {
+    for (subtype, status, reason) in [
+        ("error_max_budget_usd", 0, "interview client budget reached"),
+        ("error_max_turns", 0, "interview turn limit reached"),
+        ("success", 401, "interview provider rejected authentication"),
+        (
+            "success",
+            429,
+            "interview provider rate limited the request",
+        ),
+        ("success", 500, "interview client reported an error"),
+    ] {
+        let failure = json!({"session_id":SESSION,"is_error":true,"subtype":subtype,"api_error_status":status,"result":"private"}).to_string();
+        for exit in [0, 1] {
+            assert_eq!(
+                response(exit, &failure, SESSION).err().as_deref(),
+                Some(reason)
+            );
+        }
+        assert_eq!(
+            response(1, &failure, "other").err().as_deref(),
+            Some("isolated interview client exited unsuccessfully")
+        );
+    }
+    assert_eq!(
+        response(1, "private", SESSION).err().as_deref(),
+        Some("isolated interview client exited unsuccessfully")
+    );
 }
 
 #[test]

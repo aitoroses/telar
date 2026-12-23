@@ -145,14 +145,14 @@ pub(super) fn history(root: &str, file: &str) -> Result<Vec<u8>, String> {
         .ok_or_else(|| INVALID.into())
 }
 
-type StagedAnswer = (String, Vec<u8>);
+type StagedAnswer<T> = (T, Vec<u8>);
 
-pub(super) fn stage(
+pub(super) fn stage<T>(
     store: &FilesPower,
     file: &str,
     before: &[u8],
-    ask: impl FnOnce(&str) -> Result<String, String>,
-) -> Result<StagedAnswer, String> {
+    ask: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<StagedAnswer<T>, String> {
     let nonce = sha256_bytes_hex(&fresh_nonce().map_err(|_error| STORAGE)?);
     let stage = store.ensure_subroot(&nonce).map_err(|_error| STORAGE)?;
     let result = (|| {

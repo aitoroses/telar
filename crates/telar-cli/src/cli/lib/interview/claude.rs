@@ -1,13 +1,14 @@
 use super::super::attach_transcript::{Transcript, physical_dir};
 use super::super::home::files_for_dir;
 use super::super::host_runner::granted_process;
-use super::Source;
 use super::isolation::{
     INVALID, MAX_HISTORY, RUNNER, STORAGE, Sandbox, safe_path, session_id, stage,
 };
+use super::{Answer, Source};
 use core::time::Duration;
 use serde_json::{Value, json};
 use std::path::Path;
+use telar_core::protocol::{JsonInteger, parse_exact_json};
 use telar_powers::files::{FilesError, FilesPower, read_private, replace_private};
 use telar_powers::process::CommandRequest;
 
@@ -131,8 +132,7 @@ fn arguments(client: &Client, private: &str, id: &str) -> Vec<String> {
     .arguments()
 }
 
-fn answer(stdout: &str, id: &str) -> Option<String> {
-    let json: Value = serde_json::from_str(stdout).ok()?;
+fn answer(json: &Value, id: &str) -> Option<Answer> {
     if json.get("session_id")? != id
         || json.get("is_error")? != false
         || json.get("subtype")? != "success"
@@ -147,7 +147,39 @@ fn answer(stdout: &str, id: &str) -> Option<String> {
         .chars()
         .filter(|c| !c.is_control() || *c == '\n')
         .collect();
-    (!text.trim().is_empty()).then_some(text)
+    (!text.trim().is_empty()).then(|| Answer {
+        recollection: text,
+        usd: json
+            .get("total_cost_usd")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n >= 0.0),
+    })
+}
+
+fn response(exit: i32, stdout: &str, id: &str) -> Result<Answer, String> {
+    let json: Value = serde_json::from_str(stdout).unwrap_or(Value::Null);
+    if json.get("session_id").and_then(Value::as_str) == Some(id)
+        && json.get("is_error") == Some(&Value::Bool(true))
+    {
+        let message = match json.get("subtype").and_then(Value::as_str) {
+            Some("error_max_budget_usd") => "interview client budget reached",
+            Some("error_max_turns") => "interview turn limit reached",
+            _ => match parse_exact_json(stdout)
+                .ok()
+                .and_then(|v| v.get("api_error_status").and_then(JsonInteger::from_exact))
+                .and_then(JsonInteger::to_u64)
+            {
+                Some(401) => "interview provider rejected authentication",
+                Some(429) => "interview provider rate limited the request",
+                _ => "interview client reported an error",
+            },
+        };
+        return Err(message.into());
+    }
+    if exit != 0 {
+        return Err("isolated interview client exited unsuccessfully".into());
+    }
+    answer(&json, id).ok_or_else(|| "no verified answer from the recorded session".into())
 }
 
 fn persisted(before: &[u8], after: &[u8], id: &str) -> Option<()> {
@@ -177,7 +209,7 @@ pub(super) fn interview(
     user: &str,
     source: &Source,
     question: &str,
-) -> Result<String, String> {
+) -> Result<Answer, String> {
     let id = &source.session;
     if !session_id(id) {
         return Err(INVALID.into());
@@ -201,22 +233,18 @@ pub(super) fn interview(
     let name = format!("{id}.jsonl");
     let history = files_for_dir(&private.join("-tmp"))?;
     let before = seed(&history, &name, original(&client.projects, &name)?)?;
-    let (text, after) = stage(&history, &format!("-tmp/{name}"), &before, |path| {
+    let (reply, after) = stage(&history, &format!("-tmp/{name}"), &before, |path| {
         let args = arguments(&client, path, id);
         let power = granted_process(RUNNER, &args).map_err(|_error| UNAVAILABLE)?;
         let request = CommandRequest::new(RUNNER, args)
             .with_stdin(format!("Interview question: {question}\n"))
             .with_timeout(Duration::from_secs(110));
         let out = power.run_command(&request).map_err(|_error| UNAVAILABLE)?;
-        if out.exit_code() != 0 {
-            return Err(UNAVAILABLE.into());
-        }
-        answer(out.stdout(), id)
-            .ok_or_else(|| "no verified answer from the recorded session".into())
+        response(out.exit_code(), out.stdout(), id)
     })?;
     persisted(&before, &after, id).ok_or("no verified answer from the recorded session")?;
     replace_private(&history, &name, &after).map_err(|_error| STORAGE)?;
-    Ok(text)
+    Ok(reply)
 }
 
 #[cfg(test)]

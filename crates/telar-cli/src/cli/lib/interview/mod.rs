@@ -52,6 +52,22 @@ struct Source {
     config: Value,
 }
 
+struct Answer {
+    recollection: String,
+    usd: Option<f64>,
+}
+
+impl Answer {
+    fn json(&self, args: &InterviewArgs) -> Value {
+        let mut result =
+            json!({"seat": args.seat, "work": args.work, "recollection": self.recollection});
+        if let (Value::Object(fields), Some(usd)) = (&mut result, self.usd) {
+            fields.insert("usd".into(), json!(usd));
+        }
+        result
+    }
+}
+
 fn select(trail: &OpenedTrail, cfg: &HostConfig, sid: &SeatId, id: &str) -> Result<Source, String> {
     let seat = trail.engine.seats().get(sid).ok_or("unknown seat")?;
     if seat.phase() != SeatPhase::Closed {
@@ -112,7 +128,7 @@ fn resolve(
     source
 }
 
-fn ask(args: &InterviewArgs, env: &CliEnv, err: &mut impl Write) -> Result<String, String> {
+fn ask(args: &InterviewArgs, env: &CliEnv, err: &mut impl Write) -> Result<Answer, String> {
     let (home, dir, sid) = resolve_target(&args.seat, env, "interview")?;
     let input = read_input_text(&args.question)?;
     let question = input.trim();
@@ -135,7 +151,10 @@ fn ask(args: &InterviewArgs, env: &CliEnv, err: &mut impl Write) -> Result<Strin
     if source.config.get("transcriptLayout").is_some() {
         claude::interview(&state, user, &source, question)
     } else {
-        acp::interview(&state, user, &source, question)
+        acp::interview(&state, user, &source, question).map(|recollection| Answer {
+            recollection,
+            usd: None,
+        })
     }
 }
 
@@ -149,12 +168,8 @@ pub(super) fn run<O: Write, E: Write>(
         Err(message) => return streams.failed(&format!("INTERVIEW_REFUSED: {message}")),
     };
     match args.format() {
-        Format::Json => writeln!(
-            streams.out,
-            "{}",
-            json!({"seat": args.seat, "work": args.work, "recollection": result})
-        )?,
-        Format::Text => writeln!(streams.out, "{result}")?,
+        Format::Json => writeln!(streams.out, "{}", result.json(args))?,
+        Format::Text => writeln!(streams.out, "{}", result.recollection)?,
     }
     Ok(ExitCode::SUCCESS)
 }
