@@ -1,9 +1,12 @@
 #[cfg(target_os = "linux")]
 use super::FileIdentity;
 use super::FilesError;
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, open, statat};
+use rustix::io::Errno;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirEntry, Metadata, ReadDir};
+use std::fs::{self, Metadata};
 use std::io::{self, ErrorKind};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -90,7 +93,12 @@ pub(super) enum CursorItem {
 pub(super) struct DirCursor {
     abs: PathBuf,
     rel: PathBuf,
-    entries: Option<ReadDir>,
+    entries: Option<Dir>,
+}
+
+fn open_entries(path: &Path) -> Result<Dir, Errno> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    Dir::new(open(path, flags, Mode::empty())?)
 }
 
 impl DirCursor {
@@ -109,7 +117,7 @@ impl DirCursor {
         rel: PathBuf,
         allow_denied: &impl Fn(&Path) -> bool,
     ) -> Result<OpenCursor, FilesError> {
-        match fs::read_dir(read_path) {
+        match open_entries(read_path).map_err(io::Error::from) {
             Ok(entries) => Ok(OpenCursor::Ready(Self {
                 abs,
                 rel,
@@ -140,14 +148,24 @@ impl DirCursor {
         let Some(entries) = self.entries.as_mut() else {
             return Ok(None);
         };
-        let Some(next) = entries.next() else {
+        let Some(next) = entries.find(|item| {
+            !matches!(item, Ok(entry) if matches!(entry.file_name().to_bytes(), b"." | b".."))
+        }) else {
             self.entries = None;
             return Ok(None);
         };
         match next {
-            Ok(entry) => self.classify_entry(&entry, allow_denied).map(Some),
+            Ok(entry) => {
+                let name = entry.file_name();
+                let meta = entries
+                    .fd()
+                    .and_then(|fd| statat(fd, name, AtFlags::SYMLINK_NOFOLLOW));
+                self.classify_entry(OsStr::from_bytes(name.to_bytes()), meta, allow_denied)
+                    .map(Some)
+            }
             Err(err) => {
                 self.entries = None;
+                let err = io::Error::from(err);
                 classify_denial(
                     &DenialContext {
                         op: CursorOp::ReadEntry,
@@ -168,11 +186,11 @@ impl DirCursor {
 
     fn classify_entry(
         &self,
-        entry: &DirEntry,
+        name: &OsStr,
+        metadata: Result<Stat, Errno>,
         allow_denied: &impl Fn(&Path) -> bool,
     ) -> Result<CursorItem, FilesError> {
-        let name = entry.file_name();
-        let meta = match entry.metadata() {
+        let meta = match metadata.map_err(io::Error::from) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(CursorItem::Disappeared),
             Err(err) => {
@@ -180,7 +198,7 @@ impl DirCursor {
                     &DenialContext {
                         op: CursorOp::EntryMetadata,
                         parent_rel: &self.rel,
-                        component: Some(&name),
+                        component: Some(name),
                         kind: err.kind(),
                     },
                     || is_searchable_dir(&self.abs),
@@ -192,21 +210,23 @@ impl DirCursor {
                 );
             }
         };
-        if meta.file_type().is_symlink() {
+        let kind = FileType::from_raw_mode(meta.st_mode);
+        if kind == FileType::Symlink {
             return Ok(CursorItem::SkippedSymlink);
         }
-        if meta.is_dir() {
-            let rel = self.rel.join(&name);
+        if kind == FileType::Directory {
             return Ok(CursorItem::Dir {
-                abs: self.abs.join(&name),
-                rel,
+                abs: self.abs.join(name),
+                rel: self.rel.join(name),
                 #[cfg(target_os = "linux")]
-                name,
+                name: name.to_os_string(),
                 #[cfg(target_os = "linux")]
-                identity: FileIdentity::of(&meta),
+                identity: FileIdentity::from_dev_ino(meta.st_dev, meta.st_ino),
             });
         }
-        Ok(CursorItem::File { len: meta.len() })
+        Ok(CursorItem::File {
+            len: meta.st_size.cast_unsigned(),
+        })
     }
 }
 
@@ -243,3 +263,7 @@ fn io_err(err: &io::Error) -> FilesError {
         message: err.to_string(),
     }
 }
+
+#[cfg(test)]
+#[path = "cursor_test.rs"]
+mod tests;
