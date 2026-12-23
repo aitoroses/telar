@@ -217,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn the_age_does_not_change_json_or_detail() {
+    fn only_the_age_span_differs_between_ages() {
         let near = idle_pair(FOUR_MINUTES, FOUR_MINUTES);
         let far = idle_pair(FOUR_MINUTES, TWO_DAYS_THREE_HOURS);
         let strip = |text: String| {
@@ -225,6 +225,66 @@ mod tests {
                 .replace(" · last step 2d3h ago", "")
         };
         assert_eq!(strip(summary(&near)), strip(summary(&far)));
+    }
+
+    #[test]
+    fn an_idle_destination_in_a_joined_group_keeps_its_age_before_the_separator() {
+        let mut inputs = fixture();
+        let mut running = inputs.instances[0].cases[2].clone();
+        running.case = String::from("c-000008");
+        inputs.instances[0].cases.push(running);
+        wait(&mut inputs, "c-000006", &["c-000005", "c-000008"]);
+        wait(&mut inputs, "c-000007", &["c-000005", "c-000008"]);
+        set_since(&mut inputs, "c-000005", FOUR_MINUTES);
+        let text = summary(&inputs);
+        assert!(
+            text.contains(
+                "2 cases depend on c-000005 (idle) Idle room  open · last step 4m ago + c-000008"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            age_sources(&inputs),
+            [
+                (String::from("/idle/0/ageMs"), String::from("4m")),
+                (String::from("/idle/0/ageMs"), String::from("4m")),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_same_idle_id_in_two_instances_shows_each_instances_age() {
+        let mut inputs = fixture();
+        inputs.multi_instance = true;
+        wait(&mut inputs, "c-000006", &["c-000005"]);
+        wait(&mut inputs, "c-000007", &["c-000006"]);
+        let mut other = inputs.instances[0].clone();
+        other.name = String::from("other");
+        for case in &mut other.cases {
+            case.instance.clone_from(&other.name);
+            if case.case == "c-000005" {
+                case.since_ms =
+                    TimestampMs::new(inputs.now.as_i64().saturating_sub(TWO_DAYS_THREE_HOURS));
+            }
+        }
+        inputs.instances.push(other);
+        set_since(&mut inputs, "c-000005", FOUR_MINUTES);
+        let text = summary(&inputs);
+        assert!(
+            text.contains("other/c-000005 (idle) Idle room  open · last step 2d3h ago"),
+            "{text}"
+        );
+        assert!(
+            text.contains("telar/c-000005 (idle) Idle room  open · last step 4m ago"),
+            "{text}"
+        );
+        assert_eq!(
+            age_sources(&inputs),
+            [
+                (String::from("/idle/0/ageMs"), String::from("2d3h")),
+                (String::from("/idle/1/ageMs"), String::from("4m")),
+            ]
+        );
     }
 
     #[test]
