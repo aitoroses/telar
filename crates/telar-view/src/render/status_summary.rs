@@ -1,4 +1,4 @@
-use super::lib::{Line, Span, Style};
+use super::lib::{Line, Span, Style, duration};
 use super::status::{GROUP_LABEL_WIDTH, push_case_id_spans, sourced, waiting_line};
 use crate::doc::StatusDoc;
 use std::cmp::Reverse;
@@ -154,6 +154,13 @@ fn dependency_line(doc: &StatusDoc, roots: &Roots<'_>, count: usize) -> Line {
                 Style::State,
                 format!("{base}/state"),
             ));
+            line.push(Span::label(" · last step "));
+            line.push(sourced(
+                duration(idle.age_ms),
+                Style::Dim,
+                format!("{base}/ageMs"),
+            ));
+            line.push(Span::label(" ago"));
         }
         if root.section == "yourTurn" {
             line.push(Span::label(&format!(

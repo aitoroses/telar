@@ -132,6 +132,176 @@ mod tests {
         }
     }
 
+    fn set_since(inputs: &mut StatusInputs, id: &str, age_ms: i64) {
+        for case in &mut inputs.instances[0].cases {
+            if case.case == id {
+                case.since_ms = TimestampMs::new(inputs.now.as_i64().saturating_sub(age_ms));
+            }
+        }
+    }
+
+    fn idle_pair(first_age: i64, second_age: i64) -> StatusInputs {
+        let mut inputs = fixture();
+        let mut idle = inputs.instances[0].cases[4].clone();
+        idle.case = String::from("c-000008");
+        inputs.instances[0].cases.push(idle);
+        wait(&mut inputs, "c-000006", &["c-000005"]);
+        wait(&mut inputs, "c-000007", &["c-000006"]);
+        wait(&mut inputs, "c-000010", &["c-000005"]);
+        wait(&mut inputs, "c-000009", &["c-000008"]);
+        set_since(&mut inputs, "c-000005", first_age);
+        set_since(&mut inputs, "c-000008", second_age);
+        inputs
+    }
+
+    fn age_sources(inputs: &StatusInputs) -> Vec<(String, String)> {
+        render::status_summary(&status(inputs), &layout_80(inputs.now))
+            .iter()
+            .flat_map(|line| line.iter())
+            .filter(|span| span.style == render::Style::Dim)
+            .filter_map(|span| {
+                let source = span.source.as_deref()?;
+                (source.starts_with("/idle/") && source.ends_with("/ageMs"))
+                    .then(|| (source.to_owned(), span.text.clone()))
+            })
+            .collect()
+    }
+
+    const FOUR_MINUTES: i64 = 240_000;
+    const TWO_DAYS_THREE_HOURS: i64 = (2 * 24 + 3) * 3_600_000;
+
+    #[test]
+    fn idle_destinations_with_equal_titles_show_their_own_last_step_age() {
+        let recent_first = idle_pair(FOUR_MINUTES, TWO_DAYS_THREE_HOURS);
+        let text = summary(&recent_first);
+        assert!(
+            text.contains("3 cases depend on c-000005 (idle) Idle room  open · last step 4m ago"),
+            "{text}"
+        );
+        assert!(
+            text.contains("1 case depends on c-000008 (idle) Idle room  open · last step 2d3h ago"),
+            "{text}"
+        );
+        assert_eq!(
+            age_sources(&recent_first),
+            [
+                (String::from("/idle/0/ageMs"), String::from("4m")),
+                (String::from("/idle/1/ageMs"), String::from("2d3h")),
+            ]
+        );
+        let swapped = idle_pair(TWO_DAYS_THREE_HOURS, FOUR_MINUTES);
+        assert_eq!(
+            age_sources(&swapped),
+            [
+                (String::from("/idle/0/ageMs"), String::from("2d3h")),
+                (String::from("/idle/1/ageMs"), String::from("4m")),
+            ]
+        );
+        let ages = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter(|line| line.contains("depend"))
+                .map(|line| line.split(" · last step ").collect::<Vec<_>>().join("|"))
+                .collect()
+        };
+        let swapped_text = summary(&swapped);
+        assert_eq!(
+            ages(&text)
+                .iter()
+                .map(|l| l
+                    .replace("4m ago", "\u{1}")
+                    .replace("2d3h ago", "4m ago")
+                    .replace('\u{1}', "2d3h ago"))
+                .collect::<Vec<_>>(),
+            ages(&swapped_text)
+        );
+    }
+
+    #[test]
+    fn only_the_age_span_differs_between_ages() {
+        let near = idle_pair(FOUR_MINUTES, FOUR_MINUTES);
+        let far = idle_pair(FOUR_MINUTES, TWO_DAYS_THREE_HOURS);
+        let strip = |text: String| {
+            text.replace(" · last step 4m ago", "")
+                .replace(" · last step 2d3h ago", "")
+        };
+        assert_eq!(strip(summary(&near)), strip(summary(&far)));
+    }
+
+    #[test]
+    fn an_idle_destination_in_a_joined_group_keeps_its_age_before_the_separator() {
+        let mut inputs = fixture();
+        let mut running = inputs.instances[0].cases[2].clone();
+        running.case = String::from("c-000008");
+        inputs.instances[0].cases.push(running);
+        wait(&mut inputs, "c-000006", &["c-000005", "c-000008"]);
+        wait(&mut inputs, "c-000007", &["c-000005", "c-000008"]);
+        set_since(&mut inputs, "c-000005", FOUR_MINUTES);
+        let text = summary(&inputs);
+        assert!(
+            text.contains(
+                "2 cases depend on c-000005 (idle) Idle room  open · last step 4m ago + c-000008"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            age_sources(&inputs),
+            [
+                (String::from("/idle/0/ageMs"), String::from("4m")),
+                (String::from("/idle/0/ageMs"), String::from("4m")),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_same_idle_id_in_two_instances_shows_each_instances_age() {
+        let mut inputs = fixture();
+        inputs.multi_instance = true;
+        wait(&mut inputs, "c-000006", &["c-000005"]);
+        wait(&mut inputs, "c-000007", &["c-000006"]);
+        let mut other = inputs.instances[0].clone();
+        other.name = String::from("other");
+        for case in &mut other.cases {
+            case.instance.clone_from(&other.name);
+            if case.case == "c-000005" {
+                case.since_ms =
+                    TimestampMs::new(inputs.now.as_i64().saturating_sub(TWO_DAYS_THREE_HOURS));
+            }
+        }
+        inputs.instances.push(other);
+        set_since(&mut inputs, "c-000005", FOUR_MINUTES);
+        let text = summary(&inputs);
+        assert!(
+            text.contains("other/c-000005 (idle) Idle room  open · last step 2d3h ago"),
+            "{text}"
+        );
+        assert!(
+            text.contains("telar/c-000005 (idle) Idle room  open · last step 4m ago"),
+            "{text}"
+        );
+        assert_eq!(
+            age_sources(&inputs),
+            [
+                (String::from("/idle/0/ageMs"), String::from("2d3h")),
+                (String::from("/idle/1/ageMs"), String::from("4m")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_status_without_idle_destinations_shows_no_last_step() {
+        let mut inputs = fixture();
+        wait(&mut inputs, "c-000006", &["c-000003"]);
+        wait(&mut inputs, "c-000007", &["c-000003"]);
+        let text = summary(&inputs);
+        assert!(text.contains("2 cases depend on c-000003"), "{text}");
+        assert!(
+            text.lines()
+                .filter(|line| line.contains("depend"))
+                .all(|line| !line.contains("last step")),
+            "{text}"
+        );
+    }
+
     #[test]
     fn a_waiting_prerequisite_stays_visible_with_its_dependents_counted_once() {
         let mut inputs = fixture();
