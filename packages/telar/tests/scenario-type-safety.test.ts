@@ -67,6 +67,16 @@ const demoInstall = installation({
   roster: { seating: {}, caps: {}, grants: {} },
 });
 
+const dataAssertScenario = (title: string) =>
+  scenario({ id: "demo/data-assert", title: "data assert", spec: demoInstall })
+    .open("$c1", { protocol: work, data: { title: "x" } })
+    .bindSeat("$s1", { binding: "case", role: owner, case: "$c1" })
+    .answer(
+      { case: "$c1", seat: "$s1", payload: { note: "done" } },
+      { id: "finish", expect: { states: { $c1: "done" }, data: { $c1: { title } } } },
+    )
+    .build();
+
 describe("telar/scenario type safety and runtime validation", () => {
   it("accepts telar/spec handles, bind helpers, match operators, withScope, and step ids", () => {
     const built = scenario({
@@ -270,6 +280,19 @@ describe("telar/scenario type safety and runtime validation", () => {
     expect(sc.steps[2]?.input).toEqual({ kind: "runner-report", seat: "$o", report });
     withScratchDir("telar-runner-report-", (dir) => {
       expect(testScenarioWithTelar(dir, JSON.stringify(sc))).toContain("replay ok");
+    });
+  });
+
+  it("enforces expect.data on an answer: the correct title passes and an impossible one fails on data", () => {
+    withScratchDir("telar-data-assert-", (dir) => {
+      const ok = spawnTelarTest(dir, JSON.stringify(dataAssertScenario("x")));
+      expect(ok.status).toBe(0);
+      expect(ok.stdout).toContain("replay ok");
+    });
+    withScratchDir("telar-data-assert-bad-", (dir) => {
+      const bad = spawnTelarTest(dir, JSON.stringify(dataAssertScenario("impossible")));
+      expect(bad.status).not.toBe(0);
+      expect(`${bad.stdout}${bad.stderr}`).toContain("steps[2] data.$c1");
     });
   });
 
