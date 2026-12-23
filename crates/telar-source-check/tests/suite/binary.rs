@@ -202,6 +202,86 @@ libc = "0.2"
             .stdout(contains("stray test binaries: 4"));
     }
 
+    const DIAGNOSTIC: &str = "crates/k/tests/suite/garden_sample.rs: crates/k/tests/suite/main.rs does not declare `mod garden_sample;`, so its tests never run; add it";
+
+    fn suite(name: &str, main: &str, extra: &[(&str, &str)], tracked: &[&str]) -> Scratch {
+        let mut files = vec![
+            ("crates/k/Cargo.toml", STRAY),
+            ("crates/k/tests/suite/main.rs", main),
+        ];
+        files.extend_from_slice(extra);
+        let mut staged = vec!["crates/k/Cargo.toml", "crates/k/tests/suite/main.rs"];
+        staged.extend_from_slice(tracked);
+        repository(name, &files, &staged)
+    }
+
+    #[test]
+    fn an_undeclared_module_is_reported_before_and_after_it_is_added_to_the_index() {
+        let files = [("crates/k/tests/suite/garden_sample.rs", "")];
+        let dir = suite("fresh", "", &files, &[]);
+        let found = |dir: &Path| {
+            let out = check(dir).code(1).get_output().stdout.clone();
+            String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("garden_sample") || line.starts_with("stray"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let fresh = found(&dir);
+        assert_eq!(fresh, [DIAGNOSTIC, "stray test binaries: 1"]);
+        git(&dir, &["add", "crates/k/tests/suite/garden_sample.rs"]);
+        assert_eq!(found(&dir), fresh);
+    }
+
+    #[test]
+    fn a_new_module_that_is_declared_or_ignored_passes_and_stays_out_of_other_rules() {
+        let declared = suite(
+            "declared",
+            "mod garden_sample;\n",
+            &[("crates/k/tests/suite/garden_sample.rs", "// loose\n")],
+            &[],
+        );
+        check(&declared)
+            .code(0)
+            .stdout(contains("files: 1 comments: 0"))
+            .stdout(contains("stray test binaries: 0"));
+        let ignored = suite(
+            "ignored",
+            "",
+            &[
+                (".gitignore", "garden_sample.rs\n"),
+                ("crates/k/tests/suite/garden_sample.rs", ""),
+            ],
+            &[".gitignore"],
+        );
+        check(&ignored)
+            .code(0)
+            .stdout(contains("stray test binaries: 0"));
+    }
+
+    #[test]
+    fn an_untracked_main_does_not_become_a_source_of_declarations() {
+        let dir = repository(
+            "untracked-main",
+            &[
+                ("crates/k/Cargo.toml", STRAY),
+                ("crates/k/tests/suite/main.rs", "mod a;\n"),
+                ("crates/k/tests/suite/a.rs", ""),
+                ("crates/k/tests/other/main.rs", ""),
+                ("crates/k/tests/other/b.rs", ""),
+            ],
+            &[
+                "crates/k/Cargo.toml",
+                "crates/k/tests/suite/main.rs",
+                "crates/k/tests/suite/a.rs",
+            ],
+        );
+        check(&dir)
+            .code(0)
+            .stdout(contains("stray test binaries: 0"));
+    }
+
     const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
     fn sample(name: &str, source: &str) -> Scratch {

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -9,11 +9,13 @@ use std::process::{Command, ExitCode};
     clippy::disallowed_methods,
     reason = "the tracked file list is git's; this tool has no powers layer"
 )]
-fn tracked(root: &Path) -> io::Result<Vec<String>> {
+fn listed(root: &Path, args: &[&str]) -> io::Result<Vec<String>> {
     let listing = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["ls-files", "-z"])
+        .arg("ls-files")
+        .arg("-z")
+        .args(args)
         .output()?;
     if !listing.status.success() {
         return Err(io::Error::other(
@@ -27,6 +29,33 @@ fn tracked(root: &Path) -> io::Result<Vec<String>> {
         .collect();
     names.sort();
     Ok(names)
+}
+
+fn tracked(root: &Path) -> io::Result<Vec<String>> {
+    listed(root, &[])
+}
+
+fn new_test_modules(root: &Path, names: &[String]) -> io::Result<Vec<String>> {
+    let suites: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    let fresh = listed(
+        root,
+        &[
+            "--others",
+            "--exclude-standard",
+            "--",
+            ":(glob)**/tests/**/*.rs",
+        ],
+    )?;
+    Ok(fresh
+        .into_iter()
+        .filter(|name| {
+            !name.ends_with("/main.rs")
+                && Path::new(name)
+                    .ancestors()
+                    .skip(1)
+                    .any(|dir| suites.contains(dir.join("main.rs").to_string_lossy().as_ref()))
+        })
+        .collect())
 }
 
 #[expect(
@@ -131,7 +160,13 @@ fn file_sizes(root: &Path, names: &[String], out: &mut impl Write) -> io::Result
 }
 
 fn binaries(root: &Path, names: &[String], out: &mut impl Write) -> io::Result<usize> {
-    let strays = telar_source_check::stray_test_binaries(names, |name| {
+    let seen: BTreeSet<String> = names
+        .iter()
+        .cloned()
+        .chain(new_test_modules(root, names)?)
+        .collect();
+    let seen: Vec<String> = seen.into_iter().collect();
+    let strays = telar_source_check::stray_test_binaries(&seen, |name| {
         fs::read_to_string(root.join(name)).unwrap_or_default()
     });
     for line in &strays {
