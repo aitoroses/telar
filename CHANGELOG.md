@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.61.1](https://github.com/aitoroses/telar/compare/v6.61.0...v6.61.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **files:** read metadata relative to the directory being enumerated ([#864](https://github.com/aitoroses/telar/issues/864)) ([9393584](https://github.com/aitoroses/telar/commit/9393584ea094f11bb4a81ef1528200e65ca868a6))
+
 ## [6.61.0](https://github.com/aitoroses/telar/compare/v6.60.2...v6.61.0) (2026-12-23)
 
 
