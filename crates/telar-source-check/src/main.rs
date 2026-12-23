@@ -5,57 +5,57 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+type Listing = (Vec<String>, Vec<String>);
+
 #[expect(
     clippy::disallowed_methods,
     reason = "the tracked file list is git's; this tool has no powers layer"
 )]
-fn listed(root: &Path, args: &[&str]) -> io::Result<Vec<String>> {
+fn listed(root: &Path) -> io::Result<Listing> {
     let listing = Command::new("git")
         .arg("-C")
         .arg(root)
-        .arg("ls-files")
-        .arg("-z")
-        .args(args)
+        .args([
+            "ls-files",
+            "-z",
+            "-t",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .output()?;
     if !listing.status.success() {
         return Err(io::Error::other(
             String::from_utf8_lossy(&listing.stderr).trim().to_owned(),
         ));
     }
-    let mut names: Vec<String> = String::from_utf8_lossy(&listing.stdout)
-        .split('\0')
-        .filter(|name| !name.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    names.sort();
-    Ok(names)
+    let text = String::from_utf8_lossy(&listing.stdout);
+    let (mut tracked, mut fresh) = (Vec::new(), Vec::new());
+    for entry in text.split('\0').filter(|entry| !entry.is_empty()) {
+        match entry.split_once(' ') {
+            Some(("?", name)) => fresh.push(name.to_owned()),
+            Some((_, name)) => tracked.push(name.to_owned()),
+            None => {}
+        }
+    }
+    tracked.sort();
+    fresh.sort();
+    Ok((tracked, fresh))
 }
 
-fn tracked(root: &Path) -> io::Result<Vec<String>> {
-    listed(root, &[])
-}
-
-fn new_test_modules(root: &Path, names: &[String]) -> io::Result<Vec<String>> {
+fn new_test_modules(names: &[String], fresh: Vec<String>) -> Vec<String> {
     let suites: BTreeSet<&str> = names.iter().map(String::as_str).collect();
-    let fresh = listed(
-        root,
-        &[
-            "--others",
-            "--exclude-standard",
-            "--",
-            ":(glob)**/tests/**/*.rs",
-        ],
-    )?;
-    Ok(fresh
+    fresh
         .into_iter()
         .filter(|name| {
-            !name.ends_with("/main.rs")
+            Path::new(name).extension().is_some_and(|ext| ext == "rs")
+                && !name.ends_with("/main.rs")
                 && Path::new(name)
                     .ancestors()
                     .skip(1)
                     .any(|dir| suites.contains(dir.join("main.rs").to_string_lossy().as_ref()))
         })
-        .collect())
+        .collect()
 }
 
 #[expect(
@@ -159,11 +159,16 @@ fn file_sizes(root: &Path, names: &[String], out: &mut impl Write) -> io::Result
     Ok(breaks.len())
 }
 
-fn binaries(root: &Path, names: &[String], out: &mut impl Write) -> io::Result<usize> {
+fn binaries(
+    root: &Path,
+    names: &[String],
+    fresh: Vec<String>,
+    out: &mut impl Write,
+) -> io::Result<usize> {
     let seen: BTreeSet<String> = names
         .iter()
         .cloned()
-        .chain(new_test_modules(root, names)?)
+        .chain(new_test_modules(names, fresh))
         .collect();
     let seen: Vec<String> = seen.into_iter().collect();
     let strays = telar_source_check::stray_test_binaries(&seen, |name| {
@@ -177,7 +182,7 @@ fn binaries(root: &Path, names: &[String], out: &mut impl Write) -> io::Result<u
 }
 
 fn check(root: &Path, out: &mut impl Write) -> io::Result<usize> {
-    let names = tracked(root)?;
+    let (names, fresh) = listed(root)?;
     let files: Vec<PathBuf> = names
         .iter()
         .map(|name| root.join(name))
@@ -217,7 +222,7 @@ fn check(root: &Path, out: &mut impl Write) -> io::Result<usize> {
     writeln!(out, "temp dirs: {strays}")?;
     Ok(total
         .saturating_add(strays)
-        .saturating_add(binaries(root, &names, out)?)
+        .saturating_add(binaries(root, &names, fresh, out)?)
         .saturating_add(dependencies(root, &names, out)?)
         .saturating_add(file_sizes(root, &names, out)?))
 }
