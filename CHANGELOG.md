@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.61.0](https://github.com/aitoroses/telar/compare/v6.60.2...v6.61.0) (2026-12-23)
+
+
+### Features
+
+* **cli:** show the idle destination's last-step age in grouped dependency lines ([#862](https://github.com/aitoroses/telar/issues/862)) ([c34a1e2](https://github.com/aitoroses/telar/commit/c34a1e21834199c1d07a65cd7144b68478ab7e87))
+
 ## [6.60.2](https://github.com/aitoroses/telar/compare/v6.60.1...v6.60.2) (2026-12-23)
 
 
