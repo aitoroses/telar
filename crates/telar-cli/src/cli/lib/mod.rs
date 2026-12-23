@@ -172,6 +172,8 @@ mod typescript;
 mod upgrade;
 mod wait_withdraw;
 mod watch;
+#[cfg(test)]
+mod watch_idle_age_test;
 mod your_turn;
 
 use self::args::{Cli, CompletionShell, Format, Verb};
