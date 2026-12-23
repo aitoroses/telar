@@ -2,7 +2,7 @@ use super::super::acp_client::{PreparedTurn, turn_work_id};
 use super::super::conversation_admit::{ApprovedSubmit, RequestDecision, inspect_locked};
 use super::super::conversation_auth::nonce_hex;
 use super::super::conversation_echo::capture_witness;
-use super::super::conversation_requests::{ConversationRequests, Reason, bounded};
+use super::super::conversation_requests::{ConversationRequests, Reason, SubmitLink, bounded};
 use super::super::seat_hold::{mark_working_unless_held, with_trail};
 use super::super::seat_state::guard_seat;
 use super::super::turn_completion::load as load_completion;
@@ -26,7 +26,7 @@ pub(super) type Attempts = (BTreeSet<String>, Option<(String, String)>);
 type RoutedProfiles<'a> = Vec<(usize, &'a ProfileConfig)>;
 type PreparedPlan = Option<(Option<String>, Result<PreparedTurn, String>)>;
 type ClaimedSubmit = Option<(SubmitMeta, Option<TurnRecord>)>;
-type SubmitIds = Option<(String, String)>;
+type SubmitIds = Option<SubmitLink>;
 type WakeFailMeta<'a> = (Option<&'a TurnRecord>, Option<&'a str>, &'a str);
 
 pub(super) struct WakePlan<'a> {
@@ -424,6 +424,7 @@ fn dispatch_wake_turn(
             digest: plan.digest.to_owned(),
             rec: Box::new(rec),
         },
+        attempt: String::new(),
     };
     launch_runtime_turn(
         ctx,
@@ -444,7 +445,13 @@ fn dispatch_submit_turn(
     };
     let expected = submit.session.clone();
     let sref = launch.3.clone();
-    let worker = make_worker(ctx, profile, state, guard, Some(expected));
+    let dispatch = (
+        submit.binding.clone(),
+        submit.request_id.clone(),
+        submit.link.clone(),
+    );
+    let mut worker = make_worker(ctx, profile, state, guard, Some(expected));
+    worker.dispatch = Some(dispatch);
     let meta = TurnMeta {
         seat: ctx.seat.clone(),
         profile: profile.clone(),
@@ -456,6 +463,7 @@ fn dispatch_submit_turn(
         woken: Vec::new(),
         lease: state.lease.clone(),
         origin: TurnOrigin::Submit(Box::new(submit)),
+        attempt: String::new(),
     };
     launch_submit_worker(ctx, state, (meta, worker, launch))
 }
@@ -475,6 +483,7 @@ fn make_worker(
         live: ctx.config.seating.is_live(&ctx.seat.role),
         guard: Some(guard),
         expected_session,
+        dispatch: None,
     }
 }
 
@@ -513,6 +522,7 @@ fn launch_submit_worker(
             binding: s.binding.clone(),
             request_id: s.request_id.clone(),
             launch: s.launch.clone(),
+            link: s.link.clone(),
             session: s.session.clone(),
             witness: s.witness.clone(),
             interrupted_wake: s.interrupted_wake,
@@ -673,7 +683,9 @@ fn canonical_submit_ids(
         )?;
         return Ok(None);
     }
-    Ok(Some((launch_id, work_id)))
+    let profile = fresh.profile.key();
+    let link = SubmitLink::new((&launch_id, &work_id, next), (&profile, &fresh.session));
+    Ok(Some(link))
 }
 
 fn claim_submit_locked(
@@ -703,15 +715,14 @@ fn claim_submit_locked(
     {
         return Ok(None);
     }
-    let Some((launch_id, work_id)) = canonical_submit_ids(home, tr, &fresh, (seat, tb), notes)?
-    else {
+    let Some(link) = canonical_submit_ids(home, tr, &fresh, (seat, tb), notes)? else {
         return Ok(None);
     };
     let witness = capture_witness((config, home, tr), seat, (&fresh.profile, &fresh.session));
     hit_seam(seat, "claim")?;
     let Some(claim) = ConversationRequests::for_home(home).claim_pending(
         &fresh.candidate,
-        (&launch_id, &work_id),
+        link,
         witness.clone(),
     )?
     else {
@@ -725,6 +736,7 @@ fn claim_submit_locked(
             binding: fresh.candidate.binding,
             request_id: fresh.candidate.id,
             launch: claim.launch,
+            link: claim.link,
             session: fresh.session,
             witness,
             interrupted_wake,

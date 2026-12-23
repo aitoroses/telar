@@ -65,6 +65,10 @@ mod settle {
         launch_turn_two(t, None)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the fixture builds one full staged launch"
+    )]
     fn launch_turn_two(t: Team, grant: Option<&Value>) -> Launched {
         let turn_file = state_file(&t, "turns", SEAT);
         let prior: TurnRecord = serde_json::from_value(read_json(&turn_file)).unwrap();
@@ -101,6 +105,7 @@ mod settle {
             prior: Some(prior),
             woken: Some(woken),
             submit: None,
+            interrupt: None,
         };
         let ready = Ready {
             launch,

@@ -2,8 +2,9 @@
 use super::acp_client::run_acp_turn as drive_runtime_turn;
 use super::acp_client::{AcpRunOut, AcpTurnHooks, OpenAdapter};
 use super::config::{ProfileConfig, SeatingConfig};
-use super::conversation_auth::Binding;
+use super::conversation_auth::{Binding, nonce_hex};
 use super::conversation_echo::EchoWitness;
+use super::conversation_requests::{ConversationRequests, SubmitLink};
 #[cfg(test)]
 use super::crash_seam_test::crash_seam::drive_with_crash_plan as drive_runtime_turn;
 use super::home::InstallationHome;
@@ -52,12 +53,14 @@ pub(super) struct WorkerTurn {
     pub live: bool,
     pub guard: Option<TurnGuard>,
     pub expected_session: Option<String>,
+    pub dispatch: Option<(Binding, String, SubmitLink)>,
 }
 
 pub(super) struct SubmitMeta {
     pub binding: Binding,
     pub request_id: String,
     pub launch: String,
+    pub link: SubmitLink,
     pub session: String,
     pub witness: Option<EchoWitness>,
     pub interrupted_wake: bool,
@@ -82,6 +85,7 @@ pub(super) struct TurnMeta {
     pub woken: Vec<CaseId>,
     pub lease: Option<ActiveLease>,
     pub origin: TurnOrigin,
+    pub attempt: String,
 }
 
 pub(super) struct WorkerDone {
@@ -96,6 +100,7 @@ pub(super) struct WorkerDone {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CancelReason {
+    Interrupt,
     Ask,
     SeatEnded,
     Attach,
@@ -191,8 +196,11 @@ impl IdleAdapter {
     }
 }
 
+pub(super) type AttemptOwner = (String, Option<String>);
+
 struct InFlight {
-    attempt: u64,
+    attempt: String,
+    eligible: Arc<Mutex<bool>>,
     job: Job,
     cancel: Cancel,
     group: Arc<OnceLock<LiveGroup>>,
@@ -260,7 +268,6 @@ pub(super) struct TurnPool {
     new_turns: NewTurns,
     mode: HostMode,
     time: Arc<dyn Monotonic>,
-    launches: u64,
 }
 
 impl Default for TurnPool {
@@ -278,7 +285,6 @@ impl Default for TurnPool {
             new_turns: NewTurns::Start,
             mode: HostMode::Loop,
             time: Arc::new(Stopwatch::start()),
-            launches: 0,
         }
     }
 }
@@ -304,13 +310,14 @@ impl TurnPool {
 
     fn launch(
         &mut self,
-        job: Job,
+        mut job: Job,
         turn: WorkerTurn,
         (pv, req, deadline, sref, prompt): TurnLaunch,
     ) -> Result<(), String> {
         let open = self.take_idle(&turn.seat, &pv, turn.expected_session.as_deref());
         let (cancel, group) = (Arc::new(OnceLock::new()), Arc::new(OnceLock::new()));
         let abandoned = Arc::new(AtomicBool::new(false));
+        let (attempt, eligible) = issue_attempt(&mut job);
         let (seat, done) = (turn.seat.clone(), self.done_tx.clone());
         let finish_notify = Arc::clone(&self.finish_notify);
         let mut hooks = WorkerHooks {
@@ -324,6 +331,7 @@ impl TurnPool {
             refused: None,
             prompt_dispatched: false,
             deferred_exit: None,
+            eligible: Arc::clone(&eligible),
         };
         let handle = thread::Builder::new()
             .name(format!("telar-turn-{seat}"))
@@ -342,9 +350,9 @@ impl TurnPool {
                 finished
             })
             .map_err(|e| format!("HOST_ERROR: cannot start the turn of {seat}: {e}"))?;
-        self.launches = self.launches.wrapping_add(1);
         let entry = InFlight {
-            attempt: self.launches,
+            attempt,
+            eligible,
             job,
             cancel,
             group,
@@ -537,11 +545,57 @@ impl TurnPool {
             .collect()
     }
 
-    pub(super) fn attempts(&self) -> Vec<(String, u64)> {
+    pub(super) fn attempts(&self) -> Vec<(String, String)> {
         let turn = |(s, t): (&String, &InFlight)| {
-            matches!(t.job, Job::Turn(_)).then(|| (s.clone(), t.attempt))
+            (matches!(t.job, Job::Turn(_)) && !t.attempt.is_empty())
+                .then(|| (s.clone(), t.attempt.clone()))
         };
         self.turns.iter().filter_map(turn).collect()
+    }
+
+    pub(super) fn attempt_owner(&self, seat: &str, attempt: &str) -> Option<AttemptOwner> {
+        let t = self.turns.get(seat)?;
+        let Job::Turn(meta) = &t.job else {
+            return None;
+        };
+        if attempt.is_empty() || t.attempt != attempt {
+            return None;
+        }
+        let session = match &meta.origin {
+            TurnOrigin::Submit(s) => Some(s.session.clone()),
+            TurnOrigin::Wake { .. } => meta.sref.clone(),
+        };
+        Some((meta.profile.key(), session))
+    }
+
+    pub(super) fn attempt_live(&self, seat: &str, attempt: &str) -> bool {
+        self.turns.get(seat).is_some_and(|t| {
+            matches!(t.job, Job::Turn(_))
+                && !t.deadline.is_expired()
+                && !attempt.is_empty()
+                && t.attempt == attempt
+                && t.cancel.get().is_none()
+                && *t.eligible.lock().unwrap_or_else(PoisonError::into_inner)
+        })
+    }
+
+    pub(super) fn interrupt_if_current(&self, seat: &str, attempt: &str) -> bool {
+        let Some(t) = self.turns.get(seat) else {
+            return false;
+        };
+        if !matches!(t.job, Job::Turn(_))
+            || attempt.is_empty()
+            || t.attempt != attempt
+            || t.deadline.is_expired()
+        {
+            return false;
+        }
+        let cancellation = Cancellation {
+            reason: CancelReason::Interrupt,
+            grace_ends_at: self.time.elapsed().saturating_add(CANCEL_GRACE),
+        };
+        *t.eligible.lock().unwrap_or_else(PoisonError::into_inner)
+            && t.cancel.set(cancellation).is_ok()
     }
 
     pub(super) fn leases_mut(&mut self) -> impl Iterator<Item = (&str, &mut ActiveLease)> {
@@ -646,6 +700,14 @@ fn open_failure(done: &WorkerDone) -> String {
     format!("LIVE_REOPEN_FAILED: {reason}")
 }
 
+fn issue_attempt(job: &mut Job) -> (String, Arc<Mutex<bool>>) {
+    let attempt = nonce_hex().unwrap_or_default();
+    if let Job::Turn(meta) = job {
+        meta.attempt.clone_from(&attempt);
+    }
+    (attempt, Arc::new(Mutex::new(false)))
+}
+
 struct WorkerHooks {
     turn: WorkerTurn,
     cancel: Cancel,
@@ -657,6 +719,7 @@ struct WorkerHooks {
     refused: Option<String>,
     prompt_dispatched: bool,
     deferred_exit: Option<u32>,
+    eligible: Arc<Mutex<bool>>,
 }
 
 impl WorkerHooks {
@@ -766,8 +829,21 @@ impl AcpTurnHooks for WorkerHooks {
         self.turn.expected_session.as_deref()
     }
 
-    fn on_prompt_dispatch(&mut self) {
+    fn on_prompt_dispatch(&mut self) -> Result<(), String> {
+        if let Some((binding, id, link)) = &self.turn.dispatch {
+            let journal = ConversationRequests::for_home(&self.turn.home);
+            if let Err(e) = journal.publish_dispatch((binding, id, link)) {
+                self.refused = Some(e.clone());
+                return Err(e);
+            }
+        }
         self.prompt_dispatched = true;
+        *self.eligible.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        Ok(())
+    }
+
+    fn on_prompt_end(&mut self) {
+        *self.eligible.lock().unwrap_or_else(PoisonError::into_inner) = false;
     }
 
     fn cancel_requested(&self) -> bool {
