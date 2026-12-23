@@ -188,6 +188,26 @@ describe("telar/scenario type safety and runtime validation", () => {
           expect: { trail: { contains: [{ kind: "step-taken", case: "$missing" }] } },
         },
       );
+      base.answer(
+        { case: "$c1", seat: "$s1", payload: {} },
+        {
+          expect: {
+            states: { $c1: "done" },
+            // @ts-expect-error caseData is only valid under views.$seat
+            caseData: { $c1: { title: "x" } },
+          },
+        },
+      );
+      base.answer(
+        { case: "$c1", seat: "$s1", payload: {} },
+        {
+          expect: {
+            states: { $c1: "done" },
+            // @ts-expect-error unknown top-level expect key
+            nope: true,
+          },
+        },
+      );
     };
     expect(typeof compileTimeNegatives).toBe("function");
   });

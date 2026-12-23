@@ -358,7 +358,7 @@ Full step expectation shape checking `result`, `states`, `phases`, `data`, `debt
 ```ts
 import type { EmptyBindings, ExactStepExpect } from "telar/scenario"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Good = { readonly states: { readonly $c: "open" } }; export const check: Eq<ExactStepExpect<{ $c: "w" }, EmptyBindings, Good>, Good & { readonly states: { readonly $c: "open" } }> = true;
 ```
-Type-level constraint rejecting undeclared `$alias` keys and embedded `$alias` values inside a [`StepExpect`](#stepexpect); see [Scenario](../learn/05-versions-and-queries.md#scenario).
+Type-level constraint rejecting undeclared `$alias` keys, embedded `$alias` values and unknown top-level keys inside a [`StepExpect`](#stepexpect) (for example `caseData`, which belongs under [`ViewExpect`](#viewexpect) `views.$seat`, not `data`). The check is static: untyped JS, `any` and widened keys are not detected; see [Scenario](../learn/05-versions-and-queries.md#scenario).
 
 ## Template parameter types
 

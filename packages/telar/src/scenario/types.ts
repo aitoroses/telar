@@ -378,7 +378,9 @@ export type ExactStepExpect<
           ? ExactViews<E[K], keyof C & string, keyof S & string>
           : K extends "trail" | "world"
             ? CheckEmbeddedAlias<E[K], AllAliases<C, S, M>>
-            : E[K];
+            : K extends keyof StepExpect<C, S, M>
+              ? E[K]
+              : never;
 };
 
 export interface OpenInput<C extends StrRec = StrRec, P extends string = string> {
