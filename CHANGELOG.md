@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.60.1](https://github.com/aitoroses/telar/compare/v6.60.0...v6.60.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **scenario:** reject unknown top-level expect keys at compile time ([#856](https://github.com/aitoroses/telar/issues/856)) ([ab9c2b3](https://github.com/aitoroses/telar/commit/ab9c2b3cd2e88810020f61906a39939388de0f3c))
+
 ## [6.60.0](https://github.com/aitoroses/telar/compare/v6.59.4...v6.60.0) (2026-12-22)
 
 
