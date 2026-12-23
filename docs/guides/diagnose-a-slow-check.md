@@ -142,6 +142,23 @@ cargo test --locked --release -p telar-cli --target "$target" --test suite \
   test_cli::tests::streaming_pack_above_quickjs_limit_passes_telar_test -- --exact
 ```
 
+### When status slows down with deeper directories
+
+Measure the published target. With Rust 1.100.0 on Linux, `DirEntry::metadata`
+resolves a full path on musl and uses the open directory on GNU. A local
+GNU build can hide the cost of resolving the same parent for every file.
+Telar's [directory cursor](../../crates/telar-powers/src/files/lib/cursor.rs)
+uses the enumeration handle for each metadata lookup and skips symbolic
+links. The [rename test](../../crates/telar-powers/src/files/lib/cursor_test.rs)
+checks that the metadata still belongs to the directory being read.
+
+To isolate the cost, move the same tree of empty files between a shallow
+and a deep directory in an isolated installation. Give both parent paths
+the same byte length and keep both directories in place. Alternate the order
+of `telar status --all --json` runs. Compare the change in elapsed time
+with repeated runs of the same binary. Check the disk totals and the rest of
+the output, allowing only the clock and ages to vary.
+
 ## Complete result
 
 Include the selected plan, commits, exact command, cache state, worker limits,
