@@ -214,6 +214,9 @@ limit is 100 seconds. Claude requests one Sonnet turn with a USD 1 client
 budget. ACP uses the isolated client's model selection and has no dollar cap.
 
 Text output is the answer. JSON returns `seat`, `work` and `recollection`.
+When Claude Code reports a nonnegative estimate for this call, JSON also
+includes `usd`. A missing value means unknown, including for ACP clients.
+Keep that distinction when adding the interview to an analysis subtotal.
 Verify the answer against independent evidence before recording a redacted
 summary. Telar writes no question, answer or work charge to the trail.
 Keep questions within 4,096 bytes and histories within 64 MiB.
@@ -237,6 +240,8 @@ a provider that updates a remote session by ID. Work environment settings
 are omitted. Codex and Antigravity use read-only native login mounts.
 
 On `INTERVIEW_REFUSED`, check the seat, source, login and isolation support.
+Claude Code can report a budget or turn limit, an authentication failure
+or a rate limit. An unsuccessful exit alone does not establish a cause.
 If unavailable, use recorded evidence and document the gap. A failed
 client may have incurred a charge. Telar discards the working copy on
 failure. Private histories stay under
