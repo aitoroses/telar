@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.60.2](https://github.com/aitoroses/telar/compare/v6.60.1...v6.60.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cli:** keep known interview costs and distinguish client refusals ([0ac1495](https://github.com/aitoroses/telar/commit/0ac14950f9d1ec3bf83792c69c58e665ce971162))
+* **cli:** keep known interview costs and distinguish client refusals ([d8b044a](https://github.com/aitoroses/telar/commit/d8b044a2c8b0b17e6dc628e07d2f4f95361634db))
+
 ## [6.60.1](https://github.com/aitoroses/telar/compare/v6.60.0...v6.60.1) (2026-12-23)
 
 
