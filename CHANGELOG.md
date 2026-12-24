@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.62.0](https://github.com/aitoroses/telar/compare/v6.61.2...v6.62.0) (2026-12-24)
+
+
+### Features
+
+* **core:** return a child result to the seat that asked ([#871](https://github.com/aitoroses/telar/issues/871)) ([825ae97](https://github.com/aitoroses/telar/commit/825ae97a3fbcf64885f0751e3e5fe7336b6dcfc7))
+
 ## [6.61.2](https://github.com/aitoroses/telar/compare/v6.61.1...v6.61.2) (2026-12-24)
 
 
