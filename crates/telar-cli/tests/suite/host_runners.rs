@@ -202,7 +202,9 @@ pub(crate) mod tests {
 
     #[test]
     fn runner_fixture_matches_init() {
-        support::assert_acme_init(INST);
+        for module in [INST, TIMEOUT_INST, BACKOFF_INST] {
+            support::assert_acme_init(module);
+        }
     }
 
     pub(crate) fn init(world: &World, body: &str, cast: &str) {
@@ -1572,11 +1574,7 @@ pub(crate) mod tests {
             spawned.display()
         );
         write_exec(&w.bin.join("sleep-probe"), &probe);
-        fs::write(w.dir.join("installation.ts"), TIMEOUT_INST).unwrap();
-        w.telar()
-            .args(["init", "./installation.ts"])
-            .assert()
-            .code(0);
+        support::install_local_acme(&w, TIMEOUT_INST);
         let cfg = format!(
             "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"work\", data: {{ title: \"Timeout\" }} }}], seating: {{ runner: \"acme/runner/slow/1\", {seating_extra}options: {options}, roles: {{ worker: {{ manual: false }} }} }} }} as never);\n"
         );
@@ -1937,14 +1935,18 @@ pub(crate) mod tests {
         "  }) });\nexport const { declare, call } = acme;\n",
     );
 
-    fn init_backoff_world_with(tag: &str, poll_ms: u64, extra: &str) -> World {
-        let w = World::new(tag);
-        let bin = write_backoff_agent(&w);
+    fn init_backoff_installation(w: &World) {
         fs::write(w.dir.join("installation.ts"), BACKOFF_INST).unwrap();
         w.telar()
             .args(["init", "./installation.ts"])
             .assert()
             .code(0);
+    }
+
+    fn backoff_world_with(tag: &str, poll_ms: u64, extra: &str, install: fn(&World)) -> World {
+        let w = World::new(tag);
+        let bin = write_backoff_agent(&w);
+        install(&w);
         let bin_str = serde_json::to_string(&bin.to_string_lossy().into_owned()).unwrap();
         let cfg = format!(
             "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{ name: \"acme\", pollIntervalMs: {poll_ms}, {extra}grants: {{ acme: {{ process: [{{ executable: {bin_str}, argsPrefix: [] }}] }} }}, initialCases: [{{ kind: \"open\", protocol: \"work\", data: {{ title: \"Unreachable\" }} }}], sources: {{ more: {{ source: \"acme/source/more/1\", options: {{ bin: {bin_str} }}, opens: {{ protocol: \"work\", data: {{}} }} }} }}, seating: {{ runner: \"acme/runner/fake/1\", options: {{ bin: {bin_str} }}, roles: {{ worker: {{ manual: false }}, user: {{ manual: true }} }} }} }} as never);\n"
@@ -1955,7 +1957,21 @@ pub(crate) mod tests {
     }
 
     fn init_backoff_world(tag: &str, poll_ms: u64) -> World {
-        init_backoff_world_with(tag, poll_ms, "")
+        backoff_world_with(tag, poll_ms, "", init_backoff_installation)
+    }
+
+    fn local_backoff_world_with(tag: &str, poll_ms: u64, extra: &str) -> World {
+        backoff_world_with(tag, poll_ms, extra, |w| {
+            support::install_local_acme(w, BACKOFF_INST);
+        })
+    }
+
+    fn local_backoff_world(tag: &str, poll_ms: u64) -> World {
+        local_backoff_world_with(tag, poll_ms, "")
+    }
+
+    fn local_bound_backoff_world(tag: &str) -> World {
+        local_backoff_world_with(tag, 5_000, "bindings: { worker: { by: \"all\" } }, ")
     }
 
     pub(crate) fn runner_errors_json(w: &World) -> Value {
@@ -2272,7 +2288,7 @@ pub(crate) mod tests {
 
     #[test]
     fn ended_seat_with_unreachable_poll_and_end_backs_off_and_fails_status_check() {
-        let w = init_backoff_world("ended-seat-poll-and-end-fail", 5_000);
+        let w = local_backoff_world("ended-seat-poll-and-end-fail", 5_000);
         let t0 = real_now_ms();
         let mut clock = ManualClock::new(TimestampMs::new(t0));
         assert_eq!(host_pass_at(&w, &mut clock, t0), "");
@@ -2314,11 +2330,7 @@ pub(crate) mod tests {
 
     #[test]
     fn idle_persistent_seat_delivers_runner_notice_once_case_opens() {
-        let w = init_backoff_world_with(
-            "idle-persistent-seat-notice",
-            5_000,
-            "bindings: { worker: { by: \"all\" } }, ",
-        );
+        let w = local_bound_backoff_world("idle-persistent-seat-notice");
         let t0 = 1_796_800_000_000_i64;
         let mut clock = ManualClock::new(TimestampMs::new(t0));
         assert_eq!(host_pass_at(&w, &mut clock, t0), "");
@@ -2355,11 +2367,7 @@ pub(crate) mod tests {
 
     #[test]
     fn wake_outage_across_digest_change_emits_one_stuck_notice() {
-        let w = init_backoff_world_with(
-            "wake-outage-digest-change",
-            5_000,
-            "bindings: { worker: { by: \"all\" } }, ",
-        );
+        let w = local_bound_backoff_world("wake-outage-digest-change");
         let t0 = 1_796_800_000_000_i64;
         let mut clock = ManualClock::new(TimestampMs::new(t0));
         fs::write(&w.fail, "wake-new:s-000001\n").unwrap();
@@ -2393,11 +2401,7 @@ pub(crate) mod tests {
 
     #[test]
     fn followup_wake_failure_clears_on_working_poll_and_due_recovery() {
-        let w = init_backoff_world_with(
-            "followup-wake-recovery",
-            5_000,
-            "bindings: { worker: { by: \"all\" } }, ",
-        );
+        let w = local_bound_backoff_world("followup-wake-recovery");
         let t0 = real_now_ms();
         let mut clock = ManualClock::new(TimestampMs::new(t0));
         assert_eq!(host_pass_at(&w, &mut clock, t0), "");
@@ -2441,11 +2445,7 @@ pub(crate) mod tests {
 
     #[test]
     fn followup_wake_failure_clears_on_idle_poll_when_work_clears() {
-        let w = init_backoff_world_with(
-            "followup-wake-idle-poll-clears",
-            5_000,
-            "bindings: { worker: { by: \"all\" } }, ",
-        );
+        let w = local_bound_backoff_world("followup-wake-idle-poll-clears");
         let t0 = real_now_ms();
         let mut clock = ManualClock::new(TimestampMs::new(t0));
         assert_eq!(host_pass_at(&w, &mut clock, t0), "");
@@ -2472,7 +2472,7 @@ pub(crate) mod tests {
 
     #[test]
     fn initial_wake_opaque_uuid_never_leaks_into_status() {
-        let w = init_backoff_world("initial-wake-opaque-uuid", 5_000);
+        let w = local_backoff_world("initial-wake-opaque-uuid", 5_000);
         let t0 = real_now_ms();
         let mut clock = ManualClock::new(TimestampMs::new(t0));
         let uuid = "9ac6b9b1-f1a2-4411-8024-b33de666ef54";
@@ -2526,7 +2526,7 @@ pub(crate) mod tests {
 
     #[test]
     fn changed_wake_error_restarts_streak_and_logs_once() {
-        let w = init_backoff_world("changed-wake-error-streak", 5_000);
+        let w = local_backoff_world("changed-wake-error-streak", 5_000);
         let t0 = real_now_ms();
         let mut clock = ManualClock::new(TimestampMs::new(t0));
         fs::write(&w.fail, "wake-new:s-000001=error alpha\n").unwrap();
@@ -2738,7 +2738,7 @@ pub(crate) mod tests {
 
     #[test]
     fn transient_http_503_initial_wake_recovers_with_backoff_and_no_empty_thread() {
-        let w = init_backoff_world("http-503-initial-wake-recovery", 5_000);
+        let w = local_backoff_world("http-503-initial-wake-recovery", 5_000);
         let t0 = real_now_ms();
         let mut clock = ManualClock::new(TimestampMs::new(t0));
         fs::write(&w.fail, HTTP_503_INITIAL_FAIL).unwrap();
@@ -2776,7 +2776,7 @@ pub(crate) mod tests {
     }
 
     fn seed_preexisting_empty_thread_stuck(tag: &str, t0: i64) -> (World, ManualClock) {
-        let w = init_backoff_world(tag, 5_000);
+        let w = local_backoff_world(tag, 5_000);
         let mut clock = ManualClock::new(TimestampMs::new(t0));
         fs::write(&w.fail, HTTP_503_INITIAL_FAIL).unwrap();
         assert!(host_pass_at(&w, &mut clock, t0).contains("HTTP 503"));
@@ -2841,7 +2841,7 @@ pub(crate) mod tests {
     }
 
     fn seed_followup_http_503_stuck(tag: &str, t0: i64) -> (World, ManualClock) {
-        let w = init_backoff_world_with(tag, 5_000, "bindings: { worker: { by: \"all\" } }, ");
+        let w = local_bound_backoff_world(tag);
         let mut clock = ManualClock::new(TimestampMs::new(t0));
         assert_eq!(host_pass_at(&w, &mut clock, t0), "");
         fs::write(&w.mode, "idle").unwrap();
@@ -2869,7 +2869,7 @@ pub(crate) mod tests {
 
     #[test]
     fn interrupted_stuck_notice_delivery_emits_one_notice_on_later_retry() {
-        let w = init_backoff_world("interrupted-notice-delivery", 5_000);
+        let w = local_backoff_world("interrupted-notice-delivery", 5_000);
         let t0 = real_now_ms();
         let mut clock = ManualClock::new(TimestampMs::new(t0));
         fs::write(&w.fail, HTTP_503_INITIAL_FAIL).unwrap();
@@ -2909,7 +2909,7 @@ pub(crate) mod tests {
 
     #[test]
     fn interrupted_after_notice_commit_emits_no_second_notice_on_retry() {
-        let w = init_backoff_world("interrupted-after-commit", 5_000);
+        let w = local_backoff_world("interrupted-after-commit", 5_000);
         let t0 = real_now_ms();
         let mut clock = ManualClock::new(TimestampMs::new(t0));
         fs::write(&w.fail, HTTP_503_INITIAL_FAIL).unwrap();
@@ -2945,7 +2945,7 @@ pub(crate) mod tests {
 
     #[test]
     fn legacy_record_without_outage_cursor_does_not_suppress_new_outage_notice() {
-        let w = init_backoff_world("legacy-cursor-new-outage", 5_000);
+        let w = local_backoff_world("legacy-cursor-new-outage", 5_000);
         let t0 = real_now_ms();
         let mut clock = ManualClock::new(TimestampMs::new(t0));
         fs::write(&w.fail, HTTP_503_INITIAL_FAIL).unwrap();
@@ -3099,7 +3099,7 @@ pub(crate) mod tests {
 
     #[test]
     fn ended_idle_without_acting_stays_stopped_past_backoff() {
-        let w = init_backoff_world("ended-idle-stays-stopped", 5_000);
+        let w = local_backoff_world("ended-idle-stays-stopped", 5_000);
         let t0 = real_now_ms();
         let mut clock = ManualClock::new(TimestampMs::new(t0));
         assert_eq!(host_pass_at(&w, &mut clock, t0), "");
