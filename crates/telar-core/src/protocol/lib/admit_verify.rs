@@ -597,6 +597,7 @@ fn verify_role_protocol_briefs(cases: &CasesSpec, problems: &mut Vec<SpecProblem
                 continue;
             };
             let data = resolve_struct_field_map(cases.schemas(), &proto.data_schema);
+            verify_child_reply(cases, proto, brief, &base, problems);
             super::admit_protocol::verify_display_fields_and_sections(
                 &brief.fields,
                 &brief.sections,
@@ -604,6 +605,61 @@ fn verify_role_protocol_briefs(cases: &CasesSpec, problems: &mut Vec<SpecProblem
                 &base,
                 problems,
             );
+        }
+    }
+}
+
+fn verify_child_reply(
+    cases: &CasesSpec,
+    proto: &ProtocolSpec,
+    brief: &super::spec_protocol::RoleProtocolBriefSpec,
+    base: &str,
+    problems: &mut Vec<SpecProblem>,
+) {
+    let Some(reply) = &brief.child_reply else {
+        return;
+    };
+    if brief
+        .fields
+        .iter()
+        .any(|field| field.as_str() == "childReply")
+    {
+        problems.push(SpecProblem::new(
+            &format!("{base}.childReply"),
+            "childReply conflicts with a brief field".to_owned(),
+            SpecProblemKind::SchemaViolation,
+        ));
+    }
+    let data = resolve_struct_field_map(cases.schemas(), &proto.data_schema);
+    let mut invalid = |key: &str, message: &str| {
+        problems.push(SpecProblem::new(
+            &format!("{base}.childReply.{key}"),
+            message.to_owned(),
+            SpecProblemKind::UnknownReference,
+        ));
+    };
+    let Some(child) = cases
+        .protocols()
+        .get(&reply.protocol)
+        .filter(|_| proto.children.contains(&reply.protocol))
+    else {
+        invalid("protocol", "expected a direct child protocol");
+        return;
+    };
+    if !child.final_states.contains(&reply.state) {
+        invalid("state", "expected a final child state");
+    }
+    if !data.is_some_and(|fields| fields.contains_key(reply.parent_field.as_str())) {
+        invalid("parentField", "unknown parent field");
+    }
+    let source = resolve_struct_field_map(cases.schemas(), &child.data_schema);
+    for (key, field) in [
+        ("childField", &reply.child_field),
+        ("recipientField", &reply.recipient_field),
+        ("field", &reply.field),
+    ] {
+        if !source.is_some_and(|fields| fields.contains_key(field.as_str())) {
+            invalid(key, "unknown child field");
         }
     }
 }

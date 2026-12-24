@@ -21,7 +21,11 @@ mod tests {
     type Eng = Engine<MemoryTrailStore, ManualClock>;
 
     fn engine() -> Eng {
-        let spec = StoredInstallationSpec::from_json_str(SPEC).unwrap();
+        with_spec(SPEC)
+    }
+
+    fn with_spec(raw: &str) -> Eng {
+        let spec = StoredInstallationSpec::from_json_str(raw).unwrap();
         Engine::new(
             spec.admit().unwrap(),
             MemoryTrailStore::default(),
@@ -105,6 +109,113 @@ mod tests {
         for seat in eng.seats().keys() {
             assert_eq!(replayed.seat_debts(seat), eng.seat_debts(seat));
             assert_eq!(replayed.seat_view(seat), eng.seat_view(seat).as_ref());
+            assert_eq!(replayed.seat_brief(seat), eng.seat_brief(seat).as_ref());
+        }
+    }
+
+    fn reply_spec() -> serde_json::Value {
+        use serde_json::json;
+        let mut spec: serde_json::Value = serde_json::from_str(SPEC).unwrap();
+        let string = json!({"schema":{"kind":"ref","schema":"str"}});
+        spec["schemas"]["reply"] = json!({"kind":"struct","fields":{
+            "recipient":string, "request":string, "result":string, "private":string
+        }});
+        spec["protocols"]["reading"]["data"] = json!("ans");
+        spec["protocols"]["reading"]["children"] = json!(["reply"]);
+        spec["protocols"]["reply"] = json!({
+            "states":["open","done"],"start":"open","final":["done"],"data":"reply","children":[],
+            "steps":[{"name":"send","from":"open","to":"done","needs":[
+                {"kind":"answer","roles":["architect"],"shape":"ans"}
+            ],"then":[]}]
+        });
+        spec["roles"]["verifier"]["brief"] = json!({"reading":{"childReply":{
+            "protocol":"reply","state":"done","parentField":"text","childField":"request",
+            "recipientField":"recipient","field":"result"
+        }}});
+        spec
+    }
+
+    fn open_reply(eng: &mut Eng, reading: &CaseId, recipient: &SeatId, key: &str) -> CaseId {
+        let data = [
+            ("recipient", recipient.as_str()),
+            ("request", key),
+            ("result", "accepted"),
+            ("private", "omitted"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), ExactJson::String(v.to_owned())))
+        .collect();
+        eng.open_case_with(OpenCaseRequest {
+            protocol: ProtocolName::new("reply").unwrap(),
+            parent: Some(reading.clone()),
+            for_role: None,
+            scope: None,
+            data,
+        })
+        .unwrap()
+        .case_id
+    }
+
+    #[test]
+    fn child_reply_is_scoped_to_one_closed_match_and_its_recipient() {
+        let mut eng = with_spec(&reply_spec().to_string());
+        let parent = open(&mut eng, "outcome", None);
+        let reading = eng
+            .open_case_with(OpenCaseRequest {
+                protocol: ProtocolName::new("reading").unwrap(),
+                parent: Some(parent.clone()),
+                for_role: None,
+                scope: None,
+                data: text("current"),
+            })
+            .unwrap()
+            .case_id;
+        let bound = SeatKey::Case {
+            case_id: reading.clone(),
+        };
+        let reader = seat(&mut eng, "verifier", bound.clone());
+        let other = seat(&mut eng, "architect", bound);
+        let owner = seat(&mut eng, "architect", SeatKey::All);
+        let reply = |eng: &Eng| eng.seat_brief(&reader).unwrap().child_reply;
+        for id in [
+            open_reply(&mut eng, &reading, &reader, "old"),
+            open_reply(&mut eng, &reading, &other, "current"),
+        ] {
+            answer(&mut eng, &id, &owner).unwrap();
+        }
+        let id = open_reply(&mut eng, &reading, &reader, "current");
+        assert_eq!(reply(&eng), None);
+        answer(&mut eng, &id, &owner).unwrap();
+        assert_eq!(reply(&eng), Some(ExactJson::String("accepted".into())));
+        assert_eq!(eng.seat_brief(&other).unwrap().child_reply, None);
+        assert_eq!(visible(&eng, &reader), [parent, reading.clone()]);
+        agrees_on_replay(&eng);
+        let duplicate = open_reply(&mut eng, &reading, &reader, "current");
+        answer(&mut eng, &duplicate, &owner).unwrap();
+        assert_eq!(reply(&eng), None);
+    }
+
+    #[test]
+    fn invalid_child_reply_references_fail_admission() {
+        let mut duplicate = reply_spec();
+        duplicate["schemas"]["ans"]["fields"]["childReply"] =
+            duplicate["schemas"]["ans"]["fields"]["text"].clone();
+        duplicate["roles"]["verifier"]["brief"]["reading"]["fields"] =
+            serde_json::json!(["childReply"]);
+        let stored = StoredInstallationSpec::from_json_str(&duplicate.to_string()).unwrap();
+        assert!(stored.admit().is_err());
+        for (key, value) in [
+            ("protocol", "outcome"),
+            ("state", "open"),
+            ("parentField", "missing"),
+            ("childField", "missing"),
+            ("recipientField", "missing"),
+            ("field", "missing"),
+        ] {
+            let mut spec = reply_spec();
+            spec["roles"]["verifier"]["brief"]["reading"]["childReply"][key] = value.into();
+            let stored = StoredInstallationSpec::from_json_str(&spec.to_string()).unwrap();
+            assert!(stored.admit().is_err(), "{key}");
         }
     }
 

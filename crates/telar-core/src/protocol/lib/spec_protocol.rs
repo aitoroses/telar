@@ -754,10 +754,22 @@ pub struct DisplaySpec {
     pub sections: Vec<DisplaySectionSpec>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChildReplySpec {
+    pub protocol: ProtocolName,
+    pub state: StateName,
+    pub parent_field: FieldName,
+    pub child_field: FieldName,
+    pub recipient_field: FieldName,
+    pub field: FieldName,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleProtocolBriefSpec {
     pub fields: Vec<FieldName>,
     pub sections: Vec<DisplaySectionSpec>,
+    pub child_reply: Option<ChildReplySpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

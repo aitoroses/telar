@@ -1,3 +1,6 @@
+use super::admit_display::{
+    RawDisplayDecl, RawRoleBrief, convert_display, convert_role_protocol_briefs,
+};
 use super::computed::{
     CaseField, CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel,
 };
@@ -5,7 +8,7 @@ use super::grants::{RawGranteeGrants, convert_roster_grants};
 use super::ids::{
     ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, LabelKey, LabelValue,
     MessageKindName, ObserverId, ProtocolName, RoleName, RosterHash, SchemaName, SlotLimit,
-    SlotName, StateName, StepName, UpcasterId, is_identifier,
+    SlotName, StateName, StepName, UpcasterId,
 };
 use super::jcs::{ExactJson, JsonInteger};
 use super::problems::NonEmptyVec;
@@ -16,14 +19,12 @@ use super::spec::{
 };
 use super::spec_protocol::{
     AckDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec, BriefPiece,
-    ChildFilter, ChildrenCondition, DisplaySectionSpec, DisplaySpec, DurationMs, EffectSpec,
-    EngineManagedFieldPolicy, FinalStateName, ManagedFieldSource, MessageDecl, MessageField,
-    MissAction, MissArg, MissPolicy, NeedSpec, ParentNeed, ParentOp, ProtocolSpec,
-    RecordDataSource, RecordMode, RoleProtocolBriefSpec, SectionArg, StepBound, StepSpec, ViewKind,
-    ViewPolicy, WithdrawSpec,
+    ChildFilter, ChildrenCondition, DurationMs, EffectSpec, EngineManagedFieldPolicy,
+    FinalStateName, ManagedFieldSource, MessageDecl, MessageField, MissAction, MissArg, MissPolicy,
+    NeedSpec, ParentNeed, ParentOp, ProtocolSpec, RecordDataSource, RecordMode,
+    RoleProtocolBriefSpec, StepBound, StepSpec, ViewKind, ViewPolicy, WithdrawSpec,
 };
 use super::template::{GuideTemplate, ParsedTemplate};
-use core::num::NonZeroU64;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,89 +78,6 @@ fn map_roles(raw: BTreeMap<RoleName, RawRoleDecl>) -> Result<RoleDecls, Vec<Spec
     Ok((views, labels, guides, briefs, proto_briefs))
 }
 
-type ProtocolBriefMap = BTreeMap<ProtocolName, RoleProtocolBriefSpec>;
-
-fn convert_role_protocol_briefs(
-    role: &RoleName,
-    raw: BTreeMap<ProtocolName, RawProtocolBriefDecl>,
-) -> Result<ProtocolBriefMap, Vec<SpecProblem>> {
-    try_map(raw, |pname, decl| {
-        let base = format!("roles.{role}.brief.{pname}");
-        let sections = convert_display_sections(decl.sections, &format!("{base}.sections"))?;
-        Ok(RoleProtocolBriefSpec {
-            fields: decl.fields,
-            sections,
-        })
-    })
-}
-
-fn convert_display(raw: RawDisplayDecl, path: &str) -> Result<DisplaySpec, SpecProblem> {
-    let sections = convert_display_sections(raw.sections, &format!("{path}.sections"))?;
-    Ok(DisplaySpec {
-        title: raw.title.map(GuideTemplate::unparsed),
-        prompt: raw.prompt.map(GuideTemplate::unparsed),
-        link: raw.link.map(GuideTemplate::unparsed),
-        fields: raw.fields,
-        sections,
-    })
-}
-
-fn convert_display_sections(
-    raw: Vec<RawDisplaySectionDecl>,
-    path: &str,
-) -> Result<Vec<DisplaySectionSpec>, SpecProblem> {
-    raw.into_iter()
-        .enumerate()
-        .map(|(i, sec)| convert_display_section(sec, &format!("{path}[{i}]")))
-        .collect()
-}
-
-fn convert_display_section(
-    raw: RawDisplaySectionDecl,
-    path: &str,
-) -> Result<DisplaySectionSpec, SpecProblem> {
-    if !is_identifier(&raw.view) {
-        return Err(wire_err(
-            &format!("{path}.view"),
-            format!("invalid view identifier {:?}", raw.view),
-        ));
-    }
-    let mut args = BTreeMap::new();
-    for (k, v) in raw.args {
-        args.insert(
-            k.clone(),
-            convert_section_arg(v, &format!("{path}.args.{k}"))?,
-        );
-    }
-    let limit = raw
-        .limit
-        .map(|n| {
-            NonZeroU64::new(n)
-                .ok_or_else(|| wire_err(&format!("{path}.limit"), "section limit must be >= 1"))
-        })
-        .transpose()?;
-    Ok(DisplaySectionSpec {
-        view: raw.view,
-        args,
-        show: raw.show,
-        limit,
-    })
-}
-
-fn convert_section_arg(raw: RawSectionArg, path: &str) -> Result<SectionArg, SpecProblem> {
-    match raw {
-        RawSectionArg::Token(tok) if tok == "$case" => Ok(SectionArg::Case),
-        RawSectionArg::Token(tok) if tok == "$parent" => Ok(SectionArg::Parent),
-        RawSectionArg::Token(tok) => Err(wire_err(
-            path,
-            format!(
-                "unknown section arg {tok:?}; expected \"$case\", \"$parent\", or {{\"$field\": \"<name>\"}}"
-            ),
-        )),
-        RawSectionArg::Field { field } => Ok(SectionArg::Field(field)),
-    }
-}
-
 fn convert_seat_label(raw: RawSeatLabel, path: &str) -> Result<SeatLabel, SpecProblem> {
     SeatLabel::new(raw.key, raw.values.into_iter().collect()).ok_or_else(|| {
         wire_err(
@@ -171,7 +89,7 @@ fn convert_seat_label(raw: RawSeatLabel, path: &str) -> Result<SeatLabel, SpecPr
 
 type MapRes<K, V> = Result<BTreeMap<K, V>, Vec<SpecProblem>>;
 
-fn try_map<K: Ord, R, V>(
+pub(super) fn try_map<K: Ord, R, V>(
     raw: BTreeMap<K, R>,
     f: impl Fn(&K, R) -> Result<V, SpecProblem>,
 ) -> MapRes<K, V> {
@@ -234,54 +152,6 @@ struct RawViewPolicy {
     view: ViewKind,
     #[serde(default)]
     include_predecessor: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawSectionArg {
-    Token(String),
-    Field {
-        #[serde(rename = "$field")]
-        field: FieldName,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawDisplaySectionDecl {
-    view: String,
-    #[serde(default)]
-    args: BTreeMap<String, RawSectionArg>,
-    show: Option<Vec<String>>,
-    limit: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawDisplayDecl {
-    title: Option<String>,
-    prompt: Option<String>,
-    link: Option<String>,
-    #[serde(default)]
-    fields: Vec<FieldName>,
-    #[serde(default)]
-    sections: Vec<RawDisplaySectionDecl>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawProtocolBriefDecl {
-    #[serde(default)]
-    fields: Vec<FieldName>,
-    #[serde(default)]
-    sections: Vec<RawDisplaySectionDecl>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawRoleBrief {
-    Pieces(Vec<BriefPiece>),
-    Protocols(BTreeMap<ProtocolName, RawProtocolBriefDecl>),
 }
 
 #[derive(Deserialize)]
@@ -549,7 +419,7 @@ struct RawRoster {
     _slots: Option<IgnoredAny>,
 }
 
-fn wire_err(path: &str, msg: impl Into<String>) -> SpecProblem {
+pub(super) fn wire_err(path: &str, msg: impl Into<String>) -> SpecProblem {
     SpecProblem::new(path, msg, SpecProblemKind::SchemaViolation)
 }
 

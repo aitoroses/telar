@@ -2,6 +2,7 @@ mod admit;
 mod admit_acks;
 mod admit_bindings;
 mod admit_computed;
+mod admit_display;
 mod admit_guides;
 mod admit_protocol;
 mod admit_verifier;
@@ -63,10 +64,10 @@ pub use self::spec::{
 };
 pub use self::spec_protocol::{
     AckDecl, AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundByField, BoundKey,
-    BoundLimit, BoundSpec, BriefPiece, ChildFilter, ChildrenCondition, DisplaySectionSpec,
-    DisplaySpec, DurationMs, EffectSpec, EngineManagedFieldPolicy, FinalStateName,
-    ManagedFieldSource, MessageDecl, MessageField, MissAction, MissArg, MissPolicy, NeedSpec,
-    ParentNeed, ParentOp, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
+    BoundLimit, BoundSpec, BriefPiece, ChildFilter, ChildReplySpec, ChildrenCondition,
+    DisplaySectionSpec, DisplaySpec, DurationMs, EffectSpec, EngineManagedFieldPolicy,
+    FinalStateName, ManagedFieldSource, MessageDecl, MessageField, MissAction, MissArg, MissPolicy,
+    NeedSpec, ParentNeed, ParentOp, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
     RoleProtocolBriefSpec, SectionArg, StepBound, StepSpec, ViewKind, ViewPolicy, WithdrawSpec,
 };
 pub use self::template::{GuideTemplate, ParsedTemplate, render_guide_str};

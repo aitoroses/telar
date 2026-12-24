@@ -1,4 +1,5 @@
 import { isValidEvaluatorId } from "./evaluator.js";
+import { stableEqual } from "./stable-equal.js";
 import { isValidUpcasterId } from "./upcaster.js";
 import type {
   AckDef,
@@ -218,36 +219,6 @@ function checkFinite(value: number, path: string): number {
     fail(path, `expected finite number, got ${String(value)}`);
   }
   return value;
-}
-
-function stableEqual(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
-    return false;
-  }
-  if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      if (!stableEqual(a[i], b[i])) return false;
-    }
-    return true;
-  }
-  if (Array.isArray(b)) return false;
-  let aCount = 0;
-  for (const key in a) {
-    if (!Object.prototype.hasOwnProperty.call(a, key)) continue;
-    const av: unknown = Reflect.get(a, key);
-    if (av === undefined) continue;
-    aCount++;
-    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
-    if (!stableEqual(av, Reflect.get(b, key))) return false;
-  }
-  let bCount = 0;
-  for (const key in b) {
-    if (!Object.prototype.hasOwnProperty.call(b, key)) continue;
-    if (Reflect.get(b, key) !== undefined) bCount++;
-  }
-  return aCount === bCount;
 }
 
 interface CompileCtx {
@@ -1611,7 +1582,26 @@ function lowerRoleBriefMap(
       pbrief.sections !== undefined
         ? lowerDisplaySections(pbrief.sections, caseFields, `${ppath}.sections`)
         : undefined;
+    const reply = pbrief.childReply;
+    if (reply !== undefined) {
+      const replyPath = `${ppath}.childReply`;
+      if (fields?.includes("childReply"))
+        fail(replyPath, "childReply conflicts with a brief field");
+      const child = protocols[reply.protocol];
+      if (!child || !proto.children.includes(reply.protocol)) {
+        fail(`${replyPath}.protocol`, "expected a direct child protocol");
+      }
+      if (!child.final.includes(reply.state))
+        fail(`${replyPath}.state`, "expected a final child state");
+      if (!caseFields.has(reply.parentField))
+        fail(`${replyPath}.parentField`, "unknown parent field");
+      const childFields = schemaFieldSet(ctx, child.data);
+      for (const key of ["childField", "recipientField", "field"] as const) {
+        if (!childFields.has(reply[key])) fail(`${replyPath}.${key}`, "unknown child field");
+      }
+    }
     out[pname] = {
+      ...(reply !== undefined ? { childReply: { ...reply } } : {}),
       ...(fields !== undefined ? { fields } : {}),
       ...(sections !== undefined ? { sections } : {}),
     };
