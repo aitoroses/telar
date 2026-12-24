@@ -375,6 +375,15 @@ pub(super) fn installation_call_with(
     point: &str,
     args: Value,
 ) -> Result<Value, String> {
+    installation_call_before(transport, point, args, CallDeadline::default_call())
+}
+
+pub(super) fn installation_call_before(
+    transport: &mut JsTransport,
+    point: &str,
+    args: Value,
+    deadline: CallDeadline,
+) -> Result<Value, String> {
     let call = StdioFrame::Call {
         id: point.to_owned(),
         point: point.to_owned(),
@@ -382,7 +391,7 @@ pub(super) fn installation_call_with(
         wrap: None,
     };
     match transport
-        .exchange(&call, CallDeadline::default_call())
+        .exchange(&call, deadline)
         .map_err(|err| format!("{point}: {err}"))?
     {
         StdioFrame::Answer { id, value } if id == point => Ok(value),

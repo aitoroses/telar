@@ -12,6 +12,7 @@ use super::installation::{
 };
 use super::js_transport::JsTransport;
 use super::query_cache::cached_select;
+use super::query_rows::{RowMaps, call_query_rows, decode_row_maps};
 use super::read_model::{Now, SectionReader, resolve_now, select_with_read_model_for_home};
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::CachePolicy;
@@ -39,7 +40,6 @@ use telar_view::render::{self, render_table, suggest, view_help, view_json_field
 const FIX: &str = "Run telar query to list the views the installation declares.";
 
 pub(super) type QueryFailure = (&'static str, String);
-pub(super) type RowMaps = Vec<Map<String, Value>>;
 
 #[derive(clap::Args)]
 pub(super) struct QueryArgs {
@@ -1038,39 +1038,13 @@ fn run_query_with_select(
         }
     };
     let raw_rows = select_rows(&sql, &params)?;
-    let decoded = installation_call_with(
-        transport,
-        "install:query-rows",
-        json!({ "name": name, "rows": raw_rows }),
-    )
-    .map_err(failed)?;
+    let decoded = call_query_rows(transport, name, &raw_rows).map_err(failed)?;
     let rows = decode_row_maps(decoded).map_err(failed)?;
     Ok(QueryResult {
         meta,
         args: bound_args,
         rows,
     })
-}
-
-pub(super) fn decode_row_maps(value: Value) -> Result<RowMaps, String> {
-    let Value::Array(items) = value else {
-        return Err(String::from(
-            "install:query-rows: expected an array of row objects",
-        ));
-    };
-    items
-        .into_iter()
-        .map(|item| match item {
-            Value::Object(map) => Ok(map),
-            Value::Null
-            | Value::Bool(_)
-            | Value::Number(_)
-            | Value::String(_)
-            | Value::Array(_) => Err(String::from(
-                "install:query-rows: each row must be a JSON object",
-            )),
-        })
-        .collect()
 }
 
 fn refusal_code(code: &str) -> &'static str {
