@@ -85,6 +85,7 @@ mod send_cli;
 mod show_cli;
 mod show_parity;
 mod status_cli;
+mod status_holder_link;
 mod status_surface;
 mod status_your_turn;
 mod stuck_escalation;

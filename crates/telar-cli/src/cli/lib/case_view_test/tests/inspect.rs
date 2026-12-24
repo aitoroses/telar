@@ -215,18 +215,26 @@ fn status_all_reads_each_seat_state_once_however_many_cases_are_open() {
                 .unwrap();
         }
         rw.commit().unwrap();
+        let active = rw
+            .engine
+            .seats()
+            .values()
+            .filter(|r| r.as_active().is_some())
+            .count();
         drop(rw);
         let mut cmd = status_specs()[0].clone();
         cmd.scope = StatusScope::All;
         let (out, counts) = run_counted_status(&root, None, &cmd);
         let doc: Value = serde_json::from_str(&out).unwrap();
-        (
-            doc["yourTurn"].as_array().unwrap().len(),
-            counts.seat_state_reads,
-        )
+        let rows = doc["yourTurn"].as_array().unwrap().len();
+        assert_eq!(
+            (rows, counts.seat_state_reads),
+            (cases, u64::try_from(active).unwrap())
+        );
+        active
     };
-    let (rows, reads) = status_all(3, 3);
-    let (more_rows, more_reads) = status_all(9, 4);
-    assert_eq!((rows, more_rows), (3, 9));
-    assert_eq!(more_reads - reads, 1);
+    let (few, many) = (status_all(3, 3), status_all(9, 3));
+    let more_seats = status_all(9, 5);
+    assert_eq!(few, many);
+    assert_eq!(more_seats, many + 2);
 }
