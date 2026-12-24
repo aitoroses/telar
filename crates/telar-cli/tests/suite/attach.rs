@@ -497,13 +497,16 @@ sys.exit(cfg.get("exitCode", 0))
         install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
         w.host_once();
         let redirect = w.dir.join("attach.out");
-        let out = assert_cmd::Command::new("/bin/sh")
+        let clear_probe_range_before_exec =
+            "import os,sys; os.closerange(3,64); os.execv(sys.argv[1], sys.argv[1:])";
+        let out = assert_cmd::Command::new("python3")
             .current_dir(&w.dir)
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", w.bin.display()))
             .env("XDG_CONFIG_HOME", &w.xdg[0])
             .env("XDG_DATA_HOME", &w.xdg[1])
             .env("XDG_STATE_HOME", &w.xdg[2])
+            .args(["-c", clear_probe_range_before_exec, "/bin/sh"])
             .args(["-c", "out=$1; shift; exec \"$@\" >\"$out\"", "sh"])
             .arg(&redirect)
             .args([telar_bin_str().as_str(), "attach", "s-000001"])
