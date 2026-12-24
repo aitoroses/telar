@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.61.2](https://github.com/aitoroses/telar/compare/v6.61.1...v6.61.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **cli:** decode large query results in bounded batches ([#866](https://github.com/aitoroses/telar/issues/866)) ([8ad7c47](https://github.com/aitoroses/telar/commit/8ad7c47966e026970cca574e0ca7b8a341988896))
+
 ## [6.61.1](https://github.com/aitoroses/telar/compare/v6.61.0...v6.61.1) (2026-12-23)
 
 
