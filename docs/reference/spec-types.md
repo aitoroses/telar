@@ -399,11 +399,15 @@ Embedded view section declaration in [`ProtocolDisplay`](#protocoldisplay)`.sect
 ### `RoleProtocolBriefInput`
 
 ```ts
-import type { DisplaySectionInput, FieldRef, RoleProtocolBriefInput } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RoleProtocolBriefInput, { readonly fields?: readonly (string | FieldRef)[] | undefined; readonly sections?: readonly DisplaySectionInput[] | undefined }> = true;
+import type { DisplaySectionInput, FieldRef, RoleProtocolBriefDecl, RoleProtocolBriefInput } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RoleProtocolBriefInput, { readonly childReply?: RoleProtocolBriefDecl["childReply"]; readonly fields?: readonly (string | FieldRef)[] | undefined; readonly sections?: readonly DisplaySectionInput[] | undefined }> = true;
 ```
 
 Per-protocol brief entry in [`RoleBriefMap`](#rolebriefmap), selecting ordered `fields` and embedded `sections` for a role's debts on that protocol in [`telar show`](cli.md#telar-show). See [Role](../learn/02-protocols-and-needs.md#role) and [View](../learn/03-roles-seats-and-views.md#view).
+
+Use `childReply` when a seat bound to one case needs an answer from a child it cannot open. On the step that opens the child, save `cause.fact` in the parent's `parentField` and the child's `childField`. Save `seat.id` in the child's `recipientField`. Derive both identifiers from the step, never from text supplied by an agent. Clear the parent's key on withdrawal and replace it on each new request.
+
+The role brief names the child `protocol`, its final `state` and one result `field`. When the seat owes a state answer, `telar show --full --json` includes the value as `childReply` in the debt's fields. This reserves the name `childReply` in that brief. Exactly one direct child at the same spec version must match the request and seat. An empty key, an ambiguous match, a different final state or an unfinished child produces no reply. The seat's view of cases and messages stays unchanged. Include only content intended for the recipient in the result field.
 
 ### `RoleBriefMap`
 

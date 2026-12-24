@@ -18,6 +18,7 @@ import type {
   MessageFieldName,
   NonEmpty,
   Rec,
+  RoleProtocolBriefDecl,
   ViewKind,
 } from "./types.js";
 import type { ArgInput, FieldRef, LiteralRef } from "./values.js";
@@ -35,6 +36,7 @@ export interface DisplaySectionInput {
 }
 
 export interface RoleProtocolBriefInput {
+  readonly childReply?: RoleProtocolBriefDecl["childReply"];
   readonly fields?: readonly (string | FieldRef)[] | undefined;
   readonly sections?: readonly DisplaySectionInput[] | undefined;
 }

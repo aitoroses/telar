@@ -198,6 +198,19 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "childReply": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["protocol", "state", "parentField", "childField", "recipientField", "field"],
+          "properties": {
+            "protocol": { "$ref": "#/$defs/identifier" },
+            "state": { "$ref": "#/$defs/identifier" },
+            "parentField": { "type": "string", "minLength": 1 },
+            "childField": { "type": "string", "minLength": 1 },
+            "recipientField": { "type": "string", "minLength": 1 },
+            "field": { "type": "string", "minLength": 1 }
+          }
+        },
         "fields": {
           "type": "array",
           "uniqueItems": true,

@@ -242,7 +242,7 @@ Compiled protocol display configuration on [`ProtocolDecl`](#protocoldecl)`.disp
 ```ts
 import type { DisplaySectionDecl, RoleProtocolBriefDecl } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<RoleProtocolBriefDecl, { readonly fields?: readonly string[]; readonly sections?: readonly DisplaySectionDecl[] }> = true;
+export const check: Eq<RoleProtocolBriefDecl, { readonly childReply?: { readonly protocol: string; readonly state: string; readonly parentField: string; readonly childField: string; readonly recipientField: string; readonly field: string }; readonly fields?: readonly string[]; readonly sections?: readonly DisplaySectionDecl[] }> = true;
 ```
 
 Compiled per-protocol brief declaration inside [`RoleBriefMapDecl`](#rolebriefmapdecl). See [Role](../learn/02-protocols-and-needs.md#role).

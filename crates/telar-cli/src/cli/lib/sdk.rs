@@ -135,6 +135,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/spec.ts"),
     ),
     (
+        "stable-equal.ts",
+        include_str!("../../../../../packages/telar/src/stable-equal.ts"),
+    ),
+    (
         "standard-schema.ts",
         include_str!("../../../../../packages/telar/src/standard-schema.ts"),
     ),

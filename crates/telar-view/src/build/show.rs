@@ -284,6 +284,12 @@ fn build_debt_doc(
     let (message, target) = debt_subject_parts(debt, &case_id);
     let guide_text = debt_guide_text(inputs.world, inputs.seat_id, snap.id());
     let guide_bytes = guide_text.as_deref().map_or(0, str::len);
+    let reply = inputs
+        .world
+        .seat_brief(inputs.seat_id)
+        .filter(|_| matches!(debt.subject(), DebtSubject::State))
+        .and_then(|b| b.child_reply.as_ref());
+    let fields = build_brief_fields(spec, seat, snap, data, reply);
     Some(ShowDebtDoc {
         case: case_id,
         protocol: snap.protocol().as_str().to_owned(),
@@ -296,7 +302,7 @@ fn build_debt_doc(
         waiting: debt.is_waiting(),
         message,
         seat_label: build_seat_label(debt),
-        fields: build_brief_fields(spec, seat, snap, data),
+        fields,
         sections: inputs.sections.get(snap.id()).cloned().unwrap_or_default(),
         children: build_debt_children(inputs.world, inputs.seat_id, snap.id()),
         answer_fields: spec.map_or_else(Vec::new, |s| {
@@ -328,6 +334,7 @@ fn build_brief_fields(
     seat: &SeatRecord,
     snap: &CaseSnapshot,
     data: &DataMap,
+    reply: Option<&ExactJson>,
 ) -> Vec<ShowBriefFieldDoc> {
     let field_names: &[FieldName] = spec
         .and_then(|s| s.role_protocol_brief(seat.role(), snap.protocol()))
@@ -340,6 +347,13 @@ fn build_brief_fields(
         .unwrap_or(&[]);
     let escape_command = format!("telar case {} --data", snap.id());
     let mut out = Vec::new();
+    if let Some(value) = reply {
+        out.push(ShowBriefFieldDoc {
+            name: "childReply".to_owned(),
+            value: value.to_value(),
+            escape_command: "telar show --full --json".to_owned(),
+        });
+    }
     for field in field_names {
         if let Some(val) = data.get(field.as_str()) {
             out.push(ShowBriefFieldDoc {

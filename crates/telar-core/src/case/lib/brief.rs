@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeatBrief {
     pub pieces: Vec<BriefPiece>,
+    pub child_reply: Option<ExactJson>,
     pub you: Option<BriefYou>,
     pub owes: Option<Vec<BriefDebt>>,
     pub guide: Option<BriefGuideSet>,
@@ -175,6 +176,7 @@ pub(super) fn compute_seat_brief_with_computed(
     let has = |p: BriefPiece| pieces.contains(&p);
     let primary_role_guide = primary.and_then(|(spec, _)| role_guide(spec, seat.role()));
     Some(SeatBrief {
+        child_reply: child_reply(artifacts, table, seat, debts),
         you: has(BriefPiece::You).then(|| build_you(seat, primary_role_guide.clone())),
         owes: has(BriefPiece::Owes).then(|| {
             build_owes(
@@ -200,6 +202,53 @@ pub(super) fn compute_seat_brief_with_computed(
         summary: has(BriefPiece::Summary).then(|| build_summaries(table, view, &focus)),
         pieces,
     })
+}
+
+fn child_reply(
+    artifacts: Artifacts<'_>,
+    table: &CaseTable,
+    seat: &SeatRecord,
+    debts: &[OpenDebt],
+) -> Option<ExactJson> {
+    let SeatKey::Case { case_id } = seat.binding() else {
+        return None;
+    };
+    let parent = table.cases.get(case_id)?;
+    let snap = &parent.snapshot;
+    let spec = artifacts.get(snap.spec_version())?;
+    let reply = spec
+        .role_protocol_brief(seat.role(), snap.protocol())?
+        .child_reply
+        .as_ref()?;
+    seat.as_active()?;
+    if !debts
+        .iter()
+        .any(|d| d.case_id() == case_id && matches!(d.subject(), DebtSubject::State))
+    {
+        return None;
+    }
+    let key = snap
+        .data()
+        .get(reply.parent_field.as_str())?
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    let mut matches = parent.children.iter().filter_map(|id| {
+        let child = &table.cases.get(id)?.snapshot;
+        (child.parent() == Some(case_id)
+            && child.protocol() == &reply.protocol
+            && child.spec_version() == snap.spec_version()
+            && child.data().get(reply.child_field.as_str())?.as_str()? == key
+            && child.data().get(reply.recipient_field.as_str())?.as_str()? == seat.id().as_str())
+        .then_some(child)
+    });
+    let child = matches.next()?;
+    if matches.next().is_some()
+        || child.phase() != CasePhase::Closed
+        || child.state() != &reply.state
+    {
+        return None;
+    }
+    child.data().get(reply.field.as_str()).cloned()
 }
 
 fn focus_cases(

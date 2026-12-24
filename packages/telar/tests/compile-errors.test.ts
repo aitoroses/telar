@@ -238,6 +238,43 @@ describe("compile() structural validation", () => {
     );
   });
 
+  it("checks a child reply against the receiving protocol and the child", () => {
+    const reply = {
+      protocol: "reply",
+      state: "sent",
+      parentField: "title",
+      childField: "request",
+      recipientField: "recipient",
+      field: "result",
+    };
+    const child = protocol("reply", {
+      states: ["open", "sent"],
+      start: "open",
+      final: ["sent"],
+      data: fields({ request: nonEmpty, recipient: nonEmpty, result: nonEmpty }),
+      steps: [step("send", { from: "open", to: "sent" })],
+    });
+    const root = protocol("root", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      data: fields({ title: nonEmpty, childReply: nonEmpty }),
+      children: [child],
+      steps: [step("close", { from: "open", to: "done" })],
+    });
+    const build = (childReply: typeof reply, duplicate = false) => {
+      const brief = { root: { childReply, ...(duplicate ? { fields: ["childReply"] } : {}) } };
+      const reader = role("reader", { view: "blind", brief });
+      return compile(minimalInst({ roles: [user, reader], root, protocols: [root, child] }));
+    };
+    expect(build(reply).roles["reader"]?.brief).toEqual({ root: { childReply: reply } });
+    for (const key of Object.keys(reply)) {
+      expect(() => build({ ...reply, [key]: "missing" })).toThrow(`childReply.${key}`);
+    }
+    expect(() => build({ ...reply, state: "open" })).toThrow("childReply.state");
+    expect(() => build(reply, true)).toThrow("childReply conflicts");
+  });
+
   it("compiles and validates protocol display and role brief maps", () => {
     const dataFields = fields({
       project: t.string({ nonEmpty: true }),

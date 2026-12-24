@@ -119,6 +119,15 @@ export interface DisplayDecl {
 }
 
 export interface RoleProtocolBriefDecl {
+  /** One closed child can return a field to the seat that requested it. */
+  readonly childReply?: {
+    readonly protocol: string;
+    readonly state: string;
+    readonly parentField: string;
+    readonly childField: string;
+    readonly recipientField: string;
+    readonly field: string;
+  };
   readonly fields?: readonly string[];
   readonly sections?: readonly DisplaySectionDecl[];
 }
