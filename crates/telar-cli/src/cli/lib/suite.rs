@@ -4,7 +4,8 @@ use super::configuration::{
 };
 use super::installation::{evaluate_locked_config_in, verified_installation_in};
 use super::js_transport::{HostBridges, JsPool, JsTransport};
-use super::query::{RowMaps, admit_views_for_check, decode_row_maps, parse_view_example};
+use super::query::{admit_views_for_check, parse_view_example};
+use super::query_rows::{RowMaps, call_query_rows, decode_row_maps};
 use super::read_model::{Now, select_many_installation};
 use super::refusal::cli_refusal;
 use super::{Streams, default_evaluators, default_validators, report_outcome, write_issues};
@@ -211,12 +212,8 @@ fn verify_one_view(
     selected: &Selected,
     last_fact_ms: i64,
 ) -> Result<(), String> {
-    let raw_rows = selected.clone()?;
-    let decoded = installation_call_with(
-        transport,
-        "install:query-rows",
-        json!({ "name": rv.meta.name, "rows": raw_rows }),
-    )?;
+    let raw_rows = selected.as_ref().map_err(Clone::clone)?;
+    let decoded = call_query_rows(transport, &rv.meta.name, raw_rows)?;
     let rows = decode_row_maps(decoded)?;
     verify_decoded_rows(
         inst_name,
@@ -673,12 +670,8 @@ fn prove(
     (inst_name, views): (&str, &[RunnableView]),
     (proof, selected, last_fact_ms): (&TrailProof, &Selected, i64),
 ) -> Result<(), String> {
-    let rows = selected.clone()?;
-    let actual = installation_call_with(
-        transport,
-        "install:query-rows",
-        json!({ "name": proof.view, "rows": rows }),
-    )?;
+    let rows = selected.as_ref().map_err(Clone::clone)?;
+    let actual = call_query_rows(transport, &proof.view, rows)?;
     let expected = Value::from(proof.rows.clone());
     if !same_value(&expected, &actual) {
         return Err(format!(

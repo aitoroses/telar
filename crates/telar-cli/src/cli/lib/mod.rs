@@ -134,6 +134,7 @@ mod plugins;
 mod process_stub;
 mod query;
 mod query_cache;
+mod query_rows;
 mod read_bridge;
 mod read_model;
 #[cfg(test)]
