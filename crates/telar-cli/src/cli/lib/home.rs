@@ -3,8 +3,7 @@ use super::conversation_requests::ConversationRequests;
 use super::refusal::cli_refusal;
 use super::seat_state::remove_seat_state;
 use anstream::ColorChoice;
-use core::fmt::Display;
-use core::time::Duration;
+use core::{fmt::Display, time::Duration};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -1064,8 +1063,9 @@ impl InstallationHome {
     }
 
     pub(super) fn read_seat_state(&self, seat: &str) -> Result<SeatRunnerState, String> {
-        let state = self.state_files()?;
-        let rel = format!("seats/{seat}.json");
+        #[cfg(test)]
+        super::case_view_test::note_seat_state_read();
+        let (state, rel) = (self.state_files()?, format!("seats/{seat}.json"));
         if !state
             .probe_exists(&rel)
             .map_err(|_err| format!("STATE_ERROR: unreadable seat state {rel}"))?

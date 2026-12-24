@@ -1,5 +1,4 @@
-use super::home::InstallationHome;
-use super::seat_identity::{is_manual_seat, merged_seat_holder};
+use super::status_view::activity::Seats;
 use super::status_view::seat_covers_case;
 use core::net::{Ipv4Addr, Ipv6Addr};
 use std::collections::BTreeSet;
@@ -12,7 +11,7 @@ use telar_view::build::{StatusCaseKind, case_title_with_spec};
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
 
 pub(super) fn your_turn_case_kind(
-    home: &InstallationHome,
+    seats: &Seats,
     engine: &TrailEngine,
     cid: &CaseId,
     roles: &BTreeSet<RoleName>,
@@ -30,8 +29,8 @@ pub(super) fn your_turn_case_kind(
         .spec_for_case(cid)
         .and_then(|s| s.protocols().get(snap.protocol()))
         .and_then(|p| p.display.as_ref());
-    let question = resolve_question((home, engine), cid, snap, display, roles);
-    let link = resolve_link((home, engine), cid, snap, display, roles);
+    let question = resolve_question((seats, engine), cid, snap, display, roles);
+    let link = resolve_link((seats, engine), cid, snap, display, roles);
     let link_label = link.as_ref().map(|_| resolve_link_label(engine, snap));
     StatusCaseKind::YourTurn {
         roles: role_names,
@@ -42,7 +41,7 @@ pub(super) fn your_turn_case_kind(
 }
 
 fn resolve_question(
-    (home, engine): (&InstallationHome, &TrailEngine),
+    (seats, engine): (&Seats, &TrailEngine),
     cid: &CaseId,
     snap: &CaseSnapshot,
     display: Option<&DisplaySpec>,
@@ -59,9 +58,7 @@ fn resolve_question(
         .seats()
         .iter()
         .filter(|(sid, r)| {
-            r.as_active().is_some()
-                && is_manual_seat(home, sid.as_str(), r.holder())
-                && roles.contains(r.role())
+            r.as_active().is_some() && seats.is_manual(sid) && roles.contains(r.role())
         })
         .find_map(|(sid, _)| {
             engine
@@ -87,7 +84,7 @@ fn resolve_question(
 }
 
 fn resolve_link(
-    (home, engine): (&InstallationHome, &TrailEngine),
+    (seats, engine): (&Seats, &TrailEngine),
     cid: &CaseId,
     snap: &CaseSnapshot,
     display: Option<&DisplaySpec>,
@@ -97,12 +94,12 @@ fn resolve_link(
         .and_then(|d| d.link.as_ref())
         .and_then(|l| l.render(snap.data()).ok())
         .and_then(|r| valid_http_url(&r))
-        .or_else(|| manual_holder_url(home, engine, cid, roles))
+        .or_else(|| manual_holder_url(seats, engine, cid, roles))
         .or_else(|| data_url_ref(snap.data()))
 }
 
 fn manual_holder_url(
-    home: &InstallationHome,
+    seats: &Seats,
     engine: &TrailEngine,
     cid: &CaseId,
     roles: &BTreeSet<RoleName>,
@@ -112,12 +109,13 @@ fn manual_holder_url(
         .iter()
         .filter(|(sid, r)| {
             r.as_active().is_some()
-                && is_manual_seat(home, sid.as_str(), r.holder())
+                && seats.is_manual(sid)
                 && roles.contains(r.role())
                 && seat_covers_case(engine, sid, cid)
         })
         .find_map(|(sid, r)| {
-            merged_seat_holder(Some(home), sid.as_str(), r.holder())
+            seats
+                .merged_holder(sid, r.holder())
                 .get("url")
                 .and_then(|v| valid_http_url(v.as_str()))
         })
