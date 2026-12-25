@@ -11,12 +11,23 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+use telar_cli::cli::{StatusScope, WatchEnv, WatchSource, watch_status_with_source};
 use telar_core::protocol::sha256_hex;
 use telar_core::world::{GrantIssuer, PowerKind};
 use telar_powers::files::FilesPower;
+use telar_powers::process::ExitCode;
 use telar_scenario::fixture::{Applied, Stdio, apply, installation, write_trail};
 pub(super) use telar_scratch::TemporaryMode;
 use telar_scratch::{Scratch, scratch};
+
+pub(super) fn watch_single(
+    env: WatchEnv,
+    source: impl WatchSource,
+    out: &mut Vec<u8>,
+    err: &mut Vec<u8>,
+) -> ExitCode {
+    watch_status_with_source(env, StatusScope::Single, source, out, err).unwrap()
+}
 
 pub(super) fn files_at(dir: &Path) -> FilesPower {
     let kind = PowerKind::Files {

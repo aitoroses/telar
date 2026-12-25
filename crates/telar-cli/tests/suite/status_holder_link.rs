@@ -1,11 +1,11 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::Home;
+    use crate::support::{Home, watch_single};
     use serde_json::Value;
     use std::collections::VecDeque;
     use std::fs;
     use std::path::PathBuf;
-    use telar_cli::cli::{WatchEnv, WatchSource, watch_status_with_source};
+    use telar_cli::cli::{WatchEnv, WatchSource};
     use telar_core::case::Refusal;
     use telar_powers::process::ExitCode;
 
@@ -136,7 +136,7 @@ export const { declare, call } = linkkit;
             seat: None,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = watch_status_with_source(env, source, &mut out, &mut err).unwrap();
+        let code = watch_single(env, source, &mut out, &mut err);
         assert_eq!(code, ExitCode::from(1));
         let frames: Vec<Value> = String::from_utf8(out)
             .unwrap()

@@ -1,3 +1,5 @@
+pub(super) mod boundary;
+
 use core::cell::{Cell, RefCell};
 use telar_core::world::TimestampMs;
 

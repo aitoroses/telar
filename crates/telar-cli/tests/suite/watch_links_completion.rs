@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::{Home, telar_bin, telar_cmd};
+    use crate::support::{Home, telar_bin, telar_cmd, watch_single};
     use serde_json::{Value, json};
     use std::collections::VecDeque;
     use std::fs;
@@ -9,7 +9,7 @@ mod tests {
     use std::process::{Child, ChildStdout, Command, Stdio};
     use telar_cli::cli::{
         WatchEnv, WatchSource, complete_cases_in, complete_cases_with_stats_in,
-        watch_case_with_source, watch_show_with_source, watch_status_with_source,
+        watch_case_with_source, watch_show_with_source,
     };
     use telar_core::case::{CaseMove, DebtSubject, Engine, OpenCaseRequest, Refusal};
     use telar_core::protocol::{
@@ -923,8 +923,7 @@ export function call(frame) {
             }),
         ]);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code =
-            watch_status_with_source(watch_env(&home, None), source, &mut out, &mut err).unwrap();
+        let code = watch_single(watch_env(&home, None), source, &mut out, &mut err);
         assert_eq!(code, ExitCode::from(1));
         let frames = parse_ndjson(&out);
         assert_eq!(frames.len(), 4, "expected 4 status frames: {frames:?}");
@@ -944,13 +943,12 @@ export function call(frame) {
     fn assert_watch_eof_and_source_error() {
         let home = base("s5-watch-eof-err");
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let eof_code = watch_status_with_source(
+        let eof_code = watch_single(
             watch_env(&home, None),
             ScriptedSource::new(vec![Box::new(|| Ok(false))]),
             &mut out,
             &mut err,
-        )
-        .unwrap();
+        );
         assert_eq!(eof_code, ExitCode::SUCCESS);
         assert_eq!(parse_ndjson(&out).len(), 1);
 
@@ -961,13 +959,12 @@ export function call(frame) {
             String::from("retry"),
             None,
         );
-        let err_code = watch_status_with_source(
+        let err_code = watch_single(
             watch_env(&home, None),
             ScriptedSource::new(vec![Box::new(|| Err(refusal.clone()))]),
             &mut err_out,
             &mut err_err,
-        )
-        .unwrap();
+        );
         assert_eq!(err_code, ExitCode::from(1));
         let err_frames = parse_ndjson(&err_out);
         assert_eq!(err_frames.len(), 2);
@@ -1012,8 +1009,7 @@ export function call(frame) {
             }),
         ]);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code =
-            watch_status_with_source(watch_env(&home, None), source, &mut out, &mut err).unwrap();
+        let code = watch_single(watch_env(&home, None), source, &mut out, &mut err);
         assert_eq!(code, ExitCode::from(1));
         let frames = parse_ndjson(&out);
         assert_eq!(frames.len(), 3, "expected 3 status frames: {frames:?}");

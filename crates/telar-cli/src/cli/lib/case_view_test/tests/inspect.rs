@@ -1,4 +1,6 @@
 use super::super::super::context::authorize_cross_instance;
+use super::super::super::status_view::watch_status_with_source;
+use super::super::super::watch::{WatchEnv, WatchSource};
 use super::{
     COUNTERS, CaseCmd, CaseCounters, CaseId, CaseMode, Connection, DataMap, ENGINE_CHECKPOINT,
     ExitCode, Format, InstallationSource, PagerMode, Path, PhaseFilter, ProtocolName, RoleName,
@@ -6,6 +8,10 @@ use super::{
     base_cases_cmd, cmd_case, fs, open_inspect_reusing, open_trail_from, run_counted_cases,
     run_counted_status, setup_section_home, sha256_hex, status_specs, test_env, with_fixed_now,
 };
+use core::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use telar_core::case::Refusal;
 use telar_view::build::StoryMode;
 
 #[test]
@@ -240,6 +246,16 @@ fn status_all_reads_each_seat_state_once_however_many_cases_are_open() {
     assert_eq!(more_seats, many + 2);
 }
 
+fn watch_env(root: &Path, seat: Option<&str>) -> WatchEnv {
+    WatchEnv {
+        cwd: root.join("team"),
+        xdg_config: root.join("config"),
+        xdg_data: root.join("data"),
+        xdg_state: root.join("state"),
+        seat: seat.map(str::to_owned),
+    }
+}
+
 const SEAT: &str = "sec-open/s-000001";
 
 fn add_sibling_specs(home: &super::InstallationHome, names: &[&str]) {
@@ -289,17 +305,6 @@ fn inspection_after_authorization_reads_the_current_spec_rows() {
     assert_eq!(plain.engine.cases_spec(), reused.engine.cases_spec());
     drop((plain, reused));
 
-    add_sibling_specs(&home, &["fresh"]);
-    let reused = open_inspect_reusing(&home, Some(&carried.decoded)).unwrap();
-    assert!(
-        reused
-            .engine
-            .cases_spec()
-            .canonical_cases_json()
-            .contains("sec-open")
-    );
-    drop(reused);
-
     let one = sha256_hex(
         &open_trail_from(&home, TrailMode::ReadOnly, InstallationSource::None)
             .unwrap()
@@ -329,6 +334,124 @@ fn inspection_after_authorization_reads_the_current_spec_rows() {
     conn.execute("DELETE FROM spec_artifacts WHERE cases_hash = ?1", [&one])
         .unwrap();
     assert!(open_inspect_reusing(&home, Some(&carried.decoded)).is_ok());
+}
+
+const SEAT_ALL: StatusScope = StatusScope::All;
+
+fn status_all_doc(root: &Path, seat: Option<&str>) -> (Value, CaseCounters) {
+    let mut cmd = status_specs()[0].clone();
+    cmd.scope = SEAT_ALL;
+    let (out, counts) = run_counted_status(root, seat, &cmd);
+    let mut doc: Value = serde_json::from_str(&out).unwrap();
+    for row in doc["yourTurn"].as_array_mut().into_iter().flatten() {
+        row.as_object_mut().unwrap().remove("ageMs");
+    }
+    (doc, counts)
+}
+
+fn assert_seat_matches_operator_after(
+    tag: &str,
+    mutate: impl FnOnce(&super::InstallationHome, &Path) + 'static,
+) -> (Value, CaseCounters) {
+    let (root, home) = setup_section_home(tag, 2);
+    add_sibling_specs(&home, &["one", "two", "three"]);
+    let rows_before = status_all_doc(&root, None).0["yourTurn"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(rows_before, 2);
+    let at = root.to_path_buf();
+    super::super::boundary::set(move || mutate(&home, &at));
+    let seat = with_fixed_now(TimestampMs::new(1_000), || {
+        status_all_doc(&root, Some(SEAT))
+    });
+    let operator = with_fixed_now(TimestampMs::new(1_000), || status_all_doc(&root, None));
+    assert_eq!(seat.0, operator.0);
+    seat
+}
+
+#[test]
+fn status_all_shows_a_case_committed_between_authorization_and_inspection() {
+    let held = Rc::new(RefCell::new(None));
+    let keep = Rc::clone(&held);
+    let (doc, _) = assert_seat_matches_operator_after("cli-boundary-commit", move |home, _| {
+        let mut rw = open_trail_from(home, TrailMode::ReadWrite, InstallationSource::None).unwrap();
+        let work = ProtocolName::new("work").unwrap();
+        rw.engine.open_case(&work, DataMap::new()).unwrap();
+        rw.commit().unwrap();
+        *keep.borrow_mut() = Some(rw);
+    });
+    assert_eq!(doc["yourTurn"].as_array().unwrap().len(), 3, "{doc}");
+    drop(held);
+}
+
+#[test]
+fn status_all_replays_when_the_checkpoint_vanishes_after_authorization() {
+    let (doc, counts) = assert_seat_matches_operator_after("cli-boundary-ckpt", |home, _| {
+        fs::remove_file(home.state_dir.join(ENGINE_CHECKPOINT)).unwrap();
+    });
+    assert_eq!(doc["yourTurn"].as_array().unwrap().len(), 2, "{doc}");
+    assert!(counts.facts_replayed > 0, "{}", counts.facts_replayed);
+}
+
+#[test]
+fn status_all_reads_a_trail_replaced_or_removed_after_authorization() {
+    let (donor_root, donor) = setup_section_home("cli-boundary-donor", 5);
+    let donor_trail = donor.share_dir.join("trail.sqlite");
+    let (doc, _) = assert_seat_matches_operator_after("cli-boundary-replace", move |home, _| {
+        let trail = home.share_dir.join("trail.sqlite");
+        for suffix in ["-wal", "-shm"] {
+            drop(fs::remove_file(format!("{}{suffix}", trail.display())));
+        }
+        fs::copy(&donor_trail, &trail).unwrap();
+    });
+    assert_eq!(doc["yourTurn"].as_array().unwrap().len(), 5, "{doc}");
+    drop(donor_root);
+
+    let (doc, _) = assert_seat_matches_operator_after("cli-boundary-gone", |home, _| {
+        let trail = home.share_dir.join("trail.sqlite");
+        for suffix in ["", "-wal", "-shm"] {
+            drop(fs::remove_file(format!("{}{suffix}", trail.display())));
+        }
+    });
+    assert_eq!(doc["yourTurn"].as_array().unwrap().len(), 0, "{doc}");
+}
+
+type Event<'a> = Box<dyn FnOnce() -> bool + 'a>;
+
+struct Events<'a>(VecDeque<Event<'a>>);
+
+impl WatchSource for Events<'_> {
+    fn wait_change(&mut self) -> Result<bool, Refusal> {
+        Ok(self.0.pop_front().is_some_and(|event| event()))
+    }
+}
+
+#[test]
+fn status_all_watch_reauthorizes_every_frame_and_refuses_once_access_is_lost() {
+    let (root, home) = setup_section_home("cli-watch-revoke", 2);
+    let env = watch_env(&root, Some(SEAT));
+    let trail = home.share_dir.join("trail.sqlite");
+    let revoke: Event<'_> = Box::new(move || {
+        for suffix in ["", "-wal", "-shm"] {
+            drop(fs::remove_file(format!("{}{suffix}", trail.display())));
+        }
+        true
+    });
+    let events = Events([revoke].into());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = watch_status_with_source(env, StatusScope::All, events, &mut out, &mut err).unwrap();
+    let frames: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(code, ExitCode::from(1));
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    assert_eq!(frames[0]["multiInstance"], true);
+    assert_eq!(frames[0]["yourTurn"].as_array().unwrap().len(), 2);
+    assert_eq!(frames[1]["error"]["code"], "SEAT_VIEW_REFUSED");
+    assert!(frames[1].get("instances").is_none(), "{}", frames[1]);
 }
 
 pub(super) fn assert_warm_authorization(root: &Path) {

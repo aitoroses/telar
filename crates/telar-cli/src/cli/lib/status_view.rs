@@ -50,8 +50,8 @@ const STOPPED_HOST_HINT: &str = "No telar host is running. Start it with `telar 
 const STALE_PASS_MS: i64 = 300_000;
 const ONBOARDING_LINE: &str = "no instance is registered; start with telar init <installation>";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum StatusScope {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusScope {
     Single,
     All,
 }
@@ -206,6 +206,7 @@ fn watch_status<O: Write, E: Write>(
 
 pub fn watch_status_with_source<S: WatchSource, O: Write, E: Write>(
     env: WatchEnv,
+    scope: StatusScope,
     source: S,
     out: &mut O,
     err: &mut E,
@@ -213,7 +214,7 @@ pub fn watch_status_with_source<S: WatchSource, O: Write, E: Write>(
     let cli_env = env.into_cli_env();
     let cmd = StatusCmd {
         all_cases: false,
-        scope: StatusScope::Single,
+        scope,
         since_raw: None,
         check: CheckMode::Normal,
         watch: WatchMode::Watch,
@@ -576,8 +577,7 @@ fn inspect_trail(
     }
     let reuse = opts
         .carried
-        .filter(|seat| seat.installation == reg.home.name)
-        .map(|seat| &seat.decoded);
+        .and_then(|seat| seat.decoded_for(&reg.home.name));
     let opened = open_inspect_reusing(&reg.home, reuse).map_err(|raw| split_error_code(&raw))?;
     let res = inspect_engine(&opened.engine, &reg.home, opts.cutoff, counts, err);
     close_plugins(&opened.plugins, err).map_err(|e| status_err("TRAIL_ERROR", e.to_string()))?;

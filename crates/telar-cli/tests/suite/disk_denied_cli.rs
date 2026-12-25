@@ -4,7 +4,7 @@
     reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
 )]
 pub(crate) mod tests {
-    use crate::support::{telar_cmd, telar_process};
+    use crate::support::{telar_cmd, telar_process, watch_single};
     use assert_cmd::Command;
     use serde_json::Value;
     #[cfg(target_os = "linux")]
@@ -24,7 +24,7 @@ pub(crate) mod tests {
     use std::process::{Child, ChildStdout, Stdio};
     #[cfg(target_os = "linux")]
     use std::thread;
-    use telar_cli::cli::{WatchEnv, WatchSource, host_once_with_clock, watch_status_with_source};
+    use telar_cli::cli::{WatchEnv, WatchSource, host_once_with_clock};
     use telar_core::case::Refusal;
     use telar_core::protocol::{parse_exact_json, validate_json_schema};
     use telar_core::world::{AllowedCommand, GrantIssuer, ManualClock, PowerKind, TimestampMs};
@@ -535,13 +535,12 @@ export const { declare, call } = NAME;
             fs::set_permissions(&locked_restore, Permissions::from_mode(0o700)).unwrap();
         }));
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = watch_status_with_source(
+        let code = watch_single(
             env.watch_env(&alpha_dir),
             ScriptedWatch { events },
             &mut out,
             &mut err,
-        )
-        .unwrap();
+        );
         assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&err));
         let frames: Vec<Value> = String::from_utf8(out)
             .unwrap()

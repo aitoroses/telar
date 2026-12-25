@@ -22,6 +22,8 @@ pub(super) fn resolve_entries_carrying(
 ) -> Result<EntriesCarrying, Refusal> {
     if scope == StatusScope::All {
         let carried = authorize_cross_instance(cli_env)?;
+        #[cfg(test)]
+        super::case_view_test::boundary::run();
         return InstallationHome::list_registered(cli_env)
             .map(|entries| (entries, carried))
             .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."));

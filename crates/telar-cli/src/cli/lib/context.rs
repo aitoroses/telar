@@ -299,6 +299,12 @@ pub(super) struct SeatSpecs {
     pub decoded: DecodedSpecs,
 }
 
+impl SeatSpecs {
+    pub(super) fn decoded_for(&self, installation: &str) -> Option<&DecodedSpecs> {
+        (self.installation == installation).then_some(&self.decoded)
+    }
+}
+
 pub(super) fn authorize_cross_instance(cli_env: &CliEnv) -> Result<Option<SeatSpecs>, Refusal> {
     let Some(address) = seat_address(cli_env)? else {
         return Ok(None);
