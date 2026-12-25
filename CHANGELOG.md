@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.62.2](https://github.com/aitoroses/telar/compare/v6.62.1...v6.62.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cli:** price only the verified interview reply ([#878](https://github.com/aitoroses/telar/issues/878)) ([4d99670](https://github.com/aitoroses/telar/commit/4d99670b3b31bac1b817368997e33bddc353db4f))
+
 ## [6.62.1](https://github.com/aitoroses/telar/compare/v6.62.0...v6.62.1) (2026-12-25)
 
 
