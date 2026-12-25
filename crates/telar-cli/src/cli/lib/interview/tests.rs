@@ -108,7 +108,7 @@ fn only_one_successful_response_from_the_requested_session_counts() {
 }
 
 #[test]
-fn include_only_known_costs_on_the_verified_reply() {
+fn session_totals_never_price_the_interview() {
     let args = InterviewArgs {
         seat: "s-1".into(),
         work: "f-1".into(),
@@ -116,14 +116,16 @@ fn include_only_known_costs_on_the_verified_reply() {
         json: true,
     };
     let mut result = json!({"session_id":SESSION, "subtype":"success", "num_turns":1, "permission_denials":[], "is_error":false, "result":"hello"});
-    let mut expected = json!({"seat":"s-1", "work":"f-1", "recollection":"hello"});
-    for invalid in [json!(null), json!("1.00"), json!(-1), json!(false)] {
-        result["total_cost_usd"] = invalid;
-        assert_eq!(answer(&result, SESSION).unwrap().json(&args), expected);
-    }
-    for amount in [0.0, 0.123] {
-        result["total_cost_usd"] = json!(amount);
-        expected["usd"] = json!(amount);
+    let expected = json!({"seat":"s-1", "work":"f-1", "recollection":"hello"});
+    for total in [
+        json!(null),
+        json!("1.00"),
+        json!(-1),
+        json!(false),
+        json!(0),
+        json!(9.75),
+    ] {
+        result["total_cost_usd"] = total;
         assert_eq!(answer(&result, SESSION).unwrap().json(&args), expected);
     }
 }
@@ -161,16 +163,84 @@ fn interview_errors_use_only_fixed_labels_from_the_requested_session() {
 
 #[test]
 fn verify_the_append_before_reporting_success() {
+    let check = |before: &[u8], after: &[u8], id: &str| {
+        persisted(
+            before,
+            after,
+            id,
+            &json!({}),
+            super::Answer {
+                recollection: "hello".into(),
+                usd: None,
+            },
+        )
+    };
     let prior = b"original\n";
     let line = |kind: &str| {
         json!({"type":"assistant","sessionId":SESSION,"message":{"content":[{"type":kind}]}})
             .to_string()
     };
     let good = format!("original\n{}\n", line("text"));
-    assert!(persisted(prior, good.as_bytes(), SESSION).is_some());
-    assert!(persisted(prior, good.as_bytes(), "other").is_none());
-    assert!(persisted(prior, prior, SESSION).is_none());
-    assert!(persisted(b"changed", good.as_bytes(), SESSION).is_none());
+    assert!(
+        check(prior, good.as_bytes(), SESSION)
+            .unwrap()
+            .usd
+            .is_none()
+    );
+    assert!(check(prior, good.as_bytes(), "other").is_none());
+    assert!(check(prior, prior, SESSION).is_none());
+    assert!(check(b"changed", good.as_bytes(), SESSION).is_none());
     let tool = format!("{good}{}\n", line("tool_use"));
-    assert!(persisted(prior, tool.as_bytes(), SESSION).is_none());
+    assert!(check(prior, tool.as_bytes(), SESSION).is_none());
+}
+
+#[test]
+fn price_one_new_message_once_even_when_split_into_blocks() {
+    let config = json!({"pricing":{"exact":{"input":3,"output":5,"cacheRead":1,"cacheWrite":4,"cacheWrite1h":8}}});
+    let event = json!({"type":"assistant","sessionId":SESSION,"message":{
+        "id":"new","model":"exact","content":[{"type":"text"}],"usage":{
+            "input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":100,
+            "cache_creation_input_tokens":100,
+            "cache_creation":{"ephemeral_5m_input_tokens":60,"ephemeral_1h_input_tokens":40}
+        }
+    }});
+    let mut previous = event.clone();
+    previous["message"]["id"] = json!("previous");
+    let before = format!("{previous}\n");
+    let mut thinking = event.clone();
+    thinking["message"]["content"][0]["type"] = json!("thinking");
+    let read = |delta: String, cfg: &serde_json::Value| {
+        let result = json!({"session_id":SESSION, "subtype":"success", "num_turns":1, "permission_denials":[], "is_error":false, "result":"hello", "total_cost_usd":23});
+        let answer = response(0, &result.to_string(), SESSION).unwrap();
+        let after = format!("{before}{delta}\n");
+        let reply = persisted(before.as_bytes(), after.as_bytes(), SESSION, cfg, answer).unwrap();
+        assert_eq!(reply.recollection, "hello");
+        reply.usd
+    };
+    assert_eq!(read(event.to_string(), &config), Some(0.00466));
+    assert_eq!(read(format!("{thinking}\n{event}"), &config), Some(0.00466));
+    assert_eq!(read(format!("{previous}\n{event}"), &config), None);
+    let mut changed = thinking;
+    changed["message"]["usage"]["input_tokens"] = json!(1);
+    assert_eq!(read(format!("{changed}\n{event}"), &config), None);
+    for path in [
+        "/message/id",
+        "/message/usage/cache_creation",
+        "/message/usage/output_tokens",
+    ] {
+        let mut partial = event.clone();
+        *partial.pointer_mut(path).unwrap() = json!(null);
+        assert_eq!(read(partial.to_string(), &config), None);
+    }
+    let mut mismatch = event.clone();
+    mismatch["message"]["usage"]["cache_creation_input_tokens"] = json!(101);
+    assert_eq!(read(mismatch.to_string(), &config), None);
+    let mut wrong = event.clone();
+    wrong["message"]["model"] = json!("other");
+    assert_eq!(read(wrong.to_string(), &config), None);
+    let mut incomplete = config;
+    incomplete["pricing"]["exact"]["cacheWrite1h"] = json!(null);
+    assert_eq!(read(event.to_string(), &incomplete), None);
+    let free = json!({"pricing":{"exact":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"cacheWrite1h":0}}});
+    assert_eq!(read(event.to_string(), &free), Some(0.0));
 }
