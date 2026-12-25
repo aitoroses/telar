@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.62.1](https://github.com/aitoroses/telar/compare/v6.62.0...v6.62.1) (2026-12-25)
+
+
+### Performance Improvements
+
+* **cli:** reuse seat state across status rows ([#874](https://github.com/aitoroses/telar/issues/874)) ([a78a515](https://github.com/aitoroses/telar/commit/a78a5153f893ceea1859a693bb5e521b6b8fcdeb))
+
 ## [6.62.0](https://github.com/aitoroses/telar/compare/v6.61.2...v6.62.0) (2026-12-24)
 
 
