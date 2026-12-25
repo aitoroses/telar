@@ -3,13 +3,13 @@ use super::{InstallationHome, StatusRotatedDoc, seat_case_id};
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{OpenDebt, SeatMessage};
 use telar_core::protocol::{CaseId, RoleName};
-use telar_core::seat::SeatId;
+use telar_core::seat::{SeatHolder, SeatId};
 use telar_core::world::TimestampMs;
 use telar_std::host::{
     RunnerState, SeatRunnerState, TurnPhase, TurnRecord, holder_rotations, merge_seat_holder,
 };
 
-pub(super) struct Seats {
+pub(in super::super) struct Seats {
     states: BTreeMap<SeatId, SeatRunnerState>,
     manual: BTreeSet<SeatId>,
     pub(super) rotated: Vec<StatusRotatedDoc>,
@@ -43,6 +43,21 @@ pub(super) fn read_seats(home: &InstallationHome, engine: &TrailEngine) -> Seats
         seats.states.insert(id.clone(), state);
     }
     seats
+}
+
+impl Seats {
+    pub(in super::super) fn is_manual(&self, id: &SeatId) -> bool {
+        self.manual.contains(id)
+    }
+
+    pub(in super::super) fn merged_holder(
+        &self,
+        id: &SeatId,
+        holder: &SeatHolder,
+    ) -> BTreeMap<String, String> {
+        let runtime = self.states.get(id).map(|s| &s.runtime_state);
+        merge_seat_holder(holder, runtime.unwrap_or(&BTreeMap::new()))
+    }
 }
 
 #[derive(Default)]

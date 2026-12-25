@@ -710,7 +710,7 @@ fn inspect_engine(
         .map_err(|msg| status_err("STATE_ERROR", msg))?;
     let maps = StatusCaseMaps {
         holds: &holds,
-        home,
+        seats: &seats,
         turns: &turns,
         coverage: &coverage,
         stranded: &stranded,
@@ -810,7 +810,7 @@ fn stranded_map(engine: &TrailEngine, faults: &GateFaultMap) -> BTreeMap<CaseId,
 
 struct StatusCaseMaps<'a> {
     holds: &'a BTreeMap<String, String>,
-    home: &'a InstallationHome,
+    seats: &'a activity::Seats,
     turns: &'a BTreeMap<String, TurnRecord>,
     coverage: &'a BTreeMap<CaseId, activity::Coverage<'a>>,
     stranded: &'a BTreeMap<CaseId, String>,
@@ -955,7 +955,7 @@ fn status_kind(
     maps: &StatusCaseMaps<'_>,
 ) -> StatusCaseKind {
     match status {
-        CaseStatus::YourTurn(a) => your_turn_case_kind(maps.home, engine, cid, &a.roles),
+        CaseStatus::YourTurn(a) => your_turn_case_kind(maps.seats, engine, cid, &a.roles),
         CaseStatus::Running(a) => StatusCaseKind::Running {
             roles: a.roles.iter().map(|r| r.as_str().to_owned()).collect(),
         },
@@ -1052,7 +1052,7 @@ fn build_seat_key_error_docs(errors: &BTreeMap<String, ErrorRecord>) -> Vec<Stat
 }
 
 #[path = "status_activity.rs"]
-mod activity;
+pub(super) mod activity;
 use activity::status_runner_error_code;
 fn build_runner_error_docs(
     active_ids: &BTreeSet<String>,

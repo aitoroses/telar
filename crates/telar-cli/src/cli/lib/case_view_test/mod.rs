@@ -7,6 +7,7 @@ struct CaseCounters {
     checkpoint_restores: u64,
     case_rows: usize,
     status_sql_stmts: u64,
+    seat_state_reads: u64,
     completion_sql_stmts: u64,
     facts_replayed: u64,
     section_stats: Vec<(i64, i64)>,
@@ -46,13 +47,13 @@ pub(super) fn note_completion_sql(stmts: u64) {
         .with_borrow_mut(|s| s.completion_sql_stmts = s.completion_sql_stmts.saturating_add(stmts));
 }
 
-pub(super) fn note_section_delta(before: (i64, i64), after: (i64, i64)) {
-    COUNTERS.with(|c| {
-        c.borrow_mut().section_stats.push((
-            after.0.saturating_sub(before.0),
-            after.1.saturating_sub(before.1),
-        ));
-    });
+pub(super) fn note_seat_state_read() {
+    COUNTERS.with_borrow_mut(|s| s.seat_state_reads = s.seat_state_reads.saturating_add(1));
+}
+
+pub(super) fn note_section_delta(b: (i64, i64), a: (i64, i64)) {
+    let delta = (a.0.saturating_sub(b.0), a.1.saturating_sub(b.1));
+    COUNTERS.with_borrow_mut(|s| s.section_stats.push(delta));
 }
 
 #[cfg(test)]

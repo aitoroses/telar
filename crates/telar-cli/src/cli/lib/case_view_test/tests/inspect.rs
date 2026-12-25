@@ -1,8 +1,9 @@
 use super::{
-    CaseCmd, CaseMode, Connection, DataMap, ENGINE_CHECKPOINT, ExitCode, Format,
-    InstallationSource, PagerMode, Path, PhaseFilter, ProtocolName, SeatId, Streams, TimestampMs,
-    TrailMode, WatchMode, base_cases_cmd, cmd_case, fs, open_trail_from, run_counted_cases,
-    run_counted_status, setup_section_home, sha256_hex, status_specs, test_env, with_fixed_now,
+    CaseCmd, CaseId, CaseMode, Connection, DataMap, ENGINE_CHECKPOINT, ExitCode, Format,
+    InstallationSource, PagerMode, Path, PhaseFilter, ProtocolName, RoleName, SeatId, SeatKey,
+    StatusScope, Streams, TimestampMs, TrailMode, Value, WatchMode, base_cases_cmd, cmd_case, fs,
+    open_trail_from, run_counted_cases, run_counted_status, setup_section_home, sha256_hex,
+    status_specs, test_env, with_fixed_now,
 };
 use telar_view::build::StoryMode;
 
@@ -198,4 +199,42 @@ fn unmigrated_trail_story_stays_readonly_and_rw_restores_seat_closed_index() {
     rw2.commit().unwrap();
     drop(rw2);
     assert!(has_index(&trail));
+}
+
+#[test]
+fn status_all_reads_each_seat_state_once_however_many_cases_are_open() {
+    let status_all = |cases: usize, seats: usize| {
+        let (root, home) = setup_section_home(&format!("cli-seat-reads-{cases}-{seats}"), cases);
+        let mut rw =
+            open_trail_from(&home, TrailMode::ReadWrite, InstallationSource::None).unwrap();
+        let role = RoleName::new("lead").unwrap();
+        for idx in 1..=seats {
+            let case_id = CaseId::new(format!("c-{idx:06}")).unwrap();
+            rw.engine
+                .bind_seat(role.clone(), SeatKey::Case { case_id })
+                .unwrap();
+        }
+        rw.commit().unwrap();
+        let active = rw
+            .engine
+            .seats()
+            .values()
+            .filter(|r| r.as_active().is_some())
+            .count();
+        drop(rw);
+        let mut cmd = status_specs()[0].clone();
+        cmd.scope = StatusScope::All;
+        let (out, counts) = run_counted_status(&root, None, &cmd);
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        let rows = doc["yourTurn"].as_array().unwrap().len();
+        assert_eq!(
+            (rows, counts.seat_state_reads),
+            (cases, u64::try_from(active).unwrap())
+        );
+        active
+    };
+    let (few, many) = (status_all(3, 3), status_all(9, 3));
+    let more_seats = status_all(9, 5);
+    assert_eq!(few, many);
+    assert_eq!(more_seats, many + 2);
 }
