@@ -18,12 +18,14 @@ use super::steps::{mutate_case_data, record_state_entry};
 use super::table_apply::{
     case_listens_for_check, impossible_step, proto_for, record_case_cancelled,
 };
+use super::unseated::UnseatedDebt;
 use super::{
     ActiveWait, AnswerEvidence, AwaitedCheck, BatchAnswer, CasePhase, CaseSnapshot, CaseTable,
     ExactCheckArgs, LateAdvisory, PendingAction, ReplayError, Seams, StepMove, WorldReducer,
 };
 use crate::protocol::{
-    CaseId, CasesHash, CasesSpec, CheckId, DataMap, FactId, StepName, ValidatorRegistry,
+    CaseId, CasesHash, CasesSpec, CheckId, DataMap, FactId, RoleBinding, RoleName, StepName,
+    ValidatorRegistry,
 };
 use crate::seat::{Principal, SeatId, SeatLabels, SeatRecord};
 use crate::trail::{
@@ -135,6 +137,15 @@ impl SeatProjection {
     #[must_use]
     pub fn snapshots(&self) -> BTreeMap<CaseId, CaseSnapshot> {
         self.reducer.snapshots()
+    }
+    #[must_use]
+    pub fn case_unseated_debts(
+        &self,
+        case_id: &CaseId,
+        bindings: &BTreeMap<RoleName, RoleBinding>,
+        seams: Seams<'_>,
+    ) -> Vec<UnseatedDebt> {
+        super::unseated::projected_unseated(self, case_id, bindings, seams)
     }
     #[must_use]
     pub fn adopted_spec(&self) -> Option<&CasesSpec> {

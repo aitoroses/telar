@@ -36,6 +36,7 @@ mod restage;
 mod rule_version;
 mod steps;
 mod table_apply;
+mod unseated;
 mod wait_steps;
 mod wait_withdraw;
 
@@ -74,6 +75,7 @@ pub use self::replay::{
 pub use self::reply::{
     ASK_INPUT, REPLY_INPUT, REPLY_READ_INPUT, SeatInput, SeatQuestion, SeatReply,
 };
+pub use self::unseated::{UnseatedDebt, case_unseated_debts, unseated_debts};
 pub use self::wait_withdraw::ActiveWait;
 
 use self::delivery::{PendingDelivery, RecordedMessage};

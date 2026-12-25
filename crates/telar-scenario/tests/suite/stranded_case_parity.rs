@@ -253,6 +253,10 @@ mod tests {
             self.note(cid);
             StrandedSource::case_stranded_parts(self.inner, cid)
         }
+        fn case_seatable_debts(&self, cid: &CaseId) -> Vec<OpenDebt> {
+            self.note(cid);
+            StrandedSource::case_seatable_debts(self.inner, cid)
+        }
         fn debt_spent_steps(&self, debt: &OpenDebt) -> Option<Vec<StepName>> {
             self.note(debt.case_id());
             self.inner.debt_spent_steps(debt)

@@ -303,7 +303,10 @@ impl Search {
         let replayed = world.replayed.take().unwrap_or(live);
         self.report.deepest = self.report.deepest.max(world.depth);
         let shown = shown_debts(&replayed);
-        for case in stranded((&replayed, &shown), |_| false) {
+        for case in stranded(
+            (&replayed, shown.iter().map(|(_, d)| d.case_id()).collect()),
+            |_| false,
+        ) {
             let found = Found::stranded(&case, &world.root, &world.path);
             world.found.push(found);
         }

@@ -25,7 +25,7 @@ use super::observers::observe_in_installation;
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::InstallationWorld;
 use super::seat_identity::{is_manual_seat, manual_holder};
-use super::show::{ended_seat_ids, uncovered_debts};
+use super::show::ended_seat_ids;
 use super::sources::{SourceReports, poll_sources};
 use super::turn_pool::{CancelReason, TurnPool};
 use super::watch::WatchEnv;
@@ -35,7 +35,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::{cell::RefCell, rc::Rc};
-use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, EngineError, OpenDebt, Refusal};
+use telar_core::case::{
+    AwaitedCheck, CheckOutcome, Engine, EngineError, OpenDebt, Refusal, unseated_debts,
+};
 use telar_core::protocol::{LabelKey, LabelValue, RoleName, data_map_to_value, sha256_bytes_hex};
 use telar_core::seat::{SeatId, SeatKey, SeatLabels};
 use telar_core::trail::Evidence;
@@ -814,11 +816,8 @@ fn resolve_seat_keys(engine: &TrailEngine) -> (SeatRequests, BTreeMap<String, Er
     let mut existing = existing_seat_keys(engine);
     let mut to_bind = SeatRequests::new();
     let mut errors = BTreeMap::new();
-    for debt in uncovered_debts(engine) {
-        if !debt.is_waiting() && !debt.is_optional() {
-            continue;
-        }
-        let binding = match engine.seat_key_for(debt.role(), debt.case_id()) {
+    for (debt, key) in unseated_debts(engine) {
+        let binding = match key {
             Ok(key) => key,
             Err(e) => {
                 let key = seat_key_error_key(debt.role().as_str(), debt.case_id().as_str());

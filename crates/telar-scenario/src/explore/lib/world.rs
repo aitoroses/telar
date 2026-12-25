@@ -9,11 +9,11 @@ use std::rc::Rc;
 use telar_core::case::{
     ActiveWait, AnswerNeed, AwaitedCheck, CaseGateContext, CasePhase, CaseSnapshot, DebtSubject,
     Engine, EngineError, MessageMove, NeedStatus, OpenDebt, OpenReceipt, ReceiptKind,
-    SeatProjection,
+    SeatProjection, case_unseated_debts,
 };
 use telar_core::protocol::{
     ArgValue, CaseField, CaseId, CasesSpec, CheckId, DataMap, ExactJson, NamespacedName, NeedSpec,
-    ProtocolName, RoleName, StateName, StepName, ValidatorRegistry, cmp_data_map,
+    ProtocolName, RoleBinding, RoleName, StateName, StepName, ValidatorRegistry, cmp_data_map,
 };
 use telar_core::seat::{SeatId, SeatKey, SeatLabels};
 use telar_core::trail::{FactId, MemoryTrailStore, TrailStore, WaitTarget};
@@ -178,6 +178,7 @@ pub trait StrandedSource {
         r.retain(|x| x.case_id() == cid);
         (s.into_keys().collect(), d, r)
     }
+    fn case_seatable_debts(&self, cid: &CaseId) -> Vec<OpenDebt>;
     fn debt_spent_steps(&self, debt: &OpenDebt) -> Option<Vec<StepName>>;
     fn open_receipts(&self) -> Vec<OpenReceipt>;
     fn message_moves(&self, cid: &CaseId) -> Vec<MessageMove>;
@@ -205,6 +206,13 @@ impl<S: TrailStore, C: Clock> StrandedSource for Engine<S, C> {
         let ch = self.case_children(cid).cloned().unwrap_or_default();
         let (ds, rs) = (self.case_seat_answerable(cid), self.case_open_receipts(cid));
         (ch, ds, rs)
+    }
+    fn case_seatable_debts(&self, cid: &CaseId) -> Vec<OpenDebt> {
+        let unseated = case_unseated_debts(self, cid);
+        unseated
+            .into_iter()
+            .filter_map(|(debt, key)| key.is_ok().then_some(debt))
+            .collect()
     }
     fn debt_spent_steps(&self, debt: &OpenDebt) -> Option<Vec<StepName>> {
         Self::debt_spent_steps(self, debt)
@@ -235,6 +243,7 @@ impl<S: TrailStore, C: Clock> StrandedSource for Engine<S, C> {
 
 pub struct ProjectedStranded<'a> {
     projection: &'a SeatProjection,
+    bindings: BTreeMap<RoleName, RoleBinding>,
     validators: &'a ValidatorRegistry,
     evaluators: RefCell<&'a mut dyn CheckEvaluator>,
 }
@@ -254,9 +263,16 @@ impl<'a> ProjectedStranded<'a> {
     ) -> Self {
         Self {
             projection,
+            bindings: BTreeMap::new(),
             validators,
             evaluators: RefCell::new(evaluators),
         }
+    }
+
+    #[must_use]
+    pub fn with_role_bindings(mut self, bindings: BTreeMap<RoleName, RoleBinding>) -> Self {
+        self.bindings = bindings;
+        self
     }
 }
 
@@ -267,6 +283,15 @@ impl StrandedSource for ProjectedStranded<'_> {
     }
     fn snapshots(&self) -> BTreeMap<CaseId, CaseSnapshot> {
         self.projection.snapshots()
+    }
+    fn case_seatable_debts(&self, cid: &CaseId) -> Vec<OpenDebt> {
+        let mut e = self.evaluators.borrow_mut();
+        let (proj, bindings) = (self.projection, &self.bindings);
+        let unseated = proj.case_unseated_debts(cid, bindings, (self.validators, &mut **e));
+        unseated
+            .into_iter()
+            .filter_map(|(debt, key)| key.is_ok().then_some(debt))
+            .collect()
     }
     fn debt_spent_steps(&self, debt: &OpenDebt) -> Option<Vec<StepName>> {
         self.projection.debt_spent_steps(debt)
@@ -426,7 +451,9 @@ pub fn stranded_case<T: StrandedSource>(
         let cs = eng.case_awaited_checks(&id);
         let chk = !br && cs.iter().any(|c| !c.advisory() && !unobs(c));
         let mut ok = rec || (open && (!eng.message_moves(&id).is_empty() || chk));
-        for (_, d) in debts.into_iter().filter(|(_, d)| !(d.is_optional() && br)) {
+        let seated = debts.into_iter().map(|(_, d)| d);
+        let held = seated.chain(eng.case_seatable_debts(&id));
+        for d in held.filter(|d| !(d.is_optional() && br)) {
             match eng.debt_spent_steps(&d) {
                 None => ok = true,
                 Some(xs) if &id == cid => sp.extend(xs.into_iter().map(|s| (s, d.role().clone()))),
@@ -456,21 +483,23 @@ pub fn stranded_cases<T: StrandedSource>(
         .filter(|s| is_open(s) && case_has_broken_gate(engine, s, &unobservable))
         .map(|s| s.id().clone())
         .collect();
-    let mut shown = Vec::new();
+    let mut held: Vec<CaseId> = Vec::new();
     let mut spent: BTreeMap<CaseId, SpentSteps> = BTreeMap::new();
-    for (seat, debt) in shown_debts(engine) {
+    let seatable = snaps.keys().flat_map(|cid| engine.case_seatable_debts(cid));
+    let debts = shown_debts(engine).into_iter().map(|(_, debt)| debt);
+    for debt in debts.chain(seatable) {
         if debt.is_optional() && broken.contains(debt.case_id()) {
             continue;
         }
         let Some(steps) = engine.debt_spent_steps(&debt) else {
-            shown.push((seat, debt));
+            held.push(debt.case_id().clone());
             continue;
         };
         let role = debt.role();
         let by_case = spent.entry(debt.case_id().clone()).or_default();
         by_case.extend(steps.into_iter().map(|step| (step, role.clone())));
     }
-    let stuck = stranded((engine, &shown), unobservable).into_iter();
+    let stuck = stranded((engine, held.iter().collect()), unobservable).into_iter();
     stuck
         .map(|case| {
             let steps = spent.remove(case.id()).unwrap_or_default();
@@ -480,7 +509,7 @@ pub fn stranded_cases<T: StrandedSource>(
 }
 
 pub(super) fn stranded<T: StrandedSource>(
-    (eng, shown): (&T, &Shown),
+    (eng, shown): (&T, Vec<&CaseId>),
     unobservable: impl Fn(&AwaitedCheck) -> bool,
 ) -> Vec<CaseSnapshot> {
     let snapshots = eng.snapshots();
@@ -496,9 +525,7 @@ pub(super) fn stranded<T: StrandedSource>(
         r.deadline_at().is_some()
             || (r.kind() == ReceiptKind::Read && !r.delivered_seats().is_empty())
     });
-    let held = held
-        .map(OpenReceipt::case_id)
-        .chain(shown.iter().map(|(_, d)| d.case_id()));
+    let held = held.map(OpenReceipt::case_id).chain(shown);
     let alone = |id: &&CaseId| {
         !eng.message_moves(id).is_empty()
             || (!broken.contains(*id)

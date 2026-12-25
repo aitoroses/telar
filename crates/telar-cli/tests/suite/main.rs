@@ -87,6 +87,7 @@ mod show_parity;
 mod status_cli;
 mod status_holder_link;
 mod status_surface;
+mod status_unseated;
 mod status_your_turn;
 mod stuck_escalation;
 mod support;

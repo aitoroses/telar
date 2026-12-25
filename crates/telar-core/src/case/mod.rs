@@ -17,6 +17,7 @@ pub use self::lib::{
     OpenedCase, OptionalStep, PendingAction, PinnedCase, ReadScope, ReadSnapshot, ReceiptKind,
     RecordNoticeRequest, Refusal, ReplayError, ReplayedWorld, RoleAvailability, SeatBrief,
     SeatDelivery, SeatDoc, SeatFilter, SeatMessage, SendMessageRequest, SlotEntry, SlotReason,
-    UnreadCaseMessage, UpcastProblem, answer_instructions, answer_instructions_for_variant,
-    replay_from_store, replay_from_store_with, replay_view_from_store_with, seat_is_actionable,
+    UnreadCaseMessage, UnseatedDebt, UpcastProblem, answer_instructions,
+    answer_instructions_for_variant, case_unseated_debts, replay_from_store,
+    replay_from_store_with, replay_view_from_store_with, seat_is_actionable, unseated_debts,
 };

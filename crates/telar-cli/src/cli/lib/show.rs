@@ -27,8 +27,8 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use telar_core::case::{
-    AwaitedCheck, CasePhase, CaseSnapshot, Engine, OpenDebt, Refusal, ReplayedWorld, SeatDelivery,
-    SeatDoc, SeatMessage, SeatProjection,
+    AwaitedCheck, CasePhase, CaseSnapshot, Engine, Refusal, ReplayedWorld, SeatDelivery, SeatDoc,
+    SeatMessage, SeatProjection,
 };
 use telar_core::protocol::{
     CaseId, DisplaySectionSpec, FactId, RoleName, ValidatorRegistry, ViewKind, data_map_to_value,
@@ -37,7 +37,6 @@ use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase, SeatRecord};
 use telar_core::world::{CheckEvaluator, ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_scenario::explore::{StrandedSource, stranded_case, stranded_cases};
-use telar_scenario::runner::debt_value;
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{self, ShowInputs, ShowMode};
 use telar_view::doc::ShowDoc;
@@ -639,44 +638,6 @@ fn active_seats(engine: &TrailEngine) -> impl Iterator<Item = &SeatId> {
     seats
         .filter(|(_, s)| s.as_active().is_some())
         .map(|(id, _)| id)
-}
-
-fn same_debt(a: &OpenDebt, b: &OpenDebt) -> bool {
-    (a.case_id(), a.role(), a.shape()) == (b.case_id(), b.role(), b.shape())
-        && (a.subject(), a.reason(), a.seat_label()) == (b.subject(), b.reason(), b.seat_label())
-}
-
-fn uncovered(debt: &OpenDebt, seated: &[OpenDebt]) -> Option<Value> {
-    let covering: Vec<&OpenDebt> = seated.iter().filter(|s| same_debt(s, debt)).collect();
-    let covers = |v: &String| {
-        covering
-            .iter()
-            .any(|s| s.variants().is_none_or(|sv| sv.contains(v)))
-    };
-    let variants = match debt.variants() {
-        None => covering.is_empty().then_some(Value::Null)?,
-        Some(all) => {
-            let left: Vec<&String> = all.iter().filter(|v| !covers(v)).collect();
-            (!left.is_empty()).then(|| json!(left))?
-        }
-    };
-    let mut value = debt_value(debt);
-    if let Some(map) = value.as_object_mut() {
-        map.insert("variants".to_owned(), variants);
-    }
-    Some(value)
-}
-
-pub(super) fn uncovered_debts(engine: &TrailEngine) -> Vec<OpenDebt> {
-    let seated: Vec<OpenDebt> = active_seats(engine)
-        .filter(|sid| engine.seat_matches_binding(sid))
-        .flat_map(|sid| engine.seat_answerable(sid))
-        .collect();
-    let cases = engine.snapshots().into_keys();
-    let debts = cases.flat_map(|cid| engine.answerable(&cid));
-    debts
-        .filter(|debt| uncovered(debt, &seated).is_some())
-        .collect()
 }
 
 pub(super) fn ended_seat_ids(engine: &TrailEngine) -> Vec<SeatId> {

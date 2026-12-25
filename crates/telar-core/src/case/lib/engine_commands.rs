@@ -601,37 +601,12 @@ fn validate_open_request<'a, S: TrailStore, C: Clock>(
     Ok(proto)
 }
 
-fn role_binding<'a, S: TrailStore, C: Clock>(
-    engine: &'a Engine<S, C>,
-    role: &RoleName,
-) -> &'a RoleBinding {
-    const BY_CASE: &RoleBinding = &RoleBinding::Case;
-    engine.bindings.get(role).unwrap_or(BY_CASE)
-}
-
 pub(super) fn seat_key_for<S: TrailStore, C: Clock>(
     engine: &Engine<S, C>,
     role: &RoleName,
     case_id: &CaseId,
 ) -> Result<SeatKey, EngineError> {
-    let record =
-        engine
-            .reducer
-            .table()
-            .cases
-            .get(case_id)
-            .ok_or_else(|| EngineError::UnknownCase {
-                case_id: case_id.as_str().to_owned(),
-            })?;
-    let binding = role_binding(engine, role);
-    record
-        .seating()
-        .key_for(role, binding)
-        .ok_or_else(|| EngineError::SeatKeyUnresolved {
-            role: role.as_str().to_owned(),
-            case_id: case_id.as_str().to_owned(),
-            binding: binding.clone(),
-        })
+    super::unseated::key_for((engine.reducer.table(), &engine.bindings), role, case_id)
 }
 
 pub(super) fn check_key_kind<S: TrailStore, C: Clock>(
@@ -639,13 +614,11 @@ pub(super) fn check_key_kind<S: TrailStore, C: Clock>(
     role: &RoleName,
     key: &SeatKey,
 ) -> Result<(), EngineError> {
-    let binding = role_binding(engine, role);
-    let blind_case = matches!(key, SeatKey::Case { case_id }
-        if engine.reducer.table().cases.get(case_id)
-            .is_some_and(|r| r.seating().case_bound_roles.contains(role)));
-    if key.is_of(binding) || blind_case {
+    let state = (engine.reducer.table(), &engine.bindings);
+    if super::unseated::key_matches(state, role, key) {
         return Ok(());
     }
+    let binding = engine.bindings.get(role).unwrap_or(&RoleBinding::Case);
     Err(EngineError::BindingKindMismatch {
         role: role.as_str().to_owned(),
         binding: binding.to_string(),
