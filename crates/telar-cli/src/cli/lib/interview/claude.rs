@@ -6,6 +6,7 @@ use super::isolation::{
 };
 use super::{Answer, Source};
 use core::time::Duration;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 use telar_core::protocol::{JsonInteger, parse_exact_json};
@@ -147,12 +148,9 @@ fn answer(json: &Value, id: &str) -> Option<Answer> {
         .chars()
         .filter(|c| !c.is_control() || *c == '\n')
         .collect();
-    (!text.trim().is_empty()).then(|| Answer {
+    (!text.trim().is_empty()).then_some(Answer {
         recollection: text,
-        usd: json
-            .get("total_cost_usd")
-            .and_then(Value::as_f64)
-            .filter(|n| n.is_finite() && *n >= 0.0),
+        usd: None,
     })
 }
 
@@ -182,9 +180,69 @@ fn response(exit: i32, stdout: &str, id: &str) -> Result<Answer, String> {
     answer(&json, id).ok_or_else(|| "no verified answer from the recorded session".into())
 }
 
-fn persisted(before: &[u8], after: &[u8], id: &str) -> Option<()> {
+#[derive(Deserialize, PartialEq, Eq)]
+struct MessageUsage {
+    id: String,
+    model: String,
+    usage: Counts,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+struct Counts {
+    input_tokens: u32,
+    output_tokens: u32,
+    cache_read_input_tokens: u32,
+    cache_creation_input_tokens: u32,
+    cache_creation: Option<Writes>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+struct Writes {
+    ephemeral_5m_input_tokens: u32,
+    ephemeral_1h_input_tokens: u32,
+}
+
+impl MessageUsage {
+    fn price(&self, cfg: &Value) -> Option<f64> {
+        if self.id.is_empty() || self.model.is_empty() {
+            return None;
+        }
+        let rates = cfg.get("pricing")?.get(&self.model)?.as_object()?;
+        let u = &self.usage;
+        let (short, long) = u.cache_creation.as_ref().map_or((0, 0), |w| {
+            (w.ephemeral_5m_input_tokens, w.ephemeral_1h_input_tokens)
+        });
+        if short.checked_add(long)? != u.cache_creation_input_tokens {
+            return None;
+        }
+        let mut cost = 0.0;
+        for (field, tokens) in [
+            ("input", u.input_tokens),
+            ("output", u.output_tokens),
+            ("cacheRead", u.cache_read_input_tokens),
+            ("cacheWrite", short),
+            ("cacheWrite1h", long),
+        ] {
+            if tokens > 0 {
+                let rate = rates.get(field)?.as_f64().filter(|n| *n >= 0.0)?;
+                cost = f64::from(tokens).mul_add(rate, cost);
+            }
+        }
+        cost.is_finite().then_some(cost / 1e6)
+    }
+}
+
+fn persisted(
+    before: &[u8],
+    after: &[u8],
+    id: &str,
+    cfg: &Value,
+    mut reply: Answer,
+) -> Option<Answer> {
     let delta = after.strip_prefix(before)?;
     let mut answered = false;
+    let mut usage = None;
+    let mut consistent = true;
     for line in delta.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
         let event: Value = serde_json::from_slice(line).ok()?;
         if event.get("type")? != "assistant" {
@@ -200,8 +258,12 @@ fn persisted(before: &[u8], after: &[u8], id: &str) -> Option<()> {
                 _ => return None,
             }
         }
+        let fragment = MessageUsage::deserialize(event.get("message")?).ok();
+        consistent &= fragment.is_some() && (usage.is_none() || usage == fragment);
+        usage = fragment;
     }
-    answered.then_some(())
+    reply.usd = usage.filter(|_| consistent).and_then(|m| m.price(cfg));
+    answered.then_some(reply)
 }
 
 pub(super) fn interview(
@@ -242,7 +304,8 @@ pub(super) fn interview(
         let out = power.run_command(&request).map_err(|_error| UNAVAILABLE)?;
         response(out.exit_code(), out.stdout(), id)
     })?;
-    persisted(&before, &after, id).ok_or("no verified answer from the recorded session")?;
+    let reply = persisted(&before, &after, id, &source.config, reply)
+        .ok_or("no verified answer from the recorded session")?;
     replace_private(&history, &name, &after).map_err(|_error| STORAGE)?;
     Ok(reply)
 }

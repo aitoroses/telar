@@ -214,8 +214,12 @@ limit is 100 seconds. Claude requests one Sonnet turn with a USD 1 client
 budget. ACP uses the isolated client's model selection and has no dollar cap.
 
 Text output is the answer. JSON returns `seat`, `work` and `recollection`.
-When Claude Code reports a nonnegative estimate for this call, JSON also
-includes `usd`. A missing value means unknown, including for ACP clients.
+For Claude Code, `usd` estimates the new reply using the recorded profile's
+`pricing` entry for the exact model. The client’s session total includes
+earlier work. Telar ignores it and counts one new message once, even when
+several blocks repeat its token counts. The estimate excludes other calls.
+Missing rates for used tokens, incomplete or conflicting counts, or multiple
+message IDs leave `usd` absent. An absent value means unknown, including for ACP.
 Keep that distinction when adding the interview to an analysis subtotal.
 Verify the answer against independent evidence before recording a redacted
 summary. Telar writes no question, answer or work charge to the trail.
