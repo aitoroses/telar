@@ -45,7 +45,7 @@ export const { declare, call } = linkkit;
     }
 
     fn json(cmd: &mut assert_cmd::Command) -> Value {
-        serde_json::from_slice(&cmd.output().unwrap().stdout).unwrap()
+        serde_json::from_slice(&cmd.assert().success().get_output().stdout).unwrap()
     }
 
     fn state_file(home: &Home, seat: &str) -> PathBuf {
@@ -66,24 +66,33 @@ export const { declare, call } = linkkit;
         row
     }
 
-    #[test]
-    fn a_manual_seats_runtime_holder_url_supplies_the_your_turn_link() {
-        let (home, seat) = setup("status-holder-link");
+    fn check_link_loss(tag: &str, change_state: impl FnOnce(PathBuf)) {
+        let (home, seat) = setup(tag);
+        let baseline = your_turn_row(&home);
+        assert_eq!(baseline["case"], "c-000001", "{baseline}");
+        assert!(baseline["link"].is_null(), "{baseline}");
+
         set_holder_url(&home, &seat, FIRST);
         let row = your_turn_row(&home);
-        assert_eq!(row["case"], "c-000001", "{row}");
+        assert_eq!(row["case"], baseline["case"], "{row}");
         assert_eq!(row["link"], FIRST, "{row}");
+
+        change_state(state_file(&home, &seat));
+        assert_eq!(your_turn_row(&home), baseline);
     }
 
     #[test]
-    fn absent_or_invalid_seat_state_leaves_the_row_without_a_link() {
-        let (home, seat) = setup("status-holder-link-fallback");
-        let absent = your_turn_row(&home);
-        assert_eq!(absent["case"], "c-000001", "{absent}");
-        assert!(absent["link"].is_null(), "{absent}");
-        fs::write(state_file(&home, &seat), "{not json").unwrap();
-        let invalid = your_turn_row(&home);
-        assert_eq!(invalid, absent);
+    fn removing_seat_state_restores_the_row_without_its_runtime_link() {
+        check_link_loss("status-holder-removed", |path| {
+            fs::remove_file(path).unwrap()
+        });
+    }
+
+    #[test]
+    fn corrupting_seat_state_restores_the_row_without_its_runtime_link() {
+        check_link_loss("status-holder-invalid", |path| {
+            fs::write(path, "{not json").unwrap();
+        });
     }
 
     type Step = Box<dyn FnMut() -> Result<bool, Refusal>>;
