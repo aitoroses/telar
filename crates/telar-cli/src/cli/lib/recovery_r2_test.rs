@@ -34,6 +34,7 @@ pub(super) mod recovery_r2 {
         use super::super::super::draft::{OpenedTrail, TrailMode, open_home_trail};
         use super::super::super::home::{CliEnv, InstallationHome, Terminal};
         use super::super::super::host::{HostSession, ensure_trail_initialized, load_host_state};
+        use super::super::super::query::open_readonly_store;
         use super::super::super::seat_hold::with_trail;
         use super::super::super::turn_completion::{Charge, Effects, Launch, Ready, Staged};
         use serde_json::{Value, json};
@@ -41,7 +42,7 @@ pub(super) mod recovery_r2 {
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
         use std::path::{Path, PathBuf};
-        use telar_core::protocol::{canonicalize_json, sha256_hex};
+        use telar_core::protocol::{ExactJson, canonicalize_json, sha256_hex};
         use telar_core::seat::SeatId;
         use telar_core::trail::{Fact, TrailStore as _, Work, WorkOutcome};
         use telar_core::world::{ManualClock, TimestampMs};
@@ -348,6 +349,45 @@ for raw in sys.stdin:
             }))
         }
 
+        pub(in super::super::super) struct Lease {
+            pub(in super::super::super) phase: String,
+            pub(in super::super::super) returns: usize,
+        }
+
+        pub(in super::super::super) fn leases(
+            machine: &InstallationHome,
+        ) -> BTreeMap<String, Lease> {
+            let opened = open_home_trail(machine, TrailMode::ReadOnly).unwrap();
+            let mut cases: BTreeMap<_, _> = opened
+                .engine
+                .case_snapshots()
+                .map(|s| {
+                    (
+                        s.id().as_str().to_owned(),
+                        Lease {
+                            phase: s.state().as_str().to_owned(),
+                            returns: 0,
+                        },
+                    )
+                })
+                .collect();
+            for raw in opened.engine.store().read_all().unwrap() {
+                count_return(&mut cases, raw.check().unwrap().fact());
+            }
+            cases
+        }
+
+        fn count_return(cases: &mut BTreeMap<String, Lease>, fact: &Fact) {
+            if let Fact::AnswerRecorded {
+                case_id, payload, ..
+            } = fact
+                && payload.get("kind") == Some(&ExactJson::String(String::from("return")))
+            {
+                let lease = cases.get_mut(case_id.as_str()).unwrap();
+                lease.returns = lease.returns.checked_add(1).unwrap();
+            }
+        }
+
         #[derive(Debug, Default, PartialEq, Eq)]
         pub(in super::super::super) struct Recorded {
             pub(in super::super::super) charges: Vec<Work>,
@@ -368,9 +408,9 @@ for raw in sys.stdin:
         }
 
         pub(in super::super::super) fn recorded(t: &Team) -> Recorded {
-            let opened = open_home_trail(&t.home, TrailMode::ReadOnly).unwrap();
+            let store = open_readonly_store(&t.home).unwrap();
             let mut records = Recorded::default();
-            for raw in opened.engine.store().read_all().unwrap() {
+            for raw in store.read_all().unwrap() {
                 observe(&mut records, raw.check().unwrap().fact());
             }
             records

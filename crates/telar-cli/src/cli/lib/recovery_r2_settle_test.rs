@@ -8,8 +8,8 @@ mod settle {
         add_machine, run_pass,
     };
     use super::super::super::super::super::recovery_r2_test::recovery_r2::fixture::{
-        PROFILE_A, Recorded, SEAT, SEAT_2, T0, Team, adapter_logs, edit_config, ended, opened,
-        passes, read_json, recorded, seat_prompts, stage, staged_text, state_file, team,
+        PROFILE_A, Recorded, SEAT, SEAT_2, T0, Team, adapter_logs, edit_config, ended, leases,
+        opened, passes, read_json, recorded, seat_prompts, stage, staged_text, state_file, team,
         try_passes,
     };
     use super::super::super::super::super::recovery_r2_test::recovery_r2::seam::{go_on, stop_at};
@@ -650,31 +650,6 @@ mod settle {
         Leased { case, machine, at }
     }
 
-    fn lease_phase(machine: &InstallationHome, case: &str) -> String {
-        let opened = open_home_trail(machine, TrailMode::ReadOnly).unwrap();
-        let mut leases = opened.engine.case_snapshots();
-        let lease = leases.find(|s| s.id().as_str() == case).unwrap();
-        lease.state().as_str().to_owned()
-    }
-
-    fn returns(machine: &InstallationHome, case: &str) -> usize {
-        let opened = open_home_trail(machine, TrailMode::ReadOnly).unwrap();
-        let entries = opened.engine.store().read_all().unwrap();
-        let checked = entries.into_iter().filter_map(|raw| raw.check().ok());
-        let kind = ExactJson::String(String::from("return"));
-        checked
-            .filter(|e| {
-                let Fact::AnswerRecorded {
-                    case_id, payload, ..
-                } = e.fact()
-                else {
-                    return false;
-                };
-                case_id.as_str() == case && payload.get("kind") == Some(&kind)
-            })
-            .count()
-    }
-
     fn set_last_state(t: &Team, value: &str) {
         let seat_file = state_file(t, "seats", SEAT);
         let mut state = read_json(&seat_file);
@@ -688,8 +663,9 @@ mod settle {
         let held = t.home.read_seat_state(SEAT).unwrap();
         assert_eq!(held.lease.as_ref(), Some(grant), "{label}");
         assert!(held.completion_conflict.is_some(), "{label}");
-        assert_eq!(lease_phase(&leased.machine, case), "granted", "{label}");
-        assert_eq!(returns(&leased.machine, case), 0, "{label}");
+        let lease = &leases(&leased.machine)[case];
+        assert_eq!(lease.phase, "granted", "{label}");
+        assert_eq!(lease.returns, 0, "{label}");
         assert!(staged_text(t, SEAT).is_some(), "{label}");
     }
 
@@ -721,8 +697,9 @@ mod settle {
                 "{label}: {err}"
             );
         }
-        assert_ne!(lease_phase(&leased.machine, &grant.case), "granted");
-        assert_eq!(returns(&leased.machine, &grant.case), 1, "{label}");
+        let lease = &leases(&leased.machine)[&grant.case];
+        assert_ne!(lease.phase, "granted");
+        assert_eq!(lease.returns, 1, "{label}");
         let after = t.home.read_seat_state(SEAT).unwrap();
         assert!(after.lease.is_none() && after.completion_conflict.is_none());
         assert_eq!(staged_text(t, SEAT), None);
@@ -734,11 +711,18 @@ mod settle {
     }
 
     #[test]
-    fn a_deferred_mismatch_holds_its_grant_until_repair_then_returns_it_once() {
-        for mode in ["turn", "live"] {
-            for step in ["append", "commit", "state", "turn", "lease", "remove"] {
-                deferred_grant_schedule(mode, step);
-            }
+    fn a_deferred_mismatch_holds_its_grant_until_repair_then_returns_it_once_in_turn() {
+        deferred_grant_steps("turn");
+    }
+
+    #[test]
+    fn a_deferred_mismatch_holds_its_grant_until_repair_then_returns_it_once_in_live() {
+        deferred_grant_steps("live");
+    }
+
+    fn deferred_grant_steps(mode: &str) {
+        for step in ["append", "commit", "state", "turn", "lease", "remove"] {
+            deferred_grant_schedule(mode, step);
         }
     }
 
@@ -748,7 +732,7 @@ mod settle {
             let tag = format!("r2-grant-{}", step.unwrap_or("base"));
             let leased = leased(&tag);
             let case = leased.case.ready.launch.grant.clone().unwrap().case;
-            assert_eq!(lease_phase(&leased.machine, &case), "granted");
+            assert_eq!(leases(&leased.machine)[&case].phase, "granted");
             stage(
                 &leased.case.t,
                 SEAT,
@@ -770,8 +754,9 @@ mod settle {
                     "{err}"
                 );
             }
-            assert_ne!(lease_phase(&leased.machine, &case), "granted");
-            assert_eq!(returns(&leased.machine, &case), 1, "{step:?}");
+            let lease = &leases(&leased.machine)[&case];
+            assert_ne!(lease.phase, "granted");
+            assert_eq!(lease.returns, 1, "{step:?}");
             assert!(
                 leased
                     .case
@@ -825,7 +810,7 @@ mod settle {
             .unwrap()
             .case
             .clone();
-        assert_eq!(returns(&leased.machine, &case), 1);
+        assert_eq!(leases(&leased.machine)[&case].returns, 1);
     }
 
     fn open_review(t: &Team) {
@@ -925,7 +910,7 @@ mod settle {
         assert!(err.contains(detail), "{err}");
         assert_eq!(recorded(t).charges, before);
         assert!(staged_text(t, SEAT).is_some());
-        assert_eq!(lease_phase(&leased.machine, &case), "granted");
+        assert_eq!(leases(&leased.machine)[&case].phase, "granted");
         let mut state = t.home.read_seat_state(SEAT).unwrap();
         (state.lease, state.active_pgid) = (serde_json::from_value(held).unwrap(), None);
         host_lease::release(&t.home, SEAT, &mut state).unwrap();
@@ -935,7 +920,7 @@ mod settle {
             "{err}"
         );
         assert_eq!(staged_text(t, SEAT), None);
-        assert_eq!(returns(&leased.machine, &case), 1);
+        assert_eq!(leases(&leased.machine)[&case].returns, 1);
         assert_eq!(recorded(t).charges.len(), before.len().saturating_add(1));
     }
 

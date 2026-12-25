@@ -32,6 +32,12 @@ filter = '''
 priority = -100
 threads-required = "num-test-threads"
 
+# Start the large streaming pack while smaller cases can still fill other workers.
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "linux")'
+filter = 'package(=telar-cli) & test(streaming_pack_above_quickjs_limit_passes_telar_test)'
+priority = 1
+
 [test-groups]
 native-events = { max-threads = 1 }
 native-conversations = { max-threads = 2 }
