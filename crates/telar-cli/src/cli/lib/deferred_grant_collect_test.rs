@@ -1,7 +1,6 @@
 #[cfg(test)]
 mod collect {
     use crate::cli::lib::crash_seam_test::crash_seam::{GateAt, GroupGoneGate, set_gate_for};
-    use crate::cli::lib::draft::{TrailMode, open_home_trail};
     use crate::cli::lib::home::InstallationHome;
     use crate::cli::lib::host::{HostSession, load_host_state};
     use crate::cli::lib::host_runner::turn_identity::deferred_exit::deferred_exit_tests::{
@@ -9,8 +8,8 @@ mod collect {
     };
     use crate::cli::lib::host_runner_test::unresolved_launch_crash::add_machine;
     use crate::cli::lib::recovery_r2_test::recovery_r2::fixture::{
-        SEAT, Team, close, edit_config, ended, pass, passes, read_json, recorded, seat_prompts,
-        staged_text, state_file, team,
+        SEAT, Team, close, edit_config, ended, leases, pass, passes, read_json, recorded,
+        seat_prompts, staged_text, state_file, team,
     };
     use crate::cli::lib::recovery_r2_test::recovery_r2::seam::{go_on, stop_at};
     use crate::cli::lib::turn_completion::{Ready, Staged, load};
@@ -20,8 +19,8 @@ mod collect {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
-    use telar_core::protocol::{ExactJson, sha256_hex};
-    use telar_core::trail::{Fact, TrailStore as _, WorkOutcome};
+    use telar_core::protocol::sha256_hex;
+    use telar_core::trail::WorkOutcome;
     use telar_core::world::{ManualClock, TimestampMs};
     use telar_std::host::ActiveLease;
 
@@ -113,32 +112,6 @@ mod collect {
         (rig, session, lock)
     }
 
-    fn lease_phase(machine: &InstallationHome, case: &str) -> String {
-        let opened = open_home_trail(machine, TrailMode::ReadOnly).unwrap();
-        let mut leases = opened.engine.case_snapshots();
-        let lease = leases.find(|s| s.id().as_str() == case).unwrap();
-        lease.state().as_str().to_owned()
-    }
-
-    fn returns(machine: &InstallationHome, case: &str) -> usize {
-        let opened = open_home_trail(machine, TrailMode::ReadOnly).unwrap();
-        let entries = opened.engine.store().read_all().unwrap();
-        let kind = ExactJson::String(String::from("return"));
-        entries
-            .into_iter()
-            .filter_map(|raw| raw.check().ok())
-            .filter(|e| {
-                let Fact::AnswerRecorded {
-                    case_id, payload, ..
-                } = e.fact()
-                else {
-                    return false;
-                };
-                case_id.as_str() == case && payload.get("kind") == Some(&kind)
-            })
-            .count()
-    }
-
     fn set_last_state(t: &Team, value: &str) {
         let path = state_file(t, "seats", SEAT);
         let mut st = read_json(&path);
@@ -157,8 +130,9 @@ mod collect {
         let held = r.t.home.read_seat_state(SEAT).unwrap();
         assert_eq!(held.lease.as_ref(), Some(&r.grant), "{label}");
         let case = &r.grant.case;
-        assert_eq!(lease_phase(&r.machine, case), "granted", "{label}");
-        assert_eq!(returns(&r.machine, case), 0, "{label}");
+        let lease = &leases(&r.machine)[case];
+        assert_eq!(lease.phase, "granted", "{label}");
+        assert_eq!(lease.returns, 0, "{label}");
         assert_eq!(recorded(&r.t).charges.len(), 0, "{label}");
         assert_eq!(seat_prompts(&r.t, SEAT), 1, "{label}");
     }
@@ -172,8 +146,9 @@ mod collect {
 
     fn assert_settled_once(r: &Rig, ready: &Ready, label: &str) {
         let case = &r.grant.case;
-        assert_ne!(lease_phase(&r.machine, case), "granted", "{label}");
-        assert_eq!(returns(&r.machine, case), 1, "{label}");
+        let lease = &leases(&r.machine)[case];
+        assert_ne!(lease.phase, "granted", "{label}");
+        assert_eq!(lease.returns, 1, "{label}");
         let state = r.t.home.read_seat_state(SEAT).unwrap();
         assert!(state.lease.is_none(), "{label}");
         assert!(state.completion_conflict.is_none(), "{label}");
@@ -260,55 +235,63 @@ mod collect {
     const STEPS: [&str; 6] = ["append", "commit", "state", "turn", "lease", "remove"];
 
     #[test]
-    fn repaired_mismatch_stopped_at_each_step_settles_once() {
+    fn repaired_mismatch_stopped_at_each_step_settles_once_in_turn() {
+        repaired_mismatch("turn");
+    }
+
+    #[test]
+    fn repaired_mismatch_stopped_at_each_step_settles_once_in_live() {
+        repaired_mismatch("live");
+    }
+
+    fn repaired_mismatch(mode: &str) {
         let _reset = SeamReset;
-        for mode in MODES {
-            for step in STEPS {
-                let label = format!("{mode} {step}");
-                let (r, mut session, lock) = start(&format!("collect-{step}-{mode}"), mode);
-                lock.release();
-                set_last_state(&r.t, "idle");
-                let mut err = Vec::new();
-                pass(&r.t, (&mut session, r.at.saturating_add(1_000)), &mut err);
-                assert_collected(&r, &label);
-                let ready = ready_of(&r.t).unwrap();
-                pass(&r.t, (&mut session, r.at.saturating_add(2_000)), &mut err);
-                assert_collected(&r, &label);
-                set_last_state(&r.t, "working");
-                stop_at(SEAT, step);
-                let clock = ManualClock::new(TimestampMs::new(r.at.saturating_add(3_000)));
-                let res = session.run_loaded_pass_with_clock(&clock, &mut err);
-                go_on();
-                let stopped = res.err().unwrap_or_default();
-                assert!(
-                    stopped.contains(&format!(
-                        "CRASH_SEAM: settlement of {SEAT} stopped at {step}"
-                    )),
-                    "{label}: {stopped}"
-                );
-                let held = r.t.home.read_seat_state(SEAT).unwrap();
-                let (charged, returned) = match step {
-                    "append" | "commit" => (0, 0),
-                    "state" | "turn" | "lease" => (1, 0),
-                    _ => (1, 1),
-                };
-                let case = &r.grant.case;
-                assert_eq!(held.lease.is_none(), returned == 1, "{label}");
-                assert_eq!(returns(&r.machine, case), returned, "{label}");
-                assert_eq!(recorded(&r.t).charges.len(), charged, "{label}");
-                let phase = lease_phase(&r.machine, case);
-                assert_eq!(phase == "granted", returned == 0, "{label}: {phase}");
-                assert!(staged_text(&r.t, SEAT).is_some(), "{label}");
-                assert_eq!(seat_prompts(&r.t, SEAT), 1, "{label}");
-                drop(close(&r.t, session, &mut err));
-                let err = passes(&r.t, &[r.at.saturating_add(10_000)]);
-                assert!(
-                    !err.contains("FAILED") && !err.contains("CONFLICT"),
-                    "{label}: {err}"
-                );
-                assert_settled_once(&r, &ready, &label);
-                fresh_restarts_change_nothing(&r, &ready);
-            }
+        for step in STEPS {
+            let label = format!("{mode} {step}");
+            let (r, mut session, lock) = start(&format!("collect-{step}-{mode}"), mode);
+            lock.release();
+            set_last_state(&r.t, "idle");
+            let mut err = Vec::new();
+            pass(&r.t, (&mut session, r.at.saturating_add(1_000)), &mut err);
+            assert_collected(&r, &label);
+            let ready = ready_of(&r.t).unwrap();
+            pass(&r.t, (&mut session, r.at.saturating_add(2_000)), &mut err);
+            assert_collected(&r, &label);
+            set_last_state(&r.t, "working");
+            stop_at(SEAT, step);
+            let clock = ManualClock::new(TimestampMs::new(r.at.saturating_add(3_000)));
+            let res = session.run_loaded_pass_with_clock(&clock, &mut err);
+            go_on();
+            let stopped = res.err().unwrap_or_default();
+            assert!(
+                stopped.contains(&format!(
+                    "CRASH_SEAM: settlement of {SEAT} stopped at {step}"
+                )),
+                "{label}: {stopped}"
+            );
+            let held = r.t.home.read_seat_state(SEAT).unwrap();
+            let (charged, returned) = match step {
+                "append" | "commit" => (0, 0),
+                "state" | "turn" | "lease" => (1, 0),
+                _ => (1, 1),
+            };
+            let case = &r.grant.case;
+            assert_eq!(held.lease.is_none(), returned == 1, "{label}");
+            let lease = &leases(&r.machine)[case];
+            assert_eq!(lease.returns, returned, "{label}");
+            assert_eq!(recorded(&r.t).charges.len(), charged, "{label}");
+            let phase = lease.phase.as_str();
+            assert_eq!(phase == "granted", returned == 0, "{label}: {phase}");
+            assert!(staged_text(&r.t, SEAT).is_some(), "{label}");
+            assert_eq!(seat_prompts(&r.t, SEAT), 1, "{label}");
+            drop(close(&r.t, session, &mut err));
+            let err = passes(&r.t, &[r.at.saturating_add(10_000)]);
+            assert!(
+                !err.contains("FAILED") && !err.contains("CONFLICT"),
+                "{label}: {err}"
+            );
+            assert_settled_once(&r, &ready, &label);
+            fresh_restarts_change_nothing(&r, &ready);
         }
     }
 
@@ -332,22 +315,21 @@ mod collect {
     }
 
     fn all_returns(machine: &InstallationHome) -> usize {
-        let opened = open_home_trail(machine, TrailMode::ReadOnly).unwrap();
-        let cases: Vec<String> = opened
-            .engine
-            .case_snapshots()
-            .map(|s| s.id().as_str().to_owned())
-            .collect();
-        cases.iter().map(|c| returns(machine, c)).sum()
+        leases(machine).values().map(|lease| lease.returns).sum()
     }
 
     fn assert_submit_open(r: &Rig, label: &str) {
         let held = r.t.home.read_seat_state(SEAT).unwrap();
         assert_eq!(held.lease.as_ref(), Some(&r.grant), "{label}");
         let case = &r.grant.case;
-        assert_eq!(lease_phase(&r.machine, case), "granted", "{label}");
-        assert_eq!(returns(&r.machine, case), 0, "{label}");
-        assert_eq!(all_returns(&r.machine), r.boot_returns, "{label}");
+        let snapshot = leases(&r.machine);
+        assert_eq!(snapshot[case].phase, "granted", "{label}");
+        assert_eq!(snapshot[case].returns, 0, "{label}");
+        assert_eq!(
+            snapshot.values().map(|l| l.returns).sum::<usize>(),
+            r.boot_returns,
+            "{label}"
+        );
         assert_eq!(recorded(&r.t).charges.len(), 1, "{label}");
         assert_eq!(seat_prompts(&r.t, SEAT), 2, "{label}");
     }
@@ -448,8 +430,9 @@ mod collect {
         let seam = format!("CRASH_SEAM: settlement of {SEAT} stopped at receipt");
         assert!(stopped.contains(&seam), "{label}: {stopped}");
         let case = &r.grant.case;
-        assert_eq!(returns(&r.machine, case), 1, "{label}");
-        assert_ne!(lease_phase(&r.machine, case), "granted", "{label}");
+        let lease = &leases(&r.machine)[case];
+        assert_eq!(lease.returns, 1, "{label}");
+        assert_ne!(lease.phase, "granted", "{label}");
         assert!(
             r.t.home.read_seat_state(SEAT).unwrap().lease.is_none(),
             "{label}"
@@ -482,9 +465,10 @@ mod collect {
             !stderr.contains("CONFLICT") && !stderr.contains("FAILED"),
             "{stderr}"
         );
-        assert_eq!(returns(&r.machine, &r.grant.case), 1, "{label} {n}");
+        let snapshot = leases(&r.machine);
+        assert_eq!(snapshot[&r.grant.case].returns, 1, "{label} {n}");
         assert_eq!(
-            all_returns(&r.machine),
+            snapshot.values().map(|l| l.returns).sum::<usize>(),
             r.boot_returns.saturating_add(1),
             "{label} {n}"
         );
