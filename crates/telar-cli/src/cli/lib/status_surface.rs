@@ -8,9 +8,8 @@ use super::installation::{evaluate_locked_installation_in, installation_error};
 use super::js_transport::JsTransport;
 use super::refusal::cli_refusal;
 use super::release::CachePolicy;
-use super::status_view::{
-    CheckMode, InspectOpts, SinceCounts, StatusScope, inspect_instance, resolve_entries,
-};
+use super::status_entries::resolve_entries;
+use super::status_view::{CheckMode, InspectOpts, SinceCounts, StatusScope, inspect_instance};
 use super::watch::{
     StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, WatchTarget, open_watcher,
     run_loop_with,
@@ -248,6 +247,7 @@ fn read_inbox(
 ) -> Result<Vec<InboxItem>, Refusal> {
     let name = reg.home.name.as_str();
     let opts = InspectOpts {
+        carried: None,
         cutoff: None,
         check_mode: CheckMode::Normal,
         now: now(),

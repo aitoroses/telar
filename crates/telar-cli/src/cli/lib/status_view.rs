@@ -2,21 +2,20 @@ use super::Streams;
 use super::args::Format;
 use super::case_moves::pinned_rows;
 use super::case_view::{emit, layout, now};
-use super::context::{Context, authorize_cross_instance};
+use super::context::{Context, SeatSpecs};
 use super::disk::{DiskInspect, disk_check, inspect_disk, resolve_disk_budget};
-use super::draft::{TrailMode, close_plugins, open_trail_from};
+use super::draft::{close_plugins, open_inspect_reusing};
 use super::home::{
     CliEnv, ErrorRecord, GateFaultMap, HostLastError, InstallationHome, LastPassRecord, PauseState,
     RUNNER_FAILURE_STUCK_PASSES, RegisteredEntry, RegisteredInstance, RunnerErrorRecord,
-    SEAT_KEY_ERRORS, WaitingCheckMap, awaited_check_key, combine_gate_faults, same_dir,
-    seat_key_error_key, transient_gate_errors,
+    SEAT_KEY_ERRORS, WaitingCheckMap, awaited_check_key, combine_gate_faults, seat_key_error_key,
+    transient_gate_errors,
 };
 use super::installation::locked_hashes;
-use super::plugins::InstallationSource;
 use super::refusal::cli_refusal;
 use super::seat_hold::{held_seat_docs, seat_case_id};
 use super::show::{StuckDetail, stranded_map_with_detail};
-use super::status_surface::status_needs_host;
+use super::status_entries::{resolve_entries, resolve_entries_carrying};
 use super::watch::{
     StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, WatchTarget, open_watcher,
     run_loop, run_loop_with, status_key,
@@ -24,7 +23,6 @@ use super::watch::{
 use super::your_turn::your_turn_case_kind;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
-use std::path::Path;
 use telar_core::case::{CasePhase, CaseProgress, Engine, Refusal};
 use telar_core::protocol::{CaseId, data_map_to_value};
 use telar_core::seat::SeatId;
@@ -75,7 +73,6 @@ pub(super) struct StatusCmd {
 }
 
 type ParsedSince = (String, TimestampMs);
-type Entries = Vec<RegisteredEntry>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LockState {
@@ -272,7 +269,8 @@ fn parse_since_opt(raw: Option<&str>, now: TimestampMs) -> Result<Option<ParsedS
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct InspectOpts {
+pub(super) struct InspectOpts<'a> {
+    pub carried: Option<&'a SeatSpecs>,
     pub cutoff: Option<TimestampMs>,
     pub check_mode: CheckMode,
     pub now: TimestampMs,
@@ -286,14 +284,15 @@ fn build_status_doc(
     cli_env: &CliEnv,
     err: &mut impl Write,
 ) -> Result<StatusDoc, Refusal> {
+    let (entries, carried) = resolve_entries_carrying(scope, cli_env)?;
     let opts = InspectOpts {
+        carried: carried.as_ref(),
         cutoff: since_opt.as_ref().map(|(_, ts)| *ts),
         check_mode,
         now,
         require_trail: false,
     };
     let mut counts = SinceCounts::default();
-    let entries = resolve_entries(scope, cli_env)?;
     let mut instances = Vec::with_capacity(entries.len());
     for entry in &entries {
         instances.push(inspect_entry(entry, opts, &mut counts, err));
@@ -313,104 +312,9 @@ fn build_status_doc(
     }))
 }
 
-pub(super) fn resolve_entries(scope: StatusScope, cli_env: &CliEnv) -> Result<Entries, Refusal> {
-    if scope == StatusScope::All {
-        authorize_cross_instance(cli_env)?;
-        return InstallationHome::list_registered(cli_env)
-            .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."));
-    }
-    let context = Context::resolve(cli_env)?;
-    if context.seat().is_some() {
-        return Err(status_needs_host());
-    }
-    if let Context::Config(dir) = &context {
-        return resolve_status_config_dir(dir, cli_env);
-    }
-    let home = context.home(cli_env)?;
-    let config_dir = context.require_config_dir(cli_env)?;
-    let meta = home
-        .read_host_meta()
-        .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check host.json for this instance."))?;
-    let (paused, disk_budget_bytes) = meta.map_or((PauseState::Active, None), |m| {
-        (m.paused, m.disk_budget_bytes)
-    });
-    Ok(vec![RegisteredEntry::Valid(RegisteredInstance {
-        home,
-        config_dir,
-        paused,
-        disk_budget_bytes,
-    })])
-}
-
-fn resolve_status_config_dir(
-    dir: &Path,
-    cli_env: &CliEnv,
-) -> Result<Vec<RegisteredEntry>, Refusal> {
-    let entries = InstallationHome::list_registered(cli_env)
-        .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."))?;
-    let (mut matched, mut names, mut invalid_err) = (Vec::new(), Vec::new(), None);
-    for entry in entries {
-        match entry {
-            RegisteredEntry::Valid(reg) => {
-                names.push(reg.home.name.clone());
-                if reg.config_dir == dir || same_dir(&reg.config_dir, dir) {
-                    matched.push(reg);
-                }
-            }
-            RegisteredEntry::Invalid { home, error } => {
-                names.push(home.name);
-                invalid_err.get_or_insert(error);
-            }
-        }
-    }
-    if matched.len() == 1 {
-        return Ok(matched.into_iter().map(RegisteredEntry::Valid).collect());
-    }
-    if matched.is_empty() {
-        return Err(invalid_err.map_or_else(
-            || unregistered_dir_refusal(dir, &names),
-            |e| cli_refusal("HOME_ERROR", e, "Check host.json for this instance."),
-        ));
-    }
-    let live: Vec<_> = matched
-        .iter()
-        .filter(|r| r.home.has_trail())
-        .cloned()
-        .collect();
-    if live.len() == 1 {
-        return Ok(live.into_iter().map(RegisteredEntry::Valid).collect());
-    }
-    let list: Vec<_> = matched.iter().map(|r| r.home.name.as_str()).collect();
-    Err(cli_refusal(
-        "NO_INSTANCE",
-        format!(
-            "multiple registered instances match configuration directory {}: {}",
-            dir.display(),
-            list.join(", ")
-        ),
-        "Pass -i <instance> or run telar status --all.",
-    ))
-}
-
-fn unregistered_dir_refusal(dir: &Path, names: &[String]) -> Refusal {
-    let suffix = if names.is_empty() {
-        String::new()
-    } else {
-        format!("; registered: {}", names.join(", "))
-    };
-    cli_refusal(
-        "NO_INSTANCE",
-        format!(
-            "no registered instance matches configuration directory {}{suffix}",
-            dir.display()
-        ),
-        "Run telar check or telar host --once here to register it, or pass -i <instance> or --all.",
-    )
-}
-
 fn inspect_entry(
     entry: &RegisteredEntry,
-    opts: InspectOpts,
+    opts: InspectOpts<'_>,
     counts: &mut SinceCounts,
     err: &mut impl Write,
 ) -> StatusInstanceInput {
@@ -466,7 +370,7 @@ fn inspect_invalid(
 
 pub(super) fn inspect_instance(
     reg: &RegisteredInstance,
-    opts: InspectOpts,
+    opts: InspectOpts<'_>,
     counts: &mut SinceCounts,
     err: &mut impl Write,
 ) -> StatusInstanceInput {
@@ -653,7 +557,7 @@ const fn classify_host_state(
 
 fn inspect_trail(
     reg: &RegisteredInstance,
-    opts: InspectOpts,
+    opts: InspectOpts<'_>,
     counts: &mut SinceCounts,
     err: &mut impl Write,
 ) -> Result<TrailInspect, StatusErrorDoc> {
@@ -670,8 +574,11 @@ fn inspect_trail(
     if !has_trail {
         return Ok(empty_trail_inspect());
     }
-    let opened = open_trail_from(&reg.home, TrailMode::Inspect, InstallationSource::None)
-        .map_err(|raw| split_error_code(&raw))?;
+    let reuse = opts
+        .carried
+        .filter(|seat| seat.installation == reg.home.name)
+        .map(|seat| &seat.decoded);
+    let opened = open_inspect_reusing(&reg.home, reuse).map_err(|raw| split_error_code(&raw))?;
     let res = inspect_engine(&opened.engine, &reg.home, opts.cutoff, counts, err);
     close_plugins(&opened.plugins, err).map_err(|e| status_err("TRAIL_ERROR", e.to_string()))?;
     res

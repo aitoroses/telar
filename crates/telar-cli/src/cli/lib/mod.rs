@@ -157,6 +157,7 @@ mod secrets;
 mod send;
 mod show;
 mod sources;
+mod status_entries;
 mod status_surface;
 mod status_view;
 mod status_waiting;

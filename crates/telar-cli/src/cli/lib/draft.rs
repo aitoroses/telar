@@ -6,6 +6,7 @@ use super::{Streams, default_evaluators, default_validators, grant_for_path};
 use core::slice;
 use serde_json::{Map, Value, json};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::rc::Rc;
@@ -73,6 +74,32 @@ pub(super) struct OpenedTrail {
     pub checkpoint_home: Option<InstallationHome>,
     pub persisted_checkpoint_seq: Cell<Option<u64>>,
     pub in_write: Cell<bool>,
+    pub decoded_specs: DecodedSpecs,
+}
+
+#[derive(Default)]
+pub(super) struct DecodedSpecs {
+    rows: Vec<StoredSpecArtifact>,
+    specs: Vec<Option<CasesSpec>>,
+}
+
+impl DecodedSpecs {
+    fn lookup(&self) -> HashMap<&str, usize> {
+        self.rows
+            .iter()
+            .zip(&self.specs)
+            .enumerate()
+            .filter(|(_, (_, spec))| spec.is_some())
+            .map(|(index, (row, _))| (row.cases_hash.as_str(), index))
+            .collect()
+    }
+
+    fn reusable(&self, index: usize, row: &StoredSpecArtifact) -> Option<CasesSpec> {
+        let carried = self.rows.get(index)?;
+        (carried.cases_hash == row.cases_hash && carried.canonical_json == row.canonical_json)
+            .then(|| self.specs.get(index).cloned().flatten())
+            .flatten()
+    }
 }
 
 impl OpenedTrail {
@@ -251,16 +278,39 @@ pub(super) fn open_trail_from(
     open_trail_with(home, mode, plugins, None)
 }
 
+pub(super) fn open_inspect_reusing(
+    home: &InstallationHome,
+    reuse: Option<&DecodedSpecs>,
+) -> Result<OpenedTrail, String> {
+    let plugins = plugin_host_from(InstallationSource::None)?;
+    let none = DecodedSpecs::default();
+    open_trail_decoded(
+        home,
+        TrailMode::Inspect,
+        plugins,
+        (None, reuse.unwrap_or(&none)),
+    )
+}
+
 pub(super) fn open_trail_with(
     home: &InstallationHome,
     mode: TrailMode,
     plugins: Rc<RefCell<PluginHost>>,
     live: Option<&InstallationSpec>,
 ) -> Result<OpenedTrail, String> {
+    open_trail_decoded(home, mode, plugins, (live, &DecodedSpecs::default()))
+}
+
+fn open_trail_decoded(
+    home: &InstallationHome,
+    mode: TrailMode,
+    plugins: Rc<RefCell<PluginHost>>,
+    (live, reuse): (Option<&InstallationSpec>, &DecodedSpecs),
+) -> Result<OpenedTrail, String> {
     let checkpoint_home =
         matches!(mode, TrailMode::ReadWrite | TrailMode::ReadWriteLazy).then(|| home.clone());
-    let (engine, persisted_checkpoint_seq) =
-        open_engine_with_checkpoint(home, mode, &plugins, live)?;
+    let (engine, persisted_checkpoint_seq, decoded_specs) =
+        open_engine_with_checkpoint(home, mode, &plugins, (live, reuse))?;
     let engine =
         engine.with_role_bindings(live.map_or_default(|spec| spec.roster().bindings.clone()));
     let facts_replayed = engine.facts_replayed();
@@ -273,14 +323,31 @@ pub(super) fn open_trail_with(
         checkpoint_home,
         persisted_checkpoint_seq: Cell::new(persisted_checkpoint_seq),
         in_write: Cell::new(matches!(mode, TrailMode::ReadWrite)),
+        decoded_specs,
     })
 }
 
 pub(super) fn decode_specs_parallel(artifacts: &[StoredSpecArtifact]) -> Vec<CasesSpec> {
+    decode_rows(artifacts, &DecodedSpecs::default())
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+fn decode_rows(artifacts: &[StoredSpecArtifact], reuse: &DecodedSpecs) -> Vec<Option<CasesSpec>> {
     if artifacts.len() <= 2 {
         return Vec::new();
     }
+    let carried = reuse.lookup();
+    let carried_spec = |raw: &StoredSpecArtifact| {
+        carried
+            .get(raw.cases_hash.as_str())
+            .and_then(|&at| reuse.reusable(at, raw))
+    };
     let decode = |raw: &StoredSpecArtifact| {
+        if let Some(spec) = carried_spec(raw) {
+            return Some(spec);
+        }
         let checked = raw.clone().check().ok()?;
         CasesSpec::from_canonical_json(checked.canonical_json()).ok()
     };
@@ -291,12 +358,20 @@ pub(super) fn decode_specs_parallel(artifacts: &[StoredSpecArtifact]) -> Vec<Cas
     if workers == 1 {
         return Vec::new();
     }
+    #[cfg(test)]
+    super::case_view_test::note_spec_decodes(
+        artifacts
+            .iter()
+            .filter(|raw| carried_spec(raw).is_none())
+            .count(),
+    );
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for chunk in artifacts.chunks(artifacts.len().div_ceil(workers)) {
-            if let Ok(handle) = thread::Builder::new().spawn_scoped(scope, move || {
-                chunk.iter().filter_map(decode).collect::<Vec<_>>()
-            }) {
+            let decode = &decode;
+            if let Ok(handle) = thread::Builder::new()
+                .spawn_scoped(scope, move || chunk.iter().map(decode).collect::<Vec<_>>())
+            {
                 handles.push(handle);
             }
         }
@@ -307,23 +382,24 @@ pub(super) fn decode_specs_parallel(artifacts: &[StoredSpecArtifact]) -> Vec<Cas
     })
 }
 
-type OpenedEngine = (Engine<SqliteTrailStore, ManualClock>, Option<u64>);
+type OpenedEngine = (
+    Engine<SqliteTrailStore, ManualClock>,
+    Option<u64>,
+    DecodedSpecs,
+);
 
 fn open_engine_with_checkpoint(
     home: &InstallationHome,
     mode: TrailMode,
     plugins: &Rc<RefCell<PluginHost>>,
-    live: Option<&InstallationSpec>,
+    (live, reuse): (Option<&InstallationSpec>, &DecodedSpecs),
 ) -> Result<OpenedEngine, String> {
     let trail_path = home.trail_path_str()?;
     let (mut store, clock, known) = open_trail_store(&trail_path, mode, live)?;
-    let prepared = if matches!(mode, TrailMode::Inspect) && known.is_empty() {
-        store
-            .read_spec_artifacts()
-            .ok()
-            .map(|rows| decode_specs_parallel(&rows))
+    let (prepared, decoded) = if matches!(mode, TrailMode::Inspect) && known.is_empty() {
+        prepare_specs(&store, reuse)
     } else {
-        None
+        (None, DecodedSpecs::default())
     };
     let known = prepared.as_deref().unwrap_or(known);
     let evaluators = || Box::new(RunEvaluators::new(default_evaluators(), Rc::clone(plugins)));
@@ -340,7 +416,7 @@ fn open_engine_with_checkpoint(
             Ok((engine, _)) => {
                 #[cfg(test)]
                 super::case_view_test::note_checkpoint_restore();
-                return Ok((engine, Some(ckpt.last_seq())));
+                return Ok((engine, Some(ckpt.last_seq()), decoded));
             }
             Err(b) => {
                 if !matches!(
@@ -361,7 +437,24 @@ fn open_engine_with_checkpoint(
         (evaluators(), gate),
     )
     .map_err(|err| open_engine_err(&err))?;
-    Ok((engine, None))
+    Ok((engine, None, decoded))
+}
+
+fn prepare_specs(
+    store: &SqliteTrailStore,
+    reuse: &DecodedSpecs,
+) -> (Option<Vec<CasesSpec>>, DecodedSpecs) {
+    let Ok(rows) = store.read_spec_artifacts() else {
+        return (None, DecodedSpecs::default());
+    };
+    let specs = decode_rows(&rows, reuse);
+    let flat = specs.iter().flatten().cloned().collect();
+    let decoded = if specs.len() == rows.len() {
+        DecodedSpecs { rows, specs }
+    } else {
+        DecodedSpecs::default()
+    };
+    (Some(flat), decoded)
 }
 
 type TrailStoreParts<'a> = (SqliteTrailStore, ManualClock, &'a [CasesSpec]);

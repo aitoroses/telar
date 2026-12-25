@@ -1,5 +1,5 @@
 use super::config::config_instance_name;
-use super::draft::{TrailMode, open_trail_from};
+use super::draft::{DecodedSpecs, TrailMode, open_trail_from};
 use super::home::{CliEnv, InstallationHome, PauseState, RegisteredEntry, files_for_dir};
 use super::installation::CONFIG;
 use super::plugins::InstallationSource;
@@ -294,11 +294,20 @@ fn set_instance_pause(
     Ok(format!("{verb} {instance}"))
 }
 
-pub(super) fn authorize_cross_instance(cli_env: &CliEnv) -> Result<(), Refusal> {
-    if let Some(address) = seat_address(cli_env)? {
-        require_all_view_seat(&address, cli_env)?;
-    }
-    Ok(())
+pub(super) struct SeatSpecs {
+    pub installation: String,
+    pub decoded: DecodedSpecs,
+}
+
+pub(super) fn authorize_cross_instance(cli_env: &CliEnv) -> Result<Option<SeatSpecs>, Refusal> {
+    let Some(address) = seat_address(cli_env)? else {
+        return Ok(None);
+    };
+    let decoded = require_all_view_seat(&address, cli_env)?;
+    Ok(Some(SeatSpecs {
+        installation: address.installation,
+        decoded,
+    }))
 }
 
 pub(super) fn refuse_seat_host(cli_env: &CliEnv, verb: &str) -> Result<(), Refusal> {
@@ -325,9 +334,9 @@ pub(super) fn forget_active(instance: &str, cli_env: &CliEnv) -> Result<(), Refu
         .map_err(|e| context_error(&e.to_string()))
 }
 
-fn require_all_view_seat(address: &SeatAddress, cli_env: &CliEnv) -> Result<(), Refusal> {
-    if seat_has_all_view(address, cli_env) {
-        return Ok(());
+fn require_all_view_seat(address: &SeatAddress, cli_env: &CliEnv) -> Result<DecodedSpecs, Refusal> {
+    if let Some(decoded) = seat_has_all_view(address, cli_env) {
+        return Ok(decoded);
     }
     Err(cli_refusal(
         "SEAT_VIEW_REFUSED",
@@ -339,21 +348,15 @@ fn require_all_view_seat(address: &SeatAddress, cli_env: &CliEnv) -> Result<(), 
     ))
 }
 
-fn seat_has_all_view(address: &SeatAddress, cli_env: &CliEnv) -> bool {
-    let Ok(home) = InstallationHome::resolve(&address.installation, cli_env) else {
-        return false;
-    };
-    let Ok(seat_id) = SeatId::new(&address.seat) else {
-        return false;
-    };
-    let Ok(opened) = open_trail_from(&home, TrailMode::Inspect, InstallationSource::None) else {
-        return false;
-    };
-    opened
-        .engine
-        .seats()
-        .get(&seat_id)
-        .is_some_and(|seat| seat.as_active().is_some() && role_has_all_view(&opened.engine, seat))
+fn seat_has_all_view(address: &SeatAddress, cli_env: &CliEnv) -> Option<DecodedSpecs> {
+    let home = InstallationHome::resolve(&address.installation, cli_env).ok()?;
+    let seat_id = SeatId::new(&address.seat).ok()?;
+    let opened = open_trail_from(&home, TrailMode::Inspect, InstallationSource::None).ok()?;
+    let allowed =
+        opened.engine.seats().get(&seat_id).is_some_and(|seat| {
+            seat.as_active().is_some() && role_has_all_view(&opened.engine, seat)
+        });
+    allowed.then_some(opened.decoded_specs)
 }
 
 fn config_root_files(cli_env: &CliEnv) -> Result<FilesPower, Refusal> {

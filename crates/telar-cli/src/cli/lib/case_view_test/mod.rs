@@ -10,6 +10,7 @@ struct CaseCounters {
     seat_state_reads: u64,
     completion_sql_stmts: u64,
     facts_replayed: u64,
+    spec_decodes: usize,
     section_stats: Vec<(i64, i64)>,
 }
 
@@ -32,6 +33,10 @@ pub(super) fn note_checkpoint_restore() {
 
 pub(super) fn note_engine_replayed(replayed: u64) {
     COUNTERS.with_borrow_mut(|s| s.facts_replayed = s.facts_replayed.saturating_add(replayed));
+}
+
+pub(super) fn note_spec_decodes(decodes: usize) {
+    COUNTERS.with_borrow_mut(|s| s.spec_decodes = s.spec_decodes.saturating_add(decodes));
 }
 
 pub(super) fn note_case_rows(rows: usize) {
@@ -59,6 +64,7 @@ pub(super) fn note_section_delta(b: (i64, i64), a: (i64, i64)) {
 #[cfg(test)]
 mod tests {
     mod inspect;
+    use inspect::assert_warm_authorization;
 
     use super::super::Streams;
     use super::super::args::Format;
@@ -68,7 +74,7 @@ mod tests {
         CompletionStats, cases_with_prefix_env_stats, completion_vocab_in, seats_in, waiting_on_in,
     };
     use super::super::config_update::cmd_update;
-    use super::super::draft::{OpenedTrail, TrailMode, open_trail_from};
+    use super::super::draft::{OpenedTrail, TrailMode, open_inspect_reusing, open_trail_from};
     use super::super::home::{CliEnv, ENGINE_CHECKPOINT, InstallationHome, Terminal};
     use super::super::host::{HostSession, ensure_trail_initialized, load_host_state};
     use super::super::plugins::InstallationSource;
@@ -457,17 +463,6 @@ export const call = demo.call;
         let prev = FIXED_NOW.with(|c| c.replace(Some(at)));
         let _guard = Guard(prev);
         f()
-    }
-
-    fn assert_warm_authorization(root: &Path) {
-        let env = test_env(root, Some("sec-open/s-000001"));
-        COUNTERS.with(|c| *c.borrow_mut() = CaseCounters::default());
-        super::super::context::authorize_cross_instance(&env).unwrap();
-        COUNTERS.with(|c| {
-            let auth = c.borrow();
-            assert_eq!(auth.checkpoint_restores, 1);
-            assert_eq!(auth.facts_replayed, 0);
-        });
     }
 
     fn status_specs() -> [StatusCmd; 2] {

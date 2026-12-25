@@ -1,9 +1,10 @@
+use super::super::super::context::authorize_cross_instance;
 use super::{
-    CaseCmd, CaseId, CaseMode, Connection, DataMap, ENGINE_CHECKPOINT, ExitCode, Format,
-    InstallationSource, PagerMode, Path, PhaseFilter, ProtocolName, RoleName, SeatId, SeatKey,
-    StatusScope, Streams, TimestampMs, TrailMode, Value, WatchMode, base_cases_cmd, cmd_case, fs,
-    open_trail_from, run_counted_cases, run_counted_status, setup_section_home, sha256_hex,
-    status_specs, test_env, with_fixed_now,
+    COUNTERS, CaseCmd, CaseCounters, CaseId, CaseMode, Connection, DataMap, ENGINE_CHECKPOINT,
+    ExitCode, Format, InstallationSource, PagerMode, Path, PhaseFilter, ProtocolName, RoleName,
+    SeatId, SeatKey, StatusScope, Streams, TimestampMs, TrailMode, Value, WatchMode,
+    base_cases_cmd, cmd_case, fs, open_inspect_reusing, open_trail_from, run_counted_cases,
+    run_counted_status, setup_section_home, sha256_hex, status_specs, test_env, with_fixed_now,
 };
 use telar_view::build::StoryMode;
 
@@ -237,4 +238,106 @@ fn status_all_reads_each_seat_state_once_however_many_cases_are_open() {
     let more_seats = status_all(9, 5);
     assert_eq!(few, many);
     assert_eq!(more_seats, many + 2);
+}
+
+const SEAT: &str = "sec-open/s-000001";
+
+fn add_sibling_specs(home: &super::InstallationHome, names: &[&str]) {
+    let canonical = open_trail_from(home, TrailMode::ReadOnly, InstallationSource::None)
+        .unwrap()
+        .engine
+        .cases_spec()
+        .canonical_cases_json()
+        .to_owned();
+    let conn = Connection::open(home.share_dir.join("trail.sqlite")).unwrap();
+    for name in names {
+        let json = canonical.replace("sec-open", name);
+        conn.execute(
+            "INSERT INTO spec_artifacts (cases_hash, canonical_json, stored_at_ms) VALUES (?1, ?2, 0)",
+            [sha256_hex(&json), json],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn status_all_decodes_each_spec_once_for_the_seat_and_the_operator() {
+    let (root, home) = setup_section_home("cli-decode-once", 2);
+    add_sibling_specs(&home, &["one", "two", "three"]);
+    let mut cmd = status_specs()[0].clone();
+    cmd.scope = StatusScope::All;
+    with_fixed_now(TimestampMs::new(1_000), || {
+        let (operator_out, operator) = run_counted_status(&root, None, &cmd);
+        let (seat_out, seat) = run_counted_status(&root, Some(SEAT), &cmd);
+        assert_eq!(operator_out, seat_out);
+        assert!(operator.spec_decodes >= 3, "{}", operator.spec_decodes);
+        assert_eq!(seat.spec_decodes, operator.spec_decodes);
+    });
+}
+
+#[test]
+fn inspection_after_authorization_reads_the_current_spec_rows() {
+    let (root, home) = setup_section_home("cli-decode-fresh", 2);
+    add_sibling_specs(&home, &["one", "two", "three"]);
+    let env = test_env(&root, Some(SEAT));
+    let carried = authorize_cross_instance(&env).unwrap().unwrap();
+    let trail = home.share_dir.join("trail.sqlite");
+    let conn = Connection::open(&trail).unwrap();
+
+    let plain = open_trail_from(&home, TrailMode::Inspect, InstallationSource::None).unwrap();
+    let reused = open_inspect_reusing(&home, Some(&carried.decoded)).unwrap();
+    assert_eq!(plain.engine.cases_spec(), reused.engine.cases_spec());
+    drop((plain, reused));
+
+    add_sibling_specs(&home, &["fresh"]);
+    let reused = open_inspect_reusing(&home, Some(&carried.decoded)).unwrap();
+    assert!(
+        reused
+            .engine
+            .cases_spec()
+            .canonical_cases_json()
+            .contains("sec-open")
+    );
+    drop(reused);
+
+    let one = sha256_hex(
+        &open_trail_from(&home, TrailMode::ReadOnly, InstallationSource::None)
+            .unwrap()
+            .engine
+            .cases_spec()
+            .canonical_cases_json()
+            .replace("sec-open", "one"),
+    );
+    conn.execute_batch(
+        "DROP TRIGGER spec_artifacts_no_update; DROP TRIGGER spec_artifacts_no_delete;",
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE spec_artifacts SET canonical_json = '{}' WHERE cases_hash = ?1",
+        [&one],
+    )
+    .unwrap();
+    let substituted = open_inspect_reusing(&home, Some(&carried.decoded))
+        .err()
+        .unwrap();
+    let plain = open_trail_from(&home, TrailMode::Inspect, InstallationSource::None)
+        .err()
+        .unwrap();
+    assert_eq!(substituted, plain);
+    assert!(substituted.contains(&one), "{substituted}");
+
+    conn.execute("DELETE FROM spec_artifacts WHERE cases_hash = ?1", [&one])
+        .unwrap();
+    assert!(open_inspect_reusing(&home, Some(&carried.decoded)).is_ok());
+}
+
+pub(super) fn assert_warm_authorization(root: &Path) {
+    let env = test_env(root, Some("sec-open/s-000001"));
+    COUNTERS.with(|c| *c.borrow_mut() = CaseCounters::default());
+    authorize_cross_instance(&env).unwrap();
+    COUNTERS.with(|c| {
+        let auth = c.borrow();
+        assert_eq!(auth.checkpoint_restores, 1);
+        assert_eq!(auth.facts_replayed, 0);
+    });
 }
