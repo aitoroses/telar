@@ -84,7 +84,7 @@ export const { declare, call } = linkkit;
     #[test]
     fn removing_seat_state_restores_the_row_without_its_runtime_link() {
         check_link_loss("status-holder-removed", |path| {
-            fs::remove_file(path).unwrap()
+            fs::remove_file(path).unwrap();
         });
     }
 
