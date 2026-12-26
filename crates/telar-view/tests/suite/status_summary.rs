@@ -370,4 +370,166 @@ mod tests {
         assert_eq!(partial.matches("2 cases depend on").count(), 1);
         assert_eq!(partial.matches("Work c-").count(), 2);
     }
+
+    const GENERIC: &str = "next: telar case <id>";
+
+    fn destination() -> StatusInputs {
+        let mut inputs = fixture();
+        let inst = &mut inputs.instances[0];
+        inst.hint = None;
+        inst.error = None;
+        inst.unobservable.clear();
+        inst.check_errors.clear();
+        inst.seat_key_errors.clear();
+        inst.runner_errors.clear();
+        inst.cases
+            .retain(|c| matches!(c.kind, StatusCaseKind::Idle));
+        let template = inst.cases[0].clone();
+        for n in 6..=14 {
+            let mut idle = template.clone();
+            idle.case = format!("c-0000{n:02}");
+            idle.title = format!("Idle {n}");
+            inst.cases.push(idle);
+        }
+        for (n, id) in ["c-000021", "c-000022", "c-000023"].into_iter().enumerate() {
+            wait(&mut inputs, id, &["c-000009"]);
+            assert!(n < 3);
+        }
+        inputs
+    }
+
+    fn qualified() -> StatusInputs {
+        let mut inputs = destination();
+        inputs.multi_instance = true;
+        inputs
+    }
+
+    fn footer(inputs: &StatusInputs) -> String {
+        summary(inputs).lines().last().unwrap().to_owned()
+    }
+
+    #[test]
+    fn a_single_idle_destination_names_its_case_in_the_footer() {
+        let local = destination();
+        assert_eq!(footer(&local), "next: telar case c-000009");
+        let text = summary(&local);
+        assert!(
+            text.contains("3 cases depend on c-000009 (idle) Idle 9"),
+            "{text}"
+        );
+        assert!(text.contains("idle        10 cases"), "{text}");
+        let doc = status(&local);
+        let lines = render::status_summary(&doc, &layout_80(local.now));
+        let sources: Vec<_> = lines
+            .iter()
+            .flatten()
+            .filter(|s| s.style == render::Style::Id)
+            .filter_map(|s| s.source.as_deref())
+            .filter(|s| s.starts_with("/idle/") && s.ends_with("/case"))
+            .collect();
+        assert_eq!(sources, ["/idle/4/case", "/idle/4/case"], "{sources:?}");
+        assert!(render::json(&doc).unwrap().contains("\"telar case <id>\""));
+    }
+
+    #[test]
+    fn a_qualified_destination_names_its_instance_under_all() {
+        let all = qualified();
+        assert_eq!(footer(&all), "next: telar case telar/c-000009");
+    }
+
+    #[test]
+    fn only_the_footer_differs_from_the_generic_footer() {
+        let inputs = destination();
+        let doc = status(&inputs);
+        let mut generic = doc;
+        generic.next = vec![String::from("telar case <id>"), String::from("x")];
+        let eligible = summary(&inputs);
+        let kept = render::plain(&render::status_summary(&generic, &layout_80(inputs.now)));
+        assert_eq!(
+            eligible.rsplit_once("\n\n").unwrap().0,
+            kept.rsplit_once("\n\n").unwrap().0
+        );
+    }
+
+    #[test]
+    fn ambiguous_or_busy_summaries_keep_the_generic_footer() {
+        let mut two_groups = destination();
+        wait(&mut two_groups, "c-000024", &["c-000010"]);
+        wait(&mut two_groups, "c-000025", &["c-000010"]);
+        let mut roots = destination();
+        wait(&mut roots, "c-000024", &["c-000009", "c-000010"]);
+        let mut loose = destination();
+        wait(&mut loose, "c-000024", &["c-000010"]);
+        let mut not_idle = destination();
+        set_state(&mut not_idle, "c-000009", "open");
+        not_idle.instances[0].cases.retain(|c| c.case != "c-000009");
+        let mut busy = destination();
+        let mut running = busy.instances[0].cases[0].clone();
+        running.case = String::from("c-000030");
+        running.kind = StatusCaseKind::Running {
+            roles: vec![String::from("worker")],
+        };
+        busy.instances[0].cases.push(running);
+        let mut stuck = destination();
+        let mut row = stuck.instances[0].cases[0].clone();
+        row.case = String::from("c-000031");
+        row.kind = StatusCaseKind::Stuck {
+            role: None,
+            reason: String::from("runner failed"),
+            last_reply: None,
+        };
+        stuck.instances[0].cases.push(row);
+        let mut turn = destination();
+        let mut row = turn.instances[0].cases[0].clone();
+        row.case = String::from("c-000032");
+        row.kind = StatusCaseKind::YourTurn {
+            roles: vec![String::from("lead")],
+            question: String::from("Approve?"),
+            link: None,
+            link_label: None,
+        };
+        turn.instances[0].cases.push(row);
+        let mut hinted = destination();
+        hinted.instances[0].hint = Some(String::from("Start host"));
+        for (name, inputs) in [
+            ("two groups", two_groups),
+            ("roots A+B", roots),
+            ("loose wait", loose),
+            ("root not idle", not_idle),
+            ("running", busy),
+            ("stuck", stuck),
+            ("your turn", turn),
+            ("hint", hinted),
+        ] {
+            assert_eq!(footer(&inputs), GENERIC, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_same_local_id_in_two_instances_keeps_the_generic_footer() {
+        let mut inputs = qualified();
+        let mut other = inputs.instances[0].clone();
+        other.name = String::from("other");
+        for case in &mut other.cases {
+            case.instance.clone_from(&other.name);
+        }
+        inputs.instances.push(other);
+        assert_eq!(footer(&inputs), GENERIC);
+        let mut partial = qualified();
+        let mut other = partial.instances[0].clone();
+        other.name = String::from("other");
+        other.cases.retain(|c| c.case == "c-000009");
+        for case in &mut other.cases {
+            case.instance.clone_from(&other.name);
+        }
+        partial.instances.push(other);
+        assert_eq!(footer(&partial), GENERIC);
+    }
+
+    #[test]
+    fn all_cases_keeps_the_generic_footer() {
+        let inputs = destination();
+        let text = render::plain(&render::status(&status(&inputs), &layout_80(inputs.now)));
+        assert_eq!(text.lines().last().unwrap(), GENERIC);
+    }
 }

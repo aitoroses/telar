@@ -1,9 +1,10 @@
 use super::lib::{Line, Span, Style, duration};
-use super::status::{GROUP_LABEL_WIDTH, push_case_id_spans, sourced, waiting_line};
+use super::status::{GROUP_LABEL_WIDTH, push_case_id_spans, render_next, sourced, waiting_line};
 use crate::doc::StatusDoc;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem;
+use telar_core::protocol::is_valid_instance_name;
 
 type Key<'a> = (Option<&'a str>, &'a str);
 type Roots<'a> = BTreeSet<Root<'a>>;
@@ -172,9 +173,13 @@ fn dependency_line(doc: &StatusDoc, roots: &Roots<'_>, count: usize) -> Line {
     line
 }
 
-pub(super) fn render_waiting(doc: &StatusDoc, lines: &mut Vec<Line>) -> bool {
+pub(super) struct Collapsed {
+    idle_root: Option<usize>,
+}
+
+pub(super) fn render_waiting(doc: &StatusDoc, lines: &mut Vec<Line>) -> Option<Collapsed> {
     if !doc.waiting.iter().any(|row| !row.targets.is_empty()) {
-        return false;
+        return None;
     }
     let mut groups: Vec<_> = prerequisites(doc)
         .into_iter()
@@ -184,8 +189,17 @@ pub(super) fn render_waiting(doc: &StatusDoc, lines: &mut Vec<Line>) -> bool {
         })
         .collect();
     if groups.is_empty() {
-        return false;
+        return None;
     }
+    let idle_root = match groups.as_slice() {
+        [(roots, rows)] if rows.len() == doc.waiting.len() => {
+            match roots.iter().collect::<Vec<_>>()[..] {
+                [root] if root.section == "idle" => Some(root.index),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
     groups.sort_by_key(|(_, rows)| Reverse(rows.len()));
     let mut grouped = BTreeSet::new();
     lines.push(count_line("waiting", doc.waiting.len()));
@@ -198,5 +212,65 @@ pub(super) fn render_waiting(doc: &StatusDoc, lines: &mut Vec<Line>) -> bool {
             lines.push(waiting_line(i, row));
         }
     }
-    true
+    Some(Collapsed { idle_root })
+}
+
+fn is_case_id(id: &str) -> bool {
+    id.strip_prefix("c-")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn quiet_instance(doc: &StatusDoc, name: &str) -> bool {
+    let mut named = doc.instances.iter().filter(|inst| inst.name == name);
+    matches!(
+        (named.next(), named.next()),
+        (Some(inst), None)
+            if inst.error.is_none()
+                && inst.hint.is_none()
+                && inst.unobservable.is_empty()
+                && inst.check_errors.is_empty()
+                && inst.seat_key_errors.is_empty()
+                && inst.runner_errors.is_empty()
+    )
+}
+
+pub(super) fn next_line(doc: &StatusDoc, collapsed: Option<&Collapsed>) -> Line {
+    candidate(doc, collapsed).unwrap_or_else(|| render_next(&doc.next))
+}
+
+fn candidate(doc: &StatusDoc, collapsed: Option<&Collapsed>) -> Option<Line> {
+    let index = collapsed?.idle_root?;
+    let idle = doc.idle.get(index)?;
+    let generic = matches!(doc.next.as_slice(), [only] if only == "telar case <id>");
+    let clear = doc.your_turn.is_empty() && doc.stuck.is_empty() && doc.running.is_empty();
+    let scoped = match (doc.multi_instance, idle.instance.as_deref()) {
+        (true, Some(name)) => is_valid_instance_name(name) && quiet_instance(doc, name),
+        (false, None) => matches!(
+            doc.instances.as_slice(),
+            [only] if quiet_instance(doc, &only.name)
+        ),
+        _ => false,
+    };
+    let sharing = doc
+        .idle
+        .iter()
+        .map(|row| &row.case)
+        .chain(doc.waiting.iter().map(|row| &row.case))
+        .filter(|case| **case == idle.case)
+        .count();
+    if !(generic && clear && scoped && is_case_id(&idle.case) && sharing == 1) {
+        return None;
+    }
+    let mut line = vec![
+        Span::label("next:"),
+        Span::gap(1),
+        Span::label("telar case "),
+    ];
+    push_case_id_spans(
+        idle.instance.as_deref(),
+        &idle.case,
+        &format!("/idle/{index}"),
+        &mut line,
+    );
+    Some(line)
 }

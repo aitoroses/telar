@@ -43,8 +43,12 @@ fn render_status(doc: &StatusDoc, layout: &Layout, detail: Detail) -> Vec<Line> 
     }
     render_stuck_group(&doc.stuck, &mut lines);
     render_actionable_group("running", "/running", &doc.running, &mut lines);
-    let collapsed = compact && summary::render_waiting(doc, &mut lines);
-    if !collapsed {
+    let collapsed = if compact {
+        summary::render_waiting(doc, &mut lines)
+    } else {
+        None
+    };
+    if collapsed.is_none() {
         render_waiting_group(&doc.waiting, &mut lines);
     }
     let count_idle = compact && doc.idle.len() > 1;
@@ -53,7 +57,7 @@ fn render_status(doc: &StatusDoc, layout: &Layout, detail: Detail) -> Vec<Line> 
     } else if !doc.idle.is_empty() {
         render_idle_group(&doc.idle, &mut lines);
     }
-    if collapsed || count_idle {
+    if collapsed.is_some() || count_idle {
         lines.push(vec![Span::label(if doc.multi_instance {
             "details: telar status --all --all-cases"
         } else {
@@ -66,7 +70,7 @@ fn render_status(doc: &StatusDoc, layout: &Layout, detail: Detail) -> Vec<Line> 
     }
     if !doc.next.is_empty() {
         lines.push(Vec::new());
-        lines.push(render_next(&doc.next));
+        lines.push(summary::next_line(doc, collapsed.as_ref()));
     }
     lines
 }
@@ -888,7 +892,7 @@ fn render_since(since: &StatusSinceDoc) -> Line {
     ]
 }
 
-fn render_next(next: &[String]) -> Line {
+pub(super) fn render_next(next: &[String]) -> Line {
     let mut spans = vec![Span::label("next:"), Span::gap(1)];
     for (idx, cmd) in next.iter().enumerate() {
         if idx > 0 {
