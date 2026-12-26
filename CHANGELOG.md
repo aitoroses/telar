@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.62.3](https://github.com/aitoroses/telar/compare/v6.62.2...v6.62.3) (2026-12-26)
+
+
+### Performance Improvements
+
+* **core:** avoid materializing ignored schema children ([#884](https://github.com/aitoroses/telar/issues/884)) ([3a91ac6](https://github.com/aitoroses/telar/commit/3a91ac64506a9a142215f2081d9a63d63c5650dc))
+
 ## [6.62.2](https://github.com/aitoroses/telar/compare/v6.62.1...v6.62.2) (2026-12-25)
 
 
