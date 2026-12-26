@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.62.4](https://github.com/aitoroses/telar/compare/v6.62.3...v6.62.4) (2026-12-26)
+
+
+### Performance Improvements
+
+* **cli:** read the inspection checkpoint while decoding historical specs ([#886](https://github.com/aitoroses/telar/issues/886)) ([6f6f648](https://github.com/aitoroses/telar/commit/6f6f648c2befdaefcbfca8a0fbae0fd2cee58904)), closes [#533](https://github.com/aitoroses/telar/issues/533)
+
 ## [6.62.3](https://github.com/aitoroses/telar/compare/v6.62.2...v6.62.3) (2026-12-26)
 
 
