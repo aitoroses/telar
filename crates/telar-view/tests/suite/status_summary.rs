@@ -3,6 +3,7 @@ mod tests {
     use crate::both_ways::tests::{both_ways_status, layout_80, sample_status_inputs};
     use telar_core::world::TimestampMs;
     use telar_view::build::{StatusCaseKind, StatusInputs, status};
+    use telar_view::doc::InstanceSelection;
     use telar_view::render;
 
     fn fixture() -> StatusInputs {
@@ -372,12 +373,32 @@ mod tests {
     }
 
     const GENERIC: &str = "next: telar case <id>";
+    const GOLDEN_TWO_GROUPS: &str = "telar · host ok · 5.0.0 (cli 6.0.0) · guild v0.36.0 · 30s ago
+  imports  aitoroses/telar-guild@v0.36.0
+  disk  12.4 MiB / 50.0 GiB (share 2.1 MiB, state 10.3 MiB)
+  pinned  c-000005 outcome open aaaaaaaaaaaa not moved yet
+  rotated  builder c-000002 3 rotations
+  held  reviewer c-000003 telar.std/surface/terminal/1
+
+stuck       nothing
+running     nothing
+waiting     5 cases
+  3 cases depend on c-000009 (idle) Idle 9  open · last step 4m ago
+  2 cases depend on c-000010 (idle) Idle 10  open · last step 4m ago
+idle        10 cases
+details: telar status --all-cases
+
+since 1d  opened 4 · closed 2 · cancelled 1
+
+next: telar case <id>
+";
 
     fn destination() -> StatusInputs {
         let mut inputs = fixture();
         let inst = &mut inputs.instances[0];
         inst.hint = None;
         inst.error = None;
+        inst.checks = None;
         inst.unobservable.clear();
         inst.check_errors.clear();
         inst.seat_key_errors.clear();
@@ -531,5 +552,31 @@ mod tests {
         let inputs = destination();
         let text = render::plain(&render::status(&status(&inputs), &layout_80(inputs.now)));
         assert_eq!(text.lines().last().unwrap(), GENERIC);
+    }
+
+    #[test]
+    fn an_explicit_instance_or_check_mode_keeps_the_generic_footer() {
+        let mut explicit = status(&destination());
+        explicit.selection = InstanceSelection::Explicit;
+        let lines = render::status_summary(&explicit, &layout_80(destination().now));
+        assert_eq!(render::plain(&lines).lines().last().unwrap(), GENERIC);
+        let mut qualified = status(&qualified());
+        qualified.selection = InstanceSelection::Explicit;
+        let lines = render::status_summary(&qualified, &layout_80(destination().now));
+        assert_eq!(
+            render::plain(&lines).lines().last().unwrap(),
+            "next: telar case telar/c-000009"
+        );
+        let mut checked = destination();
+        checked.instances[0].checks = Some(Vec::new());
+        assert_eq!(footer(&checked), GENERIC);
+    }
+
+    #[test]
+    fn a_two_group_summary_is_exactly_the_generic_text() {
+        let mut inputs = destination();
+        wait(&mut inputs, "c-000024", &["c-000010"]);
+        wait(&mut inputs, "c-000025", &["c-000010"]);
+        assert_eq!(summary(&inputs), GOLDEN_TWO_GROUPS);
     }
 }

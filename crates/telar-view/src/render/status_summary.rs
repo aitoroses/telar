@@ -1,6 +1,6 @@
 use super::lib::{Line, Span, Style, duration};
 use super::status::{GROUP_LABEL_WIDTH, push_case_id_spans, render_next, sourced, waiting_line};
-use crate::doc::StatusDoc;
+use crate::doc::{InstanceSelection, StatusDoc};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem;
@@ -231,6 +231,7 @@ fn quiet_instance(doc: &StatusDoc, name: &str) -> bool {
                 && inst.check_errors.is_empty()
                 && inst.seat_key_errors.is_empty()
                 && inst.runner_errors.is_empty()
+                && inst.checks.is_none()
     )
 }
 
@@ -247,7 +248,7 @@ fn candidate(doc: &StatusDoc, collapsed: Option<&Collapsed>) -> Option<Line> {
         (true, Some(name)) => is_valid_instance_name(name) && quiet_instance(doc, name),
         (false, None) => matches!(
             doc.instances.as_slice(),
-            [only] if quiet_instance(doc, &only.name)
+            [only] if doc.selection == InstanceSelection::Implicit && quiet_instance(doc, &only.name)
         ),
         _ => false,
     };

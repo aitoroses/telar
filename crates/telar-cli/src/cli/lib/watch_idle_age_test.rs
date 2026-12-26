@@ -7,7 +7,10 @@ use core::cell::{Cell, RefCell};
 use telar_core::case::Refusal;
 use telar_core::world::TimestampMs;
 use telar_powers::process::ExitCode;
-use telar_view::doc::{StatusDoc, StatusIdleDoc, StatusWaitingDoc};
+use telar_view::build::{
+    StatusCaseInput, StatusCaseKind, StatusInputs, StatusInstanceInput, status,
+};
+use telar_view::doc::{InstanceSelection, StatusDoc, StatusIdleDoc, StatusWaitingDoc};
 use telar_view::render;
 
 const NOW: i64 = 1_796_800_000_000;
@@ -56,6 +59,7 @@ fn doc(first: (i64, i64), second: (i64, i64)) -> StatusDoc {
         ],
         since: None,
         next: Vec::new(),
+        selection: InstanceSelection::Implicit,
     }
 }
 
@@ -143,6 +147,91 @@ fn an_age_only_notification_redraws_nothing_and_a_new_step_shows_its_age() {
     );
     assert!(
         run.frames[1].contains("open · last step 1h57m ago"),
+        "{}",
+        run.frames[1]
+    );
+}
+
+fn case(id: &str, kind: StatusCaseKind) -> StatusCaseInput {
+    StatusCaseInput {
+        case: id.to_owned(),
+        instance: String::from("demo"),
+        protocol: String::from("chat"),
+        state: String::from("open"),
+        title: format!("Room {id}"),
+        since_ms: TimestampMs::new(NOW - 60_000),
+        running_turn_started_at: None,
+        kind,
+    }
+}
+
+fn destination(target: &str, since_ms: i64, now: i64) -> StatusDoc {
+    let mut cases = vec![
+        case("c-000005", StatusCaseKind::Idle),
+        case("c-000008", StatusCaseKind::Idle),
+        case(
+            "c-000006",
+            StatusCaseKind::Waiting {
+                targets: vec![target.to_owned()],
+                missing: format!("waiting on {target}"),
+            },
+        ),
+    ];
+    for c in &mut cases {
+        if c.case == target {
+            c.since_ms = TimestampMs::new(since_ms);
+        }
+    }
+    status(&StatusInputs {
+        multi_instance: false,
+        instances: vec![StatusInstanceInput {
+            name: String::from("demo"),
+            host: String::from("ok"),
+            telar_version: None,
+            cli_version: None,
+            install_name: None,
+            install_version: None,
+            imports: Vec::new(),
+            last_pass_at: None,
+            hint: None,
+            error: None,
+            unobservable: Vec::new(),
+            check_errors: Vec::new(),
+            seat_key_errors: Vec::new(),
+            runner_errors: Vec::new(),
+            pinned: Vec::new(),
+            rotated_seats: Vec::new(),
+            held_seats: Vec::new(),
+            checks: None,
+            disk: None,
+            inbox: Vec::new(),
+            cases,
+        }],
+        since: None,
+        now: TimestampMs::new(now),
+    })
+}
+
+#[test]
+fn the_named_footer_follows_the_destination_without_extra_wakes_or_frames() {
+    let start = destination("c-000005", NOW - 240_000, NOW);
+    let aged = destination("c-000005", NOW - 240_000, NOW + 60_000);
+    let moved = destination("c-000008", NOW - 30_000, NOW + 60_000);
+    let run = watch(start, vec![aged, moved]);
+    assert_eq!(run.wakes, 3);
+    assert_eq!(run.renders, 3);
+    assert_eq!(run.frames.len(), 2, "{:?}", run.frames);
+    assert!(
+        run.frames[0]
+            .trim_end()
+            .ends_with("next: telar case c-000005"),
+        "{}",
+        run.frames[0]
+    );
+    assert!(
+        run.frames[1]
+            .trim_end()
+            .ends_with("next: telar case c-000008"),
         "{}",
         run.frames[1]
     );

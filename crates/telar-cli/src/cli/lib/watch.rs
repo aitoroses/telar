@@ -606,8 +606,8 @@ mod tests {
     use telar_powers::process::ExitCode;
     use telar_store::sqlite::SqliteTrailStore;
     use telar_view::doc::{
-        DiskLowerBoundDoc, DiskUsageDoc, LowerBoundOverBudget, StatusCheckDoc, StatusDiskDoc,
-        StatusDoc, StatusInstanceDoc,
+        DiskLowerBoundDoc, DiskUsageDoc, InstanceSelection, LowerBoundOverBudget, StatusCheckDoc,
+        StatusDiskDoc, StatusDoc, StatusInstanceDoc,
     };
 
     fn open_rw_trail(home: &InstallationHome) -> SqliteTrailStore {
@@ -812,6 +812,7 @@ mod tests {
             idle: Vec::new(),
             since: None,
             next: Vec::new(),
+            selection: InstanceSelection::Implicit,
         }
     }
 

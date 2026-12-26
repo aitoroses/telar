@@ -16,9 +16,25 @@ pub struct StatusDoc {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<StatusSinceDoc>,
     pub next: Vec<String>,
+    #[serde(skip)]
+    pub selection: InstanceSelection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceSelection {
+    Implicit,
+    Explicit,
 }
 
 impl StatusDoc {
+    #[must_use]
+    pub const fn selected(mut self, instance: Option<&str>) -> Self {
+        if instance.is_some() {
+            self.selection = InstanceSelection::Explicit;
+        }
+        self
+    }
+
     pub const FORMAT: &'static str = "telar.status/2";
     pub const JSON_ONLY: &'static [&'static str] = &[
         "/format",

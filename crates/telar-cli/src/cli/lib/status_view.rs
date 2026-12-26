@@ -293,11 +293,10 @@ fn build_status_doc(
         require_trail: false,
     };
     let mut counts = SinceCounts::default();
-    let entries = resolve_entries(scope, cli_env)?;
-    let mut instances = Vec::with_capacity(entries.len());
-    for entry in &entries {
-        instances.push(inspect_entry(entry, opts, &mut counts, err));
-    }
+    let instances = resolve_entries(scope, cli_env)?
+        .iter()
+        .map(|entry| inspect_entry(entry, opts, &mut counts, err))
+        .collect();
     let since = since_opt.map(|(raw, cutoff)| StatusSinceInput {
         raw,
         cutoff,
@@ -310,7 +309,8 @@ fn build_status_doc(
         instances,
         since,
         now,
-    }))
+    })
+    .selected(cli_env.explicit_instance.as_deref()))
 }
 
 pub(super) fn resolve_entries(scope: StatusScope, cli_env: &CliEnv) -> Result<Entries, Refusal> {

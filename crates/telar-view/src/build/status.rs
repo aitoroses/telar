@@ -1,5 +1,6 @@
 use super::cancelled::shown_state;
 use super::lib::{CaseAgeInput, case_age, iso};
+use crate::doc::InstanceSelection;
 use crate::doc::StatusHeldDoc;
 use crate::doc::{
     CasesScope, DiskLowerBoundDoc, DiskUsageDoc, LowerBoundOverBudget, StatusActionableDoc,
@@ -371,6 +372,7 @@ pub fn status(inputs: &StatusInputs) -> StatusDoc {
         idle: buckets.idle,
         since,
         next: vec![String::from("telar case <id>")],
+        selection: InstanceSelection::Implicit,
     }
 }
 
