@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.62.5](https://github.com/aitoroses/telar/compare/v6.62.4...v6.62.5) (2026-12-26)
+
+
+### Performance Improvements
+
+* **core:** skip oneOf branches with incompatible kind literals ([#888](https://github.com/aitoroses/telar/issues/888)) ([3aaa19e](https://github.com/aitoroses/telar/commit/3aaa19e420f25ac7ac5bf753b94e9b51593180d7)), closes [#533](https://github.com/aitoroses/telar/issues/533)
+
 ## [6.62.4](https://github.com/aitoroses/telar/compare/v6.62.3...v6.62.4) (2026-12-26)
 
 
