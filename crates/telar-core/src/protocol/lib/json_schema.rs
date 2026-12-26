@@ -539,7 +539,29 @@ fn matches_node(ctx: SchemaCtx<'_>, schema: &ExactJson, value: &ExactJson) -> bo
     kind_ok
         && s.get("oneOf")
             .and_then(ExactJson::as_array)
-            .is_none_or(|bs| bs.iter().filter(|b| matches_node(ctx, b, value)).count() == 1)
+            .is_none_or(|branches| matches_one_of(ctx, branches, value))
+}
+
+fn matches_one_of(ctx: SchemaCtx<'_>, branches: &[ExactJson], value: &ExactJson) -> bool {
+    let kind = value.get("kind").and_then(ExactJson::as_str);
+    branches
+        .iter()
+        .filter(|branch| kind.is_none_or(|tag| !excludes_kind(branch, tag)))
+        .filter(|branch| matches_node(ctx, branch, value))
+        .count()
+        == 1
+}
+
+fn excludes_kind(branch: &ExactJson, kind: &str) -> bool {
+    let Some(field) = branch.get("properties").and_then(|props| props.get("kind")) else {
+        return false;
+    };
+    field
+        .get("const")
+        .and_then(ExactJson::as_str)
+        .is_some_and(|expected| {
+            kind != expected && branch.get("$ref").is_none() && field.get("$ref").is_none()
+        })
 }
 
 fn matches_array(ctx: SchemaCtx<'_>, s: &BTreeMap<String, ExactJson>, xs: &[ExactJson]) -> bool {
