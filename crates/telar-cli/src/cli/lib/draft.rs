@@ -276,9 +276,19 @@ pub(super) fn open_trail_with(
     })
 }
 
+const SPEC_THREADS: usize = 8;
+
 pub(super) fn decode_specs_parallel(artifacts: &[StoredSpecArtifact]) -> Vec<CasesSpec> {
+    decode_specs_with(artifacts, SPEC_THREADS, || ()).0
+}
+
+fn decode_specs_with<T>(
+    artifacts: &[StoredSpecArtifact],
+    worker_limit: usize,
+    on_caller: impl FnOnce() -> T,
+) -> (Vec<CasesSpec>, T) {
     if artifacts.len() <= 2 {
-        return Vec::new();
+        return (Vec::new(), on_caller());
     }
     let decode = |raw: &StoredSpecArtifact| {
         let checked = raw.clone().check().ok()?;
@@ -286,10 +296,10 @@ pub(super) fn decode_specs_parallel(artifacts: &[StoredSpecArtifact]) -> Vec<Cas
     };
     let workers = thread::available_parallelism()
         .map_or(1, NonZeroUsize::get)
-        .clamp(1, 8)
+        .min(worker_limit)
         .min(artifacts.len());
-    if workers == 1 {
-        return Vec::new();
+    if workers <= 1 {
+        return (Vec::new(), on_caller());
     }
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
@@ -300,10 +310,12 @@ pub(super) fn decode_specs_parallel(artifacts: &[StoredSpecArtifact]) -> Vec<Cas
                 handles.push(handle);
             }
         }
-        handles
+        let result = on_caller();
+        let specs = handles
             .into_iter()
             .flat_map(|h| h.join().unwrap_or_default())
-            .collect()
+            .collect();
+        (specs, result)
     })
 }
 
@@ -317,18 +329,21 @@ fn open_engine_with_checkpoint(
 ) -> Result<OpenedEngine, String> {
     let trail_path = home.trail_path_str()?;
     let (mut store, clock, known) = open_trail_store(&trail_path, mode, live)?;
-    let prepared = if matches!(mode, TrailMode::Inspect) && known.is_empty() {
-        store
-            .read_spec_artifacts()
-            .ok()
-            .map(|rows| decode_specs_parallel(&rows))
+    let read = || home.read_engine_checkpoint();
+    let (prepared, checkpoint) = if matches!(mode, TrailMode::Inspect) && known.is_empty() {
+        let rows = store.read_spec_artifacts().unwrap_or_default();
+        decode_specs_with(&rows, SPEC_THREADS - 1, read)
     } else {
-        None
+        (Vec::new(), read())
     };
-    let known = prepared.as_deref().unwrap_or(known);
+    let known = if prepared.is_empty() {
+        known
+    } else {
+        &prepared
+    };
     let evaluators = || Box::new(RunEvaluators::new(default_evaluators(), Rc::clone(plugins)));
     let gate = |hook: Option<&NamespacedName>| mode_send_gate(mode, hook, plugins);
-    if let Some(ckpt) = home.read_engine_checkpoint() {
+    if let Some(ckpt) = checkpoint {
         let opened = Engine::open_from_checkpoint(
             store,
             clock.clone(),
