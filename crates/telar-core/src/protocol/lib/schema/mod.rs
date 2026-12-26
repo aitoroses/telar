@@ -10,6 +10,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod containers;
+#[cfg(test)]
+mod decode_tests;
 use containers::{check_arr_val, check_struct_val, check_union_val};
 
 pub type DataMap = BTreeMap<String, ExactJson>;
@@ -351,9 +353,8 @@ pub(super) fn decode_type_schema(value: &ExactJson) -> Result<TypeSchema, String
         return Err(String::from("expected typeSchema object"));
     };
     let annotations = extract_annotations(obj)?;
-    let stripped = strip_annotations(obj);
     let raw: RawTypeSchema =
-        serde_json::from_value(stripped.to_value()).map_err(|err| err.to_string())?;
+        serde_json::from_value(raw_schema_node(obj)).map_err(|err| err.to_string())?;
     let kind = convert_raw_kind(raw, obj)?;
     Ok(TypeSchema { kind, annotations })
 }
@@ -402,16 +403,17 @@ fn extract_annotations(obj: &BTreeMap<String, ExactJson>) -> Result<TypeAnnotati
     })
 }
 
-fn strip_annotations(obj: &BTreeMap<String, ExactJson>) -> ExactJson {
-    ExactJson::Object(
+fn raw_schema_node(obj: &BTreeMap<String, ExactJson>) -> Value {
+    Value::Object(
         obj.iter()
-            .filter(|(k, _)| {
-                !matches!(
-                    k.as_str(),
-                    "description" | "examples" | "audience" | "guide"
-                )
+            .filter_map(|(k, v)| {
+                let field = match k.as_str() {
+                    "description" | "examples" | "audience" | "guide" => return None,
+                    "item" | "variants" => Value::Null,
+                    _ => v.to_value(),
+                };
+                Some((k.clone(), field))
             })
-            .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
     )
 }
