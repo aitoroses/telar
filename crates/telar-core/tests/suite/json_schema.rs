@@ -65,6 +65,56 @@ mod tests {
         assert!(e.iter().any(|x| x.path == "tag") && e.iter().any(|x| x.path == "item.b"));
     }
 
+    #[test]
+    fn one_of_keeps_ambiguous_kinds_and_ignores_ref_siblings() {
+        for (branch, value) in [
+            (json!({"properties":{"kind":{"const":"x"}}}), json!({})),
+            (
+                json!({"properties":{"kind":{"const":1}}}),
+                json!({"kind":1}),
+            ),
+            (
+                json!({"properties":{"kind":{"const":"x"}}}),
+                json!({"kind":"x"}),
+            ),
+            (
+                json!({"$ref":"#/$defs/object","properties":{"kind":{"const":"y"}}}),
+                json!({"kind":"x"}),
+            ),
+            (
+                json!({"properties":{"kind":{"$ref":"#/$defs/text","const":"y"}}}),
+                json!({"kind":"x"}),
+            ),
+        ] {
+            let schema = exact(&json!({
+                "$defs":{"object":{"type":"object"},"text":{"type":"string"}},
+                "oneOf":[{},branch]
+            }));
+            let errors = validate_json_schema(&schema, &[], &exact(&value));
+            assert_eq!(errors.len(), 1, "{branch} with {value}");
+            assert_eq!(
+                errors[0].message,
+                "value matched multiple oneOf schema branches"
+            );
+        }
+    }
+
+    #[test]
+    fn one_of_checks_payloads_even_when_kinds_match() {
+        let schema = exact(&json!({"oneOf":[
+            {"properties":{"kind":{"const":"other"}}},
+            {"properties":{"kind":{"const":"x"},"payload":{"type":"string"}}},
+            {"properties":{"kind":{"const":"x"},"payload":{"type":"integer"}}}
+        ]}));
+        let check = |payload: Value| {
+            validate_json_schema(&schema, &[], &exact(&json!({"kind":"x","payload":payload})))
+        };
+        assert_eq!(check(json!(2)), vec![]);
+        let errors = check(json!(false));
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].path, "payload");
+    }
+
     fn int_from(raw: &str) -> Option<JsonInteger> {
         JsonInteger::from_number(&JsonNumber::parse(raw).unwrap())
     }
